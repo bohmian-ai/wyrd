@@ -8,10 +8,10 @@
 //! answer outside the declared question's native contract is a check error,
 //! never a guessed verdict.
 
-use serde_json::{Value, json};
-use skald_spec::wire::jev::{JevAnswer, JevQuestion};
+use serde_json::{Map, Value, json};
+use skald_spec::wire::jev::{JevAnswer, JevQuestion, JevRequest, JevResponse};
 use skald_spec::{ProviderRequest, ProviderResponse};
-use wyrd_spec::card::verifier::transform::canonical;
+use wyrd_spec::card::verifier::transform::{QuestionForm, canonical};
 use wyrd_spec::card::verifier::{
     ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
 };
@@ -43,11 +43,16 @@ impl<'a> VerdictTransformer<'a> {
         Self { policy, request }
     }
 
-    /// The Verdict `response` yields under the policy, and the selected
-    /// native answer as JSON for the check's actual value.
+    /// The Verdict `response` yields under the policy, and the check's
+    /// actual value: for a leaf, the selected native answer as JSON; for
+    /// `all`, `{answers, verdicts}` holding each selected native answer
+    /// and each question's `{outcome, reason}`.
     ///
-    /// The reason states the selected answer and the applied policy; the
-    /// Verdict cites nothing, since the answer has no evidence locator.
+    /// The reason states the selected answers and the applied policy; an
+    /// `all` reason names every question's outcome. The Verdict cites
+    /// nothing, since an answer has no evidence locator. Every selected
+    /// answer is judged before an `all` outcome is decided, so a failed
+    /// question never hides an unusable one.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a response of another protocol
@@ -64,17 +69,106 @@ impl<'a> VerdictTransformer<'a> {
                     .to_owned(),
             ));
         };
-        let key = self.policy.question();
-        let question = request
-            .questions
-            .get(key)
-            .ok_or_else(|| unusable(format!("the Prompt declares no question '{key}'")))?;
-        let answer = response.answers.get(key).ok_or_else(|| {
-            unusable(format!(
-                "the decision response has no answer to question '{key}'"
-            ))
-        })?;
-        let (outcome, reason) = match (self.policy, question, answer) {
+        let (outcome, reason, actual) = match self.policy {
+            VerdictTransform::All(all) => {
+                let judged = all
+                    .transforms
+                    .iter()
+                    .map(|leaf| judge(leaf, request, response))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let outcome = judged
+                    .iter()
+                    .map(|judgment| judgment.outcome)
+                    .fold(VerificationVerdict::Passed, |all, leaf| match (all, leaf) {
+                        (VerificationVerdict::Failed, _) | (_, VerificationVerdict::Failed) => {
+                            VerificationVerdict::Failed
+                        }
+                        (VerificationVerdict::Inconclusive, _)
+                        | (_, VerificationVerdict::Inconclusive) => {
+                            VerificationVerdict::Inconclusive
+                        }
+                        _ => VerificationVerdict::Passed,
+                    });
+                let outcomes: Vec<String> = judged
+                    .iter()
+                    .map(|judgment| format!("'{}' {}", judgment.key, name(judgment.outcome)))
+                    .collect();
+                let reason = format!(
+                    "Selected questions: {}; all of them must pass, so the check {}.",
+                    outcomes.join(", "),
+                    name(outcome)
+                );
+                let mut answers = Map::with_capacity(judged.len());
+                let mut verdicts = Map::with_capacity(judged.len());
+                for judgment in judged {
+                    answers.insert(judgment.key.to_owned(), encode(judgment.key, judgment.answer)?);
+                    verdicts.insert(
+                        judgment.key.to_owned(),
+                        json!({"outcome": name(judgment.outcome), "reason": judgment.reason}),
+                    );
+                }
+                (
+                    outcome,
+                    reason,
+                    json!({"answers": answers, "verdicts": verdicts}),
+                )
+            }
+            leaf => {
+                let judgment = judge(leaf, request, response)?;
+                let actual = encode(judgment.key, judgment.answer)?;
+                (judgment.outcome, judgment.reason, actual)
+            }
+        };
+        Ok((
+            Verdict {
+                outcome,
+                reason,
+                citations: Vec::new(),
+                data: None,
+            },
+            actual,
+        ))
+    }
+}
+
+/// One leaf policy's judgment of its selected answer.
+struct Judgment<'a> {
+    /// The selected question key.
+    key: &'a str,
+    /// The selected native answer.
+    answer: &'a JevAnswer,
+    /// The leaf outcome.
+    outcome: VerificationVerdict,
+    /// The factual reason naming the answer and the leaf policy.
+    reason: String,
+}
+
+/// Judge the answer `response` gives the question leaf `policy` selects
+/// from `request`.
+///
+/// # Errors
+/// Returns [`BlockError::Terminal`] as [`VerdictTransformer::apply`] does,
+/// and for a nested `all`, which validation refuses before execution.
+fn judge<'a>(
+    policy: &'a VerdictTransform,
+    request: &JevRequest,
+    response: &'a JevResponse,
+) -> Result<Judgment<'a>, BlockError> {
+    let Some(key) = policy.question() else {
+        return Err(unusable(
+            "an all policy holds only choice, probability, and score policies".to_owned(),
+        ));
+    };
+    let question = request
+        .questions
+        .get(key)
+        .ok_or_else(|| unusable(format!("the Prompt declares no question '{key}'")))?;
+    let answer = response.answers.get(key).ok_or_else(|| {
+        unusable(format!(
+            "the decision response has no answer to question '{key}'"
+        ))
+    })?;
+        let (outcome, reason) = match (policy, question, answer) {
             (
                 VerdictTransform::Choice(policy),
                 JevQuestion::Choice { criteria, .. },
@@ -133,22 +227,25 @@ impl<'a> VerdictTransformer<'a> {
             _ => {
                 return Err(unusable(format!(
                     "the answer to question '{key}' is not the {} answer its policy reads",
-                    self.policy.form().as_str()
+                    policy.form().map_or("leaf", QuestionForm::as_str)
                 )));
             }
         };
-        let actual = serde_json::to_value(answer)
-            .map_err(|_| unusable(format!("the answer to question '{key}' is not JSON")))?;
-        Ok((
-            Verdict {
-                outcome,
-                reason,
-                citations: Vec::new(),
-                data: None,
-            },
-            actual,
-        ))
-    }
+    Ok(Judgment {
+        key,
+        answer,
+        outcome,
+        reason,
+    })
+}
+
+/// The native `answer` to question `key` as JSON.
+///
+/// # Errors
+/// Returns [`BlockError::Terminal`] when the answer does not encode.
+fn encode(key: &str, answer: &JevAnswer) -> Result<Value, BlockError> {
+    serde_json::to_value(answer)
+        .map_err(|_| unusable(format!("the answer to question '{key}' is not JSON")))
 }
 
 /// Whether `value` is a finite number within `0..=1`.
@@ -298,6 +395,7 @@ mod tests {
                     "canonical": {"type": "choice", "instructions": "x",
                                   "criteria": {"passed": "a", "failed": "b", "inconclusive": "c"}},
                     "billing": {"type": "noul", "instructions": "x"},
+                    "privacy": {"type": "noul", "instructions": "x"},
                     "compliance": {"type": "score", "instructions": "x",
                                    "criteria": ["low", "mid", "high"]},
                 }
@@ -598,6 +696,137 @@ mod tests {
                 VerdictTransformer::new(&billing, &request).apply(&response),
                 Err(BlockError::Terminal { .. })
             ));
+        }
+    }
+
+    /// The `all` policy over Noul `billing` and `privacy` (expected
+    /// false, 0.9/0.1), mapped Choice `refund`, and Score `compliance`
+    /// at least 2, its leaves in `order`.
+    fn aggregate(order: [usize; 4]) -> VerdictTransform {
+        let leaves = [
+            json!({"kind": "probability", "question": "billing", "expected": false,
+                   "pass_at": 0.9, "fail_at": 0.1}),
+            json!({"kind": "probability", "question": "privacy", "expected": false,
+                   "pass_at": 0.9, "fail_at": 0.1}),
+            json!({"kind": "choice", "question": "refund", "outcomes":
+                   {"compliant": "passed", "violation": "failed", "unknown": "inconclusive"}}),
+            json!({"kind": "score", "question": "compliance",
+                   "operator": "greater_than_or_equals", "expected": 2}),
+        ];
+        serde_json::from_value(json!({
+            "kind": "all",
+            "transforms": order.map(|index| leaves[index].clone()),
+        }))
+        .expect("the aggregate decodes")
+    }
+
+    /// Answers to the aggregate's four questions plus an unselected,
+    /// unusable `canonical` answer, listed in reverse key order.
+    fn answers(billing: f64, privacy: f64, refund: &str, compliance: f64) -> serde_json::Value {
+        json!({
+            "refund": {"type": "choice", "choice": refund, "confidence": 0.7,
+                       "probabilities": {refund: 0.7}},
+            "privacy": {"type": "noul", "noul": privacy},
+            "compliance": {"type": "score", "score": compliance, "legend": {"2": "high"}},
+            "canonical": {"type": "choice", "choice": "maybe", "confidence": 0.5,
+                          "probabilities": {"maybe": 0.5}},
+            "billing": {"type": "noul", "noul": billing},
+        })
+    }
+
+    /// Any failed leaf fails, otherwise any inconclusive leaf is
+    /// inconclusive, otherwise the aggregate passes, whatever the order of
+    /// the leaves or the answers; the unselected answer never counts. The
+    /// actual value holds each selected answer and each question's verdict,
+    /// and the reason names every question's outcome.
+    ///
+    /// # Panics
+    /// Panics when an outcome, the actual value, or the reason differs.
+    #[test]
+    fn all_follows_precedence_over_selected_answers() {
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let policy = aggregate(order);
+            for (privacy, refund, judged) in [
+                (0.03, "compliant", VerificationVerdict::Passed),
+                (0.98, "compliant", VerificationVerdict::Failed),
+                (0.5, "compliant", VerificationVerdict::Inconclusive),
+                (0.98, "unknown", VerificationVerdict::Failed),
+                (0.03, "unknown", VerificationVerdict::Inconclusive),
+            ] {
+                assert_eq!(
+                    outcome(&policy, answers(0.02, privacy, refund, 2.0)),
+                    judged,
+                    "{order:?} {privacy} {refund}"
+                );
+            }
+        }
+        let (verdict, actual) =
+            apply(&aggregate([0, 1, 2, 3]), answers(0.02, 0.98, "compliant", 2.0)).expect("usable");
+        assert!(verdict.citations.is_empty());
+        assert_eq!(
+            verdict.reason,
+            "Selected questions: 'billing' passed, 'privacy' failed, 'refund' passed, 'compliance' passed; all of them must pass, so the check failed."
+        );
+        let given = answers(0.02, 0.98, "compliant", 2.0);
+        assert_eq!(
+            actual["answers"],
+            json!({"billing": given["billing"], "privacy": given["privacy"],
+                   "refund": given["refund"], "compliance": given["compliance"]})
+        );
+        assert_eq!(
+            actual["verdicts"]["privacy"],
+            json!({"outcome": "failed", "reason": "Question 'privacy' answered true with probability 0.98; the expected answer false has probability 0.020000000000000018, at most fail_at 0.1."})
+        );
+        assert_eq!(actual["verdicts"]["billing"]["outcome"], "passed");
+        assert_eq!(
+            actual["verdicts"]["refund"]["reason"],
+            "Question 'refund' selected 'compliant' (confidence 0.7), which the policy maps to passed."
+        );
+        assert_eq!(
+            actual.as_object().map(|object| object.len()),
+            Some(2),
+            "only answers and verdicts: {actual}"
+        );
+    }
+
+    /// A failed leaf never hides another selected answer that is missing,
+    /// mistagged, undeclared, or out of range, in either leaf order.
+    ///
+    /// # Panics
+    /// Panics when an unusable selected answer yields a verdict.
+    #[test]
+    fn all_validates_every_selected_answer() {
+        let mut missing = answers(0.02, 0.98, "compliant", 2.0);
+        missing.as_object_mut().map(|object| object.remove("compliance"));
+        let mut mistagged = answers(0.02, 0.98, "compliant", 2.0);
+        mistagged["billing"] = json!({"type": "score", "score": 1, "legend": {}});
+        for (unusable, reason) in [
+            (missing, "the decision response has no answer to question 'compliance'"),
+            (
+                mistagged,
+                "the answer to question 'billing' is not the noul answer its policy reads",
+            ),
+            (
+                answers(0.02, 0.98, "refunded", 2.0),
+                "the answer to question 'refund' selected an option the question does not declare",
+            ),
+            (
+                answers(0.02, 0.98, "compliant", 2.5),
+                "the answer to question 'compliance' has a score outside its levels 0 to 2",
+            ),
+            (
+                answers(1.5, 0.98, "compliant", 2.0),
+                "the answer to question 'billing' has a probability outside 0..1",
+            ),
+        ] {
+            for order in [[1, 0, 2, 3], [3, 2, 0, 1]] {
+                let Err(BlockError::Terminal { reason: refused }) =
+                    apply(&aggregate(order), unusable.clone())
+                else {
+                    panic!("{order:?} {unusable} must be a check error");
+                };
+                assert_eq!(refused, reason, "{order:?}");
+            }
         }
     }
 }

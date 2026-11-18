@@ -20,8 +20,8 @@ any process can rebuild from its ID and wait on::
 
 Window samples return ``Recorded``: the Verifier's schedule judges them later.
 
-``ChoiceTransform``, ``ProbabilityTransform``, ``ScoreTransform``, and their
-``VerdictTransform`` union are Pydantic models, imported on first use, so
+``ChoiceTransform``, ``ProbabilityTransform``, ``ScoreTransform``,
+``AllTransform``, and their ``VerdictTransform`` union are Pydantic models, imported on first use, so
 this module loads without the ``pydantic`` extra.
 """
 
@@ -66,6 +66,7 @@ __all__ = [
     "Action",
     "Agent",
     "AgentRunConfig",
+    "AllTransform",
     "Artifact",
     "ArtifactFile",
     "ArtifactRef",
@@ -103,7 +104,13 @@ __all__ = [
 ]
 
 _TRANSFORMS = frozenset(
-    {"ChoiceTransform", "ProbabilityTransform", "ScoreTransform", "VerdictTransform"}
+    {
+        "AllTransform",
+        "ChoiceTransform",
+        "ProbabilityTransform",
+        "ScoreTransform",
+        "VerdictTransform",
+    }
 )
 
 

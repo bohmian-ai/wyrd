@@ -7992,7 +7992,18 @@ export interface UpdateOperatorConnectionRequestSlack {
  * The closed set of policies converting one native decision answer into a
  * Verdict.
  */
-export type VerdictTransform = VerdictTransformChoice | VerdictTransformProbability | VerdictTransformScore;
+export type VerdictTransform = VerdictTransformChoice | VerdictTransformProbability | VerdictTransformScore | VerdictTransformAll;
+
+/**
+ * Judge several questions of one response together.
+ */
+export interface VerdictTransformAll {
+  readonly kind: "all";
+  /**
+   * The leaf policies, one per selected question.
+   */
+  readonly transforms: readonly VerdictTransform[];
+}
 
 /**
  * Map the selected Choice label to an outcome.

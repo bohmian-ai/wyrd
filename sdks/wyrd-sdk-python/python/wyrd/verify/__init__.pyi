@@ -54,7 +54,13 @@ from .. import cards
 from ..cards import CardKind, JsonScalar, JsonValue
 from ..client import WyrdClient
 from ..prompt import Prompt, ResponseFormat
-from ._transforms import ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform
+from ._transforms import (
+    AllTransform,
+    ChoiceTransform,
+    ProbabilityTransform,
+    ScoreTransform,
+    VerdictTransform,
+)
 
 # Wire views of the fixed records ``VerificationResult`` and
 # ``Execution.status`` return as dictionaries. They mirror the shared Rust
@@ -4047,6 +4053,7 @@ __all__ = [
     "Action",
     "Agent",
     "AgentRunConfig",
+    "AllTransform",
     "Artifact",
     "ArtifactFile",
     "ArtifactRef",

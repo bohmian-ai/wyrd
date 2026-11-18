@@ -75,7 +75,7 @@ pub use wyrd_spec::AgentRunConfigSpec;
 /// The policies converting a fixed decision answer into an Agent check's
 /// Verdict.
 pub use wyrd_spec::card::verifier::{
-    ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
+    AllTransform, ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
 };
 pub use wyrd_spec::verification::ComparisonOperator;
 

@@ -90,7 +90,28 @@ class ScoreTransform(_Transform):
     """The level index compared against."""
 
 
-VerdictTransform = Annotated[
+LeafTransform = Annotated[
     ChoiceTransform | ProbabilityTransform | ScoreTransform, Field(discriminator="kind")
+]
+"""A verdict transform judging one question, discriminated by ``kind``."""
+
+
+class AllTransform(_Transform):
+    """Judge several questions of one response as one verdict.
+
+    Any failed question fails the check; otherwise any inconclusive question makes
+    it inconclusive; otherwise it passes. List at least one leaf policy and select
+    each question once.
+    """
+
+    kind: Literal["all"] = "all"
+    """The discriminator, always ``all``."""
+    transforms: list[LeafTransform]
+    """The leaf policies, one per selected question."""
+
+
+VerdictTransform = Annotated[
+    ChoiceTransform | ProbabilityTransform | ScoreTransform | AllTransform,
+    Field(discriminator="kind"),
 ]
 """Any verdict transform, discriminated by ``kind``."""

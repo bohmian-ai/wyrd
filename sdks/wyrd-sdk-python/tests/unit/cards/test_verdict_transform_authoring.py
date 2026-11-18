@@ -234,6 +234,108 @@ def test_a_corrected_policy_validates_after_its_refusal() -> None:
     desk(policy).validate()
 
 
+def probability(question: str) -> dict[str, Any]:
+    return {
+        "kind": "probability",
+        "question": question,
+        "expected": False,
+        "pass_at": 0.9,
+        "fail_at": 0.1,
+    }
+
+
+def test_an_empty_typed_all_transform_is_refused_at_construction() -> None:
+    from wyrd.verify import AllTransform
+
+    with pytest.raises(WyrdError) as refused:
+        AllTransform(transforms=[])
+
+    assert refused.value.code == "WYRD_SPEC_400_VALIDATION"
+    assert refused.value.details == {
+        "rule": "verdict_transform",
+        "path": "verdict_transform.transforms",
+    }
+    assert refused.value.remediation
+
+
+def test_a_typed_all_transform_holds_only_leaf_policies() -> None:
+    from pydantic import ValidationError
+    from wyrd.verify import AllTransform, ProbabilityTransform
+
+    inner = AllTransform(transforms=[ProbabilityTransform(**probability("helpful"))])
+
+    with pytest.raises(ValidationError):
+        AllTransform(transforms=[inner])  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize(
+    ("transforms", "field"),
+    [
+        ([], "verdict_transform.transforms"),
+        (
+            [probability("helpful"), {"kind": "all", "transforms": [probability("helpful")]}],
+            "verdict_transform.transforms[1].kind",
+        ),
+        (
+            [probability("helpful"), probability("helpful")],
+            "verdict_transform.transforms[1].question",
+        ),
+        (
+            [probability("helpful"), {**probability("helpful"), "fail_at": 0.95}],
+            "verdict_transform.transforms[1].fail_at",
+        ),
+    ],
+)
+def test_an_all_mapping_refuses_an_invalid_aggregate_where_it_is_written(
+    transforms: list[dict[str, Any]], field: str
+) -> None:
+    with pytest.raises(WyrdError) as refused:
+        check({"kind": "all", "transforms": transforms})
+
+    assert refused.value.code == "WYRD_SPEC_400_VALIDATION"
+    assert refused.value.details == {"rule": "verdict_transform", "path": field}
+
+
+@pytest.mark.parametrize(
+    ("leaf", "field"),
+    [
+        (probability("tone"), f"{CHECK}.transforms[1].question"),
+        (probability("compliance"), f"{CHECK}.transforms[1].kind"),
+        ({"kind": "choice", "question": "refund"}, f"{CHECK}.transforms[1].outcomes"),
+    ],
+)
+def test_validation_refuses_an_aggregate_leaf_its_jev_prompt_cannot_answer(
+    leaf: dict[str, Any], field: str
+) -> None:
+    service = desk(verifier(check({"kind": "all", "transforms": [probability("helpful"), leaf]})))
+
+    with pytest.raises(WyrdError) as refused:
+        service.validate()
+
+    assert field in refusal(refused)
+
+
+def test_a_corrected_typed_all_transform_validates_after_its_refusal() -> None:
+    from wyrd.verify import AllTransform, ChoiceTransform, ProbabilityTransform
+
+    aggregate = AllTransform(
+        transforms=[
+            ProbabilityTransform(**probability("helpful")),
+            ChoiceTransform(question="refund"),
+        ]
+    )
+    policy = verifier(check(aggregate))  # type: ignore[arg-type]
+    with pytest.raises(WyrdError) as refused:
+        desk(policy).validate()
+    assert f"{CHECK}.transforms[1].outcomes" in refusal(refused)
+
+    aggregate.transforms[1] = ChoiceTransform(
+        question="refund", outcomes={"compliant": "passed", "violation": "failed"}
+    )
+    policy.requirements([Requirement("judged", "The reply is judged.", check(aggregate))])  # type: ignore[arg-type]
+    desk(policy).validate()
+
+
 def test_an_agent_action_takes_no_verdict_transform() -> None:
     with pytest.raises(TypeError, match="verdict_transform"):
         Action.agent(judge(), verdict_transform={"kind": "choice", "question": "refund"})

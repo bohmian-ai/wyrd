@@ -22,6 +22,10 @@ const QUESTIONS = {
   compliance: new ScoreQuestion({ instructions: "How compliant is the reply?", criteria: ["Low", "Medium", "High"] }),
 };
 
+function probability(question: string): verify.ProbabilityTransform {
+  return { kind: "probability", question, expected: false, pass_at: 0.9, fail_at: 0.1 };
+}
+
 function judge(prompt: verify.Prompt = Prompt.jev("jev-latest", { state: STATE, questions: QUESTIONS })): verify.Agent {
   return new Agent("jev-judge", {
     version: "1.0.0",
@@ -75,6 +79,16 @@ test.for([
   [{ kind: "score", question: "compliance", operator: "contains", expected: 2 }, "verdict_transform.operator"],
   [{ kind: "choice", question: " " }, "verdict_transform.question"],
   [{ kind: "verdict", question: "helpful" }, "verdict_transform"],
+  [{ kind: "all", transforms: [] }, "verdict_transform.transforms"],
+  [
+    { kind: "all", transforms: [probability("helpful"), { kind: "all", transforms: [probability("helpful")] }] },
+    "verdict_transform.transforms[1].kind",
+  ],
+  [{ kind: "all", transforms: [probability("helpful"), probability("helpful")] }, "verdict_transform.transforms[1].question"],
+  [
+    { kind: "all", transforms: [probability("helpful"), { ...probability("helpful"), fail_at: 0.95 }] },
+    "verdict_transform.transforms[1].fail_at",
+  ],
 ] as const)("verdict_transform refuses %j where it is written", ([transform, field]) => {
   const error = thrown(() => check(transform));
   expect(error.code).toBe("WYRD_SPEC_400_VALIDATION");
@@ -124,4 +138,29 @@ test("a corrected policy validates after its refusal", () => {
   desk(
     check({ kind: "choice", question: "refund", outcomes: { compliant: "passed", violation: "failed" } }),
   ).validate();
+});
+
+test.for([
+  [probability("tone"), `${CHECK}.transforms[1].question`],
+  [probability("compliance"), `${CHECK}.transforms[1].kind`],
+  [{ kind: "choice", question: "refund" }, `${CHECK}.transforms[1].outcomes`],
+] as const)("validation refuses the aggregate leaf %j its Jev prompt cannot answer", ([leaf, field]) => {
+  const aggregate: verify.AllTransform = { kind: "all", transforms: [probability("helpful"), leaf] };
+  expect(refusal(desk(check(aggregate)))).toContain(field);
+});
+
+test("a corrected all policy validates after its refusal", () => {
+  const refused: verify.AllTransform = {
+    kind: "all",
+    transforms: [probability("helpful"), { kind: "choice", question: "refund" }],
+  };
+  expect(refusal(desk(check(refused)))).toContain(`${CHECK}.transforms[1].outcomes`);
+  const corrected: verify.AllTransform = {
+    kind: "all",
+    transforms: [
+      probability("helpful"),
+      { kind: "choice", question: "refund", outcomes: { compliant: "passed", violation: "failed" } },
+    ],
+  };
+  desk(check(corrected)).validate();
 });

@@ -93,8 +93,11 @@ Action.agent(judge)
 Check.agent(
     judge,
     verdict_transform={
-        "kind": "probability", "question": "helpful", "expected": True,
-        "pass_at": 0.9, "fail_at": 0.1,
+        "kind": "all",
+        "transforms": [{
+            "kind": "probability", "question": "helpful", "expected": True,
+            "pass_at": 0.9, "fail_at": 0.1,
+        }],
     },
 )
 try:

@@ -2540,6 +2540,7 @@ export namespace verify {
   export type ChoiceTransform = definitions.ChoiceTransform;
   export type ProbabilityTransform = definitions.ProbabilityTransform;
   export type ScoreTransform = definitions.ScoreTransform;
+  export type AllTransform = definitions.AllTransform;
 
   /** How a {@link File} declares its format and display name. */
   export interface FileOptions {

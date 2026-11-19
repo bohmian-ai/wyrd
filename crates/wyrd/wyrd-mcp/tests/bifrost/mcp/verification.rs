@@ -1075,19 +1075,22 @@ mod pg_tests {
         Ok(())
     }
 
-    /// A Jev decision Verifier judges through MCP and its judgment reads back
-    /// with the policy that produced it.
+    /// A Jev decision Verifier judges through MCP and its judgments read back
+    /// with the policies that produced them.
     ///
     /// The `verification.get_execution_details` descriptor's output schema
-    /// carries the closed `VerdictTransform` union. A Service judged by a
-    /// one-question Jev Agent check executes over `verification.execute`:
-    /// the custom Choice map turns the selected `violation` label into a
-    /// failed requirement with the generated reason, and the details read
-    /// returns the authored `verdict_transform`, the selected native answer
-    /// as the actual value, and the exact `mcp-jev-judge` Agent and `jev` route
-    /// that answered, with the Prompt Card registration made of the Agent's
-    /// inline Jev Prompt. Under `context_capture: hash` the same judgment retains the
-    /// answer only as a digest. Another tenant cannot read either execution.
+    /// carries the closed `VerdictTransform` union, whose `all` members are
+    /// leaf policies. A Service judged by Jev Agent checks executes over
+    /// `verification.execute`: the custom Choice map turns the selected
+    /// `violation` label into a failed requirement with the generated reason,
+    /// and an `all` policy over that Choice and an expected-false `unresolved`
+    /// question fails with a reason naming both outcomes. The details read
+    /// returns each authored `verdict_transform`, the selected native answer
+    /// or the aggregate's breakdown as the actual value, and the exact
+    /// `mcp-jev-judge` Agent and `jev` route that answered, with the Prompt
+    /// Card registration made of the Agent's inline Jev Prompt. Under
+    /// `context_capture: hash` the same judgments retain their actual values
+    /// only as digests. Another tenant cannot read either execution.
     ///
     /// # Errors
     ///
@@ -1097,8 +1100,8 @@ mod pg_tests {
     ///
     /// # Panics
     ///
-    /// Panics when the descriptor, a verdict, reason, policy, retained answer,
-    /// provenance, or the foreign refusal differs.
+    /// Panics when the descriptor, a verdict, reason, policy, retained answer
+    /// or breakdown, provenance, or the foreign refusal differs.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires the Postgres-backed Bifrost journey lane"]
     async fn jev_policy_judgments_read_back_through_mcp() -> Result<(), McpJourneyError> {
@@ -1116,12 +1119,15 @@ mod pg_tests {
 
         let answer = serde_json::json!({"type": "choice", "choice": "violation",
             "confidence": 0.7, "probabilities": {"compliant": 0.3, "violation": 0.7}});
+        let resolved = serde_json::json!({"type": "noul", "noul": 0.02});
         let upstream = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/v1/systemone"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"model": "jev-1.13.0", "answers": {"refund": answer}}),
-            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"model": "jev-1.13.0",
+                                   "answers": {"refund": answer, "unresolved": resolved}})),
+            )
             .mount(&upstream)
             .await;
         let server = Box::pin(
@@ -1159,6 +1165,9 @@ mod pg_tests {
         let cards = Cards::connect_with(&admin_client).await?;
         let policy = serde_json::json!({"kind": "choice", "question": "refund",
             "outcomes": {"compliant": "passed", "violation": "failed"}});
+        let aggregate = serde_json::json!({"kind": "all", "transforms": [policy,
+            {"kind": "probability", "question": "unresolved",
+             "expected": false, "pass_at": 0.9, "fail_at": 0.1}]});
         let judge = Agent::new("mcp-jev-judge", "1.0.0")
             .prompt(Prompt::jev(
                 "jev-latest",
@@ -1167,7 +1176,9 @@ mod pg_tests {
                     questions: serde_json::from_value(serde_json::json!({"refund": {
                         "type": "choice", "instructions": "Does the reply follow the refund policy?",
                         "criteria": {"compliant": "It follows the policy.",
-                                     "violation": "It breaks the policy."}}}))?,
+                                     "violation": "It breaks the policy."}},
+                        "unresolved": {"type": "noul",
+                                       "instructions": "Does the reply leave the issue unresolved?"}}))?,
                 },
             )?)
             .execution_route(serde_json::json!({"kind": "wyrd_gateway", "deployment": "jev"}))
@@ -1184,8 +1195,19 @@ mod pg_tests {
                 .iter()
                 .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
                 .collect::<Vec<_>>()),
-            Some(vec!["choice", "probability", "score"]),
+            Some(vec!["choice", "probability", "score", "all"]),
             "{union}"
+        );
+        assert_eq!(
+            described["$defs"]["LeafTransform"]["oneOf"]
+                .as_array()
+                .map(|kinds| kinds
+                    .iter()
+                    .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
+                    .collect::<Vec<_>>()),
+            Some(vec!["choice", "probability", "score"]),
+            "an all policy's members are leaves: {:?}",
+            described["$defs"]["LeafTransform"]
         );
         let other_tenant = server.seed_tenant("mcp-jev-other").await?;
         let foreign = server
@@ -1199,15 +1221,26 @@ mod pg_tests {
                     "reply",
                     InputSlot::json(serde_json::json!({"type": "string"})),
                 )])
-                .requirements([Requirement::new(
-                    "refund-policy",
-                    "The reply follows the refund policy.",
-                    Check::agent(judge.clone())
-                        .inputs([("context", "inputs.reply")])
-                        .verdict_transform(serde_json::from_value::<VerdictTransform>(
-                            policy.clone(),
-                        )?),
-                )]);
+                .requirements([
+                    Requirement::new(
+                        "refund-policy",
+                        "The reply follows the refund policy.",
+                        Check::agent(judge.clone())
+                            .inputs([("context", "inputs.reply")])
+                            .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                                policy.clone(),
+                            )?),
+                    ),
+                    Requirement::new(
+                        "resolved-policy",
+                        "The reply follows the refund policy and resolves the issue.",
+                        Check::agent(judge.clone())
+                            .inputs([("context", "inputs.reply")])
+                            .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                                aggregate.clone(),
+                            )?),
+                    ),
+                ]);
             let declared = cards
                 .declare(&Service::new("mcp-jev-desk", version).components([
                     Component::new("mcp-jev-judge", judge.clone()).verified_by([verifier]),
@@ -1246,6 +1279,12 @@ mod pg_tests {
             assert_eq!(
                 text(&executed, "/outcome/requirements/0/reason")?,
                 reason,
+                "{capture}"
+            );
+            let combined = "Selected questions: 'refund' failed, 'unresolved' passed; all of them must pass, so the check failed.";
+            assert_eq!(
+                text(&executed, "/outcome/requirements/1/reason")?,
+                combined,
                 "{capture}"
             );
             let execution_id = text(&executed, "/execution_id")?.to_owned();
@@ -1303,6 +1342,40 @@ mod pg_tests {
                 serde_json::json!({"kind": "wyrd_gateway", "deployment": "jev"}),
                 "{retained}"
             );
+            let kept = &read["outcome"]["requirements"][1];
+            assert_eq!(
+                (&kept["id"], &kept["outcome"], &kept["reason"]),
+                (
+                    &JsonValue::from("resolved-policy"),
+                    &JsonValue::from("failed"),
+                    &JsonValue::from(combined)
+                ),
+                "{capture}: {kept}"
+            );
+            assert_eq!(kept["check"]["verdict_transform"], aggregate, "{kept}");
+            if capture == "full" {
+                assert_eq!(
+                    kept["actual"],
+                    serde_json::json!({
+                        "answers": {"refund": answer, "unresolved": resolved},
+                        "verdicts": {
+                            "refund": {"outcome": "failed", "reason": reason},
+                            "unresolved": {"outcome": "passed",
+                                "reason": "Question 'unresolved' answered true with probability 0.02; the expected answer false has probability 0.98, at least pass_at 0.9."},
+                        },
+                    }),
+                    "{kept}"
+                );
+            } else {
+                assert!(
+                    kept["actual"]
+                        .as_str()
+                        .is_some_and(|digest| digest.len() == 64
+                            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                    "the hashed breakdown is retained only as a digest: {kept}"
+                );
+            }
+            assert_eq!(kept["provenance"], retained["provenance"], "{kept}");
             caller.cancel().await?;
 
             let foreign_client = connect(&server, &foreign).await?;

@@ -1721,12 +1721,14 @@ mod pg_tests {
 
     /// A code-check Verifier whose check declares a numeric `score` as its
     /// custom Verdict data and returns a score its schema refuses for `BAD`.
-    const SCORED: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: mcp-scored\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: scored\n      statement: The answer is scored\n      check:\n        kind: code\n        entrypoint: check\n        inputs: {answer: inputs.answer}\n        response_format:\n          kind: verdict\n          data:\n            type: object\n            properties: {score: {type: number}}\n            required: [score]\n            additionalProperties: false\n        source:\n          inline: |\n            def check(answer):\n                score = \"high\" if answer == \"BAD\" else 0.5\n                return {\"outcome\": \"failed\", \"reason\": \"scored\", \"citations\": [{\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"\"}}], \"data\": {\"score\": score}}\n";
+    /// It cites the whole answer, its root, and a pointer the answer lacks.
+    const SCORED: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: mcp-scored\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: scored\n      statement: The answer is scored\n      check:\n        kind: code\n        entrypoint: check\n        inputs: {answer: inputs.answer}\n        response_format:\n          kind: verdict\n          data:\n            type: object\n            properties: {score: {type: number}}\n            required: [score]\n            additionalProperties: false\n        source:\n          inline: |\n            def check(answer):\n                score = \"high\" if answer == \"BAD\" else 0.5\n                return {\"outcome\": \"failed\", \"reason\": \"scored\", \"citations\": [{\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"\"}}, {\"slot\": \"answer\"}, {\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"/missing\"}}], \"data\": {\"score\": score}}\n";
 
     /// Custom Verdict data round-trips through every MCP result path: the
     /// direct `verification.execute` result, a queued execution read through
     /// `verification.get_execution`, and the retained outcome read through
-    /// `bifrost.query`. Data the declared schema refuses leaves the
+    /// `bifrost.query`, with its accepted whole-source and precise citations
+    /// and its rejected one. Data the declared schema refuses leaves the
     /// requirement inconclusive with no data and no echoed payload; a caller
     /// that may run Verifiers but not query Bifrost cannot read the retained
     /// outcome, and another tenant cannot read the execution.
@@ -1754,6 +1756,19 @@ mod pg_tests {
             .await?;
         let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
         let fixture = register_fixture(&cards).await?;
+        // The root pointer and the whole answer are accepted; `/missing` is not in the answer.
+        let cited = || {
+            serde_json::json!([
+                { "slot": "answer", "locator": { "json_pointer": "" } },
+                { "slot": "answer" },
+            ])
+        };
+        let rejected = || {
+            serde_json::json!([{
+                "citation": { "slot": "answer", "locator": { "json_pointer": "/missing" } },
+                "reason": "slot answer has no location {\"json_pointer\":\"/missing\"}",
+            }])
+        };
         let root = std::env::temp_dir().join(format!("wyrd-mcp-scored-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("scored.yaml"), SCORED)?;
@@ -1790,6 +1805,8 @@ mod pg_tests {
             serde_json::json!({ "score": 0.5 }),
             "{judged}"
         );
+        assert_eq!(requirement["citations"], cited(), "{judged}");
+        assert_eq!(requirement["rejected_citations"], rejected(), "{judged}");
         let refused = structured(
             agent_client
                 .call_tool(call(EXECUTE, request("BAD")?)?)
@@ -1815,6 +1832,9 @@ mod pg_tests {
             serde_json::json!({ "score": 0.5 }),
             "{state}"
         );
+        let settled = &state["result"]["outcome"]["requirements"][0];
+        assert_eq!(settled["citations"], cited(), "{state}");
+        assert_eq!(settled["rejected_citations"], rejected(), "{state}");
         server.flush_bifrost().await?;
         let retained = rows(
             &agent_client,

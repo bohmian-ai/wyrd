@@ -2614,6 +2614,27 @@ mod tests {
         assert!(validator.is_valid(&response), "{response}");
     }
 
+    /// A result recorded before rejected citations existed still reads: its
+    /// precise citation is kept, it has no rejections, and it is written back
+    /// unchanged rather than claiming its citations were checked again.
+    ///
+    /// # Panics
+    /// Panics when the historical result fails to decode or round-trip.
+    #[test]
+    fn a_historical_result_reads_without_rejections() {
+        let recorded = json!({
+            "id": "grounded",
+            "statement": "The answer is grounded",
+            "outcome": "passed",
+            "reason": "cited",
+            "citations": [{"slot": "answer", "locator": {"lines": {"start": 1, "end": 2}}}],
+        });
+        let result: RequirementResult = serde_json::from_value(recorded.clone()).expect("decodes");
+        assert_eq!(result.citations.len(), 1);
+        assert!(result.rejected_citations.is_empty());
+        assert_eq!(serde_json::to_value(&result).expect("encodes"), recorded);
+    }
+
     /// A delayed idempotency conflict is reported with the existing stable
     /// code on the execution status.
     ///

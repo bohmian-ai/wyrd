@@ -301,6 +301,21 @@ do not manufacture historical TDD evidence for the already committed smoke.
    Use the existing SDK/server/MCP journey and UI test owners, with WyrdTestServer
    and repository Postgres for connected surfaces, not DTO snapshots alone.
 
+   **Evidence.** The SDKs read results over HTTP:
+   - **Python** (PY): `test_invalid_optional_citation_keeps_the_judgment`, `test_required_citation_needs_one_accepted_reference` and `test_invalid_judge_verdicts_are_inconclusive` (`-k "verifier_building_blocks or verify_in_real_time"` over both files: 67 passed).
+   - **Rust**: `verifier_building_blocks::invalid_judge_verdicts_are_inconclusive` reads the rejected citation from both the result and `deployment.details`. `code_check_fails_with_citations_and_is_inconclusive_otherwise` covers a code check. Run through the SDK integration runner, `cargo nextest run --locked -p wyrd-sdk-rust --test integration -E 'test(/verify_in_real_time|verifier_building_blocks|authoring/)'`, under `with-test-postgres.sh`: all passed.
+   - **TypeScript**: "a citation the answer lacks is rejected without changing the judgment" and the code-check case. `pnpm exec vitest run tests/integration/verifier-building-blocks.test.ts tests/integration/verify-in-real-time.test.ts` under `with-test-postgres.sh` after `ts:build:testing`: 60 passed. Unit: "a transform refuses required citations before any request" (23 passed).
+
+   MCP:
+   - `custom_verdict_data_round_trips`'s code check cites the whole answer, its root pointer and `/missing`. The test asserts accepted and rejected citations on `verification.execute` and on the settled `verification.get_execution`. The existing retained-row, scope and cross-tenant refusals stay in the test.
+   - Command: `cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=verification::pg_tests::custom_verdict_data_round_trips)'` under `with-test-postgres.sh`: 1 passed. No RED: the result type already carried the field from scenario 3, so this is projection proof.
+
+   UI: `VerificationExecution.svelte` renders a whole-source citation as "whole source" and lists "Rejected references" with each reason. The `policy-followed` fixture in `ui-fixtures.ts` gains one of each, and `ui-library.test.ts` asserts both lists by accessible name. RED: `svelte-check` refused `locator(cite.locator)` for `Locator | null | undefined`. That was a type error, not a runtime failure, so TDD is VIOLATED for this entry. GREEN: `mise run ui:check`, 81 passed, svelte-check clean.
+
+   Historical results: `wyrd-spec` `verification::execution::tests::a_historical_result_reads_without_rejections` decodes an old precise-citation result with no rejection field and re-encodes it unchanged (1 passed). Missing-required-citation errors read back through Python's required case (`invalid citation:` reason).
+
+   Behavioral status: PASS.
+
 6. **Search/read and select actual evidence — REQ-019–020.** Through a public
    SDK, real server/gateway and scripted tool-capable provider, mount an original
    text/Markdown/JSON source in a judge workspace. The provider lists files,

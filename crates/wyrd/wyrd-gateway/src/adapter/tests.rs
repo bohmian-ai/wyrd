@@ -4694,6 +4694,53 @@ async fn decisions_forward_natively_and_account_google_usage() {
     );
 }
 
+/// Compact Decisions text as it arrives at ingress and an already-decoded
+/// body pass the same borrowed validation: both forms of a valid body
+/// prepare natively, the compact one borrowed with its text kept rather
+/// than materialized, and both forms of each invalid body name the same
+/// field.
+///
+/// # Panics
+///
+/// Panics when the two forms diverge or a valid body is copied.
+#[test]
+fn decisions_compact_and_decoded_bodies_validate_alike() {
+    let gemini = decisions_deployment();
+    let mut tools = decisions_body();
+    tools["tools"] = json!([]);
+    let mut bound = decisions_body();
+    bound["questions"]["billing"] =
+        json!({"type": "choice", "instructions": "x", "criteria": {"only": "one"}});
+    for (body, field) in [
+        (decisions_body(), None),
+        (tools, Some("body")),
+        (bound, Some("questions.billing.criteria")),
+    ] {
+        let arrived = request(&body);
+        assert!(arrived.text().is_some(), "compact object text is kept");
+        let decoded = RequestJson::from(body.clone());
+        for form in [&arrived, &decoded] {
+            let prepared = super::prepare(
+                IngressDialect::GeminiDecisions,
+                GatewayOperation::Decisions,
+                false,
+                form,
+                &gemini,
+                model_of(&gemini),
+                None,
+            );
+            match (prepared, field) {
+                (Ok(Prepared::Native(native)), None) => assert!(
+                    std::ptr::eq(native.body, std::ptr::from_ref(form)),
+                    "preparation borrows the caller's body"
+                ),
+                (Err(error), Some(field)) => assert_eq!(error.field, field, "{error}"),
+                (other, _) => panic!("{field:?}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Decisions bodies with unknown members, Google-undocumented forms, broken
 /// bounds, or streaming are refused by preparation; a Decisions body never
 /// reaches another adapter, and another dialect never reaches Decisions.

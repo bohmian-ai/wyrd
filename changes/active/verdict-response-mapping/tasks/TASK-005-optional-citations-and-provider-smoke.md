@@ -149,6 +149,16 @@ do not manufacture historical TDD evidence for the already committed smoke.
    RED. Own this connected proof in the existing Python verification integration
    tests; focused engine tests can supplement it, not replace it.
 
+   **Evidence.** Python integration runner, referred to below as PY: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -m integration tests/integration/test_verifier_building_blocks.py -k <selector>"` (after `mise run py:setup`).
+   Assertions: `test_invalid_optional_citation_keeps_the_judgment` in
+   `sdks/wyrd-sdk-python/tests/integration/test_verifier_building_blocks.py`. The
+   `CITING JUDGE` branch of the shared mock (`tests/integration/conftest.py`) answers
+   `ready` with `LINE_TWO`. RED (`-k invalid_optional_citation`): `AssertionError: {'id':
+   'ready', 'outcome': 'inconclusive', 'reason': 'invalid citation: slot answer has no
+   location {"lines":{"start":2,"end":2}}', ...}`. GREEN: `2 passed` with
+   `-k "invalid_optional_citation or required_citation_needs"`. Engine
+   supplement: scenario 3. Behavioral status: PASS.
+
 2. **The author requires a valid reference — REQ-016–017.** Through public SDK
    constructors, declare citations_required=True and use the same response from
    scenario 1: observe an inconclusive check error with no accepted reference.
@@ -158,6 +168,23 @@ do not manufacture historical TDD evidence for the already committed smoke.
    upstream IO; absent/false retains their existing citation-free behavior.
    Missing authoring/projection support or acceptance of zero valid references
    supplies RED. Use existing SDK authoring/server integration owners.
+
+   **Evidence.** Assertions: `test_required_citation_needs_one_accepted_reference`
+   (PY). It covers ready/empty/whole/precise/mixed/failing/unsure under `True`, and
+   failed/empty under the default. RED (`-k required_citation_needs`): `TypeError:
+   Check() got an unexpected keyword argument 'citations_required'`. GREEN: shared
+   with scenario 1. The transform refusal before IO is tested in
+   `test_a_transform_refuses_required_citations_before_any_request` in
+   `sdks/wyrd-sdk-python/tests/unit/cards/test_verdict_transform_authoring.py`
+   (`uv run python -m pytest tests/unit/cards/test_verdict_transform_authoring.py -k
+   required_citations`: 1 passed). The absent/false cases are in the same test. The
+   rule itself is `validate.rs`'s `citations_required` invalidity. TDD:
+   VIOLATED for the transform refusal (rule written before its test) and for the
+   wyrd-spec field/schema (written with `whole_source_citation_omits_its_locator`).
+   Authoring is projected in `wyrd-client` `fields!(Check)`, Python
+   `definitions.rs` and the `.pyi` (`CheckFields`, `Check.citations_required`), TS
+   native `Check` and `definitions.ts` `citationsRequired`, plus regenerated
+   `card-types.ts`. Behavioral status: PASS.
 
 3. **Classify references without losing a usable judgment — REQ-017.** Return
    mixed valid and invalid precise references and an unreachable source through
@@ -199,6 +226,46 @@ do not manufacture historical TDD evidence for the already committed smoke.
    this validator. Do not assert semantic rejection as location validation or
    add a fact-checking model/quoted-text contract under this task.
 
+   **Evidence.** Engine (`cargo nextest run --locked -p vala-verify --lib -E
+   'test(=blocks::engine::tests::citations_are_classified_without_losing_the_judgment)'`).
+   It covers mixed/unreachable/whole/code/optional/required (none, mixed, empty),
+   failed and inconclusive authored outcomes, and retryable after a known-invalid
+   reference plus busy. It also asserts that whole-source references are never
+   located. RED: `left: {"mixed": Inconclusive, "optional-agent": Inconclusive,
+   "required-mixed": Inconclusive, ...}` vs expected Passed/Passed/Failed
+   (first-invalid abort). GREEN: 1 passed. The whole `cargo nextest run --locked
+   -p vala-verify` run passed 123/123 after updating the two tests that pinned
+   the superseded abort: `hosted_check_verdicts_are_kept_as_authored` and
+   `blocks_agent::check_agent_verdicts_are_kept_and_citations_validated`, which
+   also proves a `null` locator from the model is accepted whole-source. Format
+   matrix at the real reader, with hosted runner HOSTED: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E '<filter>'"`, filter
+   `test(=pg_hosted_files::citations_must_locate_pinned_evidence)`, 1 passed:
+   - Real fixtures: sample.pdf (pages, regions, and the 32 raw UTF-8 lines, with
+     line 33 rejected), pptx, docx and xlsx.
+   - Inline multi-line text, markdown, html, csv, and uploaded sample.csv/sample.json
+     (raw-line vs pointer).
+   - Inline JSON: scalar, multiline, object (`~1` escape vs `~2`/unescaped),
+     array, null and empty values.
+   - png/jpeg/gif/webp, doc/xls/ppt, a real zip and tar.gz.
+   - Unpinned slots.
+
+   Each slot's rejected and accepted cases alternate in one call. PR source:
+   `test(=pg_github_delivery::a_resumed_check_cites_the_pull_request_it_pinned)`
+   passed (forged pointer and unreachable slot rejected with passed judgment;
+   whole-source PR accepted). Artifacts: `test(/pg_hosted_artifacts::(artifact_evidence_and_code_reach_every_consumer|evidence_metadata_is_resolved_once)/)`
+   passed, a nonexistent line rejected beside the accepted one. Limitations:
+   - Image, legacy-Office and tar.gz bodies are magic-byte bodies, not decoded
+     images or real OLE/tar files. The repository has no such fixtures, and the
+     reader only sniffs them; precise non-page locations have no units there.
+   - Deferred inputs, fixed attachments and group JSON share the engine's
+     reachability path, which the engine test proves; they have no per-format
+     reader. `fixed_attachments_mount_selected_files_as_pinned_slots` remains
+     green.
+   - Trace/samples were unchanged (no new support); their existing refusals stay
+     green in the vala-verify run.
+
+   Behavioral status: PASS.
+
 4. **The actual response schema and authoring snapshot agree — REQ-016,018.**
    Inspect native mock requests from direct-Verdict checks. For tool-free checks, optional whole-source
    and precise references are admitted, the false uncited-pass description is
@@ -209,6 +276,19 @@ do not manufacture historical TDD evidence for the already committed smoke.
    Malformed output, provider refusal and invalid declared data retain their
    existing handling. Old schema/mandatory locator behavior supplies RED;
    unchanged safety rules use existing proof rather than new test matrices.
+
+   **Evidence.** Assertions: `test_citing_judge_is_asked_for_optional_whole_or_precise_references`
+   (PY, `-k citing_judge_is_asked`: 1 passed). It shows the outgoing request's
+   `Citation.required == ["slot","locator"]` and that the locator `anyOf` admits
+   null. The slots stay narrowed to `["answer"]`, there is no `minItems`, and no
+   "uncited" description appears. Optional and required checks send the same
+   schema, so requiredness is engine-only and the narrowing edit key needs no
+   policy component. Engine enforcement despite a nonempty raw array is scenario
+   3's `required-none`. Concurrent source-set isolation and data/malformed/refusal
+   handling are unchanged existing proof: `restrict_slots_admits_only_reachable_slots`
+   and `plain_verdict_schema_is_portable` (wyrd-spec, updated for the nullable
+   locator), and the vala-verify run. TDD: VIOLATED. The schema change preceded
+   this connected test, so no RED was observed here. Behavioral status: PASS.
 
 5. **The recorded result means the same on every shipped surface — REQ-018.**
    Public Rust/Python/TypeScript SDK journeys declare/execute and read permitted

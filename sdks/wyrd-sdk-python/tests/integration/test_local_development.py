@@ -51,8 +51,8 @@ from wyrd.observe import Run
 from wyrd.state import WyrdState
 from wyrd.testing import UnmigratedDatabase, WyrdTestServer, cli
 
-from .gateway.support import Upstream
-from .support import Receiver, declare, hydrated, pull
+from ..upstream import Receiver, Upstream, upstream
+from .support import declare, hydrated, pull
 
 pytestmark = pytest.mark.integration
 
@@ -73,20 +73,16 @@ class Worked:
 
 def local_server(access_ttl_seconds: int | None = None) -> Iterator[WyrdTestServer]:
     """A server that verifies in real time and routes the Gateway to a local upstream answering ``hi``."""
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
-    upstream.RequestHandlerClass = type("LocalUpstream", (Upstream,), {"upstream": recorded})
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    try:
-        with WyrdTestServer(
+    with (
+        upstream() as recorded,
+        WyrdTestServer(
             mutate_env=False,
             verification_runtime=True,
             provider_base_url=recorded.url,
             access_ttl_seconds=access_ttl_seconds,
-        ) as server:
-            yield server
-    finally:
-        upstream.shutdown()
+        ) as server,
+    ):
+        yield server
 
 
 def work(client: WyrdClient, bundle_home: Path) -> Worked:

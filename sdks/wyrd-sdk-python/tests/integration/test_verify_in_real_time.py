@@ -29,6 +29,7 @@ from wyrd.operators import OperatorConnections
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
+from ..upstream import Receiver
 from .conftest import registered_assistant, serving
 from .support import (
     BASELINE_TIMEOUT_SECONDS,
@@ -36,7 +37,6 @@ from .support import (
     LIVE_REVIEW,
     UNBADGED,
     Count,
-    Receiver,
     Retained,
     ancestry,
     binding_ids,

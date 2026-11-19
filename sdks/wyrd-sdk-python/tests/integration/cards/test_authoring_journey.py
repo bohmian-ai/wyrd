@@ -58,8 +58,9 @@ from wyrd.verify import (
     Verifier,
 )
 
+from ...upstream import Receiver
 from ..conftest import serving
-from ..support import FIXTURES, Receiver, details
+from ..support import FIXTURES, details
 from ..test_local_development import configure_gateway
 
 pytestmark = pytest.mark.integration

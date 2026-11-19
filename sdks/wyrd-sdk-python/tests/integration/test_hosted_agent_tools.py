@@ -22,11 +22,11 @@ from wyrd.client import WyrdClient
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
+from ..upstream import Receiver
 from .support import (
     ASSESSMENT,
     FIXTURES,
     REPORT,
-    Receiver,
     client_of,
     declare,
     pull,

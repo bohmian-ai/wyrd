@@ -19,10 +19,10 @@ if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
     from wyrd.observe import Run
 
+from ..upstream import Receiver
 from .gateway.support import PROVIDER_KEY, calls, deploy
 from .support import (
     FIXTURES,
-    Receiver,
     ancestry,
     client_of,
     declare,

@@ -15,10 +15,9 @@ import pytest
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
-from ..support import Receiver, client_of
+from ...upstream import IMAGE_BYTES, IMAGE_DIGEST, Receiver
+from ..support import client_of
 from .support import (
-    IMAGE_BYTES,
-    IMAGE_DIGEST,
     PROVIDER_KEY,
     access_token,
     assert_upstream_credentials,

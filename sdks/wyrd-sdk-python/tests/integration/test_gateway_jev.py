@@ -45,7 +45,8 @@ from wyrd.verify import (
     Verifier,
 )
 
-from .support import Delivery, Receiver, client_of
+from ..upstream import Delivery, Receiver
+from .support import client_of
 
 pytestmark = pytest.mark.integration
 

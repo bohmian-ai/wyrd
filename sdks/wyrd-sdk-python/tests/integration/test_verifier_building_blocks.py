@@ -56,10 +56,10 @@ from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer, cli
 
 from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
+from ..upstream import Receiver
 from .conftest import OVER
 from .support import (
     FIXTURES,
-    Receiver,
     client_of,
     declare,
     details,

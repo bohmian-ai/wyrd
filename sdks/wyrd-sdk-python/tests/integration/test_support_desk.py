@@ -39,8 +39,8 @@ from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
 from ..agent_readiness.observe import Observer
-from .gateway.support import OPENAI_COMPLETION
-from .support import FIXTURES, Delivery, Receiver
+from ..upstream import OPENAI_COMPLETION, Delivery, Receiver
+from .support import FIXTURES
 from .test_local_development import configure_gateway
 
 pytestmark = pytest.mark.integration

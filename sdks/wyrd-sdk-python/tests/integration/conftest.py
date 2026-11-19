@@ -26,7 +26,8 @@ from wyrd.operators import OperatorConnections
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
-from .gateway.support import PROVIDER_KEY, Upstream
+from ..upstream import Delivery, Receiver, upstream
+from .gateway.support import PROVIDER_KEY
 from .support import (
     ASSESSMENT,
     BASELINE_TIMEOUT_SECONDS,
@@ -38,9 +39,7 @@ from .support import (
     ON_CALL_TOKEN,
     REPORT,
     UNBADGED_BASE64,
-    Delivery,
     QueryRow,
-    Receiver,
     Watch,
     binding_ids,
     client_of,
@@ -1020,14 +1019,7 @@ def gateway_server(wyrd_server: WyrdTestServer) -> Iterator[tuple[WyrdTestServer
     The server leaves the session endpoints in the environment untouched, so
     every call to it passes an explicit client.
     """
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
-    upstream.RequestHandlerClass = type("RecordingUpstream", (Upstream,), {"upstream": recorded})
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    try:
-        with pytest.MonkeyPatch.context() as env:
-            env.setenv("WYRD_TEST_GATEWAY_PROVIDER_KEY", PROVIDER_KEY)
-            with WyrdTestServer(provider_base_url=recorded.url, mutate_env=False) as server:
-                yield server, recorded
-    finally:
-        upstream.shutdown()
+    with upstream() as recorded, pytest.MonkeyPatch.context() as env:
+        env.setenv("WYRD_TEST_GATEWAY_PROVIDER_KEY", PROVIDER_KEY)
+        with WyrdTestServer(provider_base_url=recorded.url, mutate_env=False) as server:
+            yield server, recorded

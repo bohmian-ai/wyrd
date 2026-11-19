@@ -18,7 +18,8 @@ from google.genai import types as genai_types
 from wyrd.gateway_admin import Gateway
 from wyrd.testing import WyrdTestServer
 
-from ..support import Receiver, client_of
+from ...upstream import Receiver
+from ..support import client_of
 from .support import (
     PROVIDER_KEY,
     access_token,

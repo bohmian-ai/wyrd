@@ -23,7 +23,8 @@ from wyrd.bifrost import Bifrost, SpanRecord
 from wyrd.client import WyrdClient
 from wyrd.testing import WyrdTestServer
 
-from ...support import Receiver, ancestry, client_of
+from ....upstream import Receiver
+from ...support import ancestry, client_of
 from ...test_local_development import configure_gateway
 from .app import MODEL, PROMPT, TOOL_RESULT
 

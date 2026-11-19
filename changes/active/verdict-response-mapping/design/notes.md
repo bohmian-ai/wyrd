@@ -7,7 +7,7 @@ The maintainer reopened this packet on 2026-11-19 to design connected live
 verification proof across OpenAI, Anthropic, Gemini generation, Jev and Gemini
 Decisions. See [live verification smoke](live-verification-smoke.md) for the
 finalized supplemental design and research. The maintainer agreed and requested
-TASK-004; specification revision 4 records that test-only agreement and the
+TASK-004; specification revision 5 records that test-only agreement and the
 shared canonical Choice-label policy. The
 original production contract and completed task evidence remain unchanged.
 
@@ -246,7 +246,7 @@ local validation. Ordinary module layout/helper choices remain implementation-ow
 
 The original design, including typed question objects, supplied specification
 revision 1 and TASK-001–003. The finalized live-smoke supplement now supplies
-approved revision 4 and TASK-004; see its handoff for the additional test-only
+approved revision 5 and TASK-004; see its handoff for the additional test-only
 work. Production agreement in the original supplements remains intact.
 
 Use [the eight finalized observable journeys](user-journeys.md) as the connected

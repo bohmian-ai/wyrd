@@ -1,6 +1,6 @@
 # Native decision verdict implementation tasks
 
-Contract: [SPEC-verdict-response-mapping revision 4](../spec.md). The maintainer
+Contract: [SPEC-verdict-response-mapping revision 5](../spec.md). The maintainer
 approved the original contract on 2026-11-18 and the test-only TASK-004 supplement
 on 2026-11-19; earlier task requirements remain unchanged. Planning does not
 execute tasks. The [finalized design](../design/notes.md)
@@ -13,7 +13,7 @@ and its supplements explain the selected approach.
 | [TASK-001 — Jev verdict checks](TASK-001-jev-verdict-checks.md) | Author, validate, execute and inspect a Jev check using typed questions and any leaf policy across the three SDKs and existing agent-facing surfaces. | Existing native Jev transport, gateway deployment, authoring graph and result recording. |
 | [TASK-002 — Multiple questions](TASK-002-multiple-question-verdicts.md) | Ask multiple questions once and inspect one explained aggregate verdict. | TASK-001's typed authoring, leaf conversion, graph validation and captured result path. |
 | [TASK-003 — Gemini Decisions](TASK-003-gemini-decisions.md) | Use that same workflow through native Google Decisions, including its gateway operation and native media input. | TASK-001's provider-response facade and TASK-002's aggregation and SDK policies. |
-| [TASK-004 — Provider verification smoke](TASK-004-provider-verification-smoke.md) | One five-requirement Verifier passes through native HTTP mocks and explicit live providers, including a real Gemini Decisions image. | TASK-003's complete native Google/media workflow and the existing typed authoring, transforms and canonical verdicts. |
+| [TASK-004 — Provider verification smoke](TASK-004-provider-verification-smoke.md) | One visible developer example declares five Agents, one Verifier and one Service, then verifies once against mocks or explicit live providers, including a real image. | TASK-003's complete native Google/media workflow and the existing typed authoring, transforms and canonical verdicts. |
 
 Each task includes its required SDK projections, validation, capture, generated
 contracts, documentation and connected tests. The split follows independently

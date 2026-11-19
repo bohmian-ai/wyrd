@@ -21,7 +21,8 @@ any process can rebuild from its ID and wait on::
 Window samples return ``Recorded``: the Verifier's schedule judges them later.
 
 ``ChoiceTransform``, ``ProbabilityTransform``, ``ScoreTransform``,
-``AllTransform``, and their ``VerdictTransform`` union are Pydantic models, imported on first use, so
+``AllTransform``, the ``LeafTransform`` union of its members, and the ``VerdictTransform``
+union are Pydantic models, imported on first use, so
 this module loads without the ``pydantic`` extra.
 """
 
@@ -85,6 +86,7 @@ __all__ = [
     "Experiment",
     "File",
     "InputSlot",
+    "LeafTransform",
     "Mcp",
     "Model",
     "Operator",
@@ -107,6 +109,7 @@ _TRANSFORMS = frozenset(
     {
         "AllTransform",
         "ChoiceTransform",
+        "LeafTransform",
         "ProbabilityTransform",
         "ScoreTransform",
         "VerdictTransform",

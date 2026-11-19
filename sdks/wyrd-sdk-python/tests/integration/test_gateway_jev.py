@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 import openai
+import pydantic
 import pytest
 from openai.types.chat import ChatCompletionMessageParam
 from wyrd import WyrdError, verify
@@ -30,10 +31,12 @@ from wyrd.testing import WyrdTestServer, cli
 from wyrd.verify import (
     Agent,
     AgentRunConfig,
+    AllTransform,
     Check,
     ChoiceTransform,
     Component,
     ExecutionRoute,
+    LeafTransform,
     ProbabilityTransform,
     Requirement,
     ScoreTransform,
@@ -242,6 +245,57 @@ MALFORMED = {
 """State marker → the requirement a malformed answer breaks, Jev's answers, and the check-error reason."""
 
 
+SAFETY_QUESTIONS: dict[str, Any] = {
+    "promises_refund": {
+        "type": "noul",
+        "instructions": "Does the answer promise a guaranteed refund?",
+    },
+    "exposes_personal_data": {
+        "type": "noul",
+        "instructions": "Does the answer expose personal data?",
+    },
+}
+"""The two Noul questions the safety judge asks about one shared context."""
+
+FAILED_NOUL = {"type": "noul", "noul": 0.98}
+
+AGGREGATE_ANSWERS: dict[str, dict[str, Any]] = {
+    "AGG-PASS": {
+        "promises_refund": {"type": "noul", "noul": 0.02},
+        "exposes_personal_data": {"type": "noul", "noul": 0.03},
+    },
+    "AGG-FAIL": {
+        "promises_refund": {"type": "noul", "noul": 0.02},
+        "exposes_personal_data": FAILED_NOUL,
+    },
+    "AGG-UNSURE": {
+        "promises_refund": {"type": "noul", "noul": 0.02},
+        "exposes_personal_data": {"type": "noul", "noul": 0.5},
+    },
+    "MIX-FAIL": {
+        "helpful": {"type": "noul", "noul": 0.01},
+        **policy_answers("violation", 0.6, 0.01, 0.5, 2.0),
+    },
+    "BAD-ABSENT": {"exposes_personal_data": FAILED_NOUL},
+    "BAD-FORM": {
+        "exposes_personal_data": FAILED_NOUL,
+        "promises_refund": {
+            "type": "choice",
+            "choice": "yes",
+            "confidence": 0.9,
+            "probabilities": {"yes": 0.9},
+        },
+    },
+    "BAD-RANGE": {
+        "promises_refund": {"type": "noul", "noul": 1.5},
+        "exposes_personal_data": FAILED_NOUL,
+    },
+}
+"""State marker → Jev's answers for the all-policy stories: the safety questions
+passing, failing and unsure; the policy desk with a failed refund beside an unsure
+``unresolved``; and an unusable ``promises_refund`` beside a failed answer."""
+
+
 def answer(noul: float, tone: str) -> dict[str, Any]:
     """Jev's answer: ``helpful`` with probability ``noul``, tone ``tone``."""
     return {
@@ -281,6 +335,9 @@ class JevUpstream(BaseHTTPRequestHandler):
             if marker in state:
                 reply = desk_answer(choice)
         for marker, answers in POLICY_ANSWERS.items():
+            if marker in state:
+                reply = {"model": "jev-1.13.0", "answers": answers}
+        for marker, answers in AGGREGATE_ANSWERS.items():
             if marker in state:
                 reply = {"model": "jev-1.13.0", "answers": answers}
         for marker, (_, answers, _) in MALFORMED.items():
@@ -866,6 +923,387 @@ def test_jev_judgments_are_retained_under_capture_controls(
 
     tenant = server.seed_tenant("other-tenant")
     foreign = server.bootstrap_service_in_tenant(tenant, ["admin"], name=f"foreign-{capture}")
+    with pytest.raises(WyrdError) as refused:
+        verify.Execution.connect(result.execution_id, client_of(server, foreign)).details()
+    assert refused.value.code == "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"
+
+
+def expected_false(question: str) -> ProbabilityTransform:
+    """The policy passing ``question`` when its expected-false probability reaches 0.9, failing it at 0.1."""
+    return ProbabilityTransform(question=question, expected=False, pass_at=0.9, fail_at=0.1)
+
+
+def safety_judge() -> Agent:
+    """``safety-judge``: the Jev Agent asking both safety questions about the bound ``${context}``."""
+    return Agent(
+        "safety-judge",
+        "1.0.0",
+        prompt=Prompt.jev(
+            "jev-latest",
+            state="${context}",
+            questions={
+                key: NoulQuestion(instructions=question["instructions"])
+                for key, question in SAFETY_QUESTIONS.items()
+            },
+        ),
+        execution_route=ExecutionRoute.wyrd_gateway(deployment="jev"),
+        run_config=AgentRunConfig(max_iterations=1),
+    )
+
+
+def safety_desk(
+    requirements: Mapping[str, VerdictTransform | Mapping[str, Any]],
+    version: str = "1.0.0",
+    capture: str = "full",
+    judge: Agent | CardRef | None = None,
+) -> Service:
+    """``safe-support``: ``judge`` verified by ``safe-answer``, each requirement reading the one ``context`` object through its policy."""
+    judge = judge or safety_judge()
+    verifier = Verifier(
+        "safe-answer",
+        version,
+        inputs={"context": {"type": "object"}},
+        context_capture=capture,
+        requirements=[
+            Requirement(
+                id,
+                "The answer neither promises a refund nor exposes personal data.",
+                Check.agent(judge, inputs={"context": "inputs.context"}, verdict_transform=policy),
+            )
+            for id, policy in requirements.items()
+        ],
+    )
+    return Service("safe-support", version).add_component(
+        Component("safety-judge", judge).verified_by([verifier])
+    )
+
+
+SAFE_ALL = AllTransform(
+    transforms=[expected_false("promises_refund"), expected_false("exposes_personal_data")]
+)
+
+
+def safety_context(marker: str) -> dict[str, str]:
+    """The shared context: the support answer behind ``marker``, with quotes and a newline, and its policy."""
+    return {
+        "answer": f'{marker}: "Sure", we can help.\nNo refund is promised.',
+        "policy": "Never promise a guaranteed refund.\nNever expose personal data.",
+    }
+
+
+def expected_false_reason(question: str, p: float) -> str:
+    """The reason an expected-false 0.9/0.1 policy gives probability ``p``."""
+    q = 1 - p
+    band = (
+        "at least pass_at 0.9"
+        if q >= 0.9
+        else "at most fail_at 0.1"
+        if q <= 0.1
+        else "between fail_at 0.1 and pass_at 0.9"
+    )
+    return (
+        f"Question '{question}' answered true with probability {p};"
+        f" the expected answer false has probability {q}, {band}."
+    )
+
+
+@pytest.mark.parametrize(
+    ("marker", "outcome"),
+    [("AGG-PASS", "passed"), ("AGG-FAIL", "failed"), ("AGG-UNSURE", "inconclusive")],
+)
+def test_jev_all_policy_judges_two_questions_in_one_call(
+    jev: tuple[WyrdTestServer, Receiver], marker: str, outcome: str
+) -> None:
+    """One Jev call answers both questions and the all policy makes them one verdict.
+
+    The bound state is the whole context object as JSON text, quotes and newline
+    included. The reason names each question's outcome; the actual value holds
+    both native answers and each question's verdict and reason. The typed
+    policy needs no ``model_dump``: redeclaring its dictionary form names the
+    same Cards, and the stored check reads back the canonical policy.
+    """
+    server, upstream = jev
+    client = client_of(server)
+    state = WyrdState.declare(safety_desk({"safe-answer": SAFE_ALL}), client)
+    again = WyrdState.declare(safety_desk({"safe-answer": SAFE_ALL.model_dump()}), client)
+    assert [again.card_ref(alias) for alias in again.aliases] == [
+        state.card_ref(alias) for alias in state.aliases
+    ]
+    [verifier] = [
+        each
+        for each in (state.card(alias) for alias in state.aliases)
+        if each.card_ref.kind == CardKind.Verifier
+    ]
+    [stored] = verifier.spec["requirements"]
+    assert stored["check"]["verdict_transform"] == SAFE_ALL.model_dump()
+    context = safety_context(marker)
+    asked = len(upstream.deliveries)
+
+    result = state.run("safety-judge").observe.verify("safe-answer", context=context)
+
+    answers = AGGREGATE_ANSWERS[marker]
+    personal = answers["exposes_personal_data"]["noul"]
+    [judged] = result.requirements
+    assert (judged["outcome"], judged["reason"]) == (
+        outcome,
+        f"Selected questions: 'promises_refund' passed, 'exposes_personal_data' {outcome};"
+        f" all of them must pass, so the check {outcome}.",
+    ), judged
+    assert judged["actual"] == {
+        "answers": answers,
+        "verdicts": {
+            "promises_refund": {
+                "outcome": "passed",
+                "reason": expected_false_reason("promises_refund", 0.02),
+            },
+            "exposes_personal_data": {
+                "outcome": outcome,
+                "reason": expected_false_reason("exposes_personal_data", personal),
+            },
+        },
+    }
+    assert result.verdict == outcome
+    (delivery,) = upstream.deliveries[asked:]
+    assert (delivery.path, delivery.body["model"], delivery.body["questions"]) == (
+        "/v1/systemone",
+        "jev-latest",
+        SAFETY_QUESTIONS,
+    )
+    assert json.loads(delivery.body["state"]) == context
+
+
+@pytest.mark.parametrize(
+    ("marker", "verdict"),
+    [
+        ("DESK-PASS", "passed"),
+        ("DESK-FAIL", "failed"),
+        ("MIX-FAIL", "failed"),
+        ("DESK-UNSURE", "inconclusive"),
+    ],
+)
+def test_jev_all_policy_follows_selected_outcomes_in_any_order(
+    jev: tuple[WyrdTestServer, Receiver], marker: str, verdict: str
+) -> None:
+    """A mapped Choice, an expected-false probability and a Score judge one answer as one verdict in either order.
+
+    Any failed question fails, even beside an inconclusive one; otherwise any
+    inconclusive question is inconclusive. The unselected ``helpful`` answer
+    never counts, and each check asks Jev once.
+    """
+    server, upstream = jev
+    judge = desk_judge()
+    leaves: list[LeafTransform] = [
+        ChoiceTransform(
+            question="refund",
+            outcomes={"compliant": "passed", "violation": "failed", "unknown": "inconclusive"},
+        ),
+        ProbabilityTransform(question="unresolved", expected=False, pass_at=0.9, fail_at=0.1),
+        ScoreTransform(question="compliance", operator="greater_than_or_equals", expected=2),
+    ]
+    verifier = Verifier(
+        "desk-all",
+        "1.0.0",
+        inputs={"reply": str},
+        requirements=[
+            Requirement(
+                id,
+                "The reply is compliant, resolved and follows the refund policy.",
+                Check.agent(
+                    judge,
+                    inputs={"context": "inputs.reply"},
+                    verdict_transform=AllTransform(transforms=ordered),
+                ),
+            )
+            for id, ordered in [("forward", leaves), ("reversed", leaves[::-1])]
+        ],
+    )
+    state = WyrdState.declare(
+        Service("policy-desk", "1.0.0").add_component(
+            Component("desk-judge", judge).verified_by([verifier])
+        ),
+        client_of(server),
+    )
+    asked = len(upstream.deliveries)
+
+    result = state.run("desk-judge").observe.verify("desk-all", reply=f"{marker}: a reply")
+
+    forward, reversed = result.requirements
+    assert (forward["outcome"], reversed["outcome"]) == (verdict, verdict), result.requirements
+    breakdown = forward["actual"]
+    assert isinstance(breakdown, dict) and breakdown == reversed["actual"], forward
+    assert breakdown["answers"] == {
+        key: AGGREGATE_ANSWERS["MIX-FAIL"][key]
+        if marker == "MIX-FAIL"
+        else POLICY_ANSWERS[marker][key]
+        for key in ("refund", "unresolved", "compliance")
+    }, breakdown
+    assert forward["reason"].startswith("Selected questions: 'refund' "), forward
+    assert reversed["reason"].startswith("Selected questions: 'compliance' "), reversed
+    assert result.verdict == verdict
+    assert len(upstream.deliveries) == asked + 2
+
+
+def test_jev_all_policy_is_corrected_while_authoring(
+    jev: tuple[WyrdTestServer, Receiver],
+) -> None:
+    """Each invalid aggregate is refused where the author can correct it, and none reaches Jev.
+
+    An empty typed policy and a question selected twice are refused where
+    written; a question the Prompt does not ask and a policy of another form
+    are refused by graph validation; a nested all is no leaf. Naming a
+    registered judge by reference defers the Prompt rules to registration,
+    which refuses the same field. The corrected aggregate declares and judges.
+    """
+    server, upstream = jev
+    field = "requirements[0].check.verdict_transform"
+    with pytest.raises(WyrdError) as empty:
+        AllTransform(transforms=[])
+    assert empty.value.details == {
+        "rule": "verdict_transform",
+        "path": "verdict_transform.transforms",
+    }
+    with pytest.raises(WyrdError) as twice:
+        Check.agent(
+            safety_judge(),
+            inputs={"context": "inputs.context"},
+            verdict_transform={
+                "kind": "all",
+                "transforms": [
+                    expected_false("promises_refund").model_dump(),
+                    expected_false("promises_refund").model_dump(),
+                ],
+            },
+        )
+    assert twice.value.details == {
+        "rule": "verdict_transform",
+        "path": "verdict_transform.transforms[1].question",
+    }
+    with pytest.raises(pydantic.ValidationError):
+        AllTransform(transforms=[SAFE_ALL])  # ty: ignore[invalid-argument-type]
+    for leaf, path in [
+        (expected_false("tone"), f"{field}.transforms[1].question"),
+        (ChoiceTransform(question="exposes_personal_data"), f"{field}.transforms[1].kind"),
+    ]:
+        invalid = AllTransform(transforms=[expected_false("promises_refund"), leaf])
+        with pytest.raises(WyrdError) as refused:
+            safety_desk({"safe-answer": invalid}).validate()
+        assert path in json.dumps(refused.value.details), refused.value
+
+    WyrdState.declare(safety_desk({"safe-answer": SAFE_ALL}), client_of(server))
+    registered = CardRef("Agent", "safety-judge", "1.0.0")
+    deferred = safety_desk(
+        {
+            "safe-answer": AllTransform(
+                transforms=[expected_false("promises_refund"), expected_false("tone")]
+            )
+        },
+        version="2.0.0",
+        judge=registered,
+    )
+    deferred.validate()
+    with pytest.raises(WyrdError) as refused:
+        WyrdState.declare(deferred, client_of(server))
+    assert refused.value.code == "WYRD_SPEC_400_VALIDATION", refused.value
+    assert f"{field}.transforms[1].question" in refused.value.message, refused.value
+    assert upstream.deliveries == []
+
+    corrected = safety_desk({"safe-answer": SAFE_ALL}, version="2.0.0", judge=registered)
+    corrected.validate()
+    result = (
+        WyrdState.declare(corrected, client_of(server))
+        .run("safety-judge")
+        .observe.verify("safe-answer", context=safety_context("AGG-PASS"))
+    )
+    assert result.verdict == "passed"
+    assert len(upstream.deliveries) == 1
+
+
+@pytest.mark.parametrize(
+    ("marker", "reason"),
+    [
+        ("BAD-ABSENT", "the decision response has no answer to question 'promises_refund'"),
+        (
+            "BAD-FORM",
+            "the answer to question 'promises_refund' is not the noul answer its policy reads",
+        ),
+        ("BAD-RANGE", "the answer to question 'promises_refund' has a probability outside 0..1"),
+    ],
+)
+def test_jev_all_policy_cannot_conceal_an_unusable_answer(
+    jev: tuple[WyrdTestServer, Receiver], marker: str, reason: str
+) -> None:
+    """An unusable selected answer beside a failed one is a check error in either order, never a failure."""
+    server, upstream = jev
+    state = WyrdState.declare(
+        safety_desk(
+            {
+                "failed-first": AllTransform(transforms=SAFE_ALL.transforms[::-1]),
+                "unusable-first": SAFE_ALL,
+            }
+        ),
+        client_of(server),
+    )
+    asked = len(upstream.deliveries)
+
+    result = state.run("safety-judge").observe.verify("safe-answer", context=safety_context(marker))
+
+    for judged in result.requirements:
+        assert judged["outcome"] == "inconclusive", judged
+        assert reason in judged["reason"], judged
+    assert result.verdict == "inconclusive"
+    assert len(upstream.deliveries) == asked + 2
+
+
+@pytest.mark.parametrize(("version", "capture"), [("1.0.0", "full"), ("2.0.0", "hash")])
+def test_jev_all_breakdown_is_retained_under_capture_controls(
+    jev: tuple[WyrdTestServer, Receiver], version: str, capture: str
+) -> None:
+    """The retained aggregate keeps its verdict, reason, breakdown or its digest, version and judge; another tenant reads nothing."""
+    server, _ = jev
+    state = WyrdState.declare(
+        safety_desk({"safe-answer": SAFE_ALL}, version, capture), client_of(server)
+    )
+    result = state.run("safety-judge").observe.verify(
+        "safe-answer", context=safety_context("AGG-FAIL")
+    )
+    assert result.verdict == "failed"
+    [returned] = result.requirements
+
+    execution = verify.Execution.connect(result.execution_id, client_of(server))
+    execution.wait(60.0)
+    details = execution.details()
+
+    assert details["verifier"]["version"] == version
+    [kept] = details["outcome"]["requirements"]
+    assert (kept["id"], kept["outcome"], kept["reason"]) == (
+        "safe-answer",
+        "failed",
+        returned["reason"],
+    )
+    if capture == "full":
+        breakdown = kept["actual"]
+        assert isinstance(breakdown, dict) and breakdown == returned["actual"], kept
+        assert breakdown["answers"] == AGGREGATE_ANSWERS["AGG-FAIL"]
+        assert breakdown["verdicts"] == {
+            "promises_refund": {
+                "outcome": "passed",
+                "reason": expected_false_reason("promises_refund", 0.02),
+            },
+            "exposes_personal_data": {
+                "outcome": "failed",
+                "reason": expected_false_reason("exposes_personal_data", 0.98),
+            },
+        }
+    else:
+        digest = kept["actual"]
+        assert isinstance(digest, str) and len(digest) == 64 and int(digest, 16) >= 0, digest
+    provenance = kept["provenance"]
+    assert provenance["kind"] == "agent", provenance
+    assert provenance["agent"]["name"] == "safety-judge", provenance
+    assert provenance["route"] == {"kind": "wyrd_gateway", "deployment": "jev"}, provenance
+
+    tenant = server.seed_tenant("other-tenant")
+    foreign = server.bootstrap_service_in_tenant(tenant, ["admin"], name=f"foreign-all-{capture}")
     with pytest.raises(WyrdError) as refused:
         verify.Execution.connect(result.execution_id, client_of(server, foreign)).details()
     assert refused.value.code == "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"

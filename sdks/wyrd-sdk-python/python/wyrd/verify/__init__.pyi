@@ -57,6 +57,7 @@ from ..prompt import Prompt, ResponseFormat
 from ._transforms import (
     AllTransform,
     ChoiceTransform,
+    LeafTransform,
     ProbabilityTransform,
     ScoreTransform,
     VerdictTransform,
@@ -4072,6 +4073,7 @@ __all__ = [
     "Experiment",
     "File",
     "InputSlot",
+    "LeafTransform",
     "Mcp",
     "Model",
     "Operator",

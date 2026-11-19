@@ -2541,6 +2541,7 @@ export namespace verify {
   export type ProbabilityTransform = definitions.ProbabilityTransform;
   export type ScoreTransform = definitions.ScoreTransform;
   export type AllTransform = definitions.AllTransform;
+  export type LeafTransform = definitions.LeafTransform;
 
   /** How a {@link File} declares its format and display name. */
   export interface FileOptions {

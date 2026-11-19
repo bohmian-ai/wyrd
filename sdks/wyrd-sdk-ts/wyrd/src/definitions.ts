@@ -2417,6 +2417,8 @@ export type ProbabilityTransform = Wire.VerdictTransformProbability;
 export type ScoreTransform = Wire.VerdictTransformScore;
 /** Several questions of one answer judged together: any failed fails, else any inconclusive is inconclusive. */
 export type AllTransform = Wire.VerdictTransformAll;
+/** A policy judging one selected question: a member of an {@link AllTransform}. */
+export type LeafTransform = Wire.LeafTransform;
 
 /** The options every {@link Prompt} factory takes, by the native builder's names. */
 export type PromptOptions = {

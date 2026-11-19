@@ -5,7 +5,10 @@ validated, naming the field, and the corrected definition validates.
 Nothing here reaches a server; validation is the shared Rust validation.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from wyrd import WyrdError
@@ -21,6 +24,9 @@ from wyrd.verify import (
     Service,
     Verifier,
 )
+
+if TYPE_CHECKING:
+    from wyrd.verify import VerdictTransform
 
 QUESTIONS: dict[str, Any] = {
     "refund": {
@@ -49,7 +55,7 @@ def judge(prompt: Prompt | None = None) -> Agent:
     )
 
 
-def check(transform: dict[str, Any], agent: Agent | None = None) -> Check:
+def check(transform: VerdictTransform | Mapping[str, Any], agent: Agent | None = None) -> Check:
     return Check.agent(
         agent or judge(), inputs={"context": "inputs.reply"}, verdict_transform=transform
     )
@@ -265,7 +271,7 @@ def test_a_typed_all_transform_holds_only_leaf_policies() -> None:
     inner = AllTransform(transforms=[ProbabilityTransform(**probability("helpful"))])
 
     with pytest.raises(ValidationError):
-        AllTransform(transforms=[inner])  # type: ignore[list-item]
+        AllTransform(transforms=[inner])  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize(
@@ -324,7 +330,7 @@ def test_a_corrected_typed_all_transform_validates_after_its_refusal() -> None:
             ChoiceTransform(question="refund"),
         ]
     )
-    policy = verifier(check(aggregate))  # type: ignore[arg-type]
+    policy = verifier(check(aggregate))
     with pytest.raises(WyrdError) as refused:
         desk(policy).validate()
     assert f"{CHECK}.transforms[1].outcomes" in refusal(refused)
@@ -332,7 +338,7 @@ def test_a_corrected_typed_all_transform_validates_after_its_refusal() -> None:
     aggregate.transforms[1] = ChoiceTransform(
         question="refund", outcomes={"compliant": "passed", "violation": "failed"}
     )
-    policy.requirements([Requirement("judged", "The reply is judged.", check(aggregate))])  # type: ignore[arg-type]
+    policy.requirements([Requirement("judged", "The reply is judged.", check(aggregate))])
     desk(policy).validate()
 
 

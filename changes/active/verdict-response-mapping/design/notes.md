@@ -9,7 +9,11 @@ Decisions. See [live verification smoke](live-verification-smoke.md) for the
 finalized supplemental design and research. The maintainer agreed and requested
 TASK-004; specification revision 5 records that test-only agreement and the
 shared canonical Choice-label policy. The
-original production contract and completed task evidence remain unchanged.
+native-provider contract and completed task evidence remain unchanged. The
+maintainer subsequently approved the citation extension; revision 6 and TASK-005
+record that work and the remaining smoke proof. The maintainer then approved
+the workspace implementation; revision 7 extends the same TASK-005 with evidence
+views, original-source provenance and server-issued reference selection.
 
 ## Problem
 
@@ -238,16 +242,74 @@ The citation rules around 1750-1763 permit empty citations.
 
 ## Open questions
 
-No unresolved material decisions. Typed question objects and all eight observable
-journeys are agreed, including J6 authoring-time detection and correction through
-local validation. Ordinary module layout/helper choices remain implementation-owned.
+No unresolved material decision remains. The maintainer approved the complete
+citation proposal and requested planning; the original typed-question/provider
+decisions remain agreed.
+
+### Citation failure: problem under discussion
+
+Status: finalized. The maintainer approved the full optional/required citation
+proposal on 2026-11-19 with “aligned and approved”, requesting a new task and
+TASK-004 carryover. Earlier schema-menu and prompt-injection proposals remain
+rejected. Specification revision 6 records the changed citation contract.
+
+The maintainer subsequently requested negative-reference tests across supported
+inputs and research grounded in agent best practices for an evidence tool.
+TASK-005's classification scenario now makes that coverage explicit.
+[Evidence-tool research](evidence-tool-research.md) compares current filesystem
+tools/original-source readers with primary provider guidance. The maintainer approved the subsequent
+[concrete workspace design](workspace-evidence-implementation.md) and requested
+revision of TASK-005; revision 7 now carries it without reopening the accepted
+citation policy. The maintainer subsequently rejected
+exact-quote matching and candidate-page guessing: search/read must return
+server-owned evidence references for the judge to select, rather than ask it
+to invent source positions. Framework research now grounds that workflow in
+Wyrd's existing fs.list/search/read/extract tools; separate evidence.search/read
+tools are superseded. The evidence-specific gap is attaching reliable original-
+source references, including through extraction. See the supplement for
+Meilisearch, Claude/Deep Agents and Mind2Web 2 comparisons.
+
+See [citation behavior research](citation-behavior.md) for the complete input
+coverage, current flow, representation mismatch, provider schema limitations,
+and the revised recommendation. It establishes that citation-free passes are
+already supported, while stale Rust field documentation in both checkouts still
+claims otherwise and feeds the generated response schema. That contradiction is
+confirmed; its responsibility for the reported live replies remains unproven.
+The maintainer rejected correcting that description as the sole fix and asked
+for both problems to be addressed. The supplement now proposes `citations_required=False` by default, whole-source
+references with optional precise locators, and explicit rejection information
+that does not invalidate an otherwise valid optional-citation judgment. The
+maintainer suggested the boolean spelling and approved the full behavior. The
+earlier source/located modes are superseded.
+
+Reported live behavior: the caller supplies `answer="ready"`; a judging model
+returns a judgment with a citation to line 2 or JSON pointer `/`. Those locations
+do not exist in that evidence. Wyrd rejects the supplied citation and records an
+inconclusive check error, so this requirement cannot supply the expected pass.
+The reported provider responses have not been independently rerun in this design.
+
+For the caller, a simple judgment cannot finish successfully because its model
+attached an unusable evidence reference. For Wyrd, accepting that reference would
+retain a claimed evidence location that cannot be resolved. Existing validation
+prevents that; its rejection alone does not establish a validator defect.
+
+Repository inspection confirms that citation validation resolves locations
+against pinned evidence, and empty citations are permitted. Structured response
+shape alone does not establish that a location exists or supports a judgment.
+These are distinct questions: whether a citation resolves, and whether it proves
+the judgment. This discussion concerns the former.
+
+Per-call location menus, automatic instructions and new correction turns remain
+excluded. TASK-005 consumes the approved citation contract and unfinished smoke
+proof; TASK-004 is superseded rather than expanded silently.
 
 ## Original handoff (fulfilled)
 
 The original design, including typed question objects, supplied specification
 revision 1 and TASK-001–003. The finalized live-smoke supplement now supplies
-approved revision 5 and TASK-004; see its handoff for the additional test-only
-work. Production agreement in the original supplements remains intact.
+approved revision 5 and TASK-004. Revision 6 now adds the finalized citation
+contract and transfers unfinished smoke proof to TASK-005. The native-provider
+agreement in the original supplements remains intact.
 
 Use [the eight finalized observable journeys](user-journeys.md) as the connected
 acceptance scenarios; the maintainer locked J1-J8 on 2026-11-18. They exercise real authoring, request binding, provider invocation,

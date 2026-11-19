@@ -1764,32 +1764,69 @@ returned dictionary key), and never reruns or changes the result.
 
 A citation names an original input slot, a fixed workspace file's
 `attachment_<n>` slot as the `fs.*` tools report it in `sources`, or the
-engine-owned original source of a retained `pull_request` extraction, with a
-typed locator (`page`, `slide`, `lines`, `json_pointer`, or page `region`). The
+engine-owned original source of a retained `pull_request` extraction. Its
+`locator` is optional: absent means the whole original source; a supplied typed
+locator is `page`, `slide`, `lines`, `json_pointer`, or page `region`. The
 PR source identifies the accepted provider repository and pinned comparison/head
 commits; JSON pointers resolve against that execution's retained extraction.
 Its documented source slot is available to check authors without a caller input,
 cannot collide with caller slots, and cannot be supplied or replaced by callers.
 Workspace paths and derived outputs preserve reachability to their original
-sources; `/work` scratch is never a source. Before an Agent check runs, a
-`verdict`-format Prompt's citation slots are narrowed on that invocation's copy
+sources; `/work` scratch is never a source. Before an Agent check returning canonical
+citations runs, a `verdict`-format Prompt's citation slots are narrowed on that
+invocation's copy
 to the bare slots its bound inputs and workspace reach, so the provider request
 and the Agent's validation admit the same slots and a wrong or `inputs.`-prefixed
 slot is repaired; with no reachable source the slots are left open. The Card
 and concurrent invocations are unchanged.
 
 The server validates every supplied citation against reachable pinned evidence.
-Invalid output or a supplied citation that does not validate is an explicit
-check validation error, following the existing check-error path; citations are
-not silently discarded. That path may record an inconclusive error result with
-the validation reason, not an accepted and rewritten authored verdict. Existing
-schema and declared-data validation remain unchanged. A valid Agent or code check verdict is preserved,
-including a pass with no citations. The engine never changes an accepted verdict
-to enforce an implicit citation requirement. An authored requirement may demand
-particular evidence. Requirement aggregation and provider/infrastructure error
-handling remain as defined above. A clean PR review may cite the reviewed PR
-source even when it has no findings or inline source anchors. Retained source
-custody, access, and recovery remain with their existing owners.
+Accepted references appear in `RequirementResult.citations`; structurally valid
+references with an invalid source or location appear separately in host-derived
+`rejected_citations`, each with its original `citation` and bounded `reason`,
+under the existing sensitive-result capture and access rules. Omit that list
+when empty. A whole-source reference needs no location extraction. Never
+silently discard a rejected reference or downgrade its invalid locator to a
+whole-source reference. A reference establishes source/location existence, not
+semantic support for a judgment.
+
+Direct-Verdict Agent checks declare `citations_required: bool`, default false.
+With false, an otherwise valid authored judgment is preserved with any accepted
+and rejected references, including when none is accepted. With true, at least
+one accepted citation is required for every judgment: zero accepted references
+is an explicit check validation error on the existing inconclusive error path;
+one or more preserves the judgment, with any additional rejected references
+still exposed. True does not mean all supplied references are valid. Code
+checks use the optional-citation policy without an additional requiredness
+setting. Native verdict transforms retain their empty-citation behavior;
+true with such a transform is refused at declaration.
+
+Malformed output and invalid declared data retain existing error behavior.
+Temporary inability to validate evidence retains existing retryable, busy or
+infrastructure handling; it is not a rejected reference. Existing per-invocation
+slot narrowing and structured-output correction remain, with no citation-specific
+prompt injection or retry. Whole-source and optional located references share
+the canonical Verdict contract. Historical precise citations remain readable;
+missing rejection metadata does not imply historical revalidation. An authored
+requirement may demand particular evidence. Requirement aggregation, source
+custody, access, recovery and asynchronous recording remain with their existing
+owners. These rules do not add precise locators for archives or traces, change
+image-region geometry checks, or add Agent input capabilities.
+
+A direct named-Verdict Agent check with a workspace and declared fs.search or
+fs.read uses an invocation-specific reference-selection response schema instead:
+model-facing citation items are `{reference: string}` for references returned
+by its evidence-view tool calls. Resolve these IDs to canonical Citation values
+while the attempt's ToolSession is alive, before existing engine validation,
+citations_required and aggregation. Unknown, foreign or expired IDs are invalid
+model output on the existing check-error path even when citations are optional;
+they are not structurally valid canonical references to classify as rejected.
+Preserve custom data and the stored Card; do not add correction turns or retries.
+Reference state is bounded, attempt-local and expires at teardown. Existing
+interrupted/retry behavior gets fresh state, with no independently resumable
+registry. Recorded results contain canonical original-source citations, never
+these temporary IDs. Tool-free/code checks, native verdict transforms and general
+Agent action output contracts retain their existing forms.
 
 Verifiers judge one of two evidence modes, fixed at declaration; mixing them
 is refused.
@@ -2335,6 +2372,26 @@ permission (for `bifrost.query`, read on every table it touches). Neither
 grant implies the other, and neither is inferred from `verifier:run` or the
 Agent declaration. Calls run under the execution's accepted authority; each
 decision is audited non-blocking.
+
+fs.search and fs.read additionally accept `view: file | evidence`, default
+file. The file behavior above remains unchanged. Evidence view matches/reads
+canonical source-unit text with bounded results, server-issued references and
+original-source metadata. fs.list indicates view availability. fs.extract keeps
+its locked JSON output and registers an evidence view for that output path from
+the canonical extractor units: PDF pages, PPTX slides and canonical JSON pointers
+are not physical lines of the extracted JSON. Unsupported/unavailable views and
+truncation/continuation are explicit; no match does not assert exhaustive access.
+
+Views retain original provenance and are tied to exact content; mutation through
+fs.write or code.run cannot issue new references from a stale derived view.
+Existing issued references still name their pinned original source. Known source
+lineage without exact reverse mapping permits only whole-source references;
+ordinary scratch has no original-evidence authority. A selected value's view
+cannot reveal unmounted content. Apply the same source/tool permissions, capture,
+resource and deadline budgets. Reuse the workspace, extractor and original
+location validator; no extra search-agent loop, index service, OCR, archive-member
+locator or input capability is implied. Reads/extraction stay lazy under the
+existing admitted resources; new storage waits require separate approval.
 
 Inside an Agent's `code.run`, and nowhere else, Python may
 `await call_tool(name, arguments)`: `name` is a declared dotted built-in

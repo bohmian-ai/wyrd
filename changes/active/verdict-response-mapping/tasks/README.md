@@ -1,8 +1,12 @@
-# Native decision verdict implementation tasks
+# Native decision and citation verification tasks
 
-Contract: [SPEC-verdict-response-mapping revision 5](../spec.md). The maintainer
+Contract: [SPEC-verdict-response-mapping revision 7](../spec.md). The maintainer
 approved the original contract on 2026-11-18 and the test-only TASK-004 supplement
-on 2026-11-19; earlier task requirements remain unchanged. Planning does not
+on 2026-11-19, then approved the full citation proposal and new TASK-005 with
+TASK-004 carryover. Earlier native-provider work remains delivered; the revised
+citation policy is explicit in REQ-016–018. The maintainer additionally approved
+the workspace-evidence implementation in REQ-019–020 and requested the same
+TASK-005 be revised. Planning does not
 execute tasks. The [finalized design](../design/notes.md)
 and its supplements explain the selected approach.
 
@@ -13,7 +17,8 @@ and its supplements explain the selected approach.
 | [TASK-001 — Jev verdict checks](TASK-001-jev-verdict-checks.md) | Author, validate, execute and inspect a Jev check using typed questions and any leaf policy across the three SDKs and existing agent-facing surfaces. | Existing native Jev transport, gateway deployment, authoring graph and result recording. |
 | [TASK-002 — Multiple questions](TASK-002-multiple-question-verdicts.md) | Ask multiple questions once and inspect one explained aggregate verdict. | TASK-001's typed authoring, leaf conversion, graph validation and captured result path. |
 | [TASK-003 — Gemini Decisions](TASK-003-gemini-decisions.md) | Use that same workflow through native Google Decisions, including its gateway operation and native media input. | TASK-001's provider-response facade and TASK-002's aggregation and SDK policies. |
-| [TASK-004 — Provider verification smoke](TASK-004-provider-verification-smoke.md) | One visible developer example declares five Agents, one Verifier and one Service, then verifies once against mocks or explicit live providers, including a real image. | TASK-003's complete native Google/media workflow and the existing typed authoring, transforms and canonical verdicts. |
+| [TASK-004 — Provider verification smoke](TASK-004-provider-verification-smoke.md) | Superseded; preserves the approved example shape and implemented baseline. All unfinished work belongs to TASK-005. | Existing smoke implementation; no completion claim. |
+| [TASK-005 — Citations, workspace evidence and provider smoke](TASK-005-optional-citations-and-provider-smoke.md) | Preserve a usable judgment when optional references are invalid, expose rejections, enforce explicit requiredness, search/read original evidence through existing workspace tools and issued references, and finish the same example against mocks and live providers. | TASK-003's complete provider path and TASK-004's committed smoke/mock/fixture implementation; no dependency on TASK-004 being complete. |
 
 Each task includes its required SDK projections, validation, capture, generated
 contracts, documentation and connected tests. The split follows independently
@@ -72,8 +77,9 @@ functional verdict journeys nor aggregate benchmarks substitute for that source
 and contract evidence.
 
 Every implementation review returning PASS on a hot-path change must include
-the sanctioned-wait inventory required by the specification. L1 benchmark runs
-are not required (spec revision 2). This applies to task reviews as relevant
-and the integrated candidate; planning itself runs neither benchmarks nor
-runtime tests. No new waits, migrations or dependencies
-are authorized. No performance claim follows from native mock responses.
+the sanctioned-wait inventory. Earlier task reviews used revision 2 without an
+unconditional L1 obligation; that history does not waive the current maintainer
+rule for TASK-005's new runtime work. TASK-005 requires a full clean
+`bench:l1:verification` VALID comparison, as recorded in revision 6. Planning
+runs neither benchmarks nor runtime tests. No new waits, migrations or
+dependencies are authorized. Native mocks make no performance claim.

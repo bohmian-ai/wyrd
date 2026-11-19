@@ -1,6 +1,6 @@
 ---
 id: SPEC-verdict-response-mapping
-revision: 5
+revision: 7
 status: approved
 ---
 
@@ -18,6 +18,11 @@ questions, then attach a declarative `verdict_transform` to an Agent check.
 Wyrd will invoke the provider once, apply that policy to its native answers,
 and return the ordinary verification verdict with inspectable evidence.
 Gemini Decisions onboarding is included in this change.
+
+The approved citation supplement also makes evidence references optional by
+default, records rejected references separately from accepted evidence, and
+lets authors require a valid citation explicitly. The same readable five-provider
+example supplies the remaining mock/live proof after that change.
 
 For example, after configuring a Jev gateway deployment, an author can build:
 
@@ -261,8 +266,9 @@ PyO3 transform-model family is added. SDK exports/stubs, schema/codegen,
 HTTP/MCP owners, deployment capability contracts, examples and documentation
 project the same native formats and check policy through their existing paths.
 
-**REQ-014 — Preserve existing workflows.** Direct-Verdict Agent checks retain
-their outcomes, citations, declared data and errors. Existing Jev native gateway
+**REQ-014 — Preserve existing workflows.** Except for the explicitly approved
+citation and workspace-evidence behavior in REQ-016–020, direct-Verdict Agent checks retain their
+outcomes, citations, declared data and errors. Existing Jev native gateway
 calls and Google generation continue to work. Question helpers also build
 ordinary Agent action Prompts without requiring a verdict policy; this change
 does not promise a different action-output representation. Existing tenant/read
@@ -293,7 +299,9 @@ ordinary result assertions stay visible in the test; fixture code owns only
 infrastructure. Reuse and narrowly extend the existing provider mock, preserving
 its other callers. Do not duplicate provider handlers or build another fixture
 framework. One valid local photo supplies the image; do not substitute a drawing.
-Production contracts and asynchronous recording remain unchanged.
+The smoke itself does not redefine production behavior. REQ-016–018 supplies
+the approved citation changes used by its direct-Verdict checks; asynchronous
+recording remains unchanged.
 
 The maintainer rejected the previous implementation and task expansion and
 requested a complete rewrite containing the actual expected code. The revised
@@ -302,6 +310,148 @@ Native-payload assertion matrices and additional credential-test matrices are
 removed from this supplement; prior TASK-001–003 contract/policy proof remains.
 This retains the approved constructor-authoring choice for this story, not a
 general exception to the checked-in-YAML test convention.
+
+### Optional evidence references and required citations
+
+The maintainer approved the complete [citation proposal](design/citation-behavior.md)
+on 2026-11-19 and requested a new task carrying TASK-004's unfinished work.
+Correcting stale schema descriptions alone does not establish a logic fix:
+the same passed response citing nonexistent line 2 of `answer="ready"` must
+now preserve passed when citations are optional, with its invalid reference
+explicitly recorded as rejected.
+
+**REQ-016 — Declare whether a judgment needs a citation.** Direct-Verdict
+Agent checks expose `citations_required: bool`, default false, through Rust,
+Python and TypeScript authoring, declaration and read-back. False permits
+an empty citation list. True requires at least one accepted citation on any
+returned judgment, not only passed judgments. No source/located modes are
+introduced. A native verdict transform with true is refused at declaration
+because it cannot supply citations; absent/false preserves its existing
+citation-free conversion. Code checks keep the canonical Verdict contract and
+the optional-citation acceptance policy without a new requiredness option.
+
+**REQ-017 — Preserve the judgment and distinguish rejected references.**
+`Citation.locator` is optional: absent means the whole original source. An
+accepted citation must name a source reachable by this check, and a supplied
+precise locator must resolve under the existing evidence-format rules. The
+engine classifies structurally valid supplied citations individually: accepted
+references appear in `RequirementResult.citations`; rejected references and
+bounded validation reasons appear in a host-derived `rejected_citations` list,
+omitted when empty. Each rejection contains the original `citation` and its
+`reason`, under existing sensitive-result capture/access rules. The model does
+not author this result field. Invalid precise references are never downgraded
+to whole-source references or silently discarded.
+
+With false, preserve the otherwise valid authored judgment even when all
+supplied citations are rejected. With true and zero accepted citations, use
+the explicit check-validation error path to inconclusive; with one or more
+accepted citations, preserve the judgment and separately expose any rejected
+references. Thus true means at least one accepted reference, not that every
+reference is valid. Requirement aggregation remains unchanged. Temporary
+inability to read evidence remains its existing retryable/busy/infrastructure
+behavior; do not misclassify it as an invalid reference or manufacture a pass.
+Malformed JSON, invalid Verdict structure, provider refusal and invalid or
+oversized declared data retain existing output-error handling.
+
+Whole-source references use existing admitted source identities, including
+accepted deferred inputs, attachments and retained PR sources where reachable;
+they do not require location extraction. Precise citations retain the existing
+format-specific semantics and limitations. This adds no trace/samples Agent
+input support, archive-member addressing or image-geometry validation, and does
+not certify that referenced content logically supports the judgment.
+
+**REQ-018 — Carry one truthful citation contract through execution and reads.**
+Correct the stale Rust documentation that feeds generated Verdict schemas:
+uncited passes are not unconditionally inconclusive. For checks using canonical citations, the actual outgoing schema admits
+whole-source references and optional precise locators in both requiredness
+settings. REQ-020 defines the model-facing reference-selection form for
+workspace-enabled named-Verdict checks. Existing per-call slot narrowing, declared-data schemas and isolation
+between concurrent invocations are preserved. Schema constraints may reject an
+empty raw list when true, but the engine must still enforce the accepted-citation
+count; a nonempty list of rejected references cannot satisfy it. Existing
+structured-output correction remains unchanged; add no prompt injections,
+location-enumeration framework, citation-specific correction turn or retry loop.
+
+The changed contracts, boolean, accepted/rejected references and optional
+locations project through the three SDKs, HTTP/MCP, existing persisted execution
+outcomes and UI inspection. Inspection labels an absent locator as whole input
+and rejected references separately from accepted evidence. Historical precise
+citations remain readable; absence of rejection metadata means it was not
+recorded, not that old results were revalidated. Reuse the existing execution
+capture/recording path; do not add a result table, second result envelope,
+migration, storage system or synchronous result/audit wait. The new list extends the existing requirement result as host-derived metadata;
+it does not introduce another result envelope or change native-answer capture
+under REQ-012.
+
+### Workspace search with original-source evidence
+
+The maintainer approved the [concrete workspace implementation design](design/workspace-evidence-implementation.md)
+on 2026-11-19 with “I agree. revise the task”. Extend TASK-005 rather than create
+another task or add a second search surface. Existing fs tools and the Agent
+loop own discovery, search, reads and query refinement.
+
+**REQ-019 — Search/read original evidence through the existing workspace.**
+fs.search and fs.read accept optional `view: file | evidence`, default file.
+File view preserves existing behavior. Evidence view searches/reads canonical
+source units with actual text, server-issued reference IDs and original-source
+metadata, using existing query/regex, case, path/glob, output-limit and
+continuation behavior as applicable. fs.list indicates evidence-view availability.
+fs.extract preserves its locked JSON output and registers an evidence view for
+its output path using the existing extractor's canonical source units. It does
+not map extraction-JSON lines to original PDF lines. A derived view can issue a
+precise citation only where original-coordinate provenance is known; known
+lineage without a precise mapping yields only a whole-source reference.
+Searchable scratch without original lineage cannot become original evidence.
+An evidence view for a selected value must not reveal unmounted content.
+
+Views remain tied to their exact output content. Writes through fs.write or
+code.run cannot leave a stale view issuing references for changed content;
+ordinary scratch remains readable, while re-extraction establishes new proven
+provenance. Already issued references still point to their original pinned
+source. Distinguish no matches, truncation/continuation, skipped or unsupported
+views, and transient failures; do not imply an exhaustive search when results
+were cut or some evidence could not be searched. Existing unsupported text/
+format limitations stay explicit. This adds no OCR, new input type, archive-
+member locator or image-region geometry validation.
+
+**REQ-020 — Select retrieved references and record canonical citations.**
+For a direct named-Verdict Agent check that has a workspace and declares
+fs.search or fs.read, specialize that invocation's outgoing citation-item schema
+to `{reference: string}`. References are issued only for returned evidence and
+map to canonical Citation values, scoped to the current invocation/attempt.
+The existing Agent loop validates the answer against its exact outgoing schema;
+the executor resolves selected IDs while the reference collection is alive,
+then sends canonical citations through existing engine validation, requiredness
+and aggregation. Custom data, Card immutability and concurrent schema isolation
+remain intact. An invented, foreign or expired ID is invalid model output on
+the existing check-error path, even when citations are optional; do not silently
+drop it or invent a source mapping. This is distinct from REQ-017's handling of
+structurally valid canonical citations with nonexistent locations. Add no new
+correction conversation, retry budget, tool namespace or search-agent loop.
+
+The reference collection lives on the existing ToolSession/Agent attempt and
+is bounded/charged by current resource limits. It expires with the attempt;
+interrupted/retried work follows existing restart behavior with fresh IDs, not
+an independently resumable reference registry. Resolve before session teardown.
+Persist/read canonical source/locator results under existing capture/access
+controls, never ephemeral IDs in place of final citations. Tool-free and code
+checks retain canonical citations; native fixed-decision transforms and general
+Agent step output contracts remain unchanged. The tool descriptors, generated
+contracts and SDK/HTTP/MCP inspection through existing owners project the same
+arguments and canonical final result. Existing source/tool permissions and
+budgets apply; no cross-tenant, arbitrary-path or current-version source access.
+
+Use the existing workspace, extractor, reader and result owners. No new index,
+embedding service, external search engine, pool/runtime, database table or
+synchronous result/audit wait is authorized. File reads/extraction remain lazy
+and use admitted workspace/evidence resources; inventory any added/moved wait
+before claiming hot-path compliance. In addition to deterministic connected
+proof, report retrieval relevance, evidence support and final judgment quality
+separately on held-out labeled tasks with paraphrases and misleading overlap,
+alongside calls/tokens/latency and failures. Use predetermined repeated trials,
+not retry-until-pass; do not infer semantic correctness from source validity or
+adopt a paper's reported accuracy as a Wyrd guarantee. Reuse existing experiment
+and live-provider runners rather than add an evaluation framework.
 
 ## Implementation flow and material constraints
 
@@ -362,7 +512,8 @@ budget. No new benchmark framework or dependency is authorized.
 
 ## Acceptance observations
 
-The eight locked journeys below are the requirement-to-proof mapping. Each uses
+The original eight journeys and approved supplements below are the
+requirement-to-proof mapping. Each uses
 real public authoring, registration, invocation and result handling:
 SDK → WyrdTestServer + repository Postgres → configured gateway → local native
 provider mock → SDK. Only the external provider is mocked; inspect its exact
@@ -380,8 +531,10 @@ arithmetic/validation tests supplement these connected journeys.
 | J5 — Inspect a recorded result | REQ-005, 012, 014 | Read after asynchronous recording becomes visible; verdict, reason, selected answers and aggregate breakdown agree with the exact version/policy and provenance. Full capture is inspectable; configured hashing/redaction conceals raw content. Execution does not wait for recording. |
 | J6 — Correct a mistake while authoring | REQ-002, 005–009, 011, 013 | Invalid typed fields/bounds/empty composition and locally resolvable graph mismatches fail at their specified authoring boundary with field/remediation. Include selected-provider question/criteria limits. Correct, revalidate, declare and execute. Unavailable registered references are checked authoritatively at registration; invalid definitions never invoke upstream. |
 | J7 — Unusable answer or denied call | REQ-004, 009–010, 012, 014 | Return a missing answer, wrong tag, unknown label or invalid numeric value; observe explicit existing check-error behavior even alongside a failed aggregate member. Exercise provider refusals/retry conventions. A denied Google operation never reaches upstream; another tenant cannot inspect captured content. |
-| J8 — Existing workflows | REQ-001–002, 005, 014 | Existing direct-Verdict checks keep outcomes/citations/data/errors. Existing Google generation and Jev gateway journeys still work. Typed questions construct an ordinary Agent action without policy. Reuse existing proof where it already establishes these behaviors. |
+| J8 — Existing workflows | REQ-001–002, 005, 014 | Except for REQ-016–018, existing direct-Verdict checks keep outcomes/citations/data/errors. Existing Google generation and Jev gateway journeys still work. Typed questions construct an ordinary Agent action without policy. Reuse existing proof where it already establishes these behaviors. |
 | J9 — Five-provider example | REQ-015; reuses REQ-001–006, 010, 012, 014 | The same visible Python example declares its Service/Verifier and verifies text plus a real image through native mocks or explicit live providers. All five named requirement outcomes and the final verdict pass; missing live credentials fail setup. |
+| J10 — Optional and required evidence | REQ-016–018 | Return the same otherwise valid judgment with a nonexistent location: optional preserves it and exposes rejection; required without an accepted reference is inconclusive. Exercise empty, whole-source, precise and mixed references, transient evidence failures, the transformed-provider declaration boundary, concurrent schemas, sensitive SDK/HTTP/MCP read-back and inspection; historical precise results remain readable. |
+| J11 — Workspace evidence search | REQ-019–020 | Script search/read/refinement through existing tools, extract documents and select issued references. Observe original source coordinates in canonical results, explicit cuts/unsupported views, write invalidation, attempt/tenant isolation, fresh retry scope and unchanged file-mode/tool-free behavior. Assess semantic support separately on held-out tasks. |
 
 Delivery uses current owner lanes in `mise.toml`/`TESTING.md`, including relevant
 Rust/Python/TypeScript verification and gateway journeys, schema/codegen, and
@@ -390,8 +543,11 @@ names exist. Documentation-only spec authoring does not run runtime checks.
 
 For implementation touching verification/gateway hot paths, review must inventory
 every added/moved PostgreSQL, Scribe, object-storage or Vault wait against the
-sanctioned waits; none is proposed here. L1 benchmark runs are not required for
-this change. Native mocks prove protocol and policy behavior, not real-model
+sanctioned waits; none is proposed here. For the newly approved citation runtime
+work, current maintainer instructions require a full clean
+`mise run bench:l1:verification` with verdict VALID, compared with the newest
+same-experiment/same-host history record. Revision 2 records the earlier task
+review scope and does not waive this requirement for the new work. Native mocks prove protocol and policy behavior, not real-model
 judgment accuracy.
 
 ## Approval and revision history
@@ -418,3 +574,5 @@ to plan; implementation, Git staging and commits remain caller-owned.
 | 3 | 2026-11-19 | approved | Maintainer agreed to the supplemental Python mock/live smoke design and requested TASK-004. Adds REQ-015/J9, including Gemini Decisions image input and strict explicit-live credentials, without changing production behavior or earlier task requirements. |
 | 4 | 2026-11-19 | approved | Maintainer agreed both smoke decision checks use canonical Choice labels and the same ChoiceTransform without an outcomes map. Replaces the supplemental image check's custom labels; production transform support and earlier tasks remain unchanged. |
 | 5 | 2026-11-19 | approved | Maintainer rejected the previous smoke implementation and task expansion and requested a complete task rewrite with actual expected code. Narrows REQ-015/J9 to the readable developer example and its mock/live execution; removes supplemental payload/preflight matrices. Earlier provider requirements remain unchanged. |
+| 6 | 2026-11-19 | approved | Maintainer approved the full optional/required citation proposal with “aligned and approved” and requested one new task carrying unfinished TASK-004 work. Adds REQ-016–018/J10, source-only references, explicit rejected-citation metadata and the boolean acceptance policy; narrows REQ-014 preservation accordingly. Records the current hot-path verification requirement for this new runtime work. |
+| 7 | 2026-11-19 | approved | Maintainer approved the concrete workspace evidence implementation and requested revision of TASK-005. Adds REQ-019–020/J11: evidence views on existing fs tools, extraction provenance, attempt-scoped returned references and canonical result resolution. Retains all citation work, per-input negative proof and TASK-004 carryover. |

@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-verdict-response-mapping
 spec_revision: 5
 requirements: [REQ-015]
@@ -11,8 +11,13 @@ depends_on: [TASK-003]
 # One readable provider verification example
 
 The maintainer approved this rewritten task and its complete expected code on
-2026-11-19 with “i agree to this”. This replaces the rejected task scope;
-implementation has not started.
+2026-11-19. Its implementation subsequently landed in `deb75166d`/`cd52ba588`,
+with Decisions-example refinements in `a8213aa58`/`ba5614ca6`. No completion
+evidence was recorded here. On the maintainer's approval of citation behavior,
+[TASK-005](TASK-005-optional-citations-and-provider-smoke.md) takes over all
+remaining corrections and mock/live proof under spec revision 6. This task is
+superseded, not complete; the retained code below records the approved example
+shape and is not another active implementation assignment.
 
 ## Implement this
 

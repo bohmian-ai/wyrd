@@ -1,0 +1,315 @@
+---
+id: TASK-005
+kind: implementation
+status: proposed
+spec: SPEC-verdict-response-mapping
+spec_revision: 7
+requirements: [REQ-015, REQ-016, REQ-017, REQ-018, REQ-019, REQ-020]
+depends_on: [TASK-003]
+---
+
+# Optional citations, workspace evidence and the provider example
+
+The maintainer approved the full citation proposal and requested this task on
+2026-11-19. It replaces TASK-004's unfinished work. Implement one connected
+outcome: a normal verification keeps its otherwise valid judgment when an
+optional reference is invalid, exposes that rejection, and runs the readable
+five-provider example successfully against mocks and explicitly live providers.
+The maintainer additionally approved the concrete workspace-evidence design and
+requested this task revision: judges search/read their existing workspace and
+select server-issued references that become original-source citations.
+
+## Existing work and carryover
+
+At planning HEAD `ba5614ca6`, the smoke example, shared native mock,
+infrastructure-only client fixture and mock runner already exist. Commits
+`deb75166d` and `cd52ba588` supply that implementation; `a8213aa58` and
+`ba5614ca6` subsequently changed the Decisions questions/mock answer selection.
+TASK-004 has no recorded RED/GREEN or completion evidence. The implementor
+reported invalid live citations; this planning pass has not rerun those calls.
+Existing source is a starting point, not evidence that any unrecorded check
+passed or that a source change superseded the approved example contract.
+
+Carry forward TASK-004's mock/live execution and affected Python/shared-mock
+checks, and any remaining correction needed to satisfy REQ-015. Do not rebuild
+the existing harness. Preserve the visible five Agents, five requirements, one
+Verifier, one Service and one observe.verify call, with the real photo visible
+in that test. Its retained complete example in
+[TASK-004](TASK-004-provider-verification-smoke.md) remains the agreed shape
+reference; reconcile source drift against REQ-015 rather than inventing another
+example. Do not add citation protocol assertions to the readable smoke story.
+
+## Implement at the existing owners
+
+The full behavior is defined once in [spec revision 7](../spec.md#optional-evidence-references-and-required-citations).
+The [finalized citation design](../design/citation-behavior.md#current-proposal)
+explains the selected flow and tradeoff. Do not restore the superseded
+source/located modes, location menus, prompt injections or extra retry loop.
+
+Use `wyrd-spec`'s Agent-check wrapper, canonical Citation and existing requirement
+result for the boolean, optional locator and host-derived rejected references.
+Reuse Vala's Agent binding and engine source validation, the host evidence
+reader and retained PR source, and existing outcome capture/recording. The
+source map supplies reachability; supplied locators use the existing reader;
+typed validation outcomes distinguish invalid references from transient reads;
+the engine applies requiredness and aggregation; ordinary SDK/HTTP/MCP/UI reads
+consume accepted and rejected references. Do not parse error strings or create
+another resolver, response envelope, evidence store or SDK-owned validator.
+
+Also implement the [approved workspace design](../design/workspace-evidence-implementation.md)
+under REQ-019–020. Extend fs.search/read with file/evidence views (file remains
+current behavior), fs.list availability metadata and fs.extract original-unit
+provenance. Reuse matching/filtering/output limits and the canonical extractor;
+do not add evidence.search/read tools, a separate index or search agent. Keep
+views tied to exact derived content and invalidate stale provenance after writes.
+
+Use the existing ToolSession/attempt to hold bounded issued references. For
+workspace-enabled direct named-Verdict checks declaring fs.search/read, specialize
+the actual model-facing citation items to `{reference: string}`. Resolve IDs to
+canonical citations before session teardown and engine requiredness/aggregation.
+Unknown/foreign/expired IDs are invalid model output, not REQ-017 rejected
+canonical citations. Preserve raw/tool-free/code/native-transform behavior and
+final SDK/HTTP/MCP results; do not persist temporary IDs as canonical evidence.
+The approved design fixes public behavior; private metadata/index representations
+and helper names remain implementation-owned. No duplicate extractor or runtime.
+
+### Schema examples for REQ-016–020
+
+This is the workspace-enabled, model-facing Verdict schema without custom data.
+Generated descriptions and equivalent definition/reference layout may differ;
+the field shapes and closed-object behavior must agree with this example.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": ["passed", "failed", "inconclusive"]
+    },
+    "reason": {"type": "string"},
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"reference": {"type": "string"}},
+        "required": ["reference"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["outcome", "reason", "citations"],
+  "additionalProperties": false
+}
+```
+
+The model returns citation items such as `{"reference":"e1"}`; it does not
+return slot/locator objects in this workspace form. The executor resolves e1 to
+the actual canonical citation, such as
+`{"slot":"policy","locator":{"page":3}}`, before result recording/read-back.
+These are separate schema boundaries, not alternatives in the same model
+schema. Tool-free model responses and SDK/HTTP/MCP results use canonical
+citations; a canonical locator may be absent for a whole-source reference.
+
+citations_required is an Agent-check configuration field, default false, not a
+model-returned property. False allows an empty array. True requires at least one
+accepted/resolved citation; the schema may additionally use minItems 1, but raw
+array length never substitutes for engine validation. Declared custom data adds
+its required object field and exact existing data schema to either Verdict
+form. rejected_citations is host-derived requirement-result metadata, never a
+property requested from the model.
+
+Project authoring and read-back through Rust, Python and TypeScript, including
+Python exports/authored stubs and generated wire/OpenAPI surfaces as applicable.
+Update UI inspection through its existing execution component and local skill.
+Correct the misleading Rust schema description at its source and regenerate
+affected artifacts. The approved citation authority amendment is already in
+`architecture/wyrd-design.md`; do not edit architecture to fit an implementation
+that diverges from it.
+
+No new dependencies, migrations, input types, region-geometry rules, archive
+member locators or Agent trace/sample support. Reuse current capture/access
+controls and asynchronous recording; no new hot-path storage waits are approved. Evidence views reuse admitted
+workspace reads/extraction; inventory any changed waits rather than assuming
+shared code makes them free.
+
+## Acceptance scenarios and implementation evidence
+
+Use these entries as the evidence record. For each new scenario add its actual
+assertion locations and exact focused mise command before RED, then its observed
+failure, GREEN result and limitations. Planning names owners/runners below;
+do not manufacture historical TDD evidence for the already committed smoke.
+
+1. **The exact optional-citation regression — REQ-017.** Start with the public
+   Python SDK, real WyrdTestServer/Postgres/gateway and the existing native mock.
+   Declare a normal direct-Verdict check over `answer="ready"`, without a new
+   authoring argument. Return passed with line 2 as its only citation. Observe
+   passed, no accepted citations and the original bad reference plus reason in
+   rejected_citations. The current inconclusive result must supply behavioral
+   RED. Own this connected proof in the existing Python verification integration
+   tests; focused engine tests can supplement it, not replace it.
+
+2. **The author requires a valid reference — REQ-016–017.** Through public SDK
+   constructors, declare citations_required=True and use the same response from
+   scenario 1: observe an inconclusive check error with no accepted reference.
+   Contrast an empty list, a whole-source reference and a precise valid reference.
+   Check failed/inconclusive authored judgments too: true applies to every
+   judgment. Native transforms with true must be refused at declaration before
+   upstream IO; absent/false retains their existing citation-free behavior.
+   Missing authoring/projection support or acceptance of zero valid references
+   supplies RED. Use existing SDK authoring/server integration owners.
+
+3. **Classify references without losing a usable judgment — REQ-017.** Return
+   mixed valid and invalid precise references and an unreachable source through
+   the engine/host-reader seam. Inspect accepted and rejected references under
+   both settings: true accepts when at least one reference is valid. Preserve
+   optional citation-free passed/failed/inconclusive judgments and code-check
+   results. Whole-source validation must not call location extraction. Preserve
+   retryable/busy failures as infrastructure behavior, including after a prior
+   known-invalid reference; do not convert them into a rejected reference and
+   pass. Current first-invalid abort/missing metadata supplies RED. Use existing
+   Vala engine/Agent integration and server hosted-evidence tests; reuse their
+   format cases for text/JSON, documents, images, attachments and PR sources.
+
+   Cover negative references for every supported input/format, as the maintainer
+   explicitly requested. Use real fixtures through the actual evidence reader,
+   with adjacent valid references where the locator kind is supported, so
+   rejecting everything cannot pass. Reuse existing fixture owners and
+   parameterize equivalent format cases without multiplying providers and SDKs.
+   Establish format-specific invalidity at the owner seam, then exercise shared
+   optional/required classification through the engine and connected cases above.
+   Record each applicable format's fixture and focused proof in this entry.
+
+   | Input/format coverage | Negative reference to establish |
+   |---|---|
+   | Inline JSON: scalar, multiline string, object, array, null, empty values | Missing/incorrectly escaped pointer; zero, reversed or nonexistent line range under the retained representation. |
+   | text, markdown, html, csv | Missing, zero or reversed physical line range; unsupported locator kind for the fixture. Cover each named format. |
+   | json file | Nonexistent pointer and nonexistent raw-file line; distinguish uploaded formatting from inline pretty-printed JSON. |
+   | pdf | Nonexistent page, region on a nonexistent page, and invalid line reference for the actual fixture. Do not assume every PDF line locator is invalid: the reader can append raw UTF-8 lines. |
+   | pptx | Nonexistent slide and wrong locator kind for the fixture. |
+   | docx, xlsx | Nonexistent canonical-extraction pointer and unsupported locator; cover both formats. |
+   | png, jpeg, gif, webp | Page 2 or region on page 2; cover each image format. Do not add rectangle-boundary rejection excluded by REQ-017. |
+   | doc, xls, ppt | Precise location absent from a real binary fixture; no claimed structured extractor. Where raw UTF-8 fallback exists, test its actual bounds. |
+   | zip, tar_gz | A member-file location is not a location in the original archive; test unsupported precise references without adding a member-path locator. |
+   | Artifacts, fixed attachments, deferred inputs, group JSON, retained PR extraction | Wrong/unreachable source and nonexistent location through the existing ownership path. Reuse format fixtures; a PR reference must not resolve against another retained source. |
+   | trace, samples | Preserve existing consumer/input-compatibility refusals and unsupported precise-citation behavior; do not invent Agent support to fill a matrix. |
+
+   A nonexistent page/path is a location-validation failure. A real page whose
+   text does not support the judgment is a reasoning error, not detectable by
+   this validator. Do not assert semantic rejection as location validation or
+   add a fact-checking model/quoted-text contract under this task.
+
+4. **The actual response schema and authoring snapshot agree — REQ-016,018.**
+   Inspect native mock requests from direct-Verdict checks. For tool-free checks, optional whole-source
+   and precise references are admitted, the false uncited-pass description is
+   absent, reachable slots remain narrowed and declared data stays intact.
+   Requiredness is enforced against accepted references by the engine, even
+   when the raw array is nonempty. Concurrent checks with different policies
+   and source sets must not share stale schema edits or mutate their Cards.
+   Malformed output, provider refusal and invalid declared data retain their
+   existing handling. Old schema/mandatory locator behavior supplies RED;
+   unchanged safety rules use existing proof rather than new test matrices.
+
+5. **The recorded result means the same on every shipped surface — REQ-018.**
+   Public Rust/Python/TypeScript SDK journeys declare/execute and read permitted
+   results after existing asynchronous visibility. HTTP/MCP reads and UI
+   inspection distinguish accepted whole-source, accepted precise and rejected
+   references, including missing-required-citation errors. Confirm authorized
+   capture behavior and existing cross-tenant refusal. Historical results with
+   no rejection metadata and old precise citations remain readable; absence
+   does not claim old validation. Missing projections/rendering supplies RED.
+   Use the existing SDK/server/MCP journey and UI test owners, with WyrdTestServer
+   and repository Postgres for connected surfaces, not DTO snapshots alone.
+
+6. **Search/read and select actual evidence — REQ-019–020.** Through a public
+   SDK, real server/gateway and scripted tool-capable provider, mount an original
+   text/Markdown/JSON source in a judge workspace. The provider lists files,
+   searches in evidence view, follows a bounded read and selects an issued ID.
+   Inspect its canonical original slot/lines or JSON pointer in the final result,
+   not a model-supplied coordinate. Include a no-match search followed by refined
+   terms, explicit cuts/continuation and unsupported-view metadata. Current
+   missing view/reference support supplies RED. Own connected proof in existing
+   hosted workspace/Agent and SDK journey owners, with shared pure matcher tests.
+
+7. **Extraction and mutation keep honest provenance — REQ-019.** Extract a real
+   PDF to /work, search/read the registered evidence view, and select a page-3
+   passage. The final citation must name the original PDF page 3, never the
+   extraction JSON's physical lines. Reuse equivalent original-coordinate cases
+   for JSON, PPTX, DOCX/XLSX at their existing reader owners. Modify the derived
+   output via fs.write and code.run: subsequent reads cannot issue references
+   from stale provenance. Ordinary scratch cannot acquire original provenance;
+   already-issued original-source references do not change. Selected/projection
+   views must not reveal unmounted source content. Missing mapping/invalidation
+   supplies RED. Use existing real fixtures and hosted workspace integration.
+
+8. **References have a bounded attempt lifetime — REQ-020.** Script invented,
+   foreign and expired references: none can become canonical evidence, including
+   with optional citations. Contrast a valid reference resolved before teardown,
+   canonical result read-back afterward, and interrupted/retried work with fresh
+   scope. Concurrent checks/tenants cannot resolve each other's IDs or schema
+   state. Verify custom data, requiredness and existing output/infrastructure
+   failures. Raw file view remains byte/line faithful; tool-free/code/native
+   check and general Agent action outputs retain their contracts. Missing
+   reference validation/lifetime handling supplies RED; use the same connected
+   server/provider seam and existing lifetime tests, not a new agent harness.
+
+9. **Finish the readable example against mocks — REQ-015.** Execute the existing
+   smoke test through its credential-free task. All five named requirements and
+   the final all verdict pass; Decisions consumes the real local photo. Keep
+   authoring, verification and ordinary assertions visible and infrastructure
+   in the existing fixture/shared mock. Record actual source/models and results;
+   if this existing scenario is already green, label it verification-only.
+
+10. **Finish that same example live — REQ-015.** Use the existing local pass
+   wrapper with the focused selector below. All five requirements and final
+   verdict pass through real providers. Explicit selection alone enables live;
+   missing credential families fail setup, with no skips, fallback or
+   retry-until-pass. Record actual provider/model identities and observed results
+   without secrets. If access is unavailable, record the exact incomplete proof;
+   mock success is not live completion. Fixture behavior already implemented
+   needs verification, not another credential-test matrix.
+
+11. **Measure retrieval separately from judgment — REQ-020.** Use a held-out
+   labeled set of requirements and workspace files with paraphrases, misleading
+   overlap, negation/qualifications, irrelevant real passages and evidence split
+   across files. Compare the existing file workflow with evidence view under the
+   same recorded compatible model/settings and predetermined repeated trials.
+   Report evidence-found/relevance, claim support/contradiction, final judgment,
+   calls/tokens/latency and failures separately. This is verification-only, not
+   TDD or a semantic guarantee. Reuse existing fixtures and model runners; do not
+   add a benchmark framework or retry-until-pass. Record the focused command,
+   model and trial scope before running paid calls. Missing access leaves this
+   proof explicitly incomplete; deterministic mocks do not establish usefulness.
+
+## Runners and completion checks
+
+The existing smoke file contains one test. Focused mock command:
+`mise run test:verification:smoke`.
+
+The local task catalog confirms extra arguments are forwarded to pytest. Focused
+live command, run only as this task's explicit live verification:
+`mise run test:gateway:smoke:live:pass -- -k test_five_providers_verify_one_service`.
+The wrapper owns credentials; do not print them or edit local credential config.
+
+For new connected tests, use the existing Python integration/Postgres setup,
+Rust SDK integration, TypeScript integration, server hosted-evidence and MCP
+runners in `mise.toml`/`TESTING.md`; record actual focused selectors after adding
+tests and before RED. Keep Cargo-backed invocations sequential. Full SDK journey
+aggregates and cross-task review remain integrated change-review work; task
+implementation runs the affected owner slices and their required checks.
+
+Run affected Rust/Python/TypeScript format, lint and type checks; source-driven
+codegen regeneration/check and napi declarations when changed; existing focused
+consumers of the shared Python mock if it changes. No whole-repository gate or
+unfocused paid provider sweep. Update only in-scope maintained docs and examples.
+
+The citation implementation touches the verification hot path. Inventory every
+added/moved PostgreSQL, Scribe, object-storage and Vault wait against sanctioned
+waits (none new approved), and run `mise run bench:l1:verification` on a clean
+candidate. Record VALID and compare with the newest history entry for the same
+experiment and host. Smoke, subset and allow-dirty runs are not acceptance.
+Restore ordinary SDK testing builds if the benchmark replaces them. Preserve
+the existing SDK/server allocation practices; do not infer performance from mocks.
+
+Implementation is not task-review PASS. Return the completed evidence and any
+real blocker to the maintainer; do not launch review, commit or push unasked.

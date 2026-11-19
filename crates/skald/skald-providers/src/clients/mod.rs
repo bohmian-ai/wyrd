@@ -217,6 +217,7 @@ pub fn request_variant_label(request: &skald_spec::ProviderRequest) -> &'static 
         skald_spec::ProviderRequest::GoogleBatchEmbed(_) => "google_batch_embed",
         skald_spec::ProviderRequest::VertexPredict(_) => "vertex_predict",
         skald_spec::ProviderRequest::JevSystemOne(_) => "jev_system_one",
+        skald_spec::ProviderRequest::GeminiDecisions(_) => "gemini_decisions",
         skald_spec::ProviderRequest::RawV1 { .. } => "raw_v1",
         _ => "unknown",
     }

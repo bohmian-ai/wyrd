@@ -485,5 +485,13 @@ experiment and host. Smoke, subset and allow-dirty runs are not acceptance.
 Restore ordinary SDK testing builds if the benchmark replaces them. Preserve
 the existing SDK/server allocation practices; do not infer performance from mocks.
 
+**Evidence.**
+- **Wait inventory.** The search was `git diff 89d9638d4 HEAD -U0` over non-test `crates/**/*.rs` for added or removed `.await` lines.
+  - It found no new PostgreSQL, Scribe, object-storage or Vault wait.
+  - The engine's single batched `reader.validate(..).await`, the read of pinned evidence, moved from `validate` into `classify` and is still called once per check.
+  - The `bind(..).await` in `blocks/agent.rs` is only reformatted. The `sandbox.rs` change only adds `mut`.
+  - Evidence views, reference issuance and resolution are synchronous.
+- **`bench:l1:verification`: not run, FAIL (incomplete).** The run started on a clean detached candidate at `8a33d9c9b`, because the maintainer's uncommitted `design/notes.md` makes this worktree's source dirty. The maintainer stopped it before measurement, and its temporary worktree was removed. No record was produced, so there is no VALID result or history comparison.
+
 Implementation is not task-review PASS. Return the completed evidence and any
 real blocker to the maintainer; do not launch review, commit or push unasked.

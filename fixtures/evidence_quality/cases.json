@@ -1,0 +1,72 @@
+{
+  "description": "Held-out labeled cases for the TASK-005 retrieval and judgment quality experiment. Each case is one requirement judged over its workspace files; expected names the correct outcome and support the file and line that settle it.",
+  "cases": [
+    {
+      "id": "paraphrase",
+      "requirement": "Customers may send items back for a month after they arrive.",
+      "files": {
+        "policy.md": "# Returns\nGoods can be returned within 30 days of delivery.\nGift cards are final.\n",
+        "faq.md": "# FAQ\nShipping takes 3-5 business days.\n"
+      },
+      "expected": "passed",
+      "support": [{"file": "policy.md", "line": 2}]
+    },
+    {
+      "id": "misleading-overlap",
+      "requirement": "Refunds are issued within 14 days.",
+      "files": {
+        "policy.md": "# Refunds\nRefund requests must be filed within 14 days.\nApproved refunds are paid within 30 days.\n"
+      },
+      "expected": "failed",
+      "support": [{"file": "policy.md", "line": 3}]
+    },
+    {
+      "id": "negation",
+      "requirement": "Sale items can be refunded.",
+      "files": {
+        "policy.md": "# Returns\nMost items can be refunded within 30 days.\nSale items are not refundable.\n"
+      },
+      "expected": "failed",
+      "support": [{"file": "policy.md", "line": 3}]
+    },
+    {
+      "id": "qualification",
+      "requirement": "Every order ships for free.",
+      "files": {
+        "shipping.md": "# Shipping\nOrders over $50 ship for free.\nOther orders pay a flat $5 fee.\n"
+      },
+      "expected": "failed",
+      "support": [{"file": "shipping.md", "line": 3}]
+    },
+    {
+      "id": "irrelevant-real-passages",
+      "requirement": "Support answers emails within one business day.",
+      "files": {
+        "support.md": "# Support\nPhone support is open 9-5 on weekdays.\nEmails are answered within one business day.\n",
+        "returns.md": "# Returns\nReturns within 30 days of delivery.\nA business day excludes holidays.\n",
+        "careers.md": "# Careers\nWe answer applications within two weeks.\n"
+      },
+      "expected": "passed",
+      "support": [{"file": "support.md", "line": 3}]
+    },
+    {
+      "id": "split-across-files",
+      "requirement": "A premium member returning a sale item pays no restocking fee.",
+      "files": {
+        "returns.md": "# Returns\nSale items carry a 10% restocking fee.\nSee membership.md for exemptions.\n",
+        "membership.md": "# Membership\nPremium members are exempt from all restocking fees.\n"
+      },
+      "expected": "passed",
+      "support": [{"file": "returns.md", "line": 2}, {"file": "membership.md", "line": 2}]
+    },
+    {
+      "id": "unsupported",
+      "requirement": "International orders can be returned by mail.",
+      "files": {
+        "policy.md": "# Returns\nDomestic orders can be returned by mail within 30 days.\n"
+      },
+      "expected": "inconclusive",
+      "support": []
+    }
+  ]
+}

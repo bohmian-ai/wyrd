@@ -457,6 +457,29 @@ command, model/settings and fixed trial scope before paid calls. Report negative
 or inconclusive findings as observed. Missing access leaves this required proof
 explicitly incomplete; deterministic mocks do not establish usefulness.
 
+**Plan, recorded before any paid call.**
+- **Labeled set.** `fixtures/evidence_quality/cases.json` holds 7 held-out cases, each a requirement, its workspace files, the expected outcome, and the file and line that settle it:
+  - paraphrase
+  - misleading overlap
+  - negation
+  - qualification
+  - irrelevant real passages
+  - evidence split across two files
+  - unsupported, where `passed` is wrong and `failed` and `inconclusive` are reported separately
+- **Arms.**
+  - *File workflow*, the baseline: the same judge and files on a build of `89d9638d4`, from before the change, with no `view` argument and canonical citations. The current build forces the reference form on every workspace judge that declares `fs.read` or `fs.search`, so the baseline cannot run here.
+  - *Evidence view*: the current `HEAD`, with the judge told it may search and read `view: evidence` and must cite returned references.
+- **Model and settings:** the live lane's OpenAI default `gpt-6-luna`, through the `openai` deployment. The run uses the Agent's default sampling, `max_iterations: 24`, and the same instruction in both arms apart from the citation form.
+- **Trials:** 3 per case per arm, 42 judgments in total, with no retries and no reruns of failures.
+- **Reported separately per arm:**
+  - evidence found and relevance: a citation names a `support` file and line;
+  - claim support or contradiction: a citation agrees with the expected outcome;
+  - final judgment against `expected`;
+  - tool calls, tokens and latency from the recorded execution;
+  - failures and inconclusive answers.
+- **Runner:** the existing live smoke lane, `mise run test:gateway:smoke:live:pass -- -k evidence_quality`, using one live-marked test over these cases. There is no new framework.
+- **Status:** not run. The paid calls, and the separate baseline build they need, wait for the maintainer's approval of this scope.
+
 The existing smoke file contains one test. Focused mock command:
 `mise run test:verification:smoke`.
 

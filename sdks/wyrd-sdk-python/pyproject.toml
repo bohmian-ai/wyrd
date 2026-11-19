@@ -82,7 +82,7 @@ markers = [
     "integration: marks tests that require a live WyrdTestServer and run in the gated integration lane",
     "identity: marks integration journeys that need the identity lane's Keycloak; only test:identity:journey runs them",
     "local_dev: marks integration journeys that run the built wyrd and wyrd-server binaries; only test:local-dev:journey builds and runs them",
-    "smoke: marks provider smoke tests; most are opt-in live tests that need operator credentials and real upstreams, while the five-provider Verifier story runs against native mocks unless WYRD_SMOKE_LIVE=1 selects live providers",
+    "smoke: marks opt-in live provider smoke tests that need operator credentials and real upstreams",
 ]
 
 [tool.ruff]

@@ -39,15 +39,12 @@ CREDENTIAL_VARIABLES = {
 }
 
 # Provider → current model this lane calls, overridable per provider with
-# ``WYRD_SMOKE_<PROVIDER>_MODEL``. ``gemini_decisions`` is the Gemini
-# deployment's Decisions model, overridable with
-# ``WYRD_SMOKE_GEMINI_DECISIONS_MODEL``.
+# ``WYRD_SMOKE_<PROVIDER>_MODEL``.
 MODELS = {
     "openai": "gpt-6-luna",
     "anthropic": "claude-haiku-5-5",
     "gemini": "gemini-3.8-flash",
     "jev": "jev-latest",
-    "gemini_decisions": "gemini-decision-1",
 }
 
 
@@ -105,8 +102,7 @@ def deployed_models(provider: str) -> list[tuple[str, Sequence[GatewayOperation]
     """Each ``(model, capabilities)`` pair ``provider``'s deployment declares.
 
     An operation family is only reachable through a deployment that declares
-    it, so OpenAI carries every family its cases call, Jev its typed route,
-    and Gemini its Decisions model.
+    it, so OpenAI carries every family its cases call and Jev its typed route.
     """
     if provider == "openai":
         return [
@@ -118,8 +114,6 @@ def deployed_models(provider: str) -> list[tuple[str, Sequence[GatewayOperation]
         ]
     if provider == "jev":
         return [(model("jev"), ["system_one", "chat_completions"])]
-    if provider == "gemini":
-        return [(model("gemini"), ["chat_completions"]), (model("gemini_decisions"), ["decisions"])]
     return [(model(provider), ["chat_completions"])]
 
 

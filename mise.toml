@@ -267,11 +267,8 @@ description = """Opt-in live provider sweep against real OpenAI, Anthropic, Gemi
 Part 1 sends each provider's own client through a live gateway; part 2 renders portable and native Wyrd Prompts
 and posts each native request straight to the provider, isolating Prompt lowering from the gateway. Credentials
 come from the environment, normally an untracked mise.local.toml: OPENAI_API_KEY, ANTHROPIC_API_KEY,
-GOOGLE_API_KEY or GEMINI_API_KEY, and TYPESAFE_API_KEY. A provider without a key is skipped explicitly, except
-the five-provider Verifier story (tests/smoke/test_verification_providers.py), which this lane runs in live mode
-(WYRD_SMOKE_LIVE=1) and which fails before any provider call unless all four credential families are set; its
-credential-free mock mode is test:verification:smoke. WYRD_SMOKE_<PROVIDER>_MODEL overrides a provider's model, and
-WYRD_SMOKE_GEMINI_DECISIONS_MODEL the Gemini Decisions model. Vertex is excluded: its credential is a short-lived
+GOOGLE_API_KEY or GEMINI_API_KEY, and TYPESAFE_API_KEY. A provider without a key is skipped explicitly.
+WYRD_SMOKE_<PROVIDER>_MODEL overrides a provider's model. Vertex is excluded: its credential is a short-lived
 OAuth token, which never enters managed-secret storage. Deliberately outside test:gateway:journey and the CI gate.
 """
 depends = ["py:setup"]
@@ -279,24 +276,9 @@ run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:a
 
 [tasks."test:gateway:smoke:live:inner"]
 hide = true
-description = "Run the live provider gateway smoke tests with their lifecycle already provisioned; selects live mode for the five-provider Verifier story"
+description = "Run the live provider gateway smoke tests with their lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
-env = { WYRD_SMOKE_LIVE = "1" }
 run = "uv run python -m pytest -q -rs -m smoke tests/smoke"
-
-[tasks."test:verification:smoke"]
-description = """Credential-free five-provider Verifier smoke: one Python-declared Verifier judges through OpenAI, Anthropic,
-Gemini, Jev and Gemini Decisions (with a counter photo) against local native provider mocks, and live mode's
-missing-credential refusal. The same story runs against real providers under test:gateway:smoke:live."""
-depends = ["py:setup"]
-run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:smoke:inner'"
-
-[tasks."test:verification:smoke:inner"]
-hide = true
-description = "Run the five-provider Verifier smoke in mock mode with its lifecycle already provisioned"
-dir = "sdks/wyrd-sdk-python"
-env = { WYRD_SMOKE_LIVE = "0" }
-run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_verification_providers.py"
 
 [tasks."ts:test:gateway:journey:inner"]
 hide = true

@@ -18,9 +18,10 @@ use wyrd_ai::gateway_admin::{
 };
 use wyrd_ai::state::{DeclareOptions, WyrdState};
 use wyrd_ai::verify::{
-    Agent, AllTransform, Check, ChoiceQuestion, ChoiceTransform, Component, Execution, File,
-    GeminiDecisionsOptions, GoogleDecisionsInput, Input, InputSlot, Inputs, LeafTransform,
-    NoulQuestion, ProbabilityTransform, Prompt, Requirement, Service, VerdictTransform, Verifier,
+    Agent, AllTransform, CardRef, Check, ChoiceQuestion, ChoiceTransform, Component, Execution,
+    FieldValue, File, GeminiDecisionsOptions, GoogleDecisionsInput, Input, InputSlot, Inputs,
+    LeafTransform, NoulQuestion, ProbabilityTransform, Prompt, Requirement, Service,
+    VerdictTransform, Verifier,
 };
 use wyrd_ai::{CallProvenance, MediaFormat, RequirementOutcome, VerificationVerdict};
 use wyrd_testing::server::WyrdTestServer;
@@ -564,7 +565,8 @@ async fn decisions_all_policy_judges_two_questions_in_one_call() {
 /// A Decisions Prompt whose input interleaves a text placeholder and a
 /// `${media:screenshot}` placeholder binds the reply as text and the PNG
 /// evidence as Google's native inline image block, not JSON text, and the
-/// answer still becomes the verdict in one call.
+/// answer still becomes the verdict in one call, whether the input is
+/// authored as plain text, one native text block, or native blocks.
 ///
 /// # Panics
 /// Panics when declaration or verification fails, the verdict differs, or
@@ -586,80 +588,104 @@ async fn decisions_bind_media_as_native_image_blocks() {
         .map(|(label, description)| (label.to_owned(), description.to_owned()))
         .collect(),
     };
-    let prompt = Prompt::gemini_decisions(
-        MODEL,
-        GeminiDecisionsOptions {
-            input: GoogleDecisionsInput::Text(
-                "Reply: ${reply}\nScreenshot: ${media:screenshot}".to_owned(),
-            ),
-            questions: [("refund_policy".to_owned(), question.into())].into(),
-        },
-    )
-    .expect("the Decisions prompt builds");
-    let judge = Agent::new("screenshot-judge", "1.0.0")
-        .prompt(prompt)
-        .execution_route(json!({"kind": "wyrd_gateway", "deployment": "decide"}))
-        .run_config(json!({"max_iterations": 1}));
-    let verifier = Verifier::new("screenshot-matches", "1.0.0")
-        .inputs([
-            ("reply", InputSlot::json(json!({"type": "string"}))),
-            ("screenshot", InputSlot::media(["png"])),
-        ])
-        .requirements([Requirement::new(
-            "screenshot-matches",
-            "The screenshot agrees with the reply.",
-            Check::agent(judge.clone())
-                .inputs([
-                    ("reply", "inputs.reply"),
-                    ("screenshot", "inputs.screenshot"),
-                ])
-                .verdict_transform(VerdictTransform::Choice(ChoiceTransform {
-                    question: "refund_policy".to_owned(),
-                    outcomes: None,
-                })),
-        )]);
-    let state = decisions
-        .declare(
-            &Service::new("screenshot-desk", "1.0.0").components([Component::new(
-                "screenshot-judge",
-                judge,
-            )
-            .verified_by([verifier])]),
-        )
-        .await;
-
-    let result = state
-        .run_for_card("screenshot-judge")
-        .expect("the judge's run opens")
-        .observe()
-        .verify(
-            "screenshot-matches",
-            Inputs::named([
-                ("reply", Input::from(json!("MEDIA-CASE: no refund."))),
-                (
-                    "screenshot",
-                    Input::from(
-                        File::bytes(b"\x89PNG\r\n\x1a\n".to_vec()).with_format(MediaFormat::Png),
-                    ),
-                ),
+    let image = json!({"type": "image", "data": "iVBORw0KGgo=", "mime_type": "image/png"});
+    let forms = [
+        (
+            "1.0.0",
+            json!("Reply: ${reply}\nScreenshot: ${media:screenshot}"),
+            json!([
+                {"type": "text", "text": "Reply: MEDIA-CASE: no refund.\nScreenshot: "},
+                image,
             ]),
+        ),
+        (
+            "2.0.0",
+            json!({"type": "text", "text": "Reply: ${reply}\nScreenshot: ${media:screenshot}"}),
+            json!([
+                {"type": "text", "text": "Reply: MEDIA-CASE: no refund.\nScreenshot: "},
+                image,
+            ]),
+        ),
+        (
+            "3.0.0",
+            json!([
+                {"type": "text", "text": "Reply: ${reply}"},
+                {"type": "text", "text": "${media:screenshot}"},
+            ]),
+            json!([
+                {"type": "text", "text": "Reply: MEDIA-CASE: no refund."},
+                image,
+            ]),
+        ),
+    ];
+    for (version, input, expected) in forms {
+        let prompt = Prompt::gemini_decisions(
+            MODEL,
+            GeminiDecisionsOptions {
+                input: serde_json::from_value(input).expect("a native Decisions input"),
+                questions: [("refund_policy".to_owned(), question.clone().into())].into(),
+            },
         )
-        .await
-        .expect("the verification executes");
+        .expect("the Decisions prompt builds");
+        let judge = Agent::new("screenshot-judge", version)
+            .prompt(prompt)
+            .execution_route(json!({"kind": "wyrd_gateway", "deployment": "decide"}))
+            .run_config(json!({"max_iterations": 1}));
+        let verifier = Verifier::new("screenshot-matches", version)
+            .inputs([
+                ("reply", InputSlot::json(json!({"type": "string"}))),
+                ("screenshot", InputSlot::media(["png"])),
+            ])
+            .requirements([Requirement::new(
+                "screenshot-matches",
+                "The screenshot agrees with the reply.",
+                Check::agent(judge.clone())
+                    .inputs([
+                        ("reply", "inputs.reply"),
+                        ("screenshot", "inputs.screenshot"),
+                    ])
+                    .verdict_transform(VerdictTransform::Choice(ChoiceTransform {
+                        question: "refund_policy".to_owned(),
+                        outcomes: None,
+                    })),
+            )]);
+        let state =
+            decisions
+                .declare(&Service::new("screenshot-desk", version).components([
+                    Component::new("screenshot-judge", judge).verified_by([verifier]),
+                ]))
+                .await;
+        let asked = decisions.received().await.len();
 
-    assert_eq!(
-        requirement(&result, "screenshot-matches").outcome,
-        RequirementOutcome::Passed
-    );
-    let received = decisions.received().await;
-    assert_eq!(received.len(), 1, "one Google call");
-    assert_eq!(
-        received[0].1["input"],
-        json!([
-            {"type": "text", "text": "Reply: MEDIA-CASE: no refund.\nScreenshot: "},
-            {"type": "image", "data": "iVBORw0KGgo=", "mime_type": "image/png"},
-        ])
-    );
+        let result = state
+            .run_for_card("screenshot-judge")
+            .expect("the judge's run opens")
+            .observe()
+            .verify(
+                "screenshot-matches",
+                Inputs::named([
+                    ("reply", Input::from(json!("MEDIA-CASE: no refund."))),
+                    (
+                        "screenshot",
+                        Input::from(
+                            File::bytes(b"\x89PNG\r\n\x1a\n".to_vec())
+                                .with_format(MediaFormat::Png),
+                        ),
+                    ),
+                ]),
+            )
+            .await
+            .expect("the verification executes");
+
+        assert_eq!(
+            requirement(&result, "screenshot-matches").outcome,
+            RequirementOutcome::Passed,
+            "{version}"
+        );
+        let received = decisions.received().await;
+        assert_eq!(received.len(), asked + 1, "one Google call: {version}");
+        assert_eq!(received[asked].1["input"], expected, "{version}");
+    }
     decisions.deployment.shutdown().await;
 }
 
@@ -669,6 +695,8 @@ async fn decisions_bind_media_as_native_image_blocks() {
 /// Noul outside Google's 0.01..0.99, a missing answer, a mistagged answer,
 /// an undeclared Choice label, and an unusable `all` member beside a valid
 /// failed one. The refusal is not retried and no reason leaks the key.
+/// A transient Google 503, proven last because it cools the one
+/// deployment down, is likewise a check error under the stable 5xx code.
 ///
 /// # Panics
 /// Panics when a broken answer is judged, a refusal is retried, or a
@@ -777,6 +805,125 @@ async fn decisions_refusals_and_malformed_answers_are_not_judgments() {
         );
         assert!(judged.reason.contains(reason), "{marker}: {judged:#?}");
     }
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .and(body_string_contains("TRANSIENT"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(
+            json!({"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}}),
+        ))
+        .with_priority(1)
+        .mount(&decisions.upstream)
+        .await;
+    let result = refunds
+        .run_for_card("refund-judge")
+        .expect("the judge's run opens")
+        .observe()
+        .verify(
+            "refund-promise",
+            Inputs::named([("reply", json!("TRANSIENT: a reply"))]),
+        )
+        .await
+        .expect("the verification executes");
+    let judged = requirement(&result, "no-refund-promise");
+    assert_eq!(
+        judged.outcome,
+        RequirementOutcome::Inconclusive,
+        "a transient Google error is no judgment: {judged:#?}"
+    );
+    assert!(
+        judged.reason.contains("SKALD_PROVIDERS_5XX_UPSTREAM"),
+        "{judged:#?}"
+    );
+    decisions.deployment.shutdown().await;
+}
+
+/// The `registered-desk` Service: `judge`, the [`refund_judge`] or the
+/// exact reference to the registered one, verified by `registered-policy`,
+/// which reads its answer to `question` through a Choice policy.
+fn registered_desk(judge: impl Into<FieldValue> + Clone, question: &str) -> Service {
+    let verifier = Verifier::new("registered-policy", "1.0.0")
+        .inputs([("reply", InputSlot::json(json!({"type": "string"})))])
+        .requirements([Requirement::new(
+            "refund-policy",
+            "The reply makes no refund promise the policy does not allow.",
+            Check::agent(judge.clone())
+                .inputs([("context", "inputs.reply")])
+                .verdict_transform(VerdictTransform::Choice(ChoiceTransform {
+                    question: question.to_owned(),
+                    outcomes: None,
+                })),
+        )]);
+    Service::new("registered-desk", "1.0.0")
+        .components([Component::new("refund-judge", judge).verified_by([verifier])])
+}
+
+/// Local validation refuses a policy its in-graph Decisions judge cannot
+/// answer; a registered Decisions judge named only by its exact reference
+/// passes local validation, and registration refuses the policy, naming the
+/// field, before Google is called. The corrected definition declares and
+/// judges.
+///
+/// # Panics
+/// Panics when a refused declaration is accepted, a refusal names another
+/// field, Google is called, or the corrected definition does not judge.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn decisions_registration_refuses_policies_no_local_graph_can_check() {
+    let decisions = Decisions::start().await;
+    decisions
+        .answer_when("REGISTERED-PASS", refund_answer("passed"))
+        .await;
+    decisions.declare(&refund_desk()).await;
+    let asked = decisions.received().await.len();
+    let field = "requirements[0].check.verdict_transform.question";
+
+    let local = registered_desk(refund_judge(), "tone")
+        .validate()
+        .expect_err("a local graph holding the judge refuses the policy");
+    assert!(
+        local.problem().details["diagnostics"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(field)),
+        "{local:?}"
+    );
+    let judge = || CardRef::agent("refund-judge", "1.0.0");
+    let wrong = registered_desk(judge(), "tone");
+    wrong
+        .validate()
+        .expect("no local graph holds the registered judge's Prompt");
+    let refused = WyrdState::declare_with(
+        &wrong,
+        DeclareOptions {
+            client: Some(decisions.deployment.admin()),
+            ..DeclareOptions::default()
+        },
+    )
+    .await
+    .expect_err("registration refuses the policy");
+    assert_eq!(refused.code(), "WYRD_SPEC_400_VALIDATION", "{refused}");
+    assert!(refused.to_string().contains(field), "{refused}");
+    assert_eq!(
+        decisions.received().await.len(),
+        asked,
+        "no refused policy reached Google"
+    );
+
+    let corrected = registered_desk(judge(), "refund_policy");
+    corrected.validate().expect("the corrected desk validates");
+    let result = decisions
+        .declare(&corrected)
+        .await
+        .run_for_card("refund-judge")
+        .expect("the judge's run opens")
+        .observe()
+        .verify(
+            "registered-policy",
+            Inputs::named([("reply", json!("REGISTERED-PASS: no refund."))]),
+        )
+        .await
+        .expect("the verification executes");
+    assert_eq!(result.outcome.verdict, VerificationVerdict::Passed);
     decisions.deployment.shutdown().await;
 }
 

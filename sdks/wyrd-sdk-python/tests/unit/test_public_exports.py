@@ -100,12 +100,30 @@ Check.agent(
         }],
     },
 )
+google = Agent(
+    "google-judge",
+    "1.0.0",
+    prompt=Prompt.gemini_decisions(
+        "gemini-decision-1",
+        input=[{"type": "text", "text": "${context}"}],
+        questions={"helpful": {"type": "noul", "instructions": "Does the reply help?"}},
+    ),
+)
+Action.agent(google)
+Check.agent(
+    google,
+    verdict_transform={
+        "kind": "probability", "question": "helpful", "expected": True,
+        "pass_at": 0.9, "fail_at": 0.1,
+    },
+)
 try:
     from wyrd.verify import ProbabilityTransform
 except ImportError:
     print("models need pydantic")
 """
-"""Jev authoring from dictionaries alone, in an interpreter where Pydantic cannot import."""
+"""Jev and Gemini Decisions authoring from dictionaries alone, in an interpreter where Pydantic
+cannot import."""
 
 
 def test_decision_authoring_from_dictionaries_needs_no_pydantic() -> None:

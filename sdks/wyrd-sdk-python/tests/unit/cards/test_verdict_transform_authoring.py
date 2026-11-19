@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from wyrd import WyrdError
 from wyrd.prompt import Prompt
+from wyrd.prompt.decisions import NoulQuestion
 from wyrd.verify import (
     Action,
     Agent,
@@ -345,6 +346,20 @@ def test_a_corrected_typed_all_transform_validates_after_its_refusal() -> None:
 def test_an_agent_action_takes_no_verdict_transform() -> None:
     with pytest.raises(TypeError, match="verdict_transform"):
         Action.agent(judge(), verdict_transform={"kind": "choice", "question": "refund"})
+
+
+def test_a_gemini_decisions_agent_action_keeps_action_semantics() -> None:
+    google = judge(
+        Prompt.gemini_decisions(
+            "gemini-decision-1",
+            input="${context}",
+            questions={"helpful": NoulQuestion(instructions="Does the reply help the customer?")},
+        )
+    )
+
+    Action.agent(google)
+    with pytest.raises(TypeError, match="verdict_transform"):
+        Action.agent(google, verdict_transform={"kind": "choice", "question": "helpful"})
 
 
 def test_a_jev_prompt_refuses_a_named_response_format() -> None:

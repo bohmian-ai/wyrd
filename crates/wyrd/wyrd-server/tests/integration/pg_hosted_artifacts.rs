@@ -376,13 +376,17 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         slot: notes(),
         locator: Some(Locator::Lines { start: 1, end: 2 }),
     };
-    assert_eq!(
-        evidence
-            .validate(&[&cited])
-            .await
-            .expect("the citation is classified"),
-        [None],
-        "the citation names a location in the pinned file"
+    let beyond = Citation {
+        locator: Some(Locator::Lines { start: 9, end: 9 }),
+        ..cited.clone()
+    };
+    let reasons = evidence
+        .validate(&[&beyond, &cited])
+        .await
+        .expect("the citations are classified");
+    assert!(
+        matches!(&reasons[..], [Some(reason), None] if reason.contains("has no location")),
+        "only the line the pinned file has is accepted: {reasons:?}"
     );
 
     let workspace = workspaces(HostedLimits::default())
@@ -757,13 +761,17 @@ async fn evidence_metadata_is_resolved_once() {
         slot: doc.clone(),
         locator: Some(Locator::Lines { start: 1, end: 1 }),
     };
-    assert_eq!(
-        evidence
-            .validate(&[&cited])
-            .await
-            .expect("the citation is classified"),
-        [None],
-        "the citation names a location in the pinned file"
+    let beyond = Citation {
+        locator: Some(Locator::Lines { start: 9, end: 9 }),
+        ..cited.clone()
+    };
+    let reasons = evidence
+        .validate(&[&beyond, &cited])
+        .await
+        .expect("the citations are classified");
+    assert!(
+        matches!(&reasons[..], [Some(reason), None] if reason.contains("has no location")),
+        "only the line the pinned file has is accepted: {reasons:?}"
     );
     let mounted = |value: InputDeclaration, slot: &SlotName| CallInput {
         value: CallValue::Evidence(value),

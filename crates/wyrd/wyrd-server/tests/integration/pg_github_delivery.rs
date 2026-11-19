@@ -1002,9 +1002,10 @@ async fn the_review_example_fails_on_a_high_finding_and_comments_its_fix() {
 /// A code requirement judged after an approval resumes the execution cites
 /// the extraction it pinned before waiting, though GitHub now serves head
 /// `b…`: the pinned head still validates and is the one the check reads.
-/// A valid uncited pass is kept, while a pointer the extraction does not
-/// hold and a slot the check does not reach are explicit invalid
-/// citations, never dropped. A Verifier declaring its own `pull_request`
+/// A valid uncited pass and a whole-source citation of the pull request are
+/// kept, while a pointer the extraction does not hold and a slot the check
+/// does not reach are rejected with their reasons, never dropped, and the
+/// optional-citation judgment stands. A Verifier declaring its own `pull_request`
 /// input is refused, so no caller can replace the source.
 ///
 /// # Panics
@@ -1028,6 +1029,7 @@ async fn a_resumed_check_cites_the_pull_request_it_pinned() {
             "[{'slot': 'pull_request', 'locator': {'json_pointer': '/pr/head/sha'}}]",
         ),
         judged("uncited", "'passed'", "[]"),
+        judged("whole", "'passed'", "[{'slot': 'pull_request'}]"),
         judged(
             "forged",
             "'passed'",
@@ -1068,29 +1070,44 @@ async fn a_resumed_check_cites_the_pull_request_it_pinned() {
                 requirement["id"].as_str().expect("id").to_owned(),
                 (
                     requirement["outcome"].clone(),
-                    requirement["reason"].clone(),
+                    json!([requirement["citations"], requirement["rejected_citations"]]),
                 ),
             )
         })
         .collect();
-    let expected = |outcome: &str, reason: &str| (json!(outcome), json!(reason));
+    let pinned = json!([{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}]);
+    let rejected =
+        |citation: Value, reason: &str| json!([null, [{"citation": citation, "reason": reason}]]);
     assert_eq!(
         decided,
         BTreeMap::from([
-            ("pinned".to_owned(), expected("passed", "pinned")),
-            ("uncited".to_owned(), expected("passed", "uncited")),
+            (
+                "pinned".to_owned(),
+                (json!("passed"), json!([pinned, null]))
+            ),
+            ("uncited".to_owned(), (json!("passed"), json!([null, null]))),
+            (
+                "whole".to_owned(),
+                (json!("passed"), json!([[{"slot": "pull_request"}], null]))
+            ),
             (
                 "forged".to_owned(),
-                expected(
-                    "inconclusive",
-                    "invalid citation: slot pull_request has no location /pr/forged"
+                (
+                    json!("passed"),
+                    rejected(
+                        json!({"slot": "pull_request", "locator": {"json_pointer": "/pr/forged"}}),
+                        "slot pull_request has no location /pr/forged"
+                    )
                 )
             ),
             (
                 "elsewhere".to_owned(),
-                expected(
-                    "inconclusive",
-                    "invalid citation: slot attachment_0 is not evidence this check reaches"
+                (
+                    json!("passed"),
+                    rejected(
+                        json!({"slot": "attachment_0", "locator": {"json_pointer": "/pr"}}),
+                        "slot attachment_0 is not evidence this check reaches"
+                    )
                 )
             ),
         ]),

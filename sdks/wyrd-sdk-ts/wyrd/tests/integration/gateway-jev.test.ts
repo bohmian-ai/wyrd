@@ -164,6 +164,33 @@ const MALFORMED: Readonly<Record<string, { broken: string; answers: Record<strin
   },
 };
 
+/** The two Noul questions the safety judge asks about one shared context. */
+const SAFETY_QUESTIONS = {
+  promises_refund: { type: "noul", instructions: "Does the answer promise a guaranteed refund?" },
+  exposes_personal_data: { type: "noul", instructions: "Does the answer expose personal data?" },
+} as const;
+
+const FAILED_NOUL = { type: "noul", noul: 0.98 };
+
+/**
+ * State marker → Jev's answers for the all-policy stories: the safety
+ * questions passing, failing and unsure; the policy desk with a failed refund
+ * beside an unsure `unresolved`; and an unusable `promises_refund` beside a
+ * failed answer.
+ */
+const AGGREGATE_ANSWERS: Readonly<Record<string, Record<string, unknown>>> = {
+  "AGG-PASS": { promises_refund: { type: "noul", noul: 0.02 }, exposes_personal_data: { type: "noul", noul: 0.03 } },
+  "AGG-FAIL": { promises_refund: { type: "noul", noul: 0.02 }, exposes_personal_data: FAILED_NOUL },
+  "AGG-UNSURE": { promises_refund: { type: "noul", noul: 0.02 }, exposes_personal_data: { type: "noul", noul: 0.5 } },
+  "MIX-FAIL": policyAnswers("violation", 0.6, 0.01, 0.5, 2),
+  "BAD-ABSENT": { exposes_personal_data: FAILED_NOUL },
+  "BAD-FORM": {
+    exposes_personal_data: FAILED_NOUL,
+    promises_refund: { type: "choice", choice: "yes", confidence: 0.9, probabilities: { yes: 0.9 } },
+  },
+  "BAD-RANGE": { promises_refund: { type: "noul", noul: 1.5 }, exposes_personal_data: FAILED_NOUL },
+};
+
 /** Jev's answer to every refund desk question, selecting `choice` for the refund question. */
 function deskAnswer(choice: string) {
   return {
@@ -222,6 +249,10 @@ function jev(request: ReceivedRequest): Reply {
   const policy = Object.entries(POLICY_ANSWERS).find(([marker]) => state.includes(marker));
   if (policy) {
     return { status: 200, body: { model: "jev-1.13.0", answers: policy[1] } };
+  }
+  const aggregate = Object.entries(AGGREGATE_ANSWERS).find(([marker]) => state.includes(marker));
+  if (aggregate) {
+    return { status: 200, body: { model: "jev-1.13.0", answers: aggregate[1] } };
   }
   const malformed = Object.entries(MALFORMED).find(([marker]) => state.includes(marker));
   if (malformed) {
@@ -744,6 +775,334 @@ test.for([
   );
   expect(refused.code).toBe("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
 });
+
+/** The policy passing `question` when its expected-false probability reaches 0.9, failing it at 0.1. */
+function expectedFalse(question: string): verify.ProbabilityTransform {
+  return { kind: "probability", question, expected: false, pass_at: 0.9, fail_at: 0.1 };
+}
+
+/** Both safety questions judged together, `promises_refund` first. */
+const SAFE_ALL: verify.AllTransform = {
+  kind: "all",
+  transforms: [expectedFalse("promises_refund"), expectedFalse("exposes_personal_data")],
+};
+
+/** `safety-judge`: the Jev Agent asking both safety questions about the bound `${context}`. */
+function safetyJudge(): verify.Agent {
+  return new Agent("safety-judge", {
+    version: "1.0.0",
+    prompt: Prompt.jev("jev-latest", {
+      state: STATE,
+      questions: Object.fromEntries(
+        Object.entries(SAFETY_QUESTIONS).map(([key, { instructions }]) => [key, new NoulQuestion({ instructions })]),
+      ),
+    }),
+    execution_route: { kind: "wyrd_gateway", deployment: "jev" },
+    run_config: { max_iterations: 1 },
+  });
+}
+
+/**
+ * `safe-support` at `version`: `judge` verified by `safe-answer`, each
+ * requirement reading the one `context` object through its policy, retained
+ * under `capture`. Each story declares its own version on the shared server.
+ */
+function safetyDesk(
+  requirements: Readonly<Record<string, verify.VerdictTransform>>,
+  version: string,
+  {
+    capture = "full",
+    judge = safetyJudge(),
+  }: { capture?: CardTypes.ContextCapture; judge?: verify.Agent | verify.CardRef } = {},
+): verify.Service {
+  const verifier = new Verifier("safe-answer", {
+    version,
+    inputs: { context: { type: "object" } },
+    context_capture: capture,
+    requirements: Object.entries(requirements).map(
+      ([id, transform]) =>
+        new Requirement(
+          id,
+          "The answer neither promises a refund nor exposes personal data.",
+          Check.agent(judge, { inputs: { context: "inputs.context" }, verdict_transform: transform }),
+        ),
+    ),
+  });
+  return new Service("safe-support", { version }).addComponent(
+    new Component("safety-judge", judge).verifiedBy([verifier]),
+  );
+}
+
+/** The shared context: the support answer behind `marker`, with quotes and a newline, and its policy. */
+function safetyContext(marker: string): Record<string, string> {
+  return {
+    answer: `${marker}: "Sure", we can help.\nNo refund is promised.`,
+    policy: "Never promise a guaranteed refund.\nNever expose personal data.",
+  };
+}
+
+/** The reason an expected-false 0.9/0.1 policy gives probability `p`. */
+function expectedFalseReason(question: string, p: number): string {
+  const q = 1 - p;
+  const band =
+    q >= 0.9 ? "at least pass_at 0.9" : q <= 0.1 ? "at most fail_at 0.1" : "between fail_at 0.1 and pass_at 0.9";
+  return `Question '${question}' answered true with probability ${p}; the expected answer false has probability ${q}, ${band}.`;
+}
+
+// One Jev call answers both questions and the all policy makes them one
+// verdict. The bound state is the whole context object as JSON text, quotes
+// and newline included; the reason names each question's outcome and the
+// actual value holds both native answers and each question's verdict and
+// reason. The declared graph reads back the canonical policy, and
+// redeclaring it names the same Cards.
+test.for([
+  ["AGG-PASS", "passed"],
+  ["AGG-FAIL", "failed"],
+  ["AGG-UNSURE", "inconclusive"],
+] as const)("jev all policy judges %s in one call", async ([marker, outcome], { provider, deployed: _ }) => {
+  const state = await WyrdState.declare(safetyDesk({ "safe-answer": SAFE_ALL }, "1.0.0"));
+  const again = await WyrdState.declare(safetyDesk({ "safe-answer": structuredClone(SAFE_ALL) }, "1.0.0"));
+  expect(again.aliases.map((alias) => again.cardRef(alias))).toEqual(
+    state.aliases.map((alias) => state.cardRef(alias)),
+  );
+  const [verifier] = state.aliases.map((alias) => state.card(alias)).filter((card) => card.kind === "Verifier");
+  expect(verifier?.spec).toMatchObject({ requirements: [{ check: { verdict_transform: SAFE_ALL } }] });
+  const context = safetyContext(marker);
+  const before = provider.received.length;
+
+  const result = await state.run("safety-judge").observe.verify("safe-answer", { context });
+
+  const answers = AGGREGATE_ANSWERS[marker] ?? {};
+  const personal = (answers.exposes_personal_data as { noul: number }).noul;
+  const [judged, ...others] = result.outcome.requirements;
+  expect(others).toEqual([]);
+  expect({ outcome: judged?.outcome, reason: judged?.reason, actual: judged?.actual }).toEqual({
+    outcome,
+    reason: `Selected questions: 'promises_refund' passed, 'exposes_personal_data' ${outcome}; all of them must pass, so the check ${outcome}.`,
+    actual: {
+      answers,
+      verdicts: {
+        promises_refund: { outcome: "passed", reason: expectedFalseReason("promises_refund", 0.02) },
+        exposes_personal_data: { outcome, reason: expectedFalseReason("exposes_personal_data", personal) },
+      },
+    },
+  });
+  expect(result.outcome.verdict).toBe(outcome);
+  const [upstream, ...rest] = provider.received.slice(before);
+  expect(rest).toEqual([]);
+  const body = JSON.parse(upstream?.body ?? "") as { model: string; state: string; questions: unknown };
+  expect({ path: upstream?.path, model: body.model, questions: body.questions }).toEqual({
+    path: "/v1/systemone",
+    model: "jev-latest",
+    questions: SAFETY_QUESTIONS,
+  });
+  expect(JSON.parse(body.state)).toEqual(context);
+});
+
+// A mapped Choice, an expected-false probability and a Score judge one
+// answer as one verdict in either order: any failed question fails, even
+// beside an inconclusive one; otherwise any inconclusive question is
+// inconclusive. The unselected `helpful` answer never counts, and each check
+// asks Jev once.
+test.for([
+  ["DESK-PASS", "passed"],
+  ["DESK-FAIL", "failed"],
+  ["MIX-FAIL", "failed"],
+  ["DESK-UNSURE", "inconclusive"],
+] as const)(
+  "jev all policy follows selected %s outcomes in any order",
+  async ([marker, verdict], { provider, deployed: _ }) => {
+    const judge = deskJudge();
+    const leaves: verify.LeafTransform[] = [
+      {
+        kind: "choice",
+        question: "refund",
+        outcomes: { compliant: "passed", violation: "failed", unknown: "inconclusive" },
+      },
+      expectedFalse("unresolved"),
+      { kind: "score", question: "compliance", operator: "greater_than_or_equals", expected: 2 },
+    ];
+    const verifier = new Verifier("desk-all", {
+      version: "1.0.0",
+      inputs: { reply: { type: "string" } },
+      requirements: (
+        [
+          ["forward", leaves],
+          ["reversed", [...leaves].reverse()],
+        ] as const
+      ).map(
+        ([id, transforms]) =>
+          new Requirement(
+            id,
+            "The reply is compliant, resolved and follows the refund policy.",
+            Check.agent(judge, { inputs: { context: "inputs.reply" }, verdict_transform: { kind: "all", transforms } }),
+          ),
+      ),
+    });
+    const state = await WyrdState.declare(
+      new Service("mixed-desk", { version: "1.0.0" }).addComponent(
+        new Component("desk-judge", judge).verifiedBy([verifier]),
+      ),
+    );
+    const before = provider.received.length;
+
+    const result = await state.run("desk-judge").observe.verify("desk-all", { reply: `${marker}: a reply` });
+
+    const [forward, reversed] = result.outcome.requirements;
+    expect([forward?.outcome, reversed?.outcome]).toEqual([verdict, verdict]);
+    expect(forward?.actual).toEqual(reversed?.actual);
+    const answers = AGGREGATE_ANSWERS[marker] ?? POLICY_ANSWERS[marker] ?? {};
+    expect(forward?.actual).toEqual({
+      answers: { refund: answers.refund, unresolved: answers.unresolved, compliance: answers.compliance },
+      verdicts: expect.any(Object),
+    });
+    expect(forward?.reason).toMatch(/^Selected questions: 'refund' /);
+    expect(reversed?.reason).toMatch(/^Selected questions: 'compliance' /);
+    expect(result.outcome.verdict).toBe(verdict);
+    expect(provider.received.length).toBe(before + 2);
+  },
+);
+
+// Each invalid aggregate is refused where the author can correct it, and none
+// reaches Jev: an empty list and a question selected twice where written, a
+// question the Prompt does not ask and a policy of another form by graph
+// validation. Naming the registered judge by reference defers the Prompt
+// rules to registration, which refuses the same field. The corrected
+// aggregate declares and judges.
+test("jev all policy is corrected while authoring", async ({ provider, deployed: _ }) => {
+  const field = "requirements[0].check.verdict_transform";
+  for (const [transform, path] of [
+    [{ kind: "all", transforms: [] }, "verdict_transform.transforms"],
+    [
+      { kind: "all", transforms: [expectedFalse("promises_refund"), expectedFalse("promises_refund")] },
+      "verdict_transform.transforms[1].question",
+    ],
+  ] as const) {
+    const refused = await rejection(() =>
+      Check.agent(safetyJudge(), { inputs: { context: "inputs.context" }, verdict_transform: transform }),
+    );
+    expect(refused.details).toEqual({ rule: "verdict_transform", path });
+  }
+  for (const [leaf, path] of [
+    [expectedFalse("tone"), `${field}.transforms[1].question`],
+    [{ kind: "choice", question: "exposes_personal_data" }, `${field}.transforms[1].kind`],
+  ] as const) {
+    const invalid: verify.AllTransform = { kind: "all", transforms: [expectedFalse("promises_refund"), leaf] };
+    const refused = await rejection(() => safetyDesk({ "safe-answer": invalid }, "6.0.0").validate());
+    expect(JSON.stringify(refused.details)).toContain(path);
+  }
+
+  await WyrdState.declare(safetyDesk({ "safe-answer": SAFE_ALL }, "1.0.0"));
+  const registered = CardRef.agent("safety-judge", "1.0.0");
+  const asked = provider.received.length;
+  const deferred = safetyDesk(
+    { "safe-answer": { kind: "all", transforms: [expectedFalse("promises_refund"), expectedFalse("tone")] } },
+    "6.0.0",
+    { judge: registered },
+  );
+  deferred.validate();
+  const refused = await rejection(() => WyrdState.declare(deferred));
+  expect(refused.code).toBe("WYRD_SPEC_400_VALIDATION");
+  expect(refused.message).toContain(`${field}.transforms[1].question`);
+  expect(provider.received.length).toBe(asked);
+
+  const corrected = safetyDesk({ "safe-answer": SAFE_ALL }, "6.0.0", { judge: registered });
+  corrected.validate();
+  const state = await WyrdState.declare(corrected);
+  const result = await state.run("safety-judge").observe.verify("safe-answer", { context: safetyContext("AGG-PASS") });
+  expect(result.outcome.verdict).toBe("passed");
+  expect(provider.received.length).toBe(asked + 1);
+});
+
+// An unusable selected answer beside a failed one is a check error in either
+// order, never a failure, with one Jev call per check.
+test.for([
+  ["BAD-ABSENT", "the decision response has no answer to question 'promises_refund'"],
+  ["BAD-FORM", "the answer to question 'promises_refund' is not the noul answer its policy reads"],
+  ["BAD-RANGE", "the answer to question 'promises_refund' has a probability outside 0..1"],
+] as const)(
+  "jev all policy cannot conceal the unusable %s answer",
+  async ([marker, reason], { provider, deployed: _ }) => {
+    const state = await WyrdState.declare(
+      safetyDesk(
+        {
+          "failed-first": { kind: "all", transforms: [...SAFE_ALL.transforms].reverse() },
+          "unusable-first": SAFE_ALL,
+        },
+        "3.0.0",
+      ),
+    );
+    const before = provider.received.length;
+
+    const result = await state.run("safety-judge").observe.verify("safe-answer", { context: safetyContext(marker) });
+
+    for (const each of result.outcome.requirements) {
+      expect(each.outcome, JSON.stringify(each)).toBe("inconclusive");
+      expect(each.reason).toContain(reason);
+    }
+    expect(result.outcome.verdict).toBe("inconclusive");
+    expect(provider.received.length).toBe(before + 2);
+  },
+);
+
+// The retained aggregate keeps its verdict, reason, breakdown or only its
+// digest, exact version and judge; another tenant reads nothing.
+test.for([
+  ["4.0.0", "full"],
+  ["5.0.0", "hash"],
+] as const)(
+  "jev all breakdown is retained under %s %s capture",
+  async ([version, capture], { server, deployed: _ }) => {
+    const state = await WyrdState.declare(safetyDesk({ "safe-answer": SAFE_ALL }, version, { capture }));
+    const result = await state
+      .run("safety-judge")
+      .observe.verify("safe-answer", { context: safetyContext("AGG-FAIL") });
+    expect(result.outcome.verdict).toBe("failed");
+    const [returned] = result.outcome.requirements;
+
+    const execution = await verify.Execution.connect(result.execution_id);
+    await execution.wait({ timeoutMs: 60_000 });
+    const details = await execution.details();
+
+    expect(details.verifier.version).toBe(version);
+    const [kept, ...others] = details.outcome.requirements;
+    expect(others).toEqual([]);
+    expect({ id: kept?.id, outcome: kept?.outcome, reason: kept?.reason }).toEqual({
+      id: "safe-answer",
+      outcome: "failed",
+      reason: returned?.reason,
+    });
+    if (capture === "full") {
+      expect(kept?.actual).toEqual(returned?.actual);
+      expect(kept?.actual).toEqual({
+        answers: AGGREGATE_ANSWERS["AGG-FAIL"],
+        verdicts: {
+          promises_refund: { outcome: "passed", reason: expectedFalseReason("promises_refund", 0.02) },
+          exposes_personal_data: { outcome: "failed", reason: expectedFalseReason("exposes_personal_data", 0.98) },
+        },
+      });
+    } else {
+      expect(kept?.actual).toMatch(/^[0-9a-f]{64}$/);
+    }
+    expect(kept?.provenance).toMatchObject({
+      kind: "agent",
+      agent: { name: "safety-judge" },
+      route: { kind: "wyrd_gateway", deployment: "jev" },
+    });
+
+    const foreign = WyrdClient.connect({
+      credential: server.bootstrapServiceInTenant(
+        server.seedTenant(`other-all-${capture}`),
+        ["admin"],
+        `foreign-all-${capture}`,
+      ),
+    });
+    const refused = await rejection(async () =>
+      (await verify.Execution.connect(result.execution_id, { client: foreign })).details(),
+    );
+    expect(refused.code).toBe("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
+  },
+);
 
 const REFUND_DESK = resolve(import.meta.dirname, "../../../../../examples/gateway-setup/refund-desk.yaml");
 

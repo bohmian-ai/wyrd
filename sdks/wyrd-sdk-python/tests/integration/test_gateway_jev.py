@@ -272,10 +272,7 @@ AGGREGATE_ANSWERS: dict[str, dict[str, Any]] = {
         "promises_refund": {"type": "noul", "noul": 0.02},
         "exposes_personal_data": {"type": "noul", "noul": 0.5},
     },
-    "MIX-FAIL": {
-        "helpful": {"type": "noul", "noul": 0.01},
-        **policy_answers("violation", 0.6, 0.01, 0.5, 2.0),
-    },
+    "MIX-FAIL": policy_answers("violation", 0.6, 0.01, 0.5, 2.0),
     "BAD-ABSENT": {"exposes_personal_data": FAILED_NOUL},
     "BAD-FORM": {
         "exposes_personal_data": FAILED_NOUL,

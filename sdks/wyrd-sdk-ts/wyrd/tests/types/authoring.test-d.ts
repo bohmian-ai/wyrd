@@ -88,7 +88,13 @@ expectTypeOf<{ readonly type: "verdict" }>().toMatchTypeOf<verify.ResponseFormat
 expectTypeOf<{
   readonly kind: "all";
   readonly transforms: readonly [
-    { readonly kind: "probability"; readonly question: "q"; readonly expected: false; readonly pass_at: 0.9; readonly fail_at: 0.1 },
+    {
+      readonly kind: "probability";
+      readonly question: "q";
+      readonly expected: false;
+      readonly pass_at: 0.9;
+      readonly fail_at: 0.1;
+    },
     { readonly kind: "choice"; readonly question: "c" },
   ];
 }>().toMatchTypeOf<verify.AllTransform>();

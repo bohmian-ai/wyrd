@@ -672,10 +672,18 @@ enum InputView {
     /// JSON-pointer units of the selected value, each under the selection's
     /// pointer in its source.
     Selected(SlotName, String),
-    /// Located units of the file read as this text or JSON format, or with
-    /// no declared format as UTF-8 lines, the units citation validation
-    /// accepts for the slot.
-    Units(SlotName, Option<MediaFormat>),
+    /// Units of the file read as this text or JSON format, or with no
+    /// declared format as UTF-8 lines, the units citation validation accepts
+    /// for the slot; located when the file holds the source's own bytes,
+    /// otherwise each citing the whole source.
+    Units {
+        /// The one original slot.
+        slot: SlotName,
+        /// The declared or stored format.
+        format: Option<MediaFormat>,
+        /// Whether the units' locations are the source's own.
+        precise: bool,
+    },
     /// One whole-source unit: the format has no located text here.
     Whole(SlotName),
     /// None: a document `fs.extract` must read first, or a file from more
@@ -1625,22 +1633,23 @@ impl Workspace {
                 "does not come from exactly one original input, so no passage of it names one source",
             ));
         };
-        match &input.origin {
-            Origin::Selected(pointer) => {
-                return Some(InputView::Selected(slot.clone(), pointer.clone()));
-            }
-            Origin::Derived => return Some(InputView::Whole(slot.clone())),
-            Origin::Original => {}
+        if let Origin::Selected(pointer) = &input.origin {
+            return Some(InputView::Selected(slot.clone(), pointer.clone()));
         }
+        let units = |format| InputView::Units {
+            slot: slot.clone(),
+            format,
+            precise: input.origin == Origin::Original,
+        };
         Some(match input.format {
-            None => InputView::Units(slot.clone(), None),
+            None => units(None),
             Some(
                 format @ (MediaFormat::Text
                 | MediaFormat::Markdown
                 | MediaFormat::Html
                 | MediaFormat::Csv
                 | MediaFormat::Json),
-            ) => InputView::Units(slot.clone(), Some(format)),
+            ) => units(Some(format)),
             Some(format) if format.is_extractable() => InputView::Unavailable(
                 "is a document: run fs.extract on it, then read or search the output's evidence view",
             ),
@@ -1691,7 +1700,7 @@ impl Workspace {
     fn units_of(&self, path: &str) -> Result<Result<Arc<[Unit]>, &'static str>, ToolError> {
         let (host, _) = self.file(path)?;
         if let Some(view) = self.input_view(path) {
-            let (slot, format) = match view {
+            let (slot, format, precise) = match view {
                 InputView::Unavailable(why) => return Ok(Err(why)),
                 InputView::Whole(slot) => return Ok(Ok(whole(slot))),
                 InputView::Selected(slot, selection) => {
@@ -1710,9 +1719,13 @@ impl Workspace {
                             other => (other, text),
                         })
                         .collect();
-                    return Ok(Ok(cited(&slot, leaves).into()));
+                    return Ok(Ok(cited(&slot, leaves, true)));
                 }
-                InputView::Units(slot, format) => (slot, format),
+                InputView::Units {
+                    slot,
+                    format,
+                    precise,
+                } => (slot, format, precise),
             };
             let size = std::fs::metadata(&host).map_err(failed)?.len();
             let _held = self.charge_memory(size)?;
@@ -1724,10 +1737,7 @@ impl Workspace {
                 },
                 None => std::str::from_utf8(&bytes).map(lines).unwrap_or_default(),
             };
-            if found.is_empty() {
-                return Ok(Ok(whole(slot)));
-            }
-            return Ok(Ok(cited(&slot, found).into()));
+            return Ok(Ok(cited(&slot, found, precise)));
         }
         let registered = {
             let views = self
@@ -1881,14 +1891,20 @@ impl Workspace {
             <[u8; 32]>::from(writer.hasher.finalize())
         };
         // The output's evidence view is its one original source's units, so a
-        // passage found in it is cited where it sits in that source.
-        let slot = self.inputs.get(path).and_then(|input| {
+        // passage found in it is cited where it sits in that source. Only a
+        // source's own bytes in a declared format have locations citation
+        // validation can read; any other lineage cites the whole source.
+        let input = self.inputs.get(path).and_then(|input| {
             let mut sources = input.sources.iter();
-            sources.next().filter(|_| sources.next().is_none())
+            let slot = sources.next().filter(|_| sources.next().is_none())?;
+            Some((
+                slot,
+                input.format.is_some() && input.origin == Origin::Original,
+            ))
         });
-        let view = slot
-            .map(|slot| -> Result<ExtractedView, ToolError> {
-                let units: Arc<[Unit]> = cited(slot, units(&output, &bytes)).into();
+        let view = input
+            .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
+                let units = cited(slot, units(&output, &bytes), precise);
                 let held = units.iter().map(|(_, text)| text.len() as u64).sum();
                 Ok(ExtractedView {
                     digest,
@@ -2388,15 +2404,20 @@ fn whole(slot: SlotName) -> Arc<[Unit]> {
     )])
 }
 
-/// `units` of one original `slot`, each with its canonical citation.
-fn cited(slot: &SlotName, units: Vec<(Locator, String)>) -> Vec<Unit> {
+/// `units` of one original `slot`, each with its canonical citation: at its
+/// location when `precise`, otherwise naming the whole source while keeping
+/// its text searchable. No units at all is one whole-source unit.
+fn cited(slot: &SlotName, units: Vec<(Locator, String)>, precise: bool) -> Arc<[Unit]> {
+    if units.is_empty() {
+        return whole(slot.clone());
+    }
     units
         .into_iter()
         .map(|(locator, text)| {
             (
                 Citation {
                     slot: slot.clone(),
-                    locator: Some(locator),
+                    locator: precise.then_some(locator),
                 },
                 text,
             )

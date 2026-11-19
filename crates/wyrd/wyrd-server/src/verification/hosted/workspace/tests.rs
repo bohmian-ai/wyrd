@@ -1352,3 +1352,290 @@ fn evidence_search_keeps_host_failures() {
     );
     assert!(busy_stop(&searched, "memory"), "{searched:?}");
 }
+
+/// The canonical citation of slot `evidence` at `locator`.
+fn evidence_at(locator: Option<Locator>) -> Citation {
+    Citation {
+        slot: SlotName::new("evidence").expect("slot"),
+        locator,
+    }
+}
+
+/// The source citation of each unit `read_evidence` returned for `path`.
+///
+/// # Panics
+/// Panics when the read is refused or a source does not decode.
+fn sources(workspace: &Workspace, path: &str, references: &EvidenceReferences) -> Vec<Citation> {
+    let read = workspace
+        .read_evidence(path, 0, references)
+        .expect("evidence read");
+    read["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .map(|unit| serde_json::from_value(unit["source"].clone()).expect("a citation"))
+        .collect()
+}
+
+/// An extracted PDF's evidence view is its original pages: a page-3 passage
+/// is cited as the PDF's page 3, never a line of the extraction JSON, whose
+/// own locked shape is unchanged. Once `code.run` or `fs.write` changes the
+/// output its view is gone while file reads still work, a reference issued
+/// before still names page 3, and extracting again to a new path restores a
+/// view. Scratch with no original never has one.
+///
+/// # Panics
+/// Panics when a citation, refusal, listing flag, or file read differs.
+#[test]
+fn extracted_documents_cite_their_original_pages_while_unchanged() {
+    let workspace = open(vec![staged(
+        "/inputs/policy.pdf",
+        sample("three-pages.pdf"),
+        MediaFormat::Pdf,
+    )])
+    .expect("materializes");
+    let references = EvidenceReferences::new();
+    workspace
+        .extract("/inputs/policy.pdf", "/work/policy.json")
+        .expect("extracts");
+    let output: Value = serde_json::from_slice(
+        &std::fs::read(workspace.work_dir().join("policy.json")).expect("output"),
+    )
+    .expect("JSON output");
+    assert_eq!(
+        output,
+        json!({"format": "pdf", "pages": [
+            {"number": 1, "text": "Returns policy overview"},
+            {"number": 2, "text": "Shipping times vary by region"},
+            {"number": 3, "text": "Refunds are issued within 14 days of approval"},
+        ]})
+    );
+    assert_eq!(
+        sources(&workspace, "/work/policy.json", &references),
+        (1..=3)
+            .map(|page| evidence_at(Some(Locator::Page(page))))
+            .collect::<Vec<_>>()
+    );
+    let found = workspace
+        .search(
+            &evidence_search("14 days", "/work/policy.json"),
+            &references,
+        )
+        .expect("search");
+    let [hit] = found["matches"].as_array().expect("matches").as_slice() else {
+        panic!("one match: {found}");
+    };
+    assert_eq!(
+        hit["source"],
+        json!({"slot": "evidence", "locator": {"page": 3}})
+    );
+    let issued = hit["reference"].as_str().expect("reference").to_owned();
+
+    std::fs::write(
+        workspace.work_dir().join("policy.json"),
+        "{\"edited\": true}\n",
+    )
+    .expect("code.run edits the output");
+    assert_eq!(
+        refusal(workspace.read_evidence("/work/policy.json", 0, &references)),
+        invalid("evidence_view")
+    );
+    let read = workspace.read("/work/policy.json", 0).expect("file read");
+    assert_eq!(read["units"][0]["text"], "{\"edited\": true}");
+    assert_eq!(
+        references.resolve(&issued),
+        Some(evidence_at(Some(Locator::Page(3))))
+    );
+
+    workspace
+        .extract("/inputs/policy.pdf", "/work/again.json")
+        .expect("extracts again");
+    let restored = workspace
+        .search(&evidence_search("14 days", "/work/again.json"), &references)
+        .expect("search");
+    assert_eq!(
+        restored["matches"][0]["source"]["locator"],
+        json!({"page": 3})
+    );
+    workspace
+        .write("/work/again.json", "{}")
+        .expect("fs.write replaces the output");
+    assert_eq!(
+        refusal(workspace.read_evidence("/work/again.json", 0, &references)),
+        invalid("evidence_view")
+    );
+
+    workspace
+        .write("/work/notes.txt", "Refunds are issued within 14 days\n")
+        .expect("scratch");
+    assert_eq!(
+        refusal(workspace.read_evidence("/work/notes.txt", 0, &references)),
+        invalid("evidence_view")
+    );
+    let listed = workspace.list("/work").expect("list");
+    let flags: BTreeMap<String, Value> = listed["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|file| {
+            (
+                file["path"].as_str().expect("path").to_owned(),
+                file["evidence"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        BTreeMap::from([
+            ("/work/again.json".to_owned(), json!(false)),
+            ("/work/notes.txt".to_owned(), json!(false)),
+            ("/work/policy.json".to_owned(), json!(false)),
+        ])
+    );
+}
+
+/// Extracted slides cite their slide, and extracted DOCX and XLSX text cite
+/// the canonical extraction pointers citation validation accepts for the
+/// original, each under the document's own slot.
+///
+/// # Panics
+/// Panics when a document's view cites another kind of location.
+#[test]
+fn extracted_office_documents_cite_their_original_coordinates() {
+    let workspace = open(vec![
+        staged(
+            "/inputs/deck.pptx",
+            sample("sample.pptx"),
+            MediaFormat::Pptx,
+        ),
+        staged(
+            "/inputs/memo.docx",
+            sample("sample.docx"),
+            MediaFormat::Docx,
+        ),
+        staged(
+            "/inputs/sheet.xlsx",
+            sample("sample.xlsx"),
+            MediaFormat::Xlsx,
+        ),
+    ])
+    .expect("materializes");
+    let references = EvidenceReferences::new();
+    for (input, output, format) in [
+        ("/inputs/deck.pptx", "/work/deck.json", MediaFormat::Pptx),
+        ("/inputs/memo.docx", "/work/memo.json", MediaFormat::Docx),
+        ("/inputs/sheet.xlsx", "/work/sheet.json", MediaFormat::Xlsx),
+    ] {
+        workspace.extract(input, output).expect("extracts");
+        let bytes = std::fs::read(workspace.host(input).expect("host")).expect("input");
+        let expected = units(
+            &Extraction::new(&HostedLimits::default().extract())
+                .run(&bytes, format)
+                .expect("extracts"),
+            &bytes,
+        );
+        assert!(!expected.is_empty(), "{input}");
+        assert_eq!(
+            sources(&workspace, output, &references),
+            expected
+                .into_iter()
+                .map(|(locator, _)| evidence_at(Some(locator)))
+                .collect::<Vec<_>>(),
+            "{input}"
+        );
+    }
+    assert!(
+        sources(&workspace, "/work/deck.json", &references)
+            .iter()
+            .all(|citation| matches!(citation.locator, Some(Locator::Slide(_))))
+    );
+}
+
+/// A file holding a value selected from a JSON slot cites that value's
+/// leaves under the selection's pointer in the slot and shows nothing of
+/// the slot beyond it; a file derived at no known coordinate offers only
+/// its whole source.
+///
+/// # Panics
+/// Panics when a pointer misses the selection, a sibling shows, or a
+/// derived file cites a location.
+#[test]
+fn selected_and_derived_json_keep_honest_coordinates() {
+    let mut workspace = open(vec![
+        staged(
+            "/inputs/notes/n07.json",
+            br#"{"amount": 120, "memo": "over the limit"}"#.to_vec(),
+            MediaFormat::Json,
+        ),
+        staged(
+            "/inputs/summary.json",
+            br#"{"hits": ["n07"]}"#.to_vec(),
+            MediaFormat::Json,
+        ),
+    ])
+    .expect("materializes");
+    let selected = workspace
+        .inputs
+        .get_mut("/inputs/notes/n07.json")
+        .expect("input");
+    selected.origin = Origin::Selected("/notes/n07".to_owned());
+    workspace
+        .inputs
+        .get_mut("/inputs/summary.json")
+        .expect("input")
+        .origin = Origin::Derived;
+    let references = EvidenceReferences::new();
+
+    let read = workspace
+        .read_evidence("/inputs/notes/n07.json", 0, &references)
+        .expect("evidence read");
+    let units: BTreeMap<String, Value> = read["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .map(|unit| {
+            let pointer = unit["source"]["locator"]["json_pointer"]
+                .as_str()
+                .expect("pointer");
+            (pointer.to_owned(), unit["text"].clone())
+        })
+        .collect();
+    assert_eq!(
+        units,
+        BTreeMap::from([
+            ("/notes/n07/amount".to_owned(), json!("120")),
+            ("/notes/n07/memo".to_owned(), json!("over the limit")),
+        ])
+    );
+    assert_eq!(
+        sources(&workspace, "/inputs/summary.json", &references),
+        [evidence_at(None)]
+    );
+}
+
+/// A document whose format nothing declared, such as an uploaded Artifact
+/// file with no content type, still extracts by its extension, and its
+/// pages stay searchable, but each cites only the whole source: citation
+/// validation cannot read its pages, so no page of it can be cited.
+///
+/// # Panics
+/// Panics when the view cites a page of an undeclared document.
+#[test]
+fn an_undeclared_document_offers_only_its_whole_source() {
+    let workspace = open(vec![Staged {
+        format: None,
+        ..staged(
+            "/inputs/policy.pdf",
+            sample("three-pages.pdf"),
+            MediaFormat::Pdf,
+        )
+    }])
+    .expect("materializes");
+    workspace
+        .extract("/inputs/policy.pdf", "/work/policy.json")
+        .expect("extracts by extension");
+    assert_eq!(
+        sources(&workspace, "/work/policy.json", &EvidenceReferences::new()),
+        [evidence_at(None), evidence_at(None), evidence_at(None)]
+    );
+}

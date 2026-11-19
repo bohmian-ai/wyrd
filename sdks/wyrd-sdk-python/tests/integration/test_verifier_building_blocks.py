@@ -1940,6 +1940,66 @@ def test_a_judge_cites_the_evidence_its_tools_returned(
     }, schema
 
 
+THREE_PAGES = FIXTURES / "cards/verifier_building_blocks/samples/three-pages.pdf"
+"""A three-page PDF whose page 3 says refunds are issued within 14 days."""
+
+REWRITE = "from pathlib import Path\nPath('/work/policy.json').write_text('{}')"
+"""``code.run`` source replacing the extraction output."""
+
+
+def test_an_extracted_page_is_cited_as_the_original_page(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "page-desk")
+    asked = len(receiver.to("/v1/chat/completions"))
+    page_search = {"query": "14 days", "view": "evidence"}
+    script: list[tuple[str, dict[str, object]]] = [
+        ("fs.extract", {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"}),
+        ("fs.read", {"path": "/work/policy.json"}),
+        ("fs.search", {**page_search, "path": "/work/policy.json"}),
+        ("code.run", {"source": REWRITE}),
+        ("fs.read", {"path": "/work/policy.json", "view": "evidence"}),
+        ("fs.read", {"path": "/work/policy.json"}),
+        ("fs.extract", {"path": "/inputs/policy.pdf", "output_path": "/work/again.json"}),
+        ("fs.write", {"path": "/work/notes.txt", "content": "Refunds are issued within 14 days\n"}),
+        ("fs.search", {**page_search, "path": "/work"}),
+    ]
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
+
+    # The judge cites the page-3 passage it found before the extraction was rewritten.
+    result = probe.state.run().observe.verify(
+        probe.verifier,
+        judge={"calls": calls, "cite": [{"result": 2, "item": 0}]},
+        policy=verify.File(THREE_PAGES, format="pdf"),
+    )
+    supported = requirement(result, "supported")
+    final = receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+    [extracted, raw, found, _, stale, edited, again, _, both] = [
+        each["content"] for each in final if each.get("role") == "tool"
+    ]
+
+    # The extraction keeps its locked shape; the page-3 passage is cited as page 3 of the PDF.
+    assert json.loads(extracted)["evidence"] is True
+    assert '"pages"' in "".join(text for _, text in lines(json.loads(raw)))
+    [hit] = json.loads(found)["matches"]
+    pdf = hit["source"]["slot"]
+    assert hit["source"] == {"slot": pdf, "locator": {"page": 3}}
+    # Once code.run rewrites the output its mapping is gone, yet the file still reads.
+    assert "evidence_view" in stale, stale
+    assert lines(json.loads(edited)) == [(1, "{}")]
+    # A fresh extraction restores provenance; scratch with the same words has none.
+    assert json.loads(again)["evidence"] is True
+    assert [(each["path"], each["source"]) for each in json.loads(both)["matches"]] == [
+        ("/work/again.json", {"slot": pdf, "locator": {"page": 3}})
+    ]
+    assert json.loads(both)["unavailable"] == 2, "the rewritten output and the scratch note"
+
+    # The reference issued before the rewrite still names the pinned original page.
+    assert supported["outcome"] == "passed", supported
+    assert supported["citations"] == [{"slot": pdf, "locator": {"page": 3}}]
+    assert "rejected_citations" not in supported
+
+
 def test_artifact_workspace_refusals_preserve_authority(
     cards: Cards,
     wyrd_server: WyrdTestServer,

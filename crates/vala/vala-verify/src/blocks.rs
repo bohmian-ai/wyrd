@@ -491,6 +491,37 @@ mod tests {
 
     use super::*;
 
+    /// A selection from JSON evidence names its slot and the RFC 6901
+    /// pointer of the selected value, escaping `~` and `/`; a wildcard
+    /// selection and an owned value have no single coordinate.
+    ///
+    /// # Panics
+    /// Panics when a pointer or its absence differs.
+    #[test]
+    fn a_selection_knows_where_it_sits_in_its_slot() {
+        let slot = SlotName::new("notes").expect("slot");
+        let evidence = Arc::new(BTreeMap::from([(
+            slot.clone(),
+            InputDeclaration::Json {
+                value: json!({"a/b": [0, 1, {"c~d": "x"}]}),
+            },
+        )]));
+        let path = [
+            PathSegment::Field("a/b".to_owned()),
+            PathSegment::Index(2),
+            PathSegment::Field("c~d".to_owned()),
+        ];
+        let bound = BoundJson::evidence(&evidence, &slot, &path).expect("selects");
+        assert_eq!(bound.origin(), Some((&slot, "/a~1b/2/c~0d".to_owned())));
+        assert_eq!(
+            BoundJson::evidence(&evidence, &slot, &[])
+                .expect("selects")
+                .origin(),
+            Some((&slot, String::new()))
+        );
+        assert_eq!(BoundJson::from(json!(1)).origin(), None);
+    }
+
     /// Echoes its `from` input so the test can observe what the engine
     /// handed over.
     struct Echo;

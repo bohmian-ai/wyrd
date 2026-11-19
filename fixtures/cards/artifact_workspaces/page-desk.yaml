@@ -1,0 +1,9 @@
+# A Service whose one Verifier judges a mounted PDF by citing what its tools found; see page-desk-check.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: page-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./page-desk-check.yaml

@@ -381,6 +381,30 @@ do not manufacture historical TDD evidence for the already committed smoke.
    existing hosted extraction/workspace tests plus the connected SDK journey.
    Incorrect original coordinates or stale provenance supplies RED.
 
+   **Evidence.**
+   - **Connected journey (Python).** `test_an_extracted_page_is_cited_as_the_original_page` declares `page-desk` (`fixtures/cards/artifact_workspaces/page-desk*.yaml`). The PDF is a declared `media` input (`format="pdf"`), the new three-page fixture `fixtures/cards/verifier_building_blocks/samples/three-pages.pdf`, mounted at `/inputs/policy.pdf`. The scripted judge does the following:
+     - It extracts the PDF to `/work/policy.json` and reads it in file view: the locked `pages` shape is unchanged.
+     - It searches the evidence view for the page-3 passage, whose source is `{slot, page 3}`.
+     - `code.run` rewrites the output. An evidence read is then refused `evidence_view`, while the file read returns `{}`.
+     - It re-extracts to `/work/again.json` and writes the same words to scratch `/work/notes.txt`. A `/work` evidence search then finds page 3 only in `again.json`, with `unavailable: 2`: the rewritten output and the scratch note.
+     - The judge cites the reference issued before the rewrite. The SDK result's citation is `{slot, page 3}`, with no rejections.
+     - Assertions use the tool results the mock received.
+     - Command: `pyint.sh -m integration tests/integration/test_verifier_building_blocks.py -k an_extracted_page_is_cited`, after `py:setup`: 1 passed in 3.0 s. The whole file: 44 passed in 110 s.
+     - It passed on its first run. The scenario 6 production code preceded it, so there is no historical RED.
+   - **Hosted workspace (reader owners).** The workspace tests cover each owner:
+     - `extracted_documents_cite_their_original_pages_while_unchanged`: the real PDF gives pages 1–3. The output is changed both through the host filesystem (as `code.run` changes it) and through `fs.write`, which may overwrite. Each change refuses the evidence view, keeps file reads, and keeps the issued reference on page 3. Re-extraction restores the view, and the scratch file and both changed outputs list `evidence: false`.
+     - `extracted_office_documents_cite_their_original_coordinates`: PPTX slides, DOCX and XLSX units equal `wyrd_loader::units` over the same bytes, the units citation validation accepts. JSON pointers are proven in scenario 6's variant test.
+     - `selected_and_derived_json_keep_honest_coordinates`: a value selected at `/notes/n07` shows only its leaves, `/notes/n07/amount` and `/notes/n07/memo`. A derived file cites only the whole source.
+     - vala-verify `blocks::tests::a_selection_knows_where_it_sits_in_its_slot`: RFC 6901 escaping, root and owned values.
+     - These passed on their first run; their code preceded them.
+   - **Undeclared documents (RED → GREEN).** `an_undeclared_document_offers_only_its_whole_source`:
+     - RED: an extracted PDF with no declared format (an uploaded Artifact file with no content type) cited `page 1..3`. Citation validation reads such a file as UTF-8 lines, so those citations would have been rejected or wrong.
+     - Fix: an extraction or `/inputs` unit is precise only for a declared format and the source's own bytes. Otherwise each unit stays searchable but cites the whole source, which is what "known lineage without exact mapping permits only whole-source references" requires.
+     - GREEN: `cargo nextest run --locked -p wyrd-server --lib -E 'test(/verification::hosted::workspace::tests/)'`, 21 passed in 0.09 s. `cargo nextest run --locked -p vala-verify --lib -E 'test(/a_selection_knows_where_it_sits_in_its_slot/)'`: 1 passed.
+   - **Checks:** `cargo fmt --all --check`, clippy over `wyrd-server` and `vala-verify` (all targets), `py:lints`, `py:typecheck` and `git diff --check` are clean.
+   - **TDD:** VIOLATED for the extraction view, invalidation and `Origin` code, which preceded these tests. PASS for the undeclared-document fix.
+   - Behavioral status: PASS.
+
 8. **Only this attempt's issued references become recorded evidence — REQ-020.**
    A judge selects a reference returned by its own tools; resolve it before
    session teardown and read the canonical citation back afterward. Contrast

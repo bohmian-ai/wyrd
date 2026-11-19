@@ -185,13 +185,14 @@ A citation names the original slot, the `attachment_<n>` slot a fixed workspace 
 
 ### Decision answers
 
-A Jev `system_one` Prompt answers fixed questions instead of a verdict. An Agent check reads one answer through `verdict_transform`, which only checks take, never steps; the Prompt keeps no `response_format`:
+A Jev `system_one` Prompt answers fixed questions instead of a verdict. An Agent check reads its answers through `verdict_transform`, which only checks take, never steps; the Prompt keeps no `response_format`:
 
 | `kind` | Fields | Reads | Outcome |
 | --- | --- | --- | --- |
 | `choice` | `question`, optional `outcomes` | A `choice` question | The selected label, which must be `passed`, `failed`, or `inconclusive`; `outcomes` instead maps every declared label to one of them |
 | `probability` | `question`, `expected`, `pass_at`, `fail_at` | A `noul` question | With `q` the probability of `expected`: `passed` when `q >= pass_at`, `failed` when `q <= fail_at`, else `inconclusive`; `0 <= fail_at < pass_at <= 1` |
 | `score` | `question`, `operator`, `expected` | A `score` question | `passed` when the score compares true with a scalar [operator](#comparison-operators), else `failed` |
+| `all` | `transforms`: one or more `choice`, `probability`, or `score` policies, each selecting a different question | The selected questions of the one answer | `failed` if any selected question fails; otherwise `inconclusive` if any is inconclusive; otherwise `passed` |
 
 ```yaml
 check:
@@ -201,7 +202,9 @@ check:
   verdict_transform: {kind: choice, question: refund_policy}
 ```
 
-The reason states the selected answer and the policy, such as `Question 'refund_policy' selected 'failed' (confidence 1).`. The verdict has no citations, and the requirement's `actual` is the selected native answer, retained under `context_capture`. A missing answer, an answer of another form, an undeclared label, or a value outside its range makes the requirement `inconclusive` with the reason. [Gateway setup](https://github.com/bohmian-ai/wyrd/tree/main/examples/gateway-setup) has a runnable example.
+The reason states the selected answer and the policy, such as `Question 'refund_policy' selected 'failed' (confidence 1).`. The verdict has no citations, and the requirement's `actual` is the selected native answer, retained under `context_capture`. A missing answer, an answer of another form, an undeclared label, or a value outside its range makes the requirement `inconclusive` with the reason.
+
+An `all` policy asks once and gives one verdict. Its reason names each selected question's outcome, such as `Selected questions: 'promises_refund' passed, 'exposes_personal_data' failed; all of them must pass, so the check failed.`, and its `actual` is `{answers, verdicts}`: each selected native answer and each question's `outcome` and `reason`, by question key. Unselected answers do not count. Every selected answer is checked before the outcome is decided, so an unusable one makes the requirement `inconclusive` even beside a failed one. An `all` policy does not nest. [Gateway setup](https://github.com/bohmian-ai/wyrd/tree/main/examples/gateway-setup) has a runnable example.
 
 An Agent step's Prompt may instead declare `response_format: code_review`, the standard code review report Wyrd renders on a pull request's Check and review; it takes no `data`. See [Review a pull request](/build-and-verify/verify/review-a-pull-request/).
 
@@ -247,5 +250,5 @@ Common `rule` values in `WYRD_SPEC_400_VALIDATION`:
 | `pass_rate` | `threshold` is not above 0 and at most 1 |
 | `check_response_format` | A `code` check's `response_format` names an unknown format or an invalid `data` schema |
 | `check_agent_schema` | A check Agent's Prompt cannot produce a verdict, or declares `data` without requiring an object |
-| `verdict_transform` | A `verdict_transform` names an unknown or blank question, reads another question form, leaves a `choice` label unmapped, maps an undeclared one, or has invalid thresholds or a non-scalar operator |
+| `verdict_transform` | A `verdict_transform` names an unknown or blank question, reads another question form, leaves a `choice` label unmapped, maps an undeclared one, or has invalid thresholds or a non-scalar operator; an `all` policy lists no policy or selects a question twice |
 | `verdict_transform_prompt` | A `verdict_transform` judges with an Agent whose Prompt is not a Jev `system_one` Prompt |

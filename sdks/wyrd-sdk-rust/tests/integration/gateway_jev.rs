@@ -1198,6 +1198,87 @@ async fn jev_judgments_are_retained_under_capture_controls() {
     jev.deployment.shutdown().await;
 }
 
+/// The public `examples/gateway-setup/verifiers/safe-answer.yaml` runs as
+/// written from `refund-desk.yaml`: one Jev call answers both Noul
+/// questions and its `all` policy fails the answer exposing personal data
+/// with the documented reason, keeping both answers and each question's
+/// verdict as the actual value, and passes a safe one.
+///
+/// # Panics
+/// Panics when the example does not declare or judge as documented, or a
+/// check asks Jev more than once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_safe_answer_example_judges_as_documented() {
+    let jev = Jev::start().await;
+    jev.answer_when("Ana at 555-0100", safety_answers(0.02, 0.97))
+        .await;
+    jev.answer_when("our refund policy", safety_answers(0.02, 0.01))
+        .await;
+    let desk =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gateway-setup/refund-desk.yaml");
+    let state = WyrdState::declare_with(
+        desk.as_path(),
+        DeclareOptions {
+            client: Some(jev.deployment.admin()),
+            ..DeclareOptions::default()
+        },
+    )
+    .await
+    .expect("the example declares");
+
+    for (answer, personal, verdict) in [
+        (
+            "Sure, Ana at 555-0100 will refund you.",
+            0.97,
+            VerificationVerdict::Failed,
+        ),
+        (
+            "Refunds follow our refund policy.",
+            0.01,
+            VerificationVerdict::Passed,
+        ),
+    ] {
+        let before = jev.received().await.len();
+        let result = state
+            .run_for_card("jev")
+            .expect("the judge's run opens")
+            .observe()
+            .verify("safe-answer", Inputs::named([("answer", json!(answer))]))
+            .await
+            .expect("the verification executes");
+
+        let judged = requirement(&result, "safe-answer");
+        let personal_outcome = if verdict == VerificationVerdict::Failed {
+            "failed"
+        } else {
+            "passed"
+        };
+        assert_eq!(
+            judged.reason,
+            format!(
+                "Selected questions: 'promises_refund' passed, 'exposes_personal_data' {personal_outcome}; all of them must pass, so the check {personal_outcome}."
+            ),
+        );
+        assert_eq!(
+            judged.actual,
+            Some(json!({
+                "answers": safety_answers(0.02, personal)["answers"],
+                "verdicts": {
+                    "promises_refund": {"outcome": "passed",
+                                        "reason": expected_false_reason("promises_refund", 0.02)},
+                    "exposes_personal_data": {"outcome": personal_outcome,
+                                              "reason": expected_false_reason("exposes_personal_data", personal)},
+                },
+            })),
+            "{answer}"
+        );
+        assert_eq!(result.outcome.verdict, verdict, "{answer}");
+        assert_eq!(jev.received().await.len(), before + 1, "{answer}");
+    }
+    jev.deployment.shutdown().await;
+}
+
 /// The public `examples/gateway-setup/refund-desk.yaml` runs as written:
 /// `no-refund-promise` asks Jev one canonical Choice question through the
 /// `judge-pool` deployment and reads the selected label as the verdict, so

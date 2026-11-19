@@ -119,6 +119,18 @@ fixtures.
    `sdks/wyrd-sdk-rust/tests/integration/gateway_jev.rs::jev_refund_example_judges_as_documented`
    declares and verifies these files.
 
+7. Ask several questions in one call. `verifiers/safe-answer.yaml` asks Jev two
+   Noul questions about the same answer, and its `all` policy makes them one
+   verdict: either question failing fails it, otherwise either being unsure
+   makes it inconclusive. Verifying `answer: "Sure, Ana at 555-0100 will refund
+   you."` with a refund answer of 0.02 and a personal-data answer of 0.97
+   fails with the reason `Selected questions: 'promises_refund' passed,
+   'exposes_personal_data' failed; all of them must pass, so the check
+   failed.`, and the requirement's `actual` keeps both answers and each
+   question's verdict. The journey
+   `sdks/wyrd-sdk-rust/tests/integration/gateway_jev.rs::jev_safe_answer_example_judges_as_documented`
+   declares and verifies it.
+
 `wyrd gateway credential revoke <name>` is permanent: every deployment using
 that credential stops serving, and the name cannot be put again. To recover,
 put the key under a new name and point the deployment's `auth.credential` at it.

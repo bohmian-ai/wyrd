@@ -35,9 +35,17 @@ or counter, a mismatched population, zero CPU, a failed record); a busy
 driver does not invalidate a smoke. A full command never runs a smoke first:
 run `--smoke` on the same command, or `bench:smoke` for every default plan's
 smoke. Every L1 experiment takes up to 5 minutes (Verification, Gateway,
-Bifrost `hot` and `parquet`) except Bifrost `writes-parquet`, which takes up
-to 8 (480 s), so `bench:l1:bifrost` takes up to 18 minutes (1,080 s) and
-`bench:l1` up to 28 in all. An L2 engine takes 20 to 30 minutes.
+Bifrost `hot`, `parquet` and `ui-sql`) except Bifrost `writes-parquet`,
+which takes up to 8 (480 s), so `bench:l1:bifrost` takes up to 23 minutes
+(1,380 s) and `bench:l1` up to 33 in all. An L2 engine takes 20 to 30 minutes.
+
+Two extended Bifrost experiments run only when selected, never inside
+`bench:l1:bifrost` or `bench:l1`, each up to 5 minutes with its own record:
+`bench:l1:bifrost:ui:10x` (`ui-sql-10x`) runs `ui-sql` over ten times the
+journey's requests, and `bench:l1:bifrost:ui:learned` (`ui-sql-learned`) runs
+it after a published span sample taught the server a span Variant layout.
+They are the volume and layout comparisons for `ui-sql`, not part of a
+complete L1 suite.
 
 ## Prerequisites
 
@@ -94,7 +102,14 @@ configuration declares server limits.
   latency cell the server and client p50/p95/p99.
 - **Bytes have declared sources.** Writes report rows, retained Arrow MiB
   (uncompressed), and encoded OTLP wire MiB. Queries report the mean scanned
-  rows and bytes of each query's own executed plan, from the same snapshots. The L1
+  rows and bytes of each query's own executed plan, from the same snapshots.
+  Those are physical Parquet facts; a memtable batch is never one. `ui-sql`
+  also reports `memtable_rows_per_query` and `memtable_bytes_per_query`: the
+  captured memtable rows Scribe live reads examined after batch pruning and
+  before any row filter, and the recorded decoded Arrow bytes of the columns
+  they read, from the window's `bifrost_scribe_live_rows_examined_total` and
+  `bifrost_scribe_live_bytes_examined_total` movement per answered query;
+  missing, never zero, without the counter or an answered query. The L1
   storage ratio is published Parquet bytes over retained Arrow bytes of one
   settled sample per path, excluding WAL, staging, and catalog bytes.
 - The `timing` control records the method, precision, range, series bounds,
@@ -385,6 +400,16 @@ diagnostics says they are unavailable. Gateway L1 records each phase of
 `server_elapsed`, `provider_excluded`, and `residual`, and the Scribe
 `outbox_write.scribe` batch writes, each over its own window population.
 
+After the diagnostics, `capacity report` lists each measured repetition's
+server window: every timing series by boundary, outcome, case, and phase;
+every scan series; and every counter that moved, gauge, and histogram with an
+observation, read from the window's two snapshots the run keeps under
+`timings/<step>/repetition-N.json` in its raw evidence directory. Counts,
+nearest-rank bucket bounds, and mean bounds are of that window alone.
+Oracle's `oracle_query_profile_*_total{event}` counters break a query's time
+into planning and operator stages, such as `Oracle.physical_planning`,
+`LiveScribeExec.fragment_open_time`, and `DataSourceExec.time_elapsed_opening`.
+
 When reporting a run, paste this report, fresh or regenerated with
 `capacity report <record>`, and append interpretation below it. Do not
 replace it with hand-built tables or extract results from raw snapshots.
@@ -432,11 +457,33 @@ invocation on every platform, and saves the captures under the run's
 missing or a capture fails, the record carries a note instead, and the
 verdict is unchanged.
 
+Run a profiled experiment with its normal task, narrowed to the steps in
+question:
+
+```bash
+mise run bench:l1:gateway -- --profile cpu --steps buffered-64kib-capture-metadata.c64
+```
+
+The captures land in the run's `profiles/` directory,
+`target/benchmarks/<engine>/<experiment>/<UTC start>/profiles/`, and the
+printed report lists each one. Read a CPU capture with the harness:
+
+```bash
+target/profiling/release/capacity profile profiles/<step>/cpu-server-<pid>.json.gz              # every thread group
+target/profiling/release/capacity profile profiles/<step>/cpu-server-<pid>.json.gz wyrd-scribe  # threads whose name contains it
+```
+
+For each thread group it prints the samples (about 1 ms of CPU each), then
+the top functions by self and by inclusive samples. Thread names are cut to
+15 characters (`wyrd-scribe-ing`, `tokio-rt-worker`), so filter by a prefix. `samply load` opens the
+same capture as a flame graph.
+
 A heap capture (`heap` or `both`) profiles the server. Once the fixtures are
 loaded, the run asks the `bench` server build to start sampling its heap:
 about one allocation per 512 KiB allocated, recorded with its call stack,
 through the same mimalloc allocator the server always uses. After each
-measured step, the run saves `profiles/heap-<step>.pb.gz`, a symbolized pprof
+measured step, the run saves `profiles/heap-<role>-<step>.pb.gz` for the
+server and the driver, a symbolized pprof
 profile with Go's four heap sample types: `alloc_space` and `alloc_objects`
 count everything the steps so far allocated, freed or not, and `inuse_space`
 and `inuse_objects` what they still hold. Memory allocated before sampling
@@ -447,12 +494,12 @@ frees before it ends is gone from `inuse_space`, but the allocator may keep
 its pages. `alloc_space` shows which code allocated it.
 
 ```bash
-pprof -top profiles/heap-<step>.pb.gz                      # what is held after <step>
-pprof -top -base profiles/heap-<earlier>.pb.gz profiles/heap-<step>.pb.gz  # what <step> still holds beyond <earlier>
-pprof -top -sample_index=alloc_space -base profiles/heap-<earlier>.pb.gz profiles/heap-<step>.pb.gz  # what <step> allocated
+pprof -top profiles/heap-server-<step>.pb.gz                                      # what is held after <step>
+pprof -top -base profiles/heap-server-<earlier>.pb.gz profiles/heap-server-<step>.pb.gz  # what <step> still holds beyond <earlier>
+pprof -top -sample_index=alloc_space -base profiles/heap-server-<earlier>.pb.gz profiles/heap-server-<step>.pb.gz  # what <step> allocated
 ```
 
-`pprof` is Google's profile viewer (`go install github.com/google/pprof@latest`);
+`pprof` is Google's profile viewer, installed locally (`go install github.com/google/pprof@latest`);
 `-http=:8080` opens a flame graph. Each stack starts at the code that asked
 for memory, with the allocator and the standard library's `Vec` and `Box`
 plumbing trimmed. Inlined frames carry short names in the bench build's

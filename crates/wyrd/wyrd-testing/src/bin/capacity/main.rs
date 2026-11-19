@@ -9,6 +9,9 @@
 //! - `l2 <engine>`: competing open-loop work through capacity, overload, and
 //!   recovery, through `mise run bench:l2:<engine>`.
 //! - `report <record.json>`: regenerates a persisted record's report.
+//! - `profile <cpu-capture.json.gz> [thread-name]`: lists the functions each
+//!   sampled thread group of a CPU capture spends its samples in, from its
+//!   Samply symbol sidecar.
 //! - `results`: writes every recorded run of `benchmarks/history/` into one HTML
 //!   page at `target/benchmarks/results.html`, through
 //!   `mise run bench:results`.
@@ -138,6 +141,19 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
+        (Some("profile"), _, _) if (3..=4).contains(&arguments.len()) => {
+            let threads = arguments.get(3).map_or("", String::as_str);
+            match levels::cpu_report(Path::new(&arguments[2]), threads) {
+                Ok(report) => {
+                    print!("{report}");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("capacity profile: {message}");
+                    2
+                }
+            }
+        }
         (Some("results"), _, _) if arguments.len() == 2 => {
             let out = root.join(RESULTS);
             match levels::results(root, &out) {
@@ -153,7 +169,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
         }
         _ => {
             eprintln!(
-                "capacity: expected `l1 [bifrost [writes-parquet|hot|parquet]|verification|gateway]`, `l2 <bifrost|verification|gateway>`, `report <record.json>`, or `results`, got {:?}",
+                "capacity: expected `l1 [bifrost [writes-parquet|hot|parquet]|verification|gateway]`, `l2 <bifrost|verification|gateway>`, `report <record.json>`, `profile <cpu-capture.json.gz> [thread-name]`, or `results`, got {:?}",
                 &arguments[1.min(arguments.len())..]
             );
             2
@@ -554,10 +570,100 @@ mod tests {
             declare(Engine::Bifrost, Level::One, &rest, host, &root)
         };
         assert_eq!(
-            query::Experiment::ALL.map(query::Experiment::name),
-            ["writes-parquet", "hot", "parquet"],
-            "a complete Bifrost L1 suite is three records"
+            query::Experiment::ALL
+                .map(query::Experiment::name)
+                .as_slice(),
+            ["writes-parquet", "hot", "parquet", "ui-sql"],
+            "a complete Bifrost L1 suite is four records"
         );
+        let ui = query::Experiment::parse("ui-sql")
+            .map(|ui| experiment(ui, &[], HOST))
+            .expect("ui-sql is an L1 experiment");
+        assert!(ui.refusals().is_empty(), "{:?}", ui.refusals());
+        for control in ["fixture", "limits", "workload", "corpus"] {
+            assert!(ui.controls.contains_key(control), "ui-sql {control}");
+        }
+        assert_eq!(
+            ui.controls["corpus"]["sha256"].as_str(),
+            Some(query::ui::corpus_digest().as_str()),
+            "a ui-sql record names the exact frozen SQL it ran"
+        );
+        let ui_steps: Vec<&str> = ui.steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ui_steps,
+            [
+                "memtable-ui-c1",
+                "memtable-ui-c8",
+                "staged-ui-c1",
+                "staged-ui-c8",
+                "published-ui-c1",
+                "published-ui-c8"
+            ],
+            "one combined step per residence and client count"
+        );
+        assert_eq!(
+            ui.timing, timing,
+            "ui-sql keeps the standard L1 windows and budget"
+        );
+        let declared = |id: String| ui.metrics.iter().any(|metric| metric.id == id);
+        for observation in [
+            "page.traces",
+            "page.metrics",
+            "statement.trace-list",
+            "statement.verify-chart-verdict",
+            "statement.metrics-histogram",
+        ] {
+            for stat in ["count", "p95_us"] {
+                let id = format!("diagnostic.driver.{observation}.{stat}");
+                assert!(declared(id.clone()), "ui-sql declares {id}");
+            }
+        }
+        assert!(
+            !declared("diagnostic.driver.statement.span-detail.count".to_owned()),
+            "standalone statements are checked for correctness, not timed"
+        );
+        for criterion in ["no-errors", "exact-answers", "p95-samples"] {
+            assert!(
+                ui.criteria.iter().any(|judged| judged.id == criterion),
+                "ui-sql judges {criterion}"
+            );
+        }
+        for (name, requests, layout) in [
+            ("ui-sql-10x", 5_000, "canonical"),
+            ("ui-sql-learned", 500, "learned"),
+        ] {
+            let extended = query::Experiment::parse(name).map_or_else(
+                || panic!("{name} is an extended L1 experiment"),
+                |extended| experiment(extended, &[], HOST),
+            );
+            assert!(
+                !query::Experiment::ALL
+                    .map(query::Experiment::name)
+                    .contains(&name),
+                "{name} runs only when selected"
+            );
+            assert!(extended.refusals().is_empty(), "{:?}", extended.refusals());
+            assert_eq!(extended.experiment, name);
+            assert_eq!(
+                extended.controls["fixture"]["journey"]["requests"],
+                requests
+            );
+            assert_eq!(extended.controls["fixture"]["layout"], layout);
+            assert_eq!(
+                extended
+                    .steps
+                    .iter()
+                    .map(|step| step.id.as_str())
+                    .collect::<Vec<_>>(),
+                ui_steps,
+                "{name} measures the same steps as ui-sql"
+            );
+            assert_eq!(
+                extended.timing, timing,
+                "{name} keeps the L1 windows and budget"
+            );
+        }
+        assert_eq!(ui.controls["fixture"]["layout"], "canonical");
         assert_eq!(
             query::Experiment::parse("writes-hot"),
             None,

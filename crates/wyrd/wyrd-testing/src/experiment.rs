@@ -1207,6 +1207,18 @@ impl Reading {
         }
     }
 
+    /// The bounds of a histogram `distribution`'s mean, each value divided
+    /// by `per`; missing without an observation.
+    #[must_use]
+    pub fn mean(distribution: &wyrd_benchmark::Distribution, per: f64) -> Self {
+        let samples = distribution.len();
+        if samples == 0 {
+            return Self::missing("no observation");
+        }
+        let (low, high) = distribution.total_bounds();
+        Self::bounded(low as f64, high as f64, per * samples as f64).with_samples(samples)
+    }
+
     /// Nearest-rank percentile `q` of a histogram `distribution`, each value
     /// divided by `per`, as the [`Self::bounded`] interval of its bucket,
     /// with the sample count and rank; missing without samples.
@@ -1312,6 +1324,20 @@ impl Reading {
         };
         cell.trim_end().to_owned()
     }
+}
+
+/// One distribution's count, nearest-rank p50, p95 and p99, and mean, each
+/// value divided by `per` and read in `unit`.
+fn distribution_cells(distribution: &wyrd_benchmark::Distribution, per: f64, unit: &str) -> String {
+    let quantile = |q| Reading::quantile(distribution, q, per).cell(unit);
+    format!(
+        "n {}, p50 {}, p95 {}, p99 {}, mean {}",
+        distribution.len(),
+        quantile(0.5),
+        quantile(0.95),
+        quantile(0.99),
+        Reading::mean(distribution, per).cell(unit)
+    )
 }
 
 /// A number with at most three decimals and no trailing zeros.
@@ -1491,16 +1517,7 @@ impl Repetition {
         for (stat, q) in [("p50_us", 0.5), ("p95_us", 0.95), ("p99_us", 0.99)] {
             self.set(&id(stat), Reading::quantile(&distribution, q, per));
         }
-        let (low, high) = distribution.total_bounds();
-        self.set(
-            &id("mean_us"),
-            if samples == 0 {
-                Reading::missing("no observation")
-            } else {
-                Reading::bounded(low as f64, high as f64, per * samples as f64)
-                    .with_samples(samples)
-            },
-        );
+        self.set(&id("mean_us"), Reading::mean(&distribution, per));
     }
 
     /// Sets every [`DIAGNOSTIC_STATS`] reading of `observation` missing as
@@ -1725,6 +1742,9 @@ pub struct Profiling {
     pub mode: ProfileMode,
     /// The CPU profiler program, [`crate::profile::SAMPLY`] outside tests.
     pub program: PathBuf,
+    /// Where sampled executables are kept by build ID, the repository's
+    /// [`crate::profile::SYMBOLS`] outside tests.
+    pub symbols: PathBuf,
 }
 
 /// Where a run keeps raw artifacts and whether it profiles.
@@ -2027,7 +2047,12 @@ where
                 profile.absorb(saved(previous).await);
             }
             let profiler = cpu.map_or_else(Profiler::disabled, |cpu| {
-                Profiler::start(&cpu.program, &targets, &profiles.join(&step.id))
+                Profiler::start(
+                    &cpu.program,
+                    &targets,
+                    &profiles.join(&step.id),
+                    &cpu.symbols,
+                )
             });
             let (repetitions, reasons) = measured.entry(step.id.clone()).or_default();
             let window = Duration::from_secs(declaration.step_timing(step).repetition_seconds);
@@ -2825,6 +2850,43 @@ impl Record {
     /// Returns a read failure, [`ExperimentError::Unsupported`] for another
     /// schema version, or [`ExperimentError::Malformed`].
     pub fn read(path: &Path) -> Result<Self, ExperimentError> {
+        Self::read_record(path)
+    }
+
+    /// Reads a record, then each measured repetition's server snapshots
+    /// the run kept beside it (`timings/<step>/repetition-N.json` under
+    /// its artifacts directory), so [`Self::render`] lists every server
+    /// series.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::read`] failure.
+    pub fn read_with_timings(path: &Path) -> Result<Self, ExperimentError> {
+        let mut record = Self::read_record(path)?;
+        let Some(directory) = record.artifacts.directory.clone() else {
+            return Ok(record);
+        };
+        let timings = Path::new(&directory).join("timings");
+        for step in &mut record.steps {
+            for (index, repetition) in step.repetitions.iter_mut().enumerate() {
+                let Ok(index) = u8::try_from(index) else {
+                    continue;
+                };
+                let kept = timings
+                    .join(&step.id)
+                    .join(format!("{}.json", Phase::Repetition(index).label()));
+                if let Ok(bytes) = std::fs::read(kept)
+                    && let Ok(evidence) = serde_json::from_slice(&bytes)
+                {
+                    repetition.timings = evidence;
+                }
+            }
+        }
+        Ok(record)
+    }
+
+    /// Reads one record file.
+    fn read_record(path: &Path) -> Result<Self, ExperimentError> {
         let text = std::fs::read_to_string(path).map_err(|source| ExperimentError::Persist {
             path: path.to_path_buf(),
             source,
@@ -3013,6 +3075,7 @@ impl Record {
                 }
             }
             self.render_diagnostics(&mut out, step);
+            Self::render_server(&mut out, step);
         }
         if !self.reasons.is_empty() {
             out.push_str("\n## Reasons\n\n");
@@ -3197,6 +3260,17 @@ impl Record {
         for capture in &profile.captures {
             let _ = writeln!(out, "- {} capture: {capture}", role(capture).name());
         }
+        for symbols in &profile.symbols {
+            let kept = symbols.executable.as_ref().map_or_else(
+                || "executable not kept".to_owned(),
+                |kept| format!("build {} kept at {}", kept.build_id, kept.path),
+            );
+            let _ = writeln!(
+                out,
+                "- symbols: {}: {} of {} executable samples unresolved; {kept}",
+                symbols.sidecar, symbols.unresolved, symbols.samples
+            );
+        }
     }
 
     /// Writes `step`'s diagnostic readings to `out`: each declared or read
@@ -3266,6 +3340,98 @@ impl Record {
             out.push_str(
                 "    - driver: — unavailable: this record holds no driver observation for this step\n",
             );
+        }
+    }
+
+    /// Writes every server series each repetition's kept snapshots hold:
+    /// each timing series, scan series, counter that moved, gauge, and
+    /// histogram with an observation in the window, rebuilt from the
+    /// record's snapshots alone. A window whose snapshots do not difference
+    /// says why.
+    fn render_server(out: &mut String, step: &StepRecord) {
+        use wyrd_benchmark::{HistogramUnit, IntervalValue};
+        for (index, repetition) in step.repetitions.iter().enumerate() {
+            for evidence in repetition
+                .timings
+                .iter()
+                .filter(|evidence| evidence.role == Role::Server)
+            {
+                let _ = writeln!(
+                    out,
+                    "  - repetition {} server {} window (nearest-rank bucket bounds):",
+                    index + 1,
+                    evidence.window
+                );
+                let interval = match evidence.after.since(&evidence.before) {
+                    Ok(interval) => interval,
+                    Err(reason) => {
+                        let _ = writeln!(out, "    - — unreadable: {reason}");
+                        continue;
+                    }
+                };
+                for series in &interval.series {
+                    let _ = writeln!(
+                        out,
+                        "    - timing {} {} case {} phase {}: {}",
+                        series.boundary,
+                        series.outcome,
+                        series.case,
+                        series.phase,
+                        distribution_cells(&series.elapsed, 1e3, "µs")
+                    );
+                }
+                for scan in &interval.scans {
+                    let _ = writeln!(
+                        out,
+                        "    - scan {} case {} phase {}: rows {}; bytes {}",
+                        scan.outcome,
+                        scan.case,
+                        scan.phase,
+                        distribution_cells(&scan.rows, 1.0, "rows"),
+                        distribution_cells(&scan.bytes, 1.0, "B")
+                    );
+                }
+                for metric in &interval.metrics {
+                    let name = if metric.labels.is_empty() {
+                        metric.name.clone()
+                    } else {
+                        let labels: Vec<String> = metric
+                            .labels
+                            .iter()
+                            .map(|(label, value)| format!("{label}={value}"))
+                            .collect();
+                        format!("{}{{{}}}", metric.name, labels.join(","))
+                    };
+                    let _ = match &metric.value {
+                        IntervalValue::Counter(0) => Ok(()),
+                        IntervalValue::Counter(increase) => {
+                            writeln!(out, "    - counter {name}: +{increase}")
+                        }
+                        IntervalValue::Gauge { value, peak } => writeln!(
+                            out,
+                            "    - gauge {name}: {} peak {}",
+                            number(*value),
+                            number(*peak)
+                        ),
+                        IntervalValue::Histogram { distribution, .. }
+                            if distribution.is_empty() =>
+                        {
+                            Ok(())
+                        }
+                        IntervalValue::Histogram { unit, distribution } => {
+                            let (per, label) = match unit {
+                                HistogramUnit::Nanoseconds => (1e3, "µs"),
+                                HistogramUnit::Billionths => (unit.per_unit() as f64, ""),
+                            };
+                            writeln!(
+                                out,
+                                "    - histogram {name}: {}",
+                                distribution_cells(distribution, per, label)
+                            )
+                        }
+                    };
+                }
+            }
         }
     }
 
@@ -3424,7 +3590,8 @@ mod tests {
         Reading, Record, Repetition, Role, Source, Status, Step, Validity, Verdict, Workload, run,
     };
     use crate::capacity::{Population, UNLABELLED};
-    use crate::profile::{ProfileMode, ProfileNote};
+    use crate::profile::fixture::{Sidecar, profiler};
+    use crate::profile::{Archived, ProfileMode, ProfileNote, Symbolized};
     use crate::release_server::Histogram;
     use crate::release_server::HostLoad;
 
@@ -5587,6 +5754,16 @@ Overloaded: do not compare languages here.
             notes: vec!["the server heap profile was not served".to_owned()],
             mode: Some(ProfileMode::Both),
             roles: vec![Role::Server, Role::Driver, Role::Python],
+            symbols: vec![Symbolized {
+                capture: "profiles/op-1/cpu-server-7.json.gz".to_owned(),
+                sidecar: "profiles/op-1/cpu-server-7.json.syms.json".to_owned(),
+                executable: Some(Archived {
+                    build_id: "0f0f".to_owned(),
+                    path: "symbols/0f0f/wyrd-server".to_owned(),
+                }),
+                samples: 200,
+                unresolved: 3,
+            }],
         };
         let console = record.render();
         let path = record.publish(root.path()).expect("publish");
@@ -5646,6 +5823,7 @@ Overloaded: do not compare languages here.
             "- python capture: profiles/verify-typescript-c1/cpu-python-9.json.gz",
             "- driver capture: profiles/op-1/cpu-driver-8.json.gz",
             "- server capture: profiles/op-1/cpu-server-7.json.gz",
+            "- symbols: profiles/op-1/cpu-server-7.json.syms.json: 3 of 200 executable samples unresolved; build 0f0f kept at symbols/0f0f/wyrd-server",
             "neither is aligned to a repetition window",
         ] {
             assert!(console.contains(line), "{line}: {console}");
@@ -5818,7 +5996,7 @@ Overloaded: do not compare languages here.
     #[tokio::test(start_paused = true)]
     async fn profiling_is_optional_diagnostic_evidence() {
         let root = tempfile::tempdir().expect("root");
-        let saving = saving_profiler(root.path());
+        let saving = profiler(root.path(), "saving-profiler", Sidecar::Resolved, 0);
         let silent = root.path().join("silent-profiler");
         std::fs::write(
             &silent,
@@ -5833,6 +6011,7 @@ Overloaded: do not compare languages here.
             profile: program.map(|program| Profiling {
                 mode: ProfileMode::Cpu,
                 program,
+                symbols: root.path().join("symbols"),
             }),
             interrupt: CancellationToken::new(),
         };
@@ -5901,16 +6080,7 @@ Overloaded: do not compare languages here.
     #[tokio::test(start_paused = true)]
     async fn profile_saving_never_delays_drain_or_budget() {
         let root = tempfile::tempdir().expect("root");
-        let slow = root.path().join("slow-profiler");
-        std::fs::write(
-            &slow,
-            "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
-             trap 'sleep 1; echo profile > \"$out\"; exit 0' INT\nwhile :; do sleep 0.02; done\n",
-        )
-        .expect("script");
-        let mut permissions = std::fs::metadata(&slow).expect("metadata").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&slow, permissions).expect("chmod");
+        let slow = profiler(root.path(), "slow-profiler", Sidecar::Resolved, 1);
         let artifacts = root.path().join("target");
         let capture = artifacts
             .join("profiles")
@@ -5918,6 +6088,7 @@ Overloaded: do not compare languages here.
             .join(format!("cpu-server-{}.json.gz", std::process::id()));
         let run_with = |program: Option<PathBuf>, stall: Duration| {
             let (artifacts, capture) = (artifacts.clone(), capture.clone());
+            let symbols = artifacts.join("symbols");
             async move {
                 let mut workload = Scripted::always(&good());
                 workload.settle = Some(Duration::from_millis(500));
@@ -5928,6 +6099,7 @@ Overloaded: do not compare languages here.
                     profile: program.map(|program| Profiling {
                         mode: ProfileMode::Both,
                         program,
+                        symbols: symbols.clone(),
                     }),
                     interrupt: CancellationToken::new(),
                 };
@@ -5964,26 +6136,6 @@ Overloaded: do not compare languages here.
         }
     }
 
-    /// Writes an executable stand-in profiler under `root` that saves a
-    /// capture to its `--output` when interrupted; returns its path.
-    ///
-    /// # Panics
-    /// Panics when the script cannot be written or made executable under
-    /// `root`.
-    fn saving_profiler(root: &Path) -> PathBuf {
-        let script = root.join("saving-profiler");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
-             trap 'echo profile > \"$out\"; exit 0' INT\nwhile :; do sleep 0.02; done\n",
-        )
-        .expect("script");
-        let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&script, permissions).expect("chmod");
-        script
-    }
-
     /// Runs the two-step declaration profiled in `mode`, or unprofiled,
     /// writing artifacts under `artifacts`.
     async fn profiled_run(artifacts: &Path, program: &Path, mode: Option<ProfileMode>) -> Record {
@@ -5994,6 +6146,7 @@ Overloaded: do not compare languages here.
             profile: mode.map(|mode| Profiling {
                 mode,
                 program: program.to_path_buf(),
+                symbols: artifacts.join("symbols"),
             }),
             interrupt: CancellationToken::new(),
         };
@@ -6040,12 +6193,14 @@ Overloaded: do not compare languages here.
     #[tokio::test(start_paused = true)]
     async fn profile_modes_start_only_the_requested_collectors() {
         let root = tempfile::tempdir().expect("root");
-        let program = saving_profiler(root.path());
+        let program = profiler(root.path(), "saving-profiler", Sidecar::Resolved, 0);
         let pid = std::process::id();
         let cpu = [
             format!("op-1/cpu-server-{pid}.json.gz"),
+            format!("op-1/cpu-server-{pid}.json.syms.json"),
             format!("op-1/samply-server-{pid}.log"),
             format!("op-64/cpu-server-{pid}.json.gz"),
+            format!("op-64/cpu-server-{pid}.json.syms.json"),
             format!("op-64/samply-server-{pid}.log"),
         ];
         let heap = ["heap-driver-op-1.pb.gz", "heap-driver-op-64.pb.gz"].map(str::to_owned);
@@ -6081,7 +6236,7 @@ Overloaded: do not compare languages here.
     #[tokio::test(start_paused = true)]
     async fn profile_manifests_preserve_executable_and_window_identity() {
         let root = tempfile::tempdir().expect("root");
-        let program = saving_profiler(root.path());
+        let program = profiler(root.path(), "saving-profiler", Sidecar::Resolved, 0);
         let record = profiled_run(root.path(), &program, Some(ProfileMode::Both)).await;
         let read: Record =
             serde_json::from_str(&serde_json::to_string(&record).expect("json")).expect("record");

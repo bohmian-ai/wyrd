@@ -1,0 +1,6 @@
+{
+  "name": "gemini-decide",
+  "adapter": "gemini",
+  "auth": { "api_key_header": { "header": "x-goog-api-key", "credential": "gemini-key" } },
+  "capabilities": ["decisions"]
+}

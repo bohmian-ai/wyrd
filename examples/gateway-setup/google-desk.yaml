@@ -1,0 +1,13 @@
+# The Gemini Agent, verified by google-safe-answer on every answer it gives.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: google-desk
+  version: 1.0.0
+spec:
+  service_type: agent
+  components:
+    - alias: google
+      ref: ./agents/gemini-agent.yaml
+      verified_by:
+        - verifier: ./verifiers/google-safe-answer.yaml

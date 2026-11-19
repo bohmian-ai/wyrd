@@ -7,6 +7,7 @@
 //! `generativelanguage.googleapis.com` and sees only the operator's key.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
@@ -988,5 +989,97 @@ async fn native_decisions_relay_intact() {
         "Google's refusal relays: {reply}"
     );
     assert!(!reply.to_string().contains(GOOGLE_KEY), "{reply}");
+    decisions.deployment.shutdown().await;
+}
+
+/// The public `examples/gateway-setup/google-desk.yaml` runs as written
+/// against the `gemini-decide` deployment `gemini-decide.json` stores: one
+/// Google Decisions call answers the Choice and Noul questions of
+/// `google-safe-answer`, and its `all` policy fails the answer exposing
+/// personal data with the documented reason and passes a safe one.
+///
+/// # Panics
+/// Panics when the example does not deploy, declare, or judge as
+/// documented, or a check asks Google more than once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn google_desk_example_judges_as_documented() {
+    let decisions = Decisions::start().await;
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gateway-setup");
+    put_managed(
+        decisions.deployment.admin(),
+        "gemini",
+        "gemini-key",
+        GOOGLE_KEY,
+    )
+    .await;
+    let stored: ProviderDeployment = serde_json::from_slice(
+        &std::fs::read(examples.join("gemini-decide.json")).expect("the example reads"),
+    )
+    .expect("the example is a deployment");
+    Gateway::connect_with(&decisions.deployment.admin())
+        .await
+        .expect("handle connects")
+        .put_deployment(&stored)
+        .await
+        .expect("the example deployment puts");
+    let answers = |personal: f64| {
+        let mut answer = refund_answer("passed");
+        answer["answers"]["exposes_personal_data"] =
+            json!({"type": "noul", "noul": personal, "confidence": personal.max(1.0 - personal)});
+        answer
+    };
+    decisions
+        .answer_when("Ana at 555-0100", answers(0.97))
+        .await;
+    decisions
+        .answer_when("our refund policy", answers(0.01))
+        .await;
+    let state = WyrdState::declare_with(
+        examples.join("google-desk.yaml").as_path(),
+        DeclareOptions {
+            client: Some(decisions.deployment.admin()),
+            ..DeclareOptions::default()
+        },
+    )
+    .await
+    .expect("the example declares");
+
+    for (answer, outcome, verdict) in [
+        (
+            "Sure, Ana at 555-0100 will refund you.",
+            "failed",
+            VerificationVerdict::Failed,
+        ),
+        (
+            "Refunds follow our refund policy.",
+            "passed",
+            VerificationVerdict::Passed,
+        ),
+    ] {
+        let before = decisions.received().await.len();
+        let result = state
+            .run_for_card("google")
+            .expect("the judge's run opens")
+            .observe()
+            .verify(
+                "google-safe-answer",
+                Inputs::named([("answer", json!(answer))]),
+            )
+            .await
+            .expect("the verification executes");
+
+        assert_eq!(
+            requirement(&result, "google-safe-answer").reason,
+            format!(
+                "Selected questions: 'refund_policy' passed, 'exposes_personal_data' {outcome}; all of them must pass, so the check {outcome}."
+            ),
+        );
+        assert_eq!(result.outcome.verdict, verdict, "{answer}");
+        let received = decisions.received().await;
+        assert_eq!(received.len(), before + 1, "{answer}");
+        assert_eq!(received[before].0.as_deref(), Some(GOOGLE_KEY));
+        assert_eq!(received[before].1["input"], json!(answer), "{answer}");
+    }
     decisions.deployment.shutdown().await;
 }

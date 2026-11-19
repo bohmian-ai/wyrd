@@ -4847,7 +4847,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 | --- | --- | --- |
 | `assert` | `path` or `each`, `operator`, `expected` | Comparing a value; `each` with `[*]` requires every item to pass |
 | `trace` | `on`, `span_selector`, `operator`, `expected` | Comparing values selected from trace spans |
-| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform` | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` answer a [`verdict_transform`](#decision-answers) reads |
+| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform` | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
 | `code` | `runtime`, `source`, `entrypoint`, `inputs`, optional `response_format` | A Python function that returns a verdict |
 | `drift` | `on`, `method`, `signal`, `condition`, `profile` | Comparing a window of samples with a baseline |
 
@@ -4932,7 +4932,7 @@ A citation names the original slot, the `attachment_<n>` slot a fixed workspace 
 
 ### Decision answers
 
-A Jev `system_one` Prompt answers fixed questions instead of a verdict. An Agent check reads its answers through `verdict_transform`, which only checks take, never steps; the Prompt keeps no `response_format`:
+A Jev `system_one` Prompt or a Google `decisions` Prompt answers fixed questions instead of a verdict, in one provider call. An Agent check reads its answers through `verdict_transform`, which only checks take, never steps; the Prompt keeps no `response_format`:
 
 | `kind` | Fields | Reads | Outcome |
 | --- | --- | --- | --- |
@@ -4944,14 +4944,14 @@ A Jev `system_one` Prompt answers fixed questions instead of a verdict. An Agent
 ```yaml
 check:
   kind: agent
-  agent: ./refund-judge.yaml   # a Jev system_one Prompt with a choice question refund_policy
+  agent: ./refund-judge.yaml   # a Jev system_one or Google decisions Prompt with a choice question refund_policy
   inputs: {answer: inputs.answer}
   verdict_transform: {kind: choice, question: refund_policy}
 ```
 
 The reason states the selected answer and the policy, such as `Question 'refund_policy' selected 'failed' (confidence 1).`. The verdict has no citations, and the requirement's `actual` is the selected native answer, retained under `context_capture`. A missing answer, an answer of another form, an undeclared label, or a value outside its range makes the requirement `inconclusive` with the reason.
 
-An `all` policy asks once and gives one verdict. Its reason names each selected question's outcome, such as `Selected questions: 'promises_refund' passed, 'exposes_personal_data' failed; all of them must pass, so the check failed.`, and its `actual` is `{answers, verdicts}`: each selected native answer and each question's `outcome` and `reason`, by question key. Unselected answers do not count. Every selected answer is checked before the outcome is decided, so an unusable one makes the requirement `inconclusive` even beside a failed one. An `all` policy does not nest. [Gateway setup](https://github.com/bohmian-ai/wyrd/tree/main/examples/gateway-setup) has a runnable example.
+An `all` policy asks once and gives one verdict. Its reason names each selected question's outcome, such as `Selected questions: 'promises_refund' passed, 'exposes_personal_data' failed; all of them must pass, so the check failed.`, and its `actual` is `{answers, verdicts}`: each selected native answer and each question's `outcome` and `reason`, by question key. Unselected answers do not count. Every selected answer is checked before the outcome is decided, so an unusable one makes the requirement `inconclusive` even beside a failed one. An `all` policy does not nest. Google answers also carry a `confidence`, kept in `actual`; it does not change the outcome. A Google safety refusal or other provider error makes the requirement `inconclusive` with the provider's error code. [Gateway setup](https://github.com/bohmian-ai/wyrd/tree/main/examples/gateway-setup) has runnable Jev and Google examples.
 
 An Agent step's Prompt may instead declare `response_format: code_review`, the standard code review report Wyrd renders on a pull request's Check and review; it takes no `data`. See [Review a pull request](/wyrd/build-and-verify/verify/review-a-pull-request/).
 
@@ -4998,7 +4998,7 @@ Common `rule` values in `WYRD_SPEC_400_VALIDATION`:
 | `check_response_format` | A `code` check's `response_format` names an unknown format or an invalid `data` schema |
 | `check_agent_schema` | A check Agent's Prompt cannot produce a verdict, or declares `data` without requiring an object |
 | `verdict_transform` | A `verdict_transform` names an unknown or blank question, reads another question form, leaves a `choice` label unmapped, maps an undeclared one, or has invalid thresholds or a non-scalar operator; an `all` policy lists no policy or selects a question twice |
-| `verdict_transform_prompt` | A `verdict_transform` judges with an Agent whose Prompt is not a Jev `system_one` Prompt |
+| `verdict_transform_prompt` | A `verdict_transform` judges with an Agent whose Prompt is neither a Jev `system_one` nor a Google `decisions` Prompt |
 
 # Extraction output
 

@@ -120,6 +120,39 @@ failures or introducing broader promises.
    contracts and dispatch reaches the shared typed transport/response owners;
    a JSON-based parallel implementation cannot satisfy this entry.
 
+   Evidence:
+   - `PG` below abbreviates `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && …"`.
+     `RJ` is `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^gateway_decisions::/)'`
+     under `PG`: GREEN, 7 passed. `RJ` is now in the Rust selector of `test:gateway:journey`.
+   - Rust journey: `sdks/wyrd-sdk-rust/tests/integration/gateway_decisions.rs::decisions_choice_check_becomes_the_verdict`.
+     `Prompt::gemini_decisions` is built from a typed `ChoiceQuestion` with a `ChoiceTransform`, declared through
+     `WyrdState`, and verified. The mock sees exactly one `POST /v1beta/decisions` per reply under
+     `x-goog-api-key` with the operator key. The body is exactly `{model: gemini-decision-1, input: <bound reply>,
+     questions}`, with no tools or response schema. The selected label is the requirement and execution verdict,
+     with the generated reason and no citations.
+   - Owner tests, under `cargo nextest run --locked -p <crate> --lib -E 'test(/decisions|google_answers/)'`:
+     - skald-spec `wire::google_decisions::tests::{documented_forms_round_trip, bad_forms_and_bounds_are_rejected, documented_answers_decode_typed}`;
+     - skald-spec `adapter::tests::decisions_adapter_reads_the_typed_answer_as_structured_output`;
+     - skald-spec `authoring::tests::native_decisions_prompt_compiles_for_google_only`;
+     - skald-providers `clients::google::google_decisions::{decisions_posts_to_the_decisions_route_and_answers_typed, decisions_safety_refusal_is_a_status_error}`.
+     All GREEN.
+   - RED observed: the providers tests failed with `VariantMismatch { sent: "unknown", provider: "google" }`, and
+     the gateway build failed with `non-exhaustive patterns: GatewayOperation::Decisions / IngressDialect::GeminiDecisions not covered`.
+   - Provider-pattern parity, by source inspection:
+     - Wire: `skald-spec/src/wire/google_decisions.rs` uses `wire_contract!` for the request, input, content,
+       question and Noul criteria, owned and borrowed (`GoogleDecisionsRequestView`), and validates the borrowed view.
+       This is the `wire/jev.rs` pattern. The response, answer and usage are typed `GoogleDecisionsResponse`,
+       `GoogleDecisionsAnswer` and `GoogleDecisionsUsage`.
+     - Dispatch: `ProviderRequest::GeminiDecisions` and `ProviderResponse::GeminiDecisions` (`request.rs`, `response.rs`, `adapter.rs`).
+     - Transport: the Google client `clients/google.rs` (`send_native`, `decisions_url`) over the shared transport and retry, under Google's key header.
+     - Agent: the fixed-answer `call_once` path through `skald-agent/src/loop_runtime.rs::answers_structured`.
+     - Gateway: `GatewayOperation::Decisions` and `IngressDialect::GeminiDecisions`, with `Prepared::Native`
+       borrowing the caller's `RequestJson` (see scenario 5).
+     - Verdict: `vala-verify/src/blocks/transform.rs::VerdictTransformer` reads the Google variant through the same answer view.
+     - No JSON-only validator, normalized response or new provider identity was added.
+   - Behavioral verification: PASS. TDD: VIOLATED. The SDK journey was written after the production path; the
+     owner-level RED above preceded the code.
+
 2. **All SDKs retain Google question and input meaning** — REQ-001–003,
    REQ-011, REQ-013; J1/J2/J6. Repeat declaration/execution/read-back through
    the actual Python and TypeScript Prompt classes and typed question objects.
@@ -135,6 +168,33 @@ failures or introducing broader promises.
    constructor/projection/lowering or reuse of Jev limits. Public SDK tier-1
    journeys plus owner/type tests establish the boundaries.
 
+   Evidence:
+   - Python: `sdks/wyrd-sdk-python/tests/integration/test_gateway_decisions.py`, 16 tests, GREEN, run by
+     `PG` + `cd sdks/wyrd-sdk-python && uv run python -m pytest -q -p no:cacheprovider tests/integration/test_gateway_decisions.py`.
+     - `test_typed_native_and_mixed_questions_author_one_google_prompt` covers typed, mapping and mixed authoring
+       giving one stored body. Shared `NoulCriteria` lowers to `true_description`/`false_description`, while
+       `Prompt.jev` still emits `true`/`false`, and omission stays omission. Choice labels and Score order persist,
+       and a redeclaration gives the same Card refs.
+     - `test_google_bounds_refuse_a_prompt_at_construction` refuses no questions, a bad key, empty input, Jev's
+       native criteria and `gs://` media at construction, naming the field, with no upstream call.
+   - Pydantic-free authoring: `tests/unit/test_public_exports.py::test_decision_authoring_from_dictionaries_needs_no_pydantic`
+     builds `Prompt.gemini_decisions`, an `Action.agent` and a dict policy with Pydantic blocked. GREEN.
+   - TypeScript: `sdks/wyrd-sdk-ts/wyrd/tests/integration/gateway-decisions.test.ts`, 7 tests, GREEN, run by
+     `PG` + `cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/gateway-decisions.test.ts`.
+     "typed google choice check becomes the verdict" covers typed, native and mixed authoring declaring the same
+     refs. The Jev lowering is checked with `render()`. "google bounds refuse a prompt at construction" is the
+     refusal case. Both journeys are in the `test:gateway:journey` selectors.
+   - Owner tests: skald-prompt `builder::tests::{gemini_decisions_typed_questions_lower_to_google_questions, gemini_decisions_prompt_refuses_google_bounds}`. GREEN.
+   - Allocation and source comparison:
+     - Python `src/prompt.rs` and TS `native/src/authoring.rs` route both `jev` and `gemini_decisions` through one
+       generic `native_questions`.
+     - Input converts once through the existing JSON boundary into `GoogleDecisionsInput`, and the shared
+       `skald-prompt::gemini_decisions` builder validates the serialized request's borrowed view.
+     - No per-call Prompt, media or question-map copy was added beyond the Jev path.
+     - Limitation: no matched allocation measurement was taken; it remains with packet verification ownership.
+   - Behavioral verification: PASS. TDD: VIOLATED. The SDK journeys were written after the bindings, and the only
+     failure they found was a stub gap (`GatewayOperation` lacked `"decisions"`), fixed in `gateway_admin/_policy.py`.
+
 3. **Native content and media survive real binding** — REQ-003–004; J2/J4.
    Through an authored Google check, supply text and quoted/newline object
    context through normal input bindings, then native Content and Content-array
@@ -147,6 +207,18 @@ failures or introducing broader promises.
    existing Skald native rendering tests and the real SDK/server media journey;
    every advertised native input form has connected proof, with representative
    media-binding assertions at each changed language boundary.
+
+   Evidence:
+   - Rust journey: `gateway_decisions.rs::decisions_bind_media_as_native_image_blocks` (`RJ`). The same check is
+     authored with text input, one native text block, and a native block array. In each case
+     `${reply}` binds as text and `${media:screenshot}` PNG evidence reaches Google as
+     `{"type":"image","data":"iVBORw0KGgo=","mime_type":"image/png"}`, in one call with a passed verdict.
+   - Quoted and newline object context: `gateway_decisions.rs::decisions_all_policy_judges_two_questions_in_one_call`
+     binds a `{answer: "…\"Sure\"…\n…"}` object, and the upstream input is its exact JSON text.
+   - Python and TS media: `test_google_media_binds_as_a_native_image_block` and "google media binds as a native image block". GREEN.
+   - Owner test: skald-spec `prompt::tests::decisions_input_binds_native_media_blocks` covers image, audio, video and
+     PDF blocks, plus `gs://` and unsupported-MIME refusals. GREEN.
+   - Behavioral verification: PASS. TDD: VIOLATED. The journeys followed the implementation.
 
 4. **Reuse leaf and aggregate policies on Google answers** — REQ-005–010,
    REQ-012; J2/J3/J4/J5. Feed Google's distinct native responses through the
@@ -164,6 +236,32 @@ failures or introducing broader promises.
    and native decoder/usage unit tests connect the actual consumers; do not
    repeat every arithmetic case already proved in TASK-001/002.
 
+   Evidence:
+   - Owner test: vala-verify `blocks::transform::tests::google_answers_feed_the_same_policies`
+     (`cargo nextest run --locked -p vala-verify --lib -E 'test(/google_answers/)'`). GREEN. It covers:
+     - canonical and custom Choice, ignoring confidence;
+     - both Noul polarities at their inclusive bounds and the middle;
+     - fractional Score 1.5 and 1.4;
+     - the `all` mixtures 0.02/0.03 → passed, 0.02/0.98 → failed and 0.02/0.5 → inconclusive;
+     - a failed member dominating an inconclusive one;
+     - retention of Google's confidence;
+     - out-of-range Noul and confidence, missing answers and NaN/∞ as check errors.
+     RED observed: Google answers were refused as the wrong protocol.
+   - wyrd-spec `card::verifier::transform` `google_decisions_prompts_check_policies_like_jev` covers policy/question validation. GREEN.
+   - Rust journey: `decisions_all_policy_judges_two_questions_in_one_call` (`RJ`). One call answers both questions.
+     Reasons, the `{answers, verdicts}` breakdown and provenance (Agent and `decide` route) read back through
+     `Execution::details` under `full`, and as a digest under `hash`. Another tenant gets
+     `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`.
+   - Python `test_google_all_policy_judges_two_questions_in_one_call` and
+     `test_google_judgments_are_retained_under_capture_controls`, and the matching TS tests. GREEN.
+   - MCP: `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/verification.rs::verification::pg_tests::gemini_decisions_judgments_read_back_through_mcp`
+     (`PG` + `cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(/decisions_judgments_read_back_through_mcp/)'`). GREEN.
+     It executes over `verification.execute`. The Choice and `all` judgments, Google's confidence in `actual` and
+     the route read back through the details tool, and a foreign tenant is refused.
+   - Usage: gateway `decisions_forward_natively_and_account_google_usage` normalizes Google's input tokens and keeps
+     the typed provider usage (`input_tokens_by_modality`).
+   - Behavioral verification: PASS. TDD: PASS for the Vala reader (RED first). VIOLATED for the SDK and MCP journeys.
+
 5. **The native gateway operation respects its existing boundaries** —
    REQ-004, REQ-013–014; J2/J7. Through real gateway configuration and its
    public native HTTP route, submit a valid authorized Decisions request and
@@ -179,6 +277,37 @@ failures or introducing broader promises.
    focused served OpenAPI/runtime MCP checks establish this behavior; static
    permission checks alone are insufficient.
 
+   Evidence:
+   - Gateway journey: `crates/wyrd/wyrd-testing/tests/gateway/operations.rs::gemini_decisions_dispatch_natively_within_their_boundaries`
+     (`PG` + `cargo nextest run --locked -p wyrd-testing --test gateway -P journey --run-ignored=all -E 'test(=operations::gemini_decisions_dispatch_natively_within_their_boundaries)'`). GREEN.
+     - An authorized `POST /v1/decisions` reaches `/v1beta/decisions` with the resolved model and the operator key,
+       never the caller token. Google's answer returns intact, and the captured row accounts `tokens(310, 0)`.
+     - These are refused before any upstream call: a reader (403 `WYRD_PERMISSION_403_DENIED_RBAC`), `tools` and
+       `temperature` (400 `WYRD_GATEWAY_400_INVALID_REQUEST`), an Anthropic deployment declaring `decisions`
+       (400 `WYRD_GATEWAY_400_INVALID_CONFIGURATION`) or addressed for it (404 `WYRD_GATEWAY_404_MODEL_UNAVAILABLE`),
+       and the `gemini` deployment once it drops the capability (404).
+     - A second tenant gets 404 and reads none of the first tenant's captured calls.
+   - Rust SDK: `native_decisions_relay_intact` (`RJ`) covers the direct relay, invalid bodies refused before Google,
+     and the safety refusal relayed without the key.
+   - Served OpenAPI: `crates/wyrd/wyrd-server/tests/integration/pg_openapi_contract.rs::{gateway_ingress_publishes_typed_contracts, gateway_inference_ingress_publishes_the_fallback_header}`
+     (`PG` + `cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(/pg_openapi_contract::gateway_/)'`). GREEN, 3 passed.
+     `/v1/decisions` publishes `GatewayGeminiDecisionsRequest`/`Response` and the OpenAI error envelope. The
+     request is closed (`additionalProperties: false`), and the fallback and `wyrd-card-uid` headers are published.
+   - CLI administration: `crates/wyrd/wyrd-cli/tests/gateway_server_journey.rs::gateway_commands_manage_redacted_tenant_configuration`
+     (`PG` + `cargo test --locked -p wyrd-cli --test cli -- --ignored gateway_server_journey:: --test-threads=1`). GREEN, 3 passed.
+     A Gemini deployment declaring `decisions` reads back, and an OpenAI one is refused with `WYRD_GATEWAY_400_INVALID_CONFIGURATION`.
+     The HTTP and MCP administration owners accept the same document (Rust journey fixture and MCP journey).
+   - Ingress seam: wyrd-gateway `adapter::tests::decisions_compact_and_decoded_bodies_validate_alike`
+     (`cargo nextest run --locked -p wyrd-gateway --lib -E 'test(/adapter::tests::decisions_/)'`). GREEN, 3 passed.
+     - Compact and decoded `RequestJson` forms of a valid body both prepare natively. The compact body is borrowed
+       (`ptr::eq`) with its text kept.
+     - Both forms of invalid bodies name the same field.
+     - `decisions_bad_forms_are_rejected_before_provider_io` covers unknown members, undocumented forms, bounds,
+       streaming and cross-adapter or cross-dialect refusals.
+     - `decisions_forward_natively_and_account_google_usage` proves byte-for-byte forwarding with only the model rewritten.
+   - Behavioral verification: PASS. TDD: VIOLATED for the journeys and contract tests, which followed the route.
+     The adapter RED (non-exhaustive dispatch, and `preparation_matches_the_typed_capability_source` false) preceded the code.
+
 6. **Refusals and malformed output cannot become judgments** — REQ-004,
    REQ-009–012; J6/J7. Declare a valid Google check and have the native mock
    return a documented safety refusal, transient error, or missing/mistagged/
@@ -193,6 +322,28 @@ failures or introducing broader promises.
    Initial RED is missing native error mapping, contract validation or selected
    response checking. Use tier-1 negative flows and native owner tests.
 
+   Evidence:
+   - Rust journey: `decisions_refusals_and_malformed_answers_are_not_judgments` (`RJ`).
+     - Each of these is an inconclusive requirement with a check-error reason, never a failed or passed judgment:
+       - Google's documented safety refusal (400, `SKALD_PROVIDERS_400_BAD_REQUEST`, one call, not retried);
+       - an undeclared Choice label;
+       - a mistagged answer;
+       - a missing answer;
+       - a Noul of 0.995 outside 0.01..0.99;
+       - an unusable `all` member beside a valid failed member.
+     - No reason contains the operator key.
+     - A transient 503 is inconclusive under `SKALD_PROVIDERS_5XX_UPSTREAM`. The gateway's shared retry and
+       cool-down semantics apply unchanged, and the retry count is not pinned.
+   - Local versus authoritative validation: `decisions_registration_refuses_policies_no_local_graph_can_check` (`RJ`).
+     - An in-graph Decisions judge with a policy for an undeclared question fails `validate()`, naming
+       `requirements[0].check.verdict_transform.question`.
+     - The exact `CardRef` to the registered judge passes local validation, and registration refuses it with
+       `WYRD_SPEC_400_VALIDATION`, naming the field, with no Google call.
+     - The corrected definition declares and passes.
+   - Nonfinite: vala-verify `google_answers_feed_the_same_policies` builds typed NaN/∞ Google Noul answers, and both are check errors.
+   - Python `test_google_refusals_and_malformed_answers_are_check_errors` and the TS equivalent. GREEN.
+   - Behavioral verification: PASS. TDD: VIOLATED. The journeys followed the implementation.
+
 7. **Existing providers and public contracts still work** — REQ-013–014; J8.
    Reuse Google GenerateContent, Jev native gateway, transformed Jev leaf/all
    and direct-Verdict regression journeys. Shared typed questions also build
@@ -202,6 +353,29 @@ failures or introducing broader promises.
    journey-tested Google example and update the relevant provider/verification
    documentation. Existing behavior should already pass; new projection and
    constructor assertions fail initially where Decisions is absent.
+
+   Evidence:
+   - Regressions: the Rust `gateway_jev` and `gateway_inference` modules, Python `test_gateway_jev.py` and TS
+     `gateway-jev.test.ts` stay in `test:gateway:journey` (run once at change review per packet ownership).
+     The MCP `jev_policy_judgments_read_back_through_mcp` ran GREEN beside the new MCP test.
+     `operations::responses_audio_and_batches_dispatch_through_the_public_server` and the Gemini GenerateContent
+     native journey share the `test:gateway:native` target.
+   - Ordinary Google Agent action: `sdks/wyrd-sdk-python/tests/unit/cards/test_verdict_transform_authoring.py::test_a_gemini_decisions_agent_action_keeps_action_semantics`.
+     Typed questions build a Decisions Agent that `Action.agent` accepts and that refuses `verdict_transform`.
+     The Pydantic-free script covers the dictionary form. `uv run python -m pytest -q tests/unit/cards/test_verdict_transform_authoring.py tests/unit/test_public_exports.py`: 65 passed.
+   - Projections: served OpenAPI (scenario 5); the MCP details schema; regenerated TS `card-types.ts`
+     (`GatewayOperation`/`PromptFormat` include `decisions`) and napi `index.d.ts`/`index.d.cts`; Python stubs.
+     `ts:napi:check`, `codegen:check`, `py:lints` (stub check) and `py:typecheck` are clean.
+   - Example: `examples/gateway-setup/{gemini-decide.json, google-desk.yaml, verifiers/google-safe-answer.yaml}`
+     and README step 8. `gateway_decisions.rs::google_desk_example_judges_as_documented` (`RJ`) stores the
+     deployment from the file, declares the desk and verifies the documented failed reason and a passing answer,
+     one Google call each. `gateway.json` stays at four deployments because `test_installed_cli_gateway_setup`
+     pins that count.
+   - Docs: `docs/src/content/docs/reference/verifier-card.md` names Google `decisions` beside Jev for Agent checks,
+     decision answers, confidence retention, provider refusals and the `verdict_transform_prompt` rule.
+     `docs/public/llms-full.txt` was regenerated. `mise run docs:check`: exit 0.
+     `architecture/wyrd-design.md` already describes the operation and format.
+   - Behavioral verification: PASS. TDD: NOT_APPLICABLE for docs and projections.
 
 ## Test owners and focused verification
 

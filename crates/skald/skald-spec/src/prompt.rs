@@ -16,6 +16,9 @@ use crate::wire::anthropic_messages::{
     AnthropicMessagesSettings, AnthropicSystem, AnthropicSystemBlock,
 };
 use crate::wire::common::SharedSchema;
+use crate::wire::google_decisions::{
+    GoogleDecisionsContent, GoogleDecisionsInput, GoogleDecisionsRequest,
+};
 use crate::wire::google_generate::{
     GoogleContent, GoogleFileData, GoogleGenerateContentRequest, GoogleGenerateSettings,
     GoogleInlineData, GooglePart,
@@ -622,6 +625,7 @@ impl Prompt {
             ProviderRequest::OpenAiResponses(request) => Some(&request.model),
             ProviderRequest::AnthropicMessage(request) => Some(&request.model),
             ProviderRequest::JevSystemOne(request) => Some(&request.model),
+            ProviderRequest::GeminiDecisions(request) => Some(&request.model),
             _ => None,
         };
         if body_model.is_some_and(|body_model| *body_model != model) {
@@ -711,6 +715,7 @@ impl Prompt {
             | ProviderRequest::GoogleBatchEmbed(_)
             | ProviderRequest::VertexPredict(_)
             | ProviderRequest::JevSystemOne(_)
+            | ProviderRequest::GeminiDecisions(_)
             | ProviderRequest::RawV1 { .. } => Vec::new(),
         };
         self.media_variables.extend(media);
@@ -865,6 +870,7 @@ impl Prompt {
             | ProviderRequest::GoogleBatchEmbed(_)
             | ProviderRequest::VertexPredict(_)
             | ProviderRequest::JevSystemOne(_)
+            | ProviderRequest::GeminiDecisions(_)
             | ProviderRequest::RawV1 { .. } => None,
         }
     }
@@ -956,6 +962,9 @@ impl Prompt {
             }
             ProviderRequest::GeminiGenerateContent(request) => {
                 bind_media_google(request, name, media, provider)?;
+            }
+            ProviderRequest::GeminiDecisions(request) => {
+                bind_media_decisions(request, name, media)?;
             }
             ProviderRequest::OpenAiEmbeddings(_)
             | ProviderRequest::GoogleBatchEmbed(_)
@@ -1421,6 +1430,7 @@ fn turn_count(request: &ProviderRequest) -> usize {
         | ProviderRequest::GoogleBatchEmbed(_)
         | ProviderRequest::VertexPredict(_)
         | ProviderRequest::JevSystemOne(_)
+        | ProviderRequest::GeminiDecisions(_)
         | ProviderRequest::RawV1 { .. } => 0,
     }
 }
@@ -1474,6 +1484,7 @@ fn scan_system_for_media(request: &ProviderRequest) -> SkaldResult<()> {
         | ProviderRequest::GoogleBatchEmbed(_)
         | ProviderRequest::VertexPredict(_)
         | ProviderRequest::JevSystemOne(_)
+        | ProviderRequest::GeminiDecisions(_)
         | ProviderRequest::RawV1 { .. } => {}
     }
     Ok(())
@@ -1533,6 +1544,9 @@ fn split_request_text_parts(request: &mut ProviderRequest) -> Vec<String> {
         }
         ProviderRequest::GeminiGenerateContent(request) => {
             split_google(&mut request.contents, &mut names);
+        }
+        ProviderRequest::GeminiDecisions(request) => {
+            split_decisions(&mut request.input, &mut names);
         }
         ProviderRequest::OpenAiEmbeddings(_)
         | ProviderRequest::GoogleBatchEmbed(_)
@@ -1756,6 +1770,55 @@ fn google_text_segments(segments: Vec<TextSegment>, names: &mut Vec<String>) -> 
         .collect()
 }
 
+/// Splits media placeholders out of a Decisions `input`.
+///
+/// Input without a placeholder keeps its authored form. Otherwise it becomes
+/// content blocks, each placeholder its own text block for
+/// [`bind_media_decisions`] to replace; Decisions joins adjacent text blocks
+/// without a separator, so the split text reads as authored.
+fn split_decisions(input: &mut GoogleDecisionsInput, names: &mut Vec<String>) {
+    let has_placeholder = |text: &str| media_placeholder_regex().is_match(text);
+    let split = match input {
+        GoogleDecisionsInput::Text(text) => has_placeholder(text),
+        GoogleDecisionsInput::Content(block) => {
+            matches!(block, GoogleDecisionsContent::Text { text } if has_placeholder(text))
+        }
+        GoogleDecisionsInput::Contents(blocks) => blocks.iter().any(
+            |block| matches!(block, GoogleDecisionsContent::Text { text } if has_placeholder(text)),
+        ),
+    };
+    if !split {
+        return;
+    }
+    let blocks = match std::mem::replace(input, GoogleDecisionsInput::Contents(Vec::new())) {
+        GoogleDecisionsInput::Text(text) => vec![GoogleDecisionsContent::Text { text }],
+        GoogleDecisionsInput::Content(block) => vec![block],
+        GoogleDecisionsInput::Contents(blocks) => blocks,
+    };
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            GoogleDecisionsContent::Text { text } => {
+                out.extend(
+                    media_segments(text)
+                        .into_iter()
+                        .filter_map(|segment| match segment {
+                            TextSegment::Text(text) if text.is_empty() => None,
+                            TextSegment::Text(text) => Some(GoogleDecisionsContent::Text { text }),
+                            TextSegment::Placeholder(name) => {
+                                let text = placeholder_token(&name);
+                                names.push(name);
+                                Some(GoogleDecisionsContent::Text { text })
+                            }
+                        }),
+                );
+            }
+            other => out.push(other),
+        }
+    }
+    *input = GoogleDecisionsInput::Contents(out);
+}
+
 /// [`split_text_on_media`] for owned text, which moves text without a media
 /// placeholder into its one segment instead of copying it.
 fn media_segments(text: String) -> Vec<TextSegment> {
@@ -1896,6 +1959,118 @@ fn bind_media_google(
         }
     }
     found_or_missing(found, name)
+}
+
+/// Replaces each isolated `${media:name}` text block of a Decisions input
+/// with the native media block of `media`.
+///
+/// # Errors
+///
+/// Returns [`SkaldError::MediaPlaceholderNotIsolated`] when the placeholder
+/// shares its block with other text, [`SkaldError::MediaPlaceholderNotFound`]
+/// when the input holds none, and the refusals of [`build_decisions_block`].
+fn bind_media_decisions(
+    request: &mut GoogleDecisionsRequest,
+    name: &str,
+    media: &MediaRef,
+) -> SkaldResult<()> {
+    let sentinel = placeholder_token(name);
+    let GoogleDecisionsInput::Contents(blocks) = &mut request.input else {
+        return found_or_missing(false, name);
+    };
+    let mut found = false;
+    for block in blocks {
+        let GoogleDecisionsContent::Text { text } = block else {
+            continue;
+        };
+        if text.trim() != sentinel {
+            continue;
+        }
+        if *text != sentinel {
+            return Err(SkaldError::MediaPlaceholderNotIsolated {
+                name: name.to_owned(),
+            });
+        }
+        *block = build_decisions_block(media)?;
+        found = true;
+    }
+    found_or_missing(found, name)
+}
+
+/// The Decisions content block of `media`: an image block for an image, and
+/// for a document the audio, video, or PDF document block its MIME type
+/// names. Inline bytes become `data`; a URL or file URI becomes `uri`.
+///
+/// # Errors
+///
+/// Returns [`SkaldError::InvalidMediaType`] for a document whose MIME type is
+/// not audio, video, or `application/pdf`.
+fn build_decisions_block(media: &MediaRef) -> SkaldResult<GoogleDecisionsContent> {
+    let (data, uri, mime_type) = match &media.source {
+        MediaSource::Base64 { mime_type, data } => {
+            (Some(data.clone()), None, Some(mime_type.clone()))
+        }
+        MediaSource::Url { url, mime_type } => (None, Some(url.clone()), mime_type.clone()),
+        MediaSource::File { uri, mime_type } => (None, Some(uri.clone()), mime_type.clone()),
+    };
+    if media.kind == MediaKind::Image {
+        return Ok(GoogleDecisionsContent::Image {
+            data,
+            uri,
+            mime_type,
+            resolution: None,
+        });
+    }
+    match DecisionsDocument::of(mime_type.as_deref()) {
+        Some(DecisionsDocument::Audio) => Ok(GoogleDecisionsContent::Audio {
+            data,
+            uri,
+            mime_type,
+        }),
+        Some(DecisionsDocument::Video) => Ok(GoogleDecisionsContent::Video {
+            data,
+            uri,
+            mime_type,
+            resolution: None,
+        }),
+        Some(DecisionsDocument::Pdf) => Ok(GoogleDecisionsContent::Document {
+            data,
+            uri,
+            mime_type,
+        }),
+        None => Err(SkaldError::InvalidMediaType(format!(
+            "Gemini Decisions documents are audio, video, or application/pdf, not `{}`",
+            mime_type.unwrap_or_default()
+        ))),
+    }
+}
+
+/// The Decisions block a document binding becomes, chosen by MIME type.
+#[derive(Clone, Copy)]
+enum DecisionsDocument {
+    /// `audio/*`.
+    Audio,
+    /// `video/*`.
+    Video,
+    /// `application/pdf`, or no declared type.
+    Pdf,
+}
+
+impl DecisionsDocument {
+    /// The block of a document with `mime_type`, or `None` for a type
+    /// Decisions does not accept.
+    fn of(mime_type: Option<&str>) -> Option<Self> {
+        let Some(mime) = mime_type.map(str::to_ascii_lowercase) else {
+            return Some(Self::Pdf);
+        };
+        if mime.starts_with("audio/") {
+            Some(Self::Audio)
+        } else if mime.starts_with("video/") {
+            Some(Self::Video)
+        } else {
+            (mime == "application/pdf").then_some(Self::Pdf)
+        }
+    }
 }
 
 fn found_or_missing(found: bool, name: &str) -> SkaldResult<()> {
@@ -2170,6 +2345,21 @@ fn check_media_source(
         {
             return invalid_type(format!(
                 "media `{name}` inline Anthropic documents must be application/pdf, not `{mime_type}`"
+            ));
+        }
+    }
+    if matches!(request, ProviderRequest::GeminiDecisions(_)) {
+        if let MediaSource::Url { url: uri, .. } | MediaSource::File { uri, .. } = &media.source
+            && (uri.starts_with("gs://") || !uri.starts_with("https://"))
+        {
+            return Err(SkaldError::UnsupportedMediaForProvider {
+                provider,
+                kind: media.kind,
+            });
+        }
+        if media.kind == MediaKind::Document && DecisionsDocument::of(mime_type).is_none() {
+            return invalid_type(format!(
+                "media `{name}` Gemini Decisions documents are audio, video, or application/pdf"
             ));
         }
     }
@@ -2623,6 +2813,88 @@ mod prompt_media {
             .bind_media("image", &MediaRef::image_file("files/abc", None))
             .unwrap_err();
         assert!(matches!(missing_mime, SkaldError::InvalidMediaType(_)));
+    }
+
+    /// A Decisions input keeps its authored form without media; with media
+    /// placeholders it splits into content blocks around them, text and
+    /// order intact, and binding places native image, audio, video, and PDF
+    /// blocks, inline as `data` and by HTTPS URI as `uri`.
+    #[test]
+    fn decisions_input_binds_native_media_blocks() {
+        let decisions = |input: serde_json::Value| {
+            prompt(ProviderRequest::GeminiDecisions(
+                serde_json::from_value(serde_json::json!({
+                    "model": "gemini-decision-1",
+                    "input": input,
+                    "questions": {"q": {"type": "noul", "instructions": "x"}}
+                }))
+                .unwrap(),
+            ))
+        };
+        let input = |prompt: &Prompt| {
+            let ProviderRequest::GeminiDecisions(request) = &prompt.request else {
+                panic!("expected a Decisions request");
+            };
+            serde_json::to_value(&request.input).unwrap()
+        };
+        let plain = decisions(serde_json::json!("Review ${context}"));
+        assert_eq!(input(&plain), serde_json::json!("Review ${context}"));
+        assert!(plain.media_variables.is_empty());
+
+        let media = decisions(serde_json::json!(
+            "Photo:\n${media:photo} call ${media:call} clip ${media:clip} form ${media:form} end"
+        ));
+        assert_eq!(media.media_variables, ["photo", "call", "clip", "form"]);
+        let bound = media
+            .bind_media("photo", &MediaRef::image_base64("image/png", "AAAA"))
+            .unwrap()
+            .bind_media(
+                "call",
+                &MediaRef::document_url("https://example.com/a.wav", Some("audio/wav".to_owned())),
+            )
+            .unwrap()
+            .bind_media("clip", &MediaRef::document_base64("video/mp4", "AAAA"))
+            .unwrap()
+            .bind_media(
+                "form",
+                &MediaRef::document_base64("application/pdf", "AAAA"),
+            )
+            .unwrap();
+        assert_eq!(
+            input(&bound),
+            serde_json::json!([
+                {"type": "text", "text": "Photo:\n"},
+                {"type": "image", "data": "AAAA", "mime_type": "image/png"},
+                {"type": "text", "text": " call "},
+                {"type": "audio", "uri": "https://example.com/a.wav", "mime_type": "audio/wav"},
+                {"type": "text", "text": " clip "},
+                {"type": "video", "data": "AAAA", "mime_type": "video/mp4"},
+                {"type": "text", "text": " form "},
+                {"type": "document", "data": "AAAA", "mime_type": "application/pdf"},
+                {"type": "text", "text": " end"},
+            ])
+        );
+        assert!(bound.render(&[]).is_ok());
+
+        let photo = || decisions(serde_json::json!([{"type": "text", "text": "${media:photo}"}]));
+        assert_eq!(
+            photo()
+                .bind_media(
+                    "photo",
+                    &MediaRef::image_url("gs://bucket/a.png", Some("image/png".to_owned())),
+                )
+                .unwrap_err(),
+            SkaldError::UnsupportedMediaForProvider {
+                provider: ProviderName::Google,
+                kind: MediaKind::Image,
+            }
+        );
+        assert!(matches!(
+            photo()
+                .bind_media("photo", &MediaRef::document_base64("text/plain", "AAAA"))
+                .unwrap_err(),
+            SkaldError::InvalidMediaType(_)
+        ));
     }
 
     #[test]

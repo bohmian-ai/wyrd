@@ -198,6 +198,8 @@ pub enum PromptFormat {
     GenerateContent,
     /// Jev `systemone`.
     SystemOne,
+    /// Google Gemini Decisions.
+    Decisions,
 }
 
 /// One portable conversation turn.
@@ -473,6 +475,7 @@ impl AuthoredPrompt {
                 (PromptFormat::GenerateContent, to_body(r)?)
             }
             ProviderRequest::JevSystemOne(r) => (PromptFormat::SystemOne, to_body(r)?),
+            ProviderRequest::GeminiDecisions(r) => (PromptFormat::Decisions, to_body(r)?),
             _ => {
                 return Err(invalid(
                     "format",
@@ -552,6 +555,9 @@ impl AuthoredPrompt {
             }
             PromptFormat::SystemOne => {
                 serde_json::from_value(body).map(ProviderRequest::JevSystemOne)
+            }
+            PromptFormat::Decisions => {
+                serde_json::from_value(body).map(ProviderRequest::GeminiDecisions)
             }
         };
         decoded.map_err(|error| invalid("body", &error.to_string()))
@@ -882,7 +888,11 @@ fn check_format(provider: &ProviderName, format: PromptFormat) -> SkaldResult<()
             )
         }
         ProviderName::Anthropic => format == PromptFormat::Messages,
-        ProviderName::Google | ProviderName::Vertex => format == PromptFormat::GenerateContent,
+        ProviderName::Google => matches!(
+            format,
+            PromptFormat::GenerateContent | PromptFormat::Decisions
+        ),
+        ProviderName::Vertex => format == PromptFormat::GenerateContent,
         ProviderName::Jev => format == PromptFormat::SystemOne,
         // Custom capabilities are validated at use by the registered provider.
         ProviderName::Custom(_) => true,
@@ -1321,6 +1331,41 @@ mod tests {
             Err(SkaldError::PromptInvalid { field, .. }) => field,
             other => panic!("expected a field refusal, got {other:?}"),
         }
+    }
+
+    /// A Google `decisions` Prompt compiles to the native Decisions request
+    /// with its model in the body, discovers its input placeholder, reads
+    /// back unchanged, and is refused on every provider but Google.
+    #[test]
+    fn native_decisions_prompt_compiles_for_google_only() {
+        let authored = json!({"provider": "google", "model": "gemini-decision-1",
+            "format": "decisions",
+            "body": {"input": "${context}", "questions": {
+                "billing": {"type": "noul", "instructions": "Is it billing?",
+                            "criteria": {"true_description": "a charge",
+                                         "false_description": "not one"}}}}});
+        let prompt = compile(authored.clone()).expect("compiles");
+        assert!(matches!(
+            prompt.request,
+            ProviderRequest::GeminiDecisions(_)
+        ));
+        assert_eq!(body(&prompt)["model"], json!("gemini-decision-1"));
+        assert_eq!(prompt.variables, ["context"]);
+        assert!(prompt.yields_structured_output());
+        assert_eq!(serde_json::to_value(&prompt).expect("json"), authored);
+        for provider in ["vertex", "jev", "openai", "anthropic"] {
+            let mut other = authored.clone();
+            other["provider"] = json!(provider);
+            assert_eq!(refused(other), "format", "{provider} refuses decisions");
+        }
+        let mut jev_criteria = authored;
+        jev_criteria["body"]["questions"]["billing"]["criteria"] =
+            json!({"true": "a charge", "false": "not one"});
+        assert_eq!(
+            refused(jev_criteria),
+            "body",
+            "Jev criteria are not Google's"
+        );
     }
 
     /// Returns the provider-native body of a compiled Prompt.
@@ -2521,6 +2566,14 @@ mod tests {
             ),
             (
                 native("system_one", "jev", json!({"state": "x", "questions": {}})),
+                "response_format",
+            ),
+            (
+                native(
+                    "decisions",
+                    "google",
+                    json!({"input": "x", "questions": {}}),
+                ),
                 "response_format",
             ),
             (

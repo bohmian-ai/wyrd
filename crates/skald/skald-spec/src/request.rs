@@ -3,6 +3,7 @@ use serde_json::{Map, Value};
 
 use crate::wire::anthropic_messages::AnthropicMessagesRequest;
 use crate::wire::anthropic_messages::AnthropicTool;
+use crate::wire::google_decisions::GoogleDecisionsRequest;
 use crate::wire::google_embeddings::GoogleBatchEmbedRequest;
 use crate::wire::google_generate::{
     GoogleFunctionDeclaration, GoogleGenerateContentRequest, GoogleTool,
@@ -45,6 +46,8 @@ pub enum ProviderRequest {
     VertexPredict(VertexPredictRequest),
     /// TypeSafe Jev `systemone` keyed questions about a state.
     JevSystemOne(JevRequest),
+    /// Google Gemini Decisions keyed questions about one shared input.
+    GeminiDecisions(GoogleDecisionsRequest),
     /// Raw provider request body that no typed variant models.
     RawV1 {
         /// Provider dispatch target for the raw body.
@@ -204,7 +207,9 @@ impl ProviderRequest {
             | Self::OpenAiResponses(_)
             | Self::OpenAiEmbeddings(_) => ProviderName::OpenAi,
             Self::AnthropicMessage(_) => ProviderName::Anthropic,
-            Self::GeminiGenerateContent(_) | Self::GoogleBatchEmbed(_) => ProviderName::Google,
+            Self::GeminiGenerateContent(_)
+            | Self::GoogleBatchEmbed(_)
+            | Self::GeminiDecisions(_) => ProviderName::Google,
             Self::VertexPredict(_) => ProviderName::Vertex,
             Self::JevSystemOne(_) => ProviderName::Jev,
             Self::RawV1 { provider, .. } => provider.clone(),
@@ -220,7 +225,7 @@ impl ProviderRequest {
     /// Prompt.
     pub const fn answers_structured(&self) -> bool {
         match self {
-            Self::JevSystemOne(_) => true,
+            Self::JevSystemOne(_) | Self::GeminiDecisions(_) => true,
             Self::OpenAiChatCompletion(_)
             | Self::OpenAiResponses(_)
             | Self::OpenAiEmbeddings(_)
@@ -256,6 +261,7 @@ impl ProviderRequest {
             | Self::GoogleBatchEmbed(_)
             | Self::VertexPredict(_)
             | Self::JevSystemOne(_)
+            | Self::GeminiDecisions(_)
             | Self::RawV1 { .. } => {}
         }
 

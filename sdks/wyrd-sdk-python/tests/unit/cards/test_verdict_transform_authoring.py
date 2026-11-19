@@ -274,7 +274,7 @@ def test_a_typed_all_transform_holds_only_leaf_policies() -> None:
         ([], "verdict_transform.transforms"),
         (
             [probability("helpful"), {"kind": "all", "transforms": [probability("helpful")]}],
-            "verdict_transform.transforms[1].kind",
+            "verdict_transform",
         ),
         (
             [probability("helpful"), probability("helpful")],

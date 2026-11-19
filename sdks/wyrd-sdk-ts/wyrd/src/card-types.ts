@@ -3636,6 +3636,70 @@ export interface JsonlMeta {
 export type LabelValue = string;
 
 /**
+ * A policy judging one selected question: a member of an [`AllTransform`].
+ */
+export type LeafTransform = LeafTransformChoice | LeafTransformProbability | LeafTransformScore;
+
+/**
+ * Map the selected Choice label to an outcome.
+ */
+export interface LeafTransformChoice {
+  readonly kind: "choice";
+  /**
+   * Every declared option label to its outcome.
+   */
+  readonly outcomes?: Readonly<Record<string, VerificationVerdict>> | null;
+  /**
+   * The Choice question key.
+   */
+  readonly question: string;
+}
+
+/**
+ * Threshold a Noul probability.
+ */
+export interface LeafTransformProbability {
+  /**
+   * The answer that passes.
+   */
+  readonly expected: boolean;
+  /**
+   * The greatest polarity-adjusted probability that fails.
+   */
+  readonly fail_at: number;
+  readonly kind: "probability";
+  /**
+   * The least polarity-adjusted probability that passes.
+   */
+  readonly pass_at: number;
+  /**
+   * The Noul question key.
+   */
+  readonly question: string;
+}
+
+/**
+ * Compare a Score on its authored level scale.
+ */
+export interface LeafTransformScore {
+  /**
+   * The level index compared against.
+   */
+  readonly expected: number;
+  readonly kind: "score";
+  /**
+   * The scalar numeric comparison: `equals`, `not_equals`,
+   * `greater_than`, `greater_than_or_equals`, `less_than`,
+   * `less_than_or_equals`, or `approximately_equals`.
+   */
+  readonly operator: ComparisonOperator;
+  /**
+   * The Score question key.
+   */
+  readonly question: string;
+}
+
+/**
  * Config for the Lightgbm model interface.
  */
 export interface LightgbmMeta {
@@ -8002,7 +8066,7 @@ export interface VerdictTransformAll {
   /**
    * The leaf policies, one per selected question.
    */
-  readonly transforms: readonly VerdictTransform[];
+  readonly transforms: readonly LeafTransform[];
 }
 
 /**

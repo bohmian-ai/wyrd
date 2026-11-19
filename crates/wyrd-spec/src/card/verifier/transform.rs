@@ -100,16 +100,54 @@ pub enum VerdictTransform {
 /// failed leaf fails, otherwise any inconclusive leaf is inconclusive,
 /// otherwise the check passes.
 ///
-/// The list is non-empty, holds only leaf policies, and selects each
-/// question key once. Every selected answer is validated before the
-/// outcome is decided; unselected answers do not affect it.
+/// The list is non-empty and selects each question key once; its members
+/// are leaf policies, so an `all` policy never nests. Every selected answer
+/// is validated before the outcome is decided; unselected answers do not
+/// affect it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AllTransform {
     /// The leaf policies, one per selected question.
-    #[cfg_attr(feature = "server", schema(no_recursion))]
-    pub transforms: Vec<VerdictTransform>,
+    pub transforms: Vec<LeafTransform>,
+}
+
+/// A policy judging one selected question: a member of an [`AllTransform`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LeafTransform {
+    /// Map the selected Choice label to an outcome.
+    Choice(ChoiceTransform),
+    /// Threshold a Noul probability.
+    Probability(ProbabilityTransform),
+    /// Compare a Score on its authored level scale.
+    Score(ScoreTransform),
+}
+
+impl LeafTransform {
+    /// This member as the leaf policy validation and execution read.
+    #[must_use]
+    pub const fn policy(&self) -> LeafPolicy<'_> {
+        match self {
+            Self::Choice(choice) => LeafPolicy::Choice(choice),
+            Self::Probability(probability) => LeafPolicy::Probability(probability),
+            Self::Score(score) => LeafPolicy::Score(score),
+        }
+    }
+}
+
+/// One leaf policy, borrowed from a single-question [`VerdictTransform`] or
+/// an [`AllTransform`] member: the one owner of leaf validation, which Vala
+/// reads to judge the selected answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LeafPolicy<'a> {
+    /// Map the selected Choice label to an outcome.
+    Choice(&'a ChoiceTransform),
+    /// Threshold a Noul probability.
+    Probability(&'a ProbabilityTransform),
+    /// Compare a Score on its authored level scale.
+    Score(&'a ScoreTransform),
 }
 
 /// Map a Choice question's selected label to a canonical outcome.
@@ -254,97 +292,49 @@ fn refuse(rule: &str, path: &str, message: impl std::fmt::Display) -> WyrdError 
     }
 }
 
-impl VerdictTransform {
-    /// The question key a leaf policy selects; `None` for `all`.
+impl<'a> LeafPolicy<'a> {
+    /// The question key this policy selects.
     #[must_use]
-    pub fn question(&self) -> Option<&str> {
+    pub fn question(self) -> &'a str {
         match self {
-            Self::Choice(choice) => Some(&choice.question),
-            Self::Probability(probability) => Some(&probability.question),
-            Self::Score(score) => Some(&score.question),
-            Self::All(_) => None,
+            Self::Choice(choice) => &choice.question,
+            Self::Probability(probability) => &probability.question,
+            Self::Score(score) => &score.question,
         }
     }
 
-    /// The question form a leaf policy reads; `None` for `all`.
+    /// The question form this policy reads.
     #[must_use]
-    pub const fn form(&self) -> Option<QuestionForm> {
+    pub const fn form(self) -> QuestionForm {
         match self {
-            Self::Choice(_) => Some(QuestionForm::Choice),
-            Self::Probability(_) => Some(QuestionForm::Noul),
-            Self::Score(_) => Some(QuestionForm::Score),
-            Self::All(_) => None,
+            Self::Choice(_) => QuestionForm::Choice,
+            Self::Probability(_) => QuestionForm::Noul,
+            Self::Score(_) => QuestionForm::Score,
         }
     }
 
-    /// `value` as a policy authored at `path`: decoded, then checked against
-    /// the rules it alone decides. SDKs run this where a policy is written,
-    /// so a refusal carries the same catalog error as registration.
-    ///
-    /// # Errors
-    /// Returns [`WyrdError::Validation`] with rule `verdict_transform`: at
-    /// `path` for a value that is not a policy's JSON form, else as
-    /// [`Self::validate`].
-    pub fn authored(path: &str, value: Value) -> Result<Self, WyrdError> {
-        let policy: Self = serde_json::from_value(value)
-            .map_err(|error| refuse("verdict_transform", path, error))?;
-        policy.validate(path)?;
-        Ok(policy)
+    /// The wire `kind` of this policy.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Choice(_) => "choice",
+            Self::Probability(_) => "probability",
+            Self::Score(_) => "score",
+        }
     }
 
-    /// Checks the rules this value alone decides, reporting fields below
-    /// `path`, such as `requirements[0].check.verdict_transform`.
-    ///
-    /// The question key is non-empty; Choice outcome labels are non-empty;
-    /// probability bounds are finite with `0 <= fail_at < pass_at <= 1`; a
-    /// Score comparison is a scalar numeric operator with a finite
-    /// `expected`. An `all` policy lists at least one leaf, nests no
-    /// `all`, selects each question once, and each leaf holds these rules
-    /// at `transforms[i]`.
+    /// Checks the rules this leaf alone decides, reporting fields below
+    /// `path`: the question key is non-empty; Choice outcome labels are
+    /// non-empty; probability bounds are finite with
+    /// `0 <= fail_at < pass_at <= 1`; a Score comparison is a scalar numeric
+    /// operator with a finite `expected`.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] with rule `verdict_transform` and
     /// the offending field's `path`.
-    pub fn validate(&self, path: &str) -> Result<(), WyrdError> {
+    pub fn validate(self, path: &str) -> Result<(), WyrdError> {
         let rule = "verdict_transform";
-        let Self::All(all) = self else {
-            return self.validate_leaf(path);
-        };
-        if all.transforms.is_empty() {
-            return Err(refuse(
-                rule,
-                &format!("{path}.transforms"),
-                "list at least one choice, probability, or score policy",
-            ));
-        }
-        let mut selected: BTreeMap<&str, usize> = BTreeMap::new();
-        for (index, leaf) in all.transforms.iter().enumerate() {
-            let at = format!("{path}.transforms[{index}]");
-            let Some(key) = leaf.question() else {
-                return Err(refuse(
-                    rule,
-                    &format!("{at}.kind"),
-                    "an all policy holds only choice, probability, and score policies; list the nested policies here directly",
-                ));
-            };
-            leaf.validate_leaf(&at)?;
-            if let Some(first) = selected.insert(key, index) {
-                return Err(refuse(
-                    rule,
-                    &format!("{at}.question"),
-                    format!(
-                        "question {key:?} is already selected by transforms[{first}]; select each question once"
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// [`Self::validate`] for a leaf policy; `all` is checked there.
-    fn validate_leaf(&self, path: &str) -> Result<(), WyrdError> {
-        let rule = "verdict_transform";
-        if self.question().is_some_and(|key| key.trim().is_empty()) {
+        if self.question().trim().is_empty() {
             return Err(refuse(
                 rule,
                 &format!("{path}.question"),
@@ -423,47 +413,23 @@ impl VerdictTransform {
                 }
                 Ok(())
             }
-            Self::All(_) => Ok(()),
         }
     }
 
-    /// Checks this policy against the resolved Prompt `request` it judges:
-    /// the request is a fixed decision protocol, the selected question
-    /// exists with this policy's form, and Choice labels are canonical or
-    /// every one is mapped. An `all` policy checks each leaf at
-    /// `transforms[i]`.
+    /// Checks this leaf against the resolved Prompt's `questions`: the
+    /// selected question exists with this policy's form, and Choice labels
+    /// are canonical or every one is mapped.
     ///
     /// # Errors
-    /// Returns [`WyrdError::Validation`] with rule
-    /// `verdict_transform_prompt` for a request no transform reads, and
-    /// `verdict_transform` naming the offending field otherwise.
-    pub fn validate_for(&self, request: &ProviderRequest, path: &str) -> Result<(), WyrdError> {
-        let Some(questions) = decision_questions(request) else {
-            return Err(refuse(
-                "verdict_transform_prompt",
-                path,
-                "verdict_transform reads a fixed decision answer; give the Agent a Jev system_one Prompt, or remove verdict_transform and declare `response_format: verdict`",
-            ));
-        };
-        match self {
-            Self::All(all) => all.transforms.iter().enumerate().try_for_each(|(index, leaf)| {
-                leaf.validate_question(&questions, &format!("{path}.transforms[{index}]"))
-            }),
-            leaf => leaf.validate_question(&questions, path),
-        }
-    }
-
-    /// [`Self::validate_for`] for a leaf policy over the Prompt's
-    /// `questions`; a nested `all` is left to [`Self::validate`].
-    fn validate_question(
-        &self,
+    /// Returns [`WyrdError::Validation`] with rule `verdict_transform`
+    /// naming the offending field below `path`.
+    pub fn validate_question(
+        self,
         questions: &BTreeMap<&str, DecisionQuestionView<'_>>,
         path: &str,
     ) -> Result<(), WyrdError> {
         let rule = "verdict_transform";
-        let (Some(key), Some(form)) = (self.question(), self.form()) else {
-            return Ok(());
-        };
+        let (key, form) = (self.question(), self.form());
         let Some(question) = questions.get(key) else {
             let known: Vec<&str> = questions.keys().copied().collect();
             return Err(refuse(
@@ -522,15 +488,114 @@ impl VerdictTransform {
         }
         Ok(())
     }
+}
+
+impl VerdictTransform {
+    /// This policy as its one leaf, or the `all` policy it is.
+    ///
+    /// # Errors
+    /// Returns the [`AllTransform`] when this policy aggregates leaves.
+    pub const fn leaf(&self) -> Result<LeafPolicy<'_>, &AllTransform> {
+        match self {
+            Self::Choice(choice) => Ok(LeafPolicy::Choice(choice)),
+            Self::Probability(probability) => Ok(LeafPolicy::Probability(probability)),
+            Self::Score(score) => Ok(LeafPolicy::Score(score)),
+            Self::All(all) => Err(all),
+        }
+    }
+
+    /// `value` as a policy authored at `path`: decoded, then checked against
+    /// the rules it alone decides. SDKs run this where a policy is written,
+    /// so a refusal carries the same catalog error as registration.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::Validation`] with rule `verdict_transform`: at
+    /// `path` for a value that is not a policy's JSON form, else as
+    /// [`Self::validate`].
+    pub fn authored(path: &str, value: Value) -> Result<Self, WyrdError> {
+        let policy: Self = serde_json::from_value(value)
+            .map_err(|error| refuse("verdict_transform", path, error))?;
+        policy.validate(path)?;
+        Ok(policy)
+    }
+
+    /// Checks the rules this value alone decides, reporting fields below
+    /// `path`, such as `requirements[0].check.verdict_transform`: a leaf
+    /// as [`LeafPolicy::validate`]; an `all` policy lists at least one
+    /// leaf, selects each question once, and each leaf holds those rules at
+    /// `transforms[i]`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::Validation`] with rule `verdict_transform` and
+    /// the offending field's `path`.
+    pub fn validate(&self, path: &str) -> Result<(), WyrdError> {
+        let all = match self.leaf() {
+            Ok(leaf) => return leaf.validate(path),
+            Err(all) => all,
+        };
+        let rule = "verdict_transform";
+        if all.transforms.is_empty() {
+            return Err(refuse(
+                rule,
+                &format!("{path}.transforms"),
+                "list at least one choice, probability, or score policy",
+            ));
+        }
+        let mut selected: BTreeMap<&str, usize> = BTreeMap::new();
+        for (index, leaf) in all.transforms.iter().enumerate() {
+            let at = format!("{path}.transforms[{index}]");
+            let leaf = leaf.policy();
+            leaf.validate(&at)?;
+            let key = leaf.question();
+            if let Some(first) = selected.insert(key, index) {
+                return Err(refuse(
+                    rule,
+                    &format!("{at}.question"),
+                    format!(
+                        "question {key:?} is already selected by transforms[{first}]; select each question once"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks this policy against the resolved Prompt `request` it judges:
+    /// the request is a fixed decision protocol and each leaf holds
+    /// [`LeafPolicy::validate_question`], an `all` member at
+    /// `transforms[i]`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::Validation`] with rule
+    /// `verdict_transform_prompt` for a request no transform reads, and
+    /// `verdict_transform` naming the offending field otherwise.
+    pub fn validate_for(&self, request: &ProviderRequest, path: &str) -> Result<(), WyrdError> {
+        let Some(questions) = decision_questions(request) else {
+            return Err(refuse(
+                "verdict_transform_prompt",
+                path,
+                "verdict_transform reads a fixed decision answer; give the Agent a Jev system_one Prompt, or remove verdict_transform and declare `response_format: verdict`",
+            ));
+        };
+        match self.leaf() {
+            Ok(leaf) => leaf.validate_question(&questions, path),
+            Err(all) => all
+                .transforms
+                .iter()
+                .enumerate()
+                .try_for_each(|(index, leaf)| {
+                    leaf.policy()
+                        .validate_question(&questions, &format!("{path}.transforms[{index}]"))
+                }),
+        }
+    }
 
     /// The wire `kind` of this policy.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
-        match self {
-            Self::Choice(_) => "choice",
-            Self::Probability(_) => "probability",
-            Self::Score(_) => "score",
-            Self::All(_) => "all",
+        match self.leaf() {
+            Ok(leaf) => leaf.kind(),
+            Err(_) => "all",
         }
     }
 }
@@ -590,6 +655,21 @@ mod tests {
         assert_eq!(
             variant_kinds(&defs["VerdictTransform"]),
             ["choice", "probability", "score", "all"]
+        );
+        let all = defs["VerdictTransform"]["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|variant| variant.pointer("/properties/kind/const") == Some(&Value::from("all")))
+            .expect("the union has an all variant");
+        assert_eq!(
+            all.pointer("/properties/transforms/items/$ref"),
+            Some(&Value::from("#/$defs/LeafTransform")),
+            "an all policy's members are leaves: {all}"
+        );
+        assert_eq!(
+            variant_kinds(&defs["LeafTransform"]),
+            ["choice", "probability", "score"]
         );
 
         let mut holders = Vec::new();
@@ -656,8 +736,9 @@ mod tests {
     }
 
     /// An `all` policy decodes its leaves in authored order; an empty
-    /// list, a nested `all`, a repeated question key, and an invalid leaf
-    /// are refused where authored, naming the offending field.
+    /// list, a repeated question key, and an invalid leaf are refused where
+    /// authored, naming the offending field, and a nested `all` is no leaf,
+    /// so it does not decode.
     ///
     /// # Panics
     /// Panics when a valid aggregate is refused or an invalid one accepted
@@ -681,7 +762,7 @@ mod tests {
             (serde_json::json!([]), "verdict_transform.transforms"),
             (
                 serde_json::json!([leaf("refund"), {"kind": "all", "transforms": [leaf("privacy")]}]),
-                "verdict_transform.transforms[1].kind",
+                "verdict_transform",
             ),
             (
                 serde_json::json!([leaf("refund"), leaf("privacy"), leaf("refund")]),
@@ -697,7 +778,10 @@ mod tests {
                 serde_json::json!({"kind": "all", "transforms": transforms}),
             )
             .expect_err("an invalid aggregate is refused");
-            assert_eq!(refusal(error), (field.to_owned(), "verdict_transform".to_owned()));
+            assert_eq!(
+                refusal(error),
+                (field.to_owned(), "verdict_transform".to_owned())
+            );
         }
     }
 
@@ -743,7 +827,10 @@ mod tests {
             let error = all(transforms)
                 .validate_for(&request, "check.verdict_transform")
                 .expect_err("a leaf the Prompt cannot answer is refused");
-            assert_eq!(refusal(error), (field.to_owned(), "verdict_transform".to_owned()));
+            assert_eq!(
+                refusal(error),
+                (field.to_owned(), "verdict_transform".to_owned())
+            );
         }
     }
 }

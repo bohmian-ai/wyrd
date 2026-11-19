@@ -44,7 +44,8 @@ pub use reference::{
     SourceText, VerdictField,
 };
 pub use transform::{
-    AgentCheck, AllTransform, ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
+    AgentCheck, AllTransform, ChoiceTransform, LeafTransform, ProbabilityTransform, ScoreTransform,
+    VerdictTransform,
 };
 pub use validate::ResolvedAgent;
 

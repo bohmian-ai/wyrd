@@ -11,7 +11,7 @@
 use serde_json::{Map, Value, json};
 use skald_spec::wire::jev::{JevAnswer, JevQuestion, JevRequest, JevResponse};
 use skald_spec::{ProviderRequest, ProviderResponse};
-use wyrd_spec::card::verifier::transform::{QuestionForm, canonical};
+use wyrd_spec::card::verifier::transform::{LeafPolicy, canonical};
 use wyrd_spec::card::verifier::{
     ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
 };
@@ -69,17 +69,16 @@ impl<'a> VerdictTransformer<'a> {
                     .to_owned(),
             ));
         };
-        let (outcome, reason, actual) = match self.policy {
-            VerdictTransform::All(all) => {
+        let (outcome, reason, actual) = match self.policy.leaf() {
+            Err(all) => {
                 let judged = all
                     .transforms
                     .iter()
-                    .map(|leaf| judge(leaf, request, response))
+                    .map(|leaf| judge(leaf.policy(), request, response))
                     .collect::<Result<Vec<_>, _>>()?;
-                let outcome = judged
-                    .iter()
-                    .map(|judgment| judgment.outcome)
-                    .fold(VerificationVerdict::Passed, |all, leaf| match (all, leaf) {
+                let outcome = judged.iter().map(|judgment| judgment.outcome).fold(
+                    VerificationVerdict::Passed,
+                    |all, leaf| match (all, leaf) {
                         (VerificationVerdict::Failed, _) | (_, VerificationVerdict::Failed) => {
                             VerificationVerdict::Failed
                         }
@@ -88,7 +87,8 @@ impl<'a> VerdictTransformer<'a> {
                             VerificationVerdict::Inconclusive
                         }
                         _ => VerificationVerdict::Passed,
-                    });
+                    },
+                );
                 let outcomes: Vec<String> = judged
                     .iter()
                     .map(|judgment| format!("'{}' {}", judgment.key, name(judgment.outcome)))
@@ -101,7 +101,10 @@ impl<'a> VerdictTransformer<'a> {
                 let mut answers = Map::with_capacity(judged.len());
                 let mut verdicts = Map::with_capacity(judged.len());
                 for judgment in judged {
-                    answers.insert(judgment.key.to_owned(), encode(judgment.key, judgment.answer)?);
+                    answers.insert(
+                        judgment.key.to_owned(),
+                        encode(judgment.key, judgment.answer)?,
+                    );
                     verdicts.insert(
                         judgment.key.to_owned(),
                         json!({"outcome": name(judgment.outcome), "reason": judgment.reason}),
@@ -113,7 +116,7 @@ impl<'a> VerdictTransformer<'a> {
                     json!({"answers": answers, "verdicts": verdicts}),
                 )
             }
-            leaf => {
+            Ok(leaf) => {
                 let judgment = judge(leaf, request, response)?;
                 let actual = encode(judgment.key, judgment.answer)?;
                 (judgment.outcome, judgment.reason, actual)
@@ -147,18 +150,13 @@ struct Judgment<'a> {
 /// from `request`.
 ///
 /// # Errors
-/// Returns [`BlockError::Terminal`] as [`VerdictTransformer::apply`] does,
-/// and for a nested `all`, which validation refuses before execution.
+/// Returns [`BlockError::Terminal`] as [`VerdictTransformer::apply`] does.
 fn judge<'a>(
-    policy: &'a VerdictTransform,
+    policy: LeafPolicy<'a>,
     request: &JevRequest,
     response: &'a JevResponse,
 ) -> Result<Judgment<'a>, BlockError> {
-    let Some(key) = policy.question() else {
-        return Err(unusable(
-            "an all policy holds only choice, probability, and score policies".to_owned(),
-        ));
-    };
+    let key = policy.question();
     let question = request
         .questions
         .get(key)
@@ -168,69 +166,65 @@ fn judge<'a>(
             "the decision response has no answer to question '{key}'"
         ))
     })?;
-        let (outcome, reason) = match (policy, question, answer) {
-            (
-                VerdictTransform::Choice(policy),
-                JevQuestion::Choice { criteria, .. },
-                JevAnswer::Choice {
-                    choice,
-                    confidence,
-                    probabilities,
-                },
-            ) => {
-                if !criteria.contains_key(choice) {
-                    return Err(unusable(format!(
-                        "the answer to question '{key}' selected an option the question does not declare"
-                    )));
-                }
-                if !unit(*confidence) || !probabilities.values().all(|p| unit(*p)) {
-                    return Err(unusable(format!(
-                        "the answer to question '{key}' has a confidence or probability outside 0..1"
-                    )));
-                }
-                choose(policy, key, choice, *confidence)?
-            }
-            (
-                VerdictTransform::Probability(policy),
-                JevQuestion::Noul { .. },
-                JevAnswer::Noul { noul },
-            ) => {
-                if !unit(*noul) {
-                    return Err(unusable(format!(
-                        "the answer to question '{key}' has a probability outside 0..1"
-                    )));
-                }
-                threshold(policy, key, *noul)
-            }
-            (
-                VerdictTransform::Score(policy),
-                JevQuestion::Score { criteria, .. },
-                JevAnswer::Score {
-                    score,
-                    confidence,
-                    probabilities,
-                    ..
-                },
-            ) => {
-                if !confidence.is_none_or(unit)
-                    || !probabilities
-                        .iter()
-                        .flat_map(|p| p.values())
-                        .all(|p| unit(*p))
-                {
-                    return Err(unusable(format!(
-                        "the answer to question '{key}' has a confidence or probability outside 0..1"
-                    )));
-                }
-                grade(policy, key, *score, criteria.len())?
-            }
-            _ => {
+    let (outcome, reason) = match (policy, question, answer) {
+        (
+            LeafPolicy::Choice(policy),
+            JevQuestion::Choice { criteria, .. },
+            JevAnswer::Choice {
+                choice,
+                confidence,
+                probabilities,
+            },
+        ) => {
+            if !criteria.contains_key(choice) {
                 return Err(unusable(format!(
-                    "the answer to question '{key}' is not the {} answer its policy reads",
-                    policy.form().map_or("leaf", QuestionForm::as_str)
+                    "the answer to question '{key}' selected an option the question does not declare"
                 )));
             }
-        };
+            if !unit(*confidence) || !probabilities.values().all(|p| unit(*p)) {
+                return Err(unusable(format!(
+                    "the answer to question '{key}' has a confidence or probability outside 0..1"
+                )));
+            }
+            choose(policy, key, choice, *confidence)?
+        }
+        (LeafPolicy::Probability(policy), JevQuestion::Noul { .. }, JevAnswer::Noul { noul }) => {
+            if !unit(*noul) {
+                return Err(unusable(format!(
+                    "the answer to question '{key}' has a probability outside 0..1"
+                )));
+            }
+            threshold(policy, key, *noul)
+        }
+        (
+            LeafPolicy::Score(policy),
+            JevQuestion::Score { criteria, .. },
+            JevAnswer::Score {
+                score,
+                confidence,
+                probabilities,
+                ..
+            },
+        ) => {
+            if !confidence.is_none_or(unit)
+                || !probabilities
+                    .iter()
+                    .flat_map(|p| p.values())
+                    .all(|p| unit(*p))
+            {
+                return Err(unusable(format!(
+                    "the answer to question '{key}' has a confidence or probability outside 0..1"
+                )));
+            }
+            grade(policy, key, *score, criteria.len())?
+        }
+        _ => {
+            return Err(unusable(format!(
+                "the answer to question '{key}' is not the {} answer its policy reads",
+                policy.form().as_str()
+            )));
+        }
+    };
     Ok(Judgment {
         key,
         answer,
@@ -760,8 +754,11 @@ mod tests {
                 );
             }
         }
-        let (verdict, actual) =
-            apply(&aggregate([0, 1, 2, 3]), answers(0.02, 0.98, "compliant", 2.0)).expect("usable");
+        let (verdict, actual) = apply(
+            &aggregate([0, 1, 2, 3]),
+            answers(0.02, 0.98, "compliant", 2.0),
+        )
+        .expect("usable");
         assert!(verdict.citations.is_empty());
         assert_eq!(
             verdict.reason,
@@ -797,11 +794,16 @@ mod tests {
     #[test]
     fn all_validates_every_selected_answer() {
         let mut missing = answers(0.02, 0.98, "compliant", 2.0);
-        missing.as_object_mut().map(|object| object.remove("compliance"));
+        missing
+            .as_object_mut()
+            .map(|object| object.remove("compliance"));
         let mut mistagged = answers(0.02, 0.98, "compliant", 2.0);
         mistagged["billing"] = json!({"type": "score", "score": 1, "legend": {}});
         for (unusable, reason) in [
-            (missing, "the decision response has no answer to question 'compliance'"),
+            (
+                missing,
+                "the decision response has no answer to question 'compliance'",
+            ),
             (
                 mistagged,
                 "the answer to question 'billing' is not the noul answer its policy reads",

@@ -82,7 +82,7 @@ test.for([
   [{ kind: "all", transforms: [] }, "verdict_transform.transforms"],
   [
     { kind: "all", transforms: [probability("helpful"), { kind: "all", transforms: [probability("helpful")] }] },
-    "verdict_transform.transforms[1].kind",
+    "verdict_transform",
   ],
   [{ kind: "all", transforms: [probability("helpful"), probability("helpful")] }, "verdict_transform.transforms[1].question"],
   [

@@ -93,6 +93,10 @@ expectTypeOf<{
   ];
 }>().toMatchTypeOf<verify.AllTransform>();
 expectTypeOf<verify.AllTransform>().toMatchTypeOf<verify.VerdictTransform>();
+expectTypeOf<{
+  readonly kind: "all";
+  readonly transforms: readonly [{ readonly kind: "all"; readonly transforms: readonly [] }];
+}>().not.toMatchTypeOf<verify.AllTransform>();
 expectTypeOf<verify.AllTransform>().toMatchTypeOf<NonNullable<verify.AgentCheckOptions["verdict_transform"]>>();
 
 // Card definitions are reachable only through `verify`.

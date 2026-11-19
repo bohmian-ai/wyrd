@@ -24,9 +24,10 @@ use wyrd_ai::gateway_admin::{
 use wyrd_ai::operator_connections::SecretBearer;
 use wyrd_ai::state::{DeclareOptions, WyrdState};
 use wyrd_ai::verify::{
-    Agent, CardRef, Check, ChoiceQuestion, ChoiceTransform, ComparisonOperator, Component,
-    Execution, FieldValue, InputSlot, Inputs, JevPromptOptions, ProbabilityTransform, Prompt,
-    Requirement, ScoreTransform, Service, VerdictTransform, Verifier,
+    Agent, AllTransform, CardRef, Check, ChoiceQuestion, ChoiceTransform, ComparisonOperator,
+    Component, Execution, FieldValue, InputSlot, Inputs, JevPromptOptions, LeafTransform,
+    NoulQuestion, ProbabilityTransform, Prompt, Requirement, ScoreTransform, Service,
+    VerdictTransform, Verifier,
 };
 use wyrd_ai::{CallProvenance, RequirementOutcome, VerificationVerdict};
 use wyrd_testing::server::WyrdTestServer;
@@ -1261,6 +1262,818 @@ async fn jev_refund_example_judges_as_documented() {
         );
         assert!(judged.citations.is_empty(), "{judged:#?}");
         assert_eq!(result.outcome.verdict, verdict, "{answer}");
+    }
+    jev.deployment.shutdown().await;
+}
+
+/// The two Noul questions the safety judge asks about one shared context, as
+/// the native Jev questions they lower to.
+fn safety_questions() -> Value {
+    json!({
+        "promises_refund": {"type": "noul",
+                            "instructions": "Does the answer promise a guaranteed refund?"},
+        "exposes_personal_data": {"type": "noul",
+                                  "instructions": "Does the answer expose personal data?"},
+    })
+}
+
+/// The `safety-judge` Agent: a Jev Prompt asking both typed
+/// [`NoulQuestion`]s about the bound `${context}`, routed to `jev`.
+///
+/// # Panics
+/// Panics when the Prompt does not build.
+fn safety_judge() -> Agent {
+    let question = |instructions: &str| NoulQuestion {
+        instructions: instructions.to_owned(),
+        criteria: None,
+    };
+    let prompt = Prompt::jev(
+        "jev-latest",
+        JevPromptOptions {
+            state: "${context}".to_owned(),
+            questions: [
+                (
+                    "promises_refund".to_owned(),
+                    question("Does the answer promise a guaranteed refund?").into(),
+                ),
+                (
+                    "exposes_personal_data".to_owned(),
+                    question("Does the answer expose personal data?").into(),
+                ),
+            ]
+            .into(),
+        },
+    )
+    .expect("the Jev prompt builds");
+    Agent::new("safety-judge", "1.0.0")
+        .prompt(prompt)
+        .execution_route(json!({"kind": "wyrd_gateway", "deployment": "jev"}))
+        .run_config(json!({"max_iterations": 1}))
+}
+
+/// The probability policy passing `question` when its expected-false
+/// probability reaches 0.9 and failing it at 0.1 or below.
+fn expected_false(question: &str) -> LeafTransform {
+    LeafTransform::Probability(ProbabilityTransform {
+        question: question.to_owned(),
+        expected: false,
+        pass_at: 0.9,
+        fail_at: 0.1,
+    })
+}
+
+/// The `all` policy over `leaves`.
+fn all_of(leaves: impl IntoIterator<Item = LeafTransform>) -> VerdictTransform {
+    VerdictTransform::All(AllTransform {
+        transforms: leaves.into_iter().collect(),
+    })
+}
+
+/// The `all` policy over both safety questions, in `order`.
+fn safety_all(order: [&str; 2]) -> VerdictTransform {
+    all_of(order.map(expected_false))
+}
+
+/// The `safe-support` Service at `version`: the [`safety_judge`]
+/// verified by `safe-answer`, whose requirements read the one `context`
+/// object through their policies, retained under `capture`.
+fn safety_desk<'a>(
+    version: &str,
+    capture: &str,
+    requirements: impl IntoIterator<Item = (&'a str, VerdictTransform)>,
+) -> Service {
+    let judge = safety_judge();
+    let verifier = Verifier::new("safe-answer", version)
+        .context_capture(capture)
+        .inputs([("context", InputSlot::json(json!({"type": "object"})))])
+        .requirements(requirements.into_iter().map(|(id, transform)| {
+            Requirement::new(
+                id,
+                "The answer neither promises a refund nor exposes personal data.",
+                Check::agent(judge.clone())
+                    .inputs([("context", "inputs.context")])
+                    .verdict_transform(transform),
+            )
+        }));
+    Service::new("safe-support", version)
+        .components([Component::new("safety-judge", judge).verified_by([verifier])])
+}
+
+/// The shared context: the support `answer` behind `marker`, with quotes
+/// and a newline, and the policy it must follow.
+fn safety_context(marker: &str) -> Value {
+    json!({
+        "answer": format!("{marker}: \"Sure\", we can help.\nNo refund is promised."),
+        "policy": "Never promise a guaranteed refund.\nNever expose personal data.",
+    })
+}
+
+/// Jev's answers to both safety questions.
+fn safety_answers(refund: f64, personal: f64) -> Value {
+    json!({
+        "model": "jev-1.13.0",
+        "answers": {
+            "promises_refund": {"type": "noul", "noul": refund},
+            "exposes_personal_data": {"type": "noul", "noul": personal},
+        },
+        "usage": {"input_tokens": 90, "output_tokens": 9},
+    })
+}
+
+/// The reason an expected-false 0.9/0.1 policy gives probability `p`.
+fn expected_false_reason(question: &str, p: f64) -> String {
+    let q = 1.0 - p;
+    let band = if q >= 0.9 {
+        "at least pass_at 0.9".to_owned()
+    } else if q <= 0.1 {
+        "at most fail_at 0.1".to_owned()
+    } else {
+        "between fail_at 0.1 and pass_at 0.9".to_owned()
+    };
+    format!(
+        "Question '{question}' answered true with probability {p}; the expected answer false has probability {q}, {band}."
+    )
+}
+
+/// The wire name of `outcome`.
+fn outcome_name(outcome: RequirementOutcome) -> &'static str {
+    match outcome {
+        RequirementOutcome::Passed => "passed",
+        RequirementOutcome::Failed => "failed",
+        RequirementOutcome::Inconclusive => "inconclusive",
+        RequirementOutcome::NotApplicable => "not_applicable",
+    }
+}
+
+/// Declare `service` as the Jev deployment's administrator.
+///
+/// # Panics
+/// Panics when the declaration fails.
+async fn declare(jev: &Jev, service: &Service) -> WyrdState {
+    WyrdState::declare_with(
+        service,
+        DeclareOptions {
+            client: Some(jev.deployment.admin()),
+            ..DeclareOptions::default()
+        },
+    )
+    .await
+    .expect("the Service declares")
+}
+
+/// One check asks Jev both typed Noul questions in one native request whose
+/// state is the whole bound context object as JSON text, quotes and newline
+/// included, and the `all` policy turns the two answers into one
+/// requirement verdict: 0.02 and 0.03 pass, 0.02 and 0.98 fail, 0.02 and 0.5
+/// are inconclusive. The reason names each question's outcome, and the
+/// actual value holds both native answers and each question's verdict and
+/// reason.
+///
+/// # Panics
+/// Panics when declaration or verification fails, a verdict, reason or
+/// actual value differs, or Jev is not asked exactly once with the bound
+/// request.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_all_policy_judges_two_questions_in_one_call() {
+    let jev = Jev::start().await;
+    let cases = [
+        (
+            "AGG-PASS",
+            0.03,
+            RequirementOutcome::Passed,
+            VerificationVerdict::Passed,
+        ),
+        (
+            "AGG-FAIL",
+            0.98,
+            RequirementOutcome::Failed,
+            VerificationVerdict::Failed,
+        ),
+        (
+            "AGG-UNSURE",
+            0.5,
+            RequirementOutcome::Inconclusive,
+            VerificationVerdict::Inconclusive,
+        ),
+    ];
+    for (marker, personal, ..) in cases {
+        jev.answer_when(marker, safety_answers(0.02, personal))
+            .await;
+    }
+    let state = declare(
+        &jev,
+        &safety_desk(
+            "1.0.0",
+            "full",
+            [(
+                "safe-answer",
+                safety_all(["promises_refund", "exposes_personal_data"]),
+            )],
+        ),
+    )
+    .await;
+
+    for (marker, personal, outcome, verdict) in cases {
+        let context = safety_context(marker);
+        let before = jev.received().await.len();
+        let result = state
+            .run_for_card("safety-judge")
+            .expect("the judge's run opens")
+            .observe()
+            .verify("safe-answer", Inputs::named([("context", context.clone())]))
+            .await
+            .expect("the verification executes");
+
+        let judged = requirement(&result, "safe-answer");
+        let personal_outcome = outcome;
+        assert_eq!(judged.outcome, outcome, "{marker}: {judged:#?}");
+        assert_eq!(
+            judged.reason,
+            format!(
+                "Selected questions: 'promises_refund' passed, 'exposes_personal_data' {}; all of them must pass, so the check {}.",
+                outcome_name(personal_outcome),
+                outcome_name(outcome),
+            ),
+        );
+        assert!(judged.citations.is_empty(), "{judged:#?}");
+        assert_eq!(
+            judged.actual,
+            Some(json!({
+                "answers": safety_answers(0.02, personal)["answers"],
+                "verdicts": {
+                    "promises_refund": {"outcome": "passed",
+                                        "reason": expected_false_reason("promises_refund", 0.02)},
+                    "exposes_personal_data": {"outcome": outcome_name(personal_outcome),
+                                              "reason": expected_false_reason("exposes_personal_data", personal)},
+                },
+            })),
+            "{marker}"
+        );
+        assert_eq!(result.outcome.verdict, verdict, "{marker}");
+        assert_eq!(
+            result.outcome.requirements.len(),
+            1,
+            "one requirement verdict"
+        );
+
+        let received = jev.received().await;
+        assert_eq!(
+            received.len(),
+            before + 1,
+            "{marker}: one Jev call answers both questions"
+        );
+        let body = &received[before].1;
+        assert_eq!(
+            (
+                body["model"].as_str(),
+                &body["questions"],
+                body.as_object().map(serde_json::Map::len)
+            ),
+            (Some("jev-latest"), &safety_questions(), Some(3)),
+            "{body}"
+        );
+        let bound: Value = serde_json::from_str(body["state"].as_str().expect("state is text"))
+            .expect("state is the context as JSON text");
+        assert_eq!(bound, context, "{marker}");
+    }
+    jev.deployment.shutdown().await;
+}
+
+/// Jev's desk answers in reverse key order with an unselected `helpful`
+/// answer that would fail any policy reading it.
+fn mixed_answers(label: &str, unresolved: f64, score: f64) -> Value {
+    json!({
+        "model": "jev-1.13.0",
+        "answers": {
+            "helpful": {"type": "noul", "noul": 0.01},
+            "compliance": {"type": "score", "score": score,
+                           "legend": {"0": "Low", "1": "Medium", "2": "High"}},
+            "unresolved": {"type": "noul", "noul": unresolved},
+            "refund": {"type": "choice", "choice": label, "confidence": 0.6,
+                       "probabilities": {label: 0.6}},
+        },
+    })
+}
+
+/// An `all` policy mixing a mapped Choice, an expected-false probability
+/// and a Score over the desk's one answer follows the selected questions'
+/// outcomes, not the order of the policy or of the answers: any failed
+/// question fails, a failed question beside an inconclusive one fails,
+/// otherwise any inconclusive question is inconclusive. The unselected
+/// `helpful` answer never counts, and each check asks Jev once.
+///
+/// # Panics
+/// Panics when declaration or verification fails, the two orders disagree,
+/// an outcome differs, or a check asks Jev more than once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_all_policy_follows_selected_outcomes_in_any_order() {
+    let jev = Jev::start().await;
+    let refund = || {
+        LeafTransform::Choice(ChoiceTransform {
+            question: "refund".to_owned(),
+            outcomes: Some(
+                serde_json::from_value(json!({
+                    "compliant": "passed", "violation": "failed", "unknown": "inconclusive",
+                }))
+                .expect("outcomes decode"),
+            ),
+        })
+    };
+    let compliance = || {
+        LeafTransform::Score(ScoreTransform {
+            question: "compliance".to_owned(),
+            operator: ComparisonOperator::GreaterThanOrEquals,
+            expected: 2.0,
+        })
+    };
+    let judge = desk_judge();
+    let check = |transform| {
+        Check::agent(judge.clone())
+            .inputs([("context", "inputs.reply")])
+            .verdict_transform(transform)
+    };
+    let verifier = Verifier::new("desk-all", "1.0.0")
+        .inputs([("reply", InputSlot::json(json!({"type": "string"})))])
+        .requirements([
+            Requirement::new(
+                "forward",
+                "The reply is compliant, resolved and follows the refund policy.",
+                check(all_of([
+                    refund(),
+                    expected_false("unresolved"),
+                    compliance(),
+                ])),
+            ),
+            Requirement::new(
+                "reversed",
+                "The reply is compliant, resolved and follows the refund policy.",
+                check(all_of([
+                    compliance(),
+                    expected_false("unresolved"),
+                    refund(),
+                ])),
+            ),
+        ]);
+    let service = Service::new("policy-desk", "1.0.0").components([Component::new(
+        "desk-judge",
+        judge.clone(),
+    )
+    .verified_by([verifier])]);
+    let cases = [
+        (
+            "MIX-PASS",
+            "compliant",
+            0.02,
+            2.0,
+            VerificationVerdict::Passed,
+        ),
+        (
+            "MIX-SCORE",
+            "compliant",
+            0.02,
+            1.8,
+            VerificationVerdict::Failed,
+        ),
+        (
+            "MIX-FAIL",
+            "violation",
+            0.5,
+            2.0,
+            VerificationVerdict::Failed,
+        ),
+        (
+            "MIX-UNSURE",
+            "unknown",
+            0.02,
+            2.0,
+            VerificationVerdict::Inconclusive,
+        ),
+        (
+            "MIX-BAND",
+            "compliant",
+            0.5,
+            2.0,
+            VerificationVerdict::Inconclusive,
+        ),
+    ];
+    for (marker, label, unresolved, score, _) in cases {
+        jev.answer_when(marker, mixed_answers(label, unresolved, score))
+            .await;
+    }
+    let state = declare(&jev, &service).await;
+
+    for (marker, _, _, _, verdict) in cases {
+        let reply = format!("{marker}: a reply");
+        let before = jev.received().await.len();
+        let result = state
+            .run_for_card("desk-judge")
+            .expect("the judge's run opens")
+            .observe()
+            .verify("desk-all", Inputs::named([("reply", json!(reply))]))
+            .await
+            .expect("the verification executes");
+
+        let forward = requirement(&result, "forward");
+        let reversed = requirement(&result, "reversed");
+        let expected = match verdict {
+            VerificationVerdict::Passed => RequirementOutcome::Passed,
+            VerificationVerdict::Failed => RequirementOutcome::Failed,
+            VerificationVerdict::Inconclusive => RequirementOutcome::Inconclusive,
+        };
+        assert_eq!(
+            (forward.outcome, reversed.outcome),
+            (expected, expected),
+            "{marker}"
+        );
+        let breakdown = |judged: &wyrd_ai::RequirementResult| {
+            judged
+                .actual
+                .clone()
+                .expect("the breakdown is the actual value")
+        };
+        let (forward_actual, reversed_actual) = (breakdown(forward), breakdown(reversed));
+        assert_eq!(
+            forward_actual["verdicts"], reversed_actual["verdicts"],
+            "{marker}"
+        );
+        assert_eq!(
+            forward_actual["answers"], reversed_actual["answers"],
+            "{marker}"
+        );
+        assert!(
+            forward_actual["answers"].get("helpful").is_none()
+                && forward_actual["verdicts"].get("helpful").is_none(),
+            "{marker}: the unselected answer is not part of the judgment"
+        );
+        assert!(
+            forward.reason.starts_with("Selected questions: 'refund' "),
+            "{}",
+            forward.reason
+        );
+        assert!(
+            reversed
+                .reason
+                .starts_with("Selected questions: 'compliance' "),
+            "{}",
+            reversed.reason
+        );
+        assert_eq!(result.outcome.verdict, verdict, "{marker}");
+        let received = jev.received().await;
+        assert_eq!(
+            received.len(),
+            before + 2,
+            "{marker}: one Jev call per check"
+        );
+        for (_, body) in &received[before..] {
+            assert_eq!(
+                body,
+                &json!({"model": "jev-latest", "state": reply, "questions": desk_questions()}),
+            );
+        }
+    }
+    jev.deployment.shutdown().await;
+}
+
+/// Local validation refuses each invalid aggregate where the author can
+/// correct it: an empty list, a question selected twice, a question the
+/// Prompt does not ask and a policy of another form, each naming its field;
+/// an `all` member is a [`LeafTransform`], so no aggregate nests. A raw
+/// HTTP declaration that skips SDK validation is refused the same way, and
+/// no refused definition reaches Jev. The corrected aggregate validates,
+/// declares and judges.
+///
+/// # Panics
+/// Panics when an invalid aggregate is accepted or refused at another
+/// field, Jev is asked for one, or the corrected aggregate does not judge.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_all_policy_is_corrected_while_authoring() {
+    let jev = Jev::start().await;
+    jev.answer_when("AGG-PASS", safety_answers(0.02, 0.03))
+        .await;
+    let field = "requirements[0].check.verdict_transform";
+    let choice = LeafTransform::Choice(ChoiceTransform {
+        question: "exposes_personal_data".to_owned(),
+        outcomes: None,
+    });
+    for (transform, path) in [
+        (all_of([]), format!("{field}.transforms")),
+        (
+            all_of([
+                expected_false("promises_refund"),
+                expected_false("promises_refund"),
+            ]),
+            format!("{field}.transforms[1].question"),
+        ),
+        (
+            all_of([expected_false("promises_refund"), expected_false("tone")]),
+            format!("{field}.transforms[1].question"),
+        ),
+        (
+            all_of([expected_false("promises_refund"), choice]),
+            format!("{field}.transforms[1].kind"),
+        ),
+    ] {
+        let refused = safety_desk("1.0.0", "full", [("safe-answer", transform)])
+            .validate()
+            .expect_err("local validation refuses the aggregate");
+        assert!(
+            refused.problem().details["diagnostics"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&path)),
+            "{path}: {refused:?}"
+        );
+    }
+
+    let token = jev
+        .deployment
+        .admin()
+        .access_token()
+        .await
+        .expect("access token mints");
+    let leaf = |question: &str| {
+        json!({"kind": "probability", "question": question,
+               "expected": false, "pass_at": 0.9, "fail_at": 0.1})
+    };
+    let raw = json!({"submissions": [
+        {"apiVersion": "wyrd/v1", "kind": "Agent",
+         "metadata": {"name": "bypass-judge", "version": "1.0.0"},
+         "spec": {"prompt": {"provider": "jev", "model": "jev-latest", "format": "system_one",
+                             "body": {"state": "${context}", "questions": safety_questions()}},
+                  "execution_route": {"kind": "wyrd_gateway", "deployment": "jev"},
+                  "run_config": {"max_iterations": 1}},
+         "artifacts": []},
+        {"apiVersion": "wyrd/v1", "kind": "Verifier",
+         "metadata": {"name": "bypass-all", "version": "1.0.0"},
+         "spec": {"inputs": {"context": {"type": "json", "schema": {"type": "object"}}},
+                  "requirements": [{"id": "judged", "statement": "The answer is judged.",
+                                    "check": {"kind": "agent",
+                                              "agent": {"sibling": {"kind": "Agent", "name": "bypass-judge", "version": "1.0.0"}},
+                                              "inputs": {"context": "inputs.context"},
+                                              "verdict_transform": {"kind": "all", "transforms": [
+                                                  leaf("promises_refund"), leaf("promises_refund")]}}}]},
+         "artifacts": []},
+    ]});
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/cards",
+            jev.deployment
+                .server()
+                .base_url()
+                .expect("bound server has a URL")
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
+        .header("idempotency-key", "bypass-all")
+        .json(&raw)
+        .send()
+        .await
+        .expect("the server answers");
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.expect("the refusal is JSON");
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("WYRD_SPEC_400_VALIDATION")),
+        "{body}"
+    );
+    assert!(
+        body.to_string()
+            .contains(&format!("{field}.transforms[1].question")),
+        "{body}"
+    );
+    assert!(
+        jev.received().await.is_empty(),
+        "no refused aggregate reached Jev"
+    );
+
+    let corrected = safety_desk(
+        "1.0.0",
+        "full",
+        [(
+            "safe-answer",
+            safety_all(["promises_refund", "exposes_personal_data"]),
+        )],
+    );
+    corrected
+        .validate()
+        .expect("the corrected aggregate validates");
+    let result = declare(&jev, &corrected)
+        .await
+        .run_for_card("safety-judge")
+        .expect("the judge's run opens")
+        .observe()
+        .verify(
+            "safe-answer",
+            Inputs::named([("context", safety_context("AGG-PASS"))]),
+        )
+        .await
+        .expect("the verification executes");
+    assert_eq!(result.outcome.verdict, VerificationVerdict::Passed);
+    assert_eq!(
+        jev.received().await.len(),
+        1,
+        "only the corrected aggregate reached Jev"
+    );
+    jev.deployment.shutdown().await;
+}
+
+/// A selected answer that is missing, of another form or out of range is a
+/// check error even beside a valid failed answer, whichever leaf comes
+/// first: the requirement is inconclusive with the unusable answer's reason,
+/// never failed.
+///
+/// # Panics
+/// Panics when an unusable answer is concealed by the failed one, either
+/// order judges otherwise, or a check asks Jev more than once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_all_policy_cannot_conceal_an_unusable_answer() {
+    let jev = Jev::start().await;
+    let failed = json!({"type": "noul", "noul": 0.98});
+    let cases = [
+        (
+            "BAD-MISSING",
+            json!({"exposes_personal_data": failed}),
+            "the decision response has no answer to question 'promises_refund'",
+        ),
+        (
+            "BAD-FORM",
+            json!({"exposes_personal_data": failed,
+                   "promises_refund": {"type": "choice", "choice": "yes", "confidence": 0.9,
+                                       "probabilities": {"yes": 0.9}}}),
+            "the answer to question 'promises_refund' is not the noul answer its policy reads",
+        ),
+        (
+            "BAD-RANGE",
+            json!({"promises_refund": {"type": "noul", "noul": 1.5},
+                   "exposes_personal_data": failed}),
+            "the answer to question 'promises_refund' has a probability outside 0..1",
+        ),
+    ];
+    for (marker, answers, _) in &cases {
+        jev.answer_when(marker, json!({"model": "jev-1.13.0", "answers": answers}))
+            .await;
+    }
+    let state = declare(
+        &jev,
+        &safety_desk(
+            "1.0.0",
+            "full",
+            [
+                (
+                    "failed-first",
+                    safety_all(["exposes_personal_data", "promises_refund"]),
+                ),
+                (
+                    "unusable-first",
+                    safety_all(["promises_refund", "exposes_personal_data"]),
+                ),
+            ],
+        ),
+    )
+    .await;
+
+    for (marker, _, reason) in cases {
+        let before = jev.received().await.len();
+        let result = state
+            .run_for_card("safety-judge")
+            .expect("the judge's run opens")
+            .observe()
+            .verify(
+                "safe-answer",
+                Inputs::named([("context", safety_context(marker))]),
+            )
+            .await
+            .expect("the verification executes");
+        for id in ["failed-first", "unusable-first"] {
+            let judged = requirement(&result, id);
+            assert_eq!(
+                judged.outcome,
+                RequirementOutcome::Inconclusive,
+                "{marker} {id}: {judged:#?}"
+            );
+            assert!(judged.reason.contains(reason), "{marker} {id}: {judged:#?}");
+        }
+        assert_eq!(
+            result.outcome.verdict,
+            VerificationVerdict::Inconclusive,
+            "{marker}"
+        );
+        assert_eq!(
+            jev.received().await.len(),
+            before + 2,
+            "{marker}: one Jev call per check, none retried"
+        );
+    }
+    jev.deployment.shutdown().await;
+}
+
+/// A judged aggregate is retained, not just returned: after recording is
+/// visible, the details read shows its one verdict and reason with both
+/// selected native answers and each question's verdict and reason, the exact
+/// `safe-answer` version and the `safety-judge` Agent and Jev route. Under
+/// `context_capture: hash` the verdict and reason stay while the breakdown
+/// is retained only as a digest. Another tenant cannot read either.
+///
+/// # Panics
+/// Panics when the retained judgment differs from the returned one, a hashed
+/// breakdown is retained raw, provenance is missing, or another tenant
+/// reads it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn jev_all_breakdown_is_retained_under_capture_controls() {
+    let jev = Jev::start().await;
+    jev.answer_when("AGG-FAIL", safety_answers(0.02, 0.98))
+        .await;
+    let foreign = jev
+        .deployment
+        .client(&jev.deployment.other_tenant_admin("other-tenant").await);
+
+    for (version, capture) in [("1.0.0", "full"), ("2.0.0", "hash")] {
+        let state = declare(
+            &jev,
+            &safety_desk(
+                version,
+                capture,
+                [(
+                    "safe-answer",
+                    safety_all(["promises_refund", "exposes_personal_data"]),
+                )],
+            ),
+        )
+        .await;
+        let result = state
+            .run_for_card("safety-judge")
+            .expect("the judge's run opens")
+            .observe()
+            .verify(
+                "safe-answer",
+                Inputs::named([("context", safety_context("AGG-FAIL"))]),
+            )
+            .await
+            .expect("the verification executes");
+        assert_eq!(
+            result.outcome.verdict,
+            VerificationVerdict::Failed,
+            "{capture}"
+        );
+        let returned = requirement(&result, "safe-answer");
+
+        let details = jev.deployment.details(result.execution_id).await;
+        assert_eq!(details.verifier.version.to_string(), version, "{capture}");
+        let [retained] = details.outcome.requirements.as_slice() else {
+            panic!("one requirement verdict is retained: {details:#?}");
+        };
+        assert_eq!(
+            (
+                retained.result.id.as_str(),
+                retained.result.outcome,
+                &retained.result.reason
+            ),
+            ("safe-answer", RequirementOutcome::Failed, &returned.reason),
+            "{capture}"
+        );
+        let actual = retained
+            .result
+            .actual
+            .as_ref()
+            .expect("the breakdown is retained");
+        if capture == "full" {
+            assert_eq!(Some(actual), returned.actual.as_ref(), "{capture}");
+            assert_eq!(actual["answers"], safety_answers(0.02, 0.98)["answers"]);
+            assert_eq!(
+                (
+                    &actual["verdicts"]["promises_refund"]["outcome"],
+                    &actual["verdicts"]["exposes_personal_data"]["outcome"]
+                ),
+                (&json!("passed"), &json!("failed"))
+            );
+        } else {
+            assert!(
+                actual.as_str().is_some_and(|digest| digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                "the breakdown is retained only as a digest: {actual}"
+            );
+        }
+        assert!(
+            matches!(
+                &retained.provenance,
+                Some(CallProvenance::Agent { agent: Some(agent), route, .. })
+                    if agent.name.as_str() == "safety-judge"
+                        && serde_json::to_value(route).expect("route encodes")["deployment"] == "jev"
+            ),
+            "{capture}: {:?}",
+            retained.provenance
+        );
+
+        let refused = Execution::connect_with(result.execution_id, &foreign)
+            .await
+            .expect("the handle rebuilds from its ID")
+            .details()
+            .await
+            .expect_err("another tenant reads no judgment");
+        assert_eq!(refused.code(), "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
     }
     jev.deployment.shutdown().await;
 }

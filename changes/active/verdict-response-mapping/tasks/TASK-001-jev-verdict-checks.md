@@ -329,7 +329,7 @@ that proof rather than manufacturing a RED result.
    Verifier/Agent/Prompt/route provenance through normal SDK result reads. Repeat
    under the existing hash/redaction setting; raw answer content is concealed.
    A second tenant's client cannot inspect it. Execute/read through the shipped
-   HTTP/MCP/CLI owners as applicable to pin the projected contract, not a new
+   HTTP/MCP owners to pin the projected contract, not a new
    provider-specific workflow. The execution response does not wait for record
    persistence. Initial RED is an absent actual capture or discarded typed
    answer/provenance; retained evidence must outlive the in-process response.
@@ -372,8 +372,7 @@ that proof rather than manufacturing a RED result.
      `verification::pg_tests::jev_policy_judgments_read_back_through_mcp`
      (`crates/wyrd/wyrd-mcp/tests/bifrost/mcp/verification.rs`), recorded under
      Remediation evidence (R1-7).
-   - Limitations: no CLI command reads verification execution details.
-     Whether execution waits for persistence is not measured here; the
+   - Limitations: whether execution waits for persistence is not measured here; the
      existing `verify_in_real_time` journeys own that property and this
      change does not touch it. `redact` shares `capture_actual` with
      `hash` and is covered by its owner unit test
@@ -555,9 +554,8 @@ mise exec -- cargo nextest run --locked -p wyrd-skald-spec --lib -E 'test(=promp
 mise exec -- cargo nextest run --locked -p wyrd-skald-providers --lib -E 'test(=clients::jev::tests::systemone_posts_bearer_body_and_decodes_the_answer)'
 ```
 
-Use existing server integration owners for HTTP/declaration/OpenAPI, MCP's
-`tests/bifrost/mcp/verification.rs` in target `mcp`, and the CLI's `cli` target
-for shipped agent-facing contracts. Their setup comes from the owning mise
+Use existing server integration owners for HTTP/declaration/OpenAPI and MCP's
+`tests/bifrost/mcp/verification.rs` in target `mcp` for shipped agent-facing contracts. Their setup comes from the owning mise
 lanes, including `test:bifrost:journey:mcp` and `test:principals:integration`.
 Select focused cases rather than add new runners.
 

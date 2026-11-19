@@ -258,7 +258,7 @@ without `model_dump`; canonical dictionaries still work without Pydantic.
 TypeScript exports the corresponding discriminated interfaces/union with
 snake_case wire fields and accepts ordinary object literals. No duplicate
 PyO3 transform-model family is added. SDK exports/stubs, schema/codegen,
-HTTP/MCP/CLI owners, deployment capability contracts, examples and documentation
+HTTP/MCP owners, deployment capability contracts, examples and documentation
 project the same native formats and check policy through their existing paths.
 
 **REQ-014 — Preserve existing workflows.** Direct-Verdict Agent checks retain
@@ -334,7 +334,7 @@ The eight locked journeys below are the requirement-to-proof mapping. Each uses
 real public authoring, registration, invocation and result handling:
 SDK → WyrdTestServer + repository Postgres → configured gateway → local native
 provider mock → SDK. Only the external provider is mocked; inspect its exact
-HTTP request. Cover Rust, Python and TypeScript and the HTTP/MCP/CLI boundaries
+HTTP request. Cover Rust, Python and TypeScript and the HTTP/MCP boundaries
 that ship the changed contracts. Each boundary needs representative successful,
 edge and negative flows, without a Cartesian product of every fixture. Pure
 arithmetic/validation tests supplement these connected journeys.

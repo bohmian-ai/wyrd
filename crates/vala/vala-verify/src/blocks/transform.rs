@@ -780,7 +780,7 @@ mod tests {
             "Question 'refund' selected 'compliant' (confidence 0.7), which the policy maps to passed."
         );
         assert_eq!(
-            actual.as_object().map(|object| object.len()),
+            actual.as_object().map(serde_json::Map::len),
             Some(2),
             "only answers and verdicts: {actual}"
         );

@@ -210,31 +210,8 @@ JEV_ANSWER = {
 VERDICT = {"outcome": "passed", "reason": "The evidence meets the requirement.", "citations": []}
 """The passing Verdict answered to a request whose structured output names the ``Verdict`` schema."""
 
-DECISIONS_SPILL = {
-    "has_spill": {"type": "noul", "noul": 0.97, "confidence": 0.97},
-    "next_action": {
-        "type": "choice",
-        "choice": "wipe_with_cloth",
-        "confidence": 0.9,
-        "probabilities": {
-            "wipe_with_cloth": 0.9,
-            "dispatch_janitorial": 0.05,
-            "ready_for_meeting": 0.05,
-        },
-    },
-    "severity": {
-        "type": "score",
-        "score": 1.0,
-        "confidence": 0.8,
-        "legend": {
-            "0": "Clean and ready.",
-            "1": "Minor localized spill.",
-            "2": "Major spill or safety hazard.",
-        },
-        "probabilities": {"0": 0.1, "1": 0.8, "2": 0.1},
-    },
-}
-"""Representative answers to Google's breakroom-counter spill example questions, by key."""
+PASSING_CHOICES = ("passed", "wipe_with_cloth")
+"""Choice labels the mock selects, the first one a question offers winning."""
 
 DECISIONS_USAGE = {"total_input_tokens": 90, "total_output_tokens": 0, "total_tokens": 90}
 
@@ -260,8 +237,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     Each route answers its fixed greeting or Noul by default. A chat request
     whose structured output names the ``Verdict`` schema gets ``VERDICT``, and
-    Jev or Gemini Decisions Choice questions are answered ``passed``; Google's
-    spill example questions get ``DECISIONS_SPILL``.
+    Jev or Gemini Decisions Choice questions are answered from ``PASSING_CHOICES``.
     """
 
     upstream: Receiver
@@ -322,9 +298,7 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/systemone":
             self._send("application/json", json.dumps(JEV_ANSWER))
         elif self.path == "/v1beta/decisions":
-            asked = body.get("questions", {})
-            spill = {key: value for key, value in DECISIONS_SPILL.items() if key in asked}
-            answer = {"answers": {**_choices(body), **spill}, "usage": DECISIONS_USAGE}
+            answer = {"answers": _choices(body), "usage": DECISIONS_USAGE}
             self._send("application/json", json.dumps(answer))
         else:
             self.send_error(404)
@@ -347,17 +321,24 @@ def _verdict(schema: dict[str, Any] | None) -> bool:
 
 
 def _choices(body: dict[str, Any]) -> dict[str, Any]:
-    """A confident ``passed`` answer to each Choice question ``body`` asks."""
-    return {
-        name: {
+    """A confident answer to each Choice question ``body`` asks.
+
+    Each answer selects the first ``PASSING_CHOICES`` label the question
+    offers, or ``passed`` when it offers none.
+    """
+    answers: dict[str, Any] = {}
+    for name, question in body.get("questions", {}).items():
+        if question.get("type") != "choice":
+            continue
+        offered = [label for label in PASSING_CHOICES if label in question["criteria"]]
+        label = offered[0] if offered else "passed"
+        answers[name] = {
             "type": "choice",
-            "choice": "passed",
+            "choice": label,
             "confidence": 0.9,
-            "probabilities": {"passed": 0.9},
+            "probabilities": {label: 0.9},
         }
-        for name, question in body.get("questions", {}).items()
-        if question.get("type") == "choice"
-    }
+    return answers
 
 
 def _sse(events: list[Any]) -> str:

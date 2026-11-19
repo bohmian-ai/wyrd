@@ -894,14 +894,24 @@ test("trace check judges span order and attributes", async ({ server, desk }) =>
 });
 
 test("invalid judge verdicts are inconclusive", async ({ desk }) => {
-  for (const marker of ["JUDGE-MALFORMED", "JUDGE-FOREIGN-CITE"]) {
-    const result = await reviewNow(desk, review(`${marker}: refunds follow our policy.`, 50));
+  const result = await reviewNow(desk, review("JUDGE-MALFORMED: refunds follow our policy.", 50));
+  const judged = requirement(result, "follows-policy");
+  expect(judged.outcome, JSON.stringify(judged)).toBe("inconclusive");
+  expect(judged.reason, "it says why").not.toBe("");
+  expect(result.outcome.verdict).toBe("inconclusive");
+});
 
-    const judged = requirement(result, "follows-policy");
-    expect(judged.outcome, `${marker}: ${JSON.stringify(judged)}`).toBe("inconclusive");
-    expect(judged.reason, `${marker}: it says why`).not.toBe("");
-    expect(result.outcome.verdict, marker).toBe("inconclusive");
-  }
+test("a citation the answer lacks is rejected without changing the judgment", async ({ desk }) => {
+  const result = await reviewNow(desk, review("JUDGE-FOREIGN-CITE: refunds follow our policy.", 50));
+
+  const judged = requirement(result, "follows-policy");
+  expect([judged.outcome, judged.citations ?? []]).toEqual(["passed", []]);
+  expect(judged.rejected_citations).toEqual([
+    {
+      citation: { slot: "answer", locator: { json_pointer: "/note" } },
+      reason: 'slot answer has no location {"json_pointer":"/note"}',
+    },
+  ]);
 });
 
 test("code check fails with citations and is inconclusive otherwise", async ({ desk }) => {
@@ -910,7 +920,12 @@ test("code check fails with citations and is inconclusive otherwise", async ({ d
   const named = requirement(failed, "names-the-policy");
   expect([named.outcome, named.citations]).toEqual(["failed", ANSWER_TEXT]);
   expect(failed.outcome.verdict).toBe("failed");
-  for (const text of ["CODE-MALFORMED", "CODE-FOREIGN-CITE", "CODE-FORBIDDEN", "CODE-SPIN"]) {
+  const foreign = requirement(await reviewNow(desk, review("CODE-FOREIGN-CITE", 50)), "names-the-policy");
+  expect([foreign.outcome, foreign.citations ?? []]).toEqual(["passed", []]);
+  expect(foreign.rejected_citations?.map((rejected) => rejected.reason)).toEqual([
+    "slot receipt is not evidence this check reaches",
+  ]);
+  for (const text of ["CODE-MALFORMED", "CODE-FORBIDDEN", "CODE-SPIN"]) {
     const result = await reviewNow(desk, review(text, 50));
 
     const judged = requirement(result, "names-the-policy");

@@ -167,3 +167,20 @@ test("a corrected all policy validates after its refusal", () => {
   };
   desk(check(corrected)).validate();
 });
+
+test("a transform refuses required citations before any request", () => {
+  const policy = {
+    kind: "choice",
+    question: "refund",
+    outcomes: { compliant: "passed", violation: "failed" },
+  } as const;
+  const required = Check.agent(judge(), {
+    inputs: { context: "inputs.reply" },
+    verdict_transform: policy,
+    citations_required: true,
+  });
+
+  expect(refusal(desk(required))).toContain("requirements[0].check.citations_required");
+  desk(check(policy)).validate();
+  desk(check(policy).citationsRequired(false)).validate();
+});

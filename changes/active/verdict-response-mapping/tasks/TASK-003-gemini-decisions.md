@@ -195,9 +195,26 @@ failures or introducing broader promises.
        model, build the owned request by moving the caller's input and questions, serialize once to a `Value`,
        deserialize and validate its borrowed view, drop it, and finalize. Inspection therefore establishes
        preservation, so the README's measurement trigger does not apply.
-     - No matched allocation run was taken. The only existing heap tool (`wyrd-benchmark::heap`) samples about
-       once per 512 KiB and cannot resolve one constructor without new harness code, which the packet does not
-       authorize. A measured run is the maintainer's call, as it was for TASK-001 R1-5.
+     - Measured comparison, same host, release build, with the Jev constructor as the baseline. The harness
+       was an uncommitted scratch binary: a stdlib counting `GlobalAlloc` over the workspace `Cargo.lock`, with
+       no new dependency. Each constructor was given the same typed `NoulQuestion`/`ChoiceQuestion` mix,
+       cloned outside the counted window, and run 2000 times after warm-up:
+
+       | Questions × text | Jev allocs / bytes / ns | Decisions allocs / bytes / ns |
+       |---|---|---|
+       | 2 × 64 B | 59 / 5,568 / 3,011 | 63 / 5,718 / 3,203 |
+       | 8 × 512 B | 170 / 42,284 / 16,154 | 186 / 42,794 / 16,527 |
+       | 32 × 4 KiB | 618 / 970,292 / 240,716 | 682 / 972,308 / 244,134 |
+
+     - Decisions makes 2 more allocations per question; bytes are within 0.2–2.7% and time within 1.4–6.4% of Jev.
+       The extra allocations come from the input enum and Google's longer criteria member names in the
+       transient validation `Value`.
+     - No retained growth: the net live-byte change per run equals the freed, moved-in inputs, so the dropped
+       Prompt holds nothing beyond them.
+     - Limits:
+       - Rust constructor only. The Python and TS bindings share `native_questions` with Jev (source comparison above) and were not measured.
+       - There is no pre-change "before" for a new constructor; Jev is the parity baseline.
+       - Timing is a single unpinned host run.
    - Behavioral verification: PASS. TDD: VIOLATED. The SDK journeys were written after the bindings, and the only
      failure they found was a stub gap (`GatewayOperation` lacked `"decisions"`), fixed in `gateway_admin/_policy.py`.
 

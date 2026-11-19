@@ -27,6 +27,7 @@ use wyrd_spec::auth::DEPLOYMENT_ENVIRONMENT_HEADER;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::native::{
     AnthropicErrorEnvelope, GatewayAnthropicMessage, GatewayAnthropicMessagesRequest,
+    GatewayGeminiDecisionsRequest, GatewayGeminiDecisionsResponse,
     GatewayGeminiGenerateContentRequest, GatewayGeminiGenerateContentResponse, GatewayJevRequest,
     GatewayJevResponse, GoogleErrorEnvelope,
 };
@@ -235,7 +236,8 @@ pub fn gateway_ingress_router(state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(routes::create_batch, routes::list_batches))
         .routes(routes!(routes::get_batch))
         .routes(routes!(routes::cancel_batch))
-        .routes(routes!(jev_systemone));
+        .routes(routes!(jev_systemone))
+        .routes(routes!(gemini_decisions));
     let anthropic = OpenApiRouter::new().routes(routes!(anthropic_messages));
     let gemini = OpenApiRouter::new()
         .routes(routes!(gemini_generate_content))
@@ -594,7 +596,28 @@ fn jev_call(
     headers: &HeaderMap,
     request: Result<JsonBody, WyrdErrorResponse>,
 ) -> Result<GatewayCallRequest, WyrdError> {
-    let body = typed_body::<GatewayJevRequest>(request)?;
+    native_question_call(
+        headers,
+        typed_body::<GatewayJevRequest>(request)?,
+        GatewayOperation::SystemOne,
+        IngressDialect::Jev,
+    )
+}
+
+/// The governed call of a checked native question `body`, Jev or Gemini
+/// Decisions, whose `model` member is a `<deployment>/<model>` address. The
+/// call has no usage bound and never streams.
+///
+/// # Errors
+/// Returns `GatewayInvalidRequest` naming `model` for a missing or invalid
+/// model id, and every error of [`requested_fallback`],
+/// [`requested_context`], and [`requested_prompt_provider`].
+fn native_question_call(
+    headers: &HeaderMap,
+    body: RequestJson,
+    operation: GatewayOperation,
+    ingress: IngressDialect,
+) -> Result<GatewayCallRequest, WyrdError> {
     let model = body
         .member("model")
         .as_deref()
@@ -602,8 +625,8 @@ fn jev_call(
         .ok_or_else(|| invalid_request(GatewayContractError::new("model", "is required")))
         .and_then(native_model)?;
     Ok(GatewayCallRequest {
-        operation: GatewayOperation::SystemOne,
-        ingress: IngressDialect::Jev,
+        operation,
+        ingress,
         fallback: requested_fallback(headers, &model)?,
         model,
         stream: false,
@@ -616,6 +639,88 @@ fn jev_call(
         subject: requested_context(headers)?,
         prompt_provider: requested_prompt_provider(headers)?,
     })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/decisions",
+    params(
+        ("wyrd-gateway-fallback" = Option<String>, Header, description = FALLBACK_HEADER_DOC),
+        ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
+        ("wyrd-card-uid" = Option<String>, Header, description = CARD_UID_HEADER_DOC),
+        ("wyrd-prompt-provider" = Option<String>, Header, description = PROMPT_PROVIDER_HEADER_DOC)
+    ),
+    request_body(content = GatewayGeminiDecisionsRequest, description = "Gemini Decisions request whose `model` is a `<deployment>/<model>` address of a Gemini decision model, with keyed `noul`, `choice`, or `score` questions about `input`"),
+    responses(
+        (status = 200, description = "Gemini Decisions answer: intact keyed answers, each with Google's confidence, and usage", body = GatewayGeminiDecisionsResponse),
+        (status = 400, description = "Invalid request or a broken documented bound, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 401, description = "Authentication required, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 403, description = "Invoke permission required for the model, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 404, description = "No authorized Gemini deployment serves the model with `decisions`, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 422, description = "Call cost cannot be bounded: Decisions answers carry no request output bound, so a token limit or budget refuses them, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 429, description = "Limit or budget exhausted, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 502, description = "No provider attempt completed, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 503, description = "The server is draining, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 504, description = "Deadline exceeded, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = "default", description = "Other gateway refusal as an OpenAI error envelope, or the refusing provider's status with its error body, such as Google's safety refusal", body = OpenAiErrorEnvelope)
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/decisions`: one governed Gemini Decisions call.
+///
+/// The body's `model` is a `<deployment>/<model>` address, and only Gemini
+/// deployments serving `decisions` serve it, so fallback never leaves the
+/// protocol. A body that does not match [`GatewayGeminiDecisionsRequest`],
+/// or breaks a documented bound, is refused before dispatch; an accepted body
+/// reaches Google's `/v1beta/decisions` with only its model rewritten and the
+/// answer returns unchanged. Decisions never streams. Failures render as on
+/// [`jev_systemone`].
+#[tracing::instrument(
+    name = "gateway.invoke",
+    skip_all,
+    fields(operation = "gateway.invoke")
+)]
+pub(crate) async fn gemini_decisions(
+    State(state): State<AppState>,
+    caller: Result<Caller, WyrdErrorResponse>,
+    clock: Option<Extension<IngressClock>>,
+    headers: HeaderMap,
+    request: Result<JsonBody, WyrdErrorResponse>,
+) -> Response {
+    let answer = match caller {
+        Err(WyrdErrorResponse(error)) => Err(error),
+        Ok(caller) => match decisions_call(&headers, request) {
+            Ok(call) => {
+                GatewayInvocation::new(&state)
+                    .parsed(clock.map(|Extension(clock)| clock), call.operation)
+                    .invoke(&caller, call)
+                    .await
+            }
+            Err(error) => Err(error),
+        },
+    };
+    match answer {
+        Ok(answer) => relay(answer.status, answer.body, answer.custody),
+        Err(error) => GatewayIngress::OpenAi.error(&error),
+    }
+}
+
+/// Builds the governed call of a Gemini Decisions body, as [`jev_call`]
+/// builds a Jev one.
+///
+/// # Errors
+/// Returns the errors of [`jev_call`], for a body that is not a Decisions
+/// request.
+fn decisions_call(
+    headers: &HeaderMap,
+    request: Result<JsonBody, WyrdErrorResponse>,
+) -> Result<GatewayCallRequest, WyrdError> {
+    native_question_call(
+        headers,
+        typed_body::<GatewayGeminiDecisionsRequest>(request)?,
+        GatewayOperation::Decisions,
+        IngressDialect::GeminiDecisions,
+    )
 }
 
 #[utoipa::path(

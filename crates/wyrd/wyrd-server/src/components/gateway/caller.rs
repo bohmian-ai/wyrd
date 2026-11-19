@@ -177,7 +177,9 @@ impl WyrdGatewayCaller for ServerWyrdGatewayCaller {
             operation,
             ingress,
             usage_bound: match ingress {
-                IngressDialect::OpenAi | IngressDialect::Jev => usage_bound(operation, &body),
+                IngressDialect::OpenAi | IngressDialect::Jev | IngressDialect::GeminiDecisions => {
+                    usage_bound(operation, &body)
+                }
                 IngressDialect::AnthropicMessages => anthropic_usage_bound(&body),
                 IngressDialect::GeminiGenerateContent | IngressDialect::VertexGenerateContent => {
                     google_usage_bound(&body)
@@ -242,6 +244,8 @@ enum Answer {
     GeminiGenerateContent,
     /// Jev `systemone` typed answers.
     Jev,
+    /// Gemini Decisions typed answers.
+    GeminiDecisions,
 }
 
 impl Answer {
@@ -259,6 +263,7 @@ impl Answer {
                 decode(body).map(ProviderResponse::GeminiGenerateContent)
             }
             Self::Jev => decode(body).map(ProviderResponse::JevSystemOne),
+            Self::GeminiDecisions => decode(body).map(ProviderResponse::GeminiDecisions),
         }
     }
 }
@@ -283,7 +288,8 @@ impl NativeCall {
     /// `OpenAI` bodies carry its `<provider>/<model>` projection, Anthropic
     /// bodies its provider-native model, and Google bodies none, since the
     /// gateway routes them by `model` alone. Jev bodies carry the
-    /// provider-native model and enter the native `systemone` route. A Google
+    /// provider-native model and enter the native `systemone` route, and
+    /// Gemini Decisions bodies likewise the native `decisions` route. A Google
     /// GenerateContent body
     /// enters as Vertex when `model` names the `vertex` provider, which the
     /// Agent derives from a Prompt whose provider is Vertex.
@@ -328,6 +334,13 @@ impl NativeCall {
                 GatewayOperation::SystemOne,
                 IngressDialect::Jev,
                 Answer::Jev,
+                encode(body)?,
+                Some(model.model.to_string()),
+            ),
+            ProviderRequest::GeminiDecisions(body) => (
+                GatewayOperation::Decisions,
+                IngressDialect::GeminiDecisions,
+                Answer::GeminiDecisions,
                 encode(body)?,
                 Some(model.model.to_string()),
             ),

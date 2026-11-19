@@ -1015,6 +1015,7 @@ fn ingress_dialect(ingress: IngressDialect, operation: GatewayOperation) -> Stri
         IngressDialect::GeminiGenerateContent => "gemini_generate_content".to_owned(),
         IngressDialect::VertexGenerateContent => "vertex_generate_content".to_owned(),
         IngressDialect::Jev => "jev_systemone".to_owned(),
+        IngressDialect::GeminiDecisions => "gemini_decisions".to_owned(),
     }
 }
 
@@ -1028,6 +1029,7 @@ pub(crate) const fn operation_name(operation: GatewayOperation) -> &'static str 
         GatewayOperation::Audio => "audio",
         GatewayOperation::Batches => "batches",
         GatewayOperation::SystemOne => "system_one",
+        GatewayOperation::Decisions => "decisions",
     }
 }
 

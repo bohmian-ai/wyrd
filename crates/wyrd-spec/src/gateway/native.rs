@@ -18,7 +18,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use skald_spec::wire::google_decisions::{GoogleDecisionsRequest, GoogleDecisionsResponse};
+use skald_spec::wire::google_decisions::{
+    GoogleDecisionsRequest, GoogleDecisionsRequestView, GoogleDecisionsResponse,
+};
 use skald_spec::wire::jev::{JevRequest, JevResponse};
 
 // Native dialect requests validate through their owned decode.
@@ -26,8 +28,13 @@ skald_spec::borrowed_as_self!(
     GatewayAnthropicMessagesRequest,
     GatewayGeminiGenerateContentRequest,
     GatewayJevRequest,
-    GatewayGeminiDecisionsRequest,
 );
+
+// A Decisions body validates on its borrowed Skald view, so checking it at
+// ingress copies no request text.
+impl<'a> skald_spec::wire::borrowed::Borrowed<'a> for GatewayGeminiDecisionsRequest {
+    type View = GoogleDecisionsRequestView<'a>;
+}
 
 /// `POST /v1/messages` request: an Anthropic Messages body whose `model` is an
 /// exact Anthropic model id.

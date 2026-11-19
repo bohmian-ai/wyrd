@@ -2145,8 +2145,8 @@ pub(super) fn openai_error(error: &WyrdError) -> Response {
 /// `max_completion_tokens` (or legacy `max_tokens`) times the choice count
 /// `n`, Responses by `max_output_tokens`, and a request without that maximum
 /// is unbounded; Embeddings produce no output tokens. Other operations have no
-/// token bound here, including Jev `systemone`, whose answers no request
-/// member bounds.
+/// token bound here, including Jev `systemone` and Gemini Decisions, whose
+/// answers no request member bounds.
 pub(super) fn usage_bound(
     operation: GatewayOperation,
     body: &RequestJson,
@@ -2163,7 +2163,8 @@ pub(super) fn usage_bound(
         GatewayOperation::Images
         | GatewayOperation::Audio
         | GatewayOperation::Batches
-        | GatewayOperation::SystemOne => {
+        | GatewayOperation::SystemOne
+        | GatewayOperation::Decisions => {
             return None;
         }
     };
@@ -2230,7 +2231,8 @@ mod usage_bound_tests {
     };
     use wyrd_spec::error::WyrdError;
     use wyrd_spec::gateway::native::{
-        GatewayAnthropicMessagesRequest, GatewayGeminiGenerateContentRequest, GatewayJevRequest,
+        GatewayAnthropicMessagesRequest, GatewayGeminiDecisionsRequest,
+        GatewayGeminiGenerateContentRequest, GatewayJevRequest,
     };
     use wyrd_spec::gateway::openai::{
         GatewayBatchCreateRequest, GatewayChatCompletionsRequest, GatewayEmbeddingsRequest,
@@ -3071,6 +3073,7 @@ mod usage_bound_tests {
                 ),
                 ("gemini", typed_body::<GatewayGeminiGenerateContentRequest>),
                 ("jev", typed_body::<GatewayJevRequest>),
+                ("decisions", typed_body::<GatewayGeminiDecisionsRequest>),
             ])
             .collect();
         let bounds: [(&str, Bound); 5] = [

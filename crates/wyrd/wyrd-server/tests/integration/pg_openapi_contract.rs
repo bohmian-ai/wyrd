@@ -264,6 +264,7 @@ async fn the_served_document_describes_the_composed_surface() {
         "/v1/chat/completions",
         "/v1/messages",
         "/v1/systemone",
+        "/v1/decisions",
         "/v1beta/models/{deployment}/{target}",
     ] {
         assert!(paths.contains_key(path), "missing {path}");
@@ -1321,6 +1322,12 @@ async fn gateway_ingress_publishes_typed_contracts() {
             "GatewayJevResponse",
             "OpenAiErrorEnvelope",
         ),
+        (
+            "/v1/decisions",
+            "GatewayGeminiDecisionsRequest",
+            "GatewayGeminiDecisionsResponse",
+            "OpenAiErrorEnvelope",
+        ),
     ] {
         let operation = &document["paths"][path]["post"];
         assert_eq!(
@@ -1368,6 +1375,11 @@ async fn gateway_ingress_publishes_typed_contracts() {
     for (component, fields) in [
         ("GatewayJevRequest", &["model", "state", "questions"][..]),
         ("GatewayJevResponse", &["model", "answers", "usage"]),
+        (
+            "GatewayGeminiDecisionsRequest",
+            &["model", "input", "questions"],
+        ),
+        ("GatewayGeminiDecisionsResponse", &["answers", "usage"]),
     ] {
         let schema = &schemas[component];
         for field in fields {
@@ -1386,6 +1398,11 @@ async fn gateway_ingress_publishes_typed_contracts() {
         schemas["GatewayJevRequest"]["properties"]["state"]["type"],
         serde_json::json!("string"),
         "the Jev state is typed text"
+    );
+    assert_eq!(
+        schemas["GatewayGeminiDecisionsRequest"]["additionalProperties"],
+        serde_json::json!(false),
+        "the Gemini Decisions request contract is closed"
     );
 
     let responses_request = jsonschema::validator_for(&serde_json::json!({
@@ -1452,6 +1469,7 @@ async fn gateway_inference_ingress_publishes_the_fallback_header() {
         "/v1/responses",
         "/v1/messages",
         "/v1/systemone",
+        "/v1/decisions",
         "/v1beta/models/{deployment}/{target}",
     ] {
         let header = fallback(path).unwrap_or_else(|| panic!("{path} publishes the header"));

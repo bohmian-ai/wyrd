@@ -4,13 +4,20 @@
 //! Python client journeys. These drive the three families no client journey
 //! reaches — Responses, Audio, and Batches — against a real bound server and
 //! one local mock upstream, and prove that an adapter which carries only Chat
-//! Completions refuses the others before any provider is dispatched.
+//! Completions refuses the others before any provider is dispatched. Native
+//! Gemini Decisions on `/v1/decisions` is proven against its deployment,
+//! capability, permission, and tenant boundaries.
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use crate::harness::{Journey, PROVIDER_KEY, assert_provider_credentials, openai_code, refusal};
+use secrecy::ExposeSecret;
+use wyrd_testing::Bootstrap;
+
+use crate::harness::{
+    Journey, PROVIDER_KEY, assert_provider_credentials, openai_code, refusal, tokens,
+};
 
 /// The `<deployment>/<model>` address every call in these journeys names.
 const PROJECTION: &str = "openai/gpt-4o";
@@ -468,5 +475,182 @@ async fn responses_audio_and_batches_dispatch_through_the_public_server() {
         journey.upstream_calls().await.len(),
         dispatched.len(),
         "no refused operation reaches a provider"
+    );
+}
+
+/// Proves native Gemini Decisions on `POST /v1/decisions`.
+///
+/// A caller granted the `gemini` deployment reaches Google's
+/// `/v1beta/decisions` with the operator key and the resolved model, gets
+/// Google's answer intact, Noul confidence included, and the captured row
+/// accounts Google's input tokens. Before any provider is called, the
+/// Gateway refuses a principal without invoke permission, an unknown member
+/// or generation option, a provider whose adapter cannot serve Decisions at
+/// administration and at dispatch, the `gemini` deployment once it no longer
+/// declares the capability, and a second tenant, which also sees none of
+/// the first tenant's captured calls.
+///
+/// # Panics
+/// Panics when a status, body, upstream request, credential, capture, or
+/// refusal expectation fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
+    let journey = Journey::start().await;
+    journey.capture_metadata().await;
+    let answer = json!({
+        "answers": {"billing": {"type": "noul", "noul": 0.97, "confidence": 0.97}},
+        "usage": {"total_input_tokens": 310, "total_output_tokens": 0, "total_tokens": 310,
+                  "input_tokens_by_modality": [{"modality": "text", "tokens": 310}]},
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+        .mount(&journey.upstream)
+        .await;
+    journey
+        .deploy("gemini", "x-goog-api-key", &["decisions"])
+        .await;
+    journey
+        .deploy("anthropic", "x-api-key", &["chat_completions"])
+        .await;
+    let bearer = |token: &str| vec![("authorization", format!("Bearer {token}"))];
+    let questions = json!({"billing": {"type": "noul", "instructions": "Is it about billing?"}});
+    let body = |model: &str| json!({"model": model, "input": "My card was charged twice.", "questions": questions});
+
+    let answered = journey
+        .post(
+            "/v1/decisions",
+            &bearer(&journey.caller),
+            &body("gemini/gemini-decision-1"),
+        )
+        .await;
+    assert_eq!(answered.status().as_u16(), 200);
+    assert_eq!(
+        answered.json::<Value>().await.expect("answer json"),
+        answer,
+        "Google's answer relays intact"
+    );
+    let dispatched = journey.upstream_calls().await;
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].url.path(), "/v1beta/decisions");
+    assert_eq!(
+        dispatched[0].body_json::<Value>().expect("upstream body"),
+        body("gemini-decision-1"),
+        "the upstream sees the resolved model and the caller's input and questions"
+    );
+    assert_provider_credentials(&dispatched, "x-goog-api-key", PROVIDER_KEY, &journey.caller);
+    assert_eq!(journey.settled_usage(1).await, vec![tokens(310, 0)]);
+
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.reader),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        403,
+        "WYRD_PERMISSION_403_DENIED_RBAC",
+        openai_code,
+    )
+    .await;
+    for member in ["tools", "temperature"] {
+        let mut extra = body("gemini/gemini-decision-1");
+        extra[member] = json!([]);
+        refusal(
+            journey
+                .post("/v1/decisions", &bearer(&journey.caller), &extra)
+                .await,
+            400,
+            "WYRD_GATEWAY_400_INVALID_REQUEST",
+            openai_code,
+        )
+        .await;
+    }
+    let declared = journey
+        .try_put(
+            "provider-deployments/anthropic-decisions",
+            json!({
+                "name": "anthropic-decisions",
+                "adapter": "anthropic",
+                "auth": {"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}},
+                "capabilities": ["decisions"],
+            }),
+        )
+        .await;
+    assert_eq!(declared.status().as_u16(), 400);
+    let declared: Value = declared.json().await.expect("refusal is JSON");
+    assert_eq!(
+        declared.get("code").and_then(Value::as_str),
+        Some("WYRD_GATEWAY_400_INVALID_CONFIGURATION"),
+        "an Anthropic deployment cannot declare Decisions: {declared}"
+    );
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.caller),
+                &body("anthropic/claude-sonnet-5"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+    journey
+        .deploy("gemini", "x-goog-api-key", &["chat_completions"])
+        .await;
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.caller),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+
+    let other = journey
+        .server
+        .seed_tenant("decisions-other")
+        .await
+        .expect("second tenant seeds");
+    let Bootstrap::Machine {
+        api_key: other_key, ..
+    } = journey
+        .server
+        .bootstrap_service_in_tenant(other, "decisions_other", &["admin"])
+        .await
+        .expect("second-tenant service bootstraps")
+    else {
+        panic!("service bootstrap returned a user principal");
+    };
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(other_key.expose_secret()),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+    assert!(
+        journey.captured_calls(&other_key, 0).await.is_empty(),
+        "the second tenant reads none of the first tenant's captured calls"
+    );
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "no refused call reaches a provider"
     );
 }

@@ -907,13 +907,18 @@ def test_trace_check_judges_span_order_and_attributes(
 
 
 def test_invalid_judge_verdicts_are_inconclusive(desk: WyrdState) -> None:
-    for marker in ("JUDGE-MALFORMED", "JUDGE-FOREIGN-CITE"):
-        result = review(desk, f"{marker}: refunds follow our policy.", 50)
+    result = review(desk, "JUDGE-MALFORMED: refunds follow our policy.", 50)
+    judged = requirement(result, "follows-policy")
+    assert judged["outcome"] == "inconclusive", judged
+    assert result.verdict == "inconclusive"
 
-        judged = requirement(result, "follows-policy")
-        assert judged["outcome"] == "inconclusive", (marker, judged)
-        assert judged["reason"], f"{marker}: it says why"
-        assert result.verdict == "inconclusive", marker
+    foreign = requirement(
+        review(desk, "JUDGE-FOREIGN-CITE: refunds follow our policy.", 50), "follows-policy"
+    )
+    assert (foreign["outcome"], foreign.get("citations", [])) == ("passed", []), foreign
+    [rejected] = foreign["rejected_citations"]
+    assert rejected["citation"] == {"slot": "answer", "locator": {"json_pointer": "/note"}}
+    assert "has no location" in rejected["reason"], rejected
     malformed = requirement(review(desk, "JUDGE-MALFORMED", 50), "follows-policy")
     assert "WYRD_AGENT_422_STRUCTURED_INVALID" in malformed["reason"], malformed
     assert "not a verdict" not in malformed["reason"], malformed
@@ -938,7 +943,12 @@ def test_code_check_fails_with_citations_and_is_inconclusive_otherwise(desk: Wyr
     assert (named["outcome"], named.get("citations")) == ("failed", ANSWER_TEXT)
     assert failed.verdict == "failed"
 
-    for text in ("CODE-MALFORMED", "CODE-FOREIGN-CITE", "CODE-FORBIDDEN", "CODE-SPIN"):
+    foreign = requirement(review(desk, "CODE-FOREIGN-CITE", 50), "names-the-policy")
+    assert (foreign["outcome"], foreign.get("citations", [])) == ("passed", []), foreign
+    [rejected] = foreign["rejected_citations"]
+    assert rejected["reason"] == "slot receipt is not evidence this check reaches", rejected
+
+    for text in ("CODE-MALFORMED", "CODE-FORBIDDEN", "CODE-SPIN"):
         result = review(desk, text, 50)
 
         named = requirement(result, "names-the-policy")

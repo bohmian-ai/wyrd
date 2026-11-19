@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from wyrd.client import WyrdClient
 from wyrd.prompt import Prompt
-from wyrd.prompt.decisions import ChoiceQuestion
+from wyrd.prompt.decisions import ChoiceQuestion, NoulQuestion, ScoreQuestion
 from wyrd.state import WyrdState
 from wyrd.verify import (
     Agent,
@@ -65,16 +65,27 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
         "gemini-decisions-judge",
         prompt=Prompt.gemini_decisions(
             model("gemini_decisions"),
-            input="Counter before the meeting: ${media:scene}",
+            input="${media:scene}\nBreakroom counter check before the 9 AM client meeting.",
             questions={
-                "cleanup": ChoiceQuestion(
-                    instructions="What cleanup does the counter in the photo need?",
+                "has_spill": NoulQuestion(
+                    instructions="Is there an uncleaned liquid spill on the counter?"
+                ),
+                "next_action": ChoiceQuestion(
+                    instructions="Which cleanup action fits the scene?",
                     criteria={
-                        "passed": "A small spill that a cloth can wipe up.",
-                        "failed": "A major spill or hazard needing professional cleanup.",
-                        "inconclusive": "No cleanup needed, or insufficient visual evidence.",
+                        "wipe_with_cloth": "Small counter spill with a cloth or towel already nearby.",
+                        "dispatch_janitorial": "Large floor hazard, broken glass, or active leak.",
+                        "ready_for_meeting": "Counter is clean and ready.",
                     },
-                )
+                ),
+                "severity": ScoreQuestion(
+                    instructions="Rate the severity of the counter mess.",
+                    criteria=[
+                        "Clean and ready.",
+                        "Minor localized spill.",
+                        "Major spill or safety hazard.",
+                    ],
+                ),
             },
         ),
         execution_route=ExecutionRoute.wyrd_gateway(deployment="gemini"),
@@ -102,7 +113,14 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
                 Check.agent(
                     decisions,
                     inputs={"scene": "inputs.scene"},
-                    verdict_transform=ChoiceTransform(question="cleanup"),
+                    verdict_transform=ChoiceTransform(
+                        question="next_action",
+                        outcomes={
+                            "wipe_with_cloth": "passed",
+                            "dispatch_janitorial": "failed",
+                            "ready_for_meeting": "failed",
+                        },
+                    ),
                 ),
             ),
         ],

@@ -210,6 +210,32 @@ JEV_ANSWER = {
 VERDICT = {"outcome": "passed", "reason": "The evidence meets the requirement.", "citations": []}
 """The passing Verdict answered to a request whose structured output names the ``Verdict`` schema."""
 
+DECISIONS_SPILL = {
+    "has_spill": {"type": "noul", "noul": 0.97, "confidence": 0.97},
+    "next_action": {
+        "type": "choice",
+        "choice": "wipe_with_cloth",
+        "confidence": 0.9,
+        "probabilities": {
+            "wipe_with_cloth": 0.9,
+            "dispatch_janitorial": 0.05,
+            "ready_for_meeting": 0.05,
+        },
+    },
+    "severity": {
+        "type": "score",
+        "score": 1.0,
+        "confidence": 0.8,
+        "legend": {
+            "0": "Clean and ready.",
+            "1": "Minor localized spill.",
+            "2": "Major spill or safety hazard.",
+        },
+        "probabilities": {"0": 0.1, "1": 0.8, "2": 0.1},
+    },
+}
+"""Representative answers to Google's breakroom-counter spill example questions, by key."""
+
 DECISIONS_USAGE = {"total_input_tokens": 90, "total_output_tokens": 0, "total_tokens": 90}
 
 IMAGE_BYTES = b"\x89PNG\r\n\x1a\nwyrd-gateway-journey-image"
@@ -234,7 +260,8 @@ class Upstream(BaseHTTPRequestHandler):
 
     Each route answers its fixed greeting or Noul by default. A chat request
     whose structured output names the ``Verdict`` schema gets ``VERDICT``, and
-    Jev or Gemini Decisions Choice questions are answered ``passed``.
+    Jev or Gemini Decisions Choice questions are answered ``passed``; Google's
+    spill example questions get ``DECISIONS_SPILL``.
     """
 
     upstream: Receiver
@@ -295,7 +322,9 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/systemone":
             self._send("application/json", json.dumps(JEV_ANSWER))
         elif self.path == "/v1beta/decisions":
-            answer = {"answers": _choices(body), "usage": DECISIONS_USAGE}
+            asked = body.get("questions", {})
+            spill = {key: value for key, value in DECISIONS_SPILL.items() if key in asked}
+            answer = {"answers": {**_choices(body), **spill}, "usage": DECISIONS_USAGE}
             self._send("application/json", json.dumps(answer))
         else:
             self.send_error(404)

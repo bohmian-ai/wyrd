@@ -29,9 +29,10 @@ pub mod response_format;
 pub mod settings;
 
 pub use builder::{
-    AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiOptions, JevPromptOptions,
-    NoulCriteria, NoulQuestion, OpenAiChatOptions, OpenAiResponsesOptions, ScoreQuestion,
-    VertexOptions, anthropic, gemini, jev, openai_chat, openai_responses, vertex,
+    AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiDecisionsOptions, GeminiOptions,
+    JevPromptOptions, NoulCriteria, NoulQuestion, OpenAiChatOptions, OpenAiResponsesOptions,
+    ScoreQuestion, VertexOptions, anthropic, gemini, gemini_decisions, jev, openai_chat,
+    openai_responses, vertex,
 };
 pub use error::{PromptBuilderError, PromptBuilderResult};
 pub use media::{MAX_MEDIA_FILE_BYTES, PyMediaRef, document_path, image_path};

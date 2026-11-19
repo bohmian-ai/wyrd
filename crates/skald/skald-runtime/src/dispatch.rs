@@ -175,6 +175,7 @@ fn request_model(request: &ProviderRequest) -> Option<&str> {
         ProviderRequest::OpenAiEmbeddings(request) => Some(&request.model),
         ProviderRequest::AnthropicMessage(request) => Some(&request.model),
         ProviderRequest::JevSystemOne(request) => Some(&request.model),
+        ProviderRequest::GeminiDecisions(request) => Some(&request.model),
         _ => None,
     }
 }

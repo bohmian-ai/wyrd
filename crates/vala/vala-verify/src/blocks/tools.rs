@@ -1295,15 +1295,17 @@ mod tests {
             locator: Some(Locator::Lines { start: n, end: n }),
         };
         let [mine, other] = [EvidenceReferences::new(), EvidenceReferences::new()];
-        let issued: Vec<(String, Citation)> = std::thread::scope(|scope| {
+        let attempts = [&mine, &other];
+        // Each ID with its citation and the index of the attempt that issued it.
+        let issued: Vec<(String, Citation, usize)> = std::thread::scope(|scope| {
             let workers: Vec<_> = (1..=8)
                 .map(|n| {
                     let (mine, other) = (mine.clone(), other.clone());
                     scope.spawn(move || {
                         let mut ids = Vec::new();
-                        for references in [&mine, &other] {
+                        for (attempt, references) in [&mine, &other].into_iter().enumerate() {
                             references.issue_with(&line(n), |id| {
-                                ids.push((id.to_owned(), line(n)));
+                                ids.push((id.to_owned(), line(n), attempt));
                                 true
                             });
                         }
@@ -1317,14 +1319,10 @@ mod tests {
                 .collect()
         });
         let ids: std::collections::BTreeSet<&str> =
-            issued.iter().map(|(id, _)| id.as_str()).collect();
+            issued.iter().map(|(id, ..)| id.as_str()).collect();
         assert_eq!(ids.len(), 16, "every issued ID is unique");
-        for (id, citation) in &issued {
-            let (owner, outsider) = if other.resolve(id).is_some() {
-                (&other, &mine)
-            } else {
-                (&mine, &other)
-            };
+        for (id, citation, attempt) in &issued {
+            let (owner, outsider) = (attempts[*attempt], attempts[1 - attempt]);
             assert_eq!(owner.resolve(id).as_ref(), Some(citation), "{id}");
             assert_eq!(
                 outsider.resolve(id),

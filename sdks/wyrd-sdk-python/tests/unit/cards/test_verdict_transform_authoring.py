@@ -380,3 +380,24 @@ def test_a_jev_prompt_refuses_a_named_response_format() -> None:
         ).validate()
 
     assert "this native format has no structured output" in refusal(refused)
+
+
+def test_a_transform_refuses_required_citations_before_any_request() -> None:
+    policy = {
+        "kind": "choice",
+        "question": "refund",
+        "outcomes": {"compliant": "passed", "violation": "failed"},
+    }
+    required = Check.agent(
+        judge(),
+        inputs={"context": "inputs.reply"},
+        verdict_transform=policy,
+        citations_required=True,
+    )
+
+    with pytest.raises(WyrdError) as refused:
+        desk(verifier(required)).validate()
+
+    assert "requirements[0].check.citations_required" in refusal(refused)
+    desk(verifier(check(policy))).validate()
+    desk(verifier(check(policy).citations_required(False))).validate()

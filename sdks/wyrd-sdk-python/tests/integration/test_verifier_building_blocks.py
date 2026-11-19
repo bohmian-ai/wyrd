@@ -667,6 +667,32 @@ def test_required_citation_needs_one_accepted_reference() -> None:
     assert cited("empty")["outcome"] == "passed", "optional citations admit an empty list"
 
 
+@pytest.mark.usefixtures("policy_desk_bundle")
+def test_citing_judge_is_asked_for_optional_whole_or_precise_references(
+    receiver: Receiver,
+) -> None:
+    asked = len(receiver.to("/v1/chat/completions"))
+    cited("ready")
+    cited("ready", citations_required=True)
+
+    schemas = [
+        each.body["response_format"]["json_schema"]["schema"]
+        for each in receiver.to("/v1/chat/completions")[asked:]
+        if "CITING JUDGE" in json.dumps(each.body)
+    ]
+    assert len(schemas) == 2
+    assert schemas[0] == schemas[1], "requiredness is the engine's, not the model's"
+    [schema] = schemas[:1]
+    citations = schema["properties"]["citations"]
+    assert "minItems" not in citations, citations
+    citation = schema["$defs"]["Citation"]
+    assert citation["required"] == ["slot", "locator"], citation
+    assert schema["$defs"]["SlotName"]["enum"] == ["answer"], "the slots stay narrowed"
+    locator = citation["properties"]["locator"]
+    assert {"type": "null"} in locator["anyOf"], locator
+    assert "uncited" not in json.dumps(schema).lower(), schema
+
+
 def test_raising_code_check_cannot_pass(desk: WyrdState) -> None:
     result = review(desk, "raise", 50)
 

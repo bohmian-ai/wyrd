@@ -199,7 +199,7 @@ limitations to these entries as implemented; keep their expected behavior fixed.
    the one overall verdict and exact version/policy/provenance. Reuse the
    existing full versus hash/redacted capture and foreign-tenant read paths
    against this aggregate content; raw answers do not escape configured
-   capture or permission controls. Include representative shipped HTTP/MCP/CLI
+   capture or permission controls. Include representative shipped HTTP/MCP
    aggregate declaration/execution/read-back proof. Initial RED is a missing
    recorded breakdown or dropped policy; response-handle-only capture cannot
    pass. Existing leaf and direct-Verdict regression proof must continue to
@@ -220,9 +220,7 @@ limitations to these entries as implemented; keep their expected behavior fixed.
      `$defs/LeafTransform`. It adds an `all` requirement (refund Choice + expected-false
      `unresolved`) executed over `verification.execute`, and checks the combined reason, the retained
      `check.verdict_transform`, the full breakdown or its digest, and provenance.
-     `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=verification::pg_tests::jev_policy_judgments_read_back_through_mcp)'"`: GREEN.
-     No CLI command reads verification details, so there is no CLI proof.
-   - Docs and example: `examples/gateway-setup/verifiers/safe-answer.yaml`, bound in `refund-desk.yaml`,
+     `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=verification::pg_tests::jev_policy_judgments_read_back_through_mcp)'"`: GREEN.   - Docs and example: `examples/gateway-setup/verifiers/safe-answer.yaml`, bound in `refund-desk.yaml`,
      with a README step 7 and an `all` row and paragraph in `docs/src/content/docs/reference/verifier-card.md`.
      Journey `gateway_jev.rs::jev_safe_answer_example_judges_as_documented` (GREEN). The Python and
      TypeScript refund-example journeys still pass with the extra Verifier. `mise run docs:check` passes.
@@ -239,7 +237,7 @@ the input to these tests must be its real authored declarations and leaf
 policies. Rust uses `wyrd-ai` target `integration` with the journey profile;
 Python uses integration-marked pytest stories; TypeScript uses the public
 Vitest integration stories. Their repository Postgres/setup recipes and
-HTTP/MCP/CLI owners are described in
+HTTP/MCP owners are described in
 [TASK-001](TASK-001-jev-verdict-checks.md#test-owners-and-focused-verification).
 Register new modules under existing test targets and keep matching story
 semantics across the SDKs. Record exact focused commands once the added tests

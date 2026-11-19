@@ -3260,6 +3260,7 @@ class CheckFields(TypedDict, total=False):
     runtime: JsonInput
     response_format: JsonInput
     verdict_transform: VerdictTransform | Mapping[str, JsonInput]
+    citations_required: bool
 
 class ArtifactFile:
     """A fixed file or directory prefix of one exact Artifact version.
@@ -3790,6 +3791,20 @@ class Check:
 
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` when ``value`` is no transform.
+        """
+        ...
+
+    def citations_required(self, value: bool) -> Self:
+        """Set ``citations_required``: whether a direct-Verdict Agent check needs at
+        least one accepted citation, replacing its earlier value; returns this value.
+
+        Without one accepted citation the requirement is inconclusive whatever the
+        Agent judged; rejected citations stay visible either way. It cannot be set
+        beside ``verdict_transform``, whose fixed answer carries no citations.
+
+        Args:
+            value: ``True`` to require an accepted citation; the default ``False``
+                records rejected citations without changing the judgment.
         """
         ...
 

@@ -716,7 +716,7 @@ fields! {
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }
     Check {
-        one { runtime: json, response_format: json }
+        one { runtime: json, response_format: json, citations_required: json }
         list {}
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }

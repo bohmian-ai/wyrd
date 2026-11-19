@@ -840,6 +840,13 @@ export interface CheckAgent {
    */
   readonly agent: InlineableRef_for_AgentSpec;
   /**
+   * Whether a returned judgment needs at least one accepted citation;
+   * omitted, citations are optional supporting references. A judgment of
+   * any outcome with none accepted is inconclusive when set. A
+   * `verdict_transform` supplies no citations, so it refuses `true`.
+   */
+  readonly citations_required?: boolean;
+  /**
    * Injected values keyed by the Prompt's text and media placeholders.
    */
   readonly inputs?: Readonly<Record<string, Reference>>;
@@ -964,13 +971,15 @@ export interface CheckTrace {
 }
 
 /**
- * A location in an original input slot, never in scratch space.
+ * A reference to an original input slot, never to scratch space: the whole
+ * source, or one precise location in it.
  */
 export interface Citation {
   /**
-   * Where in that slot.
+   * Where in that slot; absent, or `null` in a model answer, cites the
+   * whole source.
    */
-  readonly locator: Locator;
+  readonly locator?: Locator | null;
   /**
    * The original input slot.
    */
@@ -6386,6 +6395,24 @@ export interface RegisteredVerifierCard {
 }
 
 /**
+ * A supplied citation the engine did not accept as evidence, with why.
+ *
+ * Host-derived requirement-result metadata: a model never authors it, and
+ * it is never evidence for the judgment.
+ */
+export interface RejectedCitation {
+  /**
+   * The citation exactly as supplied.
+   */
+  readonly citation: Citation;
+  /**
+   * Why it was rejected, such as a source the check does not reach or a
+   * location its evidence lacks.
+   */
+  readonly reason: string;
+}
+
+/**
  * Server-derived relationship summary for graph, UI, policy, imports, and diff.
  */
 export interface Relationships {
@@ -6585,6 +6612,13 @@ export interface RequirementDetails {
    */
   readonly reason: string;
   /**
+   * Citations an Agent or code check supplied that were not accepted as
+   * evidence, each with its reason; absent when none was rejected or the
+   * result predates rejection recording, which never means a historical
+   * citation was revalidated.
+   */
+  readonly rejected_citations?: readonly RejectedCitation[];
+  /**
    * The requirement statement.
    */
   readonly statement: string;
@@ -6650,6 +6684,13 @@ export interface RequirementResult {
    * Why the outcome holds.
    */
   readonly reason: string;
+  /**
+   * Citations an Agent or code check supplied that were not accepted as
+   * evidence, each with its reason; absent when none was rejected or the
+   * result predates rejection recording, which never means a historical
+   * citation was revalidated.
+   */
+  readonly rejected_citations?: readonly RejectedCitation[];
   /**
    * The requirement statement.
    */

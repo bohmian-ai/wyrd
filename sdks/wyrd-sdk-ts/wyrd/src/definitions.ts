@@ -170,7 +170,8 @@ type InputSlotFields = Fields<Pick<Wire.TypedInputSlotMedia, "max_bytes">>;
 type ActionFields = Fields<Pick<Wire.ActionAgent, "inputs" | "workspace"> & Pick<Wire.ActionCode, "runtime">>;
 /** Check fields as authored. */
 type CheckFields = Fields<
-  Pick<Wire.CheckAgent, "inputs" | "workspace"> & Pick<Wire.CheckCode, "runtime" | "response_format">
+  Pick<Wire.CheckAgent, "inputs" | "workspace" | "citations_required"> &
+    Pick<Wire.CheckCode, "runtime" | "response_format">
 >;
 
 /**
@@ -2265,6 +2266,21 @@ export class Check {
    */
   responseFormat(value: Value<CheckFields, "response_format">): this {
     return set(this, "response_format", value);
+  }
+
+  /**
+   * Set `citations_required`: whether a direct-Verdict Agent check needs at
+   * least one accepted citation. Without one the requirement is inconclusive
+   * whatever the Agent judged; rejected citations stay visible either way. It
+   * cannot be set beside `verdict_transform`, whose fixed answer carries no
+   * citations.
+   *
+   * @param value - `true` to require an accepted citation; the default `false`
+   * records rejected citations without changing the judgment.
+   * @returns This value.
+   */
+  citationsRequired(value: Value<CheckFields, "citations_required">): this {
+    return set(this, "citations_required", value);
   }
 
   /**

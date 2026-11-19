@@ -1167,7 +1167,7 @@ definition_class! {
 definition_class! {
     /// A verdict-producing requirement check.
     PyCheck(Check) = "Check" {
-        one { runtime: json, response_format: json, verdict_transform: transform }
+        one { runtime: json, response_format: json, verdict_transform: transform, citations_required: json }
         list {}
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }

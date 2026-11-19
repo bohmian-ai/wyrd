@@ -52,12 +52,13 @@ from wyrd.bifrost import Bifrost
 from wyrd.cards import CardKind, CardRef, Cards, VersionBump
 from wyrd.client import WyrdClient
 from wyrd.otel import span_exporter
+from wyrd.prompt import Prompt
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer, cli
 
 from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
 from ..upstream import Receiver
-from .conftest import OVER
+from .conftest import LINE_ONE, LINE_TWO, OVER
 from .support import (
     FIXTURES,
     client_of,
@@ -604,6 +605,66 @@ def test_uncited_judge_verdict_passes_as_authored(desk: WyrdState) -> None:
         "trust me",
         [],
     ), judged
+
+
+def cited(answer: str, **check: Any) -> RequirementResult:
+    """Verify the one-word ``answer`` with a citing judge's ``Check.agent(..., **check)``."""
+    judge = verify.Agent(
+        "citing-judge",
+        prompt=Prompt.openai_chat(
+            "gpt-test", messages="CITING JUDGE. Report: ${answer}", response_format="verdict"
+        ),
+        execution_route=verify.ExecutionRoute.wyrd_gateway(deployment="openai"),
+    )
+    verifier = verify.Verifier(
+        "citing",
+        inputs={"answer": str},
+        requirements=[
+            verify.Requirement(
+                "ready",
+                "The report is ready.",
+                verify.Check.agent(judge, inputs={"answer": "inputs.answer"}, **check),
+            )
+        ],
+    )
+    name = "citing-required" if check else "citing-optional"
+    state = WyrdState.declare(verify.Service(name).verified_by([verifier]), WyrdClient())
+    [judged] = state.run().observe.verify("citing", answer=answer).requirements
+    return judged
+
+
+@pytest.mark.usefixtures("policy_desk_bundle")
+def test_invalid_optional_citation_keeps_the_judgment() -> None:
+    judged = cited("ready")
+
+    assert (judged["outcome"], judged.get("citations", [])) == ("passed", []), judged
+    [rejected] = judged["rejected_citations"]
+    assert rejected["citation"] == LINE_TWO, rejected
+    assert "has no location" in rejected["reason"], rejected
+
+
+@pytest.mark.usefixtures("policy_desk_bundle")
+def test_required_citation_needs_one_accepted_reference() -> None:
+    refused = cited("ready", citations_required=True)
+    assert (refused["outcome"], refused.get("citations", [])) == ("inconclusive", []), refused
+    assert "no accepted citation" in refused["reason"], refused
+    assert [each["citation"] for each in refused["rejected_citations"]] == [LINE_TWO]
+    empty = cited("empty", citations_required=True)
+    assert (empty["outcome"], "rejected_citations" in empty) == ("inconclusive", False), empty
+
+    whole = cited("whole", citations_required=True)
+    assert (whole["outcome"], whole["citations"]) == ("passed", [{"slot": "answer"}]), whole
+    precise = cited("precise", citations_required=True)
+    assert (precise["outcome"], precise["citations"]) == ("passed", [LINE_ONE]), precise
+    mixed = cited("mixed", citations_required=True)
+    assert (mixed["outcome"], mixed["citations"]) == ("passed", [LINE_ONE]), mixed
+    assert [each["citation"] for each in mixed["rejected_citations"]] == [LINE_TWO]
+    for answer in ("failing", "unsure"):
+        judged = cited(answer, citations_required=True)
+        assert judged["outcome"] == "inconclusive", judged
+        assert "no accepted citation" in judged["reason"], judged
+    assert cited("failing")["outcome"] == "failed", "optional citations keep the failed judgment"
+    assert cited("empty")["outcome"] == "passed", "optional citations admit an empty list"
 
 
 def test_raising_code_check_cannot_pass(desk: WyrdState) -> None:

@@ -425,6 +425,7 @@ fields!(Check [body] {
     one runtime: Value = "runtime";
     one response_format: Value = "response_format";
     one verdict_transform: FieldValue = "verdict_transform";
+    one citations_required: Value = "citations_required";
 });
 
 impl From<Check> for FieldValue {

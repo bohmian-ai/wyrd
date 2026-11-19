@@ -102,6 +102,34 @@ FOREIGN_CITE = (
 """The policy judge's Verdict for ``JUDGE-FOREIGN-CITE``: a pass citing a pointer the answer lacks."""
 
 
+LINE_ONE = {"slot": "answer", "locator": {"lines": {"start": 1, "end": 1}}}
+"""A precise citation of the one line a single-word answer has."""
+
+LINE_TWO = {"slot": "answer", "locator": {"lines": {"start": 2, "end": 2}}}
+"""A precise citation of a line a single-word answer does not have."""
+
+WHOLE_ANSWER = {"slot": "answer", "locator": None}
+"""A citation of the whole answer, with no precise location."""
+
+CITING = {
+    "ready": ("passed", [LINE_TWO]),
+    "empty": ("passed", []),
+    "whole": ("passed", [WHOLE_ANSWER]),
+    "precise": ("passed", [LINE_ONE]),
+    "mixed": ("passed", [LINE_TWO, LINE_ONE]),
+    "failing": ("failed", [LINE_TWO]),
+    "unsure": ("inconclusive", [LINE_TWO]),
+}
+"""The citing judge's outcome and citations for each one-word answer it is shown."""
+
+
+def citing_verdict(text: str) -> str:
+    """The citing judge's Verdict for the one-word ``Report:`` a prompt carrying ``text`` shows."""
+    [answer] = re.findall(r"Report: (\w+)", text)
+    outcome, citations = CITING[answer]
+    return json.dumps({"outcome": outcome, "reason": f"judged {answer}", "citations": citations})
+
+
 def scored(text: str) -> str:
     """The scored judge's Verdict for a prompt carrying ``text``: a pass citing the answer text.
 
@@ -646,7 +674,8 @@ def completion(body: dict) -> tuple[int, dict]:
     Verdict, answers ``JUDGE-REPAIRED`` with no Verdict until it is asked to
     correct its reply, cites a foreign pointer on ``JUDGE-FOREIGN-CITE``, and
     otherwise passes citing the answer text. The scored judge (its prompt carries
-    ``SCORE:``) answers ``scored``. The handbook judge reads its mount and
+    ``SCORE:``) answers ``scored``, and the citing judge (``CITING JUDGE``)
+    answers ``citing_verdict``. The handbook judge reads its mount and
     answers ``handbook_verdict``, and the sharing-policy judge (its prompt
     carries ``POLICY JUDGE``) reads its mount and answers ``sharing_verdict``;
     the finance release example's judge answers ``RELEASE_APPROVED``, and the
@@ -715,6 +744,8 @@ def completion(body: dict) -> tuple[int, dict]:
         message = turned
     elif "SCORE:" in text:
         message = {"role": "assistant", "content": scored(text)}
+    elif "CITING JUDGE" in text:
+        message = {"role": "assistant", "content": citing_verdict(text)}
     else:
         content = AGREES
         if "Rules:" in text:

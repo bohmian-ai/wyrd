@@ -1,10 +1,12 @@
-"""Typed decision questions for ``Prompt.jev``, as Pydantic models.
+"""Typed decision questions for ``Prompt.jev`` and
+``Prompt.gemini_decisions``, as Pydantic models.
 
-Each model carries its ``type`` discriminator and refuses unknown fields;
-``Prompt.jev`` lowers it to the provider's native question, so the stored
+Each model carries its ``type`` discriminator and refuses unknown fields; the
+constructor lowers it to its provider's native question, so the stored
 Prompt keeps only the native form. A ``NoulCriteria`` lowers to Jev's
-``{"true": ..., "false": ...}`` criteria. Native question dictionaries remain
-accepted beside these models, in the same map.
+``{"true": ..., "false": ...}`` criteria and to Google's
+``{"true_description": ..., "false_description": ...}``. Native question
+dictionaries remain accepted beside these models, in the same map.
 
 This module needs the ``pydantic`` extra; dictionary questions do not.
 """

@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .._wyrd import JsonDict, PathLike, WyrdError
@@ -1840,6 +1840,42 @@ class Prompt:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` naming ``questions.<key>``
                 for a question in neither form, or the builder's error for a
                 blank model or a broken Jev bound, such as no questions.
+        """
+        ...
+
+    @staticmethod
+    def gemini_decisions(
+        model: str,
+        *,
+        input: str | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        questions: Mapping[str, Any],
+    ) -> Prompt:
+        """Build a Google Gemini Decisions prompt.
+
+        Each question is a ``wyrd.prompt.decisions`` model, lowered to its
+        native Decisions question (Noul criteria become
+        ``{"true_description", "false_description"}``), or a native Decisions
+        question mapping kept as authored; one map may mix both. An Agent
+        check reads the answers through its ``verdict_transform``.
+
+        Args:
+            model: the Decisions model, such as ``gemini-decision-1``; must
+                not be blank.
+            input: what the questions are about: text, usually holding a
+                ``${name}`` placeholder bound per call, or a native Decisions
+                content block or list of blocks; a ``${media:name}``
+                placeholder binds media as a native block.
+            questions: question key to question; each answer returns under
+                its key.
+
+        Returns:
+            the new prompt.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` naming ``input`` or
+                ``questions.<key>`` for a value in no native form, or the
+                builder's error for a blank model or a broken Decisions
+                bound, such as an empty input or a malformed question key.
         """
         ...
 

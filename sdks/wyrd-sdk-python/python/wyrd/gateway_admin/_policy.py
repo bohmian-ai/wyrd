@@ -8,10 +8,19 @@ if TYPE_CHECKING:
     from typing_extensions import NotRequired
 
 GatewayOperation = Literal[
-    "chat_completions", "responses", "embeddings", "images", "audio", "batches", "system_one"
+    "chat_completions",
+    "responses",
+    "embeddings",
+    "images",
+    "audio",
+    "batches",
+    "system_one",
+    "decisions",
 ]
 """``"system_one"`` is Jev's ``POST /v1/systemone`` question answering, served
-only by the ``"jev"`` adapter."""
+only by the ``"jev"`` adapter; ``"decisions"`` is Google's
+``POST /v1beta/decisions`` question answering, served only by the
+``"gemini"`` adapter."""
 ProviderCredentialState = Literal["active", "revoked"]
 GatewayCaptureMode = Literal["disabled", "metadata", "payload"]
 """``"disabled"`` publishes nothing to Bifrost, ``"metadata"`` publishes call
@@ -134,8 +143,10 @@ ProviderAdapter = (
 
 ``"openai"``, ``"anthropic"``, ``"gemini"``, and ``"jev"`` require a credential
 for the provider of the same name. OpenAI-protocol adapters serve every operation except
-``system_one``; the Anthropic, Gemini, and Vertex adapters serve
-``chat_completions`` only. The Jev adapter serves ``system_one``, typed
+``system_one`` and ``decisions``; the Anthropic and Vertex adapters serve
+``chat_completions`` only, and the Gemini adapter serves ``chat_completions``
+and ``decisions``, typed ``{"model", "input", "questions"}`` requests answered
+by typed ``answers`` and Google's usage. The Jev adapter serves ``system_one``, typed
 ``{"model", "state", "questions"}`` requests answered by typed ``answers``, and
 a ``chat_completions`` pass-through whose last user message is the JSON text of
 ``{"state", "questions"}`` and whose answer content is Jev's answer as JSON.

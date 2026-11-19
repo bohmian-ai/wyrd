@@ -157,6 +157,7 @@ impl EvidenceInvestigation {
                         reason: "seeded failure".to_owned(),
                         actual: None,
                         citations: Vec::new(),
+                        rejected_citations: Vec::new(),
                         data: None,
                         detail,
                     },

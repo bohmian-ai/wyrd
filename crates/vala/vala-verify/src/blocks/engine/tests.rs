@@ -1799,8 +1799,8 @@ async fn concurrent_dispositions_wait_for_all_held_host_work() {
 
 /// Agent and code verdicts keep their authored outcome, a pass with no
 /// citation included, and `decide` aggregates them unchanged; a citation of a
-/// source the check cannot reach is an explicit validation error, never
-/// dropped, and a check error stays inconclusive with its reason.
+/// source the check cannot reach is rejected with its reason, never dropped
+/// or accepted, and a check error stays inconclusive with its reason.
 ///
 /// # Panics
 /// Panics when an outcome, citation, or reason differs.
@@ -1858,7 +1858,7 @@ async fn hosted_check_verdicts_are_kept_as_authored() {
             ("cited", RequirementOutcome::Passed),
             ("uncited", RequirementOutcome::Passed),
             ("unsure", RequirementOutcome::Inconclusive),
-            ("elsewhere", RequirementOutcome::Inconclusive),
+            ("elsewhere", RequirementOutcome::Passed),
             ("errored", RequirementOutcome::Inconclusive),
             ("rejected", RequirementOutcome::Failed),
         ])
@@ -1866,9 +1866,11 @@ async fn hosted_check_verdicts_are_kept_as_authored() {
     assert_eq!(requirement(&outcome, "cited").citations.len(), 1);
     assert_eq!(requirement(&outcome, "uncited").reason, "scripted");
     assert_eq!(requirement(&outcome, "unsure").reason, "scripted");
+    let elsewhere = requirement(&outcome, "elsewhere");
+    assert!(elsewhere.citations.is_empty());
     assert_eq!(
-        requirement(&outcome, "elsewhere").reason,
-        "invalid citation: slot policy is not evidence this check reaches"
+        elsewhere.rejected_citations[0].reason,
+        "slot policy is not evidence this check reaches"
     );
     assert_eq!(requirement(&outcome, "errored").reason, "invalid verdict");
     assert_eq!(outcome.verdict, VerificationVerdict::Failed);
@@ -1881,6 +1883,276 @@ async fn hosted_check_verdicts_are_kept_as_authored() {
         .await
         .expect("outcome");
     assert_eq!(outcome.verdict, VerificationVerdict::Passed);
+}
+
+/// Locates a citation's JSON pointer in pinned JSON evidence, and cannot
+/// read the `flaky` slot now: [`BlockError::Retryable`], or
+/// [`BlockError::Busy`] once `busy` is set.
+#[derive(Default)]
+struct Pointers {
+    /// The run's pinned evidence, as admitted.
+    pinned: Mutex<Arc<BTreeMap<SlotName, InputDeclaration>>>,
+    /// Whether the `flaky` slot is busy rather than retryable.
+    busy: bool,
+    /// Every precise citation the reader was asked to locate.
+    located: Mutex<Vec<Citation>>,
+}
+
+#[async_trait]
+impl EvidenceReader for Pointers {
+    /// No native media.
+    ///
+    /// # Errors
+    /// Always [`BlockError::Terminal`].
+    async fn media(
+        &self,
+        _evidence: &InputDeclaration,
+    ) -> Result<(skald_spec::MediaRef, Box<dyn std::any::Any + Send + Sync>), BlockError> {
+        Err(BlockError::Terminal {
+            reason: "no media".to_owned(),
+        })
+    }
+
+    /// Reject a citation of an unpinned slot or an absent pointer.
+    ///
+    /// # Errors
+    /// Returns the transient failure of a `flaky` citation.
+    ///
+    /// # Panics
+    /// Panics when a lock is poisoned.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        let pinned = Arc::clone(&self.pinned.lock().expect("pinned"));
+        citations
+            .iter()
+            .map(|citation| {
+                if citation.slot.as_str() == "flaky" {
+                    let reason = "storage unavailable".to_owned();
+                    return Err(if self.busy {
+                        BlockError::Busy { reason }
+                    } else {
+                        BlockError::Retryable { reason }
+                    });
+                }
+                let Some(InputDeclaration::Json { value }) = pinned.get(&citation.slot) else {
+                    return Ok(Some(format!("slot {} is not pinned", citation.slot)));
+                };
+                let Some(locator) = &citation.locator else {
+                    return Ok(None);
+                };
+                self.located
+                    .lock()
+                    .expect("located")
+                    .push((*citation).clone());
+                Ok(match locator {
+                    Locator::JsonPointer(pointer) if value.pointer(pointer).is_some() => None,
+                    _ => Some(format!("slot {} has no such location", citation.slot)),
+                })
+            })
+            .collect()
+    }
+
+    /// Keep the admitted evidence.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the lock is poisoned.
+    async fn admit(
+        &self,
+        _slots: &BTreeMap<SlotName, InputSlot>,
+        evidence: &Arc<BTreeMap<SlotName, InputDeclaration>>,
+    ) -> Result<(), EngineError> {
+        *self.pinned.lock().expect("pinned") = Arc::clone(evidence);
+        Ok(())
+    }
+}
+
+/// An inline direct-Verdict Agent check over `answer`, needing an accepted
+/// citation when `required`.
+fn citing_agent(required: bool) -> Value {
+    let mut check = answer_agent();
+    check["inputs"] = json!({"answer": "inputs.answer"});
+    check.as_object_mut().expect("check").remove("workspace");
+    check["agent"]["tool_names"] = json!([]);
+    check["agent"]["prompt"]["messages"] = json!([{"role": "user", "content": "Judge ${answer}"}]);
+    if required {
+        check["citations_required"] = json!(true);
+    }
+    check
+}
+
+/// Each supplied citation is classified on its own: a reachable, located one
+/// is accepted, and an unreachable or unlocated one is rejected with its
+/// reason without changing an optional check's judgment; a whole-source
+/// citation is accepted without locating anything. A check requiring
+/// citations keeps any judgment with one accepted and is inconclusive, any
+/// outcome, with none. A transient evidence failure is never a rejection,
+/// even after a known-invalid citation: it stays inconclusive, or busy.
+///
+/// # Panics
+/// Panics when an outcome, accepted or rejected citation, or reason differs.
+#[tokio::test(start_paused = true)]
+async fn citations_are_classified_without_losing_the_judgment() {
+    let check = |id: &str, check: Value| json!({"id": id, "statement": id, "check": check});
+    let code = || code_check(json!({"answer": "inputs.answer"}));
+    let spec = verifier(json!({
+        "inputs": {"answer": {"type": "json"}, "policy": {"type": "json"}, "flaky": {"type": "json"}},
+        "requirements": [
+            check("mixed", code()),
+            check("whole", code()),
+            check("required-none", citing_agent(true)),
+            check("required-mixed", citing_agent(true)),
+            check("required-empty", citing_agent(true)),
+            check("optional-agent", citing_agent(false)),
+            check("transient", code_check(json!({"answer": "inputs.answer", "flaky": "inputs.flaky"}))),
+        ]
+    }));
+    let text = json!({"slot": "answer", "locator": {"json_pointer": "/text"}});
+    let missing = json!({"slot": "answer", "locator": {"json_pointer": "/note"}});
+    let unreachable = json!({"slot": "policy", "locator": {"json_pointer": ""}});
+    let whole = json!({"slot": "answer"});
+    let flaky = json!({"slot": "flaky", "locator": {"json_pointer": ""}});
+    let scripted = |outcome, citations: Value| Ok(verdict(outcome, citations));
+    let script = Arc::new(Script {
+        checks: HashMap::from([
+            (
+                "mixed",
+                scripted(
+                    VerificationVerdict::Passed,
+                    json!([text, missing, unreachable]),
+                ),
+            ),
+            (
+                "whole",
+                scripted(VerificationVerdict::Failed, json!([whole])),
+            ),
+            (
+                "required-none",
+                scripted(VerificationVerdict::Passed, json!([missing])),
+            ),
+            (
+                "required-mixed",
+                scripted(VerificationVerdict::Failed, json!([missing, text])),
+            ),
+            (
+                "required-empty",
+                scripted(VerificationVerdict::Inconclusive, json!([])),
+            ),
+            (
+                "optional-agent",
+                scripted(VerificationVerdict::Passed, json!([missing])),
+            ),
+            (
+                "transient",
+                scripted(VerificationVerdict::Passed, json!([missing, flaky])),
+            ),
+        ]),
+        ..Script::default()
+    });
+    let reader = Arc::new(Pointers::default());
+    let hosted = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_evidence(Arc::clone(&reader) as Arc<dyn EvidenceReader>);
+    let inputs = json!({"answer": {"text": "hi"}, "policy": {}, "flaky": {}});
+    let outcome = run(&hosted, &spec, inputs.clone()).await.expect("outcome");
+
+    assert_eq!(
+        outcomes(&outcome),
+        BTreeMap::from([
+            ("mixed", RequirementOutcome::Passed),
+            ("whole", RequirementOutcome::Failed),
+            ("required-none", RequirementOutcome::Inconclusive),
+            ("required-mixed", RequirementOutcome::Failed),
+            ("required-empty", RequirementOutcome::Inconclusive),
+            ("optional-agent", RequirementOutcome::Passed),
+            ("transient", RequirementOutcome::Inconclusive),
+        ])
+    );
+    let cited =
+        |id: &str| serde_json::to_value(&requirement(&outcome, id).citations).expect("json");
+    let rejected = |id: &str| {
+        requirement(&outcome, id)
+            .rejected_citations
+            .iter()
+            .map(|rejected| {
+                (
+                    serde_json::to_value(&rejected.citation).expect("json"),
+                    rejected.reason.as_str(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cited("mixed"), json!([text]));
+    assert_eq!(
+        rejected("mixed"),
+        [
+            (missing.clone(), "slot answer has no such location"),
+            (
+                unreachable,
+                "slot policy is not evidence this check reaches"
+            ),
+        ]
+    );
+    assert_eq!(
+        requirement(&outcome, "mixed").reason,
+        "scripted",
+        "the judgment is kept"
+    );
+    assert_eq!(
+        (cited("whole"), rejected("whole")),
+        (json!([whole]), vec![])
+    );
+    assert_eq!(cited("required-none"), json!([]));
+    assert_eq!(
+        rejected("required-none"),
+        [(missing.clone(), "slot answer has no such location")]
+    );
+    assert!(
+        requirement(&outcome, "required-none")
+            .reason
+            .contains("no accepted citation"),
+        "{}",
+        requirement(&outcome, "required-none").reason
+    );
+    assert_eq!(cited("required-mixed"), json!([text]));
+    assert_eq!(requirement(&outcome, "required-mixed").reason, "scripted");
+    assert!(
+        requirement(&outcome, "required-empty")
+            .reason
+            .contains("no accepted citation")
+    );
+    assert_eq!(cited("optional-agent"), json!([]));
+    assert_eq!(rejected("optional-agent").len(), 1);
+    let transient = requirement(&outcome, "transient");
+    assert_eq!(
+        (
+            transient.reason.as_str(),
+            transient.citations.len(),
+            transient.rejected_citations.len()
+        ),
+        ("storage unavailable", 0, 0),
+        "a transient failure is never a rejection"
+    );
+    assert!(
+        !reader
+            .located
+            .lock()
+            .expect("located")
+            .iter()
+            .any(|citation| citation.locator.is_none()),
+        "a whole-source citation is never located"
+    );
+
+    let busy = Arc::new(Pointers {
+        busy: true,
+        ..Pointers::default()
+    });
+    let refused = engine(&script, InMemoryTraceSource::new(), 4)
+        .with_evidence(busy as Arc<dyn EvidenceReader>);
+    assert!(matches!(
+        run(&refused, &spec, inputs).await,
+        Err(EngineError::Busy(reason)) if reason == "storage unavailable"
+    ));
 }
 
 /// A one-column numeric sample batch.
@@ -2723,8 +2995,8 @@ impl EvidenceReader for Kit {
     ///
     /// # Errors
     /// Never fails.
-    async fn validate(&self, _citations: &[&Citation]) -> Result<(), BlockError> {
-        Ok(())
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(vec![None; citations.len()])
     }
 
     /// Select the kit's files.

@@ -813,40 +813,49 @@ impl EvidenceReader for TenantEvidence {
         Ok((media, Box::new(charge)))
     }
 
-    /// Check that each citation names a location in its slot's pinned
-    /// extraction; each cited slot is read and extracted once per call.
+    /// Classify each citation against its slot's pinned evidence: rejected
+    /// when the slot is not pinned, or when its locator names no location in
+    /// the slot's extraction. A whole-source citation of a pinned slot is
+    /// accepted without reading it; each precisely cited slot is read and
+    /// extracted once per call.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] naming the first citation of a slot
-    /// that is not pinned, can never be read, or has no such location, and
-    /// [`BlockError::Retryable`] when cited evidence cannot be read now.
-    async fn validate(&self, citations: &[&Citation]) -> Result<(), BlockError> {
+    /// Returns [`BlockError::Retryable`] or [`BlockError::Busy`] when cited
+    /// evidence cannot be read now.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
         let pinned = lock(&self.slots).upgrade();
         let mut located: BTreeMap<&SlotName, Option<Vec<(Locator, String)>>> = BTreeMap::new();
+        let mut reasons = Vec::with_capacity(citations.len());
         for citation in citations {
             let Some(declaration) = pinned
                 .as_ref()
                 .and_then(|pinned| pinned.get(&citation.slot))
             else {
-                return Err(terminal(&format!(
-                    "invalid citation: slot {} is not pinned evidence of this execution",
+                reasons.push(Some(format!(
+                    "slot {} is not pinned evidence of this execution",
                     citation.slot
                 )));
+                continue;
+            };
+            let Some(locator) = &citation.locator else {
+                reasons.push(None);
+                continue;
             };
             if !located.contains_key(&citation.slot) {
                 let units = self.located(declaration).await?;
                 located.insert(&citation.slot, units);
             }
-            if !matches!(located.get(&citation.slot), Some(Some(units)) if locates(units, &citation.locator))
-            {
-                return Err(terminal(&format!(
-                    "invalid citation: slot {} has no location {}",
+            let found =
+                matches!(located.get(&citation.slot), Some(Some(units)) if locates(units, locator));
+            reasons.push((!found).then(|| {
+                format!(
+                    "slot {} has no location {}",
                     citation.slot,
-                    serde_json::to_string(&citation.locator).unwrap_or_default()
-                )));
-            }
+                    serde_json::to_string(locator).unwrap_or_default()
+                )
+            }));
         }
-        Ok(())
+        Ok(reasons)
     }
 }
 

@@ -577,13 +577,13 @@ async fn multi_component_service_verifies_each_subject() {
             .citations
             .iter()
             .any(|citation| citation.slot.as_str() == "report"
-                && citation.locator == Locator::JsonPointer("/text".to_owned())),
+                && citation.locator == Some(Locator::JsonPointer("/text".to_owned()))),
         "{judged:#?}"
     );
     assert!(
         judged.citations.iter().any(|citation| {
             citation.slot.as_str().starts_with("attachment_")
-                && matches!(citation.locator, Locator::Lines { .. })
+                && matches!(citation.locator, Some(Locator::Lines { .. }))
         }),
         "the judge cites the policy line it read: {judged:#?}"
     );

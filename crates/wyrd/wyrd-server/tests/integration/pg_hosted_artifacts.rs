@@ -374,12 +374,16 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         .expect("text is native media");
     let cited = Citation {
         slot: notes(),
-        locator: Locator::Lines { start: 1, end: 2 },
+        locator: Some(Locator::Lines { start: 1, end: 2 }),
     };
-    evidence
-        .validate(&[&cited])
-        .await
-        .expect("the citation names a location in the pinned file");
+    assert_eq!(
+        evidence
+            .validate(&[&cited])
+            .await
+            .expect("the citation is classified"),
+        [None],
+        "the citation names a location in the pinned file"
+    );
 
     let workspace = workspaces(HostedLimits::default())
         .open(
@@ -751,12 +755,16 @@ async fn evidence_metadata_is_resolved_once() {
         .expect("text is native media");
     let cited = Citation {
         slot: doc.clone(),
-        locator: Locator::Lines { start: 1, end: 1 },
+        locator: Some(Locator::Lines { start: 1, end: 1 }),
     };
-    evidence
-        .validate(&[&cited])
-        .await
-        .expect("the citation names a location in the pinned file");
+    assert_eq!(
+        evidence
+            .validate(&[&cited])
+            .await
+            .expect("the citation is classified"),
+        [None],
+        "the citation names a location in the pinned file"
+    );
     let mounted = |value: InputDeclaration, slot: &SlotName| CallInput {
         value: CallValue::Evidence(value),
         sources: BTreeSet::from([slot.clone()]),
@@ -1205,20 +1213,17 @@ async fn recovered_authority_bounds_every_agent_tool() {
         json!([cited, fabricated]),
         "the executor returns the verdict as authored"
     );
-    evidence
-        .validate(&[&verdict.citations[0]])
-        .await
-        .expect("the located line validates");
-    match evidence
-        .validate(&verdict.citations.iter().collect::<Vec<_>>())
-        .await
-    {
-        Err(BlockError::Terminal { reason }) => assert_eq!(
-            reason,
-            r#"invalid citation: slot notes has no location {"lines":{"start":9,"end":9}}"#
-        ),
-        other => panic!("the fabricated line was accepted: {other:?}"),
-    }
+    assert_eq!(
+        evidence
+            .validate(&verdict.citations.iter().collect::<Vec<_>>())
+            .await
+            .expect("the citations are classified"),
+        [
+            None,
+            Some(r#"slot notes has no location {"lines":{"start":9,"end":9}}"#.to_owned())
+        ],
+        "the located line is accepted and the fabricated one rejected"
+    );
 
     let refused = step(Action::Agent(declared), &ToolCallsOwner::default())
         .await

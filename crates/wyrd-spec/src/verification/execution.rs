@@ -642,6 +642,12 @@ pub struct RequirementResult<T = Map<String, Value>> {
     /// never a promise that the input body is echoed or fetchable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<Citation>,
+    /// Citations an Agent or code check supplied that were not accepted as
+    /// evidence, each with its reason; absent when none was rejected or the
+    /// result predates rejection recording, which never means a historical
+    /// citation was revalidated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_citations: Vec<RejectedCitation>,
     /// Custom data an Agent or code check returned under its declared
     /// `verdict` format; absent when none was declared or the output was
     /// rejected.
@@ -1316,8 +1322,10 @@ pub struct Verdict {
     pub outcome: VerificationVerdict,
     /// Why it holds.
     pub reason: String,
-    /// Original-evidence locations supporting it; a pass without a valid
-    /// citation becomes inconclusive.
+    /// Original-evidence references supporting it, possibly none. Each is
+    /// validated on its own: a reference the check cannot reach or locate
+    /// is rejected without changing the judgment, unless the check sets
+    /// `citations_required` and no reference is accepted.
     pub citations: Vec<Citation>,
     /// Custom data the check's declared format requires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1509,6 +1517,7 @@ impl RequirementResult {
             reason: self.reason,
             actual: self.actual,
             citations: self.citations,
+            rejected_citations: self.rejected_citations,
             data,
             detail: self.detail,
         })
@@ -1520,10 +1529,15 @@ impl RequirementResult {
 /// Verdict type, and every compiled Prompt and decoded inline Agent check
 /// resolves it.
 ///
+/// A citation's `locator` is required but nullable, the form strict
+/// structured-output providers accept for an optional member; `null`
+/// decodes as the absent whole-source locator.
+///
 /// # Panics
 ///
 /// Panics on first use if the generated schema is not an object declaring
-/// `properties`, an invariant of the derived schema.
+/// `properties` and a `Citation` definition, invariants of the derived
+/// schema.
 static PLAIN_VERDICT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     let Ok(mut generated) = serde_json::to_value(crate::schema::schema_for::<Verdict>()) else {
         unreachable!("a generated root schema serializes to a JSON object");
@@ -1540,6 +1554,13 @@ static PLAIN_VERDICT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
         .and_then(Value::as_object_mut)
         .expect("the generated Verdict schema declares properties")
         .remove("data");
+    schema
+        .get_mut("$defs")
+        .and_then(|defs| defs.get_mut("Citation"))
+        .and_then(|citation| citation.get_mut("required"))
+        .and_then(Value::as_array_mut)
+        .expect("the generated Citation definition requires its slot")
+        .push(Value::from("locator"));
     schema
 });
 
@@ -1638,6 +1659,20 @@ impl Verdict {
         }
     }
 
+    /// Spells each canonical whole-source citation of a raw Verdict
+    /// `response`, one omitting `locator`, as the `"locator": null` the
+    /// generated schema requires, so a code check may return either form.
+    /// Anything that is not a citation object is left for validation to
+    /// judge.
+    pub fn spell_whole_source(response: &mut Value) {
+        let Some(citations) = response.get_mut("citations").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for citation in citations.iter_mut().filter_map(Value::as_object_mut) {
+            citation.entry("locator").or_insert(Value::Null);
+        }
+    }
+
     /// Refuses custom `data` beyond the fixed size and depth bounds.
     ///
     /// Size is the compact UTF-8 JSON encoding of `data` alone, with only
@@ -1731,15 +1766,33 @@ pub(crate) fn portable(schema: &mut Value) {
     }
 }
 
-/// A location in an original input slot, never in scratch space.
+/// A reference to an original input slot, never to scratch space: the whole
+/// source, or one precise location in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Citation {
     /// The original input slot.
     pub slot: SlotName,
-    /// Where in that slot.
-    pub locator: Locator,
+    /// Where in that slot; absent, or `null` in a model answer, cites the
+    /// whole source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
+}
+
+/// A supplied citation the engine did not accept as evidence, with why.
+///
+/// Host-derived requirement-result metadata: a model never authors it, and
+/// it is never evidence for the judgment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RejectedCitation {
+    /// The citation exactly as supplied.
+    pub citation: Citation,
+    /// Why it was rejected, such as a source the check does not reach or a
+    /// location its evidence lacks.
+    pub reason: String,
 }
 
 /// A typed location, serialized as a one-key object such as `{"page": 7}`.
@@ -2378,7 +2431,7 @@ mod tests {
                     "type": "object",
                     "properties": {
                         "slot": {"$ref": "#/$defs/SlotName"},
-                        "locator": {"$ref": "#/$defs/Locator"}
+                        "locator": {"anyOf": [{"$ref": "#/$defs/Locator"}, {"type": "null"}]}
                     },
                     "additionalProperties": false,
                     "required": ["slot", "locator"]
@@ -2411,6 +2464,7 @@ mod tests {
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
         let verdict = |outcome: Value, locator: Value| json!({"outcome": outcome, "reason": "r", "citations": [{"slot": "order", "locator": locator}]});
         for locator in [
+            Value::Null,
             json!({"page": 1}),
             json!({"slide": 2}),
             json!({"lines": {"start": 1, "end": 3}}),
@@ -2510,6 +2564,54 @@ mod tests {
         for wrong in ["inputs.order", "other", ""] {
             assert!(!slot.is_valid(&json!(wrong)), "{wrong}");
         }
+    }
+
+    /// A whole-source citation decodes from an omitted or `null` locator,
+    /// serializes without one, and a code check's omitted form is spelled as
+    /// the `null` the generated schema admits.
+    ///
+    /// # Panics
+    /// Panics when either form fails to decode as the whole source or the
+    /// spelled response is refused.
+    #[test]
+    fn whole_source_citation_omits_its_locator() {
+        let whole = Citation {
+            slot: SlotName::new("answer").expect("slot"),
+            locator: None,
+        };
+        for form in [
+            json!({"slot": "answer"}),
+            json!({"slot": "answer", "locator": null}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Citation>(form).expect("decodes"),
+                whole
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&whole).expect("encodes"),
+            json!({"slot": "answer"})
+        );
+        let schema = Value::Object(
+            Verdict::response_format(&NamedResponseFormat::Name(VERDICT_FORMAT.to_owned()))
+                .expect("resolves"),
+        );
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let mut response =
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "answer"}, 3]});
+        assert!(!validator.is_valid(&response));
+        Verdict::spell_whole_source(&mut response);
+        assert_eq!(
+            response["citations"][0],
+            json!({"slot": "answer", "locator": null})
+        );
+        assert_eq!(
+            response["citations"][1],
+            json!(3),
+            "a non-citation is left to validation"
+        );
+        response["citations"].as_array_mut().expect("list").pop();
+        assert!(validator.is_valid(&response), "{response}");
     }
 
     /// A delayed idempotency conflict is reported with the existing stable

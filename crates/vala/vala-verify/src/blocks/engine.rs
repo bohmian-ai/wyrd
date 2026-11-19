@@ -46,9 +46,9 @@ use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::ApprovalReceipt;
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, ExecutedOutcome, ExecutedRequirement, InputDeclaration,
-    InvocationSettlement, Locator, Producer, ProducerInvocation, RequirementDetail,
-    RequirementDetails, RequirementOutcome, RequirementResult, Speculation, StepResult, StepStatus,
-    ToolCallRecord,
+    InvocationSettlement, Locator, Producer, ProducerInvocation, RejectedCitation,
+    RequirementDetail, RequirementDetails, RequirementOutcome, RequirementResult, Speculation,
+    StepResult, StepStatus, ToolCallRecord,
 };
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, ExecutionState};
 use wyrd_spec::verification::{ComparisonOperator, ContextCapture};
@@ -75,6 +75,9 @@ use wyrd_spec::vala::trace::SpanRecord;
 
 /// Requirement reason of an `each` assertion whose selector matched nothing.
 const EMPTY_SELECTION: &str = "empty_selection";
+
+/// Requirement reason when a check requiring citations has none accepted.
+const UNCITED: &str = "invalid citation: the check requires a citation and no accepted citation supports the judgment";
 
 /// Step or requirement reason when the run's `max_agent_invocations` budget
 /// is spent.
@@ -1977,53 +1980,70 @@ impl VerificationEngine {
         }
     }
 
-    /// Validate every citation an Agent or code check supplied: its slot is
-    /// an original source the check reaches; a citation of the
-    /// [`PULL_REQUEST_SOURCE`] slot is a JSON pointer naming a location in
-    /// this execution's retained `pull_request` extraction; any other names a
-    /// location in its pinned evidence, through the host's reader when one
-    /// is installed. Nothing is dropped and the verdict is never changed.
+    /// Classify every citation an Agent or code check supplied, returning
+    /// the accepted ones in order and each rejected one with its reason.
+    ///
+    /// A citation is accepted when its slot is an original source the check
+    /// reaches and its locator, when it has one, names a location there: a
+    /// citation of the [`PULL_REQUEST_SOURCE`] slot is located only by a JSON
+    /// pointer into this execution's retained `pull_request` extraction, and
+    /// any other through the host's reader when one is installed. A
+    /// whole-source citation is never located. Each citation is classified
+    /// on its own, so one rejection never hides another accepted reference,
+    /// and the verdict is never changed.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] naming the first invalid citation,
-    /// and the reader's failure to validate the rest.
-    async fn validate(
+    /// Returns the reader's [`BlockError::Retryable`] or
+    /// [`BlockError::Busy`] when cited evidence cannot be read now, never a
+    /// rejection.
+    async fn classify(
         &self,
-        citations: &[Citation],
+        citations: Vec<Citation>,
         sources: &BTreeSet<SlotName>,
         pull_request: Option<&Value>,
-    ) -> Result<(), BlockError> {
-        let invalid = |detail: String| BlockError::Terminal {
-            reason: format!("invalid citation: {detail}"),
-        };
-        let mut pinned = Vec::with_capacity(citations.len());
-        for citation in citations {
-            if !sources.contains(&citation.slot) {
-                return Err(invalid(format!(
+    ) -> Result<(Vec<Citation>, Vec<RejectedCitation>), BlockError> {
+        let mut reasons = Vec::with_capacity(citations.len());
+        let mut pinned = Vec::new();
+        for (at, citation) in citations.iter().enumerate() {
+            let reason = if !sources.contains(&citation.slot) {
+                Some(format!(
                     "slot {} is not evidence this check reaches",
                     citation.slot
-                )));
-            }
-            match pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE) {
-                Some(extraction) => {
-                    let Locator::JsonPointer(pointer) = &citation.locator else {
-                        return Err(invalid(format!(
-                            "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
-                        )));
-                    };
-                    if extraction.pointer(pointer).is_none() {
-                        return Err(invalid(format!(
-                            "slot {PULL_REQUEST_SOURCE} has no location {pointer}"
-                        )));
-                    }
+                ))
+            } else if let Some(extraction) =
+                pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE)
+            {
+                match &citation.locator {
+                    None => None,
+                    Some(Locator::JsonPointer(pointer)) => extraction
+                        .pointer(pointer)
+                        .is_none()
+                        .then(|| format!("slot {PULL_REQUEST_SOURCE} has no location {pointer}")),
+                    Some(_) => Some(format!(
+                        "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
+                    )),
                 }
-                None => pinned.push(citation),
+            } else {
+                pinned.push(at);
+                None
+            };
+            reasons.push(reason);
+        }
+        if let Some(reader) = self.evidence.as_ref().filter(|_| !pinned.is_empty()) {
+            let asked: Vec<&Citation> = pinned.iter().map(|&at| &citations[at]).collect();
+            for (at, reason) in pinned.iter().zip(reader.validate(&asked).await?) {
+                reasons[*at] = reason;
             }
         }
-        match &self.evidence {
-            Some(reader) if !pinned.is_empty() => reader.validate(&pinned).await,
-            _ => Ok(()),
+        let mut accepted = Vec::with_capacity(citations.len());
+        let mut rejected = Vec::new();
+        for (citation, reason) in citations.into_iter().zip(reasons) {
+            match reason {
+                None => accepted.push(citation),
+                Some(reason) => rejected.push(RejectedCitation { citation, reason }),
+            }
         }
+        Ok((accepted, rejected))
     }
 
     /// Run the attempt `producer` of one requirement's check over its
@@ -2124,16 +2144,36 @@ impl VerificationEngine {
                     iteration_index: producer.iteration_index,
                     tool_calls: tool_calls.handle(),
                 };
+                let required =
+                    matches!(&requirement.check, Check::Agent(agent) if agent.citations_required);
                 let result = match self.checks.execute(call).await {
-                    Ok(output) => self
-                        .validate(&output.verdict.citations, &sources, pull_request.as_deref())
-                        .await
-                        .map(|()| output),
+                    Ok(mut output) => {
+                        let supplied = std::mem::take(&mut output.verdict.citations);
+                        self.classify(supplied, &sources, pull_request.as_deref())
+                            .await
+                            .map(|(accepted, rejected)| {
+                                output.verdict.citations = accepted;
+                                (output, rejected)
+                            })
+                    }
                     Err(error) => Err(error),
                 };
                 tool_calls.settle().await;
                 let (judged, ok) = match result {
-                    Ok(output) => (Judged::checked(output, capture), true),
+                    Ok((output, rejected)) if required && output.verdict.citations.is_empty() => (
+                        Ok(Judged {
+                            rejected_citations: rejected,
+                            ..Judged::inconclusive(UNCITED.to_owned())
+                        }),
+                        false,
+                    ),
+                    Ok((output, rejected)) => (
+                        Judged::checked(output, capture).map(|judged| Judged {
+                            rejected_citations: rejected,
+                            ..judged
+                        }),
+                        true,
+                    ),
                     Err(BlockError::Busy { reason }) => {
                         timer.finish(false);
                         self.forget(producer, tool_calls.spent()).await?;
@@ -2884,6 +2924,8 @@ struct Judged {
     actual: Option<Value>,
     /// Citations of reachable original evidence.
     citations: Vec<Citation>,
+    /// Supplied citations that were not accepted, each with why.
+    rejected_citations: Vec<RejectedCitation>,
     /// Custom data an accepted Verdict carried.
     data: Option<Map<String, Value>>,
     /// Check-specific detail.
@@ -2918,6 +2960,7 @@ impl Judged {
                 reason: self.reason,
                 actual: self.actual,
                 citations: self.citations,
+                rejected_citations: self.rejected_citations,
                 data: self.data,
                 detail: self.detail,
             },
@@ -2944,6 +2987,7 @@ impl Judged {
             reason,
             actual: None,
             citations: Vec::new(),
+            rejected_citations: Vec::new(),
             data: None,
             detail: None,
             provenance: None,
@@ -2996,6 +3040,7 @@ impl Judged {
             reason: output.verdict.reason,
             actual: capture_actual(output.actual.map(Cow::Owned), capture)?,
             citations: output.verdict.citations,
+            rejected_citations: Vec::new(),
             data: output.verdict.data,
             detail: output.detail,
             provenance: output.provenance,

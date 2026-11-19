@@ -703,6 +703,13 @@ where
                 let transform = check.verdict_transform.as_ref();
                 if let Some(policy) = transform {
                     policy.validate(&format!("{path}.verdict_transform"))?;
+                    if check.citations_required {
+                        return Err(invalid(
+                            "citations_required",
+                            &format!("{path}.citations_required"),
+                            "a verdict_transform judges a fixed decision answer, which carries no citations; remove citations_required or the transform",
+                        ));
+                    }
                 }
                 self.validate_agent(&check.call, transform, position, &path)
             }

@@ -44,26 +44,36 @@ pub struct AgentCheck<F: PromptForm = Compiled> {
     /// Verdict; omitted, the Prompt must produce the Verdict itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict_transform: Option<VerdictTransform>,
+    /// Whether a returned judgment needs at least one accepted citation;
+    /// omitted, citations are optional supporting references. A judgment of
+    /// any outcome with none accepted is inconclusive when set. A
+    /// `verdict_transform` supplies no citations, so it refuses `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub citations_required: bool,
 }
 
 impl<F: PromptForm> From<AgentCall<F>> for AgentCheck<F> {
-    /// A direct-Verdict check of `call`, with no transform.
+    /// A direct-Verdict check of `call`, with no transform and optional
+    /// citations.
     fn from(call: AgentCall<F>) -> Self {
         Self {
             call,
             verdict_transform: None,
+            citations_required: false,
         }
     }
 }
 
 impl<'de, F: PromptForm> Deserialize<'de> for AgentCheck<F> {
-    /// Takes `verdict_transform` out, then decodes the rest as an
-    /// [`AgentCall`], as [`super::CodeCheck`] decodes its call. A `null`
-    /// policy is the omitted one, as the optional schema allows.
+    /// Takes `verdict_transform` and `citations_required` out, then decodes
+    /// the rest as an [`AgentCall`], as [`super::CodeCheck`] decodes its
+    /// call. A `null` policy is the omitted one, as the optional schema
+    /// allows.
     ///
     /// # Errors
     /// Returns the deserializer's error for a non-object, a malformed
-    /// `verdict_transform`, or anything the Agent call refuses.
+    /// `verdict_transform` or `citations_required`, or anything the Agent
+    /// call refuses.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut object = Map::<String, Value>::deserialize(deserializer)?;
         let verdict_transform = object
@@ -72,11 +82,18 @@ impl<'de, F: PromptForm> Deserialize<'de> for AgentCheck<F> {
             .map(serde_json::from_value)
             .transpose()
             .map_err(serde::de::Error::custom)?;
+        let citations_required = object
+            .remove("citations_required")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or(false);
         let call =
             AgentCall::<F>::deserialize(Value::Object(object)).map_err(serde::de::Error::custom)?;
         Ok(Self {
             call,
             verdict_transform,
+            citations_required,
         })
     }
 }

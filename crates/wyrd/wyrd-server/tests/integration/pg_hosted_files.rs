@@ -338,7 +338,7 @@ async fn citations_must_locate_pinned_evidence() {
         .expect("the slots are admitted");
     let cite = |slot: &str, locator: Locator| Citation {
         slot: SlotName::new(slot).expect("slot"),
-        locator,
+        locator: Some(locator),
     };
     let valid = [
         cite("deck", Locator::Page(1)),
@@ -356,6 +356,10 @@ async fn citations_must_locate_pinned_evidence() {
         cite("facts", Locator::JsonPointer("/rows/0/days".to_owned())),
         cite("facts", Locator::JsonPointer("/rows/0".to_owned())),
         cite("memo", Locator::JsonPointer("/blocks/0/text".to_owned())),
+        Citation {
+            slot: SlotName::new("memo").expect("slot"),
+            locator: None,
+        },
     ];
     let invalid = [
         cite("deck", Locator::Page(2)),
@@ -366,19 +370,28 @@ async fn citations_must_locate_pinned_evidence() {
         cite("facts", Locator::JsonPointer("/ro".to_owned())),
         cite("memo", Locator::JsonPointer("/format".to_owned())),
         cite("ghost", Locator::Page(1)),
+        Citation {
+            slot: SlotName::new("ghost").expect("slot"),
+            locator: None,
+        },
     ];
-    evidence
-        .validate(&valid.iter().collect::<Vec<_>>())
+    let reasons = evidence
+        .validate(&valid.iter().chain(&invalid).collect::<Vec<_>>())
         .await
-        .expect("every valid citation names a pinned location");
-    for citation in &invalid {
-        match evidence.validate(&[&valid[0], citation]).await {
-            Err(BlockError::Terminal { reason }) => assert!(
-                reason.starts_with(&format!("invalid citation: slot {}", citation.slot)),
-                "{citation:?}: {reason}"
-            ),
-            other => panic!("{citation:?} was not refused: {other:?}"),
-        }
+        .expect("every citation is classified");
+    let (accepted, rejected) = reasons.split_at(valid.len());
+    assert!(
+        accepted.iter().all(Option::is_none),
+        "every valid citation names a pinned location: {accepted:?}"
+    );
+    for (citation, reason) in invalid.iter().zip(rejected) {
+        let reason = reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{citation:?} was accepted"));
+        assert!(
+            reason.starts_with(&format!("slot {}", citation.slot)),
+            "{citation:?}: {reason}"
+        );
     }
     uploads
         .server

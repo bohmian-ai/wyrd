@@ -135,6 +135,7 @@ fn drift_outcome(report: Option<DriftReport>) -> Result<ExecutedOutcome, ServerJ
                 reason: "scored by the journey".to_owned(),
                 actual: None,
                 citations: Vec::new(),
+                rejected_citations: Vec::new(),
                 data: None,
                 detail: report.map(RequirementDetail::Drift),
             },

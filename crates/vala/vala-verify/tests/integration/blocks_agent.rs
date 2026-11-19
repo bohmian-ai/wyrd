@@ -539,22 +539,20 @@ impl EvidenceReader for PinnedDeck {
         })
     }
 
-    /// Accept `deck` page citations within its five pages.
+    /// Accept `deck` citations of the whole deck or a page within its five
+    /// pages, and reject any other.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] for any other citation.
-    async fn validate(&self, citations: &[&Citation]) -> Result<(), BlockError> {
-        match citations.iter().find(|citation| {
-            citation.slot.as_str() != "deck" || !matches!(citation.locator, Locator::Page(1..=5))
-        }) {
-            Some(citation) => Err(BlockError::Terminal {
-                reason: format!(
-                    "invalid citation: slot {} has no such location",
-                    citation.slot
-                ),
-            }),
-            None => Ok(()),
-        }
+    /// Never fails.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(citations
+            .iter()
+            .map(|citation| {
+                (citation.slot.as_str() != "deck"
+                    || !matches!(citation.locator, None | Some(Locator::Page(1..=5))))
+                .then(|| format!("slot {} has no such location", citation.slot))
+            })
+            .collect())
     }
 }
 
@@ -574,10 +572,11 @@ fn from_deck(value: Value) -> BTreeMap<String, CallInput> {
 
 /// The Agent executor returns its check's Verdict as the Agent authored it,
 /// citations unfiltered. Through the engine every valid verdict keeps its
-/// outcome, an uncited pass included, while a citation the check cannot
-/// reach, which its narrowed format already refuses at the provider, or one
-/// with no location in its pinned evidence, is an explicit inconclusive error
-/// rather than a dropped citation.
+/// outcome, an uncited pass included. A citation the check cannot reach is
+/// already refused at the provider by its narrowed format; one with no
+/// location in its pinned evidence is rejected with its reason, never dropped
+/// or accepted, while the optional-citation judgment is kept. A whole-source
+/// citation, `null` in the model's answer, is accepted without a locator.
 ///
 /// # Panics
 /// Panics when a verdict is rewritten, a citation dropped, or an invalid
@@ -606,30 +605,67 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
     );
 
     let page = |page: u32| json!([{"slot": "deck", "locator": {"page": page}}]);
+    let whole = json!([{"slot": "deck", "locator": null}]);
+    let none = json!([]);
     let cases = [
-        ("passed", json!([]), RequirementOutcome::Passed, "judged"),
-        ("passed", page(3), RequirementOutcome::Passed, "judged"),
-        ("failed", json!([]), RequirementOutcome::Failed, "judged"),
+        (
+            "passed",
+            json!([]),
+            RequirementOutcome::Passed,
+            "judged",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "passed",
+            page(3),
+            RequirementOutcome::Passed,
+            "judged",
+            page(3),
+            none.clone(),
+        ),
+        (
+            "passed",
+            whole,
+            RequirementOutcome::Passed,
+            "judged",
+            json!([{"slot": "deck"}]),
+            none.clone(),
+        ),
+        (
+            "failed",
+            json!([]),
+            RequirementOutcome::Failed,
+            "judged",
+            none.clone(),
+            none.clone(),
+        ),
         (
             "inconclusive",
             json!([]),
             RequirementOutcome::Inconclusive,
             "judged",
+            none.clone(),
+            none.clone(),
         ),
         (
             "passed",
             unreachable,
             RequirementOutcome::Inconclusive,
             "provider failure SKALD_PROVIDERS_400_BAD_REQUEST",
+            none.clone(),
+            none.clone(),
         ),
         (
             "passed",
             page(9),
-            RequirementOutcome::Inconclusive,
-            "invalid citation: slot deck has no such location",
+            RequirementOutcome::Passed,
+            "judged",
+            none.clone(),
+            json!([{"citation": page(9)[0], "reason": "slot deck has no such location"}]),
         ),
     ];
-    for (outcome, citations, expected, reason) in cases {
+    for (outcome, citations, expected, reason, accepted, rejected) in cases {
         let spec: wyrd_spec::card::verifier::VerifierSpec = serde_json::from_value(json!({
             "inputs": {"deck": {"type": "json"}, "policy": {"type": "json"}},
             "requirements": [{"id": "grounded", "statement": "Grounded", "check": {
@@ -664,12 +700,16 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
         let result = &executed.requirements[0].result;
         assert_eq!(result.outcome, expected, "{outcome} {citations}");
         assert_eq!(result.reason, reason, "{outcome} {citations}");
-        if expected == RequirementOutcome::Passed {
-            assert_eq!(
-                serde_json::to_value(&result.citations).expect("citations"),
-                citations
-            );
-        }
+        assert_eq!(
+            serde_json::to_value(&result.citations).expect("citations"),
+            accepted,
+            "{outcome} {citations}"
+        );
+        assert_eq!(
+            serde_json::to_value(&result.rejected_citations).expect("rejected"),
+            rejected,
+            "{outcome} {citations}"
+        );
     }
 }
 
@@ -3381,8 +3421,8 @@ impl EvidenceReader for HeldMedia {
     ///
     /// # Errors
     /// Never fails.
-    async fn validate(&self, _citations: &[&Citation]) -> Result<(), BlockError> {
-        Ok(())
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(vec![None; citations.len()])
     }
 }
 
@@ -3594,8 +3634,8 @@ impl EvidenceReader for ChargedMedia {
     ///
     /// # Errors
     /// Never fails.
-    async fn validate(&self, _citations: &[&Citation]) -> Result<(), BlockError> {
-        Ok(())
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(vec![None; citations.len()])
     }
 }
 

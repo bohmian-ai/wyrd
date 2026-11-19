@@ -348,7 +348,7 @@ fn review(text: &str, refund: u32, trace: Option<&str>) -> Inputs {
 fn answer_text() -> [Citation; 1] {
     [Citation {
         slot: "answer".parse().expect("slot name"),
-        locator: Locator::JsonPointer("/text".to_owned()),
+        locator: Some(Locator::JsonPointer("/text".to_owned())),
     }]
 }
 
@@ -1776,7 +1776,7 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
     let code = reduce(&desk, "CODE").await;
     let cited = [Citation {
         slot: "notes".parse().expect("slot name"),
-        locator: Locator::JsonPointer(format!("/{OVER}")),
+        locator: Some(Locator::JsonPointer(format!("/{OVER}"))),
     }];
     let hits = json!({"hits": [OVER]});
 
@@ -2912,7 +2912,7 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
             "{citation:?}"
         );
         assert!(
-            matches!(citation.locator, Locator::Lines { .. }),
+            matches!(citation.locator, Some(Locator::Lines { .. })),
             "{citation:?}"
         );
     }

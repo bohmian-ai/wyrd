@@ -2471,6 +2471,7 @@ mod tests {
                     reason: "x".repeat(reason_bytes),
                     actual: None,
                     citations: Vec::new(),
+                    rejected_citations: Vec::new(),
                     data: None,
                     detail: Some(RequirementDetail::Drift(DriftReport {
                         method: DriftMethod::Psi,
@@ -2828,6 +2829,7 @@ mod tests {
                 reason: "r".repeat(value),
                 actual: Some(serde_json::Value::String("a".repeat(value))),
                 citations: Vec::new(),
+                rejected_citations: Vec::new(),
                 data: Some(serde_json::Map::from_iter([(
                     "d".to_owned(),
                     serde_json::Value::String("d".repeat(value)),

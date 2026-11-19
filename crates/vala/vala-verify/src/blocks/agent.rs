@@ -114,15 +114,17 @@ pub trait EvidenceReader: Send + Sync {
         evidence: &InputDeclaration,
     ) -> Result<(MediaRef, Box<dyn Any + Send + Sync>), BlockError>;
 
-    /// Check that each of `citations`, whose slots the engine has already
-    /// found reachable, names a location in that slot's pinned original
-    /// evidence.
+    /// Classify each of `citations`, whose slots the engine has already
+    /// found reachable, against its slot's pinned original evidence: the
+    /// rejection reason of each, in order, `None` for one that names a
+    /// pinned slot and, when it has a locator, a location in it. A
+    /// whole-source citation, one without a locator, is never located.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] naming the first citation of a slot
-    /// that is not pinned, cannot ever be read, or has no such location, and
-    /// [`BlockError::Retryable`] when evidence cannot be read now.
-    async fn validate(&self, citations: &[&Citation]) -> Result<(), BlockError>;
+    /// Returns [`BlockError::Retryable`] or [`BlockError::Busy`] when cited
+    /// evidence cannot be read now; a known-invalid citation is a rejection
+    /// reason, never an error.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError>;
 
     /// The inventory paths of exact Artifact `card` that `path` selects:
     /// that file, every file beneath that directory on `/` boundaries, or

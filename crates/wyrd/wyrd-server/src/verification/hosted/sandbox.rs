@@ -54,7 +54,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::verifier::{Action, Check, CodeCall, CodeSource};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::verification::execution::CallProvenance;
+use wyrd_spec::verification::execution::{CallProvenance, Verdict};
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
@@ -1302,8 +1302,9 @@ impl ActionExecutor for CodeExecutor {
 
 #[async_trait]
 impl CheckExecutor for CodeExecutor {
-    /// Run a `code` check and return its Verdict as the code returned it;
-    /// the engine validates its citations.
+    /// Run a `code` check and return its Verdict as the code returned it,
+    /// a citation omitting its locator citing the whole source; the engine
+    /// validates its citations.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a non-code check or a result
@@ -1318,7 +1319,8 @@ impl CheckExecutor for CodeExecutor {
         let schema = code
             .response_schema()
             .map_err(|error| terminal(format!("the code check format is invalid: {error}")))?;
-        let (value, provenance) = self.run(&code.call, &call.inputs, call.deadline).await?;
+        let (mut value, provenance) = self.run(&code.call, &call.inputs, call.deadline).await?;
+        Verdict::spell_whole_source(&mut value);
         let schema = SharedSchema::new(Value::Object(schema));
         let verdict = verdict_from(&PreparedSchemas::default(), &schema, value)?;
         Ok(CheckOutput {

@@ -523,7 +523,7 @@ async fn judged_answer_passes_the_agent_check() {
         requirement.citations,
         [Citation {
             slot: "answer".parse().expect("slot name"),
-            locator: Locator::JsonPointer(String::new()),
+            locator: Some(Locator::JsonPointer(String::new())),
         }]
     );
     let details = assistant.deployment.details(result.execution_id).await;

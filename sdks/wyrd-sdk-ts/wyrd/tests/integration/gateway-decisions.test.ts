@@ -361,7 +361,12 @@ test("google refusals and malformed answers are check errors", async ({ provider
   );
   const safeties = await WyrdState.declare(safetyDesk());
   for (const [state, agent, context, reason] of [
-    [refunds, "refund-judge", "SAFETY: hi", "SKALD_PROVIDERS_400_BAD_REQUEST"],
+    [
+      refunds,
+      "refund-judge",
+      "SAFETY: hi",
+      "SKALD_PROVIDERS_400_BAD_REQUEST: Wyrd gateway answered HTTP 400: blocked for key",
+    ],
     [safeties, "safety-judge", { answer: "NOUL-RANGE: hi" }, "has a probability outside 0.01..0.99"],
   ] as const) {
     const before = provider.received.length;

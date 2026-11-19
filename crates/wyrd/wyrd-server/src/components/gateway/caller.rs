@@ -217,8 +217,13 @@ impl WyrdGatewayCaller for ServerWyrdGatewayCaller {
         let response = outcome
             .map_err(|failure| ProviderError::RemoteProblem(Box::new(problem(&failure.error))))?;
         if response.status != StatusCode::OK.as_u16() {
+            let body = match &response.body {
+                ResponseBody::Json(raw) => Some(raw.get()),
+                _ => None,
+            };
             return Err(ProviderError::RemoteProblem(Box::new(provider_refusal(
                 response.status,
+                body,
             ))));
         }
         match response.body {
@@ -410,19 +415,29 @@ fn problem(error: &WyrdError) -> RemoteProblem {
     }
 }
 
-/// Normalize a provider's non-success answer by its `status` alone.
+/// Most bytes of a provider's own refusal message a [`RemoteProblem`] keeps.
+const PROVIDER_MESSAGE_BYTES: usize = 512;
+
+/// Normalize a provider's non-success answer, relayed by the gateway as
+/// `body` with its credential already removed.
 ///
-/// The relayed body is upstream text, so none of it is kept: the code is the
-/// provider category the status maps to, with a fixed message and the
-/// provider-call remediation.
-fn provider_refusal(status: u16) -> RemoteProblem {
+/// The code is the provider category `status` maps to, with the
+/// provider-call remediation. The message names the status and, when the
+/// body is JSON with a string `error.message` (the error envelope of OpenAI,
+/// Anthropic, and Google), at most [`PROVIDER_MESSAGE_BYTES`] of that text,
+/// since it often says how to fix the request; nothing else of the body is
+/// kept.
+fn provider_refusal(status: u16, body: Option<&str>) -> RemoteProblem {
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     RemoteProblem {
         code: ProviderError::from_status(PROVIDER, status_code, "", None)
             .code()
             .to_owned(),
         status,
-        message: format!("Wyrd gateway answered HTTP {status}"),
+        message: match provider_message(body) {
+            Some(text) => format!("Wyrd gateway answered HTTP {status}: {text}"),
+            None => format!("Wyrd gateway answered HTTP {status}"),
+        },
         field: None,
         remediation: WyrdError::AgentProviderCall {
             message: String::new(),
@@ -430,5 +445,54 @@ fn provider_refusal(status: u16) -> RemoteProblem {
         }
         .remediation()
         .to_owned(),
+    }
+}
+
+/// At most [`PROVIDER_MESSAGE_BYTES`] of the `error.message` string in a JSON
+/// refusal `body`, cut at a character boundary, or `None` when there is none.
+fn provider_message(body: Option<&str>) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body?).ok()?;
+    let text = value.pointer("/error/message")?.as_str()?;
+    Some(text[..text.floor_char_boundary(PROVIDER_MESSAGE_BYTES)].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_provider_refusal_carries_the_provider_message() {
+        let body = r#"{"error": {"message": "Function tools with reasoning_effort are not supported.", "type": "invalid_request_error"}}"#;
+
+        let refused = provider_refusal(400, Some(body));
+
+        assert_eq!(refused.code, "SKALD_PROVIDERS_400_BAD_REQUEST");
+        assert_eq!(
+            refused.message,
+            "Wyrd gateway answered HTTP 400: Function tools with reasoning_effort are not supported."
+        );
+    }
+
+    #[test]
+    fn a_provider_refusal_without_a_message_names_only_its_status() {
+        for body in [None, Some("not json"), Some(r#"{"error": "busy"}"#)] {
+            assert_eq!(
+                provider_refusal(503, body).message,
+                "Wyrd gateway answered HTTP 503"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_provider_message_is_cut_at_a_character_boundary() {
+        let body = serde_json::json!({"error": {"message": "é".repeat(PROVIDER_MESSAGE_BYTES)}});
+
+        let refused = provider_refusal(400, Some(&body.to_string()));
+
+        let message = refused
+            .message
+            .strip_prefix("Wyrd gateway answered HTTP 400: ")
+            .expect("the status prefix");
+        assert_eq!(message, "é".repeat(PROVIDER_MESSAGE_BYTES / 2));
     }
 }

@@ -19,6 +19,13 @@ from wyrd.verify import (
 
 from .conftest import model
 
+POLICY = (
+    b"# Returns\n"
+    b"Returned items are refunded within 30 days of approval.\n"
+    b"Items can be sent back within 30 days of delivery.\n"
+)
+"""A return policy whose third line, not its look-alike second, supports the OpenAI claim."""
+
 
 @pytest.mark.smoke
 def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
@@ -26,9 +33,19 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
     instruction = "Judge this requirement: ${claim}\nReport: ${answer}"
     text_inputs = {"claim": "requirement.statement", "answer": "inputs.answer"}
 
+    # The OpenAI judge searches a mounted policy and cites the passage that settles its claim.
     openai = Agent(
         "openai-judge",
-        prompt=Prompt.openai_chat(model("openai"), messages=instruction, response_format="verdict"),
+        prompt=Prompt.openai_responses(
+            model("openai"),
+            messages=(
+                "Judge this requirement: ${claim}\n"
+                "Search or read /inputs/policy.md with view evidence, then cite the "
+                "reference of the one passage that settles it."
+            ),
+            response_format="verdict",
+        ),
+        tool_names=["fs.search", "fs.read"],
         execution_route=ExecutionRoute.wyrd_gateway(deployment="openai"),
     )
     anthropic = Agent(
@@ -93,9 +110,21 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
 
     verifier = Verifier(
         "provider-verdicts",
-        inputs={"answer": str, "scene": InputSlot.media(["jpeg"])},
+        inputs={
+            "answer": str,
+            "scene": InputSlot.media(["jpeg"]),
+            "policy": InputSlot.media(["markdown"]),
+        },
         requirements=[
-            Requirement("openai", statement, Check.agent(openai, inputs=text_inputs)),
+            Requirement(
+                "openai",
+                "Items can be returned within 30 days of delivery.",
+                Check.agent(
+                    openai,
+                    inputs={"claim": "requirement.statement"},
+                    workspace={"/inputs/policy.md": "inputs.policy"},
+                ),
+            ),
             Requirement("anthropic", statement, Check.agent(anthropic, inputs=text_inputs)),
             Requirement("gemini", statement, Check.agent(gemini, inputs=text_inputs)),
             Requirement(
@@ -133,6 +162,7 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
         "provider-verdicts",
         answer="ready",
         scene=File(Path(__file__).with_name("breakroom-counter.jpg"), format="jpeg"),
+        policy=File(POLICY, format="markdown"),
     )
 
     assert {item["id"]: item["outcome"] for item in result.requirements} == {
@@ -143,3 +173,8 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
         "gemini-decisions": "passed",
     }, result.requirements
     assert result.verdict == "passed", result.requirements
+    # Line 2 looks alike but is about refunds; line 3 says the claim in other words.
+    [openai_result] = [item for item in result.requirements if item["id"] == "openai"]
+    assert openai_result["citations"] == [
+        {"slot": "policy", "locator": {"lines": {"start": 3, "end": 3}}}
+    ], openai_result

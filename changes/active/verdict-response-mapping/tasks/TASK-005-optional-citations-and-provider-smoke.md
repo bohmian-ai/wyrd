@@ -433,6 +433,29 @@ do not manufacture historical TDD evidence for the already committed smoke.
    without secrets. Existing green behavior is verification-only, not a reason
    to manufacture RED or another credential-test matrix. Missing live access
    leaves that execution's proof incomplete; mock success cannot replace it.
+   - **Evidence-reading judge.** At the maintainer's direction, `openai-judge` in `tests/smoke/test_verification_providers.py` now does more than read a report:
+     - it is declared with `Prompt.openai_responses` and the tools `fs.search` and `fs.read`, with a 3-line return policy mounted at `/inputs/policy.md` from the `policy` slot;
+     - line 2 is a look-alike (refunds within 30 days of approval) and line 3 settles the claim (returns within 30 days of delivery);
+     - the test asserts the requirement's only citation is `{"slot": "policy", "locator": {"lines": {"start": 3, "end": 3}}}`.
+   - **Shared mock.** `tests/upstream.py` gives a Verdict request that offers `fs_search`, over Chat Completions or Responses, one evidence search and then a citation of the returned reference with the most words in common with the prompt. Other Verdict requests still get `VERDICT`.
+   - **Diagnosis: tools over Chat Completions.**
+     - *Symptom:* live, the judge was `inconclusive` with only `SKALD_PROVIDERS_400_BAD_REQUEST: Wyrd gateway answered HTTP 400`; the other four providers passed.
+     - *Evidence:* a temporary, uncommitted log of the gateway's `ProviderError` showed OpenAI's body: "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."
+     - *Cause:* `gpt-6-luna` refuses function tools on Chat Completions while reasoning is on, and no Wyrd tool schema or response schema was involved. The judge now uses the Responses API, which the `openai` deployment already declares.
+     - *Second cause:* the provider's message was lost because `provider_refusal` in `components/gateway/caller.rs` kept none of the relayed body.
+     - *Fix site:* `provider_refusal` now appends at most 512 bytes of the body's `error.message`, the envelope OpenAI, Anthropic and Google share, cut at a character boundary. The gateway has already removed the credential from that body (`adapter::refusal`). It is the only caller.
+   - **Unit tests (RED → GREEN).** `components::gateway::caller::tests`: `a_provider_refusal_carries_the_provider_message` and `a_long_provider_message_is_cut_at_a_character_boundary` failed on the bare status message, and `a_provider_refusal_without_a_message_names_only_its_status` covers a missing body, non-JSON and a non-string `error`. GREEN: `mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::gateway::caller::tests::/)'`, 3 passed.
+   - **Journeys.** The Google safety refusal now requires `SKALD_PROVIDERS_400_BAD_REQUEST: Wyrd gateway answered HTTP 400: blocked for key` in the reason, still without the key, on three surfaces. These passed on their first run with the fix built; their failure without it was not captured.
+     - Python: `test_gateway_decisions.py::test_google_refusals_and_malformed_answers_are_check_errors`, 3 passed.
+     - Rust: `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=gateway_decisions::decisions_refusals_and_malformed_answers_are_not_judgments)'`, 1 passed.
+     - TypeScript: `pnpm exec vitest run tests/integration/gateway-decisions.test.ts -t "google refusals"`, 1 passed.
+   - **Mock:** `mise run test:verification:smoke`, 1 passed.
+   - **Live:** `mise run test:gateway:smoke:live:pass -- -k test_five_providers_verify_one_service`, 1 passed in 8.5 s. Models: OpenAI `gpt-6-luna` (Responses, cites line 3), Anthropic `claude-haiku-5-5`, Gemini `gemini-3.8-flash`, Gemini Decisions `gemini-decision-1`, and Jev `jev-latest`.
+   - **Shared-mock consumers.** `test_verifier_building_blocks`, `test_hosted_agent_tools`, `test_verify_in_real_time`, `test_verifier_orchestration`, `test_support_desk`, `test_gateway_inference`, `test_gateway_decisions`, `test_gateway_jev` and `test_configured_context` gave 140 passed and 2 skipped.
+     - `test_local_development` gave 2 passed. Its two `test_installed_cli_bootstrap` cases need the production UI build that the `test:local-dev:journey` lane does first, and were not run.
+   - **Checks:** `mise run fmt`, `mise run lints`, `py:lints`, `py:typecheck`, `ts:lints` and `git diff --check` are clean.
+   - **TDD:** PASS for the refusal message. The test and mock changes are verification-only.
+   - Behavioral status: PASS.
 
 Scenarios 1–5 and their evidence remain unchanged. Resume scenario 6 from the
 existing unfinished implementation; do not restart the task. Record actual
@@ -457,28 +480,7 @@ command, model/settings and fixed trial scope before paid calls. Report negative
 or inconclusive findings as observed. Missing access leaves this required proof
 explicitly incomplete; deterministic mocks do not establish usefulness.
 
-**Plan, recorded before any paid call.**
-- **Labeled set.** `fixtures/evidence_quality/cases.json` holds 7 held-out cases, each a requirement, its workspace files, the expected outcome, and the file and line that settle it:
-  - paraphrase
-  - misleading overlap
-  - negation
-  - qualification
-  - irrelevant real passages
-  - evidence split across two files
-  - unsupported, where `passed` is wrong and `failed` and `inconclusive` are reported separately
-- **Arms.**
-  - *File workflow*, the baseline: the same judge and files on a build of `89d9638d4`, from before the change, with no `view` argument and canonical citations. The current build forces the reference form on every workspace judge that declares `fs.read` or `fs.search`, so the baseline cannot run here.
-  - *Evidence view*: the current `HEAD`, with the judge told it may search and read `view: evidence` and must cite returned references.
-- **Model and settings:** the live lane's OpenAI default `gpt-6-luna`, through the `openai` deployment. The run uses the Agent's default sampling, `max_iterations: 24`, and the same instruction in both arms apart from the citation form.
-- **Trials:** 3 per case per arm, 42 judgments in total, with no retries and no reruns of failures.
-- **Reported separately per arm:**
-  - evidence found and relevance: a citation names a `support` file and line;
-  - claim support or contradiction: a citation agrees with the expected outcome;
-  - final judgment against `expected`;
-  - tool calls, tokens and latency from the recorded execution;
-  - failures and inconclusive answers.
-- **Runner:** the existing live smoke lane, `mise run test:gateway:smoke:live:pass -- -k evidence_quality`, using one live-marked test over these cases. There is no new framework.
-- **Status:** not run. The paid calls, and the separate baseline build they need, wait for the maintainer's approval of this scope.
+**Evidence.** At the maintainer's direction on 2026-11-19, the separate experiment and its labeled set were dropped. The live evidence-reading `openai-judge` in scenario 9 takes their place: a real model searches the evidence view, passes over a look-alike line, and cites the reference that settles the claim. This covers one case and one model. It shows the tools work live, not retrieval quality in general.
 
 The existing smoke file contains one test. Focused mock command:
 `mise run test:verification:smoke`.

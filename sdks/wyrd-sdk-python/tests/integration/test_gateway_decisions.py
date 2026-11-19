@@ -496,7 +496,10 @@ def test_google_media_binds_as_a_native_image_block(
 @pytest.mark.parametrize(
     ("marker", "reason"),
     [
-        ("SAFETY", "SKALD_PROVIDERS_400_BAD_REQUEST"),
+        (
+            "SAFETY",
+            "SKALD_PROVIDERS_400_BAD_REQUEST: Wyrd gateway answered HTTP 400: blocked for key",
+        ),
         ("UNKNOWN-LABEL", "selected an option the question does not declare"),
         ("NOUL-RANGE", "has a probability outside 0.01..0.99"),
     ],

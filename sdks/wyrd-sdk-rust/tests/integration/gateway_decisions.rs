@@ -712,7 +712,7 @@ async fn decisions_refusals_and_malformed_answers_are_not_judgments() {
         (
             "SAFETY-REFUSAL",
             Value::Null,
-            "SKALD_PROVIDERS_400_BAD_REQUEST",
+            "SKALD_PROVIDERS_400_BAD_REQUEST: Wyrd gateway answered HTTP 400: blocked for key",
         ),
         (
             "UNKNOWN-LABEL",

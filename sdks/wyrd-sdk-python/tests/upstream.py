@@ -235,9 +235,11 @@ IMAGE = {
 class Upstream(BaseHTTPRequestHandler):
     """Mock built-in provider API recording each request into ``upstream``.
 
-    Each route answers its fixed greeting or Noul by default. A chat request
-    whose structured output names the ``Verdict`` schema gets ``VERDICT``, and
-    Jev or Gemini Decisions Choice questions are answered from ``PASSING_CHOICES``.
+    Each route answers its fixed greeting or Noul by default. A chat or
+    Responses request whose structured output names the ``Verdict`` schema
+    gets ``VERDICT``, unless it offers ``fs_search``: then it searches and
+    cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
+    questions are answered from ``PASSING_CHOICES``.
     """
 
     upstream: Receiver
@@ -251,11 +253,23 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/chat/completions" and _verdict(
             body.get("response_format", {}).get("json_schema", {}).get("schema")
         ):
-            message = {"role": "assistant", "content": json.dumps(VERDICT)}
-            choice = {**OPENAI_COMPLETION["choices"][0], "message": message}
+            message = _chat_evidence_turn(body) or {
+                "role": "assistant",
+                "content": json.dumps(VERDICT),
+            }
+            finish = "tool_calls" if message.get("tool_calls") else "stop"
+            choice = {
+                **OPENAI_COMPLETION["choices"][0],
+                "message": message,
+                "finish_reason": finish,
+            }
             self._send("application/json", json.dumps({**OPENAI_COMPLETION, "choices": [choice]}))
         elif self.path == "/v1/chat/completions":
             self._send("application/json", json.dumps(OPENAI_COMPLETION))
+        elif self.path == "/v1/responses" and _verdict(
+            body.get("text", {}).get("format", {}).get("schema")
+        ):
+            self._send("application/json", json.dumps(_responses_verdict_turn(body)))
         elif self.path == "/v1/embeddings" and body.get("encoding_format") == "base64":
             packed = base64.b64encode(struct.pack("<3f", *EMBEDDING_VECTOR)).decode()
             answer = {
@@ -318,6 +332,97 @@ class Upstream(BaseHTTPRequestHandler):
 def _verdict(schema: dict[str, Any] | None) -> bool:
     """Whether a structured-output ``schema`` is the ``Verdict`` schema."""
     return bool(schema) and schema.get("title") == "Verdict"
+
+
+def _evidence_step(tools: set[str], prompt: str, results: list[Any]) -> dict[str, Any] | None:
+    """An evidence judge's next step, or ``None`` when it was offered no ``fs_search`` tool.
+
+    Like a careful model, the judge first searches every non-empty workspace
+    line in the evidence view (``{"search": arguments}``), then passes citing
+    the reference of the returned passage sharing the most words with its
+    ``prompt`` (``{"verdict": answer}``).
+    """
+    if "fs_search" not in tools:
+        return None
+    if not results:
+        return {"search": {"query": "\\S", "regex": True, "view": "evidence"}}
+    best = max(
+        results[-1]["matches"], key=lambda match: len(_words(match["text"]) & _words(prompt))
+    )
+    return {"verdict": {**VERDICT, "citations": [{"reference": best["reference"]}]}}
+
+
+def _chat_evidence_turn(body: dict[str, Any]) -> dict[str, Any] | None:
+    """A Chat Completions evidence judge's next message; see ``_evidence_step``."""
+    messages = body["messages"]
+    step = _evidence_step(
+        {tool.get("function", {}).get("name") for tool in body.get("tools", [])},
+        " ".join(str(each.get("content") or "") for each in messages if each["role"] == "user"),
+        [json.loads(each["content"]) for each in messages if each.get("role") == "tool"],
+    )
+    if step is None:
+        return None
+    if "verdict" in step:
+        return {"role": "assistant", "content": json.dumps(step["verdict"])}
+    call = {"name": "fs_search", "arguments": json.dumps(step["search"])}
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "evidence-search", "type": "function", "function": call}],
+    }
+
+
+def _responses_verdict_turn(body: dict[str, Any]) -> dict[str, Any]:
+    """A Responses answer to a Verdict request: an evidence judge's next step, else ``VERDICT``."""
+    items = body.get("input", [])
+    step = _evidence_step(
+        {tool.get("name") for tool in body.get("tools", [])},
+        " ".join(_text(item.get("content")) for item in items if item.get("role") == "user"),
+        [
+            json.loads(_text(item["output"]))
+            for item in items
+            if item.get("type") == "function_call_output"
+        ],
+    ) or {"verdict": VERDICT}
+    if "search" in step:
+        output = {
+            "type": "function_call",
+            "id": "fc_evidence",
+            "call_id": "evidence-search",
+            "name": "fs_search",
+            "arguments": json.dumps(step["search"]),
+            "status": "completed",
+        }
+    else:
+        text = {"type": "output_text", "text": json.dumps(step["verdict"]), "annotations": []}
+        output = {
+            "type": "message",
+            "id": "msg_verdict",
+            "role": "assistant",
+            "status": "completed",
+            "content": [text],
+        }
+    return {
+        "id": "resp_verdict",
+        "object": "response",
+        "created_at": 1,
+        "model": body.get("model", ""),
+        "status": "completed",
+        "output": [output],
+        "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+    }
+
+
+def _text(content: Any) -> str:
+    """The text of a Responses ``content`` or ``output``: a string, or the text of its parts."""
+    if isinstance(content, str):
+        return content
+    return "".join(part.get("text", "") for part in content or [])
+
+
+def _words(text: str) -> set[str]:
+    """The lowercase words of ``text``, ignoring full stops."""
+    return set(text.lower().replace(".", " ").split())
 
 
 def _choices(body: dict[str, Any]) -> dict[str, Any]:

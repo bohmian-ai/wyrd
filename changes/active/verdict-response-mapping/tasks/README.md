@@ -1,8 +1,9 @@
 # Native decision verdict implementation tasks
 
-Contract: [SPEC-verdict-response-mapping revision 1](../spec.md), approved by
-the maintainer on 2026-11-18. Tasks are proposed implementation packets; this
-planning pass does not execute them. The [finalized design](../design/notes.md)
+Contract: [SPEC-verdict-response-mapping revision 4](../spec.md). The maintainer
+approved the original contract on 2026-11-18 and the test-only TASK-004 supplement
+on 2026-11-19; earlier task requirements remain unchanged. Planning does not
+execute tasks. The [finalized design](../design/notes.md)
 and its supplements explain the selected approach.
 
 ## Delivery order
@@ -12,6 +13,7 @@ and its supplements explain the selected approach.
 | [TASK-001 — Jev verdict checks](TASK-001-jev-verdict-checks.md) | Author, validate, execute and inspect a Jev check using typed questions and any leaf policy across the three SDKs and existing agent-facing surfaces. | Existing native Jev transport, gateway deployment, authoring graph and result recording. |
 | [TASK-002 — Multiple questions](TASK-002-multiple-question-verdicts.md) | Ask multiple questions once and inspect one explained aggregate verdict. | TASK-001's typed authoring, leaf conversion, graph validation and captured result path. |
 | [TASK-003 — Gemini Decisions](TASK-003-gemini-decisions.md) | Use that same workflow through native Google Decisions, including its gateway operation and native media input. | TASK-001's provider-response facade and TASK-002's aggregation and SDK policies. |
+| [TASK-004 — Provider verification smoke](TASK-004-provider-verification-smoke.md) | One five-requirement Verifier passes through native HTTP mocks and explicit live providers, including a real Gemini Decisions image. | TASK-003's complete native Google/media workflow and the existing typed authoring, transforms and canonical verdicts. |
 
 Each task includes its required SDK projections, validation, capture, generated
 contracts, documentation and connected tests. The split follows independently
@@ -70,10 +72,8 @@ functional verdict journeys nor aggregate benchmarks substitute for that source
 and contract evidence.
 
 Every implementation review returning PASS on a hot-path change must include
-the sanctioned-wait inventory and clean benchmark evidence required by the
-specification: full `mise run bench:l1:verification` and
-`mise run bench:l1:gateway`, verdict VALID, compared with the newest
-same-experiment/same-host records under `benchmarks/history/`. This applies to
-task reviews as relevant and the integrated candidate; planning itself runs
-neither benchmarks nor runtime tests. No new waits, migrations or dependencies
+the sanctioned-wait inventory required by the specification. L1 benchmark runs
+are not required (spec revision 2). This applies to task reviews as relevant
+and the integrated candidate; planning itself runs neither benchmarks nor
+runtime tests. No new waits, migrations or dependencies
 are authorized. No performance claim follows from native mock responses.

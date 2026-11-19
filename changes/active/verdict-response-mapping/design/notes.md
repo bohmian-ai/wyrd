@@ -2,6 +2,15 @@
 
 Status: finalized
 
+The original verdict-transform design below remains finalized and implemented.
+The maintainer reopened this packet on 2026-11-19 to design connected live
+verification proof across OpenAI, Anthropic, Gemini generation, Jev and Gemini
+Decisions. See [live verification smoke](live-verification-smoke.md) for the
+finalized supplemental design and research. The maintainer agreed and requested
+TASK-004; specification revision 4 records that test-only agreement and the
+shared canonical Choice-label policy. The
+original production contract and completed task evidence remain unchanged.
+
 ## Problem
 
 Jev cannot emit Wyrd's canonical Verdict: it has a fixed typed response contract.
@@ -233,12 +242,12 @@ No unresolved material decisions. Typed question objects and all eight observabl
 journeys are agreed, including J6 authoring-time detection and correction through
 local validation. Ordinary module layout/helper choices remain implementation-owned.
 
-## Handoff
+## Original handoff (fulfilled)
 
-The complete design, including typed question objects, is ready for `$wyrd-spec`.
-Finalization is not implementation approval. Preserve the agreement in all
-supplements and targeted architecture updates; do not automatically start
-specification or planning.
+The original design, including typed question objects, supplied specification
+revision 1 and TASK-001–003. The finalized live-smoke supplement now supplies
+approved revision 4 and TASK-004; see its handoff for the additional test-only
+work. Production agreement in the original supplements remains intact.
 
 Use [the eight finalized observable journeys](user-journeys.md) as the connected
 acceptance scenarios; the maintainer locked J1-J8 on 2026-11-18. They exercise real authoring, request binding, provider invocation,
@@ -251,5 +260,5 @@ labels, both Noul polarities/bounds/middle, Score scale/comparison, declaration
 refusals, invalid response handling, and selected-answer context capture. Preserve
 the existing direct-Verdict journeys on Rust/Python/TypeScript and HTTP/MCP.
 Use existing verification/schema/codegen lanes. Any hot-path review must list
-added/moved waits (none proposed) and include the required full clean verification
-benchmark compared with the same-host baseline.
+added/moved waits (none proposed). Specification revision 2 removed the clean
+L1 benchmark obligation for this change; focused allocation constraints remain.

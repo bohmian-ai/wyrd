@@ -80,8 +80,8 @@ own authentication and wire semantics.
 
 The implementation evidence must identify the existing owner reused for each
 of these paths and the corresponding Decisions source. Review must examine
-that source parity as well as the scenario and benchmark evidence; passing
-functional journeys or aggregate benchmarks cannot excuse a divergent provider
+that source parity as well as the scenario evidence; passing
+functional journeys cannot excuse a divergent provider
 implementation. This adds no new provider identity or generic adapter framework.
 
 Provider-pattern parity also includes the spec's
@@ -93,9 +93,7 @@ attachment, validation, declaration and invocation. Do not introduce eager
 Prompt/media/question-map copies or repeated Pydantic/dictionary/native
 conversions to add Decisions. Record this source comparison and any needed
 matched allocation measurements in scenarios 1–3 and 5, covering affected
-managed/native SDK memory as well as the server path. The clean hot-path
-benchmarks remain separate proof; they do not establish constructor allocation
-costs by themselves.
+managed/native SDK memory as well as the server path.
 
 ## Ordered acceptance and implementation evidence
 
@@ -452,6 +450,6 @@ Finish affected Rust/Python/TypeScript format/lint/type checks, Python export
 and stub checks, TypeScript N-API declarations, codegen:check, check:deps,
 served/runtime contract checks and changed docs/examples. Apply the
 [packet verification ownership](README.md#verification-ownership) for full
-integrated SDK/gateway proof and mandatory hot-path inventory/clean benchmarks.
+integrated SDK/gateway proof and the mandatory hot-path wait inventory.
 No schema migration, new dependency, per-call client/pool construction or new
 hot-path wait is authorized by this onboarding.

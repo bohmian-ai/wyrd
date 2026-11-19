@@ -1,6 +1,6 @@
 ---
 id: SPEC-verdict-response-mapping
-revision: 1
+revision: 4
 status: approved
 ---
 
@@ -269,6 +269,48 @@ does not promise a different action-output representation. Existing tenant/read
 permissions govern captured answers, and denial of the new gateway operation
 prevents invocation. No new authorization mechanism is introduced.
 
+### Supplemental connected smoke proof
+
+**REQ-015 — Verify five provider paths in mock and explicit live modes.** One
+Python SDK smoke story under `tests/smoke` authors one Service-bound Verifier
+with five Agent-check requirements: OpenAI, Anthropic, Gemini generation, Jev
+and Gemini Decisions. Reuse the public constructors approved for this packet's
+authoring proof. The first three providers return the named canonical Verdict;
+Jev and Gemini Decisions use typed Choice questions with canonical `passed`,
+`failed` and `inconclusive` labels and the same `ChoiceTransform`, selecting
+their question keys without an `outcomes` map.
+Every named requirement must pass with a reason and no check error, and the
+ordinary `decide: all` result must pass. This is pass-only smoke proof, not an
+additional policy matrix or a real-model quality/performance claim.
+
+The Gemini Decisions requirement uses a valid local photo of a small counter
+spill with a nearby cloth, bound through the normal media-input/File workflow
+alongside a neutral text note. Its canonical Choice criteria mean: passed for
+a small spill needing a cloth, failed for a major spill or hazard needing
+professional cleanup, and inconclusive for no cleanup needed or insufficient
+evidence. The image stays within that fifth
+requirement; the other four judge the supplied text `ready`. Both Google paths
+share the existing Gemini deployment/credential with their distinct models and
+capabilities. No sixth requirement or extra judgment call is introduced.
+
+The same graph and result assertions run against real native HTTP mocks by
+default, without operator credentials or external calls, and against actual
+providers only when explicitly selected through the existing local live smoke
+workflow. Live mode requires all four credential families before any provider
+call; missing keys fail with variable names only, without skips, model fallback
+or mock fallback. Existing unrelated live tests retain their individual skip
+semantics. Model overrides and existing transport retries remain available;
+there is no retry-until-pass behavior. Mock assertions inspect all five native
+paths and bound media bytes; live proof records all five outcomes and the final
+verdict without exact prose, confidence or latency assertions. Keep existing
+asynchronous recording semantics and production contracts unchanged.
+
+The maintainer approved this test-only supplement and the finalized
+[live smoke design](design/live-verification-smoke.md) with “i agree. create a
+small supplemental task 004 to implement this smoke and live integration test”.
+This explicitly continues constructor-based authoring for this story; it is not
+a general change to the checked-in-YAML test convention.
+
 ## Implementation flow and material constraints
 
 Extend existing owners so authoring, validation and execution share one contract:
@@ -324,9 +366,7 @@ report allocation volume/bytes and retained memory where the tool can observe
 them, along with the tool's sampling/measurement limits and relevant timing.
 Explain necessary extra work and address avoidable regressions before acceptance;
 do not infer no regression from functional correctness or invent a numeric
-budget. Clean verification/gateway benchmarks remain mandatory separately and
-cannot substitute for focused authoring measurements when those are needed.
-No new benchmark framework or dependency is authorized.
+budget. No new benchmark framework or dependency is authorized.
 
 ## Acceptance observations
 
@@ -349,6 +389,7 @@ arithmetic/validation tests supplement these connected journeys.
 | J6 — Correct a mistake while authoring | REQ-002, 005–009, 011, 013 | Invalid typed fields/bounds/empty composition and locally resolvable graph mismatches fail at their specified authoring boundary with field/remediation. Include selected-provider question/criteria limits. Correct, revalidate, declare and execute. Unavailable registered references are checked authoritatively at registration; invalid definitions never invoke upstream. |
 | J7 — Unusable answer or denied call | REQ-004, 009–010, 012, 014 | Return a missing answer, wrong tag, unknown label or invalid numeric value; observe explicit existing check-error behavior even alongside a failed aggregate member. Exercise provider refusals/retry conventions. A denied Google operation never reaches upstream; another tenant cannot inspect captured content. |
 | J8 — Existing workflows | REQ-001–002, 005, 014 | Existing direct-Verdict checks keep outcomes/citations/data/errors. Existing Google generation and Jev gateway journeys still work. Typed questions construct an ordinary Agent action without policy. Reuse existing proof where it already establishes these behaviors. |
+| J9 — Five-provider smoke | REQ-015; reuses REQ-001–006, 010, 012, 014 | The same Python-authored Verifier and real image run against native HTTP mocks and explicitly selected real providers. All five named requirements and the final result pass; mock requests prove distinct paths and image delivery, and missing live credentials fail before provider IO. |
 
 Delivery uses current owner lanes in `mise.toml`/`TESTING.md`, including relevant
 Rust/Python/TypeScript verification and gateway journeys, schema/codegen, and
@@ -357,11 +398,9 @@ names exist. Documentation-only spec authoring does not run runtime checks.
 
 For implementation touching verification/gateway hot paths, review must inventory
 every added/moved PostgreSQL, Scribe, object-storage or Vault wait against the
-sanctioned waits; none is proposed here. It must also provide full clean
-`mise run bench:l1:verification` and `mise run bench:l1:gateway` runs with
-verdict VALID, compared with the newest same-experiment, same-host records under
-`benchmarks/history/`. Smoke, partial and dirty runs do not qualify. Native mocks
-prove protocol and policy behavior, not real-model judgment accuracy.
+sanctioned waits; none is proposed here. L1 benchmark runs are not required for
+this change. Native mocks prove protocol and policy behavior, not real-model
+judgment accuracy.
 
 ## Approval and revision history
 
@@ -383,3 +422,6 @@ to plan; implementation, Git staging and commits remain caller-owned.
 | Revision | Date | Status | Change |
 |---|---|---|---|
 | 1 | 2026-11-18 | approved | Maintainer approved and requested logical task groupings. Records locked native verdict transforms, shared context/multiple questions, typed SDK authoring, Gemini Decisions onboarding and J1–J8 proof, including authoring-time correction. Clarified the maintainer’s mandatory Jev-pattern/throughput parity review requirement under REQ-004; clarified allocation/ownership parity and conditional focused measurement across all SDK/server provider and authoring paths. |
+| 2 | 2026-11-19 | approved | Maintainer removed the clean `bench:l1:verification`/`bench:l1:gateway` requirement. The sanctioned-wait inventory and focused authoring measurement remain. |
+| 3 | 2026-11-19 | approved | Maintainer agreed to the supplemental Python mock/live smoke design and requested TASK-004. Adds REQ-015/J9, including Gemini Decisions image input and strict explicit-live credentials, without changing production behavior or earlier task requirements. |
+| 4 | 2026-11-19 | approved | Maintainer agreed both smoke decision checks use canonical Choice labels and the same ChoiceTransform without an outcomes map. Replaces the supplemental image check's custom labels; production transform support and earlier tasks remain unchanged. |

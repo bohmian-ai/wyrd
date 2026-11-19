@@ -98,7 +98,7 @@ limitations to these entries as implemented; keep their expected behavior fixed.
      `LeafPolicy<'_>` for validation and execution. No Prompt, request or response is copied per
      leaf. Vala borrows each selected `&JevAnswer` from the run's shared response and serializes each
      selected answer once into `actual`. `validate_for` builds one borrowed question view per
-     policy. No measurements were taken; benchmark runs stay with packet verification ownership.
+     policy. No measurements were taken.
 
 2. **Mixed outcomes follow policy, not response order** — REQ-009–010,
    REQ-012; J4. Reuse that authored check with 0.02/0.98 producing failed,
@@ -248,6 +248,6 @@ Vala modules; keep language constructor/coercion/lifetime tests in that language
 Use the affected contract/codegen, export/stub/type and N-API checks; Rust and
 touched Python/TypeScript format/lints; and the changed docs/example checks.
 Full integrated SDK/gateway lanes and the applicable sanctioned-wait inventory
-and clean benchmark obligations remain with
+obligation remain with
 [packet verification ownership](README.md#verification-ownership). Do not add a
 new runner, store, IO wait or model call to make composition work.

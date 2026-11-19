@@ -997,6 +997,25 @@ mod tests {
                 .apply(&response(json!({"billing": {"type": "noul", "noul": 0.5}}))),
             Err(BlockError::Terminal { .. })
         ));
+        for value in [f64::NAN, f64::INFINITY] {
+            let response = ProviderResponse::GeminiDecisions(GoogleDecisionsResponse {
+                answers: BTreeMap::from([(
+                    "billing".into(),
+                    GoogleDecisionsAnswer::Noul {
+                        noul: value,
+                        confidence: 0.9,
+                    },
+                )]),
+                usage: None,
+            });
+            assert!(
+                matches!(
+                    VerdictTransformer::new(&noul(true), &request).apply(&response),
+                    Err(BlockError::Terminal { .. })
+                ),
+                "a nonfinite Google Noul {value} is a check error"
+            );
+        }
     }
 
     /// The `all` policy over Noul `billing` and `privacy` (expected

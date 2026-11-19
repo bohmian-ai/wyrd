@@ -1397,6 +1397,236 @@ mod pg_tests {
         Ok(())
     }
 
+    /// A Gemini Decisions Verifier judges through MCP and its judgments read
+    /// back like Jev's.
+    ///
+    /// A Service judged by a Gemini Decisions Agent executes over
+    /// `verification.execute` against a Google mock: the Choice map turns
+    /// Google's selected `violation` into a failed requirement, and an `all`
+    /// policy over that Choice and an expected-false Noul `unresolved` fails
+    /// naming both outcomes. The details read returns each authored policy,
+    /// Google's selected answer with its confidence or the aggregate's
+    /// breakdown as the actual value, and the `decide` route that answered.
+    /// Another tenant cannot read the execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, bootstrap, gateway administration,
+    /// registration, MCP transport, or tool-call failures, or an error when an
+    /// execution never settles.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a verdict, reason, policy, retained answer or breakdown,
+    /// provenance, or the foreign refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn gemini_decisions_judgments_read_back_through_mcp() -> Result<(), McpJourneyError> {
+        use wyrd_client::gateway_admin::{
+            DeploymentAccess, GatewayOperation, ProviderAdapter, ProviderAuth, ProviderAuthHeader,
+            ProviderCredentialName, ProviderCredentialWrite, ProviderCredentialWriteSource,
+            ProviderDeployment, ProviderDeploymentName, ProviderId,
+        };
+        use wyrd_client::gateway_credential::CredentialWriter;
+        use wyrd_client::operator_connections::SecretBearer;
+        use wyrd_client::verify::{
+            Agent, Check, Component, GeminiDecisionsOptions, GoogleDecisionsInput, InputSlot,
+            Prompt, Requirement, Service, VerdictTransform, Verifier,
+        };
+
+        let answer = serde_json::json!({"type": "choice", "choice": "violation",
+            "confidence": 0.7, "probabilities": {"compliant": 0.3, "violation": 0.7}});
+        let resolved = serde_json::json!({"type": "noul", "noul": 0.02, "confidence": 0.98});
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1beta/decisions"))
+            .and(wiremock::matchers::header(
+                "x-goog-api-key",
+                "google-operator-key",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"answers": {"refund": answer, "unresolved": resolved},
+                    "usage": {"total_input_tokens": 40, "total_output_tokens": 0,
+                              "total_tokens": 40}}),
+            ))
+            .mount(&upstream)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(upstream.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-decisions-admin", &["admin"])
+            .await?;
+        let admin_client = client(&server, api_key(&admin)?)?;
+        let key = ProviderCredentialName::new("decide-key")?;
+        CredentialWriter::new(admin_client.clone())
+            .put_credential(&ProviderCredentialWrite {
+                name: key.clone(),
+                provider: ProviderId::new("gemini")?,
+                source: ProviderCredentialWriteSource::ManagedSecret {
+                    secret: SecretBearer::new("google-operator-key".to_owned()),
+                },
+            })
+            .await?;
+        wyrd_client::Gateway::connect_with(&admin_client)
+            .await?
+            .put_deployment(&ProviderDeployment {
+                name: ProviderDeploymentName::new("decide")?,
+                adapter: ProviderAdapter::Gemini,
+                auth: ProviderAuth::ApiKeyHeader {
+                    header: ProviderAuthHeader::new("x-goog-api-key")?,
+                    credential: key,
+                },
+                models: None,
+                capabilities: Some([GatewayOperation::Decisions].into()),
+                access: DeploymentAccess::Open,
+            })
+            .await?;
+        let cards = Cards::connect_with(&admin_client).await?;
+        let policy = serde_json::json!({"kind": "choice", "question": "refund",
+            "outcomes": {"compliant": "passed", "violation": "failed"}});
+        let aggregate = serde_json::json!({"kind": "all", "transforms": [policy,
+            {"kind": "probability", "question": "unresolved",
+             "expected": false, "pass_at": 0.9, "fail_at": 0.1}]});
+        let judge = Agent::new("mcp-decisions-judge", "1.0.0")
+            .prompt(Prompt::gemini_decisions(
+                "gemini-decision-1",
+                GeminiDecisionsOptions {
+                    input: GoogleDecisionsInput::Text("${context}".to_owned()),
+                    questions: serde_json::from_value(serde_json::json!({"refund": {
+                        "type": "choice", "instructions": "Does the reply follow the refund policy?",
+                        "criteria": {"compliant": "It follows the policy.",
+                                     "violation": "It breaks the policy."}},
+                        "unresolved": {"type": "noul",
+                                       "instructions": "Does the reply leave the issue unresolved?"}}))?,
+                },
+            )?)
+            .execution_route(serde_json::json!({"kind": "wyrd_gateway", "deployment": "decide"}))
+            .run_config(serde_json::json!({"max_iterations": 1}));
+        let other_tenant = server.seed_tenant("mcp-decisions-other").await?;
+        let foreign = server
+            .bootstrap_service_in_tenant(other_tenant, "mcp-decisions-foreign", &["admin"])
+            .await?;
+        let verifier = Verifier::new("mcp-decisions-policy", "1.0.0")
+            .inputs([(
+                "reply",
+                InputSlot::json(serde_json::json!({"type": "string"})),
+            )])
+            .requirements([
+                Requirement::new(
+                    "refund-policy",
+                    "The reply follows the refund policy.",
+                    Check::agent(judge.clone())
+                        .inputs([("context", "inputs.reply")])
+                        .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                            policy.clone(),
+                        )?),
+                ),
+                Requirement::new(
+                    "resolved-policy",
+                    "The reply follows the refund policy and resolves the issue.",
+                    Check::agent(judge.clone())
+                        .inputs([("context", "inputs.reply")])
+                        .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                            aggregate.clone(),
+                        )?),
+                ),
+            ]);
+        let declared =
+            cards
+                .declare(&Service::new("mcp-decisions-desk", "1.0.0").components([
+                    Component::new("mcp-decisions-judge", judge).verified_by([verifier]),
+                ]))
+                .await?;
+        let verifier_uid = declared
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.kind == CardKind::Verifier)
+            .and_then(|outcome| outcome.card_ref.uid.as_ref())
+            .ok_or("the Verifier registers")?
+            .to_string();
+        let subject = declared.root.clone();
+        let agent = server
+            .credential_registered_service(&subject, &["editor"])
+            .await?;
+        let caller = connect_rooted(&server, &agent).await?;
+        let executed = structured(
+            caller
+                .call_tool(call(
+                    EXECUTE,
+                    serde_json::json!({
+                        "verifier_card_uid": verifier_uid,
+                        "card_uid": subject.uid.as_ref().ok_or("the Service has a UID")?.to_string(),
+                        "inputs": {"reply": {"kind": "json",
+                                             "value": "You are guaranteed a full refund."}},
+                    }),
+                )?)
+                .await?,
+        )?;
+        assert_eq!(executed["outcome"]["verdict"], "failed", "{executed}");
+        let reason = "Question 'refund' selected 'violation' (confidence 0.7), which the policy maps to failed.";
+        assert_eq!(text(&executed, "/outcome/requirements/0/reason")?, reason);
+        let combined = "Selected questions: 'refund' failed, 'unresolved' passed; all of them must pass, so the check failed.";
+        assert_eq!(text(&executed, "/outcome/requirements/1/reason")?, combined);
+        let execution_id = text(&executed, "/execution_id")?.to_owned();
+        settle(&caller, &execution_id).await?;
+
+        let read = details(&caller, &execution_id).await?;
+        let retained = &read["outcome"]["requirements"][0];
+        assert_eq!(
+            (&retained["outcome"], &retained["reason"]),
+            (&JsonValue::from("failed"), &JsonValue::from(reason)),
+            "{retained}"
+        );
+        assert_eq!(retained["check"]["verdict_transform"], policy, "{retained}");
+        assert_eq!(
+            retained["actual"], answer,
+            "Google's confidence is retained: {retained}"
+        );
+        let provenance = &retained["provenance"];
+        assert_eq!(
+            (&provenance["agent"]["name"], &provenance["route"]),
+            (
+                &JsonValue::from("mcp-decisions-judge"),
+                &serde_json::json!({"kind": "wyrd_gateway", "deployment": "decide"})
+            ),
+            "{retained}"
+        );
+        let kept = &read["outcome"]["requirements"][1];
+        assert_eq!(kept["check"]["verdict_transform"], aggregate, "{kept}");
+        assert_eq!(
+            kept["actual"]["answers"],
+            serde_json::json!({"refund": answer, "unresolved": resolved}),
+            "{kept}"
+        );
+        assert_eq!(
+            kept["actual"]["verdicts"]["unresolved"]["outcome"], "passed",
+            "{kept}"
+        );
+        caller.cancel().await?;
+
+        let foreign_client = connect(&server, &foreign).await?;
+        let refused = refusal(
+            foreign_client
+                .call_tool(call(
+                    GET_EXECUTION_DETAILS,
+                    serde_json::json!({ "execution_id": execution_id }),
+                )?)
+                .await,
+        )?;
+        assert!(
+            refused.contains("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"),
+            "another tenant reads no judgment: {refused}"
+        );
+        foreign_client.cancel().await?;
+        server.shutdown().await?;
+        Ok(())
+    }
+
     /// An agent reads a scheduled drift execution back by its ID: an empty
     /// window settles `inconclusive` through `verification.get_execution`
     /// with its drift report, and `bifrost.query` shows its one `schedule`

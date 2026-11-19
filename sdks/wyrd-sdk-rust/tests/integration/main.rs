@@ -15,6 +15,8 @@ mod deferred_evidence;
 /// Queued work, acknowledged only once durably admitted.
 mod durable_verifier_work;
 mod gateway_admin;
+/// Google Gemini Decisions through the Gateway, as checks and natively.
+mod gateway_decisions;
 mod gateway_inference;
 /// TypeSafe Jev through the Gateway, natively and through Chat Completions.
 mod gateway_jev;

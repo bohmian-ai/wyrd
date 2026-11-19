@@ -385,7 +385,7 @@ impl GoogleDecisionsInputView<'_> {
     /// Returns [`GoogleDecisionsRequestError`] naming `input` or the block.
     fn validate(&self) -> Result<(), GoogleDecisionsRequestError> {
         match self {
-            Self::Text(text) if text.is_empty() => Err(GoogleDecisionsRequestError::new(
+            Self::Text("") => Err(GoogleDecisionsRequestError::new(
                 "input",
                 "must be non-empty",
             )),
@@ -413,7 +413,7 @@ impl GoogleDecisionsContentView<'_> {
     /// video.
     fn validate(&self, field: &str) -> Result<(), GoogleDecisionsRequestError> {
         let (data, uri) = match self {
-            Self::Text { text } if text.is_empty() => {
+            Self::Text { text: "" } => {
                 return Err(GoogleDecisionsRequestError::new(
                     format!("{field}.text"),
                     "must be non-empty",
@@ -491,8 +491,9 @@ impl GoogleDecisionsTextView<'_> {
     /// Whether the joined text is empty or only whitespace.
     fn is_blank(&self) -> bool {
         match self {
-            Self::Text(text) => text.trim().is_empty(),
-            Self::Block(GoogleDecisionsTextBlockView::Text { text }) => text.trim().is_empty(),
+            Self::Text(text) | Self::Block(GoogleDecisionsTextBlockView::Text { text }) => {
+                text.trim().is_empty()
+            }
             Self::Blocks(blocks) => blocks
                 .iter()
                 .all(|GoogleDecisionsTextBlockView::Text { text }| text.trim().is_empty()),

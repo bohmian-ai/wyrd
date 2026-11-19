@@ -281,7 +281,12 @@ const GATEWAY_SCOPE: &str = "wyrd.gateway";
 ///
 /// # Panics
 /// Panics when the write is refused.
-async fn put_managed(client: WyrdClient, provider: &str, name: &str, secret: &str) -> Value {
+pub(crate) async fn put_managed(
+    client: WyrdClient,
+    provider: &str,
+    name: &str,
+    secret: &str,
+) -> Value {
     let view = cli::put_provider_credential(
         &ProviderCredentialWrite {
             name: ProviderCredentialName::new(name).expect("credential name"),

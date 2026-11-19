@@ -64,10 +64,17 @@ pub use crate::authoring::{
     LocalArtifact, Mcp, Model, Operator, Requirement, Service, Step, Table, Trigger, Verifier,
 };
 pub use skald_prompt::{
-    AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiOptions, JevPromptOptions,
-    NoulCriteria, NoulQuestion, OpenAiChatOptions, OpenAiResponsesOptions, Prompt,
-    PromptBuilderError, ResponseFormat, ResponseFormatKind, ScoreQuestion, VertexOptions,
-    anthropic, gemini, jev, openai_chat, openai_responses, vertex,
+    AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiDecisionsOptions, GeminiOptions,
+    JevPromptOptions, NoulCriteria, NoulQuestion, OpenAiChatOptions, OpenAiResponsesOptions,
+    Prompt, PromptBuilderError, ResponseFormat, ResponseFormatKind, ScoreQuestion, VertexOptions,
+    anthropic, gemini, gemini_decisions, jev, openai_chat, openai_responses, vertex,
+};
+/// The native Gemini Decisions input and questions a
+/// [`GeminiDecisionsOptions`] holds.
+pub use skald_spec::wire::google_decisions::{
+    GoogleDecisionsContent, GoogleDecisionsInput, GoogleDecisionsNoulCriteria,
+    GoogleDecisionsQuestion, GoogleDecisionsResolution, GoogleDecisionsText,
+    GoogleDecisionsTextBlock,
 };
 /// The native Jev questions a [`JevPromptOptions`] map holds.
 pub use skald_spec::wire::jev::{JevNoulCriteria, JevQuestion};

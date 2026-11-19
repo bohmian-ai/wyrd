@@ -226,7 +226,7 @@ run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate
   && mise run test:gateway:native:inner \
   && mise run test:gateway:vault:inner \
   && mise run test:gateway:journey:surfaces:inner \
-  && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E \"test(/^(gateway_admin|gateway_inference|gateway_jev)::/)\" \
+  && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E \"test(/^(gateway_admin|gateway_decisions|gateway_inference|gateway_jev)::/)\" \
   && mise run py:test:gateway:journey:inner \
   && mise run ts:test:gateway:journey:inner'"""
 

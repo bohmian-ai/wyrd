@@ -181,7 +181,7 @@ for (const step of details.outcome.steps) {
 
 Details are readable once the execution's records are stored; until then, and for an unknown execution, the read answers `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`. Over MCP, use `verification.get_execution_details`.
 
-An `inconclusive` requirement whose step `failed` means the evidence could not be prepared; read the step `reason`. One with a citation reason means a judge passed without valid evidence.
+An `inconclusive` requirement whose step `failed` means the evidence could not be prepared; read the step `reason`. One with a citation reason means its check requires a citation and none it supplied was accepted; `rejected_citations` lists each with why.
 
 The same result is stored in `bifrost.verification.results`, and the pinned inputs in `bifrost.verification.execution_inputs`; query them with `bifrost.query` over MCP or the SDK's `Bifrost`:
 

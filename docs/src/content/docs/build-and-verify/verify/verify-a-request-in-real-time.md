@@ -160,7 +160,7 @@ for (const requirement of result.outcome.requirements) {
 </LangTab>
 </LangTabs>
 
-Each citation names an original input slot and a location in it, such as `{ "slot": "answer", "locator": { "json_pointer": "" } }`, or `{ "slot": "report", "locator": { "page": 2 } }` from a judge reading a PDF. A judge that passes without a valid citation is reported as `inconclusive`.
+Each citation names an original input slot and a location in it, such as `{ "slot": "answer", "locator": { "json_pointer": "" } }`, or `{ "slot": "report", "locator": { "page": 2 } }` from a judge reading a PDF. A citation that does not locate the evidence keeps the judge's verdict and is listed in the requirement's `rejected_citations` with its reason.
 
 ## 4. Confirm the result was stored
 

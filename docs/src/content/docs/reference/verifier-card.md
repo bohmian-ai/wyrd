@@ -100,7 +100,7 @@ When to use each kind is in [Steps and checks](/understand/how-verification-work
 | --- | --- | --- |
 | `assert` | `path` or `each`, `operator`, `expected` | Comparing a value; `each` with `[*]` requires every item to pass |
 | `trace` | `on`, `span_selector`, `operator`, `expected` | Comparing values selected from trace spans |
-| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform` | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
+| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform`, optional `citations_required` (default `false`) | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
 | `code` | `runtime`, `source`, `entrypoint`, `inputs`, optional `response_format` | A Python function that returns a verdict |
 | `drift` | `on`, `method`, `signal`, `condition`, `profile` | Comparing a window of samples with a baseline |
 
@@ -167,7 +167,7 @@ An `agent` or `code` check returns a verdict:
 }
 ```
 
-`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and one `locator`:
+`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and, optionally, one `locator`; a citation without one, `null` in a model's answer, cites the whole source:
 
 | Locator | For |
 | --- | --- |
@@ -177,7 +177,7 @@ An `agent` or `code` check returns a verdict:
 | `{json_pointer: "/path"}` | JSON inputs and DOCX or XLSX extraction output |
 | `{region: {page, x, y, width, height}}` | A rectangle on a page, in page coordinates |
 
-A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. A valid verdict keeps its outcome, including a `passed` verdict with no citations. A citation of a slot the check does not reach, or of a location its evidence does not have, makes the requirement `inconclusive` with a reason starting `invalid citation:`; the verdict is not kept. For JSON pointers into extracted files, see [Extraction output](/reference/extraction-output/#citations).
+A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. A valid verdict keeps its outcome, including a `passed` verdict with no citations. Each citation is checked on its own. One naming a slot the check does not reach, or a location its evidence does not have, is not accepted. It appears in the requirement's `rejected_citations` as `{citation, reason}`, and the verdict is kept. An Agent check with `citations_required: true` needs at least one accepted citation: without one, the requirement is `inconclusive` whatever its outcome, with a reason starting `invalid citation:`. `citations_required` cannot be set beside `verdict_transform`. An evidence read that fails for now leaves the requirement `inconclusive`; it never counts as a rejected citation. For JSON pointers into extracted files, see [Extraction output](/reference/extraction-output/#citations).
 
 ### Custom data
 

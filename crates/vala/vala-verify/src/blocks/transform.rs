@@ -8,10 +8,19 @@
 //! answer outside the declared question's native contract is a check error,
 //! never a guessed verdict.
 
+use std::collections::BTreeMap;
+
+use serde::Serialize;
 use serde_json::{Map, Value, json};
-use skald_spec::wire::jev::{JevAnswer, JevQuestion, JevRequest, JevResponse};
+use skald_spec::wire::google_decisions::{
+    GOOGLE_DECISIONS_MAX_NOUL, GOOGLE_DECISIONS_MIN_NOUL, GoogleDecisionsAnswer,
+    GoogleDecisionsResponse,
+};
+use skald_spec::wire::jev::{JevAnswer, JevResponse};
 use skald_spec::{ProviderRequest, ProviderResponse};
-use wyrd_spec::card::verifier::transform::{LeafPolicy, canonical};
+use wyrd_spec::card::verifier::transform::{
+    DecisionQuestionView, LeafPolicy, QuestionForm, canonical, decision_questions,
+};
 use wyrd_spec::card::verifier::{
     ChoiceTransform, ProbabilityTransform, ScoreTransform, VerdictTransform,
 };
@@ -58,12 +67,14 @@ impl<'a> VerdictTransformer<'a> {
     /// Returns [`BlockError::Terminal`] for a response of another protocol
     /// than the request, a missing selected answer, an answer of another
     /// form than its question, an undeclared Choice label, a non-finite
-    /// number, a Noul outside `0..1`, a Score outside `0..N-1`, or a
-    /// present confidence or probability outside `0..1`.
+    /// number, a Noul outside its provider's bounds (`0..1` for Jev,
+    /// `0.01..0.99` for Google), a Score outside `0..N-1`, or a present
+    /// confidence or probability outside `0..1`.
     pub fn apply(&self, response: &ProviderResponse) -> Result<(Verdict, Value), BlockError> {
-        let (ProviderRequest::JevSystemOne(request), ProviderResponse::JevSystemOne(response)) =
-            (self.request, response)
-        else {
+        let (Some(request), Some(response)) = (
+            decision_questions(self.request),
+            Answers::of(self.request, response),
+        ) else {
             return Err(unusable(
                 "verdict_transform reads only a fixed decision response to its own request"
                     .to_owned(),
@@ -74,7 +85,7 @@ impl<'a> VerdictTransformer<'a> {
                 let judged = all
                     .transforms
                     .iter()
-                    .map(|leaf| judge(leaf.policy(), request, response))
+                    .map(|leaf| judge(leaf.policy(), &request, response))
                     .collect::<Result<Vec<_>, _>>()?;
                 let outcome = judged.iter().map(|judgment| judgment.outcome).fold(
                     VerificationVerdict::Passed,
@@ -101,10 +112,7 @@ impl<'a> VerdictTransformer<'a> {
                 let mut answers = Map::with_capacity(judged.len());
                 let mut verdicts = Map::with_capacity(judged.len());
                 for judgment in judged {
-                    answers.insert(
-                        judgment.key.to_owned(),
-                        encode(judgment.key, judgment.answer)?,
-                    );
+                    answers.insert(judgment.key.to_owned(), judgment.actual);
                     verdicts.insert(
                         judgment.key.to_owned(),
                         json!({"outcome": name(judgment.outcome), "reason": judgment.reason}),
@@ -117,9 +125,8 @@ impl<'a> VerdictTransformer<'a> {
                 )
             }
             Ok(leaf) => {
-                let judgment = judge(leaf, request, response)?;
-                let actual = encode(judgment.key, judgment.answer)?;
-                (judgment.outcome, judgment.reason, actual)
+                let judgment = judge(leaf, &request, response)?;
+                (judgment.outcome, judgment.reason, judgment.actual)
             }
         };
         Ok((
@@ -138,72 +145,205 @@ impl<'a> VerdictTransformer<'a> {
 struct Judgment<'a> {
     /// The selected question key.
     key: &'a str,
-    /// The selected native answer.
-    answer: &'a JevAnswer,
+    /// The selected native answer as JSON, the check's actual value.
+    actual: Value,
     /// The leaf outcome.
     outcome: VerificationVerdict,
     /// The factual reason naming the answer and the leaf policy.
     reason: String,
 }
 
-/// Judge the answer `response` gives the question leaf `policy` selects
-/// from `request`.
+/// The answers of one fixed decision response, in its provider's own
+/// contract.
+#[derive(Clone, Copy)]
+enum Answers<'a> {
+    /// A Jev `systemone` answer.
+    Jev(&'a JevResponse),
+    /// A Gemini Decisions answer.
+    Google(&'a GoogleDecisionsResponse),
+}
+
+/// One selected answer, read from either provider's contract.
+enum AnswerView<'a> {
+    /// A Noul probability within `bounds`, with Google's confidence.
+    Noul {
+        noul: f64,
+        confidence: Option<f64>,
+        bounds: (f64, f64),
+    },
+    /// A selected Choice label.
+    Choice {
+        choice: &'a str,
+        confidence: f64,
+        probabilities: &'a BTreeMap<String, f64>,
+    },
+    /// A Score on the question's levels.
+    Score {
+        score: f64,
+        confidence: Option<f64>,
+        probabilities: Option<&'a BTreeMap<String, f64>>,
+    },
+}
+
+impl<'a> Answers<'a> {
+    /// The answers of `response` when it answers `request`'s protocol.
+    fn of(request: &ProviderRequest, response: &'a ProviderResponse) -> Option<Self> {
+        match (request, response) {
+            (ProviderRequest::JevSystemOne(_), ProviderResponse::JevSystemOne(response)) => {
+                Some(Self::Jev(response))
+            }
+            (ProviderRequest::GeminiDecisions(_), ProviderResponse::GeminiDecisions(response)) => {
+                Some(Self::Google(response))
+            }
+            _ => None,
+        }
+    }
+
+    /// The view and JSON of the answer to question `key`.
+    ///
+    /// # Errors
+    /// Returns [`BlockError::Terminal`] for a missing answer or one that does
+    /// not encode.
+    fn get(self, key: &str) -> Result<(AnswerView<'a>, Value), BlockError> {
+        let missing = || {
+            unusable(format!(
+                "the decision response has no answer to question '{key}'"
+            ))
+        };
+        match self {
+            Self::Jev(response) => {
+                let answer = response.answers.get(key).ok_or_else(missing)?;
+                let view = match answer {
+                    JevAnswer::Noul { noul } => AnswerView::Noul {
+                        noul: *noul,
+                        confidence: None,
+                        bounds: (0.0, 1.0),
+                    },
+                    JevAnswer::Choice {
+                        choice,
+                        confidence,
+                        probabilities,
+                    } => AnswerView::Choice {
+                        choice,
+                        confidence: *confidence,
+                        probabilities,
+                    },
+                    JevAnswer::Score {
+                        score,
+                        confidence,
+                        probabilities,
+                        ..
+                    } => AnswerView::Score {
+                        score: *score,
+                        confidence: *confidence,
+                        probabilities: probabilities.as_ref(),
+                    },
+                };
+                Ok((view, encode(key, answer)?))
+            }
+            Self::Google(response) => {
+                let answer = response.answers.get(key).ok_or_else(missing)?;
+                let view = match answer {
+                    GoogleDecisionsAnswer::Noul { noul, confidence } => AnswerView::Noul {
+                        noul: *noul,
+                        confidence: Some(*confidence),
+                        bounds: (GOOGLE_DECISIONS_MIN_NOUL, GOOGLE_DECISIONS_MAX_NOUL),
+                    },
+                    GoogleDecisionsAnswer::Choice {
+                        choice,
+                        confidence,
+                        probabilities,
+                    } => AnswerView::Choice {
+                        choice,
+                        confidence: *confidence,
+                        probabilities,
+                    },
+                    GoogleDecisionsAnswer::Score {
+                        score,
+                        confidence,
+                        probabilities,
+                        ..
+                    } => AnswerView::Score {
+                        score: *score,
+                        confidence: Some(*confidence),
+                        probabilities: Some(probabilities),
+                    },
+                };
+                Ok((view, encode(key, answer)?))
+            }
+        }
+    }
+}
+
+/// Judge the answer `answers` give the question leaf `policy` selects from
+/// `questions`.
 ///
 /// # Errors
 /// Returns [`BlockError::Terminal`] as [`VerdictTransformer::apply`] does.
 fn judge<'a>(
     policy: LeafPolicy<'a>,
-    request: &JevRequest,
-    response: &'a JevResponse,
+    questions: &BTreeMap<&str, DecisionQuestionView<'_>>,
+    answers: Answers<'_>,
 ) -> Result<Judgment<'a>, BlockError> {
     let key = policy.question();
-    let question = request
-        .questions
+    let question = questions
         .get(key)
         .ok_or_else(|| unusable(format!("the Prompt declares no question '{key}'")))?;
-    let answer = response.answers.get(key).ok_or_else(|| {
+    let (answer, actual) = answers.get(key)?;
+    let out_of_unit = || {
         unusable(format!(
-            "the decision response has no answer to question '{key}'"
+            "the answer to question '{key}' has a confidence or probability outside 0..1"
         ))
-    })?;
-    let (outcome, reason) = match (policy, question, answer) {
+    };
+    let (outcome, reason) = match (policy, question.form, question.labels, answer) {
         (
             LeafPolicy::Choice(policy),
-            JevQuestion::Choice { criteria, .. },
-            JevAnswer::Choice {
+            QuestionForm::Choice,
+            Some(labels),
+            AnswerView::Choice {
                 choice,
                 confidence,
                 probabilities,
             },
         ) => {
-            if !criteria.contains_key(choice) {
+            if !labels.contains_key(choice) {
                 return Err(unusable(format!(
                     "the answer to question '{key}' selected an option the question does not declare"
                 )));
             }
-            if !unit(*confidence) || !probabilities.values().all(|p| unit(*p)) {
-                return Err(unusable(format!(
-                    "the answer to question '{key}' has a confidence or probability outside 0..1"
-                )));
+            if !unit(confidence) || !probabilities.values().all(|p| unit(*p)) {
+                return Err(out_of_unit());
             }
-            choose(policy, key, choice, *confidence)?
+            choose(policy, key, choice, confidence)?
         }
-        (LeafPolicy::Probability(policy), JevQuestion::Noul { .. }, JevAnswer::Noul { noul }) => {
-            if !unit(*noul) {
+        (
+            LeafPolicy::Probability(policy),
+            QuestionForm::Noul,
+            _,
+            AnswerView::Noul {
+                noul,
+                confidence,
+                bounds: (low, high),
+            },
+        ) => {
+            if !noul.is_finite() || !(low..=high).contains(&noul) {
                 return Err(unusable(format!(
-                    "the answer to question '{key}' has a probability outside 0..1"
+                    "the answer to question '{key}' has a probability outside {low}..{high}"
                 )));
             }
-            threshold(policy, key, *noul)
+            if !confidence.is_none_or(unit) {
+                return Err(out_of_unit());
+            }
+            threshold(policy, key, noul)
         }
         (
             LeafPolicy::Score(policy),
-            JevQuestion::Score { criteria, .. },
-            JevAnswer::Score {
+            QuestionForm::Score,
+            _,
+            AnswerView::Score {
                 score,
                 confidence,
                 probabilities,
-                ..
             },
         ) => {
             if !confidence.is_none_or(unit)
@@ -212,11 +352,9 @@ fn judge<'a>(
                     .flat_map(|p| p.values())
                     .all(|p| unit(*p))
             {
-                return Err(unusable(format!(
-                    "the answer to question '{key}' has a confidence or probability outside 0..1"
-                )));
+                return Err(out_of_unit());
             }
-            grade(policy, key, *score, criteria.len())?
+            grade(policy, key, score, question.levels.unwrap_or_default())?
         }
         _ => {
             return Err(unusable(format!(
@@ -227,7 +365,7 @@ fn judge<'a>(
     };
     Ok(Judgment {
         key,
-        answer,
+        actual,
         outcome,
         reason,
     })
@@ -237,7 +375,7 @@ fn judge<'a>(
 ///
 /// # Errors
 /// Returns [`BlockError::Terminal`] when the answer does not encode.
-fn encode(key: &str, answer: &JevAnswer) -> Result<Value, BlockError> {
+fn encode(key: &str, answer: &impl Serialize) -> Result<Value, BlockError> {
     serde_json::to_value(answer)
         .map_err(|_| unusable(format!("the answer to question '{key}' is not JSON")))
 }
@@ -691,6 +829,174 @@ mod tests {
                 Err(BlockError::Terminal { .. })
             ));
         }
+    }
+
+    /// The Gemini Decisions twin of [`request`]: the same keys, with
+    /// Google's own Noul criteria.
+    fn google_request() -> ProviderRequest {
+        ProviderRequest::GeminiDecisions(
+            serde_json::from_value(json!({
+                "model": "gemini-decision-1", "input": "s", "questions": {
+                    "refund": {"type": "choice", "instructions": "x",
+                               "criteria": {"compliant": "a", "violation": "b", "unknown": "c"}},
+                    "billing": {"type": "noul", "instructions": "x",
+                                "criteria": {"true_description": "t", "false_description": "f"}},
+                    "privacy": {"type": "noul", "instructions": "x"},
+                    "compliance": {"type": "score", "instructions": "x",
+                                   "criteria": ["low", "mid", "high"]},
+                }
+            }))
+            .expect("request decodes"),
+        )
+    }
+
+    /// Apply `policy` to Google `answers` of [`google_request`].
+    fn apply_google(
+        policy: &VerdictTransform,
+        answers: serde_json::Value,
+    ) -> Result<(Verdict, Value), BlockError> {
+        let request = google_request();
+        let response = ProviderResponse::GeminiDecisions(
+            serde_json::from_value(json!({"answers": answers})).expect("response decodes"),
+        );
+        VerdictTransformer::new(policy, &request).apply(&response)
+    }
+
+    /// A Google Noul answer `p`, with Google's confidence.
+    fn google_noul(p: f64) -> serde_json::Value {
+        json!({"type": "noul", "noul": p, "confidence": 0.7})
+    }
+
+    /// Google's own answers feed the same leaf and `all` policies as Jev's:
+    /// mapped Choice, both Noul polarities at Google's 0.01 and 0.99 bounds
+    /// and the middle, fractional Score, and the aggregate mixtures, where a
+    /// failed member dominates an inconclusive one. Google's Noul confidence
+    /// stays in the actual value; a Noul outside Google's bounds, a missing
+    /// answer, and a Jev answer to a Google request are check errors.
+    ///
+    /// # Panics
+    /// Panics when a Google answer is judged otherwise than the policy says.
+    #[test]
+    fn google_answers_feed_the_same_policies() {
+        let outcome = |policy: &VerdictTransform, answers| {
+            apply_google(policy, answers)
+                .expect("usable answer")
+                .0
+                .outcome
+        };
+        let refund = VerdictTransform::Choice(ChoiceTransform {
+            question: "refund".into(),
+            outcomes: Some(BTreeMap::from([
+                ("compliant".into(), VerificationVerdict::Passed),
+                ("violation".into(), VerificationVerdict::Failed),
+                ("unknown".into(), VerificationVerdict::Inconclusive),
+            ])),
+        });
+        for (label, expected) in [
+            ("compliant", VerificationVerdict::Passed),
+            ("violation", VerificationVerdict::Failed),
+            ("unknown", VerificationVerdict::Inconclusive),
+        ] {
+            assert_eq!(outcome(&refund, choice("refund", label)), expected);
+        }
+        let noul = |expected| {
+            VerdictTransform::Probability(ProbabilityTransform {
+                question: "billing".into(),
+                expected,
+                pass_at: 0.9,
+                fail_at: 0.1,
+            })
+        };
+        for (expected, p, verdict) in [
+            (true, 0.99, VerificationVerdict::Passed),
+            (true, 0.01, VerificationVerdict::Failed),
+            (true, 0.5, VerificationVerdict::Inconclusive),
+            (false, 0.01, VerificationVerdict::Passed),
+            (false, 0.99, VerificationVerdict::Failed),
+        ] {
+            assert_eq!(
+                outcome(&noul(expected), json!({"billing": google_noul(p)})),
+                verdict,
+                "expected {expected}, p {p}"
+            );
+        }
+        let (_, actual) =
+            apply_google(&noul(true), json!({"billing": google_noul(0.99)})).expect("usable");
+        assert_eq!(actual, google_noul(0.99), "Google's confidence is kept");
+        let compliance = VerdictTransform::Score(ScoreTransform {
+            question: "compliance".into(),
+            operator: ComparisonOperator::GreaterThanOrEquals,
+            expected: 1.5,
+        });
+        let score = |score: f64| {
+            json!({"compliance": {"type": "score", "score": score, "confidence": 0.6,
+                                  "legend": {"0": "low", "1": "mid", "2": "high"},
+                                  "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6}}})
+        };
+        assert_eq!(
+            outcome(&compliance, score(1.5)),
+            VerificationVerdict::Passed
+        );
+        assert_eq!(
+            outcome(&compliance, score(1.4)),
+            VerificationVerdict::Failed
+        );
+
+        let all = VerdictTransform::authored(
+            "check.verdict_transform",
+            json!({"kind": "all", "transforms": [
+                {"kind": "probability", "question": "billing", "expected": false,
+                 "pass_at": 0.9, "fail_at": 0.1},
+                {"kind": "probability", "question": "privacy", "expected": false,
+                 "pass_at": 0.9, "fail_at": 0.1},
+            ]}),
+        )
+        .expect("aggregate holds");
+        for (privacy, expected) in [
+            (0.03, VerificationVerdict::Passed),
+            (0.98, VerificationVerdict::Failed),
+            (0.5, VerificationVerdict::Inconclusive),
+        ] {
+            let answers = json!({"privacy": google_noul(privacy), "billing": google_noul(0.02)});
+            assert_eq!(outcome(&all, answers), expected, "0.02/{privacy}");
+        }
+        let mixed = VerdictTransform::authored(
+            "check.verdict_transform",
+            json!({"kind": "all", "transforms": [
+                {"kind": "probability", "question": "privacy", "expected": false,
+                 "pass_at": 0.9, "fail_at": 0.1},
+                {"kind": "choice", "question": "refund",
+                 "outcomes": {"compliant": "passed", "violation": "failed", "unknown": "inconclusive"}},
+            ]}),
+        )
+        .expect("aggregate holds");
+        let mut answers = choice("refund", "unknown");
+        answers["privacy"] = google_noul(0.98);
+        let (verdict, actual) = apply_google(&mixed, answers).expect("usable");
+        assert_eq!(verdict.outcome, VerificationVerdict::Failed);
+        assert_eq!(actual["answers"]["privacy"], google_noul(0.98));
+        assert_eq!(actual["verdicts"]["refund"]["outcome"], "inconclusive");
+
+        for answers in [
+            json!({"billing": google_noul(0.995)}),
+            json!({"billing": google_noul(0.005)}),
+            json!({"billing": {"type": "noul", "noul": 0.5, "confidence": 1.5}}),
+            json!({}),
+        ] {
+            assert!(
+                matches!(
+                    apply_google(&noul(true), answers.clone()),
+                    Err(BlockError::Terminal { .. })
+                ),
+                "{answers}"
+            );
+        }
+        let request = google_request();
+        assert!(matches!(
+            VerdictTransformer::new(&noul(true), &request)
+                .apply(&response(json!({"billing": {"type": "noul", "noul": 0.5}}))),
+            Err(BlockError::Terminal { .. })
+        ));
     }
 
     /// The `all` policy over Noul `billing` and `privacy` (expected

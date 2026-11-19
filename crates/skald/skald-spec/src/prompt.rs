@@ -2350,7 +2350,8 @@ fn check_media_source(
     }
     if matches!(request, ProviderRequest::GeminiDecisions(_)) {
         if let MediaSource::Url { url: uri, .. } | MediaSource::File { uri, .. } = &media.source
-            && (uri.starts_with("gs://") || !uri.starts_with("https://"))
+            && (!uri.starts_with("https://")
+                || !crate::wire::google_decisions::decisions_uri_accepted(uri))
         {
             return Err(SkaldError::UnsupportedMediaForProvider {
                 provider,

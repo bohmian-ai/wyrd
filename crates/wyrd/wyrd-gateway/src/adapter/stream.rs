@@ -319,7 +319,7 @@ fn error_frame(wire: Wire, frames: &Frames, stop: Stop) -> Option<Vec<u8>> {
                 json!({"type": "error", "error": {"type": kind, "message": message}}),
             )
         }
-        (Frames::Native { .. }, Wire::Google | Wire::Jev) => return None,
+        (Frames::Native { .. }, Wire::Google | Wire::Jev | Wire::GoogleDecisions) => return None,
     };
     Some(format!("event: {event}\ndata: {data}\n\n").into_bytes())
 }
@@ -333,7 +333,7 @@ fn error_frame(wire: Wire, frames: &Frames, stop: Stop) -> Option<Vec<u8>> {
 /// terminates a stream.
 fn terminates(wire: Wire, responses: bool, data: &str, event: Option<&Value>) -> bool {
     match wire {
-        Wire::Jev => false,
+        Wire::Jev | Wire::GoogleDecisions => false,
         Wire::OpenAi if !responses => data == "[DONE]",
         Wire::OpenAi => event
             .and_then(|event| event.get("type"))
@@ -441,7 +441,7 @@ impl ChatChunks {
         match wire {
             Wire::Anthropic => self.anthropic(event),
             Wire::Google => self.google(event),
-            Wire::OpenAi | Wire::Jev => None,
+            Wire::OpenAi | Wire::Jev | Wire::GoogleDecisions => None,
         }
     }
 
@@ -529,7 +529,7 @@ impl ChatChunks {
         let usage = match wire {
             Wire::Anthropic => anthropic::chat_usage(&serde_json::from_value(merged).ok()?),
             Wire::Google => google::chat_usage(&serde_json::from_value(merged).ok()?),
-            Wire::OpenAi | Wire::Jev => return None,
+            Wire::OpenAi | Wire::Jev | Wire::GoogleDecisions => return None,
         };
         Some(self.envelope(Vec::new(), Some(usage)))
     }
@@ -1045,7 +1045,7 @@ impl Relay {
 /// never streams. At most [`USAGE_MEMBERS`] members are remembered.
 fn merge_usage(wire: Wire, event: &Value, merged: &mut Map<String, Value>) {
     let found = match wire {
-        Wire::Jev => event.get("usage"),
+        Wire::Jev | Wire::GoogleDecisions => event.get("usage"),
         Wire::OpenAi => event
             .get("usage")
             .or_else(|| event.pointer("/response/usage")),

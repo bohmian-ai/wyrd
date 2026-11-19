@@ -212,7 +212,7 @@ def test_validation_refuses_a_policy_on_a_prompt_without_decisions() -> None:
     with pytest.raises(WyrdError) as refused:
         service.validate()
 
-    assert "give the Agent a Jev system_one Prompt" in refusal(refused)
+    assert "give the Agent a Jev system_one or Google decisions Prompt" in refusal(refused)
 
 
 def test_a_corrected_policy_validates_after_its_refusal() -> None:

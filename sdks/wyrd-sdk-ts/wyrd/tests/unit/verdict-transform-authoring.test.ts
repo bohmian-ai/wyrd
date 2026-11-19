@@ -132,7 +132,7 @@ test.for([
 test("validation refuses a policy on a prompt without decisions", () => {
   const chat = judge(Prompt.openaiChat("gpt-4o", { messages: "Judge {{context}}" }));
   expect(refusal(desk(check({ kind: "choice", question: "refund" }, chat), chat))).toContain(
-    "give the Agent a Jev system_one Prompt",
+    "give the Agent a Jev system_one or Google decisions Prompt",
   );
 });
 

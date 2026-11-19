@@ -455,8 +455,36 @@ impl GoogleDecisionsContentView<'_> {
                 "a media block names exactly one of data and uri",
             ));
         }
+        if uri.is_some_and(|uri| !decisions_uri_accepted(uri)) {
+            return Err(GoogleDecisionsRequestError::new(
+                format!("{field}.uri"),
+                "gs:// and YouTube URIs are not accepted",
+            ));
+        }
         Ok(())
     }
+}
+
+/// Whether Decisions accepts media `uri`: it refuses Cloud Storage
+/// `gs://` and YouTube URIs.
+#[must_use]
+pub fn decisions_uri_accepted(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host
+        .split_once(':')
+        .map_or(host, |(host, _)| host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let youtube = ["youtube.com", "youtu.be"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
+    !scheme.eq_ignore_ascii_case("gs") && !youtube
 }
 
 impl GoogleDecisionsTextView<'_> {
@@ -648,6 +676,34 @@ mod tests {
             (
                 ask(json!({"q": {"type": "score", "instructions": "x", "criteria": ["a", ""]}})),
                 "levels must be non-empty",
+            ),
+            (
+                with(
+                    json!({"type": "image", "uri": "gs://bucket/a.png", "mime_type": "image/png"}),
+                    noul.clone(),
+                ),
+                "input.uri",
+            ),
+            (
+                with(
+                    json!([{"type": "video", "uri": "https://www.youtube.com/watch?v=x"}]),
+                    noul.clone(),
+                ),
+                "input[0].uri",
+            ),
+            (
+                with(
+                    json!([{"type": "video", "uri": "https://user@YouTube.COM:443/watch?v=x"}]),
+                    noul.clone(),
+                ),
+                "input[0].uri",
+            ),
+            (
+                with(
+                    json!([{"type": "image", "uri": "GS://bucket/a.png"}]),
+                    noul.clone(),
+                ),
+                "input[0].uri",
             ),
             (with(json!(""), noul.clone()), "input: must be non-empty"),
             (with(json!([]), noul.clone()), "input: must hold"),

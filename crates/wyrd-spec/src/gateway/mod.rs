@@ -195,6 +195,8 @@ pub enum GatewayOperation {
     Batches,
     /// Jev `systemone` keyed questions, served only by the Jev adapter.
     SystemOne,
+    /// Gemini Decisions keyed questions, served only by the Gemini adapter.
+    Decisions,
 }
 
 impl GatewayOperation {
@@ -351,6 +353,11 @@ mod tests {
             json!("system_one")
         );
         assert!(!GatewayOperation::SystemOne.streams());
+        assert_eq!(
+            serde_json::to_value(GatewayOperation::Decisions).expect("serializes"),
+            json!("decisions")
+        );
+        assert!(!GatewayOperation::Decisions.streams());
         assert!(serde_json::from_value::<GatewayOperation>(json!("rerank")).is_err());
     }
 

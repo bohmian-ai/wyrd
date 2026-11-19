@@ -18,6 +18,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use skald_spec::wire::google_decisions::{GoogleDecisionsRequest, GoogleDecisionsResponse};
 use skald_spec::wire::jev::{JevRequest, JevResponse};
 
 // Native dialect requests validate through their owned decode.
@@ -25,6 +26,7 @@ skald_spec::borrowed_as_self!(
     GatewayAnthropicMessagesRequest,
     GatewayGeminiGenerateContentRequest,
     GatewayJevRequest,
+    GatewayGeminiDecisionsRequest,
 );
 
 /// `POST /v1/messages` request: an Anthropic Messages body whose `model` is an
@@ -180,6 +182,28 @@ pub struct GatewayJevResponse(
     pub JevResponse,
 );
 
+/// `POST /v1/decisions` request: a Gemini Decisions body whose `model` is a
+/// Gemini decision model, served only by Gemini deployments.
+///
+/// Like the Jev contract it is closed: an unknown member, input block,
+/// question form, or broken documented bound is refused before any provider
+/// IO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct GatewayGeminiDecisionsRequest(
+    /// The Gemini Decisions body.
+    pub GoogleDecisionsRequest,
+);
+
+/// Buffered `POST /v1/decisions` answer: intact keyed answers, each with
+/// Google's confidence, and Google's token usage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct GatewayGeminiDecisionsResponse(
+    /// The Gemini Decisions answer.
+    pub GoogleDecisionsResponse,
+);
+
 #[cfg(feature = "server")]
 super::openai::openapi_schema!(
     GatewayAnthropicMessagesRequest,
@@ -188,6 +212,8 @@ super::openai::openapi_schema!(
     GatewayGeminiGenerateContentResponse,
     GatewayJevRequest,
     GatewayJevResponse,
+    GatewayGeminiDecisionsRequest,
+    GatewayGeminiDecisionsResponse,
 );
 
 /// Anthropic error envelope of a gateway-originated refusal on

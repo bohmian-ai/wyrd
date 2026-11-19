@@ -34,6 +34,7 @@ use skald_providers::RequestBody;
 use skald_spec::ProviderResponse;
 use skald_spec::wire::anthropic_messages::{AnthropicMessagesRequest, AnthropicUsage};
 use skald_spec::wire::borrowed::IgnoredObject;
+use skald_spec::wire::google_decisions::{GoogleDecisionsRequestView, GoogleDecisionsUsage};
 use skald_spec::wire::google_generate::{GoogleGenerateContentRequest, GoogleUsageMetadata};
 use skald_spec::wire::jev::{JevRequest, JevUsage};
 use skald_spec::wire::openai_chat::{
@@ -76,6 +77,8 @@ pub enum IngressDialect {
     VertexGenerateContent,
     /// Native Jev `systemone` questions.
     Jev,
+    /// Native Gemini Decisions questions.
+    GeminiDecisions,
 }
 
 /// A requested operation or feature the selected deployment cannot represent.
@@ -109,14 +112,19 @@ pub(crate) enum Wire {
     Google,
     /// Jev `systemone`.
     Jev,
+    /// Gemini Decisions, which never streams.
+    GoogleDecisions,
 }
 
 impl Wire {
-    /// Protocol family `adapter` speaks.
-    pub(crate) const fn of(adapter: &ProviderAdapter) -> Self {
+    /// Protocol family `adapter` speaks for `operation`.
+    pub(crate) const fn of(adapter: &ProviderAdapter, operation: GatewayOperation) -> Self {
         match adapter {
             ProviderAdapter::OpenAi | ProviderAdapter::OpenAiCompatible { .. } => Self::OpenAi,
             ProviderAdapter::Anthropic => Self::Anthropic,
+            ProviderAdapter::Gemini if matches!(operation, GatewayOperation::Decisions) => {
+                Self::GoogleDecisions
+            }
             ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. } => Self::Google,
             ProviderAdapter::Jev => Self::Jev,
         }
@@ -276,13 +284,19 @@ pub(crate) fn check<'a>(
             }
             // A batch body carries no model; its input file names the model.
             GatewayOperation::Batches => Ok(Target::Native(native(body, None)?)),
-            GatewayOperation::SystemOne => {
+            GatewayOperation::SystemOne | GatewayOperation::Decisions => {
                 Err(unsupported_operation(operation, &deployment.adapter))
             }
         },
         (IngressDialect::Jev, ProviderAdapter::Jev) if operation == GatewayOperation::SystemOne => {
             jev::check(body, model)?;
             Ok(Target::Jev)
+        }
+        (IngressDialect::GeminiDecisions, ProviderAdapter::Gemini)
+            if operation == GatewayOperation::Decisions =>
+        {
+            decisions(body, model)?;
+            Ok(Target::Native(native(body, Some(model))?))
         }
         (IngressDialect::OpenAi, ProviderAdapter::Jev) if chat => {
             Ok(Target::JevChat(jev::chat_questions(&chat_view(body)?)?))
@@ -725,6 +739,25 @@ fn unsupported_operation(
             adapter_name(adapter)
         ),
     )
+}
+
+/// Checks a native Decisions `body` on its borrowed projection, applying the
+/// documented Google bounds with the deployment's native `model`; the body
+/// itself then forwards natively, never decoded into an owned request.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedRequest`] naming `body` when it is not a Decisions
+/// request (unknown members, generation options and tools included), or the
+/// member that breaks a documented bound.
+fn decisions(body: &RequestJson, model: &str) -> Result<(), UnsupportedRequest> {
+    let mut request = body.view::<GoogleDecisionsRequestView>().map_err(|error| {
+        UnsupportedRequest::new("body", format!("is not a valid Decisions request: {error}"))
+    })?;
+    request.model = model;
+    request
+        .validate()
+        .map_err(|error| UnsupportedRequest::new(error.field, error.reason))
 }
 
 /// Borrows a native body, applying `model` when the dialect carries it in the
@@ -1194,7 +1227,7 @@ fn usage(wire: Wire, body: &Value) -> AttemptUsage {
 /// precedence order.
 const fn usage_names(wire: Wire) -> &'static [&'static str] {
     match wire {
-        Wire::OpenAi | Wire::Anthropic | Wire::Jev => &["usage"],
+        Wire::OpenAi | Wire::Anthropic | Wire::Jev | Wire::GoogleDecisions => &["usage"],
         Wire::Google => &["usage_metadata", "usageMetadata"],
     }
 }
@@ -1318,6 +1351,13 @@ fn counted(wire: Wire, object: &Value) -> AttemptUsage {
         }),
         Wire::Jev => typed::<JevUsage>(object)
             .map(|(usage, json)| (usage.input_tokens, Some(usage.output_tokens), json)),
+        Wire::GoogleDecisions => typed::<GoogleDecisionsUsage>(object).map(|(usage, json)| {
+            (
+                usage.total_input_tokens,
+                Some(usage.total_output_tokens),
+                json,
+            )
+        }),
     };
     let Some((input, output, json)) = counts else {
         return AttemptUsage::default();

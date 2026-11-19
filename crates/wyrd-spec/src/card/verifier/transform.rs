@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use skald_spec::ProviderRequest;
+use skald_spec::wire::google_decisions::GoogleDecisionsQuestion;
 use skald_spec::wire::jev::JevQuestion;
 
 use super::AgentCall;
@@ -265,6 +266,28 @@ impl<'a> DecisionQuestionView<'a> {
             },
         }
     }
+
+    /// The view of one Gemini Decisions question.
+    #[must_use]
+    pub fn google(question: &'a GoogleDecisionsQuestion) -> Self {
+        match question {
+            GoogleDecisionsQuestion::Noul { .. } => Self {
+                form: QuestionForm::Noul,
+                labels: None,
+                levels: None,
+            },
+            GoogleDecisionsQuestion::Choice { criteria, .. } => Self {
+                form: QuestionForm::Choice,
+                labels: Some(criteria),
+                levels: None,
+            },
+            GoogleDecisionsQuestion::Score { criteria, .. } => Self {
+                form: QuestionForm::Score,
+                labels: None,
+                levels: Some(criteria.len()),
+            },
+        }
+    }
 }
 
 /// The keyed questions of a fixed decision `request`, or `None` for a
@@ -278,6 +301,13 @@ pub fn decision_questions(
             jev.questions
                 .iter()
                 .map(|(key, question)| (key.as_str(), DecisionQuestionView::jev(question)))
+                .collect(),
+        ),
+        ProviderRequest::GeminiDecisions(google) => Some(
+            google
+                .questions
+                .iter()
+                .map(|(key, question)| (key.as_str(), DecisionQuestionView::google(question)))
                 .collect(),
         ),
         _ => None,
@@ -574,7 +604,7 @@ impl VerdictTransform {
             return Err(refuse(
                 "verdict_transform_prompt",
                 path,
-                "verdict_transform reads a fixed decision answer; give the Agent a Jev system_one Prompt, or remove verdict_transform and declare `response_format: verdict`",
+                "verdict_transform reads a fixed decision answer; give the Agent a Jev system_one or Google decisions Prompt, or remove verdict_transform and declare `response_format: verdict`",
             ));
         };
         match self.leaf() {
@@ -783,6 +813,41 @@ mod tests {
                 (field.to_owned(), "verdict_transform".to_owned())
             );
         }
+    }
+
+    /// A Google Decisions Prompt is a fixed decision request: its keyed
+    /// questions check a policy as a Jev Prompt's do.
+    ///
+    /// # Panics
+    /// Panics when a matching policy is refused or a mismatch is accepted.
+    #[test]
+    fn google_decisions_prompts_check_policies_like_jev() {
+        let request = skald_spec::ProviderRequest::GeminiDecisions(
+            serde_json::from_value(serde_json::json!({
+                "model": "gemini-decision-1", "input": "s", "questions": {
+                    "refund": {"type": "noul", "instructions": "x"},
+                    "tone": {"type": "score", "instructions": "x", "criteria": ["low", "high"]},
+                }
+            }))
+            .expect("request decodes"),
+        );
+        let policy = |value: Value| {
+            super::VerdictTransform::authored("check.verdict_transform", value)
+                .expect("self-contained rules hold")
+        };
+        policy(leaf("refund"))
+            .validate_for(&request, "check.verdict_transform")
+            .expect("refund is a Noul question of the Prompt");
+        let error = policy(leaf("tone"))
+            .validate_for(&request, "check.verdict_transform")
+            .expect_err("a Score question is not a Noul question");
+        assert_eq!(
+            refusal(error),
+            (
+                "check.verdict_transform.kind".to_owned(),
+                "verdict_transform".to_owned()
+            )
+        );
     }
 
     /// Against the resolved Prompt, each leaf of an `all` policy is checked

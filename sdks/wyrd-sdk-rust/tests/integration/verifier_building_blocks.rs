@@ -1396,41 +1396,33 @@ async fn trace_check_judges_span_order_and_attributes() {
     desk.deployment.shutdown().await;
 }
 
-/// A judge whose output is not a closed Verdict, or whose pass cites a
-/// location the original answer does not have, leaves `follows-policy`
-/// inconclusive with its reason; neither counts as a pass.
+/// A judge whose output is not a closed Verdict leaves `follows-policy`
+/// inconclusive with its reason, never a pass. A pass citing a location the
+/// original answer does not have keeps its judgment: the bad reference is
+/// rejected with its reason, visible in the result and its details, and is
+/// never accepted as evidence.
 ///
 /// # Panics
-/// Panics when a review is refused or the judged outcome differs.
+/// Panics when a review is refused, the judged outcome differs, or the
+/// rejected citation is missing or accepted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn invalid_judge_verdicts_are_inconclusive() {
     let desk = PolicyDesk::start().await;
 
-    for marker in ["JUDGE-MALFORMED", "JUDGE-FOREIGN-CITE"] {
-        let result = desk
-            .review(review(
-                &format!("{marker}: refunds follow our policy."),
-                50,
-                None,
-            ))
-            .await;
-
-        let judged = requirement(&result, "follows-policy");
-        assert_eq!(
-            judged.outcome,
-            RequirementOutcome::Inconclusive,
-            "{marker}: {judged:?}"
-        );
-        assert!(!judged.reason.is_empty(), "{marker}: it says why");
-        assert_eq!(
-            result.outcome.verdict,
-            VerificationVerdict::Inconclusive,
-            "{marker}"
-        );
-    }
-    let result = desk.review(review("JUDGE-MALFORMED", 50, None)).await;
+    let result = desk
+        .review(review(
+            "JUDGE-MALFORMED: refunds follow our policy.",
+            50,
+            None,
+        ))
+        .await;
     let malformed = requirement(&result, "follows-policy");
+    assert_eq!(
+        malformed.outcome,
+        RequirementOutcome::Inconclusive,
+        "{malformed:?}"
+    );
     assert!(
         malformed
             .reason
@@ -1438,6 +1430,42 @@ async fn invalid_judge_verdicts_are_inconclusive() {
             && !malformed.reason.contains("not a verdict"),
         "{malformed:?}"
     );
+    assert_eq!(result.outcome.verdict, VerificationVerdict::Inconclusive);
+
+    let result = desk
+        .review(review(
+            "JUDGE-FOREIGN-CITE: refunds follow our policy.",
+            50,
+            None,
+        ))
+        .await;
+    let foreign = Citation {
+        slot: "answer".parse().expect("slot name"),
+        locator: Some(Locator::JsonPointer("/note".to_owned())),
+    };
+    let judged = requirement(&result, "follows-policy");
+    assert_eq!(
+        (
+            judged.outcome,
+            judged.reason.as_str(),
+            judged.citations.len()
+        ),
+        (RequirementOutcome::Passed, "see the note", 0),
+        "{judged:?}"
+    );
+    let details = desk.deployment.details(result.execution_id).await;
+    for rejected in [
+        &judged.rejected_citations,
+        &checked(&details, "follows-policy")
+            .result
+            .rejected_citations,
+    ] {
+        let [rejected] = &rejected[..] else {
+            panic!("one rejected citation: {rejected:?}");
+        };
+        assert_eq!(rejected.citation, foreign);
+        assert!(rejected.reason.contains("has no location"), "{rejected:?}");
+    }
     desk.deployment.shutdown().await;
 }
 
@@ -1479,8 +1507,9 @@ async fn judge_repairs_an_invalid_verdict() {
 }
 
 /// The code check's valid failed Verdict fails `names-the-policy` citing the
-/// answer; a malformed Verdict, a citation of a slot the Verifier declares
-/// no input for, forbidden host access, and a check outliving the code
+/// answer; a citation of a slot the Verifier declares no input for is
+/// rejected with its reason without changing the code's judgment; a
+/// malformed Verdict, forbidden host access, and a check outliving the code
 /// deadline are each inconclusive with their reason.
 ///
 /// # Panics
@@ -1498,12 +1527,22 @@ async fn code_check_fails_with_citations_and_is_inconclusive_otherwise() {
     );
     assert_eq!(failed.outcome.verdict, VerificationVerdict::Failed);
 
-    for text in [
-        "CODE-MALFORMED",
-        "CODE-FOREIGN-CITE",
-        "CODE-FORBIDDEN",
-        "CODE-SPIN",
-    ] {
+    let foreign = desk.review(review("CODE-FOREIGN-CITE", 50, None)).await;
+    let named = requirement(&foreign, "names-the-policy");
+    assert_eq!(
+        (named.outcome, named.citations.len()),
+        (RequirementOutcome::Passed, 0),
+        "{named:?}"
+    );
+    let [rejected] = &named.rejected_citations[..] else {
+        panic!("one rejected citation: {named:?}");
+    };
+    assert_eq!(
+        (rejected.citation.slot.as_str(), rejected.reason.as_str()),
+        ("receipt", "slot receipt is not evidence this check reaches")
+    );
+
+    for text in ["CODE-MALFORMED", "CODE-FORBIDDEN", "CODE-SPIN"] {
         let result = desk.review(review(text, 50, None)).await;
 
         let named = requirement(&result, "names-the-policy");

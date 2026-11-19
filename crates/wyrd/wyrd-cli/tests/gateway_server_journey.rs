@@ -122,8 +122,9 @@ fn document(dir: &Path, name: &str, value: &Value) -> String {
 }
 
 /// An administrator drives the credential, deployment, and capture lifecycle
-/// through the compiled CLI; a reader is denied and a referenced credential
-/// cannot be deleted.
+/// through the compiled CLI, including a Gemini deployment declaring the
+/// `decisions` capability and an `OpenAI` one refused for it; a reader is
+/// denied and a referenced credential cannot be deleted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the serialized Postgres-backed CLI journey lane"]
 async fn gateway_commands_manage_redacted_tenant_configuration() {
@@ -191,6 +192,77 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
     ));
     let listed = ok_json(&gateway(&endpoint, &token, &["deployment", "list"]));
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
+
+    // Gemini Decisions is an ordinary capability: a Gemini deployment
+    // declares and reads it back, and an adapter that cannot serve it is
+    // refused.
+    ok_json(&gateway_stdin(
+        &endpoint,
+        &token,
+        &["credential", "put", "--file", "-"],
+        &json!({
+            "name": "google",
+            "provider": "gemini",
+            "source": {"managed_secret": {"secret": "google-cli-key"}},
+        })
+        .to_string(),
+    ));
+    let decide = document(
+        dir.path(),
+        "decide.json",
+        &json!({
+            "name": "decide",
+            "adapter": "gemini",
+            "auth": {"api_key_header": {"header": "x-goog-api-key", "credential": "google"}},
+            "capabilities": ["decisions"],
+        }),
+    );
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "put", "--file", &decide],
+    ));
+    assert_eq!(
+        ok_json(&gateway(
+            &endpoint,
+            &token,
+            &["deployment", "get", "decide"]
+        ))["capabilities"],
+        json!(["decisions"])
+    );
+    let mismatched = document(
+        dir.path(),
+        "mismatched.json",
+        &json!({
+            "name": "mismatched",
+            "adapter": "openai",
+            "auth": {"bearer": {"credential": "primary"}},
+            "capabilities": ["decisions"],
+        }),
+    );
+    let refused = problem(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "put", "--file", &mismatched],
+    ));
+    assert_eq!(
+        (&refused["status"], &refused["code"]),
+        (
+            &json!(400),
+            &json!("WYRD_GATEWAY_400_INVALID_CONFIGURATION")
+        ),
+        "{refused}"
+    );
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "delete", "decide"],
+    ));
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["credential", "delete", "google"],
+    ));
 
     let conflict = problem(&gateway(
         &endpoint,

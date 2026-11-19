@@ -1639,3 +1639,55 @@ fn an_undeclared_document_offers_only_its_whole_source() {
         [evidence_at(None), evidence_at(None), evidence_at(None)]
     );
 }
+
+/// Every reference an attempt issues holds process memory until the
+/// attempt's workspace is released, so repeated evidence reads cannot grow
+/// the reference collection past the ledger: once it is full, the next
+/// read stops busy, as any other admission failure does.
+///
+/// # Panics
+/// Panics when issued references hold nothing, outlive the workspace, or
+/// grow past a full ledger.
+#[test]
+fn issued_references_are_charged_until_the_attempt_ends() {
+    let mut workspace = open(vec![staged(
+        "/inputs/policy.txt",
+        b"refunds within 30 days\n".to_vec(),
+        MediaFormat::Text,
+    )])
+    .expect("materializes");
+    let memory = ByteLedger::new(1 << 20);
+    workspace.memory = Some(memory.clone());
+    let references = EvidenceReferences::new();
+
+    workspace
+        .read_evidence("/inputs/policy.txt", 0, &references)
+        .expect("evidence read");
+    let one = memory.used();
+    assert!(one > 0, "an issued reference holds memory");
+    workspace
+        .read_evidence("/inputs/policy.txt", 0, &references)
+        .expect("evidence read");
+    assert_eq!(memory.used(), 2 * one, "each issued reference is charged");
+    drop(workspace);
+    assert_eq!(
+        memory.used(),
+        0,
+        "the attempt's end releases its references"
+    );
+
+    let mut workspace = open(vec![staged(
+        "/inputs/policy.txt",
+        b"refunds within 30 days\n".to_vec(),
+        MediaFormat::Text,
+    )])
+    .expect("materializes");
+    let full = ByteLedger::new(23 + one);
+    workspace.memory = Some(full.clone());
+    workspace
+        .read_evidence("/inputs/policy.txt", 0, &references)
+        .expect("room for one reference");
+    let refused = workspace.read_evidence("/inputs/policy.txt", 0, &references);
+    assert!(busy_stop(&refused, "memory"), "{refused:?}");
+    assert_eq!(full.used(), one, "the refused read issued nothing");
+}

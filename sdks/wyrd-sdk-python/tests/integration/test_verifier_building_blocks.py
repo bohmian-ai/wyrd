@@ -1854,6 +1854,16 @@ EVIDENCE_DOCS: dict[str, str | bytes] = {
 """A return policy and its terms, the original evidence an evidence judge searches."""
 
 
+@pytest.fixture(scope="module")
+def evidence_desk(
+    cards: Cards, wyrd_server: WyrdTestServer, tmp_path_factory: pytest.TempPathFactory
+) -> Probe:
+    """The ``evidence-desk`` Service over ``EVIDENCE_DOCS``, uploaded once as ``evidence-docs`` 1.0.0."""
+    home = tmp_path_factory.mktemp("evidence-desk")
+    cards.upload_artifact(tree(home / "source", EVIDENCE_DOCS), pinned_upload("evidence-docs"))
+    return Probe(cards, wyrd_server, home / "probe", "evidence-desk")
+
+
 def judged(
     probe: Probe, script: list[tuple[str, dict[str, object]]], judge: dict[str, object]
 ) -> tuple[list[Any], RequirementResult]:
@@ -1875,10 +1885,9 @@ def evidence(found: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
 
 
 def test_a_judge_cites_the_evidence_its_tools_returned(
-    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+    evidence_desk: Probe, receiver: Receiver
 ) -> None:
-    cards.upload_artifact(tree(tmp_path / "source", EVIDENCE_DOCS), pinned_upload("evidence-docs"))
-    probe = Probe(cards, wyrd_server, tmp_path / "probe", "evidence-desk")
+    probe = evidence_desk
     script: list[tuple[str, dict[str, object]]] = [
         ("fs.list", {"path": "/inputs/docs"}),
         ("fs.search", {"query": "reimburse", "view": "evidence"}),
@@ -1938,6 +1947,45 @@ def test_a_judge_cites_the_evidence_its_tools_returned(
         "required": ["reference"],
         "additionalProperties": False,
     }, schema
+
+
+def test_a_judge_cites_only_references_its_own_attempt_returned(
+    evidence_desk: Probe, receiver: Receiver
+) -> None:
+    probe = evidence_desk
+    search: list[tuple[str, dict[str, object]]] = [
+        ("fs.search", {"query": "30 days", "view": "evidence"})
+    ]
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in search]
+
+    def cites(*cite: dict[str, object]) -> RequirementResult:
+        return judged(probe, search, {"calls": calls, "cite": list(cite)})[1]
+
+    asked = len(receiver.to("/v1/chat/completions"))
+    first = cites({"result": 0, "item": 0})
+    [returned] = [
+        json.loads(each["content"])
+        for each in receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+        if each.get("role") == "tool"
+    ]
+    earlier = returned["matches"][0]["reference"]
+    assert first["outcome"] == "passed", first
+    [cited] = first["citations"]
+
+    # Optional citations do not soften a reference this attempt's tools never returned.
+    refused = {
+        "invented": cites({"reference": "ref-0000000000000000-1"}),
+        "expired": cites({"reference": earlier}),
+        "beside a valid one": cites({"result": 0, "item": 0}, {"reference": earlier}),
+    }
+    for case, result in refused.items():
+        assert result["outcome"] == "inconclusive", (case, result)
+        assert "did not return" in result["reason"], (case, result)
+        assert "ref-" not in result["reason"], "the reason never echoes model output"
+        assert result.get("citations", []) == [], (case, result)
+        assert "rejected_citations" not in result, (case, result)
+    # The same passage, issued again in a later attempt, is cited canonically there.
+    assert cites({"result": 0, "item": 0})["citations"] == [cited]
 
 
 THREE_PAGES = FIXTURES / "cards/verifier_building_blocks/samples/three-pages.pdf"

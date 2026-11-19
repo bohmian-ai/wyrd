@@ -1274,6 +1274,82 @@ mod tests {
 
     use super::{HostWork, ToolCallsOwner};
 
+    /// Each attempt's references are its own: IDs issued concurrently from
+    /// many threads are unique and resolve to their own citation, a clone
+    /// shares them, and no other attempt's collection, whether concurrent,
+    /// another check's or tenant's, or a retry's fresh one, resolves them.
+    /// A passage `emit` does not show issues nothing.
+    ///
+    /// # Panics
+    /// Panics when an ID repeats, resolves to another citation, or resolves
+    /// outside its own attempt.
+    #[test]
+    fn references_resolve_only_in_the_attempt_that_issued_them() {
+        use wyrd_spec::ids::SlotName;
+        use wyrd_spec::verification::execution::{Citation, Locator};
+
+        use super::EvidenceReferences;
+
+        let line = |n: u32| Citation {
+            slot: SlotName::new("evidence").expect("slot"),
+            locator: Some(Locator::Lines { start: n, end: n }),
+        };
+        let [mine, other] = [EvidenceReferences::new(), EvidenceReferences::new()];
+        let issued: Vec<(String, Citation)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=8)
+                .map(|n| {
+                    let (mine, other) = (mine.clone(), other.clone());
+                    scope.spawn(move || {
+                        let mut ids = Vec::new();
+                        for references in [&mine, &other] {
+                            references.issue_with(&line(n), |id| {
+                                ids.push((id.to_owned(), line(n)));
+                                true
+                            });
+                        }
+                        ids
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("issues"))
+                .collect()
+        });
+        let ids: std::collections::BTreeSet<&str> =
+            issued.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 16, "every issued ID is unique");
+        for (id, citation) in &issued {
+            let (owner, outsider) = if other.resolve(id).is_some() {
+                (&other, &mine)
+            } else {
+                (&mine, &other)
+            };
+            assert_eq!(owner.resolve(id).as_ref(), Some(citation), "{id}");
+            assert_eq!(
+                outsider.resolve(id),
+                None,
+                "{id} resolves only where it was issued"
+            );
+            assert_eq!(
+                EvidenceReferences::new().resolve(id),
+                None,
+                "a retry starts with none"
+            );
+        }
+        let mut offered = String::new();
+        assert!(!mine.issue_with(&line(9), |id| {
+            offered = id.to_owned();
+            false
+        }));
+        assert_eq!(
+            mine.resolve(&offered),
+            None,
+            "an unshown passage issues nothing"
+        );
+        assert_eq!(mine.resolve("ref-0000000000000000-1"), None);
+    }
+
     /// Host work a test holds until it releases it.
     fn held(release: &Arc<Notify>, ended: &Arc<AtomicBool>) -> super::Settlement {
         let (release, ended) = (Arc::clone(release), Arc::clone(ended));

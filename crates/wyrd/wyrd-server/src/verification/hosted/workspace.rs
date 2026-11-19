@@ -716,6 +716,9 @@ pub struct Workspace {
     free: Option<FreeRoots>,
     /// Evidence views of `fs.extract` outputs by `/work` path.
     views: std::sync::Mutex<BTreeMap<String, ExtractedView>>,
+    /// Process memory the evidence references this attempt issued hold,
+    /// returned with the workspace when the attempt ends.
+    issued: std::sync::Mutex<Option<ByteCharge>>,
 }
 
 impl Workspace {
@@ -784,6 +787,7 @@ impl Workspace {
             memory: None,
             free: None,
             views: std::sync::Mutex::default(),
+            issued: std::sync::Mutex::default(),
         }
     }
 
@@ -1269,6 +1273,40 @@ impl Workspace {
             .transpose()
     }
 
+    /// Offer `citation`'s next reference to `emit` as
+    /// [`EvidenceReferences::issue_with`] does, charging process memory for
+    /// the citation the collection keeps while the attempt lives; a passage
+    /// `emit` does not show returns its charge.
+    ///
+    /// # Errors
+    /// Returns a busy host stop, issuing nothing, when process memory cannot
+    /// hold one more reference now.
+    fn issue(
+        &self,
+        references: &EvidenceReferences,
+        citation: &Citation,
+        emit: impl FnOnce(&str) -> bool,
+    ) -> Result<bool, ToolError> {
+        let bytes = (std::mem::size_of::<Citation>() + citation.slot.as_str().len()) as u64
+            + match &citation.locator {
+                Some(Locator::JsonPointer(pointer)) => pointer.len() as u64,
+                _ => 0,
+            };
+        let mut held = self
+            .issued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.as_mut() {
+            Some(charge) => charge.try_grow(bytes).map_err(|_| memory_busy())?,
+            None => *held = self.charge_memory(bytes)?,
+        }
+        let shown = references.issue_with(citation, emit);
+        if !shown && let Some(charge) = held.as_mut() {
+            charge.shrink(bytes);
+        }
+        Ok(shown)
+    }
+
     /// Bytes `/work` holds on disk now.
     fn work_held(&self) -> u64 {
         walkdir(&self.work_dir(), usize::MAX)
@@ -1433,9 +1471,9 @@ impl Workspace {
             .iter()
             .flat_map(|(citation, text)| pieces(text, piece).map(move |text| (citation, text)));
         for (index, (citation, text)) in pieces.enumerate().skip(start) {
-            let shown = references.issue_with(citation, |reference| {
+            let shown = self.issue(references, citation, |reference| {
                 out.push(json!({"text": text, "reference": reference, "source": citation}))
-            });
+            })?;
             if !shown {
                 if out.items.is_empty() {
                     return Err(invalid(
@@ -1605,14 +1643,14 @@ impl Workspace {
                 let Some(found) = matcher.find(text) else {
                     continue;
                 };
-                let shown = references.issue_with(citation, |reference| {
+                let shown = self.issue(references, citation, |reference| {
                     matches.push(json!({
                         "path": path,
                         "text": snippet(text, found.start()),
                         "reference": reference,
                         "source": citation,
                     }))
-                });
+                })?;
                 if !shown {
                     return Ok(
                         json!({"matches": matches.items, "truncated": true, "unavailable": unavailable}),

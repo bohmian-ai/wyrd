@@ -191,7 +191,13 @@ failures or introducing broader promises.
      - Input converts once through the existing JSON boundary into `GoogleDecisionsInput`, and the shared
        `skald-prompt::gemini_decisions` builder validates the serialized request's borrowed view.
      - No per-call Prompt, media or question-map copy was added beyond the Jev path.
-     - Limitation: no matched allocation measurement was taken; it remains with packet verification ownership.
+     - The Rust builders `skald-prompt/src/builder.rs::{jev, gemini_decisions}` do identical work: check the
+       model, build the owned request by moving the caller's input and questions, serialize once to a `Value`,
+       deserialize and validate its borrowed view, drop it, and finalize. Inspection therefore establishes
+       preservation, so the README's measurement trigger does not apply.
+     - No matched allocation run was taken. The only existing heap tool (`wyrd-benchmark::heap`) samples about
+       once per 512 KiB and cannot resolve one constructor without new harness code, which the packet does not
+       authorize. A measured run is the maintainer's call, as it was for TASK-001 R1-5.
    - Behavioral verification: PASS. TDD: VIOLATED. The SDK journeys were written after the bindings, and the only
      failure they found was a stub gap (`GatewayOperation` lacked `"decisions"`), fixed in `gateway_admin/_policy.py`.
 
@@ -355,11 +361,25 @@ failures or introducing broader promises.
    constructor assertions fail initially where Decisions is absent.
 
    Evidence:
-   - Regressions: the Rust `gateway_jev` and `gateway_inference` modules, Python `test_gateway_jev.py` and TS
-     `gateway-jev.test.ts` stay in `test:gateway:journey` (run once at change review per packet ownership).
+   - Regressions: `mise run test:gateway:journey` ran in full.
+     - Rust gateway target: 18 + 2 vault passed, covering GenerateContent, Messages, OpenAI families and the new
+       Decisions journey.
+     - CLI: 3 passed. MCP admin: 1 passed. Rust SDK `gateway_admin|gateway_decisions|gateway_inference|gateway_jev`: 44 passed.
+     - Python gateway: 90 passed.
+     - TS: 58/60 on the first run, then 60/60 after the fix below (`mise run ts:test:gateway:journey:inner` under `PG`).
      The MCP `jev_policy_judgments_read_back_through_mcp` ran GREEN beside the new MCP test.
-     `operations::responses_audio_and_batches_dispatch_through_the_public_server` and the Gemini GenerateContent
-     native journey share the `test:gateway:native` target.
+   - Diagnosis of the TS failure, a pre-existing TASK-002 regression:
+     - **Symptom:** `gateway-jev.test.ts` "jev refund example judges … as documented" failed with
+       `spec hash mismatch` at `WyrdState.declare` (`:1115`) in the full file run, and passed alone.
+     - **Evidence:** the traced declaration carries `safe-answer` 1.0.0. `safetyDesk` (`:818`) declares an inline
+       `Verifier("safe-answer")` 1.0.0 on the file-scoped server (`:293-312`). `14ad42426` added
+       `verifiers/safe-answer.yaml` (also `safe-answer` 1.0.0, different spec) to `examples/gateway-setup/refund-desk.yaml:15`.
+     - **Cause:** two specs share one Card identity in one tenant, and the later declaration is refused.
+     - **Fix site:** the TS helper, not the documented example. The Verifier is renamed `typed-safe-answer`
+       (requirement IDs unchanged), following the `typed-refund-desk` precedent of `9a0b91125`.
+     - **Other callers checked:** Python (`test_gateway_jev.py`) and Rust (`gateway_jev.rs`) start a server per
+       test and are not exposed. A read-only diagnostician independently returned the same cause, fix site and
+       affected callers.
    - Ordinary Google Agent action: `sdks/wyrd-sdk-python/tests/unit/cards/test_verdict_transform_authoring.py::test_a_gemini_decisions_agent_action_keeps_action_semantics`.
      Typed questions build a Decisions Agent that `Action.agent` accepts and that refuses `verdict_transform`.
      The Pydantic-free script covers the dictionary form. `uv run python -m pytest -q tests/unit/cards/test_verdict_transform_authoring.py tests/unit/test_public_exports.py`: 65 passed.

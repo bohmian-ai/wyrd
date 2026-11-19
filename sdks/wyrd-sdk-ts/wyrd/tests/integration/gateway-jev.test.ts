@@ -803,9 +803,10 @@ function safetyJudge(): verify.Agent {
 }
 
 /**
- * `safe-support` at `version`: `judge` verified by `safe-answer`, each
+ * `safe-support` at `version`: `judge` verified by `typed-safe-answer`, each
  * requirement reading the one `context` object through its policy, retained
- * under `capture`. Each story declares its own version on the shared server.
+ * under `capture`. Each story declares its own version on the shared server, and the
+ * name differs from the example's `safe-answer` the refund example declares there.
  */
 function safetyDesk(
   requirements: Readonly<Record<string, verify.VerdictTransform>>,
@@ -815,7 +816,7 @@ function safetyDesk(
     judge = safetyJudge(),
   }: { capture?: CardTypes.ContextCapture; judge?: verify.Agent | verify.CardRef } = {},
 ): verify.Service {
-  const verifier = new Verifier("safe-answer", {
+  const verifier = new Verifier("typed-safe-answer", {
     version,
     inputs: { context: { type: "object" } },
     context_capture: capture,
@@ -870,7 +871,7 @@ test.for([
   const context = safetyContext(marker);
   const before = provider.received.length;
 
-  const result = await state.run("safety-judge").observe.verify("safe-answer", { context });
+  const result = await state.run("safety-judge").observe.verify("typed-safe-answer", { context });
 
   const answers = AGGREGATE_ANSWERS[marker] ?? {};
   const personal = (answers.exposes_personal_data as { noul: number }).noul;
@@ -1009,7 +1010,9 @@ test("jev all policy is corrected while authoring", async ({ provider, deployed:
   const corrected = safetyDesk({ "safe-answer": SAFE_ALL }, "6.0.0", { judge: registered });
   corrected.validate();
   const state = await WyrdState.declare(corrected);
-  const result = await state.run("safety-judge").observe.verify("safe-answer", { context: safetyContext("AGG-PASS") });
+  const result = await state
+    .run("safety-judge")
+    .observe.verify("typed-safe-answer", { context: safetyContext("AGG-PASS") });
   expect(result.outcome.verdict).toBe("passed");
   expect(provider.received.length).toBe(asked + 1);
 });
@@ -1034,7 +1037,9 @@ test.for([
     );
     const before = provider.received.length;
 
-    const result = await state.run("safety-judge").observe.verify("safe-answer", { context: safetyContext(marker) });
+    const result = await state
+      .run("safety-judge")
+      .observe.verify("typed-safe-answer", { context: safetyContext(marker) });
 
     for (const each of result.outcome.requirements) {
       expect(each.outcome, JSON.stringify(each)).toBe("inconclusive");
@@ -1056,7 +1061,7 @@ test.for([
     const state = await WyrdState.declare(safetyDesk({ "safe-answer": SAFE_ALL }, version, { capture }));
     const result = await state
       .run("safety-judge")
-      .observe.verify("safe-answer", { context: safetyContext("AGG-FAIL") });
+      .observe.verify("typed-safe-answer", { context: safetyContext("AGG-FAIL") });
     expect(result.outcome.verdict).toBe("failed");
     const [returned] = result.outcome.requirements;
 

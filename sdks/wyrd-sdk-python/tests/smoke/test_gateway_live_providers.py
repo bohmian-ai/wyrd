@@ -1,8 +1,9 @@
 """Opt-in live provider smoke journeys through the Wyrd gateway.
 
-This lane is the only place a gateway call reaches a real upstream. Each
-provider's own client calls its deployment on the session's one live server, so
-a failure here is a gateway relay defect or a provider refusal. Nothing
+This lane and the live mode of ``test_verification_providers`` are the only
+places a gateway call reaches a real upstream. Each provider's own client calls
+its deployment on the session's one live server, so a failure here is a
+gateway relay defect or a provider refusal. Nothing
 here asserts token counts or deterministic failures: the proof is connectivity
 and a parseable response shape.
 

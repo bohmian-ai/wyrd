@@ -449,7 +449,7 @@ export const driftReport = {
 const resultOf = (execution_id: string, verifier: CardRef, verdict: string, requirements: object[]) => ({ execution_id, verifier, subject: SERVICE, run_id: 'run_01', outcome: { verdict, requirements } });
 const settledRequirements = [
   judged('classified', 'passed', 'The ticket has exactly one label', { step: 'classify', actual: 'refund' }),
-  judged('policy-followed', 'failed', 'The reply follows the refund policy for its label', { citations: [{ slot: 'ticket', locator: { kind: 'lines', start: 4, end: 9 } }], data: { label: 'refund' } }),
+  judged('policy-followed', 'failed', 'The reply follows the refund policy for its label', { citations: [{ slot: 'ticket', locator: { kind: 'lines', start: 4, end: 9 } }, { slot: 'reply' }], rejected_citations: [{ citation: { slot: 'ticket', locator: { page: 3 } }, reason: 'slot ticket has no location {"page":3}' }], data: { label: 'refund' } }),
   judged('has-answer', 'passed', 'The ticket carries an answer')
 ];
 /** Recorded status by execution id; three session members follow the four named executions. */

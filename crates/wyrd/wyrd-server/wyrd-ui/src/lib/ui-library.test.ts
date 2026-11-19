@@ -3015,6 +3015,9 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   expect(requirement().querySelector('[data-outcome]')).toHaveAttribute('data-outcome', 'failed');
   expect(requirement()).toHaveTextContent('policy-followed did not hold');
   expect(requirement()).toHaveTextContent('ticket kind: lines start: 4 end: 9');
+  expect(within(requirement()).getByRole('list', { name: 'Evidence' })).toHaveTextContent('reply whole source');
+  const rejected = within(requirement()).getByRole('list', { name: 'Rejected references' });
+  expect(rejected).toHaveTextContent('ticket page: 3 slot ticket has no location {"page":3}');
   expect(requirement().querySelector('.judgment')).toHaveTextContent('Data { "label": "refund" }');
   expect(requirement().querySelector('[data-details]')).toBeNull();
   // The check names an Agent Card as its judge, so the requirement links to that exact Card; an assert check has no judge to open.

@@ -90,7 +90,7 @@
     [producer.item_index == null ? '' : `item ${producer.item_index}`, producer.iteration_index == null ? '' : `iteration ${producer.iteration_index}`, `attempt ${producer.attempt}`].filter(Boolean).join(' · ');
   const recorded = (each: CardTypes.ExecutionInvocation) => (each.state === 'action' ? each.status : each.state === 'requirement' ? each.outcome.replace('_', ' ') : 'started');
   const pick = (producer: Producer) => ({ item_index: producer.item_index ?? null, iteration_index: producer.iteration_index ?? null, attempt: producer.attempt });
-  const locator = (value: CardTypes.Locator) => fmtYaml(value).trim().replace(/\n\s*/g, ' ');
+  const locator = (value: CardTypes.Locator | null | undefined) => (value == null ? 'whole source' : fmtYaml(value).trim().replace(/\n\s*/g, ' '));
 
   /** A value as bounded JSON text; `cut` says how much was left out. */
   function bounded(value: unknown) {
@@ -417,9 +417,17 @@
               {#if each.data}{@render value('Data', each.data)}{/if}
               {#if each.citations?.length}
                 <div class="field">
-                  <span class="label">Evidence</span>
-                  <ul class="cites">
+                  <span class="label" id="evidence-{id}-{index}">Evidence</span>
+                  <ul class="cites" aria-labelledby="evidence-{id}-{index}">
                     {#each each.citations as cite, at (at)}<li><span class="mono">{cite.slot}</span> {locator(cite.locator)}</li>{/each}
+                  </ul>
+                </div>
+              {/if}
+              {#if each.rejected_citations?.length}
+                <div class="field">
+                  <span class="label" id="rejected-{id}-{index}">Rejected references</span>
+                  <ul class="cites" aria-labelledby="rejected-{id}-{index}">
+                    {#each each.rejected_citations as rejected, at (at)}<li><span class="mono">{rejected.citation.slot}</span> {locator(rejected.citation.locator)} <span class="hint">{rejected.reason}</span></li>{/each}
                   </ul>
                 </div>
               {/if}

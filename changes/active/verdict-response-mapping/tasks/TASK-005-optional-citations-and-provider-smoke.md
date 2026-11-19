@@ -514,7 +514,7 @@ the existing SDK/server allocation practices; do not infer performance from mock
   - The engine's single batched `reader.validate(..).await`, the read of pinned evidence, moved from `validate` into `classify` and is still called once per check.
   - The `bind(..).await` in `blocks/agent.rs` is only reformatted. The `sandbox.rs` change only adds `mut`.
   - Evidence views, reference issuance and resolution are synchronous.
-- **`bench:l1:verification`: not run, FAIL (incomplete).** The run started on a clean detached candidate at `8a33d9c9b`, because the maintainer's uncommitted `design/notes.md` makes this worktree's source dirty. The maintainer stopped it before measurement, and its temporary worktree was removed. No record was produced, so there is no VALID result or history comparison.
+- **`bench:l1:verification`: dropped by the maintainer on 2026-11-19.** The run started on a clean candidate at `8a33d9c9b` and was stopped before measurement at the maintainer's instruction. No record was produced. The maintainer then removed the benchmark from this task's completion checks; the wait inventory above remains the hot-path evidence.
 
 Implementation is not task-review PASS. Return the completed evidence and any
 real blocker to the maintainer; do not launch review, commit or push unasked.

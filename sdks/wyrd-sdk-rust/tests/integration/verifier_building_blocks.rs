@@ -232,22 +232,70 @@ fn notes() -> Value {
         .into()
 }
 
-/// Script both `evidence-reduction` Agents in both modes: `DIRECT` asks for
-/// one `fs.read` per note in one turn, `CODE` for one `code.run` of
-/// [`REDUCE`]; either way the tool-result turn answers [`OVER`], the step as
-/// its hits and the check as a failed Verdict citing that note with the same
-/// hits as data.
-async fn script_reduction(upstream: &MockServer) {
+/// The `evidence-reduction` check's failed Verdict once `request` carries
+/// its tool results, with [`OVER`] as data, citing by reference the evidence
+/// they returned for that note: the references the `CODE` program printed,
+/// or in `DIRECT` mode those of the evidence search's matches.
+fn cite_over_limit(request: &wiremock::Request) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let mut references = Vec::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        let Some(result) = message["content"]
+            .as_str()
+            .filter(|_| message["role"] == "tool")
+            .and_then(|content| serde_json::from_str::<Value>(content).ok())
+        else {
+            continue;
+        };
+        if let Some(output) = result["output"].as_str() {
+            let printed: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+            references.extend(
+                printed["references"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        let matches = result["matches"].as_array().into_iter().flatten();
+        references.extend(matches.map(|found| found["reference"].clone()));
+    }
+    let citations: Vec<Value> = references
+        .into_iter()
+        .map(|reference| json!({"reference": reference}))
+        .collect();
     let verdict = json!({
         "outcome": "failed", "reason": "one note is over the limit",
-        "citations": [{"slot": "notes", "locator": {"json_pointer": format!("/{OVER}")}}],
-        "data": {"hits": [OVER]},
+        "citations": citations, "data": {"hits": [OVER]},
     });
-    let finals = [
-        ("REDUCE-STEP", json!({"hits": [OVER]}).to_string()),
-        ("REDUCE-CHECK", verdict.to_string()),
-    ];
-    let reads: Vec<Value> = (1..=20)
+    completion(json!({ "role": "assistant", "content": verdict.to_string() }))
+}
+
+/// Script both `evidence-reduction` Agents in both modes: `DIRECT` asks in
+/// one turn for one `fs.read` per note and the evidence search [`REDUCE`]
+/// makes, `CODE` for one `code.run` of [`REDUCE`]; either way the tool-result turn answers
+/// [`OVER`], the step as its hits and the check through
+/// [`cite_over_limit`].
+async fn script_reduction(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("REDUCE-STEP"))
+        .and(body_string_contains(r#""role":"tool""#))
+        .respond_with(completion(
+            json!({ "role": "assistant", "content": json!({"hits": [OVER]}).to_string() }),
+        ))
+        .with_priority(1)
+        .mount(upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("REDUCE-CHECK"))
+        .and(body_string_contains(r#""role":"tool""#))
+        .respond_with(cite_over_limit)
+        .with_priority(1)
+        .mount(upstream)
+        .await;
+    let mut reads: Vec<Value> = (1..=20)
         .map(|index| {
             tool_call(
                 &format!("call-read-{index}"),
@@ -256,22 +304,17 @@ async fn script_reduction(upstream: &MockServer) {
             )
         })
         .collect();
+    reads.push(tool_call(
+        "call-search",
+        "fs.search",
+        &json!({"query": "OVER-LIMIT", "path": format!("/inputs/notes/{OVER}.json"), "view": "evidence"}),
+    ));
     let code = [tool_call(
         "call-code",
         TOOLS[2],
         &json!({ "source": REDUCE }),
     )];
-    for (marker, content) in finals {
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(body_string_contains(marker))
-            .and(body_string_contains(r#""role":"tool""#))
-            .respond_with(completion(
-                json!({ "role": "assistant", "content": content }),
-            ))
-            .with_priority(1)
-            .mount(upstream)
-            .await;
+    for marker in ["REDUCE-STEP", "REDUCE-CHECK"] {
         for (mode, calls) in [("DIRECT", &reads[..]), ("CODE", &code[..])] {
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -1872,7 +1915,7 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
         );
         assert_eq!(
             tools_for(direct, ToolRecipient::Model),
-            reads,
+            [reads.clone(), vec![json!("fs.search")]].concat(),
             "{position} direct"
         );
         assert_eq!(
@@ -1913,7 +1956,9 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
         .map(|request| String::from_utf8_lossy(&request.body).into_owned())
         .any(|body| body.contains(": CODE") && body.contains("kept."));
     assert!(!replayed, "no note reaches the model in code mode");
-    let printed = format!(r#"{{\\\"hits\\\": [\\\"{OVER}\\\"], \\\"matches\\\": 1}}"#);
+    let printed = format!(
+        r#"{{\\\"hits\\\": [\\\"{OVER}\\\"], \\\"matches\\\": 1, \\\"references\\\": [\\\"ref-"#
+    );
     for marker in ["REDUCE-STEP: CODE", "REDUCE-CHECK: CODE"] {
         let turn = desk
             .upstream
@@ -2807,9 +2852,9 @@ pub(crate) fn grants(tool_scope: Value) -> [Value; 5] {
     ]
 }
 
-/// The handbook judge's reply to `request`: first a `fs.read` of its mount,
-/// then, once that read is back, a pass citing the one read line that holds
-/// a `MARKER-` on the slot the read named. A missing or failed read, a wrong
+/// The handbook judge's reply to `request`: first an evidence-view `fs.read`
+/// of its mount, then, once that read is back, a pass citing by its issued
+/// reference the one unit that holds a `MARKER-`. A missing or failed read, a wrong
 /// call ID or path, or no single marked line answers no Verdict.
 fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
@@ -2818,7 +2863,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-handbook",
             "fs.read",
-            &json!({ "path": "/inputs/handbook.json" }),
+            &json!({ "path": "/inputs/handbook.json", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -2848,7 +2893,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
             json!({
                 "outcome": "passed",
                 "reason": format!("the handbook names {marker}"),
-                "citations": [{ "slot": output["sources"][0], "locator": unit["locator"] }],
+                "citations": [{ "reference": unit["reference"] }],
             })
             .to_string()
         }

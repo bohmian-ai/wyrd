@@ -178,7 +178,7 @@ fn workspace_reads_lines_and_extracts_on_request() {
         .expect("pdf extracts");
     assert_eq!(
         extracted,
-        json!({"output_path": "/work/deck.json", "sources": ["evidence"], "extractor_version": EXTRACT_VERSION})
+        json!({"output_path": "/work/deck.json", "sources": ["evidence"], "extractor_version": EXTRACT_VERSION, "evidence": true})
     );
     let output: Value = serde_json::from_slice(
         &std::fs::read(workspace.work_dir().join("deck.json")).expect("output"),
@@ -277,7 +277,9 @@ fn workspace_search_matches_lines() {
     ])
     .expect("materializes");
     let hits = |search: Search| {
-        workspace.search(&search).expect("search")["matches"]
+        workspace
+            .search(&search, &EvidenceReferences::new())
+            .expect("search")["matches"]
             .as_array()
             .expect("matches")
             .iter()
@@ -299,7 +301,9 @@ fn workspace_search_matches_lines() {
             "/inputs/policy/refunds.md:2",
         ]
     );
-    let found = workspace.search(&query("after")).expect("search");
+    let found = workspace
+        .search(&query("after"), &EvidenceReferences::new())
+        .expect("search");
     assert_eq!(
         found["matches"],
         json!([{
@@ -366,7 +370,7 @@ fn workspace_search_matches_lines() {
         (query(""), "search_query"),
     ] {
         assert_eq!(
-            refusal(workspace.search(&refused)),
+            refusal(workspace.search(&refused, &EvidenceReferences::new())),
             invalid(rule),
             "{refused:?}"
         );
@@ -379,10 +383,13 @@ fn workspace_search_matches_lines() {
     )])
     .expect("materializes");
     let found = wide
-        .search(&Search {
-            regex: true,
-            ..query("REFUND.*")
-        })
+        .search(
+            &Search {
+                regex: true,
+                ..query("REFUND.*")
+            },
+            &EvidenceReferences::new(),
+        )
         .expect("search");
     let [hit] = found["matches"].as_array().expect("matches").as_slice() else {
         panic!("one bounded hit: {found}");
@@ -422,7 +429,9 @@ fn workspace_tools_name_original_slots() {
         workspace.list("/inputs").expect("list")["files"][0]["sources"],
         json!(["policy"])
     );
-    let found = workspace.search(&query("refunds")).expect("search");
+    let found = workspace
+        .search(&query("refunds"), &EvidenceReferences::new())
+        .expect("search");
     assert_eq!(found["matches"][0]["sources"], json!(["policy"]));
     assert_eq!(found["matches"][1]["sources"], json!([]));
     assert_eq!(
@@ -521,7 +530,9 @@ fn workspace_results_stop_at_the_limit() {
     }
     for result in [
         workspace.list("/work").expect("list"),
-        workspace.search(&query("needle")).expect("search"),
+        workspace
+            .search(&query("needle"), &EvidenceReferences::new())
+            .expect("search"),
     ] {
         assert!(result.to_string().len() <= max);
         assert_eq!(result["truncated"], true);
@@ -820,11 +831,14 @@ fn busy_stop(result: &Result<Value, ToolError>, what: &str) -> bool {
 /// output it builds while it runs, and process scratch for its output; a
 /// charge either ledger cannot grant, including memory for the encoded
 /// output of a document that fits, stops the call busy before it writes,
-/// and every charge but the written output's scratch returns when it ends.
+/// and every charge but the written output's scratch and its evidence
+/// view's memory returns when it ends; the view's returns with the
+/// workspace.
 ///
 /// # Panics
 /// Panics when a refused extraction is not a busy stop, writes its output,
-/// or leaves a charge, or the extraction that fits leaves memory charged.
+/// or leaves a charge, or the extraction that fits holds memory beyond its
+/// evidence view's text or past the workspace.
 #[test]
 fn extraction_charges_process_memory_and_scratch() {
     let text = "alpha\nbeta\n".repeat(64).into_bytes();
@@ -870,11 +884,22 @@ fn extraction_charges_process_memory_and_scratch() {
     workspace
         .extract("/inputs/a.txt", "/work/a.json")
         .expect("extracts");
-    assert_eq!(memory.used(), 0, "the read and output charges end");
+    let view_text = size - 128;
+    assert_eq!(
+        memory.used(),
+        view_text,
+        "only the evidence view's lines, without their 128 newlines, stay held"
+    );
     let written = std::fs::metadata(workspace.work_dir().join("a.json"))
         .expect("output")
         .len();
     assert_eq!(scratch.used(), size + written);
+    drop(workspace);
+    assert_eq!(
+        memory.used(),
+        0,
+        "the view's memory returns with the workspace"
+    );
 }
 
 /// A charged workspace's scratch charge is its inputs plus what `/work`
@@ -1119,4 +1144,211 @@ fn archives_unpack_beside_their_staged_file() {
         0,
         "the staged archive is removed"
     );
+}
+
+/// An `fs.search` in evidence view over `path` for `query`.
+fn evidence_search(query: &str, path: &str) -> Search {
+    Search {
+        query: query.to_owned(),
+        path: Some(path.to_owned()),
+        view: View::Evidence,
+        ..Search::default()
+    }
+}
+
+/// The issued reference after `reference`, `ref-<scope>-<n + 1>`.
+///
+/// # Panics
+/// Panics when `reference` is not an issued reference.
+fn following(reference: &str) -> String {
+    let (scope, number) = reference.rsplit_once('-').expect("an issued reference");
+    let number: u64 = number.parse().expect("a reference number");
+    format!("{scope}-{}", number + 1)
+}
+
+/// The evidence view cites JSON leaves by pointer and text lines by line,
+/// each passage with a reference that resolves to that canonical citation;
+/// a read longer than the result limit continues through `next` with every
+/// line exactly once, a search past it says so, and only the passages a
+/// result shows are issued. A document awaiting `fs.extract` is counted
+/// `unavailable` by search and refused by read, which a search with no
+/// match is not.
+///
+/// # Panics
+/// Panics when a unit, citation, reference, cut, or count differs.
+#[test]
+fn evidence_views_cite_original_units_within_the_result_limit() {
+    let max = 1024;
+    let policy = (1..=40)
+        .map(|line| format!("refund rule {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let workspace = Workspace::materialize(
+        vec![
+            staged(
+                "/inputs/terms.json",
+                br#"{"window_days": 30, "notes": ["no refunds on sale items", "gift cards are final"]}"#.to_vec(),
+                MediaFormat::Json,
+            ),
+            staged("/inputs/policy.txt", policy.into_bytes(), MediaFormat::Text),
+            staged("/inputs/deck.pdf", sample("sample.pdf"), MediaFormat::Pdf),
+        ],
+        HostedLimits {
+            tool_result_max_bytes: max,
+            ..HostedLimits::default()
+        },
+        None,
+    )
+    .expect("materializes");
+    let references = EvidenceReferences::new();
+    let slot = SlotName::new("evidence").expect("slot");
+    let cited = |locator: Locator| Citation {
+        slot: slot.clone(),
+        locator: Some(locator),
+    };
+
+    let terms = workspace
+        .read_evidence("/inputs/terms.json", 0, &references)
+        .expect("terms read");
+    assert_eq!(terms["next"], Value::Null);
+    let mut leaves = BTreeMap::new();
+    for unit in terms["units"].as_array().expect("units") {
+        let pointer = unit["source"]["locator"]["json_pointer"]
+            .as_str()
+            .expect("a JSON pointer");
+        let resolved = references.resolve(unit["reference"].as_str().expect("reference"));
+        assert_eq!(
+            resolved,
+            Some(cited(Locator::JsonPointer(pointer.to_owned())))
+        );
+        leaves.insert(pointer.to_owned(), unit["text"].clone());
+    }
+    assert_eq!(
+        leaves,
+        BTreeMap::from([
+            ("/notes/0".to_owned(), json!("no refunds on sale items")),
+            ("/notes/1".to_owned(), json!("gift cards are final")),
+            ("/window_days".to_owned(), json!("30")),
+        ])
+    );
+
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut reads = 0;
+    let mut last = String::new();
+    loop {
+        let read = workspace
+            .read_evidence("/inputs/policy.txt", start, &references)
+            .expect("policy read");
+        assert!(read.to_string().len() <= max, "{}", read.to_string().len());
+        for unit in read["units"].as_array().expect("units") {
+            let number = unit["source"]["locator"]["lines"]["start"]
+                .as_u64()
+                .expect("a line");
+            let line = u32::try_from(number).expect("line number");
+            assert_eq!(unit["text"], format!("refund rule {line}"));
+            last = unit["reference"].as_str().expect("reference").to_owned();
+            assert_eq!(
+                references.resolve(&last),
+                Some(cited(Locator::Lines {
+                    start: line,
+                    end: line
+                }))
+            );
+            lines.push(line);
+        }
+        reads += 1;
+        match read["next"].as_u64() {
+            Some(next) => start = usize::try_from(next).expect("index"),
+            None => break,
+        }
+    }
+    assert_eq!(
+        lines,
+        (1..=40).collect::<Vec<u32>>(),
+        "every line once, in order"
+    );
+    assert!(reads > 1, "the read continued through next");
+    assert_eq!(
+        references.resolve(&following(&last)),
+        None,
+        "nothing unshown is issued"
+    );
+
+    let found = workspace
+        .search(
+            &evidence_search("refund rule", "/inputs/policy.txt"),
+            &references,
+        )
+        .expect("search");
+    assert!(found.to_string().len() <= max);
+    assert_eq!(
+        (&found["truncated"], &found["unavailable"]),
+        (&json!(true), &json!(0))
+    );
+    let matches = found["matches"].as_array().expect("matches");
+    assert!(
+        !matches.is_empty() && matches.len() < 40,
+        "{}",
+        matches.len()
+    );
+    let shown = matches.last().expect("a match")["reference"]
+        .as_str()
+        .expect("reference")
+        .to_owned();
+    assert!(references.resolve(&shown).is_some());
+    assert_eq!(
+        references.resolve(&following(&shown)),
+        None,
+        "the cut issues nothing"
+    );
+
+    let missed = workspace
+        .search(
+            &evidence_search("no such text", "/inputs/terms.json"),
+            &references,
+        )
+        .expect("search");
+    assert_eq!(
+        missed,
+        json!({"matches": [], "truncated": false, "unavailable": 0})
+    );
+    let skipped = workspace
+        .search(
+            &evidence_search("no such text", "/inputs/deck.pdf"),
+            &references,
+        )
+        .expect("search");
+    assert_eq!(
+        skipped,
+        json!({"matches": [], "truncated": false, "unavailable": 1})
+    );
+    assert_eq!(
+        refusal(workspace.read_evidence("/inputs/deck.pdf", 0, &references)),
+        invalid("evidence_view")
+    );
+}
+
+/// An evidence search that cannot hold a file in process memory stops busy,
+/// as a read does, rather than counting the file `unavailable`.
+///
+/// # Panics
+/// Panics when the search succeeds or the failure is not a busy stop.
+#[test]
+fn evidence_search_keeps_host_failures() {
+    let mut workspace = open(vec![staged(
+        "/inputs/policy.txt",
+        b"refunds within 30 days\n".to_vec(),
+        MediaFormat::Text,
+    )])
+    .expect("materializes");
+    workspace.memory = Some(ByteLedger::new(1));
+    let references = EvidenceReferences::new();
+    let read = workspace.read_evidence("/inputs/policy.txt", 0, &references);
+    assert!(busy_stop(&read, "memory"), "{read:?}");
+    let searched = workspace.search(
+        &evidence_search("refunds", "/inputs/policy.txt"),
+        &references,
+    );
+    assert!(busy_stop(&searched, "memory"), "{searched:?}");
 }

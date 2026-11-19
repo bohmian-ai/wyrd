@@ -23,8 +23,8 @@ pub use agent::{
     PromptCardResolver, block_error,
 };
 pub use tools::{
-    AgentToolset, CodeTool, Delivery, HostWork, ToolBridge, ToolCalls, ToolCallsOwner, ToolLimits,
-    ToolSession, hold_permit, provider_tool_name, tool_error,
+    AgentToolset, CodeTool, Delivery, EvidenceReferences, HostWork, ToolBridge, ToolCalls,
+    ToolCallsOwner, ToolLimits, ToolSession, hold_permit, provider_tool_name, tool_error,
 };
 pub use transform::VerdictTransformer;
 
@@ -145,6 +145,28 @@ impl BoundJson {
             slot: slot.clone(),
             path: path.to_vec(),
         }))
+    }
+
+    /// The JSON evidence slot this value was selected from and the JSON
+    /// pointer (RFC 6901) of the selection within it, or `None` for a value
+    /// with no single original coordinate: an owned, wildcard-built, or step
+    /// output value.
+    #[must_use]
+    pub fn origin(&self) -> Option<(&SlotName, String)> {
+        let Bound::Evidence { slot, path, .. } = &self.0 else {
+            return None;
+        };
+        let mut pointer = String::new();
+        for segment in path {
+            let token = match segment {
+                PathSegment::Field(name) => name.replace('~', "~0").replace('/', "~1"),
+                PathSegment::Index(index) => index.to_string(),
+                PathSegment::Wildcard => return None,
+            };
+            pointer.push('/');
+            pointer.push_str(&token);
+        }
+        Some((slot, pointer))
     }
 
     /// The value at `path` in a step's `output`, or `None` when `path`

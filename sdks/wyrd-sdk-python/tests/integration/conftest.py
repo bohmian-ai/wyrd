@@ -226,20 +226,26 @@ then prints only the hits and the search's match count.
 OVER = "n07"
 """The one ``evidence-reduction`` note over the refund limit."""
 
-REDUCED = {
-    "REDUCE-STEP": json.dumps({"hits": [OVER]}),
-    "REDUCE-CHECK": json.dumps(
+
+def reduced(marker: str, messages: list[dict]) -> str:
+    """The ``evidence-reduction`` Agent's answer once its ``REDUCE`` program returned.
+
+    The step answers its hits; the check a failed Verdict citing, by the
+    references the program printed, the note over the limit, with the same
+    hits as data.
+    """
+    if marker == "REDUCE-STEP":
+        return json.dumps({"hits": [OVER]})
+    [ran] = [each for each in messages if each.get("role") == "tool"]
+    printed = json.loads(json.loads(ran["content"])["output"])
+    return json.dumps(
         {
             "outcome": "failed",
             "reason": "one note is over the limit",
-            "citations": [{"slot": "notes", "locator": {"json_pointer": f"/{OVER}"}}],
-            "data": {"hits": [OVER]},
+            "citations": [{"reference": each} for each in printed["references"]],
+            "data": {"hits": printed["hits"]},
         }
-    ),
-}
-"""Each ``evidence-reduction`` Agent's answer once its program returned: the step's
-hits, and the check's failed Verdict citing the note over the limit with the same
-hits as data."""
+    )
 
 
 def run_code(source: str) -> dict:
@@ -307,19 +313,22 @@ READ_HANDBOOK = {
         {
             "id": "call-handbook",
             "type": "function",
-            "function": {"name": "fs_read", "arguments": '{"path":"/inputs/handbook.json"}'},
+            "function": {
+                "name": "fs_read",
+                "arguments": '{"path":"/inputs/handbook.json","view":"evidence"}',
+            },
         }
     ],
 }
-"""The handbook judge's first turn: read its mounted handbook as ``fs_read``."""
+"""The handbook judge's first turn: read its mounted handbook's evidence view as ``fs_read``."""
 
 
 def handbook_verdict(messages: list[dict]) -> str:
     """The handbook judge's Verdict once ``messages`` carry its ``fs.read`` result.
 
-    It cites the one read line holding a fresh ``MARKER`` on the slot the read
-    named, and answers no Verdict when the call ID, path, or marker is absent
-    or the read failed.
+    It cites, by its issued reference, the one evidence unit holding a fresh
+    ``MARKER``, and answers no Verdict when the call ID, path, or marker is
+    absent or the read failed.
     """
     [read] = [each for each in messages if each.get("role") == "tool"]
     try:
@@ -333,10 +342,10 @@ def handbook_verdict(messages: list[dict]) -> str:
         for unit in output.get("units", [])
         if (found := MARKER.search(unit["text"])) is not None
     ]
-    if len(hits) != 1 or len(output["sources"]) != 1:
+    if len(hits) != 1:
         return "not a verdict"
     [(unit, found)] = hits
-    citation = {"slot": output["sources"][0], "locator": unit["locator"]}
+    citation = {"reference": unit["reference"]}
     reason = f"the handbook names {found[0]}"
     return json.dumps({"outcome": "passed", "reason": reason, "citations": [citation]})
 
@@ -397,6 +406,24 @@ def sharing_verdict(messages: list[dict]) -> str:
     return json.dumps(verdict)
 
 
+def script_call(call: dict, index: int) -> dict:
+    """An assistant turn making scripted ``call``, the ``index``-th of its script."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": f"probe-{index}",
+                "type": "function",
+                "function": {
+                    "name": call["tool"].replace(".", "_"),
+                    "arguments": json.dumps(call["arguments"]),
+                },
+            }
+        ],
+    }
+
+
 def probe_turn(messages: list[dict]) -> dict:
     """The file probe's next turn: the next call of its prompt's script, else every result.
 
@@ -409,21 +436,7 @@ def probe_turn(messages: list[dict]) -> dict:
     script = json.loads(prompt.split("FS PROBE: ", 1)[1])
     returned = [each["content"] for each in messages if each.get("role") == "tool"]
     if len(returned) < len(script):
-        call = script[len(returned)]
-        return {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": f"probe-{len(returned)}",
-                    "type": "function",
-                    "function": {
-                        "name": call["tool"].replace(".", "_"),
-                        "arguments": json.dumps(call["arguments"]),
-                    },
-                }
-            ],
-        }
+        return script_call(script[len(returned)], len(returned))
     results: list[object] = []
     for content in returned:
         try:
@@ -431,6 +444,36 @@ def probe_turn(messages: list[dict]) -> dict:
         except ValueError:
             results.append(content)
     return {"role": "assistant", "content": json.dumps({"done": True, "results": results})}
+
+
+def judge_turn(messages: list[dict]) -> dict:
+    """The evidence judge's next turn: the next call of its script, else a verdict citing its choices.
+
+    The prompt carries ``FS JUDGE: <judge>``, a JSON object whose ``calls``
+    are made one per turn as in ``probe_turn``. Once each has returned, the
+    judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, or
+    ``{"result", "item"}`` naming the reference of that tool result's match or
+    unit, so it cites only what a tool actually returned.
+    """
+    [prompt] = [each["content"] for each in messages if each.get("role") == "user"]
+    judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
+    returned = [json.loads(each["content"]) for each in messages if each.get("role") == "tool"]
+    if len(returned) < len(judge["calls"]):
+        return script_call(judge["calls"][len(returned)], len(returned))
+    citations = []
+    for cite in judge["cite"]:
+        if "reference" in cite:
+            citations.append({"reference": cite["reference"]})
+            continue
+        found = returned[cite["result"]]
+        items = found.get("matches", found.get("units", []))
+        citations.append({"reference": items[cite["item"]]["reference"]})
+    verdict = {
+        "outcome": "passed",
+        "reason": "the cited evidence supports the claim",
+        "citations": citations,
+    }
+    return {"role": "assistant", "content": json.dumps(verdict)}
 
 
 def calls(*script: tuple[str, str, object]) -> dict:
@@ -665,7 +708,7 @@ def completion(body: dict) -> tuple[int, dict]:
     of its tools once and finishes once the results are back; a ``NESTED``
     investigation and each ``evidence-reduction`` Agent in ``CODE`` mode call
     only ``code.run`` with ``NESTED`` or ``REDUCE`` and then finish, the
-    latter answering ``REDUCED``. The coding
+    latter answering ``reduced``. The coding
     judge reads the trace's spans live through ``bifrost_query`` and passes,
     citing the first trace ID, once the read is back. The frame judge fails
     the frame carrying ``UNBADGED_BASE64`` and passes every other. The policy
@@ -680,7 +723,8 @@ def completion(body: dict) -> tuple[int, dict]:
     carries ``POLICY JUDGE``) reads its mount and answers ``sharing_verdict``;
     the finance release example's judge answers ``RELEASE_APPROVED``, and the
     modular finance Service's judges answer ``REPORT_SUPPORTED`` and
-    ``AUDIT_PURPOSE``; the file probe plays ``probe_turn``; the
+    ``AUDIT_PURPOSE``; the file probe plays ``probe_turn`` and the evidence judge
+    ``judge_turn``; the
     ``report-pipeline`` drafter and consumer play ``drafter_turn`` and
     ``consumer_turn``; the ``orchestration-desk`` Agents play
     ``orchestration_turn``. Every other judge agrees.
@@ -716,15 +760,20 @@ def completion(body: dict) -> tuple[int, dict]:
             if returned
             else READ_HANDBOOK
         )
+    elif "FS JUDGE: " in text:
+        message = judge_turn(body["messages"])
     elif "FS PROBE: " in text:
         message = probe_turn(body["messages"])
     elif "INVESTIGATE: NESTED" in text:
         done = {"role": "assistant", "content": '{"done":true}'}
         message = done if returned else run_code(NESTED)
     elif "REDUCE-" in text:
-        [marker] = [each for each in REDUCED if f"{each}: CODE" in text]
-        content = REDUCED[marker]
-        message = {"role": "assistant", "content": content} if returned else run_code(REDUCE)
+        [marker] = [each for each in ("REDUCE-STEP", "REDUCE-CHECK") if f"{each}: CODE" in text]
+        message = (
+            {"role": "assistant", "content": reduced(marker, body["messages"])}
+            if returned
+            else run_code(REDUCE)
+        )
     elif "INVESTIGATE" in text:
         message = {"role": "assistant", "content": '{"done":true}'} if returned else INVESTIGATE
     elif FRAME_CLAIM in text:

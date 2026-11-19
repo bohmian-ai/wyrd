@@ -1547,7 +1547,7 @@ def test_uploaded_artifacts_are_reused_by_service_judges(
         assert marker in judged["reason"]
         [citation] = judged.get("citations", [])
         assert citation["slot"].startswith("attachment_"), citation
-        assert "lines" in citation["locator"], citation
+        assert "lines" in (citation.get("locator") or {}), citation
     judges = [
         each.body
         for each in receiver.to("/v1/chat/completions")[asked:]
@@ -1845,6 +1845,99 @@ def test_agent_extract_tool_writes_explicit_output(
     ]
     assert recorded_codes(record) == [VALIDATION] * 6, "the record keeps the model's code"
     assert [each["path"] for each in listed["files"]] == ["/work/handbook.json"]
+
+
+EVIDENCE_DOCS: dict[str, str | bytes] = {
+    "policy.md": "# Returns\nReturns are accepted within 30 days of delivery.\nSale items are final.\n",
+    "terms.json": '{"window_days": 30, "notes": ["no refunds on sale items"]}',
+}
+"""A return policy and its terms, the original evidence an evidence judge searches."""
+
+
+def judged(
+    probe: Probe, script: list[tuple[str, dict[str, object]]], judge: dict[str, object]
+) -> tuple[list[Any], RequirementResult]:
+    """Play ``script`` through the probe and ``judge`` through the evidence judge.
+
+    Returns the probe's tool results and the judge's ``supported`` requirement.
+    """
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
+    result = probe.state.run().observe.verify(probe.verifier, script=calls, judge=judge)
+    played = step(result, "probe")
+    assert played["status"] == "succeeded", played
+    return cast("dict[str, Any]", played.get("output"))["results"], requirement(result, "supported")
+
+
+def evidence(found: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each evidence ``fs.search`` match or ``fs.read`` unit as its path, text and original source."""
+    items = found.get("matches", found.get("units", []))
+    return [(each.get("path", found.get("path")), each["text"], each["source"]) for each in items]
+
+
+def test_a_judge_cites_the_evidence_its_tools_returned(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    cards.upload_artifact(tree(tmp_path / "source", EVIDENCE_DOCS), pinned_upload("evidence-docs"))
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "evidence-desk")
+    script: list[tuple[str, dict[str, object]]] = [
+        ("fs.list", {"path": "/inputs/docs"}),
+        ("fs.search", {"query": "reimburse", "view": "evidence"}),
+        ("fs.search", {"query": "return|refund", "regex": True, "view": "evidence"}),
+        ("fs.read", {"path": "/inputs/docs/terms.json", "view": "evidence"}),
+        ("fs.read", {"path": "/inputs/docs/policy.md"}),
+    ]
+    asked = len(receiver.to("/v1/chat/completions"))
+
+    # The judge searches without a match, refines its terms, and cites the second passage it found.
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
+    results, supported = judged(probe, script, {"calls": calls, "cite": [{"result": 2, "item": 1}]})
+    [listed, missed, found, terms, raw] = results
+
+    assert {each["path"]: each["evidence"] for each in listed["files"]} == {
+        "/inputs/docs/policy.md": True,
+        "/inputs/docs/terms.json": True,
+    }
+    [policy, terms_slot] = [each["sources"][0] for each in listed["files"]]
+    assert missed == {"matches": [], "truncated": False, "unavailable": 0}
+
+    def line(slot: str, number: int) -> dict[str, Any]:
+        return {"slot": slot, "locator": {"lines": {"start": number, "end": number}}}
+
+    # Uploaded files with no content type are cited by their lines, as citation validation reads them.
+    terms_line = '{"window_days": 30, "notes": ["no refunds on sale items"]}'
+    assert evidence(found) == [
+        ("/inputs/docs/policy.md", "# Returns", line(policy, 1)),
+        (
+            "/inputs/docs/policy.md",
+            "Returns are accepted within 30 days of delivery.",
+            line(policy, 2),
+        ),
+        ("/inputs/docs/terms.json", terms_line, line(terms_slot, 1)),
+    ]
+    assert found["truncated"] is False
+    assert evidence(terms) == [("/inputs/docs/terms.json", terms_line, line(terms_slot, 1))]
+    assert terms["next"] is None
+    references = [each["reference"] for each in [*found["matches"], *terms["units"]]]
+    assert len(set(references)) == len(references), "every returned passage has its own reference"
+    assert "reference" not in json.dumps(raw), "the file view keeps its raw lines"
+    assert lines(raw)[1] == (2, "Returns are accepted within 30 days of delivery.")
+
+    # The recorded citation is the original line Wyrd issued, not a coordinate the model wrote.
+    assert supported["outcome"] == "passed", supported
+    assert supported["citations"] == [line(policy, 2)]
+    assert "rejected_citations" not in supported
+    # The judge is asked to choose a reference, never to write a slot or locator.
+    schema = next(
+        each.body["response_format"]["json_schema"]["schema"]
+        for each in receiver.to("/v1/chat/completions")[asked:]
+        if "FS JUDGE" in json.dumps(each.body)
+    )
+    assert schema["$defs"]["Citation"] == {
+        "type": "object",
+        "properties": {"reference": {"type": "string"}},
+        "required": ["reference"],
+        "additionalProperties": False,
+    }, schema
 
 
 def test_artifact_workspace_refusals_preserve_authority(

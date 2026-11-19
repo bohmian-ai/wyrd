@@ -32,8 +32,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use vala_verify::blocks::{
-    AgentToolset, BlockError, CallInput, CodeTool, ToolBridge, ToolLimits, ToolSession,
-    hold_permit, tool_error,
+    AgentToolset, BlockError, CallInput, CodeTool, EvidenceReferences, ToolBridge, ToolLimits,
+    ToolSession, hold_permit, tool_error,
 };
 use wyrd_runtime::Permission;
 use wyrd_spec::card::agent::BuiltinTool;
@@ -46,7 +46,7 @@ use super::HostedLimits;
 use super::evidence::TenantEvidence;
 use super::publications::{Publications, PublishCall};
 use super::sandbox::Sandbox;
-use super::workspace::{Search, Workspace, Workspaces};
+use super::workspace::{Search, View, Workspace, Workspaces};
 use crate::AppState;
 use crate::audit;
 use crate::bifrost::service;
@@ -185,7 +185,9 @@ impl AgentToolset for HostedTools {
         } else {
             None
         };
+        let references = EvidenceReferences::new();
         let invocation = Arc::new(Invocation {
+            references: references.clone(),
             state: self.state.clone(),
             caller: self.caller.clone(),
             workspace,
@@ -225,6 +227,7 @@ impl AgentToolset for HostedTools {
             work.close();
             work.wait().await;
         })
+        .with_references(references)
         .with_code(invocation))
     }
 }
@@ -254,6 +257,8 @@ struct Invocation {
     work: TaskTracker,
     /// The execution's record of tool and sandbox time.
     envelopes: Envelopes,
+    /// The evidence references this attempt's evidence views issue.
+    references: EvidenceReferences,
 }
 
 impl Invocation {
@@ -341,7 +346,8 @@ impl Invocation {
                 let workspace = Arc::clone(self.workspace()?);
                 let mut search: Search = parse(args)?;
                 search.path = search.path.filter(|path| !path.is_empty());
-                self.blocking(None, move || workspace.search(&search))
+                let references = self.references.clone();
+                self.blocking(None, move || workspace.search(&search, &references))
                     .await?
             }
             BuiltinTool::FsList | BuiltinTool::FsRead | BuiltinTool::FsExtract => {
@@ -351,8 +357,12 @@ impl Invocation {
                     BuiltinTool::FsExtract => Some(workspace.writer().await),
                     _ => None,
                 };
+                let references = self.references.clone();
                 self.blocking(writer, move || match tool {
                     BuiltinTool::FsList => workspace.list(&args.path),
+                    BuiltinTool::FsRead if args.view == View::Evidence => {
+                        workspace.read_evidence(&args.path, args.start, &references)
+                    }
                     BuiltinTool::FsRead => workspace.read(&args.path, args.start),
                     _ => workspace.extract(&args.path, &args.output_path),
                 })
@@ -687,6 +697,9 @@ struct FsArgs {
     /// First piece `fs.read` returns.
     #[serde(default)]
     start: usize,
+    /// The view `fs.read` shows.
+    #[serde(default)]
+    view: View,
     /// New `/work` file `fs.extract` writes.
     #[serde(default)]
     output_path: String,
@@ -743,10 +756,12 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<V
 fn descriptor(tool: BuiltinTool) -> (String, Value) {
     let path =
         json!({"type": "string", "description": "Absolute workspace path under /inputs or /work."});
+    let view = json!({"type": "string", "enum": ["file", "evidence"], "default": "file", "description": "`file` shows the file's own lines; `evidence` the original evidence it holds, with references to cite."});
     let (description, schema) = match tool {
         BuiltinTool::FsList => (
             "List the files under a workspace directory with their sizes; each /inputs file \
-             names the original input slots it came from in `sources`.",
+             names the original input slots it came from in `sources`, and `evidence` says \
+             whether fs.read and fs.search can show it in their evidence view.",
             json!({"type": "object", "properties": {"path": path}, "required": ["path"], "additionalProperties": false}),
         ),
         BuiltinTool::FsRead => (
@@ -754,8 +769,12 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
              starting at piece `start`; follow `next` to continue, since long lines arrive in \
              pieces sharing one locator. Nothing is parsed: directories and binary files are \
              refused, so run fs.extract on a document first. Cite an /inputs file by one of its \
-             `sources` slots with the line's locator.",
-            json!({"type": "object", "properties": {"path": path, "start": {"type": "integer", "minimum": 0}}, "required": ["path"], "additionalProperties": false}),
+             `sources` slots with the line's locator. With `view: evidence` it instead returns the \
+             original evidence the file holds: each unit's `text`, its original `source`, and a \
+             `reference` to cite it by. That covers an /inputs file of one input (its lines, JSON \
+             values, or the whole file for an image or archive) and an unchanged fs.extract \
+             output (the original document's pages, slides, or values); other files are refused.",
+            json!({"type": "object", "properties": {"path": path, "start": {"type": "integer", "minimum": 0}, "view": view}, "required": ["path"], "additionalProperties": false}),
         ),
         BuiltinTool::FsSearch => (
             "Search the UTF-8 lines of workspace files, returning one match per line with its \
@@ -764,20 +783,25 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
              ignored unless `case_sensitive`. `path` limits the search to one file or directory; \
              `glob` keeps files whose basename (no `/` in the pattern) or path relative to that \
              directory matches, `*` within one segment and `**` across them. Binary files are \
-             skipped.",
+             skipped. With `view: evidence` it searches the original evidence fs.read's evidence \
+             view shows, returning each match's `text`, original `source`, and a `reference` to \
+             cite it by; `unavailable` counts the files skipped for having no evidence view.",
             json!({"type": "object", "properties": {
                 "query": {"type": "string", "minLength": 1},
                 "regex": {"type": "boolean", "default": false},
                 "case_sensitive": {"type": "boolean", "default": false},
                 "path": path,
-                "glob": {"type": "string", "minLength": 1}
+                "glob": {"type": "string", "minLength": 1},
+                "view": view
             }, "required": ["query"], "additionalProperties": false}),
         ),
         BuiltinTool::FsExtract => (
             "Extract a workspace document (PDF, DOCX, XLSX, PPTX, CSV, JSON, text, Markdown, or \
              HTML) with Wyrd's extractor and write the extraction JSON to a new file under /work. \
-             Returns `output_path`, the document's `sources`, and `extractor_version`; read the \
-             output with fs.read. An existing output path is refused.",
+             Returns `output_path`, the document's `sources`, `extractor_version`, and whether \
+             the output has an `evidence` view, its original document's passages, which lasts \
+             until the output changes; read the output with fs.read. An existing output path is \
+             refused.",
             json!({"type": "object", "properties": {
                 "path": path,
                 "output_path": {"type": "string", "description": "New file path under /work."}

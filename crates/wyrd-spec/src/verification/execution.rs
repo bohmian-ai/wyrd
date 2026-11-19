@@ -1659,6 +1659,36 @@ impl Verdict {
         }
     }
 
+    /// Makes a resolved Verdict schema cite by server-issued reference: each
+    /// citation becomes the closed `{"reference": string}` an evidence tool
+    /// returned beside a passage, never a model-written slot or locator.
+    ///
+    /// Hosts apply it to the per-call copy a workspace check with evidence
+    /// tools sends, then resolve each reference to its canonical
+    /// [`Citation`] before the Verdict decodes. Custom `data` is unchanged.
+    /// A schema without the generated `Citation` definition is left as is.
+    pub fn cite_by_reference(schema: &mut Value) {
+        if let Some(citation) = schema.pointer_mut("/$defs/Citation") {
+            *citation = serde_json::json!({
+                "type": "object",
+                "properties": {"reference": {"type": "string"}},
+                "required": ["reference"],
+                "additionalProperties": false,
+            });
+        }
+        if let Some(citations) = schema.pointer_mut("/properties/citations")
+            && let Some(citations) = citations.as_object_mut()
+        {
+            citations.insert(
+                "description".to_owned(),
+                Value::from(
+                    "Evidence supporting the judgment, possibly none: each the `reference` \
+                     fs.search or fs.read returned with a passage in its evidence view.",
+                ),
+            );
+        }
+    }
+
     /// Spells each canonical whole-source citation of a raw Verdict
     /// `response`, one omitting `locator`, as the `"locator": null` the
     /// generated schema requires, so a code check may return either form.
@@ -2612,6 +2642,35 @@ mod tests {
         );
         response["citations"].as_array_mut().expect("list").pop();
         assert!(validator.is_valid(&response), "{response}");
+    }
+
+    /// A reference-citing schema admits only `{reference}` citations and
+    /// keeps the rest of the Verdict, custom data included, unchanged.
+    ///
+    /// # Panics
+    /// Panics when a reference is refused, a slot-and-locator citation is
+    /// admitted, or the data member changes.
+    #[test]
+    fn a_reference_schema_cites_only_issued_references() {
+        let format = serde_json::from_value::<NamedResponseFormat>(json!({
+            "kind": "verdict",
+            "data": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+        }))
+        .expect("format");
+        let declared = Value::Object(Verdict::response_format(&format).expect("resolves"));
+        let mut schema = declared.clone();
+        Verdict::cite_by_reference(&mut schema);
+        assert_eq!(schema["properties"]["data"], declared["properties"]["data"]);
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let answer = |citation: Value| json!({"outcome": "passed", "reason": "r", "citations": [citation], "data": {"n": 1}});
+        assert!(validator.is_valid(&answer(json!({"reference": "ref-a-1"}))));
+        for wrong in [
+            json!({"slot": "answer", "locator": null}),
+            json!({"reference": "ref-a-1", "slot": "answer"}),
+            json!({"reference": 1}),
+        ] {
+            assert!(!validator.is_valid(&answer(wrong.clone())), "{wrong}");
+        }
     }
 
     /// A result recorded before rejected citations existed still reads: its

@@ -39,7 +39,7 @@ use wyrd_spec::card::agent::BuiltinTool;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::TaskId;
-use wyrd_spec::verification::execution::{Producer, ToolCallRecord, ToolRecipient};
+use wyrd_spec::verification::execution::{Citation, Producer, ToolCallRecord, ToolRecipient};
 
 use super::{BlockError, CallInput};
 
@@ -439,6 +439,69 @@ impl ToolCalls {
     }
 }
 
+/// The evidence references one Agent attempt's tools issued, each naming
+/// the canonical original-source citation of a passage a tool returned.
+///
+/// A check whose Verdict cites by reference names these IDs; the Agent
+/// executor resolves them before the session drops. IDs carry a random
+/// per-attempt scope, so another attempt's, check's, or tenant's ID never
+/// resolves here, and a retried attempt starts with none. Clones share one
+/// collection.
+#[derive(Clone)]
+pub struct EvidenceReferences {
+    /// The random prefix of every ID this attempt issues.
+    scope: Arc<str>,
+    /// Issued citations; an ID's suffix is its index.
+    // ponytail: unbounded beyond the tool call and result limits that bound
+    // how many passages an attempt can be shown; cap it if those grow.
+    issued: Arc<Mutex<Vec<Citation>>>,
+}
+
+impl Default for EvidenceReferences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EvidenceReferences {
+    /// An empty collection with a fresh random scope.
+    #[must_use]
+    pub fn new() -> Self {
+        // A UUIDv7 leads with its timestamp; the scope takes its random tail.
+        let scope = uuid::Uuid::now_v7().simple().to_string();
+        Self {
+            scope: Arc::from(&scope[20..]),
+            issued: Arc::default(),
+        }
+    }
+
+    /// Offer the next ID for `citation` to `emit`, which returns whether it
+    /// showed the passage; only a shown passage's ID is issued, so every
+    /// issued ID was returned to the model.
+    pub fn issue_with(&self, citation: &Citation, emit: impl FnOnce(&str) -> bool) -> bool {
+        let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = format!("ref-{}-{}", self.scope, issued.len() + 1);
+        let shown = emit(&id);
+        if shown {
+            issued.push(citation.clone());
+        }
+        shown
+    }
+
+    /// The citation `reference` names, when this attempt issued it.
+    #[must_use]
+    pub fn resolve(&self, reference: &str) -> Option<Citation> {
+        let index: usize = reference
+            .strip_prefix("ref-")?
+            .strip_prefix(&*self.scope)?
+            .strip_prefix('-')?
+            .parse()
+            .ok()?;
+        let issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        issued.get(index.checked_sub(1)?).cloned()
+    }
+}
+
 /// The tools of one attempt and the resources they hold.
 pub struct ToolSession {
     /// Executable tools keyed by built-in wire name.
@@ -456,6 +519,9 @@ pub struct ToolSession {
     settled: Mutex<Option<Settlement>>,
     /// Raised by the first request that stops the session.
     halt: Halt,
+    /// The evidence references the session's tools issue, when they issue
+    /// any.
+    references: Option<EvidenceReferences>,
 }
 
 impl ToolSession {
@@ -474,7 +540,21 @@ impl ToolSession {
             _guard: guard,
             settled: Mutex::new(None),
             halt: Halt::default(),
+            references: None,
         }
+    }
+
+    /// Resolve a check's cited references against `references`, which the
+    /// session's evidence tools issue into.
+    #[must_use]
+    pub fn with_references(mut self, references: EvidenceReferences) -> Self {
+        self.references = Some(references);
+        self
+    }
+
+    /// The references the session's tools issued, when they issue any.
+    pub(crate) const fn references(&self) -> Option<&EvidenceReferences> {
+        self.references.as_ref()
     }
 
     /// Wait for `settled` before the attempt ends, so blocking host work a

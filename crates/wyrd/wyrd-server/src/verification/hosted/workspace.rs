@@ -37,20 +37,22 @@ use std::sync::Arc;
 
 use monty_pool::{MountSpec, MountSpecMode};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use skald_spec::MediaFormat;
 use skald_tool::ToolError;
-use vala_verify::blocks::{BlockError, CallInput, CallValue, tool_error};
-use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, zip_guard};
+use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReferences, tool_error};
+use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, units, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::execution::{
-    CollectionEntry, InputDeclaration, Producer, PublicationContent,
+    Citation, CollectionEntry, InputDeclaration, Locator, Producer, PublicationContent,
 };
 
 use super::evidence::TenantEvidence;
 use super::tools::{host_stop, invocation};
 use super::{HostedLimits, extract_refused};
+use wyrd_spec::card::verifier::extract::ExtractOutput;
 use wyrd_spec::verification::state::AcceptedPublication;
 
 /// Process-wide workspace admission over the process memory and scratch
@@ -163,12 +165,20 @@ impl Workspaces {
             let sources = &input.sources;
             match &input.value {
                 CallValue::Json(value) => {
+                    // A selection of one slot keeps its coordinate there.
+                    let origin = match value.origin() {
+                        Some((slot, pointer)) if sources.len() == 1 && sources.contains(slot) => {
+                            Origin::Selected(pointer)
+                        }
+                        _ => Origin::Derived,
+                    };
                     pending.push(self.stage_json(
                         &mut workspace,
                         &mut count,
                         path,
                         value,
                         sources,
+                        origin,
                     )?);
                 }
                 CallValue::Evidence(declaration) => {
@@ -191,6 +201,7 @@ impl Workspaces {
                         size: file.size,
                         format,
                         sources: sources.clone(),
+                        origin: Origin::Original,
                     });
                 }
                 CallValue::Publication { producer, name } => {
@@ -257,6 +268,7 @@ impl Workspaces {
                         &format!("{path}/manifest.json"),
                         &manifest,
                         &BTreeSet::new(),
+                        Origin::Derived,
                     )?);
                     directories.push(path.clone());
                 }
@@ -301,6 +313,7 @@ impl Workspaces {
         path: &str,
         value: &Value,
         sources: &BTreeSet<SlotName>,
+        origin: Origin,
     ) -> Result<Pending, BlockError> {
         // The encoding is counted and admitted before it is built, so a
         // refusal never allocates it.
@@ -320,6 +333,7 @@ impl Workspaces {
             size,
             format: Some(MediaFormat::Json),
             sources: sources.clone(),
+            origin,
         })
     }
 
@@ -343,7 +357,14 @@ impl Workspaces {
     ) -> Result<(), BlockError> {
         let manifest = match &stored.publication.content {
             PublicationContent::Json { value } => {
-                pending.push(self.stage_json(workspace, count, path, value, sources)?);
+                pending.push(self.stage_json(
+                    workspace,
+                    count,
+                    path,
+                    value,
+                    sources,
+                    Origin::Derived,
+                )?);
                 return Ok(());
             }
             PublicationContent::File { manifest } => manifest,
@@ -378,6 +399,7 @@ impl Workspaces {
                 size: stored.size,
                 format: None,
                 sources: sources.clone(),
+                origin: Origin::Original,
             });
         }
         Ok(())
@@ -456,6 +478,8 @@ struct Pending {
     format: Option<MediaFormat>,
     /// Original slots behind the file.
     sources: BTreeSet<SlotName>,
+    /// Where its content sits in its original source.
+    origin: Origin,
 }
 
 /// Where a [`Pending`] file's bytes wait for placement.
@@ -611,6 +635,52 @@ struct Input {
     sources: BTreeSet<SlotName>,
     /// The declared or stored format, the format `fs.extract` reads it as.
     format: Option<MediaFormat>,
+    /// Where the file's content sits in its original source.
+    origin: Origin,
+}
+
+/// Where an `/inputs` file's content sits in its original source, which
+/// decides the coordinates its evidence view cites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origin {
+    /// The file holds the source's own bytes.
+    Original,
+    /// The file encodes the JSON value at this pointer of its source.
+    Selected(String),
+    /// The file is derived from its sources at no known coordinate.
+    Derived,
+}
+
+/// One evidence unit: a passage's text and the canonical original-source
+/// citation it is issued under.
+type Unit = (Citation, String);
+
+/// The evidence view `fs.extract` registered for its output: the original
+/// source's units, valid while the output keeps the bytes it was written
+/// with.
+struct ExtractedView {
+    /// SHA-256 of the output as written.
+    digest: [u8; 32],
+    /// The original source's units.
+    units: Arc<[Unit]>,
+    /// The process memory the units take.
+    _memory: Option<ByteCharge>,
+}
+
+/// How an `/inputs` file's evidence view is made.
+enum InputView {
+    /// JSON-pointer units of the selected value, each under the selection's
+    /// pointer in its source.
+    Selected(SlotName, String),
+    /// Located units of the file read as this text or JSON format, or with
+    /// no declared format as UTF-8 lines, the units citation validation
+    /// accepts for the slot.
+    Units(SlotName, Option<MediaFormat>),
+    /// One whole-source unit: the format has no located text here.
+    Whole(SlotName),
+    /// None: a document `fs.extract` must read first, or a file from more
+    /// than one original input; the reason says which.
+    Unavailable(&'static str),
 }
 
 /// One invocation's scratch directory.
@@ -636,6 +706,8 @@ pub struct Workspace {
     memory: Option<ByteLedger>,
     /// Where an emptied root returns on drop, or `None` to remove it.
     free: Option<FreeRoots>,
+    /// Evidence views of `fs.extract` outputs by `/work` path.
+    views: std::sync::Mutex<BTreeMap<String, ExtractedView>>,
 }
 
 impl Workspace {
@@ -667,6 +739,7 @@ impl Workspace {
                 size,
                 format: file.format,
                 sources: file.sources,
+                origin: Origin::Original,
             })?;
         }
         Ok(workspace)
@@ -702,6 +775,7 @@ impl Workspace {
             scratch: scratch.map(|scratch| std::sync::Mutex::new(scratch.ledger.empty_charge())),
             memory: None,
             free: None,
+            views: std::sync::Mutex::default(),
         }
     }
 
@@ -751,7 +825,8 @@ impl Workspace {
             .ok_or_else(|| terminal(format!("{} is not an /inputs path", file.path)))?;
         let staged = match &file.body {
             Body::Encoded { bytes, .. } => {
-                let host = self.claim(&file.path, file.format, &file.sources)?;
+                let host =
+                    self.claim(&file.path, file.format, &file.sources, file.origin.clone())?;
                 return std::fs::write(host, bytes).map_err(io);
             }
             Body::Staged(staged) => staged,
@@ -760,7 +835,8 @@ impl Workspace {
             Some(MediaFormat::Zip) => self.unzip(&file, staged)?,
             Some(MediaFormat::TarGz) => self.untar(&file, staged)?,
             _ => {
-                let host = self.claim(&file.path, file.format, &file.sources)?;
+                let host =
+                    self.claim(&file.path, file.format, &file.sources, file.origin.clone())?;
                 return std::fs::rename(staged, host).map_err(io);
             }
         }
@@ -786,6 +862,7 @@ impl Workspace {
         path: &str,
         format: Option<MediaFormat>,
         sources: &BTreeSet<SlotName>,
+        origin: Origin,
     ) -> Result<PathBuf, BlockError> {
         if self.inputs.contains_key(path) {
             return Err(terminal(format!("{path} is materialized twice")));
@@ -801,6 +878,7 @@ impl Workspace {
             Input {
                 sources: sources.clone(),
                 format,
+                origin,
             },
         );
         Ok(host)
@@ -920,6 +998,8 @@ impl Workspace {
             &format!("{}/{name}", archive.path),
             format,
             &archive.sources,
+            // A member is not its archive's bytes, and no locator names it.
+            Origin::Derived,
         )?;
         let mut out = std::fs::File::create_new(host).map_err(io)?;
         let mut buffer = vec![0_u8; 64 << 10];
@@ -1237,7 +1317,13 @@ impl Workspace {
                 .host(path)
                 .and_then(|host| std::fs::metadata(host).ok())
                 .map_or(0, |meta| meta.len());
-            if !files.push(json!({"path": path, "size_bytes": size, "sources": input.sources})) {
+            let evidence = !matches!(
+                self.input_view(path),
+                Some(InputView::Unavailable(_)) | None
+            );
+            if !files.push(
+                json!({"path": path, "size_bytes": size, "sources": input.sources, "evidence": evidence}),
+            ) {
                 truncated = true;
                 break;
             }
@@ -1247,9 +1333,13 @@ impl Workspace {
             truncated = cut;
             for (path, size) in found {
                 let path = format!("/work/{path}");
-                if path.starts_with(&prefix)
-                    && !files.push(json!({"path": path, "size_bytes": size, "sources": []}))
-                {
+                if !path.starts_with(&prefix) {
+                    continue;
+                }
+                let evidence = self.registered(&path) && self.units_of(&path)?.is_ok();
+                if !files.push(
+                    json!({"path": path, "size_bytes": size, "sources": [], "evidence": evidence}),
+                ) {
                     truncated = true;
                     break;
                 }
@@ -1304,6 +1394,60 @@ impl Workspace {
         Ok(json!({"path": path, "sources": sources, "units": out.items, "next": next}))
     }
 
+    /// `fs.read` in evidence view: the canonical evidence units of `path`
+    /// from piece `start`, each with its original `source` citation and the
+    /// `reference` `references` issues for it, bounded like [`Self::read`];
+    /// `next` resumes.
+    ///
+    /// The units are the original source's, never a derived file's own
+    /// lines: an `/inputs` text file's lines, a JSON file's leaves, one
+    /// whole-source unit for a format with no located text, or an
+    /// `fs.extract` output's original pages, slides, lines, or pointers.
+    /// Only a returned piece is issued a reference.
+    ///
+    /// # Errors
+    /// Returns [`Self::evidence`]'s errors and a `result_limit` [`invalid`]
+    /// refusal for a path too long for any piece to fit the limit.
+    pub fn read_evidence(
+        &self,
+        path: &str,
+        start: usize,
+        references: &EvidenceReferences,
+    ) -> Result<Value, ToolError> {
+        let units = self.evidence(path)?;
+        let mut out = Collected::new(
+            &json!({"path": path, "units": [], "next": usize::MAX}),
+            self.limits.tool_result_max_bytes,
+        );
+        let piece = (out.room() / 8).max(4);
+        let mut next = None;
+        let pieces = units
+            .iter()
+            .flat_map(|(citation, text)| pieces(text, piece).map(move |text| (citation, text)));
+        for (index, (citation, text)) in pieces.enumerate().skip(start) {
+            let shown = references.issue_with(citation, |reference| {
+                out.push(json!({"text": text, "reference": reference, "source": citation}))
+            });
+            if !shown {
+                if out.items.is_empty() {
+                    return Err(invalid(
+                        "result_limit",
+                        "path",
+                        path,
+                        format!(
+                            "{path} cannot be read within the {}-byte tool result limit",
+                            self.limits.tool_result_max_bytes
+                        ),
+                        "a shorter path",
+                    ));
+                }
+                next = Some(index);
+                break;
+            }
+        }
+        Ok(json!({"path": path, "units": out.items, "next": next}))
+    }
+
     /// `fs.search`: one hit per text line matching `search`, with its line
     /// locator, a bounded snippet, and the file's original slots, across
     /// `/inputs` and readable `/work` text in path then line order, bounded
@@ -1323,7 +1467,11 @@ impl Workspace {
     /// Returns an [`invalid`] refusal: `search_query` for an empty query,
     /// `search_pattern` for an invalid pattern, [`glob`]'s refusals, and
     /// [`Self::scope`]'s.
-    pub fn search(&self, search: &Search) -> Result<Value, ToolError> {
+    pub fn search(
+        &self,
+        search: &Search,
+        references: &EvidenceReferences,
+    ) -> Result<Value, ToolError> {
         if search.query.is_empty() {
             return Err(invalid(
                 "search_query",
@@ -1395,6 +1543,9 @@ impl Workspace {
                     )
                 })
             });
+        if search.view == View::Evidence {
+            return self.search_evidence(candidates, &matcher, references);
+        }
         for path in candidates {
             let Ok((text, sources)) = self.text(&path) else {
                 continue;
@@ -1415,6 +1566,196 @@ impl Workspace {
             }
         }
         Ok(json!({"matches": matches.items, "truncated": cut}))
+    }
+
+    /// The evidence view of [`Self::search`] over `candidates`: one match
+    /// per evidence unit `matcher` finds, with its bounded snippet, original
+    /// `source`, and the `reference` issued for it. `unavailable` counts the
+    /// files skipped for having no evidence view, so a search never reads as
+    /// covering them; `fs.list` names which files have one.
+    ///
+    /// # Errors
+    /// Returns [`Self::units_of`]'s host failures, such as a busy stop when
+    /// process memory cannot hold a file, rather than counting the file.
+    fn search_evidence(
+        &self,
+        candidates: impl Iterator<Item = String>,
+        matcher: &regex::Regex,
+        references: &EvidenceReferences,
+    ) -> Result<Value, ToolError> {
+        let mut matches = Collected::new(
+            &json!({"matches": [], "truncated": false, "unavailable": usize::MAX}),
+            self.limits.tool_result_max_bytes,
+        );
+        let mut unavailable = 0_usize;
+        for path in candidates {
+            let Ok(units) = self.units_of(&path)? else {
+                unavailable += 1;
+                continue;
+            };
+            for (citation, text) in units.iter() {
+                let Some(found) = matcher.find(text) else {
+                    continue;
+                };
+                let shown = references.issue_with(citation, |reference| {
+                    matches.push(json!({
+                        "path": path,
+                        "text": snippet(text, found.start()),
+                        "reference": reference,
+                        "source": citation,
+                    }))
+                });
+                if !shown {
+                    return Ok(
+                        json!({"matches": matches.items, "truncated": true, "unavailable": unavailable}),
+                    );
+                }
+            }
+        }
+        Ok(json!({"matches": matches.items, "truncated": false, "unavailable": unavailable}))
+    }
+
+    /// How `/inputs` file `path`'s evidence view is made, or `None` for a
+    /// path that is not an `/inputs` file.
+    fn input_view(&self, path: &str) -> Option<InputView> {
+        let input = self.inputs.get(path)?;
+        let mut sources = input.sources.iter();
+        let (Some(slot), None) = (sources.next(), sources.next()) else {
+            return Some(InputView::Unavailable(
+                "does not come from exactly one original input, so no passage of it names one source",
+            ));
+        };
+        match &input.origin {
+            Origin::Selected(pointer) => {
+                return Some(InputView::Selected(slot.clone(), pointer.clone()));
+            }
+            Origin::Derived => return Some(InputView::Whole(slot.clone())),
+            Origin::Original => {}
+        }
+        Some(match input.format {
+            None => InputView::Units(slot.clone(), None),
+            Some(
+                format @ (MediaFormat::Text
+                | MediaFormat::Markdown
+                | MediaFormat::Html
+                | MediaFormat::Csv
+                | MediaFormat::Json),
+            ) => InputView::Units(slot.clone(), Some(format)),
+            Some(format) if format.is_extractable() => InputView::Unavailable(
+                "is a document: run fs.extract on it, then read or search the output's evidence view",
+            ),
+            _ => InputView::Whole(slot.clone()),
+        })
+    }
+
+    /// Whether `fs.extract` registered an evidence view for `/work` file
+    /// `path`, current or not.
+    fn registered(&self, path: &str) -> bool {
+        self.views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(path)
+    }
+
+    /// The evidence units of workspace file `path`, each paired with its
+    /// canonical original-source citation, refusing a file with none.
+    ///
+    /// # Errors
+    /// Returns [`Self::units_of`]'s errors and an `evidence_view`
+    /// [`invalid`] refusal naming why the file has no evidence view.
+    fn evidence(&self, path: &str) -> Result<Arc<[Unit]>, ToolError> {
+        self.units_of(path)?.map_err(|why| {
+            invalid(
+                "evidence_view",
+                "view",
+                path,
+                format!("{path} has no evidence view: it {why}"),
+                "an /inputs file of one original input, or an unchanged fs.extract output",
+            )
+        })
+    }
+
+    /// The evidence units of workspace file `path`, each paired with its
+    /// canonical original-source citation, or why it has none.
+    ///
+    /// An `/inputs` file's units are built from its bytes on each call. A
+    /// `/work` file has units only as an unchanged `fs.extract` output of
+    /// one original input: its bytes are hashed against the output as
+    /// written, and a changed file loses its view for good, whether
+    /// `fs.write` or `code.run` changed it.
+    ///
+    /// # Errors
+    /// Returns [`Self::file`]'s errors, a busy host stop when process memory
+    /// cannot hold the read, and an [`invocation`] failure for a local IO
+    /// failure; a file with no evidence view is not an error.
+    fn units_of(&self, path: &str) -> Result<Result<Arc<[Unit]>, &'static str>, ToolError> {
+        let (host, _) = self.file(path)?;
+        if let Some(view) = self.input_view(path) {
+            let (slot, format) = match view {
+                InputView::Unavailable(why) => return Ok(Err(why)),
+                InputView::Whole(slot) => return Ok(Ok(whole(slot))),
+                InputView::Selected(slot, selection) => {
+                    let size = std::fs::metadata(&host).map_err(failed)?.len();
+                    let _held = self.charge_memory(size)?;
+                    let bytes = std::fs::read(&host).map_err(failed)?;
+                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                        return Ok(Err("does not read as JSON"));
+                    };
+                    let leaves = units(&ExtractOutput::Json { value }, b"")
+                        .into_iter()
+                        .map(|(locator, text)| match locator {
+                            Locator::JsonPointer(leaf) => {
+                                (Locator::JsonPointer(format!("{selection}{leaf}")), text)
+                            }
+                            other => (other, text),
+                        })
+                        .collect();
+                    return Ok(Ok(cited(&slot, leaves).into()));
+                }
+                InputView::Units(slot, format) => (slot, format),
+            };
+            let size = std::fs::metadata(&host).map_err(failed)?.len();
+            let _held = self.charge_memory(size)?;
+            let bytes = std::fs::read(&host).map_err(failed)?;
+            let found = match format {
+                Some(format) => match Extraction::new(&self.limits.extract()).run(&bytes, format) {
+                    Ok(output) => units(&output, &bytes),
+                    Err(_) => return Ok(Err("does not read as its format")),
+                },
+                None => std::str::from_utf8(&bytes).map(lines).unwrap_or_default(),
+            };
+            if found.is_empty() {
+                return Ok(Ok(whole(slot)));
+            }
+            return Ok(Ok(cited(&slot, found).into()));
+        }
+        let registered = {
+            let views = self
+                .views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            views
+                .get(path)
+                .map(|view| (view.digest, Arc::clone(&view.units)))
+        };
+        let Some((digest, units)) = registered else {
+            return Ok(Err(
+                "is scratch with no original source; only an fs.extract output of an /inputs file has one",
+            ));
+        };
+        let size = std::fs::metadata(&host).map_err(failed)?.len();
+        let _held = self.charge_memory(size)?;
+        let bytes = std::fs::read(&host).map_err(failed)?;
+        if <[u8; 32]>::from(sha2::Sha256::digest(&bytes)) != digest {
+            self.views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
+            return Ok(Err(
+                "changed after fs.extract wrote it; extract the original again to a new path",
+            ));
+        }
+        Ok(Ok(units))
     }
 
     /// `fs.extract`: run the shared extractor over workspace file `path` and
@@ -1528,13 +1869,34 @@ impl Workspace {
             }
         }
         let mut staged = tempfile::NamedTempFile::new_in(&self.root).map_err(failed)?;
-        {
-            let mut writer = std::io::BufWriter::new(staged.as_file_mut());
+        let digest = {
+            let mut writer = Hashing {
+                inner: std::io::BufWriter::new(staged.as_file_mut()),
+                hasher: sha2::Sha256::new(),
+            };
             serde_json::to_writer_pretty(&mut writer, &output).map_err(|error| {
                 invocation(format!("the extraction does not serialize: {error}"))
             })?;
             std::io::Write::flush(&mut writer).map_err(failed)?;
-        }
+            <[u8; 32]>::from(writer.hasher.finalize())
+        };
+        // The output's evidence view is its one original source's units, so a
+        // passage found in it is cited where it sits in that source.
+        let slot = self.inputs.get(path).and_then(|input| {
+            let mut sources = input.sources.iter();
+            sources.next().filter(|_| sources.next().is_none())
+        });
+        let view = slot
+            .map(|slot| -> Result<ExtractedView, ToolError> {
+                let units: Arc<[Unit]> = cited(slot, units(&output, &bytes)).into();
+                let held = units.iter().map(|(_, text)| text.len() as u64).sum();
+                Ok(ExtractedView {
+                    digest,
+                    units,
+                    _memory: self.charge_memory(held)?,
+                })
+            })
+            .transpose()?;
         staged.persist_noclobber(&target).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 exists()
@@ -1542,10 +1904,18 @@ impl Workspace {
                 failed(error.error)
             }
         })?;
+        let evidence = view.is_some();
+        if let Some(view) = view {
+            self.views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(output_path.to_owned(), view);
+        }
         Ok(json!({
             "output_path": output_path,
             "sources": sources,
             "extractor_version": EXTRACT_VERSION,
+            "evidence": evidence,
         }))
     }
 
@@ -1680,6 +2050,11 @@ impl Workspace {
             }
             return Err(failed(error));
         }
+        // The new bytes are scratch, never the extraction a view described.
+        self.views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(path);
         Ok(json!({"path": path, "bytes": bytes}))
     }
 
@@ -1806,10 +2181,24 @@ impl Workspace {
     }
 }
 
+/// Which view of a file `fs.search` and `fs.read` show.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    /// The file's own UTF-8 lines.
+    #[default]
+    File,
+    /// The original evidence the file holds, each passage with a reference.
+    Evidence,
+}
+
 /// The arguments of one `fs.search`.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
+    /// The view searched; the file's own lines by default.
+    #[serde(default)]
+    pub view: View,
     /// The text, or with `regex` the pattern, a line must contain.
     pub query: String,
     /// Read `query` as Rust regex syntax instead of literal text.
@@ -1986,6 +2375,53 @@ fn tree_refused(path: &str, reason: &str) -> ToolError {
         format!("{path} cannot be published: {reason}"),
         "a tree of regular files and directories with distinct UTF-8 names",
     )
+}
+
+/// The one whole-source unit of `slot`, for evidence with no located text.
+fn whole(slot: SlotName) -> Arc<[Unit]> {
+    Arc::from([(
+        Citation {
+            slot,
+            locator: None,
+        },
+        String::new(),
+    )])
+}
+
+/// `units` of one original `slot`, each with its canonical citation.
+fn cited(slot: &SlotName, units: Vec<(Locator, String)>) -> Vec<Unit> {
+    units
+        .into_iter()
+        .map(|(locator, text)| {
+            (
+                Citation {
+                    slot: slot.clone(),
+                    locator: Some(locator),
+                },
+                text,
+            )
+        })
+        .collect()
+}
+
+/// A writer hashing every byte it passes to `inner`.
+struct Hashing<W> {
+    /// Where the bytes go.
+    inner: W,
+    /// SHA-256 of the bytes written so far.
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hasher.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// `text` in consecutive pieces of at most `size` bytes on character

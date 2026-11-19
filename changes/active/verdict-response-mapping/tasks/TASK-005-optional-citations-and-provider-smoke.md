@@ -73,6 +73,10 @@ final SDK/HTTP/MCP results; do not persist temporary IDs as canonical evidence.
 The approved design fixes public behavior; private metadata/index representations
 and helper names remain implementation-owned. No duplicate extractor or runtime.
 
+The maintainer approved [the consolidated scenario sequence](../design/task-005-scenario-revision.md)
+after stopping during scenario 6. Preserve completed entries 1–5; the four
+remaining logical scenarios below carry all existing work and proof forward.
+
 ### Schema examples for REQ-016–020
 
 This is the workspace-enabled, model-facing Verdict schema without custom data.
@@ -316,67 +320,118 @@ do not manufacture historical TDD evidence for the already committed smoke.
 
    Behavioral status: PASS.
 
-6. **Search/read and select actual evidence — REQ-019–020.** Through a public
-   SDK, real server/gateway and scripted tool-capable provider, mount an original
-   text/Markdown/JSON source in a judge workspace. The provider lists files,
-   searches in evidence view, follows a bounded read and selects an issued ID.
-   Inspect its canonical original slot/lines or JSON pointer in the final result,
-   not a model-supplied coordinate. Include a no-match search followed by refined
-   terms, explicit cuts/continuation and unsupported-view metadata. Current
-   missing view/reference support supplies RED. Own connected proof in existing
-   hosted workspace/Agent and SDK journey owners, with shared pure matcher tests.
+6. **A judge finds evidence and cites its original source — REQ-019–020.**
+   Through the public SDK, real server/gateway and existing scripted provider,
+   mount original text/Markdown/JSON in a judge workspace. List files, search
+   unsuccessfully, refine the query, read matching evidence and select a returned
+   reference. The SDK result contains the corresponding canonical original
+   slot/lines or JSON pointer; the model-facing citation schema accepts reference
+   objects rather than model-authored coordinates. Group retrieval variants
+   here: bounded results with explicit cuts and read continuation, JSON-pointer
+   provenance, and unsupported/skipped views distinguished from no matches and
+   transient host failures. Default file reads remain byte/line faithful.
+   Own connected proof in the existing Python verification integration journey,
+   supplemented by hosted workspace/Agent and pure matcher tests. Missing views
+   or reference resolution supplies behavioral RED. Finish affected handbook and
+   code-mode reducer consumers in Rust/Python/TypeScript here: they must consume
+   actual returned references while retaining their final canonical-citation
+   assertions. Reuse the existing fixtures/shared mock and focused regressions.
 
-7. **Extraction and mutation keep honest provenance — REQ-019.** Extract a real
-   PDF to /work, search/read the registered evidence view, and select a page-3
-   passage. The final citation must name the original PDF page 3, never the
-   extraction JSON's physical lines. Reuse equivalent original-coordinate cases
-   for JSON, PPTX, DOCX/XLSX at their existing reader owners. Modify the derived
-   output via fs.write and code.run: subsequent reads cannot issue references
-   from stale provenance. Ordinary scratch cannot acquire original provenance;
-   already-issued original-source references do not change. Selected/projection
-   views must not reveal unmounted source content. Missing mapping/invalidation
-   supplies RED. Use existing real fixtures and hosted workspace integration.
+   **Evidence.**
+   - **Connected journey (Python).** `test_a_judge_cites_the_evidence_its_tools_returned` mounts the `evidence-docs` Artifact (Markdown and JSON) through `fixtures/cards/artifact_workspaces/evidence-desk*.yaml` and `evidence-judge.yaml`. The scripted judge (`judge_turn` in the shared `conftest.py` mock) lists the files and searches without a match (`unavailable: 0`, distinct from a skipped view). It then refines to a regex and reads the evidence view, and cites a returned reference. The SDK result carries the canonical `{slot, lines 2}`. The outgoing `$defs/Citation` is the closed `{reference}` object, every returned passage has a unique reference, and the default file read carries none.
+     - RED: `KeyError: 'evidence'` on the listing, with the views and reference resolution missing.
+     - GREEN: `pyint.sh -m integration tests/integration/test_verifier_building_blocks.py -k a_judge_cites_the_evidence`: 1 passed in 3.9 s.
+     - Command (`pyint.sh`): `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -x <args>"`, run after `mise run py:setup`.
+   - **Retrieval variants (hosted workspace).** `verification::hosted::workspace::tests::evidence_views_cite_original_units_within_the_result_limit` covers:
+     - JSON leaves cited by pointer (`/notes/0`, `/notes/1`, `/window_days`), each reference resolving to that canonical citation.
+     - A 40-line read past a 1024-byte limit, continued through `next` with every line exactly once, in order.
+     - A search cut with `truncated: true`. Neither a cut search nor the read issues a reference for an unshown passage: the next sequential ID does not resolve.
+     - An unextracted PDF counted `unavailable: 1` by search and refused `evidence_view` by read, against a no-match search's `unavailable: 0`.
+     - It passed on its first run. The code preceded it, so there is no historical RED.
+   - **Host failures (hosted workspace).** `evidence_search_keeps_host_failures`:
+     - RED: with process memory unable to hold the file, the search returned `Ok({"matches": [], "truncated": false, "unavailable": 1})`, turning a busy stop into a skipped file.
+     - Fix: `Workspace::units_of` returns "no view" as a value, so search counts only that and propagates busy and IO failures; `fs.list`'s flag uses the same split.
+     - GREEN: both tests pass, along with the other 15 workspace tests: `cargo nextest run --locked -p wyrd-server --lib -E 'test(/verification::hosted::workspace::tests/)'`, 17 passed in 0.08 s.
+   - **Units agree with citation validation.** The first handbook run issued `json_pointer /text` for an Artifact file with no content type, and `TenantEvidence::located` rejected it ("slot attachment_0 has no location"). Cause: the view guessed a format from the file extension where the owner reads undeclared files as UTF-8 lines. The view now takes only the declared format. A file with no declared format gives lines, or a whole-source unit when the bytes are not UTF-8. The journey's `terms.json` expectation became its one line for the same reason.
+   - **Selected values.** A workspace file bound from `inputs.notes.n07` cited `/` within slot `notes`. `BoundJson::origin()` now gives the selection's slot and pointer, and the view prefixes leaf pointers with it (`/n07`). Owned, wildcard, step-output, publication and archive-member files are `Derived` and give only a whole-source unit. Scenario 7 owns the dedicated proof.
+   - **Consumers keep their canonical assertions.** The handbook and code-mode reducer judges are workspace-reading named-Verdict checks, so REQ-020 switches them to references. Their scripted models now read or search the evidence view and cite the reference they were returned. `reduce-notes.py` searches the evidence view and prints the match references. Rust DIRECT mode adds the same evidence search, so its 20 file-view reads keep identical digests. The final assertions are unchanged: `notes` `/n07` for the reducer, an `attachment_*` line citation for the handbook.
+     - Python: the whole `test_verifier_building_blocks.py`, 43 passed in 121 s.
+     - Rust: `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(=verifier_building_blocks::code_mode_reduces_evidence_and_preserves_citations) | test(=verifier_building_blocks::uploaded_artifacts_are_reused_by_service_judges)'` under `with-test-postgres.sh`: 2 passed (6.1 s, 3.1 s).
+     - TypeScript: `pnpm exec vitest run tests/integration/verifier-building-blocks.test.ts -t "code_mode_reduces_evidence_and_preserves_citations|uploaded artifacts are reused"` after `ts:build`, `ts:build:testing` and `build:server`: 2 passed (8.6 s, 2.9 s).
+     - MCP: `cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(/code_mode_preserves_authority_and_records/)'`: 1 passed in 6.8 s.
+   - **Schema and resolution (unit).** `wyrd-spec` `a_reference_schema_cites_only_issued_references` passed, and vala-verify `--lib` passed 98 of 98. The memory test `extraction_charges_process_memory_and_scratch` now pins the 576 bytes a registered view holds and their release with the workspace. The extract result gains `evidence`, which the existing extract test asserts.
+   - **Python typing gap.** `py:typecheck` found that Python's `Citation` stub still required `locator` and `RequirementResult` lacked `rejected_citations`, a Python typing gap left by scenario 5. The `.pyi` now declares an optional, nullable locator, `RejectedCitation` and `rejected_citations`. Three line-citation assertions and the TS `authoring.test.ts` helper now read the locator explicitly.
+   - **Checks:** `cargo clippy` over the touched crates is clean. `py:format`, `py:lints`, `py:typecheck`, `ts:format:check`, `ts:lints`, `ts:typecheck` and `git diff --check` are clean.
+   - **TDD.** The production views, reference resolution and `Origin` mapping preceded their tests, so TDD is VIOLATED for those parts. The host-failure fix followed an observed RED (PASS).
+   - Behavioral status: PASS.
 
-8. **References have a bounded attempt lifetime — REQ-020.** Script invented,
-   foreign and expired references: none can become canonical evidence, including
-   with optional citations. Contrast a valid reference resolved before teardown,
-   canonical result read-back afterward, and interrupted/retried work with fresh
-   scope. Concurrent checks/tenants cannot resolve each other's IDs or schema
-   state. Verify custom data, requiredness and existing output/infrastructure
-   failures. Raw file view remains byte/line faithful; tool-free/code/native
-   check and general Agent action outputs retain their contracts. Missing
-   reference validation/lifetime handling supplies RED; use the same connected
-   server/provider seam and existing lifetime tests, not a new agent harness.
+7. **Derived files retain provenance only while their content is valid — REQ-019.**
+   Mount a real PDF, extract it to /work, search/read a page-3 passage and select
+   its reference. The final SDK citation names the original PDF page 3, never an
+   extraction-file line; the extraction JSON retains its locked output shape.
+   Exercise the same provenance rule after fs.write and code.run: changed
+   content cannot issue references through the stale mapping, ordinary file
+   reads remain usable, and already-issued references still identify the pinned
+   original. Re-extract to an allowed new output path to restore usable
+   provenance. Group equivalent original-coordinate cases for JSON, PPTX and
+   DOCX/XLSX at their existing reader owners. Selected/projected JSON must retain
+   correct original pointers without revealing unmounted siblings; known lineage
+   without exact mapping permits only whole-source references, and ordinary
+   scratch cannot acquire original-evidence authority. Use real fixtures through
+   existing hosted extraction/workspace tests plus the connected SDK journey.
+   Incorrect original coordinates or stale provenance supplies RED.
 
-9. **Finish the readable example against mocks — REQ-015.** Execute the existing
-   smoke test through its credential-free task. All five named requirements and
-   the final all verdict pass; Decisions consumes the real local photo. Keep
-   authoring, verification and ordinary assertions visible and infrastructure
-   in the existing fixture/shared mock. Record actual source/models and results;
-   if this existing scenario is already green, label it verification-only.
+8. **Only this attempt's issued references become recorded evidence — REQ-020.**
+   A judge selects a reference returned by its own tools; resolve it before
+   session teardown and read the canonical citation back afterward. Contrast
+   invented, foreign and expired IDs: each produces the existing invalid-model-
+   output check error even with optional citations, without recording foreign
+   evidence. Group attempt-boundary cases here: concurrent checks/tenants cannot
+   share references or schema state, interrupted/retried work gets fresh scope,
+   and retained evidence/reference state respects current resource admission and
+   cleanup. An operation unable to reserve resources retains existing busy/limit
+   behavior, and ending/interruption releases associated resources. Preserve
+   custom data, requiredness, existing output/infrastructure errors, and the
+   tool-free/code/native-transform and general Agent-output contracts through
+   affected regressions. Use the existing connected server/provider seam and
+   hosted Agent/session, ledger and lifetime tests, not a new harness or quota.
+   Cross-attempt resolution, state leakage or retained resources supplies RED.
 
-10. **Finish that same example live — REQ-015.** Use the existing local pass
-   wrapper with the focused selector below. All five requirements and final
-   verdict pass through real providers. Explicit selection alone enables live;
-   missing credential families fail setup, with no skips, fallback or
-   retry-until-pass. Record actual provider/model identities and observed results
-   without secrets. If access is unavailable, record the exact incomplete proof;
-   mock success is not live completion. Fixture behavior already implemented
-   needs verification, not another credential-test matrix.
+9. **The readable five-provider example works with mocks and live providers — REQ-015.**
+   Run the same existing Python example through the credential-free mock task
+   and the explicit local live wrapper below. Each execution produces five
+   passing named requirements and a passing final all verdict; Decisions
+   consumes the real local photo. Keep the visible five Agents, one Verifier,
+   one Service and one observe.verify call, with ordinary assertions and the
+   existing infrastructure fixture/shared mock. Explicit selection alone enables
+   live; missing credential families fail setup, with no skips, mock fallback or
+   retry-until-pass. Record actual source/provider/model identities and results
+   without secrets. Existing green behavior is verification-only, not a reason
+   to manufacture RED or another credential-test matrix. Missing live access
+   leaves that execution's proof incomplete; mock success cannot replace it.
 
-11. **Measure retrieval separately from judgment — REQ-020.** Use a held-out
-   labeled set of requirements and workspace files with paraphrases, misleading
-   overlap, negation/qualifications, irrelevant real passages and evidence split
-   across files. Compare the existing file workflow with evidence view under the
-   same recorded compatible model/settings and predetermined repeated trials.
-   Report evidence-found/relevance, claim support/contradiction, final judgment,
-   calls/tokens/latency and failures separately. This is verification-only, not
-   TDD or a semantic guarantee. Reuse existing fixtures and model runners; do not
-   add a benchmark framework or retry-until-pass. Record the focused command,
-   model and trial scope before running paid calls. Missing access leaves this
-   proof explicitly incomplete; deterministic mocks do not establish usefulness.
+Scenarios 1–5 and their evidence remain unchanged. Resume scenario 6 from the
+existing unfinished implementation; do not restart the task. Record actual
+test timing for code already present, including any production-before-test
+violation. Later tests establish correctness, not historical RED. Proceed one
+scenario at a time and keep evidence in these entries; no forced code changes
+are needed for behavior already green.
 
 ## Runners and completion checks
+
+**Retrieval and judgment quality — REQ-020 completion verification.** Use a
+held-out labeled set of requirements and workspace files with paraphrases,
+misleading overlap, negation/qualifications, irrelevant real passages and
+evidence split across files. Compare the existing file workflow with evidence
+view under the same recorded compatible model/settings and predetermined
+repeated trials. Report evidence-found/relevance, claim support/contradiction,
+final judgment, calls/tokens/latency and failures separately. This experiment
+is verification-only, outside the test-first scenario sequence; it is not a
+semantic guarantee. Reuse existing fixtures and model runners; do not add a
+benchmark framework or retry-until-pass. Record the labeled fixtures, focused
+command, model/settings and fixed trial scope before paid calls. Report negative
+or inconclusive findings as observed. Missing access leaves this required proof
+explicitly incomplete; deterministic mocks do not establish usefulness.
 
 The existing smoke file contains one test. Focused mock command:
 `mise run test:verification:smoke`.

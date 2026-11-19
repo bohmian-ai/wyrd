@@ -5803,7 +5803,8 @@ mod pg_tests {
 
     /// The Python a `CODE` `evidence-reduction` Agent runs through
     /// `code.run`: it lists the notes, reads each one, and searches the note
-    /// over the limit, then prints only the hits and the match count.
+    /// over the limit's evidence, then prints only the hits, the match count,
+    /// and their references.
     const REDUCE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../fixtures/cards/verifier_building_blocks/programs/reduce-notes.py"
@@ -5822,23 +5823,51 @@ mod pg_tests {
         }))
     }
 
+    /// The `evidence-reduction` check's failed Verdict once `request`
+    /// carries its program's result: the printed hits as data, citing the
+    /// note over the limit by the references the program printed.
+    fn cite_printed(request: &wiremock::Request) -> String {
+        let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+        let printed = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| {
+                serde_json::from_str::<JsonValue>(message["content"].as_str()?).ok()
+            })
+            .find_map(|result| serde_json::from_str::<JsonValue>(result["output"].as_str()?).ok())
+            .unwrap_or_default();
+        let citations: Vec<JsonValue> = printed["references"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|reference| serde_json::json!({ "reference": reference }))
+            .collect();
+        serde_json::json!({
+            "outcome": "failed", "reason": "one note is over the limit",
+            "citations": citations, "data": { "hits": printed["hits"] },
+        })
+        .to_string()
+    }
+
     /// Script turns whose prompt contains `marker`: the first calls only
     /// `code.run` with `source`, and the one carrying its result answers
-    /// `content`.
+    /// what `answer` makes of that request.
     async fn script_code(
         upstream: &wiremock::MockServer,
         marker: &str,
         source: &str,
-        content: &str,
+        answer: impl Fn(&wiremock::Request) -> String + Send + Sync + 'static,
     ) {
         use wiremock::matchers::{body_string_contains, method, path};
         wiremock::Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(marker))
             .and(body_string_contains(r#""role":"tool""#))
-            .respond_with(completion(
-                serde_json::json!({ "role": "assistant", "content": content }),
-            ))
+            .respond_with(move |request: &wiremock::Request| {
+                completion(serde_json::json!({ "role": "assistant", "content": answer(request) }))
+            })
             .with_priority(1)
             .mount(upstream)
             .await;
@@ -6005,22 +6034,16 @@ mod pg_tests {
     #[ignore = "requires the Postgres-backed Bifrost journey lane"]
     async fn code_mode_preserves_authority_and_records() -> Result<(), McpJourneyError> {
         let upstream = wiremock::MockServer::start().await;
-        let verdict = serde_json::json!({
-            "outcome": "failed", "reason": "one note is over the limit",
-            "citations": [{ "slot": "notes", "locator": { "json_pointer": format!("/{OVER}") } }],
-            "data": { "hits": [OVER] },
-        });
-        for (marker, source, content) in [
-            (
-                "REDUCE-STEP: CODE",
-                REDUCE,
-                serde_json::json!({ "hits": [OVER] }).to_string(),
-            ),
-            ("REDUCE-CHECK: CODE", REDUCE, verdict.to_string()),
-            ("INVESTIGATE: NESTED", NESTED, r#"{"done":true}"#.to_owned()),
-        ] {
-            script_code(&upstream, marker, source, &content).await;
-        }
+        let hits = serde_json::json!({ "hits": [OVER] }).to_string();
+        script_code(&upstream, "REDUCE-STEP: CODE", REDUCE, move |_| {
+            hits.clone()
+        })
+        .await;
+        script_code(&upstream, "REDUCE-CHECK: CODE", REDUCE, cite_printed).await;
+        script_code(&upstream, "INVESTIGATE: NESTED", NESTED, |_| {
+            r#"{"done":true}"#.to_owned()
+        })
+        .await;
         let server = Box::pin(
             WyrdTestServer::builder()
                 .with_verification_runtime_for_test()

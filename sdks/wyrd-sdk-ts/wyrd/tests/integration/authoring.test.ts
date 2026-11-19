@@ -372,7 +372,9 @@ function citesPolicy(report: VerificationResult): boolean {
   const policy = report.outcome.requirements.find((each) => each.id === "sharing-policy-satisfied");
   return (
     policy?.outcome === "passed" &&
-    (policy.citations ?? []).some((each) => each.slot.startsWith("attachment_") && "lines" in each.locator)
+    (policy.citations ?? []).some(
+      (each) => each.slot.startsWith("attachment_") && each.locator != null && "lines" in each.locator,
+    )
   );
 }
 

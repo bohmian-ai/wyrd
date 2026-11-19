@@ -23,7 +23,7 @@ use skald_agent::{
 use skald_prompt::Prompt;
 use skald_providers::ProviderError;
 use skald_runtime::{ProviderRegistry, SkaldRuntimeError};
-use skald_spec::{MediaRef, PreparedSchemas, ProviderResponse, ResponseType};
+use skald_spec::{MediaRef, PreparedSchemas, ProviderResponse, ResponseType, SharedSchema};
 use wyrd_spec::card::agent::{AgentSpec, BuiltinTool, ExecutionRoute};
 use wyrd_spec::card::verifier::{Action, AgentCall, Check, InputSlot};
 use wyrd_spec::error::WyrdError;
@@ -34,7 +34,7 @@ use wyrd_spec::verification::execution::{
     CallProvenance, Citation, InputDeclaration, Producer, Verdict,
 };
 
-use super::tools::{AgentToolset, ToolSession};
+use super::tools::{AgentToolset, EvidenceReferences, ToolSession};
 use super::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallInput, CallValue, CheckExecutor,
     CheckOutput, EngineError, Position, VerdictTransformer, verdict_from,
@@ -317,6 +317,9 @@ impl AgentExecutor {
     /// Non-empty `slots` narrow the copy's Verdict citation slots, so the
     /// provider and the Agent's validation admit only the reachable ones;
     /// the prepared schemas reuse an earlier narrowing to the same slots.
+    /// With `by_reference` the copy instead cites by evidence reference
+    /// ([`Verdict::cite_by_reference`]), and the declared Verdict schema the
+    /// resolved answer decodes against is returned beside it.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a placeholder mismatch, evidence
@@ -328,6 +331,7 @@ impl AgentExecutor {
         prompt: Prompt,
         inputs: &BTreeMap<String, CallInput>,
         slots: &BTreeSet<SlotName>,
+        by_reference: bool,
     ) -> Result<Bound, BlockError> {
         let mut bound = prompt.into_native();
         let placeholders: BTreeSet<&str> = bound
@@ -373,7 +377,17 @@ impl AgentExecutor {
                 }
             }
         }
-        if !slots.is_empty() {
+        let mut verdict_schema = None;
+        if by_reference {
+            verdict_schema = ResponseType::schema(&bound.request).map(|(_, schema)| schema.clone());
+            bound
+                .edit_response_schema_mut(&self.schemas, "verdict-references", |schema| {
+                    Verdict::cite_by_reference(schema);
+                })
+                .map_err(|error| BlockError::Terminal {
+                    reason: format!("the Verdict cannot cite by reference: {error}"),
+                })?;
+        } else if !slots.is_empty() {
             // Slot names are identifiers, so the joined set names it exactly.
             let names: Vec<&str> = slots.iter().map(SlotName::as_str).collect();
             let edit = format!("verdict-slots:{}", names.join(","));
@@ -389,6 +403,7 @@ impl AgentExecutor {
             prompt: Prompt::from_native(bound),
             vars,
             media_guards,
+            verdict_schema,
         })
     }
 
@@ -435,17 +450,6 @@ impl AgentExecutor {
         } = block;
         let resolved = self.resolve(&call.agent).await?;
         let route = self.route(id, &resolved.spec.execution_route)?;
-        let (slots, producer) = match role {
-            Role::Step(producer) => (&BTreeSet::new(), Some(producer)),
-            Role::Check(slots) => (*slots, None),
-        };
-        let started = phase_end("resolve", started);
-        let Bound {
-            prompt,
-            vars,
-            media_guards,
-        } = self.bind(resolved.prompt, inputs, slots).await?;
-        let started = phase_end("bind", started);
         let declared = resolved
             .spec
             .tool_names
@@ -459,6 +463,27 @@ impl AgentExecutor {
         if declared.is_empty() && !call.workspace.is_empty() {
             return Err(terminal("a workspace needs a filesystem or code tool"));
         }
+        let (slots, producer, verdict) = match role {
+            Role::Step(producer) => (&BTreeSet::new(), Some(producer), false),
+            Role::Check { slots, verdict } => (*slots, None, *verdict),
+        };
+        // A Verdict check that searches or reads its workspace cites the
+        // evidence its tools returned, by the reference issued with it.
+        let by_reference = verdict
+            && !call.workspace.is_empty()
+            && declared
+                .iter()
+                .any(|tool| matches!(tool, BuiltinTool::FsSearch | BuiltinTool::FsRead));
+        let started = phase_end("resolve", started);
+        let Bound {
+            prompt,
+            vars,
+            media_guards,
+            verdict_schema,
+        } = self
+            .bind(resolved.prompt, inputs, slots, by_reference)
+            .await?;
+        let started = phase_end("bind", started);
         let session = if declared.is_empty() {
             None
         } else {
@@ -505,20 +530,27 @@ impl AgentExecutor {
             },
             None => Some(run.await),
         };
-        let halted = session.as_ref().and_then(ToolSession::halted);
-        drop(session);
-        if let Some(error) = halted {
+        if let Some(error) = session.as_ref().and_then(ToolSession::halted) {
             return Err(error);
         }
-        let run = run
+        let mut run = run
             .expect("the loop only stops early for a stopped session")
             .map_err(block_error)?;
+        if by_reference {
+            // The references expire with the session, so they resolve first.
+            resolve_references(
+                run.structured_output.as_mut(),
+                session.as_ref().and_then(ToolSession::references),
+            )?;
+        }
+        drop(session);
         phase_end("run", started);
         Ok(Invoked {
             structured: run.structured_output,
             text: run.output,
             prompt,
             final_response: run.final_response,
+            verdict_schema,
             _media_guards: media_guards,
             provenance: CallProvenance::Agent {
                 agent: resolved.agent_ref,
@@ -582,7 +614,14 @@ impl CheckExecutor for AgentExecutor {
             .flat_map(|input| input.sources.iter().cloned())
             .collect();
         let invoked = self
-            .invoke(&call, &agent.call, &Role::Check(&reachable))
+            .invoke(
+                &call,
+                &agent.call,
+                &Role::Check {
+                    slots: &reachable,
+                    verdict: agent.verdict_transform.is_none(),
+                },
+            )
             .await?;
         if let Some(policy) = &agent.verdict_transform {
             let response = invoked
@@ -604,10 +643,17 @@ impl CheckExecutor for AgentExecutor {
         let answer = invoked
             .structured
             .ok_or_else(|| terminal("the check Agent returned no structured Verdict"))?;
-        let ResponseType::JsonSchema { schema, .. } = &invoked.prompt.native().response_type else {
-            return Err(terminal(
-                "the check Agent's Prompt declares no Verdict format",
-            ));
+        let schema = match (
+            &invoked.verdict_schema,
+            &invoked.prompt.native().response_type,
+        ) {
+            (Some(declared), _) => declared,
+            (None, ResponseType::JsonSchema { schema, .. }) => schema,
+            (None, _) => {
+                return Err(terminal(
+                    "the check Agent's Prompt declares no Verdict format",
+                ));
+            }
         };
         let started = phase_start();
         let verdict = verdict_from(&self.schemas, schema, Value::Object(answer))?;
@@ -638,8 +684,14 @@ enum Role<'a> {
     /// A step action: the attempt the toolset attributes publications to.
     Step(Producer),
     /// A check: the citation slots its Verdict may cite, narrowed by
-    /// [`AgentExecutor::bind`] when non-empty.
-    Check(&'a BTreeSet<SlotName>),
+    /// [`AgentExecutor::bind`] when non-empty, and whether the Agent
+    /// authors the Verdict rather than a `verdict_transform` deriving it.
+    Check {
+        /// Reachable citation slots.
+        slots: &'a BTreeSet<SlotName>,
+        /// The Agent answers the Verdict itself.
+        verdict: bool,
+    },
 }
 
 /// The result of one Agent run.
@@ -652,6 +704,9 @@ struct Invoked {
     prompt: Arc<Prompt>,
     /// The typed native response the run ended with, shared with the run.
     final_response: Option<Arc<ProviderResponse>>,
+    /// The declared Verdict schema of a check citing by reference, whose
+    /// resolved answer decodes against it rather than the reference form.
+    verdict_schema: Option<SharedSchema>,
     /// Guards of the media `prompt` carries, released with it.
     _media_guards: Vec<Box<dyn Any + Send + Sync>>,
     /// Agent, Prompt, and effective route.
@@ -666,6 +721,48 @@ struct Bound {
     vars: Vec<(String, String)>,
     /// Guards of the bound media, held while the copy is in use.
     media_guards: Vec<Box<dyn Any + Send + Sync>>,
+    /// The declared Verdict schema, when the copy cites by reference.
+    verdict_schema: Option<SharedSchema>,
+}
+
+/// Replace each `{reference}` citation of a reference-citing check's
+/// `answer` with the canonical citation `references` issued under it, in
+/// the declared form, a whole-source citation spelling its `null` locator.
+///
+/// Anything that is not a reference object is left for the declared schema
+/// to refuse.
+///
+/// # Errors
+/// Returns [`BlockError::Terminal`], which makes the requirement
+/// inconclusive, for a reference this attempt's tools did not issue, such
+/// as an invented, another attempt's, or an expired one. The reason never
+/// echoes it, since it is model output.
+fn resolve_references(
+    answer: Option<&mut Map<String, Value>>,
+    references: Option<&EvidenceReferences>,
+) -> Result<(), BlockError> {
+    let Some(citations) = answer
+        .and_then(|answer| answer.get_mut("citations"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for citation in citations {
+        let Some(reference) = citation.get("reference").and_then(Value::as_str) else {
+            continue;
+        };
+        let resolved = references
+            .and_then(|references| references.resolve(reference))
+            .ok_or_else(|| {
+                terminal("the check response cites a reference its evidence tools did not return")
+            })?;
+        let locator = resolved
+            .locator
+            .as_ref()
+            .map_or(Value::Null, |locator| serde_json::json!(locator));
+        *citation = serde_json::json!({"slot": resolved.slot, "locator": locator});
+    }
+    Ok(())
 }
 
 /// The stable code of a server that cannot take the call now.

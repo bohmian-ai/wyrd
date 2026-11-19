@@ -70,6 +70,7 @@ async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
         limits,
         work: TaskTracker::new(),
         envelopes: Envelopes::default(),
+        references: EvidenceReferences::new(),
     }
 }
 

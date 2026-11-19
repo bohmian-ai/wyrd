@@ -147,10 +147,16 @@ Locator: TypeAlias = PageLocator | SlideLocator | LinesLocator | JsonPointerLoca
 """A one-key location in an original input slot, such as ``{"page": 7}``."""
 
 class Citation(TypedDict):
-    """An original-evidence location supporting a judgment."""
+    """An original-evidence location supporting a judgment; a citation with no ``locator`` names the whole slot."""
 
     slot: str
-    locator: Locator
+    locator: NotRequired[Locator | None]
+
+class RejectedCitation(TypedDict):
+    """A citation the check answered that names no location of its evidence, and why."""
+
+    citation: Citation
+    reason: str
 
 class _NativeRoute(TypedDict):
     kind: Literal["native"]
@@ -352,7 +358,10 @@ class RequirementResult(TypedDict, Generic[DataT]):
 
     ``actual`` is the JSON value the check read; ``data`` is the custom data
     the check's declared ``verdict`` format returned, absent when it declared
-    none. The check and provenance are read with ``Execution.details``.
+    none. ``citations`` are the accepted evidence; ``rejected_citations`` are
+    the answered citations naming no location, absent when none were
+    rejected or the result predates their recording. The check and
+    provenance are read with ``Execution.details``.
     """
 
     id: str
@@ -362,6 +371,7 @@ class RequirementResult(TypedDict, Generic[DataT]):
     reason: str
     actual: NotRequired[JsonValue]
     citations: NotRequired[list[Citation]]
+    rejected_citations: NotRequired[list[RejectedCitation]]
     data: NotRequired[DataT]
     detail: NotRequired[RequirementDetail]
 

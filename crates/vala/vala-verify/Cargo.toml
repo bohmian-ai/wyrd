@@ -31,7 +31,7 @@ skald-tool = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 vala-drift = { workspace = true }
 wyrd-benchmark = { workspace = true }
 wyrd-spec = { workspace = true }

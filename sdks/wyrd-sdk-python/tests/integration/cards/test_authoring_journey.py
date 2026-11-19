@@ -427,7 +427,7 @@ def cites_policy(report: VerificationResult) -> bool:
     """Whether ``report``'s passed policy verdict cites a line of the mounted policy."""
     [policy] = [each for each in report.requirements if each["id"] == "sharing-policy-satisfied"]
     return policy["outcome"] == "passed" and any(
-        each["slot"].startswith("attachment_") and "lines" in each["locator"]
+        each["slot"].startswith("attachment_") and "lines" in (each.get("locator") or {})
         for each in policy.get("citations", [])
     )
 
@@ -478,7 +478,7 @@ def test_multi_component_service_verifies_each_subject(
         citations = policy.get("citations", [])
         assert {"slot": "report", "locator": {"json_pointer": "/text"}} in citations, citations
         assert any(
-            each["slot"].startswith("attachment_") and "lines" in each["locator"]
+            each["slot"].startswith("attachment_") and "lines" in (each.get("locator") or {})
             for each in citations
         ), "the judge cites the policy line it read"
 

@@ -115,8 +115,8 @@ const NESTED = readFileSync(fixture("cards/verifier_building_blocks/programs/nes
 
 /**
  * The Python a `CODE` `evidence-reduction` Agent runs through `code.run`: it
- * lists the notes, reads each one, and searches the note over the limit, then
- * prints only the hits and the search's match count.
+ * lists the notes, reads each one, and searches the note over the limit's
+ * evidence, then prints only the hits, the match count, and their references.
  */
 const REDUCE = readFileSync(fixture("cards/verifier_building_blocks/programs/reduce-notes.py"), "utf8");
 
@@ -127,22 +127,28 @@ const OVER = "n07";
 const NOTES_CITED = [{ slot: "notes", locator: { json_pointer: `/${OVER}` } }];
 
 /**
- * Each `evidence-reduction` Agent's answer once its program returned: the
- * step's hits, and the check's failed Verdict citing the note over the limit
- * with the same hits as data.
+ * Each `evidence-reduction` Agent's answer once `body` carries its program's
+ * result: the step's hits, and the check's failed Verdict citing, by the
+ * references the program printed, the note over the limit, with the same hits
+ * as data.
  */
-const REDUCED: ReadonlyArray<readonly [string, string]> = [
-  ["REDUCE-STEP", JSON.stringify({ hits: [OVER] })],
-  [
-    "REDUCE-CHECK",
-    JSON.stringify({
-      outcome: "failed",
-      reason: "one note is over the limit",
-      citations: NOTES_CITED,
-      data: { hits: [OVER] },
-    }),
-  ],
-];
+function reduced(marker: string, body: string): string {
+  if (marker === "REDUCE-STEP") {
+    return JSON.stringify({ hits: [OVER] });
+  }
+  const messages = (JSON.parse(body) as { messages: { role: string; content: string }[] }).messages;
+  const ran = messages.find((message) => message.role === "tool");
+  const printed = JSON.parse((JSON.parse(ran?.content ?? "{}") as { output: string }).output) as {
+    hits: string[];
+    references: string[];
+  };
+  return JSON.stringify({
+    outcome: "failed",
+    reason: "one note is over the limit",
+    citations: printed.references.map((reference) => ({ reference })),
+    data: { hits: printed.hits },
+  });
+}
 
 /** The `scored-judge`'s custom data for an answer naming no scripted case. */
 const SCORED = { score: 0.9, category: "refund" };
@@ -179,9 +185,11 @@ function upstream(request: ReceivedRequest): Reply {
   if (body.includes("INVESTIGATE: NESTED")) {
     return toolResults ? judgeReply('{"done":true}') : toolTurn([toolCall("call-code", TOOLS[2], { source: NESTED })]);
   }
-  const reduced = REDUCED.find(([marker]) => body.includes(`${marker}: CODE`));
-  if (reduced !== undefined) {
-    return toolResults ? judgeReply(reduced[1]) : toolTurn([toolCall("call-code", TOOLS[2], { source: REDUCE })]);
+  const reduction = ["REDUCE-STEP", "REDUCE-CHECK"].find((marker) => body.includes(`${marker}: CODE`));
+  if (reduction !== undefined) {
+    return toolResults
+      ? judgeReply(reduced(reduction, body))
+      : toolTurn([toolCall("call-code", TOOLS[2], { source: REDUCE })]);
   }
   if (body.includes("INVESTIGATE")) {
     return toolResults ? judgeReply('{"done":true}') : toolTurn(INVESTIGATION);
@@ -212,20 +220,19 @@ function upstream(request: ReceivedRequest): Reply {
   return { status: 404 };
 }
 
-/** The handbook judge's first turn: read its mounted handbook. */
-const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.json" })];
+/** The handbook judge's first turn: read its mounted handbook's evidence view. */
+const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.json", view: "evidence" })];
 
 /**
  * The handbook judge's Verdict once `body` carries its `fs.read` result: a
- * pass citing the one read line holding a `MARKER-` on the slot the read
- * named. A failed read, a wrong call ID or path, or no single marked line
+ * pass citing, by its issued reference, the one unit holding a `MARKER-`. A failed read, a wrong call ID or path, or no single marked line
  * answers no Verdict.
  */
 function handbookVerdict(body: string): string {
   const messages = (JSON.parse(body) as { messages: { role: string; content: string; tool_call_id?: string }[] })
     .messages;
   const read = messages.find((message) => message.role === "tool");
-  let output: { path?: string; sources?: string[]; units?: { text: string; locator: unknown }[] };
+  let output: { path?: string; units?: { text: string; reference: string }[] };
   try {
     output = JSON.parse(read?.content ?? "") as typeof output;
   } catch {
@@ -245,7 +252,7 @@ function handbookVerdict(body: string): string {
   return JSON.stringify({
     outcome: "passed",
     reason: `the handbook names ${marker}`,
-    citations: [{ slot: output.sources?.[0], locator: unit.locator }],
+    citations: [{ reference: unit.reference }],
   });
 }
 

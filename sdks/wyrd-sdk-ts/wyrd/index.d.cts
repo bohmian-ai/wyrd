@@ -38,6 +38,17 @@ export declare class NativeAuthored {
    */
   static promptJev(model: string, state: string, questions: any, typed: Array<string>): NativeAuthored | NativeWyrdError
   /**
+   * The original native Google Gemini Decisions Prompt for `model` asking
+   * `questions` about the native `input`, built by the shared Prompt
+   * builder: each question named in `typed` is a typed decision question
+   * lowered to its native Decisions form, every other one a native
+   * Decisions question kept as authored. Returns the builder's stable
+   * refusal as the error value, such as `WYRD_PROMPT_400_EMPTY_MODEL` or
+   * `WYRD_PROMPT_400_INVALID` for a malformed input or question or a
+   * broken Decisions bound.
+   */
+  static promptGeminiDecisions(model: string, input: any, questions: any, typed: Array<string>): NativeAuthored | NativeWyrdError
+  /**
    * The component `alias` for `reference`: a Card, an exact `CardRef`,
    * or a reference path.
    *

@@ -2908,7 +2908,7 @@ export interface GatewayModelPricing {
 /**
  * Typed capability a caller requests from the gateway.
  */
-export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one";
+export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one" | "decisions";
 
 /**
  * Payload column selected for capture.
@@ -5167,7 +5167,7 @@ export interface Prompt {
 /**
  * Native protocol formats a Prompt `body` may take.
  */
-export type PromptFormat = "chat_completion" | "responses" | "messages" | "generate_content" | "system_one";
+export type PromptFormat = "chat_completion" | "responses" | "messages" | "generate_content" | "system_one" | "decisions";
 
 /**
  * PromptCard spec body: the authored Prompt, portable or native.

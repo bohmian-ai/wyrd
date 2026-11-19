@@ -284,7 +284,7 @@ run = "uv run python -m pytest -q -rs -m smoke tests/smoke"
 hide = true
 description = "Run the TypeScript gateway administration and inference journeys with their lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-ts/wyrd"
-run = "pnpm exec vitest run tests/integration/gateway-admin.test.ts tests/integration/gateway-inference.test.ts tests/integration/gateway-streaming.test.ts tests/integration/gateway-jev.test.ts"
+run = "pnpm exec vitest run tests/integration/gateway-admin.test.ts tests/integration/gateway-inference.test.ts tests/integration/gateway-streaming.test.ts tests/integration/gateway-jev.test.ts tests/integration/gateway-decisions.test.ts"
 
 [tasks."test:skald"]
 hide = true

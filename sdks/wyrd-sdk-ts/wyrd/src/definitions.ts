@@ -2393,7 +2393,10 @@ export class ScoreQuestion {
   }
 }
 
-/** A typed Jev decision question, lowered to its native form by {@link Prompt.jev}. */
+/**
+ * A typed decision question, lowered to its provider's native form by
+ * {@link Prompt.jev} or {@link Prompt.geminiDecisions}.
+ */
 export type DecisionQuestion = NoulQuestion | ChoiceQuestion | ScoreQuestion;
 
 /** A native Jev question exactly as Jev's `system_one` request carries it. */
@@ -2407,7 +2410,25 @@ export type JevPromptOptions = {
   readonly questions: Readonly<Record<string, DecisionQuestion | JevQuestion>>;
 };
 
-/** How an Agent check reads a Jev answer as its verdict. */
+/** A native Gemini Decisions question exactly as Google's `decisions` request carries it. */
+export type GoogleDecisionsQuestion = Readonly<Record<string, Wire.JsonValue>>;
+
+/** A native Gemini Decisions content block, such as `{ type: "image", data, mime_type }`. */
+export type GoogleDecisionsContent = Readonly<Record<string, Wire.JsonValue>>;
+
+/** {@link Prompt.geminiDecisions} options. */
+export type GeminiDecisionsPromptOptions = {
+  /**
+   * What the questions are about: text, usually holding a `${name}`
+   * placeholder, or native content blocks; a `${media:name}` placeholder
+   * binds media as a native block.
+   */
+  readonly input: string | GoogleDecisionsContent | readonly GoogleDecisionsContent[];
+  /** Each question by name: a typed {@link DecisionQuestion} or a native {@link GoogleDecisionsQuestion}. */
+  readonly questions: Readonly<Record<string, DecisionQuestion | GoogleDecisionsQuestion>>;
+};
+
+/** How an Agent check reads a decision answer as its verdict. */
 export type VerdictTransform = Wire.VerdictTransform;
 /** A Choice answer's selected label mapped to an outcome. */
 export type ChoiceTransform = Wire.VerdictTransformChoice;
@@ -2466,6 +2487,26 @@ function builtPrompt(built: NativeAuthoredHandle | NativeErrorMetadata): Prompt 
     throw projectedError(built) ?? new TypeError("the Prompt builder returned no Prompt");
   }
   return adopt(Prompt.prototype, built);
+}
+
+/**
+ * The JSON snapshot of `questions` and the names of its typed decision
+ * questions, which the native builder lowers to the provider's native form;
+ * every other question is native and kept as written.
+ */
+function decisionQuestions(
+  questions: Readonly<Record<string, DecisionQuestion | Readonly<Record<string, Wire.JsonValue>>>>,
+): [Wire.JsonValue, string[]] {
+  const typed: string[] = [];
+  const entries = Object.entries(questions).map(([name, question]) => {
+    const decision =
+      question instanceof NoulQuestion || question instanceof ChoiceQuestion || question instanceof ScoreQuestion;
+    if (decision) {
+      typed.push(name);
+    }
+    return [name, decision ? { ...question } : question];
+  });
+  return [snapshot("questions", Object.fromEntries(entries)), typed];
 }
 
 /** The JSON snapshot of `value`, refused as `field` when it is not plain JSON. */
@@ -2572,18 +2613,28 @@ export class Prompt {
    * malformed question.
    */
   static jev(model: string, options: JevPromptOptions): Prompt {
-    const typed: string[] = [];
-    const questions = Object.fromEntries(
-      Object.entries(options.questions).map(([name, question]) => {
-        const decision =
-          question instanceof NoulQuestion || question instanceof ChoiceQuestion || question instanceof ScoreQuestion;
-        if (decision) {
-          typed.push(name);
-        }
-        return [name, decision ? { ...question } : question];
-      }),
-    );
-    return builtPrompt(NativeAuthored.promptJev(model, options.state, snapshot("questions", questions), typed));
+    const [questions, typed] = decisionQuestions(options.questions);
+    return builtPrompt(NativeAuthored.promptJev(model, options.state, questions, typed));
+  }
+
+  /**
+   * The native Google Gemini Decisions Prompt for `model` asking
+   * `options.questions` about `options.input`. A {@link NoulQuestion},
+   * {@link ChoiceQuestion}, or {@link ScoreQuestion} is lowered to its native
+   * Decisions question, so Noul criteria become
+   * `{ true_description, false_description }`; a plain object is a native
+   * Decisions question kept as written, never translated from Jev's form.
+   *
+   * @param model - The literal Decisions model name, such as `gemini-decision-1`.
+   * @param options - The native input and the questions by name.
+   * @returns The Prompt.
+   * @throws `WyrdError` from the native builder, such as
+   * `WYRD_PROMPT_400_EMPTY_MODEL`, or `WYRD_PROMPT_400_INVALID` for a
+   * malformed input or question or a broken Decisions bound.
+   */
+  static geminiDecisions(model: string, options: GeminiDecisionsPromptOptions): Prompt {
+    const [questions, typed] = decisionQuestions(options.questions);
+    return builtPrompt(NativeAuthored.promptGeminiDecisions(model, snapshot("input", options.input), questions, typed));
   }
 
   /**

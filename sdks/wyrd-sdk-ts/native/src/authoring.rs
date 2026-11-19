@@ -20,10 +20,11 @@ use serde_json::Value;
 use wyrd_client::verify::{
     Action, Agent, AnthropicOptions, Artifact, ArtifactFile, Audit, Binding, CardDefinition,
     CardRef, Check, CodeSource, Component, Data, DecisionQuestion, Experiment, FieldValue,
-    GeminiOptions, InputSlot, JevPromptOptions, JevQuestion, Mcp, Model, OpenAiChatOptions,
+    GeminiDecisionsOptions, GeminiOptions, GoogleDecisionsInput, GoogleDecisionsQuestion,
+    InputSlot, JevPromptOptions, JevQuestion, Mcp, Model, OpenAiChatOptions,
     OpenAiResponsesOptions, Operator, Prompt, PromptBuilderError, Requirement, ResponseFormat,
-    Service, Step, Table, Trigger, VerdictTransform, Verifier, anthropic, gemini, jev, openai_chat,
-    openai_responses, vertex,
+    Service, Step, Table, Trigger, VerdictTransform, Verifier, anthropic, gemini, gemini_decisions,
+    jev, openai_chat, openai_responses, vertex,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
@@ -888,34 +889,69 @@ fn build_prompt(
     }
 }
 
-/// The native Jev Prompt for `model` from the shared builder, lowering each
-/// question named in `typed` from its typed form and keeping every other one
-/// as the native Jev question it is.
+/// Each of `questions` as the provider's native question `Q`: one named in
+/// `typed` lowers from its typed form through `Q`'s shared conversion, and
+/// every other one decodes as `Q` itself, never as another provider's.
 ///
 /// # Errors
 ///
 /// Returns [`PromptBuilderError::Validation`] naming `questions.<key>` for a
-/// question that is not its declared form, and the builder's own refusal.
-fn build_jev(
-    model: String,
-    state: String,
+/// question that is not its declared form.
+fn native_questions<Q>(
     questions: Value,
     typed: &[String],
-) -> std::result::Result<Prompt, PromptBuilderError> {
+) -> std::result::Result<std::collections::BTreeMap<String, Q>, PromptBuilderError>
+where
+    Q: serde::de::DeserializeOwned + From<DecisionQuestion>,
+{
     let questions: std::collections::BTreeMap<String, Value> = authored("questions", questions)?;
-    let questions = questions
+    questions
         .into_iter()
         .map(|(name, question)| {
             let field = format!("questions.{name}");
             let native = if typed.contains(&name) {
                 authored::<DecisionQuestion>(&field, question)?.into()
             } else {
-                authored::<JevQuestion>(&field, question)?
+                authored::<Q>(&field, question)?
             };
             Ok((name, native))
         })
-        .collect::<std::result::Result<_, PromptBuilderError>>()?;
+        .collect()
+}
+
+/// The native Jev Prompt for `model` from the shared builder; see
+/// [`native_questions`].
+///
+/// # Errors
+///
+/// Returns [`native_questions`]'s refusal and the builder's own.
+fn build_jev(
+    model: String,
+    state: String,
+    questions: Value,
+    typed: &[String],
+) -> std::result::Result<Prompt, PromptBuilderError> {
+    let questions = native_questions::<JevQuestion>(questions, typed)?;
     jev(model, JevPromptOptions { state, questions })
+}
+
+/// The native Gemini Decisions Prompt for `model` from the shared builder,
+/// asking [`native_questions`] about the native `input`.
+///
+/// # Errors
+///
+/// Returns [`PromptBuilderError::Validation`] naming `input` for a value in
+/// no native input form, [`native_questions`]'s refusal, and the builder's
+/// own.
+fn build_gemini_decisions(
+    model: String,
+    input: Value,
+    questions: Value,
+    typed: &[String],
+) -> std::result::Result<Prompt, PromptBuilderError> {
+    let input = authored::<GoogleDecisionsInput>("input", input)?;
+    let questions = native_questions::<GoogleDecisionsQuestion>(questions, typed)?;
+    gemini_decisions(model, GeminiDecisionsOptions { input, questions })
 }
 
 /// The variable bindings `vars` names, in order, as the shared Prompt
@@ -1064,6 +1100,24 @@ impl NativeAuthored {
         typed: Vec<String>,
     ) -> Either<NativeAuthored, NativeWyrdError> {
         prompt_result(build_jev(model, state, questions, &typed))
+    }
+
+    /// The original native Google Gemini Decisions Prompt for `model` asking
+    /// `questions` about the native `input`, built by the shared Prompt
+    /// builder: each question named in `typed` is a typed decision question
+    /// lowered to its native Decisions form, every other one a native
+    /// Decisions question kept as authored. Returns the builder's stable
+    /// refusal as the error value, such as `WYRD_PROMPT_400_EMPTY_MODEL` or
+    /// `WYRD_PROMPT_400_INVALID` for a malformed input or question or a
+    /// broken Decisions bound.
+    #[napi]
+    pub fn prompt_gemini_decisions(
+        model: String,
+        input: Value,
+        questions: Value,
+        typed: Vec<String>,
+    ) -> Either<NativeAuthored, NativeWyrdError> {
+        prompt_result(build_gemini_decisions(model, input, questions, &typed))
     }
 
     /// The component `alias` for `reference`: a Card, an exact `CardRef`,

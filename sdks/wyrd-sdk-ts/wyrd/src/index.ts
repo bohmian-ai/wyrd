@@ -2536,6 +2536,9 @@ export namespace verify {
   export type DecisionQuestion = definitions.DecisionQuestion;
   export type JevQuestion = definitions.JevQuestion;
   export type JevPromptOptions = definitions.JevPromptOptions;
+  export type GoogleDecisionsQuestion = definitions.GoogleDecisionsQuestion;
+  export type GoogleDecisionsContent = definitions.GoogleDecisionsContent;
+  export type GeminiDecisionsPromptOptions = definitions.GeminiDecisionsPromptOptions;
   export type VerdictTransform = definitions.VerdictTransform;
   export type ChoiceTransform = definitions.ChoiceTransform;
   export type ProbabilityTransform = definitions.ProbabilityTransform;

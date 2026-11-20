@@ -1681,6 +1681,86 @@ fn an_undeclared_document_offers_only_its_whole_source() {
     );
 }
 
+/// An `/inputs` file's materialized evidence units, ordinary lines and a
+/// selected JSON value's leaves alike, hold process memory for their
+/// representation, more than the file's bytes, until the caller drops
+/// them: a second materialization the rest of the ledger cannot hold stops
+/// busy, and dropping the first restores the room. Selected leaves keep
+/// their coordinates in the original value.
+///
+/// # Panics
+/// Panics when retained units hold nothing, hold only the file's bytes,
+/// outlive their release, or lose their coordinates.
+#[test]
+fn input_units_stay_charged_until_released() {
+    let policy = (1..=20)
+        .map(|line| format!("rule {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let note = br#"{"amount": 120, "memo": "over the limit"}"#;
+    let mut workspace = open(vec![
+        staged("/inputs/policy.txt", policy.clone().into_bytes(), MediaFormat::Text),
+        staged("/inputs/notes/n07.json", note.to_vec(), MediaFormat::Json),
+    ])
+    .expect("materializes");
+    workspace
+        .inputs
+        .get_mut("/inputs/notes/n07.json")
+        .expect("input")
+        .origin = Origin::Selected("/notes/n07".to_owned());
+    for (path, size) in [
+        ("/inputs/policy.txt", policy.len()),
+        ("/inputs/notes/n07.json", note.len()),
+    ] {
+        let memory = ByteLedger::new(1 << 20);
+        workspace.memory = Some(memory.clone());
+        let units = workspace
+            .units_of(path)
+            .expect("materializes")
+            .expect("an evidence view");
+        let held = memory.used();
+        assert!(held > size as u64, "{path}: {held} held for {size} bytes");
+        drop(units);
+        assert_eq!(memory.used(), 0, "{path}: released with its units");
+
+        let memory = ByteLedger::new(2 * held - 1);
+        workspace.memory = Some(memory.clone());
+        let first = workspace
+            .units_of(path)
+            .expect("materializes")
+            .expect("an evidence view");
+        assert_eq!(memory.used(), held, "{path}: held while retained");
+        let second = workspace.units_of(path).map(|_| json!(null));
+        assert!(busy_stop(&second, "memory"), "{path}: {second:?}");
+        drop(first);
+        workspace
+            .units_of(path)
+            .expect("the released room admits it")
+            .expect("an evidence view");
+        assert_eq!(memory.used(), 0);
+    }
+    let leaves: Vec<_> = workspace
+        .units_of("/inputs/notes/n07.json")
+        .expect("materializes")
+        .expect("an evidence view")
+        .iter()
+        .map(|(citation, text)| (citation.locator.clone(), text.clone()))
+        .collect();
+    assert_eq!(
+        leaves,
+        [
+            (
+                Some(Locator::JsonPointer("/notes/n07/amount".to_owned())),
+                "120".to_owned()
+            ),
+            (
+                Some(Locator::JsonPointer("/notes/n07/memo".to_owned())),
+                "over the limit".to_owned()
+            ),
+        ]
+    );
+}
+
 /// Every reference an attempt issues holds process memory until the
 /// attempt's workspace is released, so repeated evidence reads cannot grow
 /// the reference collection past the ledger: once it is full, the next
@@ -1723,7 +1803,18 @@ fn issued_references_are_charged_until_the_attempt_ends() {
         MediaFormat::Text,
     )])
     .expect("materializes");
-    let full = ByteLedger::new(23 + one);
+    let sizing = ByteLedger::new(1 << 20);
+    workspace.memory = Some(sizing.clone());
+    let units = workspace
+        .units_of("/inputs/policy.txt")
+        .expect("materializes")
+        .expect("an evidence view");
+    let held = sizing.used();
+    drop(units);
+    // A read holds its 23 source bytes, then its units while it issues; the
+    // second read's units fit beside the first reference, its own do not.
+    assert!(one > 23, "a reference outweighs the source bytes: {one}");
+    let full = ByteLedger::new(23 + held + one);
     workspace.memory = Some(full.clone());
     workspace
         .read_evidence("/inputs/policy.txt", 0, &references)

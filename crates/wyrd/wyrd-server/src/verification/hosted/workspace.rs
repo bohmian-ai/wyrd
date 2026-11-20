@@ -655,6 +655,25 @@ enum Origin {
 /// citation it is issued under.
 type Unit = (Citation, String);
 
+/// Evidence units a caller is using, with the process memory their
+/// materialized form holds until the caller drops them. A registered
+/// view's units hold none here: its [`ExtractedView`] holds their charge.
+struct HeldUnits {
+    /// The units.
+    units: Arc<[Unit]>,
+    /// The process memory the units take while held.
+    _memory: Option<ByteCharge>,
+}
+
+impl std::ops::Deref for HeldUnits {
+    type Target = [Unit];
+
+    /// The units.
+    fn deref(&self) -> &[Unit] {
+        &self.units
+    }
+}
+
 /// The evidence view `fs.extract` registered for its output: the original
 /// source's units, valid while the output keeps the bytes it was written
 /// with.
@@ -1713,7 +1732,7 @@ impl Workspace {
     /// # Errors
     /// Returns [`Self::units_of`]'s errors and an `evidence_view`
     /// [`invalid`] refusal naming why the file has no evidence view.
-    fn evidence(&self, path: &str) -> Result<Arc<[Unit]>, ToolError> {
+    fn evidence(&self, path: &str) -> Result<HeldUnits, ToolError> {
         self.units_of(path)?.map_err(|why| {
             invalid(
                 "evidence_view",
@@ -1728,7 +1747,9 @@ impl Workspace {
     /// The evidence units of workspace file `path`, each paired with its
     /// canonical original-source citation, or why it has none.
     ///
-    /// An `/inputs` file's units are built from its bytes on each call. A
+    /// An `/inputs` file's units are built from its bytes on each call and
+    /// hold process memory for their materialized form, beside the read's
+    /// own charge while it lasts, until the caller drops them. A
     /// `/work` file has units only as an unchanged `fs.extract` output of
     /// one original input: its bytes are hashed against the output as
     /// written, and a changed file loses its view for good, whether
@@ -1738,12 +1759,12 @@ impl Workspace {
     /// Returns [`Self::file`]'s errors, a busy host stop when process memory
     /// cannot hold the read, and an [`invocation`] failure for a local IO
     /// failure; a file with no evidence view is not an error.
-    fn units_of(&self, path: &str) -> Result<Result<Arc<[Unit]>, &'static str>, ToolError> {
+    fn units_of(&self, path: &str) -> Result<Result<HeldUnits, &'static str>, ToolError> {
         let (host, _) = self.file(path)?;
         if let Some(view) = self.input_view(path) {
             let (slot, format, precise) = match view {
                 InputView::Unavailable(why) => return Ok(Err(why)),
-                InputView::Whole(slot) => return Ok(Ok(whole(slot))),
+                InputView::Whole(slot) => return Ok(Ok(self.held(whole(slot))?)),
                 InputView::Selected(slot, selection) => {
                     let size = std::fs::metadata(&host).map_err(failed)?.len();
                     let _held = self.charge_memory(size)?;
@@ -1760,7 +1781,7 @@ impl Workspace {
                             other => (other, text),
                         })
                         .collect();
-                    return Ok(Ok(cited(&slot, leaves, true)));
+                    return Ok(Ok(self.held(cited(&slot, leaves, true))?));
                 }
                 InputView::Units {
                     slot,
@@ -1778,7 +1799,7 @@ impl Workspace {
                 },
                 None => std::str::from_utf8(&bytes).map(lines).unwrap_or_default(),
             };
-            return Ok(Ok(cited(&slot, found, precise)));
+            return Ok(Ok(self.held(cited(&slot, found, precise))?));
         }
         let registered = {
             let views = self
@@ -1806,7 +1827,32 @@ impl Workspace {
                 "changed after fs.extract wrote it; extract the original again to a new path",
             ));
         }
-        Ok(Ok(units))
+        Ok(Ok(HeldUnits {
+            units,
+            _memory: None,
+        }))
+    }
+
+    /// `units` holding process memory for their materialized form: each
+    /// unit's own size plus the slot, text, and JSON pointer it owns.
+    ///
+    /// # Errors
+    /// Returns a busy host stop when process memory cannot hold them.
+    fn held(&self, units: Arc<[Unit]>) -> Result<HeldUnits, ToolError> {
+        let bytes: usize = units
+            .iter()
+            .map(|(citation, text)| {
+                let pointer = match &citation.locator {
+                    Some(Locator::JsonPointer(pointer)) => pointer.len(),
+                    _ => 0,
+                };
+                size_of::<Unit>() + citation.slot.as_str().len() + text.len() + pointer
+            })
+            .sum();
+        Ok(HeldUnits {
+            _memory: self.charge_memory(bytes as u64)?,
+            units,
+        })
     }
 
     /// `fs.extract`: run the shared extractor over workspace file `path` and

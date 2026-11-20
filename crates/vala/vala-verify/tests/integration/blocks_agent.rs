@@ -13,13 +13,13 @@ use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiMessageContent, OpenAiToolCall,
     OpenAiToolFunctionCall,
 };
-use skald_spec::{MediaRef, ProviderName, ProviderRequest, ProviderResponse};
+use skald_spec::{MediaRef, NamedResponseFormat, ProviderName, ProviderRequest, ProviderResponse};
 use skald_tool::{AgentTool, ToolError, ToolRegistry};
 use tokio::time::Instant;
 use vala_verify::blocks::{
     AGENT_PHASE_DURATION_SECONDS, ActionExecutor, AgentCardResolver, AgentExecutor, AgentToolset,
-    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader, Position,
-    PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
+    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader,
+    EvidenceReferences, Position, PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
 };
 use wyrd_benchmark::MetricValue;
 use wyrd_spec::auth::Sha256Hex;
@@ -31,7 +31,7 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, InputDeclaration, Locator, Producer, RequirementOutcome,
-    ToolRecipient,
+    ToolRecipient, Verdict,
 };
 
 /// Build the [`TaskId`] used for a requirement or step in these fixtures.
@@ -1194,6 +1194,199 @@ async fn check_agent_reads_its_workspace_through_declared_tools() {
     let output = output.expect("the check runs");
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(output.verdict.citations.len(), 1);
+}
+
+/// An `fs.read` double returning fixed text with one pre-issued evidence
+/// reference.
+struct ReferencedRead(String);
+
+#[async_trait]
+impl AgentTool for ReferencedRead {
+    /// The built-in wire name.
+    fn name(&self) -> &str {
+        BuiltinTool::FsRead.as_str()
+    }
+
+    /// A fixed description.
+    fn description(&self) -> &'static str {
+        "read a workspace file"
+    }
+
+    /// Any object.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Return the fixed passage and its reference.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({"text": "revenue is 42", "reference": self.0}))
+    }
+}
+
+/// A toolset binding [`ReferencedRead`] whose session resolves against
+/// `references`.
+struct ReferencedToolset {
+    /// The attempt's references, holding the one the read returns.
+    references: EvidenceReferences,
+    /// The reference the read returns.
+    id: String,
+}
+
+#[async_trait]
+impl AgentToolset for ReferencedToolset {
+    /// Open a session holding only [`ReferencedRead`].
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ReferencedRead(self.id.clone())))
+            .expect("one tool registers");
+        Ok(ToolSession::new(registry, limits(), Box::new(())).with_references(self.references.clone()))
+    }
+}
+
+/// Run `call` as a check over a `/inputs/report.txt` workspace drawn from
+/// the `deck` slot.
+///
+/// # Errors
+/// Returns the executor's [`BlockError`] for the check.
+async fn workspace_check(
+    executor: &AgentExecutor,
+    call: &AgentCall,
+) -> Result<vala_verify::blocks::CheckOutput, BlockError> {
+    let id = tid("grounded");
+    let block = Check::Agent(call.clone().into());
+    let calls = ToolCallsOwner::default();
+    let output = CheckExecutor::execute(
+        executor,
+        BlockCall {
+            id: &id,
+            position: Position::VerifierCheck,
+            block: &block,
+            inputs: input("response", json!("ok")),
+            workspace: BTreeMap::from([(
+                "/inputs/report.txt".to_owned(),
+                CallInput {
+                    value: CallValue::Json(json!("report").into()),
+                    sources: BTreeSet::from([SlotName::new("deck").expect("slot")]),
+                },
+            )]),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            item_index: None,
+            iteration_index: None,
+            tool_calls: calls.handle(),
+        },
+    )
+    .await;
+    calls.settle().await;
+    output
+}
+
+/// Only the named `verdict` format cites by reference. A raw schema equal
+/// to the canonical Verdict, `$defs/Citation` included, keeps its slot and
+/// locator citation item in the provider request, and its canonical answer
+/// passes as authored. The named format with the same workspace and
+/// `fs.read` sends a reference-only item, and the reference its tool
+/// returned resolves to the canonical citation recorded.
+///
+/// # Panics
+/// Panics when the raw schema is rewritten, its canonical answer refused,
+/// or the named reference does not resolve.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
+    let references = EvidenceReferences::new();
+    let page = Citation {
+        slot: SlotName::new("deck").expect("slot"),
+        locator: Some(Locator::Page(3)),
+    };
+    let mut id = String::new();
+    references.issue_with(&page, |issued| {
+        issued.clone_into(&mut id);
+        true
+    });
+    let toolset = Arc::new(ReferencedToolset {
+        references,
+        id: id.clone(),
+    });
+    let sent_citation = |request: &ProviderRequest| {
+        let body = serde_json::to_value(request).expect("request serializes");
+        body["body"]["response_format"]["json_schema"]["schema"]["$defs"]["Citation"].clone()
+    };
+    let canonical = Verdict::response_format(&NamedResponseFormat::Name("verdict".to_owned()))
+        .expect("the named format resolves");
+    let reading = |mut call: AgentCall| {
+        if let InlineableRef::Inline(spec) = &mut call.agent {
+            spec.tool_names = vec!["fs.read".to_owned()];
+        }
+        call.workspace = BTreeMap::from([(
+            "/inputs/report.txt".to_owned(),
+            serde_json::from_value(json!("inputs.deck")).expect("the mount decodes"),
+        )]);
+        call
+    };
+    let raw = reading(named_judge(Value::Object(canonical.clone())));
+    let named = reading(named_judge(json!("verdict")));
+
+    let (executor, provider) = recording(vec![
+        read_call(),
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+                .to_string(),
+        ),
+    ]);
+    let output = workspace_check(&executor.with_toolset(toolset.clone()), &raw)
+        .await
+        .expect("the raw canonical answer passes");
+    assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
+    assert_eq!(output.verdict.citations, vec![page.clone()]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(sent_citation(request), canonical["$defs"]["Citation"]);
+    }
+
+    let (executor, provider) = recording(vec![
+        read_call(),
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"reference": id}]})
+                .to_string(),
+        ),
+    ]);
+    let output = workspace_check(&executor.with_toolset(toolset), &named)
+        .await
+        .expect("the named reference resolves");
+    assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
+    assert_eq!(output.verdict.citations, vec![page]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            sent_citation(request),
+            json!({"type": "object", "properties": {"reference": {"type": "string"}},
+                "required": ["reference"], "additionalProperties": false})
+        );
+    }
 }
 
 /// A per-call route override replaces the declared route: a gateway override

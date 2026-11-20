@@ -31,7 +31,7 @@ use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    CallProvenance, Citation, InputDeclaration, Producer, Verdict,
+    CallProvenance, Citation, InputDeclaration, Producer, VERDICT_FORMAT, Verdict,
 };
 
 use super::tools::{AgentToolset, EvidenceReferences, ToolSession};
@@ -467,9 +467,11 @@ impl AgentExecutor {
             Role::Step(producer) => (&BTreeSet::new(), Some(producer), false),
             Role::Check { slots, verdict } => (*slots, None, *verdict),
         };
-        // A Verdict check that searches or reads its workspace cites the
-        // evidence its tools returned, by the reference issued with it.
+        // A named-Verdict check that searches or reads its workspace cites
+        // the evidence its tools returned, by the reference issued with it;
+        // a raw schema keeps its authored citation contract.
         let by_reference = verdict
+            && resolved.prompt.native().named_format() == Some(VERDICT_FORMAT)
             && !call.workspace.is_empty()
             && declared
                 .iter()

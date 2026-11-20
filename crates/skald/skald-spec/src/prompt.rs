@@ -819,6 +819,15 @@ impl Prompt {
         }
     }
 
+    /// The host-named response format this Prompt was authored with, such
+    /// as `verdict`; `None` for a raw schema or no response format. It
+    /// survives binds and response-schema edits, so a host can tell an
+    /// authored named format from an identical raw schema.
+    #[must_use]
+    pub fn named_format(&self) -> Option<&str> {
+        self.named_format.as_ref().map(|format| format.name.as_str())
+    }
+
     /// Return the provider native dispatch sends this Prompt to.
     ///
     /// This is [`Prompt::provider`](Self::provider) when set, otherwise the

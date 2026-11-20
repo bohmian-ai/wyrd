@@ -210,9 +210,6 @@ JEV_ANSWER = {
 VERDICT = {"outcome": "passed", "reason": "The evidence meets the requirement.", "citations": []}
 """The passing Verdict answered to a request whose structured output names the ``Verdict`` schema."""
 
-PASSING_CHOICES = ("passed", "wipe_with_cloth")
-"""Choice labels the mock selects, the first one a question offers winning."""
-
 DECISIONS_USAGE = {"total_input_tokens": 90, "total_output_tokens": 0, "total_tokens": 90}
 
 IMAGE_BYTES = b"\x89PNG\r\n\x1a\nwyrd-gateway-journey-image"
@@ -239,7 +236,7 @@ class Upstream(BaseHTTPRequestHandler):
     Responses request whose structured output names the ``Verdict`` schema
     gets ``VERDICT``, unless it offers ``fs_search``: then it searches and
     cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
-    questions are answered from ``PASSING_CHOICES``.
+    questions are answered ``passed``.
     """
 
     upstream: Receiver
@@ -426,22 +423,16 @@ def _words(text: str) -> set[str]:
 
 
 def _choices(body: dict[str, Any]) -> dict[str, Any]:
-    """A confident answer to each Choice question ``body`` asks.
-
-    Each answer selects the first ``PASSING_CHOICES`` label the question
-    offers, or ``passed`` when it offers none.
-    """
+    """A confident ``passed`` answer to each Choice question ``body`` asks."""
     answers: dict[str, Any] = {}
     for name, question in body.get("questions", {}).items():
         if question.get("type") != "choice":
             continue
-        offered = [label for label in PASSING_CHOICES if label in question["criteria"]]
-        label = offered[0] if offered else "passed"
         answers[name] = {
             "type": "choice",
-            "choice": label,
+            "choice": "passed",
             "confidence": 0.9,
-            "probabilities": {label: 0.9},
+            "probabilities": {"passed": 0.9},
         }
     return answers
 

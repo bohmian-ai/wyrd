@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from wyrd.client import WyrdClient
 from wyrd.prompt import Prompt
-from wyrd.prompt.decisions import ChoiceQuestion, NoulQuestion, ScoreQuestion
+from wyrd.prompt.decisions import ChoiceQuestion
 from wyrd.state import WyrdState
 from wyrd.verify import (
     Agent,
@@ -84,25 +84,14 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
             model("gemini_decisions"),
             input="${media:scene}\nBreakroom counter check before the 9 AM client meeting.",
             questions={
-                "has_spill": NoulQuestion(
-                    instructions="Is there an uncleaned liquid spill on the counter?"
-                ),
-                "next_action": ChoiceQuestion(
-                    instructions="Which cleanup action fits the scene?",
+                "cleanup": ChoiceQuestion(
+                    instructions="Does the counter need only a cloth to clean up a small spill?",
                     criteria={
-                        "wipe_with_cloth": "Small counter spill with a cloth or towel already nearby.",
-                        "dispatch_janitorial": "Large floor hazard, broken glass, or active leak.",
-                        "ready_for_meeting": "Counter is clean and ready.",
+                        "passed": "A small counter spill that a cloth or towel can wipe up.",
+                        "failed": "A clean counter, or a large hazard, broken glass, or an active leak.",
+                        "inconclusive": "The photo does not show enough to judge.",
                     },
-                ),
-                "severity": ScoreQuestion(
-                    instructions="Rate the severity of the counter mess.",
-                    criteria=[
-                        "Clean and ready.",
-                        "Minor localized spill.",
-                        "Major spill or safety hazard.",
-                    ],
-                ),
+                )
             },
         ),
         execution_route=ExecutionRoute.wyrd_gateway(deployment="gemini"),
@@ -142,14 +131,7 @@ def test_five_providers_verify_one_service(provider_client: WyrdClient) -> None:
                 Check.agent(
                     decisions,
                     inputs={"scene": "inputs.scene"},
-                    verdict_transform=ChoiceTransform(
-                        question="next_action",
-                        outcomes={
-                            "wipe_with_cloth": "passed",
-                            "dispatch_janitorial": "failed",
-                            "ready_for_meeting": "failed",
-                        },
-                    ),
+                    verdict_transform=ChoiceTransform(question="cleanup"),
                 ),
             ),
         ],

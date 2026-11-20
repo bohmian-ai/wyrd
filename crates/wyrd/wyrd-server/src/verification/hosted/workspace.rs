@@ -682,7 +682,8 @@ struct ExtractedView {
     digest: [u8; 32],
     /// The original source's units.
     units: Arc<[Unit]>,
-    /// The process memory the units take.
+    /// The process memory the units take while the view is registered, as
+    /// [`Workspace::held`] counts it.
     _memory: Option<ByteCharge>,
 }
 
@@ -1991,12 +1992,14 @@ impl Workspace {
         });
         let view = input
             .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
-                let units = cited(slot, units(&output, &bytes), precise);
-                let held = units.iter().map(|(_, text)| text.len() as u64).sum();
+                let HeldUnits {
+                    units,
+                    _memory: memory,
+                } = self.held(cited(slot, units(&output, &bytes), precise))?;
                 Ok(ExtractedView {
                     digest,
                     units,
-                    _memory: self.charge_memory(held)?,
+                    _memory: memory,
                 })
             })
             .transpose()?;

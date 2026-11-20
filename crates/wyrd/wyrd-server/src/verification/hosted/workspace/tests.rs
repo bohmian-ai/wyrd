@@ -885,10 +885,11 @@ fn extraction_charges_process_memory_and_scratch() {
         .extract("/inputs/a.txt", "/work/a.json")
         .expect("extracts");
     let view_text = size - 128;
+    let per_line = (size_of::<Unit>() + "evidence".len()) as u64;
     assert_eq!(
         memory.used(),
-        view_text,
-        "only the evidence view's lines, without their 128 newlines, stay held"
+        128 * per_line + view_text,
+        "only the evidence view's 128 lines, without their newlines, stay held"
     );
     let written = std::fs::metadata(workspace.work_dir().join("a.json"))
         .expect("output")
@@ -899,6 +900,78 @@ fn extraction_charges_process_memory_and_scratch() {
         memory.used(),
         0,
         "the view's memory returns with the workspace"
+    );
+}
+
+/// An extracted view holds process memory for every unit it keeps, its
+/// citation included, so null leaves with no text still hold their room.
+/// Other work cannot take that room while the view is registered, and the
+/// workspace's release returns it. An extraction whose work fits but whose
+/// view does not stops busy and leaves no output or view behind.
+///
+/// # Panics
+/// Panics when a retained view holds less than its units, its room is
+/// promised twice, or a refused extraction leaves anything behind.
+#[test]
+fn extracted_views_stay_charged_for_their_units() {
+    let nulls = json!([null, "", null, "", null, "", null, "", null, ""]);
+    let bytes = serde_json::to_vec(&nulls).expect("serializes");
+    let size = bytes.len() as u64;
+    let open = |memory: u64| {
+        let mut workspace = open(vec![staged(
+            "/inputs/nulls.json",
+            bytes.clone(),
+            MediaFormat::Json,
+        )])
+        .expect("materializes");
+        let memory = ByteLedger::new(memory);
+        workspace.memory = Some(memory.clone());
+        (workspace, memory)
+    };
+
+    let (workspace, memory) = open(1 << 20);
+    workspace
+        .extract("/inputs/nulls.json", "/work/nulls.json")
+        .expect("extracts");
+    let retained = memory.used();
+    assert!(
+        retained >= 10 * size_of::<Unit>() as u64,
+        "{retained} held for ten units"
+    );
+    let locators: Vec<_> = workspace
+        .units_of("/work/nulls.json")
+        .expect("reads")
+        .expect("an evidence view")
+        .iter()
+        .map(|(citation, _)| citation.locator.clone())
+        .collect();
+    assert_eq!(memory.used(), retained, "a view's reader holds no more");
+    let pointers: Vec<_> = (0..10)
+        .map(|leaf| Some(Locator::JsonPointer(format!("/{leaf}"))))
+        .collect();
+    assert_eq!(locators, pointers);
+    assert!(
+        memory.try_charge(memory.limit() - retained + 1).is_err(),
+        "the view's room is not promised again"
+    );
+    let written = std::fs::metadata(workspace.work_dir().join("nulls.json"))
+        .expect("output")
+        .len();
+    drop(workspace);
+    assert_eq!(
+        memory.used(),
+        0,
+        "the view's room returns with the workspace"
+    );
+
+    let (workspace, memory) = open(size + written + retained - 1);
+    let refused = workspace.extract("/inputs/nulls.json", "/work/nulls.json");
+    assert!(busy_stop(&refused, "memory"), "{refused:?}");
+    assert_eq!(memory.used(), 0);
+    assert!(!workspace.work_dir().join("nulls.json").exists());
+    assert!(
+        workspace.views.lock().expect("views").is_empty(),
+        "no view is registered"
     );
 }
 

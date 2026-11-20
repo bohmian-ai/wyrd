@@ -18,8 +18,8 @@ use skald_tool::{AgentTool, ToolError, ToolRegistry};
 use tokio::time::Instant;
 use vala_verify::blocks::{
     AGENT_PHASE_DURATION_SECONDS, ActionExecutor, AgentCardResolver, AgentExecutor, AgentToolset,
-    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader,
-    EvidenceReferences, Position, PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
+    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader, EvidenceReferences,
+    Position, PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
 };
 use wyrd_benchmark::MetricValue;
 use wyrd_spec::auth::Sha256Hex;
@@ -1261,7 +1261,8 @@ impl AgentToolset for ReferencedToolset {
         registry
             .register(Arc::new(ReferencedRead(self.id.clone())))
             .expect("one tool registers");
-        Ok(ToolSession::new(registry, limits(), Box::new(())).with_references(self.references.clone()))
+        Ok(ToolSession::new(registry, limits(), Box::new(()))
+            .with_references(self.references.clone()))
     }
 }
 

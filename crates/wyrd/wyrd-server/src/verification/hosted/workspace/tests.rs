@@ -1348,8 +1348,7 @@ fn evidence_search_over_an_unwalked_tree_is_truncated() {
     .expect("materializes");
     let walked = workspace.walk_limit();
     for index in 0..walked {
-        std::fs::write(workspace.work_dir().join(format!("f{index}.txt")), "")
-            .expect("work file");
+        std::fs::write(workspace.work_dir().join(format!("f{index}.txt")), "").expect("work file");
     }
     let search = || {
         workspace
@@ -1699,7 +1698,11 @@ fn input_units_stay_charged_until_released() {
         .join("\n");
     let note = br#"{"amount": 120, "memo": "over the limit"}"#;
     let mut workspace = open(vec![
-        staged("/inputs/policy.txt", policy.clone().into_bytes(), MediaFormat::Text),
+        staged(
+            "/inputs/policy.txt",
+            policy.clone().into_bytes(),
+            MediaFormat::Text,
+        ),
         staged("/inputs/notes/n07.json", note.to_vec(), MediaFormat::Json),
     ])
     .expect("materializes");

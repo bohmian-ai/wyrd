@@ -825,7 +825,9 @@ impl Prompt {
     /// authored named format from an identical raw schema.
     #[must_use]
     pub fn named_format(&self) -> Option<&str> {
-        self.named_format.as_ref().map(|format| format.name.as_str())
+        self.named_format
+            .as_ref()
+            .map(|format| format.name.as_str())
     }
 
     /// Return the provider native dispatch sends this Prompt to.

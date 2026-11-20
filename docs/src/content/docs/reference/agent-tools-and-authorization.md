@@ -17,10 +17,10 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names`. There
 | `bifrost.list_tables` | Lists tables | `bifrost_table:read` |
 | `bifrost.describe_table` | Reads one table's schema | `bifrost_table:read` |
 | `bifrost.query` | Runs one read-only SQL query | `bifrost_query:read` on every table it reads |
-| `fs.list` | Lists workspace files | Workspace only |
-| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next` | Workspace only |
-| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob` | Workspace only |
-| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON | Workspace only |
+| `fs.list` | Lists workspace files with their `sources` and whether each has an `evidence` view | Workspace only |
+| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next`; with `view: evidence`, the original evidence the file holds instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob`; with `view: evidence`, matches in the original evidence instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON, and says whether the output has an `evidence` view | Workspace only |
 | `fs.write` | Creates or replaces one UTF-8 file under `/work`, creating its parent directories, and returns `path` and `bytes` | Workspace only |
 | `code.run` | Runs sandboxed Python against the workspace, which can call the Agent's other declared tools except `fs.write` and `publish` | Workspace only; each call from Python needs that tool's grants |
 | `publish` | Retains one `/work` file or directory, or one JSON value, under a logical `name` for the steps that read this step's publications; returns `{name, kind}` | Step Agents only |
@@ -28,6 +28,23 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names`. There
 Arguments are capped by `WYRD_VERIFICATION_TOOL_ARGUMENT_MAX_KIB`, results by `WYRD_VERIFICATION_TOOL_RESULT_MAX_KIB`, and one Agent step or check, across its retries, makes at most `WYRD_VERIFICATION_AGENT_TOOL_MAX_CALLS` calls, direct and from Python together ([limits](/reference/verification-runtime-limits/)).
 
 Each call is recorded in `tool_calls` in the execution's details (`Execution.details`, or `verification.get_execution_details` over MCP): on the step for a step Agent, on the requirement for a check Agent. A record has `tool`, `arguments`, `recipient`, `output_sha256` (absent when nothing was returned), `returned_bytes`, and `error` (present when the call failed). `recipient` is `model` for a call the model made and `code` for a call a `code.run` program made; a record written before `recipient` existed reads as `model`. A requirement written before check records existed has no `tool_calls`.
+
+## Evidence view
+
+`fs.read` and `fs.search` take `view`: `file`, the default, or `evidence`. In `file` view they serve a file's own lines and refuse or skip binary files. In `evidence` view they serve the original evidence a file holds, as units. Each unit has its `text`, its original `source` citation, and a `reference`:
+
+| File | Units |
+| --- | --- |
+| An `/inputs` text, Markdown, HTML, CSV, or JSON file, or one with no declared format, from exactly one original input | Its lines, or its JSON values by `json_pointer`; a value selected from a larger input keeps its pointer in that input |
+| An `/inputs` file derived from one input at no known coordinate | The same units, each citing the whole source |
+| An `/inputs` image, archive, or other file with no located text | One whole-source unit |
+| An `/inputs` PDF, DOCX, XLSX, or PPTX | None until `fs.extract` writes an output |
+| An unchanged `fs.extract` output of one input | The original document's pages, slides, lines, or values, cited where they sit in the original when that input is original and declared its format, otherwise citing the whole source |
+| Any other file, including scratch, a file from several inputs, and an extraction output changed after it was written | None: `fs.read` refuses it with rule `evidence_view`, and `fs.search` counts it in `unavailable` |
+
+An extraction output loses its evidence view for good once `fs.write` or `code.run` changes it; extract the original again to a new path. `fs.search` in `evidence` view returns `truncated: true` when its result was cut or it did not visit every file in scope.
+
+A `reference` belongs to the invocation attempt whose tool returned it. It is issued only for a unit the result shows, and another attempt, check, or retry cannot use it. Issued references hold process memory until the attempt ends. For how an Agent check cites them, see [Verifier Card](/reference/verifier-card/#verdicts-and-citations).
 
 ## Tools from Python
 
@@ -47,7 +64,7 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
 - Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
-- Nothing is parsed unless the Agent calls `fs.extract`; `fs.read` and `fs.search` serve raw text and refuse or skip binary files.
+- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files, so a document needs `fs.extract` first. `evidence` view reads `/inputs` lines and JSON values, and an extracted document's original passages.
 
 ## Permissions
 

@@ -2010,7 +2010,7 @@ The function must return the requirement's [verdict](/wyrd/reference/verifier-ca
 | `reason` | One sentence shown in the result |
 | `citations` | Where in the evidence the decision rests, as `{slot, locator}` |
 
-Any other shape, an exception, or a citation that does not locate evidence the check reaches makes the requirement `inconclusive`. A valid verdict counts as returned, including a `passed` outcome with no citations. The same function used as a step instead of a check may return any JSON. The code runs in Wyrd's sandbox with no files, network, or environment.
+Any other shape or an exception makes the requirement `inconclusive`. A valid verdict counts as returned, including a `passed` outcome with no citations; a citation that does not locate evidence the check reaches is listed in `rejected_citations` instead. The same function used as a step instead of a check may return any JSON. The code runs in Wyrd's sandbox with no files, network, or environment.
 
 Tickets come from the agent, so bind this Verifier to the agent component rather than the whole Service:
 
@@ -2581,7 +2581,7 @@ for citation in judged.get("citations", []):
     print(citation["slot"], citation["locator"])  # attachment_<n> and the cited lines
 ```
 
-The judge's verdict counts as returned, with or without citations; a citation that does not locate the handbook makes the requirement `inconclusive`. Put exact rules, such as an amount limit, in `assert` or `code` requirements of the same Verifier, so they never depend on the model; `decide` combines every requirement's verdict. Your application reads the verdict and decides what to do, such as holding a payment. `verify` waits for the judge; `submit` queues it instead, as [verify and submit](/wyrd/understand/how-verification-works/#verify-and-submit) explains.
+The judge's verdict counts as returned, with or without citations; a citation that does not locate the handbook is listed in `rejected_citations` and never counts as evidence. Put exact rules, such as an amount limit, in `assert` or `code` requirements of the same Verifier, so they never depend on the model; `decide` combines every requirement's verdict. Your application reads the verdict and decides what to do, such as holding a payment. `verify` waits for the judge; `submit` queues it instead, as [verify and submit](/wyrd/understand/how-verification-works/#verify-and-submit) explains.
 
 ## Grouped session
 
@@ -4847,7 +4847,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 | --- | --- | --- |
 | `assert` | `path` or `each`, `operator`, `expected` | Comparing a value; `each` with `[*]` requires every item to pass |
 | `trace` | `on`, `span_selector`, `operator`, `expected` | Comparing values selected from trace spans |
-| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform` | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
+| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform`, optional `citations_required` (default `false`) | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
 | `code` | `runtime`, `source`, `entrypoint`, `inputs`, optional `response_format` | A Python function that returns a verdict |
 | `drift` | `on`, `method`, `signal`, `condition`, `profile` | Comparing a window of samples with a baseline |
 
@@ -4914,7 +4914,7 @@ An `agent` or `code` check returns a verdict:
 }
 ```
 
-`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and one `locator`:
+`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and, optionally, one `locator`; a citation without one, `null` in a model's answer, cites the whole source:
 
 | Locator | For |
 | --- | --- |
@@ -4924,7 +4924,7 @@ An `agent` or `code` check returns a verdict:
 | `{json_pointer: "/path"}` | JSON inputs and DOCX or XLSX extraction output |
 | `{region: {page, x, y, width, height}}` | A rectangle on a page, in page coordinates |
 
-A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. A valid verdict keeps its outcome, including a `passed` verdict with no citations. A citation of a slot the check does not reach, or of a location its evidence does not have, makes the requirement `inconclusive` with a reason starting `invalid citation:`; the verdict is not kept. For JSON pointers into extracted files, see [Extraction output](/wyrd/reference/extraction-output/#citations).
+A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. An Agent check with `response_format: verdict`, a `workspace`, and `fs.read` or `fs.search` cites by reference instead: each item of the model's `citations` is `{"reference": "<id>"}`, an ID its own `fs.read` or `fs.search` returned in `view: evidence` during that attempt ([evidence view](/wyrd/reference/agent-tools-and-authorization/#evidence-view)). Wyrd resolves each reference to its canonical `{slot, locator}` citation before validation, so the recorded verdict and `rejected_citations` hold canonical citations, never references. A reference the attempt's tools did not return, such as an invented, expired, or another attempt's ID, makes the requirement `inconclusive`. A Prompt whose `response_format` is a raw JSON Schema keeps the citation shape it declares, even with these tools. A valid verdict keeps its outcome, including a `passed` verdict with no citations. Each citation is checked on its own. One naming a slot the check does not reach, or a location its evidence does not have, is not accepted. It appears in the requirement's `rejected_citations` as `{citation, reason}`, and the verdict is kept. An Agent check with `citations_required: true` needs at least one accepted citation: without one, the requirement is `inconclusive` whatever its outcome, with a reason starting `invalid citation:`. `citations_required` cannot be set beside `verdict_transform`. An evidence read that fails for now leaves the requirement `inconclusive`; it never counts as a rejected citation. For JSON pointers into extracted files, see [Extraction output](/wyrd/reference/extraction-output/#citations).
 
 ### Custom data
 
@@ -5138,10 +5138,10 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names`. There
 | `bifrost.list_tables` | Lists tables | `bifrost_table:read` |
 | `bifrost.describe_table` | Reads one table's schema | `bifrost_table:read` |
 | `bifrost.query` | Runs one read-only SQL query | `bifrost_query:read` on every table it reads |
-| `fs.list` | Lists workspace files | Workspace only |
-| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next` | Workspace only |
-| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob` | Workspace only |
-| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON | Workspace only |
+| `fs.list` | Lists workspace files with their `sources` and whether each has an `evidence` view | Workspace only |
+| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next`; with `view: evidence`, the original evidence the file holds instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob`; with `view: evidence`, matches in the original evidence instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON, and says whether the output has an `evidence` view | Workspace only |
 | `fs.write` | Creates or replaces one UTF-8 file under `/work`, creating its parent directories, and returns `path` and `bytes` | Workspace only |
 | `code.run` | Runs sandboxed Python against the workspace, which can call the Agent's other declared tools except `fs.write` and `publish` | Workspace only; each call from Python needs that tool's grants |
 | `publish` | Retains one `/work` file or directory, or one JSON value, under a logical `name` for the steps that read this step's publications; returns `{name, kind}` | Step Agents only |
@@ -5149,6 +5149,23 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names`. There
 Arguments are capped by `WYRD_VERIFICATION_TOOL_ARGUMENT_MAX_KIB`, results by `WYRD_VERIFICATION_TOOL_RESULT_MAX_KIB`, and one Agent step or check, across its retries, makes at most `WYRD_VERIFICATION_AGENT_TOOL_MAX_CALLS` calls, direct and from Python together ([limits](/wyrd/reference/verification-runtime-limits/)).
 
 Each call is recorded in `tool_calls` in the execution's details (`Execution.details`, or `verification.get_execution_details` over MCP): on the step for a step Agent, on the requirement for a check Agent. A record has `tool`, `arguments`, `recipient`, `output_sha256` (absent when nothing was returned), `returned_bytes`, and `error` (present when the call failed). `recipient` is `model` for a call the model made and `code` for a call a `code.run` program made; a record written before `recipient` existed reads as `model`. A requirement written before check records existed has no `tool_calls`.
+
+## Evidence view
+
+`fs.read` and `fs.search` take `view`: `file`, the default, or `evidence`. In `file` view they serve a file's own lines and refuse or skip binary files. In `evidence` view they serve the original evidence a file holds, as units. Each unit has its `text`, its original `source` citation, and a `reference`:
+
+| File | Units |
+| --- | --- |
+| An `/inputs` text, Markdown, HTML, CSV, or JSON file, or one with no declared format, from exactly one original input | Its lines, or its JSON values by `json_pointer`; a value selected from a larger input keeps its pointer in that input |
+| An `/inputs` file derived from one input at no known coordinate | The same units, each citing the whole source |
+| An `/inputs` image, archive, or other file with no located text | One whole-source unit |
+| An `/inputs` PDF, DOCX, XLSX, or PPTX | None until `fs.extract` writes an output |
+| An unchanged `fs.extract` output of one input | The original document's pages, slides, lines, or values, cited where they sit in the original when that input is original and declared its format, otherwise citing the whole source |
+| Any other file, including scratch, a file from several inputs, and an extraction output changed after it was written | None: `fs.read` refuses it with rule `evidence_view`, and `fs.search` counts it in `unavailable` |
+
+An extraction output loses its evidence view for good once `fs.write` or `code.run` changes it; extract the original again to a new path. `fs.search` in `evidence` view returns `truncated: true` when its result was cut or it did not visit every file in scope.
+
+A `reference` belongs to the invocation attempt whose tool returned it. It is issued only for a unit the result shows, and another attempt, check, or retry cannot use it. Issued references hold process memory until the attempt ends. For how an Agent check cites them, see [Verifier Card](/wyrd/reference/verifier-card/#verdicts-and-citations).
 
 ## Tools from Python
 
@@ -5186,7 +5203,7 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
 - Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
-- Nothing is parsed unless the Agent calls `fs.extract`; `fs.read` and `fs.search` serve raw text and refuse or skip binary files.
+- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files, so a document needs `fs.extract` first. `evidence` view reads `/inputs` lines and JSON values, and an extracted document's original passages.
 
 ## Permissions
 

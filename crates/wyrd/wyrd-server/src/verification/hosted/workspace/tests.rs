@@ -975,6 +975,116 @@ fn extracted_views_stay_charged_for_their_units() {
     );
 }
 
+/// Readers of an extracted view keep its one charge after the view is
+/// gone: rewritten through `fs.write`, changed on disk and caught by the
+/// digest check, or released with its workspace. New readers see no view;
+/// retained readers keep the original units, clones add no charge, and the
+/// last reader's drop returns the room once.
+///
+/// # Panics
+/// Panics when invalidation or release frees room a reader still holds,
+/// a stale view stays readable, or a reader loses its units.
+#[test]
+fn extracted_readers_keep_their_charge_until_the_last_drops() {
+    type Reader = HeldUnits;
+    let nulls = serde_json::to_vec(&json!([null, "", null, ""])).expect("serializes");
+    let pointers: Vec<_> = (0..4)
+        .map(|leaf| Some(Locator::JsonPointer(format!("/{leaf}"))))
+        .collect();
+    let extracted = || {
+        let mut workspace = open(vec![staged(
+            "/inputs/nulls.json",
+            nulls.clone(),
+            MediaFormat::Json,
+        )])
+        .expect("materializes");
+        let memory = ByteLedger::new(1 << 20);
+        workspace.memory = Some(memory.clone());
+        workspace
+            .extract("/inputs/nulls.json", "/work/view.json")
+            .expect("extracts");
+        let retained = memory.used();
+        assert!(retained > 0);
+        let readers = [(); 2].map(|()| {
+            workspace
+                .units_of("/work/view.json")
+                .expect("reads")
+                .expect("an evidence view")
+        });
+        assert_eq!(memory.used(), retained, "readers share the view's charge");
+        (workspace, memory, retained, readers)
+    };
+    let held_until_last_drop =
+        |memory: &ByteLedger, retained: u64, readers: [Reader; 2], how: &str| {
+            assert_eq!(memory.used(), retained, "{how}: readers keep the charge");
+            assert!(
+                memory.try_charge(memory.limit() - retained + 1).is_err(),
+                "{how}: the readers' room is not promised again"
+            );
+            let [first, last] = readers;
+            drop(first);
+            assert_eq!(memory.used(), retained, "{how}: the last reader keeps it");
+            let locators: Vec<_> = last
+                .iter()
+                .map(|(citation, _)| citation.locator.clone())
+                .collect();
+            assert_eq!(locators, pointers, "{how}: the original units stay");
+            drop(last);
+            assert_eq!(
+                memory.used(),
+                0,
+                "{how}: released once with the last reader"
+            );
+        };
+
+    let (workspace, memory, retained, readers) = extracted();
+    workspace
+        .write("/work/view.json", "{}")
+        .expect("rewrites the output");
+    let stale = workspace.units_of("/work/view.json").expect("reads");
+    assert!(stale.is_err(), "a rewritten output has no view");
+    held_until_last_drop(&memory, retained, readers, "fs.write");
+
+    let (workspace, memory, retained, readers) = extracted();
+    std::fs::write(workspace.work_dir().join("view.json"), b"{}").expect("changes the output");
+    let stale = workspace.units_of("/work/view.json").expect("reads");
+    assert!(stale.is_err(), "a changed output has no view");
+    assert!(workspace.views.lock().expect("views").is_empty());
+    held_until_last_drop(&memory, retained, readers, "digest mismatch");
+
+    let (workspace, memory, retained, readers) = extracted();
+    drop(workspace);
+    held_until_last_drop(&memory, retained, readers, "workspace release");
+}
+
+/// A mounted input's units stay charged with a reader that outlives its
+/// workspace, and their room returns when that reader drops.
+///
+/// # Panics
+/// Panics when the workspace's release frees a live reader's room.
+#[test]
+fn input_readers_outlive_their_workspace_charged() {
+    let mut workspace = open(vec![staged(
+        "/inputs/policy.txt",
+        b"rule 1\nrule 2\n".to_vec(),
+        MediaFormat::Text,
+    )])
+    .expect("materializes");
+    let memory = ByteLedger::new(1 << 20);
+    workspace.memory = Some(memory.clone());
+    let reader = workspace
+        .units_of("/inputs/policy.txt")
+        .expect("materializes")
+        .expect("an evidence view");
+    let held = memory.used();
+    assert!(held > 0);
+    drop(workspace);
+    assert_eq!(memory.used(), held, "the reader keeps its charge");
+    assert_eq!(reader.len(), 2);
+    drop(reader);
+    assert_eq!(memory.used(), 0);
+}
+
 /// A charged workspace's scratch charge is its inputs plus what `/work`
 /// holds plus the one write being admitted, never its unused room. A write
 /// the shared process scratch ledger cannot hold beside another workspace

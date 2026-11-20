@@ -655,17 +655,18 @@ enum Origin {
 /// citation it is issued under.
 type Unit = (Citation, String);
 
-/// Evidence units a caller is using, with the process memory their
-/// materialized form holds until the caller drops them. A registered
-/// view's units hold none here: its [`ExtractedView`] holds their charge.
-struct HeldUnits {
+/// Materialized evidence units owned together with the process memory
+/// they hold, so the units can never outlive their charge: whoever keeps
+/// them, a registered view or a reader, keeps it, and the last owner's drop
+/// returns it once. Shared as [`HeldUnits`]; the units are only lent out.
+struct EvidenceUnits {
     /// The units.
-    units: Arc<[Unit]>,
-    /// The process memory the units take while held.
+    units: Box<[Unit]>,
+    /// The process memory the units take, as [`Workspace::held`] counts it.
     _memory: Option<ByteCharge>,
 }
 
-impl std::ops::Deref for HeldUnits {
+impl std::ops::Deref for EvidenceUnits {
     type Target = [Unit];
 
     /// The units.
@@ -674,17 +675,18 @@ impl std::ops::Deref for HeldUnits {
     }
 }
 
+/// Shared evidence units and their one charge; clones add no charge.
+type HeldUnits = Arc<EvidenceUnits>;
+
 /// The evidence view `fs.extract` registered for its output: the original
 /// source's units, valid while the output keeps the bytes it was written
 /// with.
 struct ExtractedView {
     /// SHA-256 of the output as written.
     digest: [u8; 32],
-    /// The original source's units.
-    units: Arc<[Unit]>,
-    /// The process memory the units take while the view is registered, as
-    /// [`Workspace::held`] counts it.
-    _memory: Option<ByteCharge>,
+    /// The original source's units, shared with their charge by every
+    /// reader, so dropping the view frees nothing a reader still holds.
+    units: HeldUnits,
 }
 
 /// How an `/inputs` file's evidence view is made.
@@ -1754,7 +1756,8 @@ impl Workspace {
     /// `/work` file has units only as an unchanged `fs.extract` output of
     /// one original input: its bytes are hashed against the output as
     /// written, and a changed file loses its view for good, whether
-    /// `fs.write` or `code.run` changed it.
+    /// `fs.write` or `code.run` changed it. Its readers share the view's
+    /// units and charge, which outlive the view until the last reader drops.
     ///
     /// # Errors
     /// Returns [`Self::file`]'s errors, a busy host stop when process memory
@@ -1828,10 +1831,7 @@ impl Workspace {
                 "changed after fs.extract wrote it; extract the original again to a new path",
             ));
         }
-        Ok(Ok(HeldUnits {
-            units,
-            _memory: None,
-        }))
+        Ok(Ok(units))
     }
 
     /// `units` holding process memory for their materialized form: each
@@ -1839,7 +1839,7 @@ impl Workspace {
     ///
     /// # Errors
     /// Returns a busy host stop when process memory cannot hold them.
-    fn held(&self, units: Arc<[Unit]>) -> Result<HeldUnits, ToolError> {
+    fn held(&self, units: Box<[Unit]>) -> Result<HeldUnits, ToolError> {
         let bytes: usize = units
             .iter()
             .map(|(citation, text)| {
@@ -1850,10 +1850,10 @@ impl Workspace {
                 size_of::<Unit>() + citation.slot.as_str().len() + text.len() + pointer
             })
             .sum();
-        Ok(HeldUnits {
+        Ok(Arc::new(EvidenceUnits {
             _memory: self.charge_memory(bytes as u64)?,
             units,
-        })
+        }))
     }
 
     /// `fs.extract`: run the shared extractor over workspace file `path` and
@@ -1992,14 +1992,9 @@ impl Workspace {
         });
         let view = input
             .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
-                let HeldUnits {
-                    units,
-                    _memory: memory,
-                } = self.held(cited(slot, units(&output, &bytes), precise))?;
                 Ok(ExtractedView {
                     digest,
-                    units,
-                    _memory: memory,
+                    units: self.held(cited(slot, units(&output, &bytes), precise))?,
                 })
             })
             .transpose()?;
@@ -2484,8 +2479,8 @@ fn tree_refused(path: &str, reason: &str) -> ToolError {
 }
 
 /// The one whole-source unit of `slot`, for evidence with no located text.
-fn whole(slot: SlotName) -> Arc<[Unit]> {
-    Arc::from([(
+fn whole(slot: SlotName) -> Box<[Unit]> {
+    Box::new([(
         Citation {
             slot,
             locator: None,
@@ -2497,7 +2492,7 @@ fn whole(slot: SlotName) -> Arc<[Unit]> {
 /// `units` of one original `slot`, each with its canonical citation: at its
 /// location when `precise`, otherwise naming the whole source while keeping
 /// its text searchable. No units at all is one whole-source unit.
-fn cited(slot: &SlotName, units: Vec<(Locator, String)>, precise: bool) -> Arc<[Unit]> {
+fn cited(slot: &SlotName, units: Vec<(Locator, String)>, precise: bool) -> Box<[Unit]> {
     if units.is_empty() {
         return whole(slot.clone());
     }

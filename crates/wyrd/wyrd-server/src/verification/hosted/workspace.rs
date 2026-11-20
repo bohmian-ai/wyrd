@@ -1590,7 +1590,7 @@ impl Workspace {
                 })
             });
         if search.view == View::Evidence {
-            return self.search_evidence(candidates, &matcher, references);
+            return self.search_evidence(candidates, cut, &matcher, references);
         }
         for path in candidates {
             let Ok((text, sources)) = self.text(&path) else {
@@ -1618,7 +1618,9 @@ impl Workspace {
     /// per evidence unit `matcher` finds, with its bounded snippet, original
     /// `source`, and the `reference` issued for it. `unavailable` counts the
     /// files skipped for having no evidence view, so a search never reads as
-    /// covering them; `fs.list` names which files have one.
+    /// covering them; `fs.list` names which files have one. `cut` says the
+    /// walk left `/work` files out of `candidates`, so the result is
+    /// truncated even when no match fills it.
     ///
     /// # Errors
     /// Returns [`Self::units_of`]'s host failures, such as a busy stop when
@@ -1626,6 +1628,7 @@ impl Workspace {
     fn search_evidence(
         &self,
         candidates: impl Iterator<Item = String>,
+        cut: bool,
         matcher: &regex::Regex,
         references: &EvidenceReferences,
     ) -> Result<Value, ToolError> {
@@ -1658,7 +1661,7 @@ impl Workspace {
                 }
             }
         }
-        Ok(json!({"matches": matches.items, "truncated": false, "unavailable": unavailable}))
+        Ok(json!({"matches": matches.items, "truncated": cut, "unavailable": unavailable}))
     }
 
     /// How `/inputs` file `path`'s evidence view is made, or `None` for a

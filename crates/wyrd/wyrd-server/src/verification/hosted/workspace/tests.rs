@@ -1329,6 +1329,47 @@ fn evidence_views_cite_original_units_within_the_result_limit() {
     );
 }
 
+/// An evidence search over a tree larger than the walk visits says it is
+/// truncated though no match filled the result, and counts only the
+/// visited files it skipped; a tree the walk covers is not truncated.
+///
+/// # Panics
+/// Panics when an unvisited file reads as searched or a count differs.
+#[test]
+fn evidence_search_over_an_unwalked_tree_is_truncated() {
+    let workspace = Workspace::materialize(
+        Vec::new(),
+        HostedLimits {
+            tool_result_max_bytes: 1024,
+            ..HostedLimits::default()
+        },
+        None,
+    )
+    .expect("materializes");
+    let walked = workspace.walk_limit();
+    for index in 0..walked {
+        std::fs::write(workspace.work_dir().join(format!("f{index}.txt")), "")
+            .expect("work file");
+    }
+    let search = || {
+        workspace
+            .search(
+                &evidence_search("needle", "/work"),
+                &EvidenceReferences::new(),
+            )
+            .expect("search")
+    };
+    assert_eq!(
+        search(),
+        json!({"matches": [], "truncated": false, "unavailable": walked})
+    );
+    std::fs::write(workspace.work_dir().join("extra.txt"), "").expect("work file");
+    assert_eq!(
+        search(),
+        json!({"matches": [], "truncated": true, "unavailable": walked})
+    );
+}
+
 /// An evidence search that cannot hold a file in process memory stops busy,
 /// as a read does, rather than counting the file `unavailable`.
 ///

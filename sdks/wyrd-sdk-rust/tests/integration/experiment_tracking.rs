@@ -2102,3 +2102,334 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
     );
     deployment.shutdown().await;
 }
+
+/// One Run's latest value of a metric, as direct SQL over the tracking
+/// tables reads it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct LatestValue {
+    /// The Run's name.
+    run_name: String,
+    /// The latest value of the series.
+    value: f64,
+}
+
+/// One Run's row of a side-by-side comparison.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Compared {
+    /// The Run's name.
+    run_name: String,
+    /// The Run's fixed `depth`.
+    depth: Option<i64>,
+    /// The Run's latest `auc`.
+    auc: Option<f64>,
+    /// How many `auc` observations the Run recorded.
+    observations: i64,
+    /// How many Cards the Run associated.
+    associations: i64,
+}
+
+/// One Run named by a direct SQL answer.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Named {
+    /// The Run's name.
+    run_name: String,
+}
+
+/// One recorded Experiment and the Runs it holds.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Discovered {
+    /// The Experiment's name.
+    experiment_name: String,
+    /// Its recorded Runs.
+    runs: i64,
+}
+
+/// The current revision of every Run, as a direct SQL source.
+const CURRENT_RUNS: &str = "current_runs AS (\
+    SELECT experiment_card_uid, run_id, \
+           first_value(experiment_name ORDER BY run_sequence DESC) AS experiment_name, \
+           first_value(run_name ORDER BY run_sequence DESC) AS run_name \
+      FROM bifrost.experiments.runs GROUP BY experiment_card_uid, run_id)";
+
+/// The latest `auc` of every Run, as a direct SQL source.
+const LATEST_AUC: &str = "latest_auc AS (\
+    SELECT experiment_card_uid, run_id, \
+           first_value(value ORDER BY step DESC, observed_at DESC, run_sequence DESC, \
+                       record_ordinal DESC) AS value, \
+           count(*) AS observations \
+      FROM bifrost.experiments.metrics WHERE name = 'auc' \
+     GROUP BY experiment_card_uid, run_id)";
+
+/// A scientist asks the six relational questions of recorded trials, both
+/// through tracking search and through direct bound SQL over the tracking
+/// tables: which Experiments were recorded, which Runs one holds, which Runs
+/// a metric or a parameter selects, how chosen Runs compare, and the top Runs
+/// by an explicitly directed metric. Both answers agree; a Run without the
+/// metric satisfies no comparison and sorts last; joining a Run's children
+/// neither multiplies its observations nor mixes two Runs.
+///
+/// # Panics
+/// Panics when an answer differs between search and SQL or from what the
+/// trials recorded.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn relational_questions_agree_between_search_and_sql() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let cards = deployment.cards().await;
+    let ranker = model(&cards, "ranker").await;
+    let scored = |run: &ExperimentRun, samples: &[(f64, i64)]| {
+        for (value, step) in samples {
+            run.log_metric(sample("auc", *value, *step))
+                .expect("the metric queues");
+        }
+    };
+    let depth = |run: &ExperimentRun, depth: i64| {
+        run.log_parameter(Parameter::new("depth", depth).expect("valid"))
+            .expect("the parameter queues");
+    };
+
+    // Ranking: wide improves to 0.9 and produced the ranker; its child
+    // scores 0.8; bare never scores. Churn's only trial scores 0.95.
+    let wide = trial(&experiments, "ranking", "wide").await;
+    depth(&wide, 4);
+    scored(&wide, &[(0.7, 1), (0.9, 2)]);
+    wide.log_card(CardAssociation {
+        card: ranker.clone(),
+        role: CardRole::Output,
+        context: None,
+        path: None,
+    })
+    .expect("the association queues");
+    let start = StartRun::builder("ranking")
+        .run_name("child")
+        .parent(wide.run_id().clone())
+        .build()
+        .expect("the start is valid");
+    let child = experiments.start_run(start).await.expect("the Run starts");
+    depth(&child, 8);
+    scored(&child, &[(0.8, 1)]);
+    let bare = trial(&experiments, "ranking", "bare").await;
+    depth(&bare, 4);
+    let churn = trial(&experiments, "churn", "only").await;
+    depth(&churn, 4);
+    scored(&churn, &[(0.95, 1)]);
+    let mut ids = Vec::new();
+    for run in [wide, child, bare, churn] {
+        ids.push(run.run_id().clone());
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+    }
+    for id in &ids {
+        read_until(&experiments, id, |record| {
+            record.summary.recording == Recording::Complete
+        })
+        .await;
+    }
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let text = |value: &str| QueryParam::String(value.to_owned());
+    let named =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+
+    // 1. Which Experiments were recorded, and how many Runs each holds.
+    let discovered: Vec<Discovered> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS} SELECT experiment_name, count(*) AS runs FROM current_runs \
+                 GROUP BY experiment_name ORDER BY experiment_name"
+            ),
+            &[],
+        )
+        .await
+        .expect("the Experiments read");
+    let discovery = |name: &str, runs| Discovered {
+        experiment_name: name.to_owned(),
+        runs,
+    };
+    assert_eq!(discovered, [discovery("churn", 1), discovery("ranking", 3)]);
+
+    // 2. Which Runs one Experiment holds.
+    let in_ranking = RunQuery {
+        experiment: Some(ExperimentSelector::Name("ranking".parse().expect("a name"))),
+        sort: Some(RunSort::StartedAt {
+            direction: SortDirection::Asc,
+        }),
+        ..RunQuery::default()
+    };
+    let names =
+        |rows: Vec<Named>| -> Vec<String> { rows.into_iter().map(|row| row.run_name).collect() };
+    let held: Vec<Named> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS} SELECT run_name FROM current_runs \
+                 WHERE experiment_name = $1 ORDER BY run_name"
+            ),
+            &[text("ranking")],
+        )
+        .await
+        .expect("the Runs read");
+    let mut searched = found(&experiments, in_ranking.clone()).await;
+    searched.sort();
+    assert_eq!(names(held), searched);
+    assert_eq!(searched, named(&["bare", "child", "wide"]));
+
+    // 3. Which Runs a metric comparison selects: the latest value decides,
+    // and a Run without the metric satisfies no comparison.
+    let selected: Vec<LatestValue> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS}, {LATEST_AUC} SELECT r.run_name, m.value \
+                   FROM current_runs r JOIN latest_auc m \
+                     ON m.experiment_card_uid = r.experiment_card_uid AND m.run_id = r.run_id \
+                  WHERE r.experiment_name = $1 AND m.value > $2 ORDER BY r.run_name"
+            ),
+            &[text("ranking"), QueryParam::Float(0.75)],
+        )
+        .await
+        .expect("the metric selection reads");
+    let latest = |run_name: &str, value| LatestValue {
+        run_name: run_name.to_owned(),
+        value,
+    };
+    assert_eq!(selected, [latest("child", 0.8), latest("wide", 0.9)]);
+    let mut compared = found(
+        &experiments,
+        RunQuery {
+            metrics: vec![MetricPredicate {
+                name: "auc".to_owned(),
+                op: Comparison::Gt,
+                value: 0.75,
+            }],
+            ..in_ranking.clone()
+        },
+    )
+    .await;
+    compared.sort();
+    assert_eq!(compared, named(&["child", "wide"]));
+    let unscored = found(
+        &experiments,
+        RunQuery {
+            metrics: vec![MetricPredicate {
+                name: "auc".to_owned(),
+                op: Comparison::Ne,
+                value: 5.0,
+            }],
+            ..in_ranking.clone()
+        },
+    )
+    .await;
+    assert!(!unscored.contains(&"bare".to_owned()), "{unscored:?}");
+
+    // 4. Which Runs a parameter selects, by type and value.
+    let fixed: Vec<Named> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS} SELECT r.run_name FROM current_runs r \
+                  WHERE r.experiment_name = $1 AND EXISTS (\
+                    SELECT 1 FROM bifrost.experiments.parameters p \
+                     WHERE p.experiment_card_uid = r.experiment_card_uid \
+                       AND p.run_id = r.run_id AND p.name = $2 \
+                       AND p.value_type = 'int' AND p.value_int = $3) \
+                  ORDER BY r.run_name"
+            ),
+            &[text("ranking"), text("depth"), QueryParam::Int(4)],
+        )
+        .await
+        .expect("the parameter selection reads");
+    let mut by_parameter = found(
+        &experiments,
+        RunQuery {
+            parameters: [("depth".to_owned(), ParameterValue::Int(4))].into(),
+            ..in_ranking.clone()
+        },
+    )
+    .await;
+    by_parameter.sort();
+    assert_eq!(names(fixed), by_parameter);
+    assert_eq!(by_parameter, named(&["bare", "wide"]));
+
+    // 5. How chosen Runs compare, side by side: one row per Run, its own
+    // observations and associations counted once.
+    let side_by_side: Vec<Compared> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS}, {LATEST_AUC}, \
+                  depths AS (SELECT experiment_card_uid, run_id, value_int AS depth \
+                               FROM bifrost.experiments.parameters WHERE name = 'depth'), \
+                  cards AS (SELECT experiment_card_uid, run_id, count(*) AS associations \
+                              FROM bifrost.experiments.associations \
+                             GROUP BY experiment_card_uid, run_id) \
+                 SELECT r.run_name, d.depth, m.value AS auc, \
+                        coalesce(m.observations, 0) AS observations, \
+                        coalesce(c.associations, 0) AS associations \
+                   FROM current_runs r \
+                   LEFT JOIN depths d ON d.experiment_card_uid = r.experiment_card_uid \
+                    AND d.run_id = r.run_id \
+                   LEFT JOIN latest_auc m ON m.experiment_card_uid = r.experiment_card_uid \
+                    AND m.run_id = r.run_id \
+                   LEFT JOIN cards c ON c.experiment_card_uid = r.experiment_card_uid \
+                    AND c.run_id = r.run_id \
+                  WHERE r.run_id IN ($1, $2, $3) ORDER BY r.run_name"
+            ),
+            &[ids[0].to_string(), ids[1].to_string(), ids[2].to_string()].map(QueryParam::String),
+        )
+        .await
+        .expect("the comparison reads");
+    let row = |run_name: &str, depth, auc, observations, associations| Compared {
+        run_name: run_name.to_owned(),
+        depth: Some(depth),
+        auc,
+        observations,
+        associations,
+    };
+    assert_eq!(
+        side_by_side,
+        [
+            row("bare", 4, None, 0, 0),
+            row("child", 8, Some(0.8), 1, 0),
+            row("wide", 4, Some(0.9), 2, 1),
+        ]
+    );
+    for (id, expected) in ids.iter().zip([0.9, 0.8]) {
+        let record = experiments.get_run(id).await.expect("the Run reads");
+        assert_eq!(record.summary.metrics[0].value, expected);
+    }
+
+    // 6. The top Runs across every Experiment by an explicitly directed
+    // metric; a Run without it comes last.
+    let top: Vec<LatestValue> = bifrost
+        .sql_as(
+            &format!(
+                "WITH {CURRENT_RUNS}, {LATEST_AUC} SELECT r.run_name, m.value \
+                   FROM current_runs r JOIN latest_auc m \
+                     ON m.experiment_card_uid = r.experiment_card_uid AND m.run_id = r.run_id \
+                  ORDER BY m.value DESC, r.run_id LIMIT $1"
+            ),
+            &[QueryParam::Int(10)],
+        )
+        .await
+        .expect("the top Runs read");
+    assert_eq!(
+        top,
+        [
+            latest("only", 0.95),
+            latest("wide", 0.9),
+            latest("child", 0.8)
+        ]
+    );
+    let ranked = found(
+        &experiments,
+        RunQuery {
+            sort: Some(RunSort::Metric {
+                name: "auc".to_owned(),
+                direction: SortDirection::Desc,
+            }),
+            limit: Some(10),
+            ..RunQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(ranked, named(&["only", "wide", "child", "bare"]));
+    deployment.shutdown().await;
+}

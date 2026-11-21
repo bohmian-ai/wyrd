@@ -174,6 +174,17 @@ invariants need regression proof, not a claim of new RED evidence.
    multiply observations nor combine different Runs. Preserve cross-Experiment
    search and existing optional filters. Tier 1 real recordings/readback plus
    HistoryReader SQL integration using its actual query builder and decoders.
+   - Journey: `experiment_tracking.rs::relational_questions_agree_between_search_and_sql`.
+     Command (S2): S1's wrapper with `-E 'test(=experiment_tracking::relational_questions_agree_between_search_and_sql)'`.
+   - No new RED: the first run passed (2026-11-21, 1 passed) on scenario 1's tables; recorded as
+     regression proof per this section's rule. It asserts, through both `search_runs` and
+     bound SQL (`QueryParam` `$n`): Experiment discovery (churn 1, ranking 3), Runs in one
+     Experiment, metric selection by latest value (`bare` without auc never satisfies even
+     `ne`), typed parameter selection (`value_type = 'int' AND value_int = $3`), a side-by-side
+     comparison whose aggregated child joins give wide 2 observations/1 association and never
+     mix Runs, and cross-Experiment top 10 by `auc` DESC (only, wide, child; search puts
+     `bare` last). HistoryReader builder/decoder coverage: the server
+     `components::experiments::history::tests` (S1 owner command).
 3. **Bound dates and paginate exact latest values** (REQ-005, REQ-007, REQ-009).
    From those recordings include boundary timestamps, repeated/tied steps,
    late observations, missing sort values and Runs inside/outside a cohort.

@@ -50,7 +50,9 @@ fn refused(output: &Output, code: &str) {
 /// An editor starts a trial, records a batch twice, ends the Run and reads
 /// it back with the compiled CLI: the retried batch records once, changed
 /// content under its retry identity is refused, an ended Run cannot be
-/// resumed, and a viewer can read but not record.
+/// resumed, a viewer can read but not record, ending again succeeds only
+/// with the same status, and a ranked search pages the complete trials one
+/// at a time.
 ///
 /// # Panics
 /// Panics when a command is refused or accepted other than as specified, or
@@ -202,6 +204,111 @@ async fn experiment_commands_record_and_read_a_trial() {
 
     let outputs = printed(&run(command(&["artifacts", &run_id]), &viewer).await);
     assert_eq!(outputs["items"], json!([]));
+
+    // Ending again with the status the Run has succeeds; another conflicts.
+    let replayed = printed(&run(command(&["end", &run_id, "--file", &end]), &editor).await);
+    assert_eq!(replayed["ended_at"], ended["ended_at"]);
+    let failed = document(
+        dir.path(),
+        "failed.json",
+        &json!({
+            "idempotency_key": "01a1fc00-0000-7000-8000-00000000000d",
+            "status": "failed",
+        }),
+    );
+    refused(
+        &run(command(&["end", &run_id, "--file", &failed]), &editor).await,
+        "WYRD_EXPERIMENT_409_STATUS_CONFLICT",
+    );
+
+    // A weaker finished trial and a stronger one still running: ranked by
+    // their latest score, only complete recordings page when pending ones
+    // are excluded, one Run a page.
+    let mut trials = Vec::new();
+    for (mark, auc, finish) in [('b', 0.6, true), ('c', 0.99, false)] {
+        let key = |step: u8| format!("01a1fc00-0000-7000-8000-00000000{mark}{mark}0{step}");
+        let start = document(
+            dir.path(),
+            "trial.json",
+            &json!({"idempotency_key": key(1), "experiment": "ranking"}),
+        );
+        let started = printed(&run(command(&["start", "--file", &start]), &editor).await);
+        let trial = started["run_id"].as_str().expect("a Run id").to_owned();
+        let score = document(
+            dir.path(),
+            "score.json",
+            &json!({
+                "idempotency_key": key(2),
+                "metrics": [{
+                    "name": "auc",
+                    "value": auc,
+                    "step": 1,
+                    "timestamp": "2026-11-20T00:00:00Z",
+                }],
+            }),
+        );
+        printed(&run(command(&["record", &trial, "--file", &score]), &editor).await);
+        if finish {
+            let end = document(
+                dir.path(),
+                "trial-end.json",
+                &json!({"idempotency_key": key(3), "status": "finished"}),
+            );
+            printed(&run(command(&["end", &trial, "--file", &end]), &editor).await);
+        }
+        trials.push(trial);
+    }
+    let [runner_up, unfinished] = trials.try_into().expect("two trials");
+    let ranked = |include_pending: bool, cursor: Option<&Value>| {
+        let mut query = json!({
+            "experiment": "ranking",
+            "include_pending": include_pending,
+            "sort": {"by": "metric", "name": "auc", "direction": "desc"},
+            "limit": 1,
+        });
+        if let Some(cursor) = cursor {
+            query["cursor"] = cursor.clone();
+        }
+        command(&[
+            "list",
+            "--file",
+            &document(dir.path(), "ranked.json", &query),
+        ])
+    };
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    let mut pages = Vec::new();
+    while pages != [run_id.as_str(), runner_up.as_str()] {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the complete trials never ranked: {pages:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        pages.clear();
+        let mut cursor = None;
+        loop {
+            let page = printed(&run(ranked(false, cursor.as_ref()), &viewer).await);
+            let items = page["items"].as_array().expect("a page of Runs");
+            assert!(items.len() <= 1, "{page}");
+            pages.extend(
+                items
+                    .iter()
+                    .filter_map(|run| run["run_id"].as_str().map(str::to_owned)),
+            );
+            cursor = page.get("next_cursor").cloned();
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+
+    // Pending recordings included, the running trial ranks first; a cursor
+    // continues only the search that returned it.
+    let first = printed(&run(ranked(true, None), &viewer).await);
+    assert_eq!(first["items"][0]["run_id"], unfinished.as_str(), "{first}");
+    refused(
+        &run(ranked(false, first.get("next_cursor")), &viewer).await,
+        "WYRD_EXPERIMENT_422_INVALID_INPUT",
+    );
 
     server.shutdown().await.expect("the server stops");
 }

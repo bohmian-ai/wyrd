@@ -4,7 +4,6 @@ mod card_lifecycle;
 #[path = "cli_login_journey.rs"]
 mod cli_login_journey;
 /// `wyrd experiment` against a real server.
-#[path = "experiment_journey.rs"]
 mod experiment_journey;
 #[path = "gateway_server_journey.rs"]
 mod gateway_server_journey;

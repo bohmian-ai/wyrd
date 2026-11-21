@@ -78,9 +78,55 @@ mod pg_tests {
             .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
     }
 
+    /// Start a trial of `ranking` as `editor`, record `auc` as its score,
+    /// end it when `finish`, and return its Run id. `mark` makes its retry
+    /// identities distinct.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tool-call failure or a result without a Run id.
+    async fn trial(
+        editor: &RunningService<RoleClient, ()>,
+        mark: char,
+        auc: f64,
+        finish: bool,
+    ) -> Result<String, McpJourneyError> {
+        let key = |step: u8| format!("01a1fc00-0000-7000-8000-00000000{mark}{mark}0{step}");
+        let started = structured(
+            editor
+                .call_tool(call(
+                    "experiments.start",
+                    &json!({"idempotency_key": key(1), "experiment": "ranking"}),
+                )?)
+                .await?,
+        )?;
+        let run_id = started["run_id"].as_str().ok_or("a Run id")?.to_owned();
+        let batch = json!({
+            "run_id": run_id,
+            "idempotency_key": key(2),
+            "metrics": [{
+                "name": "auc",
+                "value": auc,
+                "step": 1,
+                "timestamp": "2026-11-20T00:00:00Z",
+            }],
+        });
+        structured(
+            editor
+                .call_tool(call("experiments.record", &batch)?)
+                .await?,
+        )?;
+        if finish {
+            let end = json!({"run_id": run_id, "idempotency_key": key(3), "status": "finished"});
+            structured(editor.call_tool(call("experiments.end", &end)?).await?)?;
+        }
+        Ok(run_id)
+    }
+
     /// An editor records one trial over MCP and reads it back; a retried
-    /// batch adds nothing, changed content under its identity is refused, and
-    /// a viewer can only read.
+    /// batch adds nothing, changed content under its identity is refused, a
+    /// viewer can only read, ending again succeeds only with the same status,
+    /// and a ranked search pages the complete trials one at a time.
     ///
     /// # Errors
     ///
@@ -255,6 +301,79 @@ mod pg_tests {
                 .await?,
         )?;
         assert_eq!(outputs["items"], json!([]));
+
+        // Ending again with the status the Run has succeeds; another
+        // conflicts.
+        let mut again = json!({
+            "run_id": run_id,
+            "idempotency_key": "01a1fc00-0000-7000-8000-000000000004",
+            "status": "finished",
+        });
+        let replayed = structured(editor.call_tool(call("experiments.end", &again)?).await?)?;
+        assert_eq!(replayed["ended_at"], ended["ended_at"]);
+        again["status"] = json!("failed");
+        let conflict = refusal(editor.call_tool(call("experiments.end", &again)?).await)?;
+        assert!(
+            conflict.contains("WYRD_EXPERIMENT_409_STATUS_CONFLICT"),
+            "{conflict}"
+        );
+
+        // A weaker finished trial and a stronger one still running: ranked
+        // by their latest score, only complete recordings page when pending
+        // ones are excluded, one Run a page.
+        let runner_up = trial(&editor, 'b', 0.6, true).await?;
+        let unfinished = trial(&editor, 'c', 0.99, false).await?;
+        let ranked = |include_pending: bool, cursor: Option<&JsonValue>| {
+            let mut query = json!({
+                "experiment": "ranking",
+                "include_pending": include_pending,
+                "sort": {"by": "metric", "name": "auc", "direction": "desc"},
+                "limit": 1,
+            });
+            if let Some(cursor) = cursor {
+                query["cursor"] = cursor.clone();
+            }
+            call("experiments.search_runs", &query)
+        };
+        let deadline = tokio::time::Instant::now() + VISIBLE;
+        let mut pages = Vec::new();
+        while pages != [run_id.as_str(), runner_up.as_str()] {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the complete trials never ranked: {pages:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            pages.clear();
+            let mut cursor = None;
+            loop {
+                let page = structured(viewer.call_tool(ranked(false, cursor.as_ref())?).await?)?;
+                let items = page["items"].as_array().ok_or("a page of Runs")?;
+                assert!(items.len() <= 1, "{page}");
+                pages.extend(
+                    items
+                        .iter()
+                        .filter_map(|run| run["run_id"].as_str().map(str::to_owned)),
+                );
+                cursor = page.get("next_cursor").cloned();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+
+        // Pending recordings included, the running trial ranks first; a
+        // cursor continues only the search that returned it.
+        let first = structured(viewer.call_tool(ranked(true, None)?).await?)?;
+        assert_eq!(first["items"][0]["run_id"], unfinished.as_str(), "{first}");
+        let other = refusal(
+            viewer
+                .call_tool(ranked(false, first.get("next_cursor"))?)
+                .await,
+        )?;
+        assert!(
+            other.contains("WYRD_EXPERIMENT_422_INVALID_INPUT"),
+            "{other}"
+        );
 
         editor.cancel().await?;
         viewer.cancel().await?;

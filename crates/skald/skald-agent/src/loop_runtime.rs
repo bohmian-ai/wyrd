@@ -115,6 +115,7 @@ impl Agent {
                         role: Role::User,
                         content: input.to_owned(),
                         call_id: None,
+                        media: Vec::new(),
                     },
                 )
                 .await?;
@@ -521,6 +522,7 @@ impl Agent {
                         .map(std::borrow::Cow::into_owned)
                         .unwrap_or_default(),
                     call_id: None,
+                    media: Vec::new(),
                 },
             )
             .await?;
@@ -578,6 +580,7 @@ impl Agent {
                                 role: Role::User,
                                 content: correction,
                                 call_id: None,
+                                media: Vec::new(),
                             },
                         )
                         .await?;
@@ -644,6 +647,7 @@ impl Agent {
                                         call_id: call.id.clone(),
                                         ok: true,
                                         output: content.clone(),
+                                        media: Vec::new(),
                                     })
                                     .await
                                     .map_err(|source| AgentError::JournalAppendFailed { source })?;
@@ -656,12 +660,16 @@ impl Agent {
                                             "code": error.code(),
                                             "error": error.to_string(),
                                         }),
+                                        media: Vec::new(),
                                     },
                                 ));
                             }
                             ChainResult::Replaced(replacement) => replacement,
                         };
-                        let result = tool.invoke_call(&call.id, args).await;
+                        let (result, media) = match tool.invoke_content(&call.id, args).await {
+                            Ok(output) => (Ok(output.value), output.media),
+                            Err(error) => (Err(error), Vec::new()),
+                        };
                         let (ok, content) = match apply_chain_with_panic_catch_tool_result(
                             &after_tool,
                             &ctx,
@@ -692,12 +700,15 @@ impl Agent {
                                 )
                             }
                         };
+                        // A failed or replaced-by-error result returns no media.
+                        let media = if ok { media } else { Vec::new() };
                         journal
                             .append(JournalEvent::ToolResult {
                                 iteration,
                                 call_id: call.id.clone(),
                                 ok,
                                 output: content.clone(),
+                                media: media.clone(),
                             })
                             .await
                             .map_err(|source| AgentError::JournalAppendFailed { source })?;
@@ -709,6 +720,7 @@ impl Agent {
                                         role: Role::Tool,
                                         content: content.to_string(),
                                         call_id: Some(call.id.clone()),
+                                        media: media.clone(),
                                     },
                                 )
                                 .await
@@ -723,6 +735,7 @@ impl Agent {
                                 call_id: call.id,
                                 ok,
                                 content,
+                                media,
                             },
                         ))
                     }

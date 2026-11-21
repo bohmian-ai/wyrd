@@ -191,6 +191,7 @@ impl SessionMemory for PriorTurnSession {
             role: Role::Assistant,
             content: "earlier".to_owned(),
             call_id: None,
+            media: Vec::new(),
         }])
     }
 

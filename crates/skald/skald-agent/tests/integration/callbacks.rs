@@ -282,7 +282,12 @@ async fn agent_run_before_tool_abort_records_error_result() {
     assert_eq!(*after_tool_count.lock().expect("counter lock"), 0);
     assert!(run.conversation.turns().iter().any(|turn| matches!(
         turn,
-        ConversationTurn::ToolResult { call_id, ok, content }
+        ConversationTurn::ToolResult {
+            call_id,
+            ok,
+            content,
+            ..
+        }
             if call_id == "c1" && !*ok && content["code"] == "WYRD_AGENT_499_CALLBACK_ABORTED"
     )));
 }
@@ -313,7 +318,12 @@ async fn agent_run_after_tool_replace_changes_tool_result() {
 
     assert!(run.conversation.turns().iter().any(|turn| matches!(
         turn,
-        ConversationTurn::ToolResult { call_id, ok, content }
+        ConversationTurn::ToolResult {
+            call_id,
+            ok,
+            content,
+            ..
+        }
             if call_id == "c1" && *ok && content == &json!({"replacement": true})
     )));
 }
@@ -693,7 +703,12 @@ async fn agent_run_after_tool_abort_records_error_result() {
     assert_eq!(run.output, "done");
     assert!(run.conversation.turns().iter().any(|turn| matches!(
         turn,
-        ConversationTurn::ToolResult { call_id, ok, content }
+        ConversationTurn::ToolResult {
+            call_id,
+            ok,
+            content,
+            ..
+        }
             if call_id == "c1" && !*ok && content["code"] == "WYRD_AGENT_499_CALLBACK_ABORTED"
     )));
 }

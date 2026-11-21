@@ -1,7 +1,7 @@
 //! In-run conversation accumulator for Skald agents.
 
 use serde::{Deserialize, Serialize};
-use skald_spec::MessageNum;
+use skald_spec::{MediaRef, MessageNum};
 
 /// Provider-native record of turns observed during one agent run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -44,7 +44,7 @@ impl Conversation {
         self.push(ConversationTurn::Assistant { message });
     }
 
-    /// Appends a tool result turn.
+    /// Appends a tool result turn that carries no media.
     pub fn append_tool_result(
         &mut self,
         call_id: impl Into<String>,
@@ -55,6 +55,7 @@ impl Conversation {
             call_id: call_id.into(),
             ok,
             content,
+            media: Vec::new(),
         });
     }
 
@@ -115,5 +116,9 @@ pub enum ConversationTurn {
         ok: bool,
         /// JSON result content.
         content: serde_json::Value,
+        /// Media the tool returned with the content, sent to the model as
+        /// the provider's own media content linked to this call.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<MediaRef>,
     },
 }

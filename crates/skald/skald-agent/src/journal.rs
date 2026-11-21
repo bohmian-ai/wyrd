@@ -60,6 +60,9 @@ pub enum JournalEvent {
         ok: bool,
         /// Tool output.
         output: serde_json::Value,
+        /// Media the tool returned with the output.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<skald_spec::MediaRef>,
     },
     /// Agent run finished.
     AgentFinish {

@@ -42,7 +42,7 @@ pub enum Role {
     Tool,
 }
 
-/// Persistable text-oriented session turn.
+/// Persistable session turn: text, and for a tool turn any media it returned.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionTurn {
     /// Role for this turn.
@@ -51,6 +51,9 @@ pub struct SessionTurn {
     pub content: String,
     /// Tool call id for `Role::Tool` turns.
     pub call_id: Option<String>,
+    /// Media a `Role::Tool` turn returned, replayed to the model with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<skald_spec::MediaRef>,
 }
 
 /// Session memory backend contract for agent runs.
@@ -157,6 +160,7 @@ pub(crate) fn session_turn_to_conversation_turn(
             call_id: turn.call_id.unwrap_or_default(),
             ok: true,
             content: serde_json::Value::String(turn.content),
+            media: turn.media,
         },
     }
 }
@@ -186,6 +190,7 @@ impl From<SessionTurn> for ConversationTurn {
                 call_id: turn.call_id.unwrap_or_default(),
                 ok: true,
                 content: serde_json::Value::String(turn.content),
+                media: Vec::new(),
             },
         }
     }

@@ -108,11 +108,13 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             role: Role::User,
             content: "first question".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
         SessionTurn {
             role: Role::Assistant,
             content: "first answer".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
     ]));
     let providers = registry(RecordingProvider::new(vec![openai_text_response(
@@ -467,6 +469,122 @@ async fn tool_results_are_journaled_and_conversation_order_is_deterministic() {
         .count();
     assert_eq!(tool_call_count, 5);
     assert_eq!(tool_result_count, 5);
+}
+
+/// A tool that returns cells with a chart image.
+struct ChartTool;
+
+#[async_trait]
+impl AgentTool for ChartTool {
+    /// Tool name the scripted call targets.
+    fn name(&self) -> &'static str {
+        "chart"
+    }
+
+    /// Fixed description.
+    fn description(&self) -> &'static str {
+        "returns cells and their chart"
+    }
+
+    /// Accepts any object.
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    /// Any output.
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+
+    /// The cells alone, for a caller that takes no media.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({"cells": [[1, 2]]}))
+    }
+
+    /// The cells with their chart image.
+    async fn invoke_content(
+        &self,
+        _call_id: &str,
+        args: Value,
+    ) -> Result<skald_tool::ToolOutput, ToolError> {
+        Ok(skald_tool::ToolOutput {
+            value: self.invoke(args).await?,
+            media: vec![skald_spec::MediaRef::image_base64(
+                "image/png",
+                "iVBORw0KGgo=",
+            )],
+        })
+    }
+}
+
+/// A tool's image stays typed media in the conversation, the journal and
+/// the session, and a later run of the same session replays it with its
+/// call.
+///
+/// # Panics
+/// Panics when a run fails or the image is missing or altered anywhere.
+#[tokio::test]
+async fn tool_media_survives_conversation_journal_and_session_continuation() {
+    let image = vec![skald_spec::MediaRef::image_base64(
+        "image/png",
+        "iVBORw0KGgo=",
+    )];
+    let journal = Arc::new(RecordingJournal::new());
+    let session = Arc::new(RecordingSession::new());
+    let session_id = SessionId::new("media");
+    let agent = |responses| {
+        (
+            registry(RecordingProvider::new(responses)),
+            Agent::from_resolved("test", test_prompt())
+                .add_tool(Arc::new(ChartTool))
+                .with_journal(journal.clone())
+                .with_session(session.clone()),
+        )
+    };
+    let media_of = |turns: &[ConversationTurn]| -> Vec<_> {
+        turns
+            .iter()
+            .filter_map(|turn| match turn {
+                ConversationTurn::ToolResult { call_id, media, .. } => {
+                    Some((call_id.clone(), media.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (providers, first) = agent(vec![
+        openai_tool_call_response(vec![tool_call("c1", "chart", json!({}))]),
+        openai_text_response("done"),
+    ]);
+    let run = first
+        .run_with(&providers, Some(session_id.clone()), "hello")
+        .await
+        .expect("run ok");
+    assert_eq!(
+        media_of(run.conversation.turns()),
+        [("c1".to_owned(), image.clone())]
+    );
+    assert!(
+        journal.events().iter().any(|event| matches!(
+            event,
+            JournalEvent::ToolResult { call_id, media, output, .. }
+                if call_id == "c1" && *media == image && *output == json!({"cells": [[1, 2]]})
+        )),
+        "{:?}",
+        journal.events()
+    );
+
+    let (providers, second) = agent(vec![openai_text_response("again")]);
+    let run = second
+        .run_with(&providers, Some(session_id), "and now?")
+        .await
+        .expect("run ok");
+    assert_eq!(
+        media_of(run.conversation.turns()),
+        [("c1".to_owned(), image)],
+        "the continuation replays the image with its call"
+    );
 }
 
 #[tokio::test]

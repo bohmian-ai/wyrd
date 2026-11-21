@@ -20,4 +20,4 @@ pub use helpers::{
 pub use registry::{ToolRegistry, default_registry};
 pub use resolver::ToolResolver;
 pub use toolerror::{StructuredInvocationError, ToolError, ToolResult};
-pub use trait_::AgentTool;
+pub use trait_::{AgentTool, ToolOutput};

@@ -42,6 +42,7 @@ fn conversation_serde_round_trip() {
         call_id: "call_1".to_owned(),
         ok: true,
         content: json!({ "ok": true }),
+        media: Vec::new(),
     });
 
     let json = serde_json::to_string(&conversation).expect("conversation serializes");
@@ -77,6 +78,7 @@ fn conversation_turn_tag_is_lowercase_snake_case() {
                 call_id: "call_1".to_owned(),
                 ok: true,
                 content: json!("tool"),
+                media: Vec::new(),
             },
             "tool_result",
         ),
@@ -135,26 +137,31 @@ fn session_turn_round_trip_all_roles() {
             role: Role::System,
             content: "system".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
         SessionTurn {
             role: Role::User,
             content: "user".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
         SessionTurn {
             role: Role::Assistant,
             content: "assistant".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: Some("call_1".to_owned()),
+            media: Vec::new(),
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: None,
+            media: Vec::new(),
         },
     ];
 
@@ -182,6 +189,7 @@ async fn no_session_append_returns_ok() {
         role: Role::User,
         content: "hi".to_owned(),
         call_id: None,
+        media: Vec::new(),
     };
 
     assert!(NoSession.append(&SessionId::new("x"), turn).await.is_ok());
@@ -217,6 +225,7 @@ fn journal_event_serde_round_trip_all_variants() {
             call_id: "call_1".to_owned(),
             ok: true,
             output: json!({ "answer": "x" }),
+            media: Vec::new(),
         },
         JournalEvent::AgentFinish {
             agent_id: "agent".to_owned(),
@@ -254,6 +263,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::User,
         content: "hi".to_owned(),
         call_id: None,
+        media: Vec::new(),
     });
     assert_eq!(
         user,
@@ -266,6 +276,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::System,
         content: "system".to_owned(),
         call_id: None,
+        media: Vec::new(),
     });
     assert_eq!(
         system,
@@ -278,6 +289,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::Tool,
         content: "tool".to_owned(),
         call_id: Some("abc".to_owned()),
+        media: Vec::new(),
     });
     assert_eq!(
         tool,
@@ -285,6 +297,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
             call_id: "abc".to_owned(),
             ok: true,
             content: Value::String("tool".to_owned()),
+            media: Vec::new(),
         }
     );
 
@@ -292,6 +305,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::Assistant,
         content: "assistant".to_owned(),
         call_id: None,
+        media: Vec::new(),
     });
     assert!(matches!(assistant, ConversationTurn::Assistant { .. }));
 }
@@ -341,6 +355,7 @@ fn session_turn_tool_role_none_call_id_produces_empty_string() {
         role: Role::Tool,
         content: "result".to_owned(),
         call_id: None,
+        media: Vec::new(),
     });
     match turn {
         ConversationTurn::ToolResult { call_id, .. } => {

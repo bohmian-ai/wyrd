@@ -2094,6 +2094,44 @@ fn found_or_missing(found: bool, name: &str) -> SkaldResult<()> {
     }
 }
 
+/// The provider-native content each dialect uses for this media, the same
+/// content a `${media:name}` placeholder binds, for a caller that places
+/// media itself, such as a tool result.
+impl MediaRef {
+    /// The OpenAI Chat content part.
+    ///
+    /// # Errors
+    /// Returns [`SkaldError`] for media OpenAI Chat cannot carry, such as a
+    /// document by URL.
+    pub fn openai_chat_part(&self) -> SkaldResult<OpenAiContentPart> {
+        build_openai_chat_part(self)
+    }
+
+    /// The OpenAI Responses content part.
+    ///
+    /// # Errors
+    /// Returns [`SkaldError`] for media OpenAI Responses cannot carry, such
+    /// as an inline document.
+    pub fn openai_response_part(&self) -> SkaldResult<OpenAiResponseContentPart> {
+        build_openai_response_part(self)
+    }
+
+    /// The Anthropic content block.
+    #[must_use]
+    pub fn anthropic_block(&self) -> AnthropicContentBlock {
+        build_anthropic_block(self)
+    }
+
+    /// The Gemini or Vertex part, for whichever `provider` names.
+    ///
+    /// # Errors
+    /// Returns [`SkaldError`] for a reference the provider cannot fetch or
+    /// one with no MIME type.
+    pub fn google_part(&self, provider: ProviderName) -> SkaldResult<GooglePart> {
+        build_google_part(self, provider)
+    }
+}
+
 fn build_openai_chat_part(media: &MediaRef) -> SkaldResult<OpenAiContentPart> {
     Ok(match (media.kind, &media.source) {
         (MediaKind::Image, MediaSource::Url { url, .. }) => OpenAiContentPart::ImageUrl {

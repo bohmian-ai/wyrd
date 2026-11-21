@@ -372,8 +372,9 @@ pub enum ScribeWrite {
         rows: RecordBatch,
         /// The recording caller, which Scribe stamps on every row.
         attribution: Attribution,
-        /// Fired once Scribe acknowledges the rows' own frame, and only
-        /// then; a refused, unprojectable, or dropped write drops the
+        /// Fired once Scribe has acknowledged every stream the rows were
+        /// submitted as, and only then; a write any of whose streams was
+        /// refused for good, or that is unprojectable or dropped, drops the
         /// sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
@@ -2002,7 +2003,9 @@ impl ScribeSink {
     /// [`FRAMES_IN_FLIGHT`] chunks' streams are held at once. Writes whose
     /// rows cannot be encoded, or whose stream Scribe rejects terminally,
     /// are added to `lost`. Each storage object write and execution state
-    /// revision of `items` is notified as its own frame is acknowledged.
+    /// revision of `items` is notified as its own frame is acknowledged; a
+    /// Run recording is notified once every chunk has finished, and only
+    /// when Scribe acknowledged every one of its streams.
     /// After a retryable refusal no further chunk is started; those in
     /// flight still finish.
     ///
@@ -2029,6 +2032,7 @@ impl ScribeSink {
         let budget = self.frame_budget;
         let mut in_flight = FuturesUnordered::new();
         let mut refused = None;
+        let mut recorded = BTreeSet::new();
         let chunks = frames.iter().enumerate().flat_map(|(index, frame)| {
             let (key, place) = frame.key.map_or((slice, first + index), |key| (key, 0));
             Self::chunks(frame, budget)
@@ -2040,7 +2044,7 @@ impl ScribeSink {
             if in_flight.len() == FRAMES_IN_FLIGHT
                 && let Some(done) = in_flight.next().await
             {
-                Self::tally(tenant, items, done, lost, &mut refused);
+                Self::tally(tenant, items, done, lost, &mut refused, &mut recorded);
             }
             if refused.is_some() {
                 break;
@@ -2048,9 +2052,31 @@ impl ScribeSink {
             in_flight.push(self.deliver(route, tenant, origin, chunk, attempt));
         }
         while let Some(done) = in_flight.next().await {
-            Self::tally(tenant, items, done, lost, &mut refused);
+            Self::tally(tenant, items, done, lost, &mut refused, &mut recorded);
         }
-        refused.map_or(Ok(()), Err)
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
+        // Every stream was answered: a recording none of whose streams was
+        // rejected is written whole.
+        for position in recorded.difference(lost) {
+            if let Some(ScribeWrite::FencedRows { acked, .. }) = items.get(*position) {
+                Self::notify(acked);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tell the waiter of `acked` its write is acknowledged, once.
+    fn notify(acked: &Mutex<Option<oneshot::Sender<()>>>) {
+        if let Some(sender) = acked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            // The waiter may have given up; nothing else is owed.
+            let _ = sender.send(());
+        }
     }
 
     /// Takes one of the process's delivery permits, encodes `chunk` on the
@@ -2143,32 +2169,33 @@ impl ScribeSink {
     /// whose stream was rejected terminally are added to `lost`, the first
     /// retryable refusal is kept in `refused` unless an earlier one already
     /// is, and each storage object write and execution state revision of
-    /// `items` in an acknowledged stream is notified.
+    /// `items` in an acknowledged stream is notified. A Run recording's
+    /// rows may span several streams, so an acknowledged stream only adds
+    /// its position to `recorded`; [`Self::submit`] notifies it once every
+    /// stream is answered.
     fn tally(
         tenant: DataTenantId,
         items: &[ScribeWrite],
         (submitted, unencodable): (Vec<Submitted>, Vec<usize>),
         lost: &mut BTreeSet<usize>,
         refused: &mut Option<ScribeRefusal>,
+        recorded: &mut BTreeSet<usize>,
     ) {
         lost.extend(unencodable);
         for (result, batch, owners) in submitted {
             match result {
                 Ok(()) => {
                     for position in owners {
-                        if let Some(
-                            ScribeWrite::Object { acked, .. }
-                            | ScribeWrite::ExecutionState { acked, .. }
-                            | ScribeWrite::Fenced { acked, .. }
-                            | ScribeWrite::FencedRows { acked, .. },
-                        ) = items.get(position)
-                            && let Some(sender) = acked
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take()
-                        {
-                            // The waiter may have given up; nothing else is owed.
-                            let _ = sender.send(());
+                        match items.get(position) {
+                            Some(
+                                ScribeWrite::Object { acked, .. }
+                                | ScribeWrite::ExecutionState { acked, .. }
+                                | ScribeWrite::Fenced { acked, .. },
+                            ) => Self::notify(acked),
+                            Some(ScribeWrite::FencedRows { .. }) => {
+                                recorded.insert(position);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -3441,6 +3468,127 @@ mod tests {
             acked: Mutex::new(Some(sender)),
         };
         (write, acked)
+    }
+
+    /// One accepted Run operation's metric rows, each too large to share a
+    /// stream under [`SMALL_REQUEST_BYTES`], and the receiver their
+    /// acknowledgement fires.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the rows do not form a batch.
+    fn split_rows() -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
+        let names = arrow::array::StringArray::from_iter_values(
+            (0..SPLIT_STREAMS).map(|row| format!("{row}").repeat(SMALL_REQUEST_BYTES / 3)),
+        );
+        let rows = arrow::array::RecordBatch::try_from_iter([(
+            "name",
+            Arc::new(names) as arrow::array::ArrayRef,
+        )])
+        .expect("the rows form a batch");
+        let (sender, acked) = tokio::sync::oneshot::channel();
+        let write = ScribeWrite::FencedRows {
+            table: ScribeTable::ExperimentMetrics,
+            batch: uuid::Uuid::now_v7(),
+            rows,
+            attribution: background(),
+            acked: Mutex::new(Some(sender)),
+        };
+        (write, acked)
+    }
+
+    /// Streams [`split_rows`] is submitted as: one per row.
+    const SPLIT_STREAMS: usize = 4;
+
+    /// Proves a multirow recording whose first stream Scribe acknowledged
+    /// and whose second it rejected for good is never reported written: the
+    /// slice completes, the remaining streams are still submitted, and the
+    /// waiter's sender is dropped, an unknown outcome, never success.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the waiter is told the rows were written.
+    #[tokio::test]
+    async fn a_split_recording_is_not_acknowledged_after_a_later_stream_is_rejected() {
+        let scribe = Arc::new(RecordingScribe::default());
+        scribe.accept_next();
+        scribe.refuse_next(ScribeError::PayloadTooLarge {
+            bytes: SMALL_REQUEST_BYTES + 1,
+            limit: SMALL_REQUEST_BYTES,
+        });
+        let outbox = route_outbox(
+            ScribeRoute::Local(Arc::clone(&scribe) as _, None),
+            SMALL_REQUEST_BYTES,
+        );
+        let (write, acked) = split_rows();
+        let slice = vec![write];
+
+        outbox
+            .sink()
+            .write(DataTenantId::new_v7(), uuid::Uuid::now_v7(), &slice)
+            .await
+            .expect("a terminal rejection completes the slice");
+        drop(slice);
+
+        assert_eq!(
+            scribe.attempts(),
+            SPLIT_STREAMS,
+            "every stream is submitted"
+        );
+        assert_eq!(scribe.rows(), SPLIT_STREAMS - 1);
+        acked
+            .await
+            .expect_err("a recording missing a rejected stream is not written");
+    }
+
+    /// Proves a multirow recording whose first stream Scribe acknowledged
+    /// and whose second it deferred is not acknowledged early: the slice
+    /// fails for retry with the waiter still pending, and the retried slice
+    /// resubmits the same identities, acknowledges the waiter once every
+    /// stream is taken, and leaves each row once under its stream's identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the waiter is notified before the retry, the retry does
+    /// not notify it, or a stream changes identity.
+    #[tokio::test]
+    async fn a_split_recording_is_acknowledged_only_once_every_stream_is() {
+        let scribe = Arc::new(RecordingScribe::default());
+        scribe.accept_next();
+        scribe.refuse_next(ScribeError::IngestBusy {
+            table: ScribeTable::ExperimentMetrics.fqn().to_owned(),
+        });
+        let outbox = route_outbox(
+            ScribeRoute::Local(Arc::clone(&scribe) as _, None),
+            SMALL_REQUEST_BYTES,
+        );
+        let (write, mut acked) = split_rows();
+        let slice = vec![write];
+        let (tenant, key) = (DataTenantId::new_v7(), uuid::Uuid::now_v7());
+
+        let refused = outbox.sink().write(tenant, key, &slice).await;
+        assert_eq!(refused, Err(ScribeRefusal::Saturated));
+        assert!(
+            pending(&mut acked),
+            "one acknowledged stream of several is not the recording"
+        );
+        let first = scribe.submitted();
+        assert_eq!(first.len(), 2, "no stream follows a deferred one");
+
+        outbox
+            .sink()
+            .write(tenant, key, &slice)
+            .await
+            .expect("the retried slice is written");
+        acked.await.expect("every stream was acknowledged");
+        let retried = scribe.submitted();
+        assert_eq!(retried[2..4], first[..], "a retry keeps each identity");
+        let kept = retained(scribe.received());
+        assert_eq!(kept.len(), SPLIT_STREAMS);
+        assert_eq!(
+            kept.iter().map(|frame| frame.rows).sum::<usize>(),
+            SPLIT_STREAMS
+        );
     }
 
     /// Whether `acked` has not fired yet.

@@ -1941,8 +1941,9 @@ pub(crate) mod recording {
     pub(crate) struct RecordingScribe {
         /// Frames acknowledged, in arrival order.
         received: Mutex<Vec<Received>>,
-        /// Refusals answered to the next submissions, in order.
-        refusals: Mutex<VecDeque<ScribeError>>,
+        /// Answers to the next submissions, in order: a refusal, or `None`
+        /// to acknowledge.
+        refusals: Mutex<VecDeque<Option<ScribeError>>>,
         /// Batch id of every submission seen, acknowledged or not, in order.
         submitted: Mutex<Vec<uuid::Uuid>>,
         /// Audit decisions acknowledged, in arrival order.
@@ -2008,7 +2009,20 @@ pub(crate) mod recording {
         ///
         /// Panics when the refusal script lock is poisoned.
         pub(crate) fn refuse_next(&self, error: ScribeError) {
-            self.refusals.lock().expect("refusals").push_back(error);
+            self.refusals
+                .lock()
+                .expect("refusals")
+                .push_back(Some(error));
+        }
+
+        /// Acknowledges the next unscripted submission, so a refusal
+        /// scripted after it meets a later one.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the refusal script lock is poisoned.
+        pub(crate) fn accept_next(&self) {
+            self.refusals.lock().expect("refusals").push_back(None);
         }
 
         /// Frames acknowledged so far.
@@ -2193,7 +2207,7 @@ pub(crate) mod recording {
                 .lock()
                 .expect("submitted")
                 .push(frame.batch_id);
-            if let Some(error) = self.refusals.lock().expect("refusals").pop_front() {
+            if let Some(Some(error)) = self.refusals.lock().expect("refusals").pop_front() {
                 return Err(error);
             }
             let ipc = payload_ipc(&frame.payload);

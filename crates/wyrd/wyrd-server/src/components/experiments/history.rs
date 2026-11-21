@@ -1,13 +1,17 @@
 //! Tracking history in the four `bifrost.experiments` tables.
 //!
 //! [`Operation`] projects what one accepted Run operation records into the
-//! rows of each table, and [`HistoryReader`] reads the recorded rows of a
-//! set of Runs back under the tenant's SYSTEM principal, after the caller's
-//! own authorization. Nothing here decides whether an operation is accepted:
-//! the Run registration does, before any row is staged.
+//! rows of each table. [`HistoryReader`] is the one owner of every recorded
+//! read: it selects, filters, orders and pages Runs, decides whether a
+//! recording is complete, and reads a Run's revision and history, all in
+//! Bifrost under the tenant's SYSTEM principal after the caller's own
+//! authorization. Nothing here decides whether an operation is accepted: the
+//! Run's write coordination does, before any row is staged, and no read here
+//! consults it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arrow::array::{
@@ -31,10 +35,12 @@ use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::ParameterValue;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::experiment::{CardRole, HardwareLimitation, Metric, Parameter};
+use wyrd_spec::experiment::{
+    CardRole, Comparison, HardwareLimitation, Metric, Parameter, RunStatus, SortDirection,
+};
 use wyrd_spec::metadata::Labels;
 use wyrd_spec::vala::BifrostError;
-use wyrd_spec::vala::api::BifrostQueryRequest;
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryTerminalOutcome};
 use wyrd_spec::vala::managed_columns::{
     RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
 };
@@ -85,37 +91,65 @@ pub(super) struct AssociationRow {
     pub path: Option<String>,
 }
 
-/// The whole current state of a Run, as one revision records it.
-#[derive(Debug, Clone)]
-pub(super) struct Revision<'a> {
+/// What a terminal revision says the Run's complete history holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Completion {
+    /// Sequence of the terminal operation, the last one the Run accepted.
+    pub closed_sequence: i64,
+    /// Distinct parameter names the Run fixed.
+    pub parameters: i64,
+    /// Metric observation rows the Run recorded, repeated samples included.
+    pub metric_rows: i64,
+    /// Association rows the Run recorded, superseded outputs included.
+    pub association_rows: i64,
+}
+
+/// The whole current state of a Run, as one revision records it and a read
+/// decodes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Revision {
     /// Display name.
-    pub run_name: Option<&'a str>,
+    pub run_name: Option<String>,
     /// Parent Run of a child trial.
     pub parent_run_id: Option<Uuid>,
-    /// Lifecycle status, as its wire name.
-    pub status: &'a str,
+    /// Lifecycle status.
+    pub status: RunStatus,
     /// When the Run started.
     pub started_at: DateTime<Utc>,
     /// When the Run ended.
     pub ended_at: Option<DateTime<Utc>>,
-    /// The terminal operation's sequence, on the terminal revision.
-    pub closed_sequence: Option<i64>,
+    /// What the complete history holds, on a terminal revision only.
+    pub completion: Option<Completion>,
     /// Description.
-    pub description: Option<&'a str>,
+    pub description: Option<String>,
     /// Current labels.
-    pub labels: &'a Labels,
+    pub labels: Labels,
     /// Exact Repository version the producing code came from.
-    pub source_repository_uid: Option<&'a str>,
+    pub source_repository_uid: Option<String>,
     /// Producing commit.
-    pub source_commit: Option<&'a str>,
+    pub source_commit: Option<String>,
     /// Producing source location, recorded and never fetched.
-    pub source_uri: Option<&'a str>,
+    pub source_uri: Option<String>,
     /// Whether the producing tree had uncommitted changes.
     pub source_dirty: Option<bool>,
     /// Whether the producer sampled hardware.
     pub hardware_enabled: bool,
     /// Measurements the producer reported unavailable.
-    pub hardware_limitations: &'a [HardwareLimitation],
+    pub hardware_limitations: Vec<HardwareLimitation>,
+}
+
+/// One Run as Bifrost currently shows it: its latest visible revision and
+/// whether its whole recording is visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecordedRun {
+    /// The Run.
+    pub run_id: Uuid,
+    /// The Run's exact Experiment version.
+    pub experiment_uid: String,
+    /// The latest visible revision.
+    pub revision: Revision,
+    /// Whether every row the terminal revision expects is visible.
+    pub complete: bool,
 }
 
 /// A row that cannot be built or read, as an internal error.
@@ -264,26 +298,35 @@ impl Operation<'_> {
 
     /// The Run's state after the operation, as its one revision row.
     ///
+    /// A terminal revision carries its closed sequence and all three
+    /// expected totals; a running one carries none of them.
+    ///
     /// # Errors
     /// Returns an internal error when the row cannot be built.
-    pub(super) fn revision(&self, revision: &Revision<'_>) -> Result<RecordBatch, WyrdError> {
+    pub(super) fn revision(&self, revision: &Revision) -> Result<RecordBatch, WyrdError> {
         let parent = revision.parent_run_id.map(|parent| parent.to_string());
+        let total = |of: fn(Completion) -> i64| -> ArrayRef {
+            Arc::new(Int64Array::from(vec![revision.completion.map(of)]))
+        };
         self.batch::<RunsTable>(1, |name| {
             Ok(Some(match name {
-                "run_name" => texts([revision.run_name]),
+                "run_name" => texts([revision.run_name.as_deref()]),
                 "parent_run_id" => texts([parent.as_deref()]),
-                "status" => texts([Some(revision.status)]),
+                "status" => texts([Some(revision.status.as_str())]),
                 "started_at" => instants([Some(revision.started_at)]),
                 "ended_at" => instants([revision.ended_at]),
-                "closed_sequence" => Arc::new(Int64Array::from(vec![revision.closed_sequence])),
-                "description" => texts([revision.description]),
-                "labels" => variants(&[revision.labels])?,
-                "source_repository_uid" => texts([revision.source_repository_uid]),
-                "source_commit" => texts([revision.source_commit]),
-                "source_uri" => texts([revision.source_uri]),
+                "closed_sequence" => total(|completion| completion.closed_sequence),
+                "expected_parameter_count" => total(|completion| completion.parameters),
+                "expected_metric_rows" => total(|completion| completion.metric_rows),
+                "expected_association_rows" => total(|completion| completion.association_rows),
+                "description" => texts([revision.description.as_deref()]),
+                "labels" => variants(&[&revision.labels])?,
+                "source_repository_uid" => texts([revision.source_repository_uid.as_deref()]),
+                "source_commit" => texts([revision.source_commit.as_deref()]),
+                "source_uri" => texts([revision.source_uri.as_deref()]),
                 "source_dirty" => Arc::new(BooleanArray::from(vec![revision.source_dirty])),
                 "hardware_enabled" => Arc::new(BooleanArray::from(vec![revision.hardware_enabled])),
-                "hardware_limitations" => limitations(revision.hardware_limitations)?,
+                "hardware_limitations" => limitations(&revision.hardware_limitations)?,
                 _ => return Ok(None),
             }))
         })
@@ -358,19 +401,139 @@ pub(super) struct RecordedAssociation {
     pub ordinal: i64,
 }
 
-/// What a read currently sees of one Run's recorded history.
+/// What a read currently sees of one Run's parameters and latest metrics.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct RunHistory {
     /// Fixed parameters by name.
     pub parameters: BTreeMap<String, ParameterValue>,
-    /// The latest observation of each metric series.
+    /// The latest observation of each metric series, by name then context.
     pub latest: Vec<RecordedMetric>,
-    /// Every Card association, in recording order.
-    pub associations: Vec<RecordedAssociation>,
-    /// How many metric observations are visible.
-    pub metric_rows: i64,
-    /// The highest visible revision sequence.
-    pub revision: Option<i64>,
+}
+
+/// The rows of the tracking tables one read is about.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Scope<'a> {
+    /// The rows of these Runs.
+    Runs(&'a [Uuid]),
+    /// The rows of one exact Experiment version.
+    Experiment(&'a str),
+    /// Every row of the tenant.
+    Tenant,
+}
+
+impl Scope<'_> {
+    /// The predicate selecting this scope's rows of the table aliased
+    /// `table`.
+    fn on(self, table: &str) -> String {
+        match self {
+            Self::Runs(runs) => {
+                let list: Vec<String> = runs
+                    .iter()
+                    .map(|run| ObservationWindow::text(&run.to_string()))
+                    .collect();
+                format!("{table}.{RUN_ID} IN ({})", list.join(", "))
+            }
+            Self::Experiment(uid) => {
+                format!(
+                    "{table}.{EXPERIMENT_CARD_UID} = {}",
+                    ObservationWindow::text(uid)
+                )
+            }
+            Self::Tenant => "true".to_owned(),
+        }
+    }
+}
+
+/// One metric series a search names: a metric in the exact contexts given,
+/// or in any context where none is.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Series<'a> {
+    /// Metric name.
+    pub name: &'a str,
+    /// Exact Model context.
+    pub model_uid: Option<&'a str>,
+    /// Exact Data context.
+    pub data_uid: Option<&'a str>,
+}
+
+impl Series<'_> {
+    /// The predicate selecting this series' rows of the `series` projection.
+    fn filter(self) -> String {
+        let mut filter = format!("name = {}", ObservationWindow::text(self.name));
+        for (column, uid) in [
+            ("model_card_uid", self.model_uid),
+            ("data_card_uid", self.data_uid),
+        ] {
+            if let Some(uid) = uid {
+                filter = format!("{filter} AND {column} = {}", ObservationWindow::text(uid));
+            }
+        }
+        filter
+    }
+}
+
+/// A condition on the latest value of a metric series.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SeriesPredicate<'a> {
+    /// The series; without a context any series of the name may satisfy it.
+    pub series: Series<'a>,
+    /// Comparison to apply.
+    pub op: Comparison,
+    /// Finite value compared against.
+    pub value: f64,
+}
+
+/// An association a selected Run must have recorded.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AssociationFilter<'a> {
+    /// The exact associated Card.
+    pub card_uid: &'a str,
+    /// Role the association must have.
+    pub role: Option<CardRole>,
+    /// Context the association must have.
+    pub context: Option<&'a str>,
+}
+
+/// What a search orders Runs by.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum OrderBy<'a> {
+    /// When the Run started.
+    Started,
+    /// When the Run ended.
+    Ended,
+    /// The latest value of one metric series.
+    Metric(Series<'a>),
+}
+
+/// The Runs one search page selects, every filter of which must hold.
+#[derive(Debug, Clone)]
+pub(super) struct Selection<'a> {
+    /// The exact Experiment version searched; every Experiment when absent.
+    pub experiment_uid: Option<&'a str>,
+    /// Statuses selected; every status when empty.
+    pub statuses: &'a [RunStatus],
+    /// Parent whose children are selected.
+    pub parent: Option<Uuid>,
+    /// Labels the latest revision must carry.
+    pub labels: &'a Labels,
+    /// Producing Repository and, when given, commit.
+    pub source: Option<(&'a str, Option<&'a str>)>,
+    /// Parameters the Run must have fixed with these values.
+    pub parameters: &'a BTreeMap<String, ParameterValue>,
+    /// Associations the Run must have recorded.
+    pub associations: Vec<AssociationFilter<'a>>,
+    /// Conditions on the Run's latest metric values.
+    pub metrics: Vec<SeriesPredicate<'a>>,
+    /// Whether only Runs whose recording is complete are selected.
+    pub complete_only: bool,
+    /// The sorted value.
+    pub order_by: OrderBy<'a>,
+    /// The direction of the sorted value; the Run id always ascends.
+    pub direction: SortDirection,
+    /// The sorted value and Run the previous page ended at.
+    pub after: Option<(Option<f64>, Uuid)>,
+    /// Most Runs selected.
+    pub limit: usize,
 }
 
 /// Reads tracking history for one tenant.
@@ -379,6 +542,8 @@ pub(super) struct HistoryReader {
     query: ScheduledQueryCaller,
     /// Longest one query may run.
     budget: Duration,
+    /// Whether a query of this reader ran without one of its sources.
+    degraded: AtomicBool,
 }
 
 impl HistoryReader {
@@ -415,6 +580,7 @@ impl HistoryReader {
                 CancellationToken::new(),
             ),
             budget: state.settings.limits.timeout / 2,
+            degraded: AtomicBool::new(false),
         })
     }
 
@@ -437,23 +603,78 @@ impl HistoryReader {
             },
         );
         match run.await {
-            Err(error) if error.code() == TABLE_NOT_FOUND => {}
+            Err(error) if error.code() == TABLE_NOT_FOUND => return Ok(Vec::new()),
             Err(error) => return Err(error),
+            Ok(outcome) if outcome.terminal.outcome == QueryTerminalOutcome::Degraded => {
+                self.degraded.store(true, Ordering::Relaxed);
+            }
             Ok(_) => {}
         }
         Ok(batches)
     }
 
-    /// The SQL list of `runs`.
-    fn run_list(runs: &[Uuid]) -> String {
-        runs.iter()
-            .map(|run| ObservationWindow::text(&run.to_string()))
-            .collect::<Vec<_>>()
-            .join(", ")
+    /// Whether a query of this reader ran without one of its sources, so
+    /// what it read cannot show a recording complete.
+    fn degraded(&self) -> bool {
+        self.degraded.load(Ordering::Relaxed)
     }
 
-    /// What is currently visible of each of `runs`' history; a Run with no
-    /// visible row has an empty history.
+    /// Each of `runs` Bifrost shows a revision of, as recorded; a Run with
+    /// no visible revision is absent.
+    ///
+    /// No Run is reported complete by a reader one of whose queries ran
+    /// without one of its sources.
+    ///
+    /// # Errors
+    /// Returns the query error when the read fails and an internal error
+    /// when a row is malformed.
+    pub(super) async fn recorded(&self, runs: &[Uuid]) -> Result<Vec<RecordedRun>, WyrdError> {
+        if runs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batches = self.rows(Self::recorded_sql(runs)).await?;
+        let mut recorded = Vec::with_capacity(runs.len());
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let mut run = recorded_run(batch, row)?;
+                run.complete &= !self.degraded();
+                recorded.push(run);
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// One page of the Runs `selection` selects, in its order: each Run's
+    /// id and sorted value.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a
+    /// complete-only selection ran without one of its sources, the query
+    /// error when the read fails, and an internal error when a row is
+    /// malformed.
+    pub(super) async fn select(
+        &self,
+        selection: &Selection<'_>,
+    ) -> Result<Vec<(Uuid, Option<f64>)>, WyrdError> {
+        let batches = self.rows(Self::select_sql(selection)).await?;
+        if selection.complete_only && self.degraded() {
+            return Err(BifrostError::QueryVisibilityUnavailable.into());
+        }
+        let mut selected = Vec::new();
+        for batch in &batches {
+            let values = column(batch, "sort_value")?
+                .as_primitive_opt::<Float64Type>()
+                .ok_or_else(|| internal("sort_value is not a float"))?;
+            for row in 0..batch.num_rows() {
+                let value = (!values.is_null(row)).then(|| values.value(row));
+                selected.push((run(batch, row)?, value));
+            }
+        }
+        Ok(selected)
+    }
+
+    /// What is currently visible of each of `runs`' parameters and latest
+    /// metrics; a Run with no visible row has an empty history.
     ///
     /// # Errors
     /// Returns the query error when a read fails and an internal error when
@@ -469,40 +690,17 @@ impl HistoryReader {
         if runs.is_empty() {
             return Ok(histories);
         }
-        let list = Self::run_list(runs);
+        let scope = Scope::Runs(runs);
         // One query context runs one query at a time, so the reads are
         // sequential.
-        let (revisions, parameters, counts, latest, associations) = (
-            self.rows(format!(
-                "SELECT {RUN_ID}, max({RUN_SEQUENCE}) AS {RUN_SEQUENCE} \
-                 FROM bifrost.experiments.runs WHERE {RUN_ID} IN ({list}) GROUP BY {RUN_ID}"
+        let parameters = self
+            .rows(format!(
+                "SELECT {RUN_ID}, name, value FROM bifrost.experiments.parameters AS history \
+                 WHERE {}",
+                scope.on("history")
             ))
-            .await?,
-            self.rows(format!(
-                "SELECT {RUN_ID}, name, value FROM bifrost.experiments.parameters \
-                 WHERE {RUN_ID} IN ({list})"
-            ))
-            .await?,
-            self.rows(format!(
-                "SELECT {RUN_ID}, count(*) AS {RUN_SEQUENCE} FROM bifrost.experiments.metrics \
-                 WHERE {RUN_ID} IN ({list}) GROUP BY {RUN_ID}"
-            ))
-            .await?,
-            self.rows(Self::latest_sql(&list)).await?,
-            self.rows(format!(
-                "SELECT {RUN_ID}, card_uid, card_kind, role, context, logical_path, \
-                        {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
-                 FROM bifrost.experiments.associations WHERE {RUN_ID} IN ({list})"
-            ))
-            .await?,
-        );
-        for batch in &revisions {
-            for row in 0..batch.num_rows() {
-                if let Some(history) = histories.get_mut(&run(batch, row)?) {
-                    history.revision = Some(int(batch, RUN_SEQUENCE, row)?);
-                }
-            }
-        }
+            .await?;
+        let latest = self.rows(Self::latest_sql(scope)).await?;
         for batch in &parameters {
             for row in 0..batch.num_rows() {
                 let value = variant_cell_to_json(column(batch, "value")?.as_ref(), row)
@@ -515,37 +713,10 @@ impl HistoryReader {
                 }
             }
         }
-        for batch in &counts {
-            for row in 0..batch.num_rows() {
-                if let Some(history) = histories.get_mut(&run(batch, row)?) {
-                    history.metric_rows = int(batch, RUN_SEQUENCE, row)?;
-                }
-            }
-        }
         for batch in &latest {
             for row in 0..batch.num_rows() {
                 if let Some(history) = histories.get_mut(&run(batch, row)?) {
                     history.latest.push(metric(batch, row)?);
-                }
-            }
-        }
-        for batch in &associations {
-            for row in 0..batch.num_rows() {
-                let recorded = RecordedAssociation {
-                    row: AssociationRow {
-                        card_uid: required(batch, "card_uid", row)?,
-                        card_kind: required(batch, "card_kind", row)?,
-                        role: CardRole::parse(&required(batch, "role", row)?)
-                            .ok_or_else(|| internal("an association has an unknown role"))?,
-                        context: text(batch, "context", row)?,
-                        path: text(batch, "logical_path", row)?,
-                    },
-                    recorded_at: instant(batch, WYRD_INGESTED_AT, row)?,
-                    sequence: int(batch, RUN_SEQUENCE, row)?,
-                    ordinal: int(batch, RECORD_ORDINAL, row)?,
-                };
-                if let Some(history) = histories.get_mut(&run(batch, row)?) {
-                    history.associations.push(recorded);
                 }
             }
         }
@@ -557,30 +728,324 @@ impl HistoryReader {
                     &right.data_uid,
                 ))
             });
-            history
-                .associations
-                .sort_by_key(|association| (association.sequence, association.ordinal));
         }
         Ok(histories)
     }
 
-    /// The query for the latest observation of every metric series of the
-    /// Runs in the SQL list `list`.
+    /// Every Card association `run` recorded, in recording order.
+    ///
+    /// # Errors
+    /// Returns the query error when the read fails and an internal error
+    /// when a row is malformed.
+    pub(super) async fn associations(
+        &self,
+        run: Uuid,
+    ) -> Result<Vec<RecordedAssociation>, WyrdError> {
+        let batches = self
+            .rows(format!(
+                "SELECT card_uid, card_kind, role, context, logical_path, {RUN_SEQUENCE}, \
+                        {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
+                 FROM bifrost.experiments.associations AS history WHERE {}",
+                Scope::Runs(&[run]).on("history")
+            ))
+            .await?;
+        let mut associations = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                associations.push(RecordedAssociation {
+                    row: AssociationRow {
+                        card_uid: required(batch, "card_uid", row)?,
+                        card_kind: required(batch, "card_kind", row)?,
+                        role: CardRole::parse(&required(batch, "role", row)?)
+                            .ok_or_else(|| internal("an association has an unknown role"))?,
+                        context: text(batch, "context", row)?,
+                        path: text(batch, "logical_path", row)?,
+                    },
+                    recorded_at: instant(batch, WYRD_INGESTED_AT, row)?,
+                    sequence: int(batch, RUN_SEQUENCE, row)?,
+                    ordinal: int(batch, RECORD_ORDINAL, row)?,
+                });
+            }
+        }
+        associations.sort_by_key(|association| (association.sequence, association.ordinal));
+        Ok(associations)
+    }
+
+    /// The `latest` projection: the highest-sequence revision of each Run
+    /// in `scope`, which is the Run as recorded.
+    fn latest_cte(scope: Scope<'_>) -> String {
+        format!(
+            "latest AS (SELECT * FROM (SELECT revision.*, row_number() OVER (\
+                 PARTITION BY revision.{RUN_ID} ORDER BY revision.{RUN_SEQUENCE} DESC) \
+                 AS revision_position \
+               FROM bifrost.experiments.runs AS revision WHERE {}) AS revisions \
+             WHERE revision_position = 1)",
+            scope.on("revision")
+        )
+    }
+
+    /// The `complete` projection over `latest`: the Runs in `scope` whose
+    /// whole recording is visible.
+    ///
+    /// A Run is complete only when its latest revision is terminal and the
+    /// distinct parameter names, metric rows and association rows visible
+    /// for that exact Experiment and Run through its closed sequence equal
+    /// the three totals the revision expects. A missing total, a missing
+    /// row, or a row recorded after the closed sequence leaves it pending.
+    fn complete_cte(scope: Scope<'_>) -> String {
+        let counted = |name: &str, table: &str, count: &str| {
+            format!(
+                "{name} AS (SELECT history.{RUN_ID}, {count} AS seen \
+                   FROM bifrost.experiments.{table} AS history \
+                   JOIN latest ON latest.{RUN_ID} = history.{RUN_ID} \
+                    AND latest.{EXPERIMENT_CARD_UID} = history.{EXPERIMENT_CARD_UID} \
+                  WHERE {} AND history.{RUN_SEQUENCE} <= latest.closed_sequence \
+                  GROUP BY history.{RUN_ID})",
+                scope.on("history")
+            )
+        };
+        format!(
+            "{}, {}, {}, complete AS (SELECT latest.{RUN_ID} FROM latest \
+               LEFT JOIN parameter_counts ON parameter_counts.{RUN_ID} = latest.{RUN_ID} \
+               LEFT JOIN metric_counts ON metric_counts.{RUN_ID} = latest.{RUN_ID} \
+               LEFT JOIN association_counts ON association_counts.{RUN_ID} = latest.{RUN_ID} \
+              WHERE latest.status <> 'running' \
+                AND coalesce(parameter_counts.seen, 0) = latest.expected_parameter_count \
+                AND coalesce(metric_counts.seen, 0) = latest.expected_metric_rows \
+                AND coalesce(association_counts.seen, 0) = latest.expected_association_rows)",
+            counted(
+                "parameter_counts",
+                ParametersTable::NAME,
+                "count(DISTINCT history.name)"
+            ),
+            counted("metric_counts", MetricsTable::NAME, "count(*)"),
+            counted("association_counts", AssociationsTable::NAME, "count(*)"),
+        )
+    }
+
+    /// The `series` projection: the latest observation of every metric
+    /// series of the Runs in `scope`.
     ///
     /// A series is one metric name in one exact Model and Data context. Its
     /// latest observation has the largest step, then the latest observation
     /// time, then the last recorded position.
-    fn latest_sql(list: &str) -> String {
+    fn series_cte(scope: Scope<'_>) -> String {
         format!(
-            "SELECT {} FROM (SELECT {}, row_number() OVER (\
+            "series AS (SELECT {} FROM (SELECT {}, row_number() OVER (\
                  PARTITION BY {RUN_ID}, name, model_card_uid, data_card_uid \
                  ORDER BY step DESC, observed_at DESC, {RUN_SEQUENCE} DESC, \
                           {RECORD_ORDINAL} DESC) AS series_position \
-               FROM bifrost.experiments.metrics WHERE {RUN_ID} IN ({list})) AS ranked \
-             WHERE series_position = 1",
+               FROM bifrost.experiments.metrics AS observation WHERE {}) AS ranked \
+             WHERE series_position = 1)",
             Self::METRIC_COLUMNS,
             Self::METRIC_COLUMNS,
+            scope.on("observation")
         )
+    }
+
+    /// The query for the latest observation of every metric series of the
+    /// Runs in `scope`.
+    fn latest_sql(scope: Scope<'_>) -> String {
+        format!(
+            "WITH {} SELECT {} FROM series",
+            Self::series_cte(scope),
+            Self::METRIC_COLUMNS
+        )
+    }
+
+    /// The query for each of `runs` as recorded: its latest revision and
+    /// whether its recording is complete.
+    fn recorded_sql(runs: &[Uuid]) -> String {
+        let scope = Scope::Runs(runs);
+        format!(
+            "WITH {}, {} SELECT latest.{RUN_ID}, latest.{EXPERIMENT_CARD_UID}, run_name, \
+                    parent_run_id, status, started_at, ended_at, closed_sequence, \
+                    expected_parameter_count, expected_metric_rows, \
+                    expected_association_rows, description, labels, source_repository_uid, \
+                    source_commit, source_uri, source_dirty, hardware_enabled, \
+                    hardware_limitations, complete.{RUN_ID} IS NOT NULL AS recording_complete \
+               FROM latest LEFT JOIN complete ON complete.{RUN_ID} = latest.{RUN_ID}",
+            Self::latest_cte(scope),
+            Self::complete_cte(scope),
+        )
+    }
+
+    /// The query for one page of the Runs `selection` selects: each Run's
+    /// id and sorted value, in the search order.
+    ///
+    /// Every filter, the complete-only exclusion and the continuation apply
+    /// before the order and the limit, so the limit bounds the page and
+    /// never the history searched. A Run without the sorted value follows
+    /// every Run that has one in either direction, and the Run id breaks
+    /// every tie. A time is ordered as its microseconds, which a float holds
+    /// exactly until the year 2255.
+    fn select_sql(selection: &Selection<'_>) -> String {
+        let text = ObservationWindow::text;
+        let scope = selection
+            .experiment_uid
+            .map_or(Scope::Tenant, Scope::Experiment);
+        let mut projections = vec![Self::latest_cte(scope)];
+        if selection.complete_only {
+            projections.push(Self::complete_cte(scope));
+        }
+        if !selection.metrics.is_empty() || matches!(selection.order_by, OrderBy::Metric(_)) {
+            projections.push(Self::series_cte(scope));
+        }
+        let micros = |column: &str| format!("CAST(CAST(latest.{column} AS BIGINT) AS DOUBLE)");
+        let (sorted, join) = match selection.order_by {
+            OrderBy::Started => (micros("started_at"), ""),
+            OrderBy::Ended => (micros("ended_at"), ""),
+            OrderBy::Metric(series) => {
+                projections.push(format!(
+                    "sorted AS (SELECT {RUN_ID}, value FROM (SELECT {RUN_ID}, value, \
+                         row_number() OVER (PARTITION BY {RUN_ID} \
+                           ORDER BY model_card_uid NULLS FIRST, data_card_uid NULLS FIRST) \
+                           AS context_position \
+                       FROM series WHERE {}) AS contexts WHERE context_position = 1)",
+                    series.filter()
+                ));
+                (
+                    "sorted.value".to_owned(),
+                    " LEFT JOIN sorted ON sorted.run_id = latest.run_id",
+                )
+            }
+        };
+
+        let mut filters = vec!["true".to_owned()];
+        if !selection.statuses.is_empty() {
+            let statuses: Vec<String> = selection
+                .statuses
+                .iter()
+                .map(|status| text(status.as_str()))
+                .collect();
+            filters.push(format!("latest.status IN ({})", statuses.join(", ")));
+        }
+        if let Some(parent) = selection.parent {
+            filters.push(format!(
+                "latest.parent_run_id = {}",
+                text(&parent.to_string())
+            ));
+        }
+        for (key, value) in selection.labels {
+            filters.push(format!(
+                "latest.labels ->> {} = {}",
+                text(key.as_str()),
+                text(value.as_str())
+            ));
+        }
+        if let Some((repository, commit)) = selection.source {
+            filters.push(format!(
+                "latest.source_repository_uid = {}",
+                text(repository)
+            ));
+            if let Some(commit) = commit {
+                filters.push(format!("latest.source_commit = {}", text(commit)));
+            }
+        }
+        let recorded = |table: &str, filter: String| {
+            format!(
+                "latest.{RUN_ID} IN (SELECT history.{RUN_ID} \
+                   FROM bifrost.experiments.{table} AS history WHERE {} AND {filter})",
+                scope.on("history")
+            )
+        };
+        for (name, value) in selection.parameters {
+            filters.push(recorded(
+                ParametersTable::NAME,
+                format!(
+                    "history.name = {} AND {}",
+                    text(name),
+                    Self::parameter_is("history.value", value)
+                ),
+            ));
+        }
+        for association in &selection.associations {
+            let mut filter = format!("history.card_uid = {}", text(association.card_uid));
+            if let Some(role) = association.role {
+                filter = format!("{filter} AND history.role = {}", text(role.as_str()));
+            }
+            if let Some(context) = association.context {
+                filter = format!("{filter} AND history.context = {}", text(context));
+            }
+            filters.push(recorded(AssociationsTable::NAME, filter));
+        }
+        for predicate in &selection.metrics {
+            let op = match predicate.op {
+                Comparison::Eq => "=",
+                Comparison::Ne => "<>",
+                Comparison::Lt => "<",
+                Comparison::Le => "<=",
+                Comparison::Gt => ">",
+                Comparison::Ge => ">=",
+            };
+            filters.push(format!(
+                "latest.{RUN_ID} IN (SELECT {RUN_ID} FROM series WHERE {} AND value {op} {:?})",
+                predicate.series.filter(),
+                predicate.value
+            ));
+        }
+        if selection.complete_only {
+            filters.push(format!(
+                "latest.{RUN_ID} IN (SELECT {RUN_ID} FROM complete)"
+            ));
+        }
+
+        let (direction, beyond) = match selection.direction {
+            SortDirection::Asc => ("ASC", ">"),
+            SortDirection::Desc => ("DESC", "<"),
+        };
+        let continued = match selection.after {
+            None => "true".to_owned(),
+            Some((None, run)) => {
+                format!(
+                    "sort_value IS NULL AND {RUN_ID} > {}",
+                    text(&run.to_string())
+                )
+            }
+            Some((Some(value), run)) => format!(
+                "(sort_value {beyond} {value:?} OR (sort_value = {value:?} AND {RUN_ID} > {}) \
+                  OR sort_value IS NULL)",
+                text(&run.to_string())
+            ),
+        };
+        format!(
+            "WITH {} SELECT {RUN_ID}, sort_value FROM (\
+                 SELECT latest.{RUN_ID} AS {RUN_ID}, {sorted} AS sort_value \
+                   FROM latest{join} WHERE {}) AS matched \
+              WHERE {continued} \
+              ORDER BY sort_value IS NULL, sort_value {direction}, {RUN_ID} LIMIT {}",
+            projections.join(", "),
+            filters.join(" AND "),
+            selection.limit
+        )
+    }
+
+    /// The predicate that the parameter column `column` holds exactly
+    /// `value`: the same type and the same value.
+    ///
+    /// A number is compared as a number, converted so that a value of
+    /// another type under the same name is no match instead of an error. A
+    /// structured value is compared in Bifrost's one rendering of both
+    /// sides, so key order and number spelling never decide a match.
+    fn parameter_is(column: &str, value: &ParameterValue) -> String {
+        let text = ObservationWindow::text;
+        let held = format!("{column} ->> 'value'");
+        let (kind, same) = match value {
+            ParameterValue::Int(value) => ("int", format!("TRY_CAST({held} AS BIGINT) = {value}")),
+            ParameterValue::Float(value) => {
+                ("float", format!("TRY_CAST({held} AS DOUBLE) = {value:?}"))
+            }
+            ParameterValue::Str(value) => ("str", format!("{held} = {}", text(value))),
+            ParameterValue::Bool(value) => ("bool", format!("{held} = '{value}'")),
+            ParameterValue::Json(value) => (
+                "json",
+                format!(
+                    "to_json({column} -> 'value') = to_json(parse_json({}))",
+                    text(&value.to_string())
+                ),
+            ),
+        };
+        format!("{column} ->> 'type' = '{kind}' AND {same}")
     }
 
     /// The query for up to `limit` observations of `run`'s metric `name`
@@ -687,16 +1152,54 @@ fn required(batch: &RecordBatch, name: &str, row: usize) -> Result<String, WyrdE
     text(batch, name, row)?.ok_or_else(|| internal(format!("{name} is null")))
 }
 
+/// Integer cell `row` of column `name`, `None` when null.
+///
+/// # Errors
+/// Returns an internal error when the column is not 64-bit integers.
+fn optional_int(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<i64>, WyrdError> {
+    let values = column(batch, name)?
+        .as_primitive_opt::<Int64Type>()
+        .ok_or_else(|| internal(format!("{name} is not an integer")))?;
+    Ok((!values.is_null(row)).then(|| values.value(row)))
+}
+
 /// Integer cell `row` of column `name`.
 ///
 /// # Errors
 /// Returns an internal error when the cell is null or not a 64-bit integer.
 fn int(batch: &RecordBatch, name: &str, row: usize) -> Result<i64, WyrdError> {
-    column(batch, name)?
-        .as_primitive_opt::<Int64Type>()
-        .filter(|values| !values.is_null(row))
-        .map(|values| values.value(row))
-        .ok_or_else(|| internal(format!("{name} is not an integer")))
+    optional_int(batch, name, row)?.ok_or_else(|| internal(format!("{name} is null")))
+}
+
+/// Boolean cell `row` of column `name`, `None` when null.
+///
+/// # Errors
+/// Returns an internal error when the column is not boolean.
+fn flag(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<bool>, WyrdError> {
+    let values = column(batch, name)?
+        .as_boolean_opt()
+        .ok_or_else(|| internal(format!("{name} is not a boolean")))?;
+    Ok((!values.is_null(row)).then(|| values.value(row)))
+}
+
+/// Timestamp cell `row` of column `name`, `None` when null.
+///
+/// # Errors
+/// Returns an internal error when the column is not microsecond timestamps.
+fn optional_instant(
+    batch: &RecordBatch,
+    name: &str,
+    row: usize,
+) -> Result<Option<DateTime<Utc>>, WyrdError> {
+    let values = column(batch, name)?
+        .as_primitive_opt::<TimestampMicrosecondType>()
+        .ok_or_else(|| internal(format!("{name} is not a timestamp")))?;
+    if values.is_null(row) {
+        return Ok(None);
+    }
+    DateTime::from_timestamp_micros(values.value(row))
+        .map(Some)
+        .ok_or_else(|| internal(format!("{name} is out of range")))
 }
 
 /// Timestamp cell `row` of column `name`.
@@ -705,11 +1208,80 @@ fn int(batch: &RecordBatch, name: &str, row: usize) -> Result<i64, WyrdError> {
 /// Returns an internal error when the cell is null or not a microsecond
 /// timestamp.
 fn instant(batch: &RecordBatch, name: &str, row: usize) -> Result<DateTime<Utc>, WyrdError> {
-    column(batch, name)?
-        .as_primitive_opt::<TimestampMicrosecondType>()
-        .filter(|values| !values.is_null(row))
-        .and_then(|values| DateTime::from_timestamp_micros(values.value(row)))
-        .ok_or_else(|| internal(format!("{name} is not a timestamp")))
+    optional_instant(batch, name, row)?.ok_or_else(|| internal(format!("{name} is null")))
+}
+
+/// The recorded Run of row `row` of a [`HistoryReader::recorded_sql`] batch.
+///
+/// A revision carries its completion only when the closed sequence and all
+/// three expected totals are present.
+///
+/// # Errors
+/// Returns an internal error when a cell is malformed.
+fn recorded_run(batch: &RecordBatch, row: usize) -> Result<RecordedRun, WyrdError> {
+    let total = |name: &str| optional_int(batch, name, row);
+    let completion = match (
+        total("closed_sequence")?,
+        total("expected_parameter_count")?,
+        total("expected_metric_rows")?,
+        total("expected_association_rows")?,
+    ) {
+        (Some(closed_sequence), Some(parameters), Some(metric_rows), Some(association_rows)) => {
+            Some(Completion {
+                closed_sequence,
+                parameters,
+                metric_rows,
+                association_rows,
+            })
+        }
+        _ => None,
+    };
+    let labels = variant_cell_to_json(column(batch, "labels")?.as_ref(), row)
+        .map_err(|error| internal(format!("{error:?}")))?;
+    let limitations = column(batch, "hardware_limitations")?
+        .as_list_opt::<i32>()
+        .ok_or_else(|| internal("hardware limitations are not a list"))?;
+    let mut hardware_limitations = Vec::new();
+    if !limitations.is_null(row) {
+        let items = limitations.value(row);
+        let items = items
+            .as_struct_opt()
+            .ok_or_else(|| internal("a hardware limitation is not a struct"))?;
+        let items = RecordBatch::from(items);
+        for item in 0..items.num_rows() {
+            hardware_limitations.push(HardwareLimitation {
+                producer_id: text(&items, "producer_id", item)?,
+                measurement: required(&items, "measurement", item)?,
+                reason: required(&items, "reason", item)?,
+                observed_at: instant(&items, "observed_at", item)?,
+            });
+        }
+    }
+    Ok(RecordedRun {
+        run_id: run(batch, row)?,
+        experiment_uid: required(batch, EXPERIMENT_CARD_UID, row)?,
+        revision: Revision {
+            run_name: text(batch, "run_name", row)?,
+            parent_run_id: text(batch, "parent_run_id", row)?
+                .map(|parent| Uuid::parse_str(&parent).map_err(internal))
+                .transpose()?,
+            status: RunStatus::parse(&required(batch, "status", row)?)
+                .ok_or_else(|| internal("a revision has an unknown status"))?,
+            started_at: instant(batch, "started_at", row)?,
+            ended_at: optional_instant(batch, "ended_at", row)?,
+            completion,
+            description: text(batch, "description", row)?,
+            labels: serde_json::from_value(labels).map_err(internal)?,
+            source_repository_uid: text(batch, "source_repository_uid", row)?,
+            source_commit: text(batch, "source_commit", row)?,
+            source_uri: text(batch, "source_uri", row)?,
+            source_dirty: flag(batch, "source_dirty", row)?,
+            hardware_enabled: flag(batch, "hardware_enabled", row)?
+                .ok_or_else(|| internal("hardware_enabled is null"))?,
+            hardware_limitations,
+        },
+        complete: flag(batch, "recording_complete", row)?.unwrap_or(false),
+    })
 }
 
 /// The Run row `row` of `batch` belongs to.
@@ -768,85 +1340,497 @@ mod tests {
     /// was observed, and its exact Model context.
     type Sample<'a> = (&'a str, f64, i64, i64, Option<&'a str>);
 
-    /// The rows operation `sequence` of Run `run` records for `samples`, as
-    /// the writer stages them, with the ingest time the catalog adds.
-    fn recorded(run: Uuid, sequence: i64, samples: &[Sample<'_>]) -> RecordBatch {
-        let metrics: Vec<Metric> = samples
-            .iter()
-            .map(|(name, value, step, ..)| {
-                Metric::new(*name, *value)
-                    .and_then(|metric| metric.with_step(*step))
-                    .expect("a valid metric")
-            })
-            .collect();
-        let rows: Vec<MetricRow<'_>> = metrics
-            .iter()
-            .zip(samples)
-            .map(|(metric, (.., observed, model))| MetricRow {
-                metric,
-                observed_at: at(*observed),
-                model_uid: model.map(str::to_owned),
-                data_uid: None,
-            })
-            .collect();
-        let staged = Operation {
-            run_id: run,
-            experiment_uid: "experiment-uid",
-            sequence,
-        }
-        .metrics(&rows)
-        .expect("the rows build");
-        let mut fields: Vec<Field> = staged
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.as_ref().clone())
-            .collect();
-        let mut columns = staged.columns().to_vec();
-        let ingested = instants(std::iter::repeat_n(Some(at(sequence)), staged.num_rows()));
-        fields.push(Field::new(
-            WYRD_INGESTED_AT,
-            ingested.data_type().clone(),
-            false,
-        ));
-        columns.push(ingested);
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("a metrics batch")
+    /// The Experiment every fixture Run belongs to.
+    const EXPERIMENT: &str = "experiment-uid";
+
+    /// The four tracking tables as Bifrost holds them: every row is staged by
+    /// the production writer and gains the ingest time the catalog adds, and
+    /// every read runs a production query through the production decoder.
+    struct Warehouse {
+        /// Rows by table name.
+        tables: BTreeMap<&'static str, Vec<RecordBatch>>,
     }
 
-    /// The observations `sql` selects from `bifrost.experiments.metrics`
-    /// holding `batches`, in the order the query returned them.
-    ///
-    /// # Panics
-    /// Panics when the SQL does not plan or run, or a row does not decode.
-    async fn read(sql: &str, batches: Vec<RecordBatch>) -> Vec<RecordedMetric> {
-        let schema = batches[0].schema();
-        let experiments = Arc::new(MemorySchemaProvider::new());
-        experiments
-            .register_table(
-                MetricsTable::NAME.to_owned(),
-                Arc::new(MemTable::try_new(schema, vec![batches]).expect("a table")),
-            )
-            .expect("the table registers");
-        let catalog = Arc::new(MemoryCatalogProvider::new());
-        catalog
-            .register_schema(MetricsTable::NAMESPACE, experiments)
-            .expect("the schema registers");
-        let context = SessionContext::new();
-        context.register_catalog("bifrost", catalog);
-        let answered = context
-            .sql(sql)
-            .await
-            .expect("the projection plans")
-            .collect()
-            .await
-            .expect("the projection runs");
-        let mut observations = Vec::new();
-        for batch in &answered {
-            for row in 0..batch.num_rows() {
-                observations.push(metric(batch, row).expect("an observation decodes"));
+    impl Warehouse {
+        /// The four tables, empty.
+        fn new() -> Self {
+            let empty = Operation {
+                run_id: Uuid::nil(),
+                experiment_uid: EXPERIMENT,
+                sequence: 0,
+            };
+            let mut warehouse = Self {
+                tables: BTreeMap::new(),
+            };
+            let none = |_: &str| Ok(None);
+            warehouse.hold(
+                RunsTable::NAME,
+                0,
+                empty.batch::<RunsTable>(0, none).expect("rows"),
+            );
+            warehouse.hold(
+                ParametersTable::NAME,
+                0,
+                empty.batch::<ParametersTable>(0, none).expect("rows"),
+            );
+            warehouse.hold(
+                MetricsTable::NAME,
+                0,
+                empty.batch::<MetricsTable>(0, none).expect("rows"),
+            );
+            warehouse.hold(
+                AssociationsTable::NAME,
+                0,
+                empty.batch::<AssociationsTable>(0, none).expect("rows"),
+            );
+            warehouse
+        }
+
+        /// Hold `staged` in `table`, ingested at second `second`.
+        fn hold(&mut self, table: &'static str, second: i64, staged: RecordBatch) {
+            let mut fields: Vec<Field> = staged
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect();
+            let mut columns = staged.columns().to_vec();
+            let ingested = instants(std::iter::repeat_n(Some(at(second)), staged.num_rows()));
+            fields.push(Field::new(
+                WYRD_INGESTED_AT,
+                ingested.data_type().clone(),
+                false,
+            ));
+            columns.push(ingested);
+            let batch =
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("a held batch");
+            self.tables.entry(table).or_default().push(batch);
+        }
+
+        /// Operation `sequence` of Run `run`.
+        fn operation(run: Uuid, sequence: i64) -> Operation<'static> {
+            Operation {
+                run_id: run,
+                experiment_uid: EXPERIMENT,
+                sequence,
             }
         }
-        observations
+
+        /// Record `revision` as operation `sequence` of `run`.
+        fn revise(&mut self, run: Uuid, sequence: i64, revision: &Revision) {
+            let staged = Self::operation(run, sequence)
+                .revision(revision)
+                .expect("the revision builds");
+            self.hold(RunsTable::NAME, sequence, staged);
+        }
+
+        /// Record operation `sequence` of `run` fixing `parameters`.
+        fn fix(&mut self, run: Uuid, sequence: i64, parameters: &[(&str, ParameterValue)]) {
+            let parameters: Vec<Parameter> = parameters
+                .iter()
+                .map(|(name, value)| Parameter::new(*name, value.clone()).expect("a parameter"))
+                .collect();
+            let borrowed: Vec<&Parameter> = parameters.iter().collect();
+            let staged = Self::operation(run, sequence)
+                .parameters(&borrowed)
+                .expect("the rows build");
+            self.hold(ParametersTable::NAME, sequence, staged);
+        }
+
+        /// Record operation `sequence` of `run` observing `samples`.
+        fn observe(&mut self, run: Uuid, sequence: i64, samples: &[Sample<'_>]) {
+            let metrics: Vec<Metric> = samples
+                .iter()
+                .map(|(name, value, step, ..)| {
+                    Metric::new(*name, *value)
+                        .and_then(|metric| metric.with_step(*step))
+                        .expect("a valid metric")
+                })
+                .collect();
+            let rows: Vec<MetricRow<'_>> = metrics
+                .iter()
+                .zip(samples)
+                .map(|(metric, (.., observed, model))| MetricRow {
+                    metric,
+                    observed_at: at(*observed),
+                    model_uid: model.map(str::to_owned),
+                    data_uid: None,
+                })
+                .collect();
+            let staged = Self::operation(run, sequence)
+                .metrics(&rows)
+                .expect("the rows build");
+            self.hold(MetricsTable::NAME, sequence, staged);
+        }
+
+        /// Record operation `sequence` of `run` associating each
+        /// `(card, role, path)`.
+        fn associate(
+            &mut self,
+            run: Uuid,
+            sequence: i64,
+            cards: &[(&str, CardRole, Option<&str>)],
+        ) {
+            let rows: Vec<AssociationRow> = cards
+                .iter()
+                .map(|(card, role, path)| AssociationRow {
+                    card_uid: (*card).to_owned(),
+                    card_kind: "Model".to_owned(),
+                    role: *role,
+                    context: None,
+                    path: path.map(str::to_owned),
+                })
+                .collect();
+            let staged = Self::operation(run, sequence)
+                .associations(&rows)
+                .expect("the rows build");
+            self.hold(AssociationsTable::NAME, sequence, staged);
+        }
+
+        /// What `sql` answers over the held tables.
+        ///
+        /// # Panics
+        /// Panics when the SQL does not plan or run.
+        async fn answer(&self, sql: &str) -> Vec<RecordBatch> {
+            let experiments = Arc::new(MemorySchemaProvider::new());
+            for (name, batches) in &self.tables {
+                let table =
+                    MemTable::try_new(batches[0].schema(), vec![batches.clone()]).expect("a table");
+                experiments
+                    .register_table((*name).to_owned(), Arc::new(table))
+                    .expect("the table registers");
+            }
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            catalog
+                .register_schema(MetricsTable::NAMESPACE, experiments)
+                .expect("the schema registers");
+            let context = SessionContext::new();
+            context.register_catalog("bifrost", catalog);
+            context
+                .sql(sql)
+                .await
+                .expect("the query plans")
+                .collect()
+                .await
+                .expect("the query runs")
+        }
+
+        /// The observations `sql` selects, in the order the query returned
+        /// them.
+        async fn observations(&self, sql: &str) -> Vec<RecordedMetric> {
+            let mut observations = Vec::new();
+            for batch in &self.answer(sql).await {
+                for row in 0..batch.num_rows() {
+                    observations.push(metric(batch, row).expect("an observation decodes"));
+                }
+            }
+            observations
+        }
+
+        /// `run` as recorded, `None` when no revision of it is held.
+        async fn recorded(&self, run: Uuid) -> Option<RecordedRun> {
+            let answered = self.answer(&HistoryReader::recorded_sql(&[run])).await;
+            let batch = answered.iter().find(|batch| batch.num_rows() > 0)?;
+            Some(recorded_run(batch, 0).expect("a Run decodes"))
+        }
+
+        /// The Runs a search of the fixture Experiment selects, in order;
+        /// only complete ones when `complete_only`.
+        async fn selected(&self, complete_only: bool) -> Vec<Uuid> {
+            self.fixing(complete_only, &BTreeMap::new()).await
+        }
+
+        /// The Runs [`Self::selected`] selects that fixed `parameters`.
+        async fn fixing(
+            &self,
+            complete_only: bool,
+            parameters: &BTreeMap<String, ParameterValue>,
+        ) -> Vec<Uuid> {
+            let labels = Labels::new();
+            let selection = Selection {
+                experiment_uid: Some(EXPERIMENT),
+                statuses: &[],
+                parent: None,
+                labels: &labels,
+                source: None,
+                parameters,
+                associations: Vec::new(),
+                metrics: Vec::new(),
+                complete_only,
+                order_by: OrderBy::Started,
+                direction: SortDirection::Asc,
+                after: None,
+                limit: 10,
+            };
+            let mut selected = Vec::new();
+            for batch in &self.answer(&HistoryReader::select_sql(&selection)).await {
+                for row in 0..batch.num_rows() {
+                    selected.push(run(batch, row).expect("a Run id decodes"));
+                }
+            }
+            selected
+        }
+    }
+
+    /// A Run started at second `started`: running, or finished with what
+    /// `completion` says its history holds.
+    fn revision(started: i64, completion: Option<Completion>) -> Revision {
+        Revision {
+            run_name: Some("trial".to_owned()),
+            parent_run_id: None,
+            status: if completion.is_some() {
+                RunStatus::Finished
+            } else {
+                RunStatus::Running
+            },
+            started_at: at(started),
+            ended_at: completion.map(|_| at(started + 60)),
+            completion,
+            description: None,
+            labels: Labels::new(),
+            source_repository_uid: None,
+            source_commit: None,
+            source_uri: None,
+            source_dirty: None,
+            hardware_enabled: false,
+            hardware_limitations: Vec::new(),
+        }
+    }
+
+    /// A running revision expects nothing: its three totals are null, it
+    /// decodes without a completion, it is pending, and a complete-only
+    /// search leaves it out.
+    ///
+    /// # Panics
+    /// Panics when a running Run carries a total or reads as complete.
+    #[tokio::test]
+    async fn a_running_revision_carries_no_totals_and_is_pending() {
+        let run = Uuid::from_u128(1);
+        let mut warehouse = Warehouse::new();
+        warehouse.revise(run, 0, &revision(0, None));
+        warehouse.observe(run, 1, &[("auc", 0.5, 1, 10, None)]);
+
+        let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
+
+        assert_eq!(recorded.revision, revision(0, None));
+        assert!(!recorded.complete);
+        assert_eq!(warehouse.selected(false).await, [run]);
+        assert!(warehouse.selected(true).await.is_empty());
+    }
+
+    /// A Run that ends having recorded nothing expects zero of each record,
+    /// which is evidence, not absence: it reads back with its zero totals
+    /// and is complete as soon as its terminal revision is visible.
+    ///
+    /// # Panics
+    /// Panics when the zero totals are lost or the Run reads as pending.
+    #[tokio::test]
+    async fn a_terminal_run_that_recorded_nothing_is_complete_with_zero_totals() {
+        let run = Uuid::from_u128(1);
+        let ended = revision(
+            0,
+            Some(Completion {
+                closed_sequence: 1,
+                parameters: 0,
+                metric_rows: 0,
+                association_rows: 0,
+            }),
+        );
+        let mut warehouse = Warehouse::new();
+        warehouse.revise(run, 0, &revision(0, None));
+        warehouse.revise(run, 1, &ended);
+
+        let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
+
+        assert_eq!(recorded.revision, ended);
+        assert!(recorded.complete);
+        assert_eq!(warehouse.selected(true).await, [run]);
+    }
+
+    /// A finished Run is complete only once every row its terminal revision
+    /// expects is visible: each fixed parameter name once however often it
+    /// was restaged, every metric sample including repeated ones, and every
+    /// association including a superseded output. While one record of any
+    /// type is missing the Run is pending and a complete-only search leaves
+    /// it out; a row recorded after the closed sequence, by another Run, or
+    /// by a retry of the same parameter never stands in for it.
+    ///
+    /// # Panics
+    /// Panics when a Run with a missing record reads as complete, or one
+    /// with every record reads as pending.
+    #[tokio::test]
+    async fn a_recording_is_complete_only_when_every_expected_row_is_visible() {
+        let (run, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ended = revision(
+            0,
+            Some(Completion {
+                closed_sequence: 5,
+                parameters: 2,
+                metric_rows: 3,
+                association_rows: 2,
+            }),
+        );
+        // What is visible first: the terminal revision and all but one row
+        // of each type.
+        let mut warehouse = Warehouse::new();
+        warehouse.revise(run, 0, &revision(0, None));
+        warehouse.revise(run, 5, &ended);
+        warehouse.fix(run, 1, &[("depth", ParameterValue::Int(6))]);
+        warehouse.fix(run, 2, &[("depth", ParameterValue::Int(6))]);
+        warehouse.observe(
+            run,
+            1,
+            &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
+        );
+        warehouse.associate(run, 1, &[("model-a", CardRole::Output, Some("model/best"))]);
+        // Rows that are not the missing ones: recorded after the Run closed,
+        // or by another Run.
+        warehouse.fix(run, 6, &[("late", ParameterValue::Bool(true))]);
+        warehouse.observe(run, 6, &[("auc", 1.0, 3, 30, None)]);
+        warehouse.associate(run, 6, &[("model-c", CardRole::Input, None)]);
+        warehouse.fix(other, 1, &[("rate", ParameterValue::Float(0.1))]);
+        warehouse.observe(other, 1, &[("auc", 0.1, 1, 10, None)]);
+        warehouse.associate(other, 1, &[("model-b", CardRole::Input, None)]);
+
+        // The missing rows become visible one type at a time.
+        let mut seen = Vec::new();
+        let state = async |warehouse: &Warehouse| {
+            let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
+            (recorded.complete, warehouse.selected(true).await)
+        };
+        seen.push(state(&warehouse).await);
+        warehouse.fix(run, 3, &[("rate", ParameterValue::Float(0.1))]);
+        seen.push(state(&warehouse).await);
+        warehouse.observe(run, 3, &[("loss", 0.2, 2, 21, None)]);
+        seen.push(state(&warehouse).await);
+        warehouse.associate(run, 4, &[("model-b", CardRole::Output, Some("model/best"))]);
+        seen.push(state(&warehouse).await);
+
+        assert_eq!(
+            seen,
+            [
+                (false, vec![]),
+                (false, vec![]),
+                (false, vec![]),
+                (true, vec![run]),
+            ]
+        );
+        assert_eq!(warehouse.selected(false).await, [run]);
+
+        // An end repeated with the same status restages the same terminal
+        // revision: the Run stays one complete Run with the same totals.
+        warehouse.revise(run, 5, &ended);
+        let replayed = warehouse.recorded(run).await.expect("the Run is recorded");
+        assert_eq!((replayed.revision, replayed.complete), (ended, true));
+        assert_eq!(warehouse.selected(true).await, [run]);
+    }
+
+    /// A parameter filter selects the Runs that fixed that name with the
+    /// same type and value, and every filter must hold. A Run that fixed the
+    /// name with another type, even text that is no number, is no match and
+    /// never fails the search.
+    ///
+    /// # Panics
+    /// Panics when a filter selects another Run or the search fails.
+    #[tokio::test]
+    async fn a_parameter_filter_matches_type_and_value_across_mixed_types() {
+        let values = [
+            ParameterValue::Int(6),
+            ParameterValue::Float(6.0),
+            ParameterValue::Str("six".to_owned()),
+            ParameterValue::Str("6".to_owned()),
+            ParameterValue::Bool(true),
+            ParameterValue::Json(serde_json::json!({"layers": [6, 3.0], "bias": true})),
+        ];
+        let mut warehouse = Warehouse::new();
+        for (position, value) in (1_u128..).zip(&values) {
+            let run = Uuid::from_u128(position);
+            let second = i64::try_from(position).expect("a small position");
+            warehouse.revise(run, 0, &revision(second, None));
+            warehouse.fix(
+                run,
+                1,
+                &[("depth", value.clone()), ("seed", ParameterValue::Int(1))],
+            );
+        }
+
+        for (position, value) in (1_u128..).zip(&values) {
+            let filter = BTreeMap::from([
+                ("depth".to_owned(), value.clone()),
+                ("seed".to_owned(), ParameterValue::Int(1)),
+            ]);
+            assert_eq!(
+                warehouse.fixing(false, &filter).await,
+                [Uuid::from_u128(position)],
+                "{value:?}"
+            );
+        }
+        let other = BTreeMap::from([
+            ("depth".to_owned(), ParameterValue::Int(6)),
+            ("seed".to_owned(), ParameterValue::Int(2)),
+        ]);
+        assert!(warehouse.fixing(false, &other).await.is_empty());
+    }
+
+    /// Completion evidence that is missing or impossible certifies nothing:
+    /// a terminal status with a closed sequence but without its totals, and
+    /// a total no history can equal, both stay pending however much history
+    /// is visible.
+    ///
+    /// # Panics
+    /// Panics when such a Run reads as complete.
+    #[tokio::test]
+    async fn missing_or_invalid_completion_evidence_stays_pending() {
+        let (untotalled, impossible) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut warehouse = Warehouse::new();
+        // A terminal revision whose three totals are null.
+        let staged = Warehouse::operation(untotalled, 1)
+            .revision(&revision(
+                0,
+                Some(Completion {
+                    closed_sequence: 1,
+                    parameters: 0,
+                    metric_rows: 0,
+                    association_rows: 0,
+                }),
+            ))
+            .expect("the revision builds");
+        let schema = staged.schema();
+        let columns = schema
+            .fields()
+            .iter()
+            .zip(staged.columns())
+            .map(|(field, column)| {
+                if field.name().starts_with("expected_") {
+                    new_null_array(field.data_type(), 1)
+                } else {
+                    Arc::clone(column)
+                }
+            })
+            .collect();
+        let staged = RecordBatch::try_new(schema, columns).expect("a revision without totals");
+        warehouse.hold(RunsTable::NAME, 1, staged);
+        warehouse.revise(
+            impossible,
+            1,
+            &revision(
+                1,
+                Some(Completion {
+                    closed_sequence: 1,
+                    parameters: 0,
+                    metric_rows: -1,
+                    association_rows: 0,
+                }),
+            ),
+        );
+
+        for run in [untotalled, impossible] {
+            let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
+            assert_eq!(recorded.revision.status, RunStatus::Finished);
+            assert!(!recorded.complete, "{run} certifies nothing");
+        }
+        assert!(warehouse.selected(true).await.is_empty());
+        assert_eq!(warehouse.selected(false).await, [untotalled, impossible]);
     }
 
     /// The latest observation of a series is its highest step, then its
@@ -858,39 +1842,37 @@ mod tests {
     #[tokio::test]
     async fn latest_is_the_highest_step_then_newest_per_series() {
         let (run, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let batches = vec![
-            recorded(
-                run,
-                1,
-                &[
-                    ("auc", 0.5, 1, 10, None),
-                    ("auc", 0.7, 2, 11, Some("model-a")),
-                    ("loss", 0.3, 5, 12, None),
-                ],
-            ),
-            // A later operation logs a higher step, an older step again, and
-            // the same step twice at one instant.
-            recorded(
-                run,
-                2,
-                &[
-                    ("auc", 0.9, 2, 20, None),
-                    ("auc", 0.6, 1, 21, None),
-                    ("loss", 0.2, 5, 12, None),
-                    ("loss", 0.1, 5, 12, None),
-                ],
-            ),
-            recorded(run, 3, &[("auc", 0.8, 2, 15, None)]),
-            recorded(other, 9, &[("auc", 1.0, 99, 99, None)]),
-        ];
-        let list = HistoryReader::run_list(&[run]);
+        let mut warehouse = Warehouse::new();
+        warehouse.observe(
+            run,
+            1,
+            &[
+                ("auc", 0.5, 1, 10, None),
+                ("auc", 0.7, 2, 11, Some("model-a")),
+                ("loss", 0.3, 5, 12, None),
+            ],
+        );
+        // A later operation logs a higher step, an older step again, and
+        // the same step twice at one instant.
+        warehouse.observe(
+            run,
+            2,
+            &[
+                ("auc", 0.9, 2, 20, None),
+                ("auc", 0.6, 1, 21, None),
+                ("loss", 0.2, 5, 12, None),
+                ("loss", 0.1, 5, 12, None),
+            ],
+        );
+        warehouse.observe(run, 3, &[("auc", 0.8, 2, 15, None)]);
+        warehouse.observe(other, 9, &[("auc", 1.0, 99, 99, None)]);
 
-        let mut latest: Vec<(String, Option<String>, f64)> =
-            read(&HistoryReader::latest_sql(&list), batches)
-                .await
-                .into_iter()
-                .map(|metric| (metric.name, metric.model_uid, metric.value))
-                .collect();
+        let mut latest: Vec<(String, Option<String>, f64)> = warehouse
+            .observations(&HistoryReader::latest_sql(Scope::Runs(&[run])))
+            .await
+            .into_iter()
+            .map(|metric| (metric.name, metric.model_uid, metric.value))
+            .collect();
         latest.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
 
         assert_eq!(
@@ -912,27 +1894,25 @@ mod tests {
     #[tokio::test]
     async fn history_pages_in_recording_order_within_a_context() {
         let run = Uuid::from_u128(1);
-        let batches = || {
-            vec![
-                recorded(
-                    run,
-                    2,
-                    &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
-                ),
-                recorded(
-                    run,
-                    1,
-                    &[
-                        ("auc", 0.5, 1, 10, None),
-                        ("loss", 0.3, 1, 10, None),
-                        ("auc", 0.7, 1, 10, Some("model-a")),
-                    ],
-                ),
-            ]
-        };
+        let mut warehouse = Warehouse::new();
+        warehouse.observe(
+            run,
+            2,
+            &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
+        );
+        warehouse.observe(
+            run,
+            1,
+            &[
+                ("auc", 0.5, 1, 10, None),
+                ("loss", 0.3, 1, 10, None),
+                ("auc", 0.7, 1, 10, Some("model-a")),
+            ],
+        );
         let page = async |context, after, limit| -> Vec<(i64, i64, f64)> {
             let sql = HistoryReader::metric_history_sql(run, "auc", (context, None), after, limit);
-            read(&sql, batches())
+            warehouse
+                .observations(&sql)
                 .await
                 .into_iter()
                 .map(|metric| (metric.sequence, metric.ordinal, metric.value))

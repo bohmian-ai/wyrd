@@ -1,7 +1,8 @@
-//! Experiment tracking Run registration in `wyrd.experiment_runs`.
+//! Experiment tracking write coordination in `wyrd.experiment_runs`.
 //!
 //! One row per Run is the authority for its lifecycle and for what its
-//! single writer may record next. Each statement runs on the caller's RLS
+//! single writer may record next; no recorded read, search or completeness
+//! decision consults it. Each statement runs on the caller's RLS
 //! [`TenantConn`] and never commits; the caller locks the Run, decides, and
 //! writes in one transaction. Tracking history is never stored here: the
 //! server stages it to the `bifrost.experiments` tables after the
@@ -50,13 +51,6 @@ const STARTED_SQL: &str = concat!(
     " FROM wyrd.experiment_runs WHERE start_key = $1"
 );
 
-/// Read the Runs among the given ids.
-const RUNS_SQL: &str = concat!(
-    "SELECT ",
-    columns!(),
-    " FROM wyrd.experiment_runs WHERE run_id = ANY($1)"
-);
-
 /// Read one Run, locking its row for the transaction.
 const LOCK_RUN_SQL: &str = concat!(
     "SELECT ",
@@ -79,19 +73,6 @@ const ACCEPT_SQL: &str = concat!(
       WHERE run_id = $1 AND status = 'running'
       RETURNING ",
     columns!()
-);
-
-/// List Runs newest first under the optional Experiment, status and parent
-/// filters.
-const LIST_SQL: &str = concat!(
-    "SELECT ",
-    columns!(),
-    " FROM wyrd.experiment_runs
-      WHERE ($1::text[] IS NULL OR experiment_card_uid = ANY($1))
-        AND ($2::text[] IS NULL OR status = ANY($2))
-        AND ($3::uuid IS NULL OR parent_run_id = $3)
-      ORDER BY started_at DESC, run_id
-      LIMIT $4"
 );
 
 /// One registered Run.
@@ -216,20 +197,6 @@ pub async fn experiment_run(
         .await?)
 }
 
-/// Read the tenant's Runs among `run_ids`, in no particular order.
-///
-/// # Errors
-/// Returns [`SqlError`] when Postgres rejects the read.
-pub async fn experiment_runs(
-    conn: &mut TenantConn<'_>,
-    run_ids: &[Uuid],
-) -> Result<Vec<ExperimentRunRow>, SqlError> {
-    Ok(sqlx::query_as::<_, ExperimentRunRow>(RUNS_SQL)
-        .bind(run_ids)
-        .fetch_all(&mut **conn.transaction())
-        .await?)
-}
-
 /// Accept `operation` as the next operation of the running Run `run_id`,
 /// returning the Run after it; `None` when the Run is absent or not running.
 ///
@@ -249,27 +216,5 @@ pub async fn accept_experiment_run_operation(
         .bind(operation.association_rows)
         .bind(operation.ended)
         .fetch_optional(&mut **conn.transaction())
-        .await?)
-}
-
-/// List the tenant's Runs newest first, at most `limit`, narrowed to the
-/// Experiments in `experiments`, the statuses in `statuses` and the parent
-/// `parent_run_id` when each is given.
-///
-/// # Errors
-/// Returns [`SqlError`] when Postgres rejects the read.
-pub async fn list_experiment_runs(
-    conn: &mut TenantConn<'_>,
-    experiments: Option<&[String]>,
-    statuses: Option<&[String]>,
-    parent_run_id: Option<Uuid>,
-    limit: i64,
-) -> Result<Vec<ExperimentRunRow>, SqlError> {
-    Ok(sqlx::query_as::<_, ExperimentRunRow>(LIST_SQL)
-        .bind(experiments)
-        .bind(statuses)
-        .bind(parent_run_id)
-        .bind(limit)
-        .fetch_all(&mut **conn.transaction())
         .await?)
 }

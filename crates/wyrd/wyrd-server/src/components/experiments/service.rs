@@ -1,23 +1,25 @@
 //! Experiment tracking behavior shared by HTTP and MCP.
 //!
-//! [`Tracking`] owns every Run operation for one caller. The Run's
-//! registration row decides: a start, a recording batch, or an end is
-//! accepted there first, under the row's lock, and only then staged to the
-//! `bifrost.experiments` tables and awaited. A caller that gets no
-//! acknowledgement retries with the same idempotency key, which restages
+//! [`Tracking`] owns every Run operation for one caller. PostgreSQL
+//! coordinates writes: a start, a recording batch, or an end is accepted on
+//! the Run's coordination row first, under the row's lock, and only then
+//! staged to the `bifrost.experiments` tables and awaited. A caller that gets
+//! no acknowledgement retries with the same idempotency key, which restages
 //! the same rows under the same batch identity, so Scribe keeps them once.
-//! Reads take lifecycle and metadata from the registration and history from
-//! Bifrost, and report a Run's recording complete only when the Run has
-//! ended and every row its accepted operations recorded is visible.
+//!
+//! Bifrost owns every recorded read. A search, a Run, its metric history and
+//! its outputs are what [`HistoryReader`] shows of the four tables, and a
+//! recording is complete only when Bifrost shows every row the Run's terminal
+//! revision expects. No read consults the coordination row, so a Run is
+//! absent from reads until its first revision is visible. The registry only
+//! names the exact Cards a recorded UID stands for.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
@@ -43,26 +45,19 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{get_card_by_ref, get_card_by_uid, get_latest_card_by_range};
 use wyrd_sql::queries::experiment_runs::{
     ExperimentRunOperation, ExperimentRunRow, NewExperimentRun, accept_experiment_run_operation,
-    experiment_run, experiment_runs, list_experiment_runs, register_experiment_run,
-    started_experiment_run,
+    experiment_run, register_experiment_run, started_experiment_run,
 };
 use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
-    AssociationRow, HistoryReader, MetricRow, Operation, RecordedMetric, Revision, RunHistory,
+    AssociationFilter, AssociationRow, Completion, HistoryReader, MetricRow, Operation, OrderBy,
+    RecordedMetric, RecordedRun, Revision, RunHistory, Selection, Series, SeriesPredicate,
 };
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::cards::service as cards;
 use crate::scribe_outbox::{ScribeTable, ScribeWrite};
 use crate::state::{AppState, registry_db_error};
-
-/// Most Runs one search reads before filtering.
-// ponytail: a search hydrates and filters its candidate Runs in memory, so it
-// sees only the newest SEARCH_SCAN Runs of its Experiment, status and parent
-// filter; push metric and parameter predicates into the Bifrost query when an
-// Experiment outgrows it.
-const SEARCH_SCAN: i64 = 1_000;
 
 /// A parameter a Run fixed, as its writer validates later values against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,9 +68,9 @@ struct FixedParameter {
     sequence: i64,
 }
 
-/// The current state of a Run its registration row holds: what a revision
+/// The current state of a Run its coordination row holds: what a revision
 /// is written from and what the single writer validates against. It is
-/// never a copy of recorded history.
+/// never a copy of recorded history and no read returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RunState {
     /// Content hash of the start request.
@@ -138,93 +133,47 @@ impl Run {
         }
     }
 
-    /// The Run's current state as the revision of `sequence`.
+    /// The Run's current state as one revision.
     ///
-    /// # Errors
-    /// Returns an internal error when the row cannot be built.
-    fn revision(&self, sequence: i64) -> Result<RecordBatch, WyrdError> {
+    /// The revision of an ended Run carries what its complete history holds,
+    /// from the same accepted terminal state every time it is built, so an
+    /// end repeated with the same status restages the same totals.
+    fn revision(&self) -> Revision {
         let source = self.state.source.as_ref();
-        self.operation(sequence).revision(&Revision {
-            run_name: self.state.run_name.as_deref(),
-            parent_run_id: self.row.parent_run_id,
-            status: &self.row.status,
-            started_at: self.row.started_at,
-            ended_at: self.row.ended_at,
-            closed_sequence: self.row.closed_sequence,
-            description: self.state.description.as_deref(),
-            labels: &self.state.labels,
-            source_repository_uid: source
-                .and_then(|source| source.repository.as_ref())
-                .and_then(|repository| repository.uid.as_ref())
-                .map(wyrd_spec::ids::CardUid::as_str),
-            source_commit: source.and_then(|source| source.commit.as_deref()),
-            source_uri: source.and_then(|source| source.uri.as_deref()),
-            source_dirty: source.and_then(|source| source.dirty),
-            hardware_enabled: self.state.hardware.enabled,
-            hardware_limitations: &self.state.hardware.limitations,
-        })
-    }
-
-    /// Whether `history` shows every row the Run's accepted operations
-    /// recorded, which only an ended Run can claim.
-    fn recording(&self, history: &RunHistory) -> Recording {
         let count = |rows: usize| i64::try_from(rows).unwrap_or(i64::MAX);
-        let complete = self.row.closed_sequence.is_some_and(|closed| {
-            history.revision.is_some_and(|seen| seen >= closed)
-                && history.metric_rows == self.row.metric_rows
-                && history.parameters.len() == self.state.parameters.len()
-                && count(history.associations.len()) == self.row.association_rows
-        });
-        if complete {
-            Recording::Complete
-        } else {
-            Recording::Pending
-        }
-    }
-
-    /// `metric` as a public point, its contexts named by the Run's
-    /// associated Cards.
-    fn point(&self, metric: &RecordedMetric) -> MetricPoint {
-        let context = |uid: &Option<String>| {
-            uid.as_ref()
-                .and_then(|uid| self.state.contexts.get(uid))
-                .cloned()
-        };
-        MetricPoint {
-            name: metric.name.clone(),
-            value: metric.value,
-            step: metric.step,
-            timestamp: metric.observed_at,
-            recorded_at: metric.recorded_at,
-            model: context(&metric.model_uid),
-            data: context(&metric.data_uid),
-        }
-    }
-
-    /// The Run and what `history` shows of it, as its public summary.
-    fn summary(&self, history: &RunHistory) -> RunSummary {
-        RunSummary {
-            run_id: self.run_id(),
-            experiment_ref: self.state.experiment.clone(),
+        Revision {
             run_name: self.state.run_name.clone(),
-            parent_run_id: self
-                .row
-                .parent_run_id
-                .map(|parent| RunId::from_string(parent.to_string())),
+            parent_run_id: self.row.parent_run_id,
             status: self.status,
             started_at: self.row.started_at,
             ended_at: self.row.ended_at,
+            completion: self.row.closed_sequence.map(|closed_sequence| Completion {
+                closed_sequence,
+                parameters: count(self.state.parameters.len()),
+                metric_rows: self.row.metric_rows,
+                association_rows: self.row.association_rows,
+            }),
             description: self.state.description.clone(),
             labels: self.state.labels.clone(),
-            parameters: history.parameters.clone(),
-            metrics: history
-                .latest
-                .iter()
-                .map(|metric| self.point(metric))
-                .collect(),
-            source: self.state.source.clone(),
-            recording: self.recording(history),
+            source_repository_uid: source
+                .and_then(|source| source.repository.as_ref())
+                .and_then(|repository| repository.uid.as_ref())
+                .map(ToString::to_string),
+            source_commit: source.and_then(|source| source.commit.clone()),
+            source_uri: source.and_then(|source| source.uri.clone()),
+            source_dirty: source.and_then(|source| source.dirty),
+            hardware_enabled: self.state.hardware.enabled,
+            hardware_limitations: self.state.hardware.limitations.clone(),
         }
+    }
+
+    /// The row recording the Run's current state as the revision of
+    /// `sequence`.
+    ///
+    /// # Errors
+    /// Returns an internal error when the row cannot be built.
+    fn staged(&self, sequence: i64) -> Result<RecordBatch, WyrdError> {
+        self.operation(sequence).revision(&self.revision())
     }
 }
 
@@ -256,6 +205,15 @@ fn digest(value: &impl Serialize) -> Result<String, WyrdError> {
 fn run_uuid(run_id: &RunId) -> Result<Uuid, WyrdError> {
     Uuid::parse_str(run_id.as_str())
         .map_err(|_| WyrdError::experiment_run_not_found(run_id.as_str()))
+}
+
+/// Whether a recording Bifrost shows `complete` is complete or pending.
+const fn recording(complete: bool) -> Recording {
+    if complete {
+        Recording::Complete
+    } else {
+        Recording::Pending
+    }
 }
 
 /// The refusal of a write or resume of the ended Run `run`.
@@ -299,68 +257,17 @@ fn position<T: serde::de::DeserializeOwned>(cursor: &str) -> Result<T, WyrdError
         })
 }
 
-/// Where a search page ended: the query it belongs to and its last Run.
+/// Where a search page ended: the query it belongs to and the sorted value
+/// and Run of its last item.
 #[derive(Debug, Serialize, Deserialize)]
 struct SearchPosition {
     /// Content hash of the query without its paging.
     query: String,
+    /// Sorted value of the previous page's last Run; absent when it has
+    /// none.
+    value: Option<f64>,
     /// Last Run of the previous page.
     after: Uuid,
-}
-
-/// What a search orders one Run by.
-#[derive(Debug, Clone, Copy)]
-struct SortKey {
-    /// The Run, which breaks every tie.
-    run_id: Uuid,
-    /// When the Run started.
-    started_at: DateTime<Utc>,
-    /// When the Run ended; absent while it runs.
-    ended_at: Option<DateTime<Utc>>,
-    /// Latest value of the metric series the sort names; absent when the
-    /// Run never recorded it or the sort names no metric.
-    metric: Option<f64>,
-}
-
-impl SortKey {
-    /// Order this Run against `other` under `sort`.
-    ///
-    /// A Run missing the sorted value comes after every Run that has it,
-    /// whatever the direction, so "best" never selects a Run without the
-    /// metric. Ties fall to the Run id and metric values compare by
-    /// [`f64::total_cmp`], so the order is total and a page boundary is
-    /// stable.
-    fn order(&self, other: &Self, sort: &RunSort) -> Ordering {
-        fn directed<T>(
-            direction: SortDirection,
-            left: Option<T>,
-            right: Option<T>,
-            compare: impl Fn(&T, &T) -> Ordering,
-        ) -> Ordering {
-            match (left, right) {
-                (Some(left), Some(right)) => match direction {
-                    SortDirection::Asc => compare(&left, &right),
-                    SortDirection::Desc => compare(&right, &left),
-                },
-                (left, right) => right.is_some().cmp(&left.is_some()),
-            }
-        }
-        match sort {
-            RunSort::StartedAt { direction } => directed(
-                *direction,
-                Some(self.started_at),
-                Some(other.started_at),
-                Ord::cmp,
-            ),
-            RunSort::EndedAt { direction } => {
-                directed(*direction, self.ended_at, other.ended_at, Ord::cmp)
-            }
-            RunSort::Metric { direction, .. } => {
-                directed(*direction, self.metric, other.metric, f64::total_cmp)
-            }
-        }
-        .then_with(|| self.run_id.cmp(&other.run_id))
-    }
 }
 
 /// Experiment tracking for one caller.
@@ -598,52 +505,146 @@ impl<'a> Tracking<'a> {
         }
     }
 
-    /// Each registered Run among `runs` with what is visible of its history.
-    ///
-    /// The history is read first and the registration after it. An operation
-    /// commits its registration before it stages its rows, so a registration
-    /// read after the history is never older than the rows it describes:
-    /// every visible metric names a context the registration holds.
+    /// The exact reference of the recorded Card `uid`, read from the
+    /// registry once per `known`.
     ///
     /// # Errors
-    /// Returns the errors of [`HistoryReader::open`] and
-    /// [`HistoryReader::histories`], and registry errors.
-    async fn current(&self, runs: &[Uuid]) -> Result<Vec<(Run, RunHistory)>, WyrdError> {
+    /// Returns an internal error for a malformed UID and registry errors.
+    async fn named(
+        conn: &mut TenantConn<'_>,
+        known: &mut HashMap<String, CardRef>,
+        uid: &str,
+    ) -> Result<CardRef, WyrdError> {
+        if let Some(card) = known.get(uid) {
+            return Ok(card.clone());
+        }
+        let parsed = uid
+            .parse()
+            .map_err(|_| WyrdError::internal("a recorded Card UID is malformed"))?;
+        let card = card_ref(&get_card_by_uid(conn, &parsed).await?);
+        known.insert(uid.to_owned(), card.clone());
+        Ok(card)
+    }
+
+    /// `metric` as a public point, its contexts named by the registry.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::named`].
+    async fn point(
+        conn: &mut TenantConn<'_>,
+        known: &mut HashMap<String, CardRef>,
+        metric: &RecordedMetric,
+    ) -> Result<MetricPoint, WyrdError> {
+        let mut contexts = [None, None];
+        for (context, uid) in contexts
+            .iter_mut()
+            .zip([&metric.model_uid, &metric.data_uid])
+        {
+            if let Some(uid) = uid {
+                *context = Some(Self::named(conn, known, uid).await?);
+            }
+        }
+        let [model, data] = contexts;
+        Ok(MetricPoint {
+            name: metric.name.clone(),
+            value: metric.value,
+            step: metric.step,
+            timestamp: metric.observed_at,
+            recorded_at: metric.recorded_at,
+            model,
+            data,
+        })
+    }
+
+    /// The public summary of `run` with `history`, its Cards named by the
+    /// registry.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::named`].
+    async fn summarize(
+        conn: &mut TenantConn<'_>,
+        known: &mut HashMap<String, CardRef>,
+        run: &RecordedRun,
+        history: &RunHistory,
+    ) -> Result<RunSummary, WyrdError> {
+        let revision = &run.revision;
+        let repository = match &revision.source_repository_uid {
+            Some(uid) => Some(Self::named(conn, known, uid).await?),
+            None => None,
+        };
+        let source = ExperimentSource {
+            repository,
+            commit: revision.source_commit.clone(),
+            uri: revision.source_uri.clone(),
+            dirty: revision.source_dirty,
+        };
+        let mut metrics = Vec::with_capacity(history.latest.len());
+        for metric in &history.latest {
+            metrics.push(Self::point(conn, known, metric).await?);
+        }
+        Ok(RunSummary {
+            run_id: RunId::from_string(run.run_id.to_string()),
+            experiment_ref: Self::named(conn, known, &run.experiment_uid).await?,
+            run_name: revision.run_name.clone(),
+            parent_run_id: revision
+                .parent_run_id
+                .map(|parent| RunId::from_string(parent.to_string())),
+            status: revision.status,
+            started_at: revision.started_at,
+            ended_at: revision.ended_at,
+            description: revision.description.clone(),
+            labels: revision.labels.clone(),
+            parameters: history.parameters.clone(),
+            metrics,
+            source: (source != ExperimentSource::default()).then_some(source),
+            recording: recording(run.complete),
+        })
+    }
+
+    /// The summary a write of `run` answers with: the state its
+    /// coordination accepted, with what Bifrost already shows of its
+    /// history. It claims a complete recording only when Bifrost shows one.
+    ///
+    /// # Errors
+    /// Returns the errors of [`HistoryReader::open`], its reads, and
+    /// [`Self::named`].
+    async fn acknowledged(&self, run: &Run) -> Result<RunSummary, WyrdError> {
         let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
-        let mut histories = reader.histories(runs).await?;
-        let mut conn = self.conn().await?;
-        let rows = experiment_runs(&mut conn, runs)
-            .await
-            .map_err(registry_db_error)?;
-        conn.commit().await.map_err(registry_db_error)?;
-        rows.into_iter()
-            .map(|row| {
-                let run = Run::decode(row)?;
-                let history = histories.remove(&run.row.run_id).unwrap_or_default();
-                Ok((run, history))
-            })
-            .collect()
-    }
-
-    /// The registered Run `run` with what is visible of its history, read
-    /// as [`Self::current`] reads them.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::current`].
-    async fn one(&self, run: &Run) -> Result<(Run, RunHistory), WyrdError> {
-        self.current(&[run.row.run_id])
+        let id = [run.row.run_id];
+        let complete = reader
+            .recorded(&id)
             .await?
-            .pop()
-            .ok_or_else(|| WyrdError::internal("a registered Run is never removed"))
+            .first()
+            .is_some_and(|recorded| recorded.complete);
+        let history = reader
+            .histories(&id)
+            .await?
+            .remove(&run.row.run_id)
+            .unwrap_or_default();
+        self.accepted(run, &history, complete).await
     }
 
-    /// The public summary of `run` as it currently reads.
+    /// The summary of the state `run`'s coordination accepted, with
+    /// `history`.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::current`].
-    async fn summary(&self, run: &Run) -> Result<RunSummary, WyrdError> {
-        let (run, history) = self.one(run).await?;
-        Ok(run.summary(&history))
+    /// Returns registry errors.
+    async fn accepted(
+        &self,
+        run: &Run,
+        history: &RunHistory,
+        complete: bool,
+    ) -> Result<RunSummary, WyrdError> {
+        let accepted = RecordedRun {
+            run_id: run.row.run_id,
+            experiment_uid: run.row.experiment_card_uid.clone(),
+            revision: run.revision(),
+            complete,
+        };
+        let mut conn = self.conn().await?;
+        let summary = Self::summarize(&mut conn, &mut HashMap::new(), &accepted, history).await?;
+        conn.commit().await.map_err(registry_db_error)?;
+        Ok(summary)
     }
 
     /// Start one fresh Run in the Experiment `request` selects.
@@ -681,11 +682,11 @@ impl<'a> Tracking<'a> {
             }
             // Only a Run nothing was recorded on is still its first revision.
             if run.row.run_sequence == 0 {
-                let revision = run.revision(0)?;
+                let revision = run.staged(0)?;
                 self.stage(&run, 0, vec![(ScribeTable::ExperimentRuns, revision)])
                     .await?;
             }
-            return self.summary(&run).await;
+            return self.acknowledged(&run).await;
         }
 
         let experiment = self.experiment(&request.experiment, key).await?;
@@ -757,10 +758,10 @@ impl<'a> Tracking<'a> {
         if run.state.start_hash != state.start_hash {
             return Err(request_conflict(key));
         }
-        let revision = run.revision(0)?;
+        let revision = run.staged(0)?;
         self.stage(&run, 0, vec![(ScribeTable::ExperimentRuns, revision)])
             .await?;
-        Ok(run.summary(&RunHistory::default()))
+        self.accepted(&run, &RunHistory::default(), false).await
     }
 
     /// Continue the unfinished Run `run_id`: the next writer of a Run whose
@@ -783,7 +784,7 @@ impl<'a> Tracking<'a> {
         if run.status.is_terminal() {
             return Err(closed(&run));
         }
-        self.summary(&run).await
+        self.acknowledged(&run).await
     }
 
     /// Record one batch on the running Run `run_id`.
@@ -894,7 +895,7 @@ impl<'a> Tracking<'a> {
             || !request.description.is_keep()
             || request.hardware.is_some()
         {
-            writes.push((ScribeTable::ExperimentRuns, run.revision(sequence)?));
+            writes.push((ScribeTable::ExperimentRuns, run.staged(sequence)?));
         }
         self.stage(&run, sequence, writes).await?;
         Ok(RecordRunResponse {
@@ -1070,68 +1071,79 @@ impl<'a> Tracking<'a> {
         };
         conn.commit().await.map_err(registry_db_error)?;
         let sequence = run.row.run_sequence;
-        let revision = run.revision(sequence)?;
+        let revision = run.staged(sequence)?;
         self.stage(
             &run,
             sequence,
             vec![(ScribeTable::ExperimentRuns, revision)],
         )
         .await?;
-        self.summary(&run).await
+        self.acknowledged(&run).await
     }
 
-    /// Read the Run `run_id` with its associated Cards and hardware state.
+    /// Read the Run `run_id` with its associated Cards and hardware state,
+    /// as Bifrost shows them.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, the permission denial,
-    /// and read errors.
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, also for a Run whose
+    /// first revision is not visible yet, the permission denial, and read
+    /// errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.read", %run_id))]
     pub async fn get(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
-        let (run, history) = self.read(run_id, "experiment.run.read").await?;
+        let (reader, run) = self.read(run_id, "experiment.run.read").await?;
+        let history = reader
+            .histories(&[run.run_id])
+            .await?
+            .remove(&run.run_id)
+            .unwrap_or_default();
+        let associations = reader.associations(run.run_id).await?;
         let mut conn = self.conn().await?;
-        let mut cards = Vec::with_capacity(history.associations.len());
-        for association in &history.associations {
+        let mut known = HashMap::new();
+        let summary = Self::summarize(&mut conn, &mut known, &run, &history).await?;
+        let mut cards = Vec::with_capacity(associations.len());
+        for association in associations {
             cards.push(RunCardAssociation {
-                card: Self::recorded_card(&mut conn, &association.row.card_uid).await?,
+                card: Self::named(&mut conn, &mut known, &association.row.card_uid).await?,
                 role: association.row.role,
-                context: association.row.context.clone(),
+                context: association.row.context,
             });
         }
         conn.commit().await.map_err(registry_db_error)?;
         Ok(RunRecord {
-            summary: run.summary(&history),
+            summary,
             cards,
-            hardware: run.state.hardware,
+            hardware: HardwareRecording {
+                enabled: run.revision.hardware_enabled,
+                measurements: Vec::new(),
+                limitations: run.revision.hardware_limitations,
+            },
         })
     }
 
-    /// The Run `run_id` and its visible history, after the caller's read is
-    /// authorized and audited as `operation`.
+    /// The Run `run_id` as Bifrost shows it and the reader that read it,
+    /// after the caller's read is authorized and audited as `operation`.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, the permission denial,
-    /// and read errors.
-    async fn read(&self, run_id: &RunId, operation: &str) -> Result<(Run, RunHistory), WyrdError> {
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` when Bifrost shows no
+    /// revision of the Run, the permission denial, and read errors.
+    async fn read(
+        &self,
+        run_id: &RunId,
+        operation: &str,
+    ) -> Result<(HistoryReader, RecordedRun), WyrdError> {
         self.authorize(
             &Permission::card_read(),
             operation,
             &format!("run:{run_id}"),
         )?;
-        let mut conn = self.conn().await?;
-        let run = Self::load(&mut conn, run_id, false).await?;
-        conn.commit().await.map_err(registry_db_error)?;
-        self.one(&run).await
-    }
-
-    /// The exact reference of the recorded Card `uid`.
-    ///
-    /// # Errors
-    /// Returns an internal error for a malformed UID and registry errors.
-    async fn recorded_card(conn: &mut TenantConn<'_>, uid: &str) -> Result<CardRef, WyrdError> {
-        let uid = uid
-            .parse()
-            .map_err(|_| WyrdError::internal("a recorded Card UID is malformed"))?;
-        Ok(card_ref(&get_card_by_uid(conn, &uid).await?))
+        let run = run_uuid(run_id)?;
+        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let recorded = reader
+            .recorded(&[run])
+            .await?
+            .pop()
+            .ok_or_else(|| WyrdError::experiment_run_not_found(run_id.as_str()))?;
+        Ok((reader, recorded))
     }
 
     /// The UID of the Card at the exact reference `card`, `None` when the
@@ -1147,9 +1159,15 @@ impl<'a> Tracking<'a> {
         }
     }
 
-    /// Search the tenant's Runs: every filter of `query` must hold, the
-    /// order is the query's explicit sort or latest finished first, and pages are
-    /// continued by the cursor the previous page returned.
+    /// Search the tenant's recorded Runs: every filter of `query` must
+    /// hold, the order is the query's explicit sort or latest finished
+    /// first, and pages are continued by the cursor the previous page
+    /// returned.
+    ///
+    /// The registry resolves the exact Cards the query names; Bifrost alone
+    /// selects, filters, orders and pages the Runs, over the whole recorded
+    /// history. A cursor continues after the sorted value and Run its page
+    /// ended at, in whatever the Runs currently record.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid query or a
@@ -1181,7 +1199,7 @@ impl<'a> Tracking<'a> {
                         "belongs to another query",
                     ));
                 }
-                Some(position.after)
+                Some((position.value, position.after))
             }
             None => None,
         };
@@ -1194,17 +1212,17 @@ impl<'a> Tracking<'a> {
         // Resolve every Card the query names once; one that does not exist
         // matches no Run.
         let mut conn = self.conn().await?;
-        let experiments = match &query.experiment {
+        let experiment = match &query.experiment {
             None => None,
             Some(ExperimentSelector::Exact(card)) => match Self::uid(&mut conn, card).await? {
-                Some(uid) => Some(vec![uid]),
+                Some(uid) => Some(uid),
                 None => return Ok(empty),
             },
             Some(ExperimentSelector::Name(name)) => {
                 let range = VersionRange::default();
                 match get_latest_card_by_range(&mut conn, CardKind::Experiment, name, &range).await
                 {
-                    Ok(row) => Some(vec![row.card_uid.to_string()]),
+                    Ok(row) => Some(row.card_uid.to_string()),
                     Err(WyrdError::RegistryCardNotFound { .. }) => return Ok(empty),
                     Err(error) => return Err(error),
                 }
@@ -1227,158 +1245,115 @@ impl<'a> Tracking<'a> {
                 None => return Ok(empty),
             };
         }
-        let statuses: Vec<String> = query
-            .statuses
-            .iter()
-            .map(|status| status.as_str().to_owned())
-            .collect();
+        conn.commit().await.map_err(registry_db_error)?;
         let parent = query.parent_run_id.as_ref().map(run_uuid).transpose();
         let Ok(parent) = parent else {
             return Ok(empty);
         };
-        let rows = list_experiment_runs(
-            &mut conn,
-            experiments.as_deref(),
-            (!statuses.is_empty()).then_some(statuses.as_slice()),
-            parent,
-            SEARCH_SCAN,
-        )
-        .await
-        .map_err(registry_db_error)?;
-        conn.commit().await.map_err(registry_db_error)?;
 
+        // Every Card above resolved, so each has a UID here.
         let uid = |card: &CardRef| named.get(&card.to_string()).map(String::as_str);
-        let optional = |card: &Option<CardRef>| card.as_ref().map(uid);
-        let selected = |run: &Run| {
-            let labelled = query
-                .labels
-                .iter()
-                .all(|(key, value)| run.state.labels.get(key) == Some(value));
-            let sourced = query.source.as_ref().is_none_or(|filter| {
-                run.state.source.as_ref().is_some_and(|source| {
-                    let repository = source
-                        .repository
-                        .as_ref()
-                        .and_then(|repository| repository.uid.as_ref())
-                        .map(wyrd_spec::ids::CardUid::as_str);
-                    repository == uid(&filter.repository)
-                        && filter
-                            .commit
-                            .as_ref()
-                            .is_none_or(|commit| source.commit.as_ref() == Some(commit))
-                })
-            });
-            labelled && sourced
-        };
-        let mut ids = Vec::new();
-        for row in rows {
-            let run = Run::decode(row)?;
-            if selected(&run) {
-                ids.push(run.row.run_id);
-            }
-        }
-        let current = self.current(&ids).await?;
-
-        // The latest value of the series a predicate or sort names.
-        let latest = |history: &RunHistory, name: &str, context: [Option<Option<&str>>; 2]| {
-            let [model, data] = context;
-            history
-                .latest
-                .iter()
-                .find(|metric| {
-                    metric.name == name
-                        && model.is_none_or(|uid| metric.model_uid.as_deref() == uid)
-                        && data.is_none_or(|uid| metric.data_uid.as_deref() == uid)
-                })
-                .map(|metric| metric.value)
-        };
-        let mut matches: Vec<(Run, RunHistory)> = Vec::new();
-        for (run, history) in current {
-            if !selected(&run) {
-                continue;
-            }
-            let parameters = query
-                .parameters
-                .iter()
-                .all(|(name, value)| history.parameters.get(name) == Some(value));
-            let metrics = query.metrics.iter().all(|predicate| {
-                let context = [optional(&predicate.model), optional(&predicate.data)];
-                latest(&history, &predicate.name, context)
-                    .is_some_and(|value| predicate.op.holds(value, predicate.value))
-            });
-            let associated = query.cards.iter().all(|filter| {
-                history.associations.iter().any(|association| {
-                    Some(association.row.card_uid.as_str()) == uid(&filter.card)
-                        && filter.role.is_none_or(|role| role == association.row.role)
-                        && filter
-                            .context
-                            .as_ref()
-                            .is_none_or(|context| association.row.context.as_ref() == Some(context))
-                })
-            });
-            let visible = query.include_pending || run.recording(&history) == Recording::Complete;
-            if parameters && metrics && associated && visible {
-                matches.push((run, history));
-            }
-        }
-
+        let optional = |card: &Option<CardRef>| card.as_ref().and_then(uid);
         // Unless the query orders otherwise, the latest finished Run is first.
-        let sort = query.sort.clone().unwrap_or(RunSort::EndedAt {
-            direction: SortDirection::Desc,
-        });
-        let key = |run: &Run, history: &RunHistory| SortKey {
-            run_id: run.row.run_id,
-            started_at: run.row.started_at,
-            ended_at: run.row.ended_at,
-            metric: match &sort {
-                RunSort::Metric {
-                    name, model, data, ..
-                } => latest(history, name, [optional(model), optional(data)]),
-                _ => None,
-            },
+        let (order_by, direction) = match &query.sort {
+            None => (OrderBy::Ended, SortDirection::Desc),
+            Some(RunSort::StartedAt { direction }) => (OrderBy::Started, *direction),
+            Some(RunSort::EndedAt { direction }) => (OrderBy::Ended, *direction),
+            Some(RunSort::Metric {
+                name,
+                model,
+                data,
+                direction,
+            }) => (
+                OrderBy::Metric(Series {
+                    name,
+                    model_uid: optional(model),
+                    data_uid: optional(data),
+                }),
+                *direction,
+            ),
         };
-        matches.sort_by(|(left, left_history), (right, right_history)| {
-            key(left, left_history).order(&key(right, right_history), &sort)
-        });
-
-        let start = match after {
-            Some(after) => matches
+        let selection = Selection {
+            experiment_uid: experiment.as_deref(),
+            statuses: &query.statuses,
+            parent,
+            labels: &query.labels,
+            source: query
+                .source
+                .as_ref()
+                .and_then(|source| Some((uid(&source.repository)?, source.commit.as_deref()))),
+            parameters: &query.parameters,
+            associations: query
+                .cards
                 .iter()
-                .position(|(run, _)| run.row.run_id == after)
-                .map(|index| index + 1)
-                .ok_or_else(|| {
-                    WyrdError::experiment_invalid_input(
-                        "cursor",
-                        "its Run no longer matches the query; start the search again",
-                    )
-                })?,
-            None => 0,
+                .filter_map(|filter| {
+                    Some(AssociationFilter {
+                        card_uid: uid(&filter.card)?,
+                        role: filter.role,
+                        context: filter.context.as_deref(),
+                    })
+                })
+                .collect(),
+            metrics: query
+                .metrics
+                .iter()
+                .map(|predicate| SeriesPredicate {
+                    series: Series {
+                        name: &predicate.name,
+                        model_uid: optional(&predicate.model),
+                        data_uid: optional(&predicate.data),
+                    },
+                    op: predicate.op,
+                    value: predicate.value,
+                })
+                .collect(),
+            complete_only: !query.include_pending,
+            order_by,
+            direction,
+            after,
+            limit: size + 1,
         };
-        let more = matches.len() > start + size;
-        let page: Vec<&(Run, RunHistory)> = matches.iter().skip(start).take(size).collect();
-        let next_cursor = match page.last() {
-            Some((last, _)) if more => Some(cursor(&SearchPosition {
+
+        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let mut selected = reader.select(&selection).await?;
+        let more = selected.len() > size;
+        selected.truncate(size);
+        let next_cursor = match selected.last() {
+            Some((after, value)) if more => Some(cursor(&SearchPosition {
                 query: identity,
-                after: last.row.run_id,
+                value: *value,
+                after: *after,
             })?),
             _ => None,
         };
-        let items: Vec<RunSummary> = page
-            .iter()
-            .map(|(run, history)| run.summary(history))
+        let ids: Vec<Uuid> = selected.iter().map(|(run, _)| *run).collect();
+        let mut recorded: HashMap<Uuid, RecordedRun> = reader
+            .recorded(&ids)
+            .await?
+            .into_iter()
+            .map(|run| (run.run_id, run))
             .collect();
-        let recording = if items
+        let mut histories = reader.histories(&ids).await?;
+        let mut conn = self.conn().await?;
+        let mut known = HashMap::new();
+        let mut items = Vec::with_capacity(ids.len());
+        for id in &ids {
+            // A selected Run always has a revision; one read again is never
+            // older than the one that selected it.
+            let Some(run) = recorded.remove(id) else {
+                continue;
+            };
+            let history = histories.remove(id).unwrap_or_default();
+            items.push(Self::summarize(&mut conn, &mut known, &run, &history).await?);
+        }
+        conn.commit().await.map_err(registry_db_error)?;
+        let complete = items
             .iter()
-            .all(|item| item.recording == Recording::Complete)
-        {
-            Recording::Complete
-        } else {
-            Recording::Pending
-        };
+            .all(|item| item.recording == Recording::Complete);
         Ok(Page {
             items,
             next_cursor,
-            recording,
+            recording: recording(complete),
         })
     }
 
@@ -1402,7 +1377,8 @@ impl<'a> Tracking<'a> {
         }
         .page_size()?;
         let after: Option<(i64, i64)> = query.cursor.as_deref().map(position).transpose()?;
-        let (run, history) = self.read(run_id, "experiment.run.metrics").await?;
+        let (reader, run) = self.read(run_id, "experiment.run.metrics").await?;
+        let mut conn = self.conn().await?;
         let mut contexts = [None, None];
         for (slot, (field, card)) in contexts
             .iter_mut()
@@ -1412,40 +1388,43 @@ impl<'a> Tracking<'a> {
             let card: CardRef = card.parse().map_err(|_| {
                 WyrdError::experiment_invalid_input(field, "is not an exact Card reference")
             })?;
-            match Self::context(&run.state, &card) {
+            match Self::uid(&mut conn, &card).await? {
                 Some(uid) => *slot = Some(uid),
-                // A context the Run never associated has no observations.
+                // A context that is no Card has no observations.
                 None => {
                     return Ok(Page {
                         items: Vec::new(),
                         next_cursor: None,
-                        recording: run.recording(&history),
+                        recording: recording(run.complete),
                     });
                 }
             }
         }
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
         let mut points = reader
             .metric_history(
-                run.row.run_id,
+                run.run_id,
                 name,
-                (contexts[0], contexts[1]),
+                (contexts[0].as_deref(), contexts[1].as_deref()),
                 after,
                 size + 1,
             )
             .await?;
-        // Name the points' contexts from a registration no older than them.
-        let (run, history) = self.one(&run).await?;
         let more = points.len() > size;
         points.truncate(size);
         let next_cursor = match points.last() {
             Some(last) if more => Some(cursor(&(last.sequence, last.ordinal))?),
             _ => None,
         };
+        let mut known = HashMap::new();
+        let mut items = Vec::with_capacity(points.len());
+        for point in &points {
+            items.push(Self::point(&mut conn, &mut known, point).await?);
+        }
+        conn.commit().await.map_err(registry_db_error)?;
         Ok(Page {
-            items: points.iter().map(|point| run.point(point)).collect(),
+            items,
             next_cursor,
-            recording: run.recording(&history),
+            recording: recording(run.complete),
         })
     }
 
@@ -1470,12 +1449,12 @@ impl<'a> Tracking<'a> {
         .page_size()?;
         let after: Option<(String, i64, i64)> =
             query.cursor.as_deref().map(position).transpose()?;
-        let (run, history) = self.read(run_id, "experiment.run.artifacts").await?;
+        let (reader, run) = self.read(run_id, "experiment.run.artifacts").await?;
+        let associations = reader.associations(run.run_id).await?;
         // Associations are in recording order, so the last one of a path is
         // its current selection.
         let mut current: HashMap<&str, (i64, i64)> = HashMap::new();
-        let outputs: Vec<_> = history
-            .associations
+        let outputs: Vec<_> = associations
             .iter()
             .filter(|association| association.row.role == CardRole::Output)
             .filter_map(|association| Some((association.row.path.as_deref()?, association)))
@@ -1508,11 +1487,12 @@ impl<'a> Tracking<'a> {
             _ => None,
         };
         let mut conn = self.conn().await?;
+        let mut known = HashMap::new();
         let mut items = Vec::with_capacity(listed.len());
         for ((path, ..), selected, association) in listed {
             items.push(RunArtifact {
                 path,
-                card: Self::recorded_card(&mut conn, &association.row.card_uid).await?,
+                card: Self::named(&mut conn, &mut known, &association.row.card_uid).await?,
                 recorded_at: association.recorded_at,
                 current: selected,
             });
@@ -1521,119 +1501,16 @@ impl<'a> Tracking<'a> {
         Ok(Page {
             items,
             next_cursor,
-            recording: run.recording(&history),
+            recording: recording(run.complete),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeZone as _, Utc};
     use uuid::Uuid;
-    use wyrd_spec::experiment::{RunSort, SortDirection};
 
-    use super::{SearchPosition, SortKey, cursor, position};
-
-    /// A Run numbered `run` that started at second `run`, ended at second
-    /// `ended` and last recorded `metric`.
-    fn key(run: u8, ended: Option<i64>, metric: Option<f64>) -> SortKey {
-        let at = |second: i64| -> DateTime<Utc> {
-            Utc.timestamp_opt(second, 0)
-                .single()
-                .expect("a valid instant")
-        };
-        SortKey {
-            run_id: Uuid::from_u128(u128::from(run)),
-            started_at: at(i64::from(run)),
-            ended_at: ended.map(at),
-            metric,
-        }
-    }
-
-    /// The Run numbers of `keys` in the order `sort` gives them.
-    fn sorted(mut keys: Vec<SortKey>, sort: &RunSort) -> Vec<u128> {
-        keys.sort_by(|left, right| left.order(right, sort));
-        keys.iter().map(|key| key.run_id.as_u128()).collect()
-    }
-
-    /// The metric sort a "best Run" search uses.
-    fn by_metric(direction: SortDirection) -> RunSort {
-        RunSort::Metric {
-            name: "auc".to_owned(),
-            model: None,
-            data: None,
-            direction,
-        }
-    }
-
-    /// Latest finished first puts the newest ended Run first and every
-    /// unfinished Run after the finished ones, in either direction.
-    ///
-    /// # Panics
-    /// Panics when an unfinished Run sorts before a finished one.
-    #[test]
-    fn unfinished_runs_sort_after_finished_ones() {
-        let runs = vec![
-            key(1, Some(10), None),
-            key(2, None, None),
-            key(3, Some(20), None),
-        ];
-        let latest = RunSort::EndedAt {
-            direction: SortDirection::Desc,
-        };
-        let oldest = RunSort::EndedAt {
-            direction: SortDirection::Asc,
-        };
-        assert_eq!(sorted(runs.clone(), &latest), [3, 1, 2]);
-        assert_eq!(sorted(runs, &oldest), [1, 3, 2]);
-    }
-
-    /// Best is the direction the caller names: a Run that never recorded
-    /// the metric is last both ways, and equal values fall to the Run id so
-    /// a page boundary is stable.
-    ///
-    /// # Panics
-    /// Panics when a missing value sorts first or a tie is not broken by id.
-    #[test]
-    fn best_follows_the_direction_and_missing_metrics_are_last() {
-        let runs = vec![
-            key(1, None, Some(0.7)),
-            key(2, None, None),
-            key(3, None, Some(0.9)),
-            key(4, None, Some(0.7)),
-        ];
-        assert_eq!(
-            sorted(runs.clone(), &by_metric(SortDirection::Desc))[..2],
-            [3, 1]
-        );
-        assert_eq!(
-            sorted(runs.clone(), &by_metric(SortDirection::Asc))[..2],
-            [1, 4]
-        );
-        for direction in [SortDirection::Asc, SortDirection::Desc] {
-            assert_eq!(sorted(runs.clone(), &by_metric(direction)).last(), Some(&2));
-        }
-    }
-
-    /// A value that is not a number orders as the largest value: last
-    /// ascending and first descending. Recording refuses such a value; the
-    /// one fixed position keeps the order transitive if one is ever read.
-    ///
-    /// # Panics
-    /// Panics when the value is ordered between two numbers.
-    #[test]
-    fn a_value_that_is_not_a_number_has_one_position() {
-        let runs = vec![
-            key(1, None, Some(0.9)),
-            key(2, None, Some(f64::NAN)),
-            key(3, None, Some(0.7)),
-        ];
-        assert_eq!(
-            sorted(runs.clone(), &by_metric(SortDirection::Asc)),
-            [3, 1, 2]
-        );
-        assert_eq!(sorted(runs, &by_metric(SortDirection::Desc)), [2, 1, 3]);
-    }
+    use super::{SearchPosition, cursor, position};
 
     /// A cursor names its query and its last Run, and anything else is
     /// refused as invalid input instead of restarting the listing.
@@ -1645,11 +1522,15 @@ mod tests {
         let after = Uuid::from_u128(7);
         let token = cursor(&SearchPosition {
             query: "digest".to_owned(),
+            value: Some(0.9),
             after,
         })
         .expect("a position encodes");
         let read: SearchPosition = position(&token).expect("its own cursor decodes");
-        assert_eq!((read.query.as_str(), read.after), ("digest", after));
+        assert_eq!(
+            (read.query.as_str(), read.value, read.after),
+            ("digest", Some(0.9), after)
+        );
 
         let refused = position::<SearchPosition>("not-a-cursor").expect_err("a forged cursor");
         assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");

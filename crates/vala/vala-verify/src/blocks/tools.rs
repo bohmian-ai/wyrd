@@ -31,12 +31,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use skald_agent::{BeforeModelFn, CallbackOutcome};
-use skald_tool::{AgentTool, StructuredInvocationError, ToolError, ToolRegistry};
+use skald_tool::{AgentTool, StructuredInvocationError, ToolError, ToolOutput, ToolRegistry};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_spec::card::agent::BuiltinTool;
+use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection, ToolId};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{Citation, Producer, ToolCallRecord, ToolRecipient};
@@ -51,9 +52,10 @@ use super::{BlockError, CallInput};
 /// tools fails rather than running without them.
 #[async_trait]
 pub trait AgentToolset: Send + Sync {
-    /// Open the tool session for `tools` of the Agent call `id`, in its
-    /// resolved `workspace` and cancelled at `deadline`. `producer` is the
-    /// step attempt a `publish` call retains content for; a check has none.
+    /// Open the tool session for `tools` and the registered servers
+    /// `sources` select of the Agent call `id`, in its resolved `workspace`
+    /// and cancelled at `deadline`. `producer` is the step attempt a
+    /// `publish` call retains content for; a check has none.
     ///
     /// Called once per Agent step or check attempt, before the first model
     /// call. The returned session lives exactly as long as that attempt.
@@ -61,7 +63,8 @@ pub trait AgentToolset: Send + Sync {
     /// # Errors
     /// Returns [`BlockError::Terminal`] when a tool needs a workspace the call
     /// does not declare or the workspace cannot be materialized within its
-    /// limits, [`BlockError::Retryable`] for a transient evidence read, and
+    /// limits or a source cannot be bound, [`BlockError::Retryable`] for a
+    /// transient evidence read, and
     /// [`BlockError::Busy`] when the process has no workspace to admit.
     async fn open(
         &self,
@@ -69,6 +72,7 @@ pub trait AgentToolset: Send + Sync {
         workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         tools: &[BuiltinTool],
+        sources: &[McpSelection],
         producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError>;
 }
@@ -502,8 +506,20 @@ impl EvidenceReferences {
     }
 }
 
+/// One external MCP tool a host bound to an attempt.
+pub struct ExternalBinding {
+    /// The identity its `tool:invoke` decision and record name.
+    pub tool: ExternalTool,
+    /// The exact `Mcp` Card the invocation pinned, with its UID.
+    pub card: CardRef,
+    /// The executable tool; its name is the provider-safe qualified name.
+    pub inner: Arc<dyn AgentTool>,
+}
+
 /// The tools of one attempt and the resources they hold.
 pub struct ToolSession {
+    /// External MCP tools, offered after the built-ins.
+    external: Vec<ExternalBinding>,
     /// Executable tools keyed by built-in wire name.
     registry: ToolRegistry,
     /// What runs `code.run` with a bridge; without one `code.run` runs as
@@ -534,6 +550,7 @@ impl ToolSession {
         guard: Box<dyn Any + Send + Sync>,
     ) -> Self {
         Self {
+            external: Vec::new(),
             registry,
             code: None,
             limits,
@@ -542,6 +559,14 @@ impl ToolSession {
             halt: Halt::default(),
             references: None,
         }
+    }
+
+    /// Offer `external`, the registered servers' tools bound to this
+    /// attempt, beside the built-ins.
+    #[must_use]
+    pub fn with_external(mut self, external: Vec<ExternalBinding>) -> Self {
+        self.external = external;
+        self
     }
 
     /// Resolve a check's cited references against `references`, which the
@@ -622,7 +647,8 @@ impl ToolSession {
         })
     }
 
-    /// Resolve every declared built-in into a recording tool for the loop.
+    /// Resolve every declared built-in and bound external tool into a
+    /// recording tool for the loop.
     ///
     /// Resolution goes through the Skald [`ToolRegistry`]. The returned tools
     /// and any [`ToolBridge`] share `calls` and at most `concurrency` active
@@ -631,24 +657,43 @@ impl ToolSession {
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] when the registry lacks a declared
-    /// tool, so a tool is never silently omitted.
+    /// tool, so a tool is never silently omitted, or two tools share one
+    /// provider-facing name.
     pub(crate) fn resolve(
         &self,
         tools: &[BuiltinTool],
         calls: &ToolCalls,
         concurrency: usize,
     ) -> Result<Vec<Arc<dyn AgentTool>>, BlockError> {
-        let declared = tools
+        let mut declared = tools
             .iter()
             .map(|&tool| {
                 self.registry
                     .resolve(tool.as_str())
-                    .map(|inner| (tool, inner))
+                    .map(|inner| Declared {
+                        id: tool.into(),
+                        card: None,
+                        name: provider_tool_name(tool),
+                        inner,
+                    })
                     .map_err(|error| BlockError::Terminal {
                         reason: format!("tool {}: {error}", tool.as_str()),
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        declared.extend(self.external.iter().map(|bound| Declared {
+            id: bound.tool.clone().into(),
+            card: Some(bound.card.clone()),
+            name: bound.inner.name().to_owned(),
+            inner: Arc::clone(&bound.inner),
+        }));
+        for (at, tool) in declared.iter().enumerate() {
+            if declared[..at].iter().any(|other| other.name == tool.name) {
+                return Err(BlockError::Terminal {
+                    reason: format!("two selected tools are both named {}", tool.name),
+                });
+            }
+        }
         let dispatch = Arc::new(Dispatch {
             declared,
             code: self.code.clone(),
@@ -657,12 +702,10 @@ impl ToolSession {
             halt: self.halt.clone(),
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
         });
-        Ok(tools
-            .iter()
-            .map(|&tool| {
+        Ok((0..dispatch.declared.len())
+            .map(|at| {
                 Arc::new(RecordedTool {
-                    tool,
-                    name: provider_tool_name(tool),
+                    at,
                     dispatch: Arc::clone(&dispatch),
                 }) as Arc<dyn AgentTool>
             })
@@ -798,10 +841,22 @@ impl Halt {
     }
 }
 
+/// One tool an attempt may call.
+struct Declared {
+    /// The identity its record names.
+    id: ToolId,
+    /// The pinned `Mcp` Card of an external tool.
+    card: Option<CardRef>,
+    /// Provider-safe name.
+    name: String,
+    /// The executable tool.
+    inner: Arc<dyn AgentTool>,
+}
+
 /// What every call of one attempt shares, whichever its origin.
 struct Dispatch {
-    /// The declared tools' registry entries.
-    declared: Vec<(BuiltinTool, Arc<dyn AgentTool>)>,
+    /// The tools the attempt may call: built-ins, then external tools.
+    declared: Vec<Declared>,
     /// What runs `code.run` with a bridge.
     code: Option<Arc<dyn CodeTool>>,
     /// Bounds of every call.
@@ -815,11 +870,11 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    /// The registry entry of declared `tool`.
-    fn declared(&self, tool: BuiltinTool) -> Option<&Arc<dyn AgentTool>> {
+    /// Where declared built-in `tool` sits in [`Self::declared`].
+    fn declared(&self, tool: BuiltinTool) -> Option<usize> {
         self.declared
             .iter()
-            .find_map(|(declared, inner)| (*declared == tool).then_some(inner))
+            .position(|declared| declared.id == tool)
     }
 
     /// Spend one request of the invocation's allowance.
@@ -839,7 +894,8 @@ impl Dispatch {
         Err(tool_error(&exhausted(self.limits.max_calls)))
     }
 
-    /// Run the admitted `tool` with `args` for `recipient` and record it.
+    /// Run the admitted tool at `at` with `args` for `recipient` and record
+    /// it.
     ///
     /// Arguments must be one JSON object within the argument limit, checked
     /// before anything is recorded. The record then starts, before the call
@@ -861,10 +917,10 @@ impl Dispatch {
     /// the tool's own error.
     ///
     /// # Panics
-    /// Panics when `tool` is not declared, which every caller checks first.
+    /// Panics when `at` is past the declared tools, which no caller passes.
     async fn call(
         self: &Arc<Self>,
-        tool: BuiltinTool,
+        at: usize,
         call_id: Option<&str>,
         args: Value,
         recipient: ToolRecipient,
@@ -880,9 +936,11 @@ impl Dispatch {
                 "the arguments exceed the {max}-byte tool argument limit"
             )));
         }
+        let tool = &self.declared[at];
+        let code_run = tool.id == BuiltinTool::CodeRun;
         let mut record = ToolCallRecord {
-            tool: tool.into(),
-            mcp_card: None,
+            tool: tool.id.clone(),
+            mcp_card: tool.card.clone(),
             arguments: args.clone(),
             recipient,
             output_sha256: None,
@@ -890,27 +948,35 @@ impl Dispatch {
             error: None,
         };
         let slot = self.calls.start(record.clone());
-        let result = match (&self.code, tool) {
-            (Some(code), BuiltinTool::CodeRun) => {
-                code.run(
+        let result = match (&self.code, code_run) {
+            (Some(code), true) => code
+                .run(
                     args,
                     ToolBridge {
                         dispatch: Arc::clone(self),
                     },
                 )
                 .await
-            }
-            (_, BuiltinTool::CodeRun) => self.invoke(tool, call_id, args).await,
+                .map(ToolOutput::from),
+            (_, true) => self.invoke(at, call_id, args).await,
             _ => {
                 let permit = Mutex::new(Some(self.permit().await?));
-                ACTIVE.scope(permit, self.invoke(tool, call_id, args)).await
+                ACTIVE.scope(permit, self.invoke(at, call_id, args)).await
             }
         };
         let result = result.and_then(|output| {
             // Encoding stops at the limit, so an oversized result never
-            // allocates more than the limit.
+            // allocates more than the limit. Media counts toward the limit
+            // and the digest after the value.
             let mut writer = Capped::new(self.limits.max_result_bytes);
-            match serde_json::to_writer(&mut writer, &output) {
+            let encoded = serde_json::to_writer(&mut writer, &output.value).and_then(|()| {
+                if output.media.is_empty() {
+                    Ok(())
+                } else {
+                    serde_json::to_writer(&mut writer, &output.media)
+                }
+            });
+            match encoded {
                 Ok(()) => {}
                 Err(error) if error.is_io() => {
                     return Err(ToolError::Invocation {
@@ -926,11 +992,12 @@ impl Dispatch {
             Ok((output, writer.bytes))
         });
         match result {
-            Ok((value, bytes)) => {
+            Ok((ToolOutput { value, media }, bytes)) => {
                 record.output_sha256 = Some(Sha256Hex::digest(&bytes));
                 record.returned_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 Ok(Delivery {
                     value,
+                    media,
                     calls: self.calls.clone(),
                     slot,
                     record,
@@ -944,26 +1011,25 @@ impl Dispatch {
         }
     }
 
-    /// Invoke declared `tool`'s registry entry with `args`, for provider
-    /// call `call_id` when the model made the request.
+    /// Invoke the declared tool at `at` with `args`, for provider call
+    /// `call_id` when the model made the request; only such a call keeps
+    /// the media the tool returns.
     ///
     /// # Errors
     /// Returns the tool's own error.
     ///
     /// # Panics
-    /// Panics when `tool` is not declared, which every caller checks first.
+    /// Panics when `at` is past the declared tools, which no caller passes.
     async fn invoke(
         &self,
-        tool: BuiltinTool,
+        at: usize,
         call_id: Option<&str>,
         args: Value,
-    ) -> Result<Value, ToolError> {
-        let inner = self
-            .declared(tool)
-            .expect("only declared tools are dispatched");
+    ) -> Result<ToolOutput, ToolError> {
+        let inner = &self.declared[at].inner;
         match call_id {
-            Some(call_id) => inner.invoke_call(call_id, args).await,
-            None => inner.invoke(args).await,
+            Some(call_id) => inner.invoke_content(call_id, args).await,
+            None => inner.invoke(args).await.map(ToolOutput::from),
         }
     }
 
@@ -1034,6 +1100,8 @@ fn failed(mut record: ToolCallRecord, error: &ToolError) -> ToolCallRecord {
 pub struct Delivery {
     /// The result.
     value: Value,
+    /// Media returned with the result, for a model's provider call.
+    media: Vec<skald_spec::MediaRef>,
     /// The logical invocation's records.
     calls: ToolCalls,
     /// The call's record slot.
@@ -1053,6 +1121,16 @@ impl Delivery {
     pub fn deliver(self) -> Value {
         self.calls.finish(self.slot, self.record);
         self.value
+    }
+
+    /// Record the value and its media as returned to the model and hand
+    /// both over.
+    fn deliver_content(self) -> ToolOutput {
+        self.calls.finish(self.slot, self.record);
+        ToolOutput {
+            value: self.value,
+            media: self.media,
+        }
     }
 
     /// Record that the value never reached its recipient because of
@@ -1113,14 +1191,15 @@ impl ToolBridge {
     ///
     /// # Errors
     /// Returns `WYRD_AGENT_404_TOOL_NOT_IN_AGENT` for any other name.
-    fn resolve(&self, name: &str) -> Result<BuiltinTool, ToolError> {
+    fn resolve(&self, name: &str) -> Result<usize, ToolError> {
         BuiltinTool::from_name(name)
             .filter(|tool| {
                 !matches!(
                     tool,
                     BuiltinTool::CodeRun | BuiltinTool::FsWrite | BuiltinTool::Publish
-                ) && self.dispatch.declared(*tool).is_some()
+                )
             })
+            .and_then(|tool| self.dispatch.declared(tool))
             .ok_or_else(|| {
                 tool_error(&WyrdError::AgentToolNotInAgent {
                     message: "code may call only the Agent's declared tools other than \
@@ -1151,27 +1230,19 @@ impl ToolBridge {
     }
 }
 
-/// A declared built-in as the model calls it, recorded with recipient
+/// A declared tool as the model calls it, recorded with recipient
 /// `model`.
 struct RecordedTool {
-    /// The built-in the record names.
-    tool: BuiltinTool,
-    /// Provider-safe name.
-    name: String,
+    /// Where the tool sits in the dispatch's declared tools.
+    at: usize,
     /// The attempt's shared dispatch.
     dispatch: Arc<Dispatch>,
 }
 
 impl RecordedTool {
-    /// The registry tool behind this name.
-    ///
-    /// # Panics
-    /// Panics when the tool is not declared, which [`ToolSession::resolve`]
-    /// prevents.
+    /// The executable tool behind this name.
     fn inner(&self) -> &Arc<dyn AgentTool> {
-        self.dispatch
-            .declared(self.tool)
-            .expect("every recorded tool is declared")
+        &self.dispatch.declared[self.at].inner
     }
 }
 
@@ -1179,7 +1250,7 @@ impl RecordedTool {
 impl AgentTool for RecordedTool {
     /// The provider-safe name.
     fn name(&self) -> &str {
-        &self.name
+        &self.dispatch.declared[self.at].name
     }
 
     /// The bound tool's description.
@@ -1205,7 +1276,7 @@ impl AgentTool for RecordedTool {
     async fn invoke(&self, args: Value) -> Result<Value, ToolError> {
         self.dispatch.spend()?;
         self.dispatch
-            .call(self.tool, None, args, ToolRecipient::Model)
+            .call(self.at, None, args, ToolRecipient::Model)
             .await
             .map(Delivery::deliver)
     }
@@ -1218,9 +1289,22 @@ impl AgentTool for RecordedTool {
     async fn invoke_call(&self, call_id: &str, args: Value) -> Result<Value, ToolError> {
         self.dispatch.spend()?;
         self.dispatch
-            .call(self.tool, Some(call_id), args, ToolRecipient::Model)
+            .call(self.at, Some(call_id), args, ToolRecipient::Model)
             .await
             .map(Delivery::deliver)
+    }
+
+    /// Spend one request, then run and record the model's provider call
+    /// `call_id`, keeping the media the tool returns.
+    ///
+    /// # Errors
+    /// Returns the spend refusal or [`Dispatch::call`] failures.
+    async fn invoke_content(&self, call_id: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        self.dispatch.spend()?;
+        self.dispatch
+            .call(self.at, Some(call_id), args, ToolRecipient::Model)
+            .await
+            .map(Delivery::deliver_content)
     }
 }
 

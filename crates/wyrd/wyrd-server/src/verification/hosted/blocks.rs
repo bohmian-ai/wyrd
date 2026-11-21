@@ -33,7 +33,7 @@ use vala_verify::blocks::{
     PromptCardResolver, ToolSession, VerificationEngine,
 };
 use vala_verify::{TraceSource, TraceUnavailable};
-use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute};
+use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::vala::ids::TraceId;
@@ -466,10 +466,11 @@ impl AgentToolset for ExecutionBinding {
         workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         tools: &[BuiltinTool],
+        sources: &[McpSelection],
         producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         self.tools()
-            .open(id, workspace, deadline, tools, producer)
+            .open(id, workspace, deadline, tools, sources, producer)
             .await
     }
 }

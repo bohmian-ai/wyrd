@@ -23,8 +23,9 @@ pub use agent::{
     PromptCardResolver, block_error,
 };
 pub use tools::{
-    AgentToolset, CodeTool, Delivery, EvidenceReferences, HostWork, ToolBridge, ToolCalls,
-    ToolCallsOwner, ToolLimits, ToolSession, hold_permit, provider_tool_name, tool_error,
+    AgentToolset, CodeTool, Delivery, EvidenceReferences, ExternalBinding, HostWork, ToolBridge,
+    ToolCalls, ToolCallsOwner, ToolLimits, ToolSession, hold_permit, provider_tool_name,
+    tool_error,
 };
 pub use transform::VerdictTransformer;
 

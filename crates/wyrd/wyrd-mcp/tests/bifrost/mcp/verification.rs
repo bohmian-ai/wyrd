@@ -2906,6 +2906,219 @@ mod pg_tests {
         Ok(())
     }
 
+    /// A judge Agent authored with `tool_sources: [{kind: mcp, name: mlflow}]`
+    /// is offered the registered server's own tool. With an exact grant on
+    /// the Card UID and upstream tool, or with `tool:invoke` on everything,
+    /// the call reaches the server: the model receives its cells and its
+    /// image as image content, and the record names the tool by that UID
+    /// with the pinned Card version. Without a grant, or with a grant on
+    /// another upstream tool, the call is refused, nothing reaches the
+    /// server and nothing of it is returned. After a new version of the Card
+    /// is registered a new invocation binds it, and the exact grant on the
+    /// first version does not follow.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an offered tool, a tool result, a record, or the remote
+    /// server's call count differs from the expectation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_calls_the_registered_server() -> Result<(), McpJourneyError> {
+        use crate::external::{REMOTE_IMAGE, REMOTE_TOOL, RemoteMcp, card_at};
+        use wyrd_spec::card::agent::ExternalTool;
+
+        let judge = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+                let answered = body["messages"]
+                    .as_array()
+                    .is_some_and(|turns| turns.iter().any(|turn| turn["role"] == "tool"));
+                let (finish, message) = if answered {
+                    (
+                        "stop",
+                        serde_json::json!({"role": "assistant", "content": AGREES}),
+                    )
+                } else {
+                    (
+                        "tool_calls",
+                        serde_json::json!({
+                            "role": "assistant", "content": null,
+                            "tool_calls": [{
+                                "id": "search", "type": "function",
+                                "function": {
+                                    "name": "mlflow_search_runs",
+                                    "arguments": r#"{"experiment":"churn"}"#,
+                                },
+                            }],
+                        }),
+                    )
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-source-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &url)?;
+        let first = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        let exact = |tool: &str| {
+            Permission::tool_invoke(ExternalTool {
+                mcp_card_uid: first_uid.clone(),
+                tool: tool.to_owned(),
+            })
+        };
+        server
+            .seed_role("mcp_source_exact", &[exact(REMOTE_TOOL)])
+            .await?;
+        server
+            .seed_role("mcp_source_other", &[exact("delete_run")])
+            .await?;
+        server
+            .seed_role("mcp_source_any", &[Permission::tool_invoke_any()])
+            .await?;
+
+        let reader = connect(&server, &admin).await?;
+
+        // Run the judge as a Service holding `role`; return the tool result
+        // its model received and the call's record.
+        let run = async |name: &str,
+                         role: Option<&str>|
+               -> Result<(String, JsonValue), McpJourneyError> {
+            let mut roles = vec!["editor", "mcp_judge_invoker"];
+            roles.extend(role);
+            let principal = server.bootstrap_service(name, &roles).await?;
+            let caller = connect(&server, &principal).await?;
+            let before = judge.received_requests().await.map_or(0, |seen| seen.len());
+            let state = structured(caller.call_tool(call(EXECUTE, request.clone())?).await?)?;
+            caller.cancel().await?;
+            let id = text(&state, "/execution_id")?;
+            settle(&reader, id).await?;
+            let described = details(&reader, id).await?;
+            let record = described["outcome"]["requirements"][0]["tool_calls"][0].clone();
+            assert!(record.is_object(), "{state} {described}");
+            let turns = judge
+                .received_requests()
+                .await
+                .ok_or("the judge records requests")?;
+            let last: JsonValue =
+                serde_json::from_slice(&turns.last().ok_or("the judge was asked")?.body)?;
+            assert!(turns.len() > before, "the judge was asked");
+            let offered: Vec<&str> = last["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .collect();
+            assert_eq!(
+                offered,
+                ["mlflow_search_runs"],
+                "the remote catalog is offered"
+            );
+            Ok((last["messages"].to_string(), record))
+        };
+
+        for (name, role) in [
+            ("mcp-source-exact", "mcp_source_exact"),
+            ("mcp-source-any", "mcp_source_any"),
+        ] {
+            let served = remote.calls();
+            let (messages, record) = run(name, Some(role)).await?;
+            assert_eq!(remote.calls(), served + 1, "{role}: the server answered");
+            assert!(
+                messages.contains("remote-mlflow-fixture")
+                    && messages.contains(&format!("data:image/png;base64,{REMOTE_IMAGE}")),
+                "{role}: the model receives the cells and the image as image content: {messages}"
+            );
+            assert_eq!(
+                record["tool"],
+                serde_json::json!({"mcp_card_uid": first_uid.to_string(), "tool": REMOTE_TOOL}),
+                "{record}"
+            );
+            assert_eq!(record["mcp_card"]["version"], "1.0.0", "{record}");
+            assert_eq!(record["mcp_card"]["uid"], first_uid.to_string(), "{record}");
+            assert!(record.get("error").is_none(), "{record}");
+        }
+
+        let refused =
+            async |name: &str, role: Option<&str>| -> Result<JsonValue, McpJourneyError> {
+                let served = remote.calls();
+                let (messages, record) = run(name, role).await?;
+                assert_eq!(remote.calls(), served, "{name}: nothing reached the server");
+                assert!(
+                    messages.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                        && !messages.contains("remote-mlflow-fixture")
+                        && !messages.contains(REMOTE_IMAGE),
+                    "{name}: the refusal returns nothing of the server: {messages}"
+                );
+                assert!(
+                    record["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("WYRD_PERMISSION_403_DENIED_RBAC"))
+                        && record["returned_bytes"] == 0,
+                    "{record}"
+                );
+                Ok(record)
+            };
+        refused("mcp-source-ungranted", None).await?;
+        refused("mcp-source-other", Some("mcp_source_other")).await?;
+
+        // A new version is a new Card: a new invocation binds it, and the
+        // exact grant on the first version does not follow.
+        let next = dir.path().join("next.yaml");
+        std::fs::write(
+            &next,
+            std::fs::read_to_string(&card)?.replace(r#"version: "1.0.0""#, r#"version: "1.1.0""#),
+        )?;
+        let second = Box::pin(cards.declare_from_path(&next)).await?.root;
+        let record = refused("mcp-source-exact-next", Some("mcp_source_exact")).await?;
+        assert_eq!(record["mcp_card"]["version"], "1.1.0", "{record}");
+        assert_eq!(
+            record["tool"]["mcp_card_uid"],
+            second.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "{record}"
+        );
+        server.shutdown().await?;
+        Ok(())
+    }
+
     /// The one `group_end` binding of the Service `service_uid`, discovered
     /// over MCP: its Card names its bindings and each binding's status says
     /// whether it pins `group_end` settings.

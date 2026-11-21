@@ -252,7 +252,7 @@ fn reading_tools_need_a_declared_workspace() {
             (BuiltinTool::Publish, Some(&producer)),
         ] {
             let refused = tools
-                .open(&id, &none, deadline, &[tool], producer)
+                .open(&id, &none, deadline, &[tool], &[], producer)
                 .await
                 .err()
                 .expect("refused");
@@ -269,7 +269,7 @@ fn reading_tools_need_a_declared_workspace() {
         ] {
             assert!(
                 tools
-                    .open(&id, &none, deadline, declared, None)
+                    .open(&id, &none, deadline, declared, &[], None)
                     .await
                     .is_ok(),
                 "{declared:?}"

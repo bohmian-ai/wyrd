@@ -183,6 +183,7 @@ impl AgentToolset for FixedToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1283,6 +1284,7 @@ impl AgentToolset for ReferencedToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1659,6 +1661,7 @@ impl AgentToolset for BusyToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1936,6 +1939,7 @@ impl AgentToolset for BudgetToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -2238,6 +2242,7 @@ impl AgentToolset for ScriptToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -2484,6 +2489,7 @@ impl AgentToolset for HaltToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2674,6 +2680,7 @@ impl AgentToolset for RefusedToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -2939,6 +2946,7 @@ impl AgentToolset for InterruptToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let started = Arc::new(tokio::sync::Semaphore::new(0));
@@ -3201,6 +3209,7 @@ impl AgentToolset for SettlingToolset {
         _workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let first = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
@@ -3639,6 +3648,7 @@ impl AgentToolset for WritingToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();

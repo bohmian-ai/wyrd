@@ -283,10 +283,31 @@ impl<F: PromptForm> AgentSpec<F> {
     /// repeats one, or two `mcp` sources select the same Card name, whose
     /// qualified tool names would collide.
     pub fn builtin_tools(&self) -> Result<Vec<BuiltinTool>, String> {
+        self.selected().map(|(tools, _)| tools)
+    }
+
+    /// What each `mcp` source selects, in source order, with the
+    /// `tool_names` entries under its `<name>.` prefix. Pure: no IO; the
+    /// host resolves each against the registered server when an invocation
+    /// starts.
+    ///
+    /// # Errors
+    /// Returns the refusal text of [`Self::builtin_tools`].
+    pub fn mcp_selections(&self) -> Result<Vec<McpSelection>, String> {
+        self.selected().map(|(_, sources)| sources)
+    }
+
+    /// The built-in and `mcp` selections of `tool_names` and
+    /// `tool_sources` together.
+    ///
+    /// # Errors
+    /// Returns the refusal text [`Self::builtin_tools`] documents.
+    fn selected(&self) -> Result<(Vec<BuiltinTool>, Vec<McpSelection>), String> {
         let builtin = |name: &str| {
             BuiltinTool::from_name(name).ok_or_else(|| format!("{name} is not a built-in tool"))
         };
         let mut tools = Vec::with_capacity(self.tool_names.len());
+        let mut sources = Vec::new();
         for name in &self.tool_names {
             if self.tool_sources.iter().any(|source| source.owns(name)) {
                 continue;
@@ -300,13 +321,29 @@ impl<F: PromptForm> AgentSpec<F> {
         for (index, source) in self.tool_sources.iter().enumerate() {
             let only = match source {
                 ToolSource::Wyrd { only } => only,
-                ToolSource::Mcp { name, .. } => {
+                ToolSource::Mcp {
+                    name,
+                    version,
+                    only,
+                } => {
                     let repeated = self.tool_sources[..index].iter().any(
                         |earlier| matches!(earlier, ToolSource::Mcp { name: other, .. } if other == name),
                     );
                     if repeated {
                         return Err(format!("mcp source {name} is selected more than once"));
                     }
+                    let prefix = format!("{name}.");
+                    sources.push(McpSelection {
+                        name: name.clone(),
+                        version: version.clone(),
+                        only: only.clone(),
+                        named: self
+                            .tool_names
+                            .iter()
+                            .filter_map(|tool| tool.strip_prefix(&prefix))
+                            .map(str::to_owned)
+                            .collect(),
+                    });
                     continue;
                 }
             };
@@ -326,7 +363,7 @@ impl<F: PromptForm> AgentSpec<F> {
                 }
             }
         }
-        Ok(tools)
+        Ok((tools, sources))
     }
 }
 
@@ -361,6 +398,41 @@ pub enum ToolSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only: Option<Vec<String>>,
     },
+}
+
+/// What one `mcp` source selects of its server's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSelection {
+    /// The `Mcp` Card name.
+    pub name: CardName,
+    /// The exact version; `None` resolves the latest Active one.
+    pub version: Option<VersionBlock>,
+    /// The source's `only` names; `None` selects the whole catalog.
+    pub only: Option<Vec<String>>,
+    /// Upstream names `tool_names` selects under this source's prefix.
+    pub named: Vec<String>,
+}
+
+impl McpSelection {
+    /// The upstream names this selection requires the server to offer, each
+    /// once: its `only` names, then its `tool_names` entries.
+    #[must_use]
+    pub fn required(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for name in self.only.iter().flatten().chain(&self.named) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Whether the upstream tool `name` is selected: any tool of a whole
+    /// catalog, otherwise only a [required](Self::required) one.
+    #[must_use]
+    pub fn selects(&self, name: &str) -> bool {
+        self.only.is_none() || self.required().contains(&name)
+    }
 }
 
 impl ToolSource {
@@ -808,6 +880,16 @@ mod agent_spec_tests {
         assert_eq!(tools.len(), BuiltinTool::ALL.len() - 1, "each tool once");
         assert!(!tools.contains(&BuiltinTool::Publish));
         assert!(!spec.publishes());
+        let selections = spec.mcp_selections().expect("selects");
+        assert_eq!(selections.len(), 2, "one selection per mcp source");
+        assert!(
+            selections[0].selects("delete_run") && selections[0].required() == ["search_runs"],
+            "a whole catalog selects any tool and requires the named one"
+        );
+        assert!(
+            selections[1].selects("search_runs") && !selections[1].selects("delete_run"),
+            "only narrows to exact upstream names"
+        );
 
         let narrowed = agent(
             json!(["cards.get"]),

@@ -26,7 +26,10 @@ use crate::connectivity::McpJourneyError;
 const CHECKED_IN_URL: &str = "https://mlflow.internal.example/mcp";
 
 /// The remote server's one tool, defined only here: Wyrd holds no copy.
-const REMOTE_TOOL: &str = "search_runs";
+pub(crate) const REMOTE_TOOL: &str = "search_runs";
+
+/// The base64 PNG every [`REMOTE_TOOL`] result carries beside its cells.
+pub(crate) const REMOTE_IMAGE: &str = "iVBORw0KGgo=";
 
 /// A remote tool that never answers; only cancellation ends it.
 const HANGING_TOOL: &str = "hang";
@@ -142,12 +145,15 @@ impl RemoteMcp {
             .as_ref()
             .and_then(|arguments| arguments.get("experiment"))
             .cloned();
-        Ok(CallToolResult::structured(json!({
+        let mut result = CallToolResult::structured(json!({
             "experiment": experiment,
             "served_by": "remote-mlflow-fixture",
             "served": served,
-        }))
-        .into())
+        }));
+        result
+            .content
+            .push(rmcp::model::ContentBlock::image(REMOTE_IMAGE, "image/png"));
+        Ok(result.into())
     }
 }
 

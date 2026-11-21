@@ -12,7 +12,12 @@
 //! execution's [`Publications`], keyed by the provider's tool call so a
 //! repeated call returns its original receipt. Those
 //! owners still enforce their own permissions, so a tool grant never implies
-//! data access. Card and Bifrost descriptions and argument schemas are the
+//! data access. A selected `mcp` source adds the registered server's own
+//! tools as [`Remote`]s: the exact Card and its discovered definitions are
+//! pinned on the action's first attempt, and every call first authorizes and
+//! audits `tool:invoke` on the exact Card UID and upstream tool, then goes
+//! through [`crate::mcp::external::ExternalMcp`], which still enforces the
+//! registration and its destination. Card and Bifrost descriptions and argument schemas are the
 //! MCP catalog's, so both surfaces advertise one contract.
 
 use std::collections::BTreeMap;
@@ -26,18 +31,20 @@ use monty_types::format::StringRepr;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use skald_tool::{AgentTool, ToolError, ToolRegistry};
+use skald_spec::{MediaKind, MediaRef, MediaSource};
+use skald_tool::{AgentTool, ToolError, ToolOutput, ToolRegistry};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use vala_verify::blocks::{
-    AgentToolset, BlockError, CallInput, CodeTool, EvidenceReferences, ToolBridge, ToolLimits,
-    ToolSession, hold_permit, tool_error,
+    AgentToolset, BlockError, CallInput, CodeTool, EvidenceReferences, ExternalBinding, ToolBridge,
+    ToolLimits, ToolSession, hold_permit, tool_error,
 };
 use wyrd_runtime::Permission;
-use wyrd_spec::card::agent::BuiltinTool;
+use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::ListCardsRequest;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::{PublicationName, TaskId};
@@ -76,6 +83,12 @@ pub struct HostedTools {
     /// Python time left per Agent action, kept across its attempts so a
     /// retry never restores spent time.
     code_budgets: Mutex<BTreeMap<TaskId, Arc<Mutex<Duration>>>>,
+    /// The registered servers each Agent action bound on its first attempt,
+    /// kept across its attempts so a retry sees the same Cards and tools.
+    // ponytail: held for this process's run of the execution; a run resumed
+    // in another process binds again. Persist it with the action's
+    // checkpoint if a resumed action must keep its first binding.
+    sources: Mutex<BTreeMap<TaskId, Arc<Vec<Pinned>>>>,
     /// The execution state `publish` accepts into; `None` for tools bound
     /// to no execution, which cannot publish.
     execution: Option<Arc<RunState>>,
@@ -104,6 +117,7 @@ impl HostedTools {
             workspaces,
             sandbox,
             code_budgets: Mutex::new(BTreeMap::new()),
+            sources: Mutex::new(BTreeMap::new()),
             execution: None,
             limits,
             envelopes: Envelopes::default(),
@@ -137,6 +151,76 @@ impl HostedTools {
     }
 }
 
+impl HostedTools {
+    /// The servers `sources` select for action `id`: bound on its first
+    /// attempt, the same binding on every later one.
+    ///
+    /// Each source resolves its exact `Mcp` Card in the caller's tenant
+    /// once, then discovers the server's tools and keeps the selected ones.
+    ///
+    /// # Errors
+    /// Returns [`BlockError::Terminal`] when a Card is not registered or
+    /// its server cannot be listed, or a selected tool is not offered.
+    async fn pinned(
+        &self,
+        id: &TaskId,
+        sources: &[McpSelection],
+    ) -> Result<Arc<Vec<Pinned>>, BlockError> {
+        let held = |pins: &Mutex<BTreeMap<TaskId, Arc<Vec<Pinned>>>>| {
+            pins.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(id)
+                .cloned()
+        };
+        if let Some(pinned) = held(&self.sources) {
+            return Ok(pinned);
+        }
+        let terminal = |source: &McpSelection, reason: String| BlockError::Terminal {
+            reason: format!("mcp source {}: {reason}", source.name),
+        };
+        let tenant = self.caller.data_tenant_id;
+        let mut pinned = Vec::with_capacity(sources.len());
+        for source in sources {
+            let external = &self.state.external_mcp;
+            let card = external
+                .resolve(tenant, &source.name, source.version.as_ref())
+                .await
+                .map_err(|error| terminal(source, error.to_string()))?;
+            let mut tools = external
+                .tools(tenant, &card)
+                .await
+                .map_err(|error| terminal(source, error.to_string()))?;
+            if let Some(missing) = source
+                .required()
+                .into_iter()
+                .find(|name| !tools.iter().any(|tool| tool.name == *name))
+            {
+                return Err(terminal(
+                    source,
+                    format!("the server offers no tool named {missing}"),
+                ));
+            }
+            tools.retain(|tool| source.selects(&tool.name));
+            pinned.push(Pinned { card, tools });
+        }
+        Ok(Arc::clone(
+            self.sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(pinned)),
+        ))
+    }
+}
+
+/// One registered server as an Agent action bound it.
+struct Pinned {
+    /// The exact `Mcp` Card, with its UID.
+    card: CardRef,
+    /// The selected tools as the server defined them when bound.
+    tools: Vec<rmcp::model::Tool>,
+}
+
 #[async_trait]
 impl AgentToolset for HostedTools {
     /// Materialize the workspace when a declared tool runs in one, then
@@ -146,15 +230,18 @@ impl AgentToolset for HostedTools {
     /// # Errors
     /// Returns [`BlockError::Terminal`] when a filesystem reading tool is
     /// declared without a workspace or a scratch writer, or `publish` without a step `producer`
-    /// or an execution to accept into, plus [`Workspaces::open`] failures.
+    /// or an execution to accept into, plus [`Self::pinned`] and
+    /// [`Workspaces::open`] failures.
     async fn open(
         &self,
         id: &TaskId,
         workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         tools: &[BuiltinTool],
+        sources: &[McpSelection],
         producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
+        let pinned = self.pinned(id, sources).await?;
         if workspace.is_empty()
             && tools.iter().any(|tool| tool.is_filesystem())
             && !tools.iter().any(|tool| tool.writes_scratch())
@@ -213,6 +300,29 @@ impl AgentToolset for HostedTools {
                     reason: error.to_string(),
                 })?;
         }
+        let external = pinned
+            .iter()
+            .flat_map(|source| source.tools.iter().map(move |tool| (source, tool)))
+            .filter_map(|(source, tool)| {
+                let id = ExternalTool {
+                    mcp_card_uid: source.card.uid.clone()?,
+                    tool: tool.name.to_string(),
+                };
+                Some(ExternalBinding {
+                    tool: id.clone(),
+                    card: source.card.clone(),
+                    inner: Arc::new(Remote {
+                        name: format!("{}_{}", source.card.name, tool.name)
+                            .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-'), "_"),
+                        description: tool.description.as_deref().unwrap_or_default().to_owned(),
+                        input_schema: Value::Object((*tool.input_schema).clone()),
+                        id,
+                        card: source.card.clone(),
+                        invocation: Arc::clone(&invocation),
+                    }),
+                })
+            })
+            .collect();
         let work = invocation.work.clone();
         Ok(ToolSession::new(
             registry,
@@ -228,6 +338,7 @@ impl AgentToolset for HostedTools {
             work.wait().await;
         })
         .with_references(references)
+        .with_external(external)
         .with_code(invocation))
     }
 }
@@ -386,6 +497,78 @@ impl Invocation {
                 self.publish(call_id, parse(args)?).await
             }
         }
+    }
+
+    /// Authorize the external tool `id` of the pinned `card` for the
+    /// accepted caller, then call the registered server with `args`, timed
+    /// as one [`Envelope::Tool`].
+    ///
+    /// The decision is made and audited before anything is sent, so a
+    /// refused call reaches no server. The server's structured content, or
+    /// else its text, is the value; its images are returned as media.
+    ///
+    /// # Errors
+    /// Returns the tool-invoke denial, the registration and connection
+    /// failures of [`crate::mcp::external::ExternalMcp::call`], the
+    /// failure the server reports, and a refusal of content that is neither
+    /// text nor an image.
+    async fn remote(
+        &self,
+        id: &ExternalTool,
+        card: &CardRef,
+        args: Value,
+    ) -> Result<ToolOutput, ToolError> {
+        audit::authorize(
+            &self.state,
+            &self.caller,
+            &Permission::tool_invoke(id.clone()),
+            OPERATION,
+            &format!("{}/{}", id.mcp_card_uid, id.tool),
+        )
+        .map_err(|error| tool_error(&error))?;
+        let Value::Object(arguments) = args else {
+            return Err(ToolError::InvalidInput(
+                "tool arguments must be one JSON object".to_owned(),
+            ));
+        };
+        let request =
+            rmcp::model::CallToolRequestParams::new(id.tool.clone()).with_arguments(arguments);
+        let result = self
+            .envelopes
+            .time(
+                Envelope::Tool,
+                self.state
+                    .external_mcp
+                    .call(self.caller.data_tenant_id, card, request),
+            )
+            .await
+            .map_err(|error| tool_error(&error))?;
+        let mut text = String::new();
+        let mut media = Vec::new();
+        for block in result.content {
+            match block {
+                rmcp::model::ContentBlock::Text(part) => text.push_str(&part.text),
+                rmcp::model::ContentBlock::Image(image) => media.push(MediaRef {
+                    kind: MediaKind::Image,
+                    source: MediaSource::Base64 {
+                        mime_type: image.mime_type,
+                        data: image.data,
+                    },
+                }),
+                _ => {
+                    return Err(invocation(
+                        "the server returned content that is neither text nor an image".to_owned(),
+                    ));
+                }
+            }
+        }
+        if result.is_error == Some(true) {
+            return Err(invocation(text));
+        }
+        Ok(ToolOutput {
+            value: result.structured_content.unwrap_or(Value::String(text)),
+            media,
+        })
     }
 
     /// Retain `args`' source under its name for this step attempt, keyed by
@@ -666,6 +849,65 @@ impl AgentTool for Builtin {
         self.invocation
             .call(self.tool, Some(call_id), args, None)
             .await
+    }
+}
+
+/// One tool of a registered external MCP server bound to an invocation.
+struct Remote {
+    /// Provider-safe qualified name, `<card>_<tool>`.
+    name: String,
+    /// What the server says the tool does.
+    description: String,
+    /// The server's argument schema.
+    input_schema: Value,
+    /// The exact Card UID and upstream tool each call is authorized as.
+    id: ExternalTool,
+    /// The pinned Card the call goes to.
+    card: CardRef,
+    /// The invocation it runs in.
+    invocation: Arc<Invocation>,
+}
+
+#[async_trait]
+impl AgentTool for Remote {
+    /// The provider-safe qualified name.
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The server's description.
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The server's argument schema.
+    fn input_schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+
+    /// Any JSON value.
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+
+    /// Authorize, then call the server, keeping only the JSON value.
+    ///
+    /// # Errors
+    /// Returns [`Invocation::remote`] failures.
+    async fn invoke(&self, args: Value) -> Result<Value, ToolError> {
+        self.invocation
+            .remote(&self.id, &self.card, args)
+            .await
+            .map(|output| output.value)
+    }
+
+    /// Authorize, then call the server for a model's provider call, keeping
+    /// the images it returns.
+    ///
+    /// # Errors
+    /// Returns [`Invocation::remote`] failures.
+    async fn invoke_content(&self, _call_id: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        self.invocation.remote(&self.id, &self.card, args).await
     }
 }
 

@@ -465,6 +465,10 @@ impl AgentExecutor {
             .spec
             .builtin_tools()
             .map_err(|reason| BlockError::Terminal { reason })?;
+        let sources = resolved
+            .spec
+            .mcp_selections()
+            .map_err(|reason| BlockError::Terminal { reason })?;
         if declared.is_empty() && !call.workspace.is_empty() {
             return Err(terminal("a workspace needs a filesystem or code tool"));
         }
@@ -495,7 +499,7 @@ impl AgentExecutor {
             .bind(resolved.prompt, inputs, slots, by_reference)
             .await?;
         let started = phase_end("bind", started);
-        let session = if declared.is_empty() {
+        let session = if declared.is_empty() && sources.is_empty() {
             None
         } else {
             let toolset = self
@@ -503,7 +507,7 @@ impl AgentExecutor {
                 .as_ref()
                 .ok_or_else(|| terminal("this host provides no built-in tools"))?;
             let session = toolset
-                .open(id, workspace, *deadline, &declared, producer)
+                .open(id, workspace, *deadline, &declared, &sources, producer)
                 .await?;
             session.register_with(calls);
             Some(session)

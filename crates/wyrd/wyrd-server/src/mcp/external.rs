@@ -34,11 +34,12 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
 use url::Url;
 use wyrd_auth_oidc::screening::read_bounded_body;
 use wyrd_auth_oidc::{ScreenError, ScreenedHttp};
+use wyrd_semver::{VersionBlock, VersionRange};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::mcp::McpSpec;
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::CardUid;
+use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::operator_connection::{
     ConnectionSecret, HttpAuthScheme, HttpsOrigin, OperatorConnectionConfig,
     OperatorConnectionStatus,
@@ -211,6 +212,47 @@ impl ExternalMcp {
             }),
             connections: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The exact registered `Mcp` Card `name` of `tenant`, with its UID:
+    /// `version` when given, otherwise the latest stable Active version.
+    ///
+    /// # Errors
+    /// Returns the registry's not-found or unavailable errors; another
+    /// tenant's Card is not found.
+    pub async fn resolve(
+        &self,
+        tenant: DataTenantId,
+        name: &CardName,
+        version: Option<&VersionBlock>,
+    ) -> Result<CardRef, WyrdError> {
+        let mut conn = self
+            .postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(registry_db_error)?;
+        let row = match version {
+            Some(version) => {
+                wyrd_sql::queries::cards::get_card_by_ref(&mut conn, CardKind::Mcp, name, version)
+                    .await?
+            }
+            None => {
+                wyrd_sql::queries::cards::get_latest_card_by_range(
+                    &mut conn,
+                    CardKind::Mcp,
+                    name,
+                    &VersionRange::default(),
+                )
+                .await?
+            }
+        };
+        conn.commit().await.map_err(registry_db_error)?;
+        Ok(CardRef {
+            kind: CardKind::Mcp,
+            name: row.name,
+            version: row.version,
+            uid: Some(row.card_uid),
+        })
     }
 
     /// Discover every tool the registered server `card` of `tenant` offers,

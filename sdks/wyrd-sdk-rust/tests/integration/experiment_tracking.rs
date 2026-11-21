@@ -11,10 +11,9 @@ use wyrd_ai::experiments::{
     Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
     RunStatus, SortDirection, SourceFilter, StartRun,
 };
-use wyrd_ai::github::GithubConnection;
 use wyrd_ai::verify::{Artifact, Data, Model};
 use wyrd_testing::WyrdTestServer;
-use wyrd_testing::github::{GithubAppMock, GithubBrowser};
+use wyrd_testing::github::GithubAppMock;
 
 use crate::support::Deployment;
 
@@ -92,23 +91,7 @@ async fn with_repository() -> (GithubAppMock, Deployment, CardRef) {
     let deployment =
         Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
     let key = deployment.key("github_admin", &["admin"]).await;
-    let receipt = GithubConnection::connect_with(&deployment.client(&key))
-        .await
-        .expect("handle connects")
-        .begin()
-        .await
-        .expect("connection begins");
-    let answer = GithubBrowser::sign_in(
-        deployment.server().base_url().expect("bound"),
-        deployment.server().pg_fixture().tenant_slug(),
-        &key,
-    )
-    .await
-    .expect("browser signs in")
-    .open(receipt.authorization_url.as_str())
-    .await
-    .expect("browser navigates");
-    assert_eq!(answer.status, 200, "{:?}", answer.body);
+    deployment.connect_github(&key).await;
 
     let dir = tempfile::tempdir().expect("a directory is created");
     let path = dir.path().join("repository.yaml");

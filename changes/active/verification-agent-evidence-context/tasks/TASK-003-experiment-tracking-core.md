@@ -63,7 +63,8 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      Schema: `crates/vala/vala-bifrost-redux/src/tables/experiments.rs`
      `tests::tracking_tables_match_the_approved_schema` (C6).
    - **RED:** C1 selector `trial_records_and_reads_back`, before server code: the
-     start request failed with 404 on the missing tracking resource. **GREEN:** C1.
+     start request failed because the server had no tracking resource (the exact
+     failure text was not retained). **GREEN:** C1.
    - **Status:** PASS. TDD: test-first.
 2. **Observe an active sparse writer** (REQ-003, REQ-005). Log one metric and make
    no further logging call. Bounded public reads eventually see that step before
@@ -202,8 +203,8 @@ Reuse and deviations:
   The UI brand render notes under `wyrd-ui/brand` still describe the old fields.
 - Hardware recording is carried on the wire but no producer records it here.
 - The client validates record shape and leaves context existence to the server.
-- The Rust search journey repeats the GitHub-connected deployment setup used by
-  two other journeys instead of extracting a shared fixture.
+- The GitHub connection step three Rust journeys repeated is now one
+  `Deployment::connect_github` in the journey support module.
 - Docs: the MCP tools reference and generated error reference cover tracking; no
   guide page, which needs a journey-tested example and belongs with the Python
   and TypeScript recording experience.

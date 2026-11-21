@@ -18,7 +18,7 @@ mod pg_tests {
     use wyrd_spec::verification::VerificationExecutionStatus;
     use wyrd_spec::verification::execution::VerificationExecutionState;
     use wyrd_testing::WyrdTestServer;
-    use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
+    use wyrd_testing::github::{GithubAppMock, PullRequest};
 
     use crate::support::{Deployment, declare, declared, fixture};
 
@@ -37,31 +37,8 @@ mod pg_tests {
         let deployment =
             Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
         let key = deployment.key("github_admin", &["admin"]).await;
-        let connection = GithubConnection::connect_with(&deployment.client(&key))
-            .await
-            .expect("handle connects");
-        associate(&deployment, &connection, &key).await;
+        let connection = deployment.connect_github(&key).await;
         (mock, deployment, connection, key)
-    }
-
-    /// Connect the fixture tenant through GitHub's pages as principal `key`.
-    ///
-    /// # Panics
-    /// Panics when the callback does not associate.
-    async fn associate(deployment: &Deployment, connection: &GithubConnection, key: &str) {
-        let receipt = connection.begin().await.expect("connection begins");
-        let mut browser = GithubBrowser::sign_in(
-            deployment.server().base_url().expect("bound"),
-            deployment.server().pg_fixture().tenant_slug(),
-            key,
-        )
-        .await
-        .expect("browser signs in");
-        let answer = browser
-            .open(receipt.authorization_url.as_str())
-            .await
-            .expect("browser navigates");
-        assert_eq!(answer.status, 200, "{:?}", answer.body);
     }
 
     /// A checkout of the checked-in `repository_declaration` fixtures whose
@@ -340,7 +317,7 @@ mod pg_tests {
 
         mock.add_installation(101, &[(1, "acme/api-renamed"), (2, "acme/web")]);
         connection.disconnect().await.expect("connection releases");
-        associate(&deployment, &connection, &key).await;
+        deployment.connect_github(&key).await;
         let renamed = declare_toml(&cards, &checkout(&mock, "acme/api-renamed"), "minimal")
             .await
             .expect("the renamed repository declares");

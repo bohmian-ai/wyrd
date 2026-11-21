@@ -145,19 +145,22 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      `statuses`, `include_pending` and a metric predicate. Ordering and cursor:
      `components::experiments::service::tests::unfinished_runs_sort_after_finished_ones`,
      `best_follows_the_direction_and_missing_metrics_are_last`,
-     `a_cursor_round_trips_and_a_forged_one_is_refused` (C8).
+     `a_cursor_round_trips_and_a_forged_one_is_refused` (C8). Query projection
+     (Tier 2, C9): `components::experiments::history::tests::latest_is_the_highest_step_then_newest_per_series`
+     and `history_pages_in_recording_order_within_a_context` run the reader's
+     own SQL on the query engine over rows the writer stages and decode them
+     with the reader's decoder.
    - **RED:** C1 selector `runs_are_found_by_what_they_recorded` failed on the
      default order only (Runs came back newest started first); the filters already
      existed. MCP: `experiments.start` absent from the catalog. CLI:
-     `unrecognized subcommand 'experiment'`. HTTP and C8: none, the behavior
-     existed. **GREEN:** C1, C3, C4, C5, C8.
+     `unrecognized subcommand 'experiment'`. HTTP, C8 and C9: none, the behavior
+     existed. **GREEN:** C1, C3, C4, C5, C8, C9.
    - **Limitations:** review PR distinct from producer commit is asserted only as
      the stored source carrying a commit and no PR field; no review PR is recorded
-     in this task. C8 are in-process tests of the ordering rule; the Bifrost
-     history projection itself is proven only through the Tier 1 journeys, with no
-     isolated Tier 2 test against a real query plane.
-   - **Status:** PASS for behavior, with the Tier 2 projection limit above open for
-     review. TDD: default order, MCP and CLI test-first; the rest after behavior.
+     in this task. C9 reads an in-memory table in the metrics table's
+     staged schema, with the ingest time column added by the test; the Iceberg
+     scan and the catalog's managed columns are exercised by the Tier 1 journeys.
+   - **Status:** PASS. TDD: default order, MCP and CLI test-first; the rest after behavior.
 
 ## Verification owners and runners
 
@@ -183,6 +186,7 @@ where it needs Postgres. All GREEN at the last commit.
 - **C5** `cargo test --locked -p wyrd-cli --test cli experiment_journey -- --test-threads=1`: 1 passed; `cargo nextest run --locked -p wyrd-cli --lib -E 'test(/^experiment::tests::/)'`: 1 passed.
 - **C6** `mise run test:bifrost:integration:redux`: 1038 passed.
 - **C7** `cargo nextest run --locked -p wyrd-spec --lib`: 797 passed, including `card::experiment::tests::run_membership_and_summaries_are_not_authored` (RED first: an authored `run_refs` decoded and was dropped).
+- **C9** `cargo nextest run --locked -p wyrd-server --lib -E 'test(/^components::experiments::history::tests::/)'`: 2 passed.
 - **C8** `cargo nextest run --locked -p wyrd-server --lib -E 'test(/^components::experiments::service::tests::/)'`: 3 passed.
 - Checks: `mise run fmt`, `lints`, `check:deps`, `check:tenant-isolation`, `codegen:check`, `py:lints`, `py:typecheck`, `ts:napi:check`, `ts:typecheck`, `ts:lints`, `docs:check`, and `git diff --check` over `crates sdks docs`: all pass.
 
@@ -205,6 +209,12 @@ Reuse and deviations:
 - The client validates record shape and leaves context existence to the server.
 - The GitHub connection step three Rust journeys repeated is now one
   `Deployment::connect_github` in the journey support module.
-- Docs: the MCP tools reference and generated error reference cover tracking; no
-  guide page, which needs a journey-tested example and belongs with the Python
-  and TypeScript recording experience.
+- Docs: the MCP tools reference, the `wyrd experiment` command reference
+  (`reference/experiment-commands.md`, its commands and refusals are the ones
+  the CLI journey runs) and the generated error reference cover tracking; HTTP
+  is the server's own OpenAPI document. No guide page: a guide needs a
+  journey-tested example file, which belongs with the Python and TypeScript
+  recording experience.
+- The query-projection tests sit in the server module that owns the projection
+  SQL, on the query engine as the drift projections are tested;
+  `vala-bifrost-redux` cannot link the server to run that SQL.

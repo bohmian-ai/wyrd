@@ -488,19 +488,7 @@ impl HistoryReader {
                  WHERE {RUN_ID} IN ({list}) GROUP BY {RUN_ID}"
             ))
             .await?,
-            // The latest observation of a series has the largest step, then
-            // the latest observation time, then the last recorded position.
-            self.rows(format!(
-                "SELECT {} FROM (SELECT {}, row_number() OVER (\
-                     PARTITION BY {RUN_ID}, name, model_card_uid, data_card_uid \
-                     ORDER BY step DESC, observed_at DESC, {RUN_SEQUENCE} DESC, \
-                              {RECORD_ORDINAL} DESC) AS series_position \
-                   FROM bifrost.experiments.metrics WHERE {RUN_ID} IN ({list})) AS ranked \
-                 WHERE series_position = 1",
-                Self::METRIC_COLUMNS,
-                Self::METRIC_COLUMNS,
-            ))
-            .await?,
+            self.rows(Self::latest_sql(&list)).await?,
             self.rows(format!(
                 "SELECT {RUN_ID}, card_uid, card_kind, role, context, logical_path, \
                         {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
@@ -576,6 +564,58 @@ impl HistoryReader {
         Ok(histories)
     }
 
+    /// The query for the latest observation of every metric series of the
+    /// Runs in the SQL list `list`.
+    ///
+    /// A series is one metric name in one exact Model and Data context. Its
+    /// latest observation has the largest step, then the latest observation
+    /// time, then the last recorded position.
+    fn latest_sql(list: &str) -> String {
+        format!(
+            "SELECT {} FROM (SELECT {}, row_number() OVER (\
+                 PARTITION BY {RUN_ID}, name, model_card_uid, data_card_uid \
+                 ORDER BY step DESC, observed_at DESC, {RUN_SEQUENCE} DESC, \
+                          {RECORD_ORDINAL} DESC) AS series_position \
+               FROM bifrost.experiments.metrics WHERE {RUN_ID} IN ({list})) AS ranked \
+             WHERE series_position = 1",
+            Self::METRIC_COLUMNS,
+            Self::METRIC_COLUMNS,
+        )
+    }
+
+    /// The query for up to `limit` observations of `run`'s metric `name`
+    /// in recording order, after the recorded position `after`, narrowed to
+    /// the exact Model and Data contexts given.
+    fn metric_history_sql(
+        run: Uuid,
+        name: &str,
+        (model_uid, data_uid): (Option<&str>, Option<&str>),
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> String {
+        let mut filter = format!(
+            "{RUN_ID} = {} AND name = {}",
+            ObservationWindow::text(&run.to_string()),
+            ObservationWindow::text(name)
+        );
+        for (column, uid) in [("model_card_uid", model_uid), ("data_card_uid", data_uid)] {
+            if let Some(uid) = uid {
+                filter = format!("{filter} AND {column} = {}", ObservationWindow::text(uid));
+            }
+        }
+        if let Some((sequence, ordinal)) = after {
+            filter = format!(
+                "{filter} AND ({RUN_SEQUENCE} > {sequence} OR ({RUN_SEQUENCE} = {sequence} \
+                 AND {RECORD_ORDINAL} > {ordinal}))"
+            );
+        }
+        format!(
+            "SELECT {} FROM bifrost.experiments.metrics WHERE {filter} \
+             ORDER BY {RUN_SEQUENCE}, {RECORD_ORDINAL} LIMIT {limit}",
+            Self::METRIC_COLUMNS
+        )
+    }
+
     /// Columns of one metric observation, in [`metric`] order.
     const METRIC_COLUMNS: &'static str = "run_id, name, value, step, observed_at, \
          wyrd_ingested_at, model_card_uid, data_card_uid, run_sequence, record_ordinal";
@@ -595,27 +635,13 @@ impl HistoryReader {
         after: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<Vec<RecordedMetric>, WyrdError> {
-        let mut filter = format!(
-            "{RUN_ID} = {} AND name = {}",
-            ObservationWindow::text(&run.to_string()),
-            ObservationWindow::text(name)
-        );
-        for (column, uid) in [("model_card_uid", model_uid), ("data_card_uid", data_uid)] {
-            if let Some(uid) = uid {
-                filter = format!("{filter} AND {column} = {}", ObservationWindow::text(uid));
-            }
-        }
-        if let Some((sequence, ordinal)) = after {
-            filter = format!(
-                "{filter} AND ({RUN_SEQUENCE} > {sequence} OR ({RUN_SEQUENCE} = {sequence} \
-                 AND {RECORD_ORDINAL} > {ordinal}))"
-            );
-        }
         let batches = self
-            .rows(format!(
-                "SELECT {} FROM bifrost.experiments.metrics WHERE {filter} \
-                 ORDER BY {RUN_SEQUENCE}, {RECORD_ORDINAL} LIMIT {limit}",
-                Self::METRIC_COLUMNS
+            .rows(Self::metric_history_sql(
+                run,
+                name,
+                (model_uid, data_uid),
+                after,
+                limit,
             ))
             .await?;
         let mut points = Vec::new();
@@ -715,4 +741,213 @@ fn metric(batch: &RecordBatch, row: usize) -> Result<RecordedMetric, WyrdError> 
         sequence: int(batch, RUN_SEQUENCE, row)?,
         ordinal: int(batch, RECORD_ORDINAL, row)?,
     })
+}
+
+/// The history projections run as the query plane runs them: the rows the
+/// writer stages, in the metrics table's schema, read by the reader's own SQL
+/// on the query engine and decoded by the reader's own decoder.
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone as _;
+    use datafusion::catalog::{
+        CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
+    };
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+
+    /// Second `second` of the fixture day.
+    fn at(second: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_800_000_000 + second, 0)
+            .single()
+            .expect("a valid instant")
+    }
+
+    /// One observation to record: metric name, value, step, the second it
+    /// was observed, and its exact Model context.
+    type Sample<'a> = (&'a str, f64, i64, i64, Option<&'a str>);
+
+    /// The rows operation `sequence` of Run `run` records for `samples`, as
+    /// the writer stages them, with the ingest time the catalog adds.
+    fn recorded(run: Uuid, sequence: i64, samples: &[Sample<'_>]) -> RecordBatch {
+        let metrics: Vec<Metric> = samples
+            .iter()
+            .map(|(name, value, step, ..)| {
+                Metric::new(*name, *value)
+                    .and_then(|metric| metric.with_step(*step))
+                    .expect("a valid metric")
+            })
+            .collect();
+        let rows: Vec<MetricRow<'_>> = metrics
+            .iter()
+            .zip(samples)
+            .map(|(metric, (.., observed, model))| MetricRow {
+                metric,
+                observed_at: at(*observed),
+                model_uid: model.map(str::to_owned),
+                data_uid: None,
+            })
+            .collect();
+        let staged = Operation {
+            run_id: run,
+            experiment_uid: "experiment-uid",
+            sequence,
+        }
+        .metrics(&rows)
+        .expect("the rows build");
+        let mut fields: Vec<Field> = staged
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        let mut columns = staged.columns().to_vec();
+        let ingested = instants(std::iter::repeat_n(Some(at(sequence)), staged.num_rows()));
+        fields.push(Field::new(
+            WYRD_INGESTED_AT,
+            ingested.data_type().clone(),
+            false,
+        ));
+        columns.push(ingested);
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("a metrics batch")
+    }
+
+    /// The observations `sql` selects from `bifrost.experiments.metrics`
+    /// holding `batches`, in the order the query returned them.
+    ///
+    /// # Panics
+    /// Panics when the SQL does not plan or run, or a row does not decode.
+    async fn read(sql: &str, batches: Vec<RecordBatch>) -> Vec<RecordedMetric> {
+        let schema = batches[0].schema();
+        let experiments = Arc::new(MemorySchemaProvider::new());
+        experiments
+            .register_table(
+                MetricsTable::NAME.to_owned(),
+                Arc::new(MemTable::try_new(schema, vec![batches]).expect("a table")),
+            )
+            .expect("the table registers");
+        let catalog = Arc::new(MemoryCatalogProvider::new());
+        catalog
+            .register_schema(MetricsTable::NAMESPACE, experiments)
+            .expect("the schema registers");
+        let context = SessionContext::new();
+        context.register_catalog("bifrost", catalog);
+        let answered = context
+            .sql(sql)
+            .await
+            .expect("the projection plans")
+            .collect()
+            .await
+            .expect("the projection runs");
+        let mut observations = Vec::new();
+        for batch in &answered {
+            for row in 0..batch.num_rows() {
+                observations.push(metric(batch, row).expect("an observation decodes"));
+            }
+        }
+        observations
+    }
+
+    /// The latest observation of a series is its highest step, then its
+    /// newest observation, then its last recorded position; a context is its
+    /// own series and another Run's rows are not read.
+    ///
+    /// # Panics
+    /// Panics when a series' latest value is another observation's.
+    #[tokio::test]
+    async fn latest_is_the_highest_step_then_newest_per_series() {
+        let (run, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let batches = vec![
+            recorded(
+                run,
+                1,
+                &[
+                    ("auc", 0.5, 1, 10, None),
+                    ("auc", 0.7, 2, 11, Some("model-a")),
+                    ("loss", 0.3, 5, 12, None),
+                ],
+            ),
+            // A later operation logs a higher step, an older step again, and
+            // the same step twice at one instant.
+            recorded(
+                run,
+                2,
+                &[
+                    ("auc", 0.9, 2, 20, None),
+                    ("auc", 0.6, 1, 21, None),
+                    ("loss", 0.2, 5, 12, None),
+                    ("loss", 0.1, 5, 12, None),
+                ],
+            ),
+            recorded(run, 3, &[("auc", 0.8, 2, 15, None)]),
+            recorded(other, 9, &[("auc", 1.0, 99, 99, None)]),
+        ];
+        let list = HistoryReader::run_list(&[run]);
+
+        let mut latest: Vec<(String, Option<String>, f64)> =
+            read(&HistoryReader::latest_sql(&list), batches)
+                .await
+                .into_iter()
+                .map(|metric| (metric.name, metric.model_uid, metric.value))
+                .collect();
+        latest.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+
+        assert_eq!(
+            latest,
+            [
+                ("auc".to_owned(), None, 0.9),
+                ("auc".to_owned(), Some("model-a".to_owned()), 0.7),
+                ("loss".to_owned(), None, 0.1),
+            ]
+        );
+    }
+
+    /// A metric's history is every sample in recording order, repeated
+    /// samples included, continued after a recorded position, bounded by the
+    /// page size, and narrowed to an exact context.
+    ///
+    /// # Panics
+    /// Panics when a page holds other samples or another order.
+    #[tokio::test]
+    async fn history_pages_in_recording_order_within_a_context() {
+        let run = Uuid::from_u128(1);
+        let batches = || {
+            vec![
+                recorded(
+                    run,
+                    2,
+                    &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
+                ),
+                recorded(
+                    run,
+                    1,
+                    &[
+                        ("auc", 0.5, 1, 10, None),
+                        ("loss", 0.3, 1, 10, None),
+                        ("auc", 0.7, 1, 10, Some("model-a")),
+                    ],
+                ),
+            ]
+        };
+        let page = async |context, after, limit| -> Vec<(i64, i64, f64)> {
+            let sql = HistoryReader::metric_history_sql(run, "auc", (context, None), after, limit);
+            read(&sql, batches())
+                .await
+                .into_iter()
+                .map(|metric| (metric.sequence, metric.ordinal, metric.value))
+                .collect()
+        };
+
+        assert_eq!(
+            page(None, None, 10).await,
+            [(1, 0, 0.5), (1, 2, 0.7), (2, 0, 0.9), (2, 1, 0.9)]
+        );
+        assert_eq!(page(None, None, 2).await, [(1, 0, 0.5), (1, 2, 0.7)]);
+        assert_eq!(
+            page(None, Some((1, 2)), 10).await,
+            [(2, 0, 0.9), (2, 1, 0.9)]
+        );
+        assert_eq!(page(Some("model-a"), None, 10).await, [(1, 2, 0.7)]);
+    }
 }

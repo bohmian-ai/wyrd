@@ -2834,6 +2834,7 @@ pub(crate) mod tests {
                         },
                         execution_route: wyrd_spec::ExecutionRoute::Native {},
                         tool_names: Vec::new(),
+                        tool_sources: Vec::new(),
                         run_config: AgentRunConfigSpec::default(),
                         verified_by: Vec::new(),
                     })),
@@ -3184,6 +3185,7 @@ pub(crate) mod tests {
             prompt: InlineableRef::Ref(prompt_ref.clone()),
             execution_route: wyrd_spec::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         })

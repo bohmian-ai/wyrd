@@ -1666,6 +1666,14 @@ fn unversioned_definitions_take_the_original_prompt_and_typed_values() {
     let writer = Agent::new("report-writer", None)
         .prompt(prompt.clone())
         .execution_route(wyrd_spec::ExecutionRoute::Native {})
+        .tool_sources([
+            wyrd_spec::ToolSource::Wyrd { only: None },
+            wyrd_spec::ToolSource::Mcp {
+                name: "mlflow".parse().expect("a Card name"),
+                version: None,
+                only: Some(vec!["search_runs".to_owned()]),
+            },
+        ])
         .run_config(wyrd_spec::AgentRunConfigSpec {
             max_iterations: Some(3),
             ..Default::default()
@@ -1723,6 +1731,11 @@ fn unversioned_definitions_take_the_original_prompt_and_typed_values() {
         "the original Prompt is held inline"
     );
     assert_eq!(agent.execution_route, wyrd_spec::ExecutionRoute::Native {});
+    assert_eq!(
+        serde_json::to_value(&agent.tool_sources).expect("tool sources serialize"),
+        json!([{"kind": "wyrd"}, {"kind": "mcp", "name": "mlflow", "only": ["search_runs"]}]),
+        "typed tool sources are held in their wire form"
+    );
     assert_eq!(agent.run_config.max_iterations, Some(3));
     let verifier = input
         .submissions

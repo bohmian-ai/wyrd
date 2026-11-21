@@ -174,6 +174,19 @@ class _GatewayRoute(TypedDict):
 ExecutionRouteWire: TypeAlias = _NativeRoute | _GatewayRoute
 """The canonical wire form of an ``ExecutionRoute``."""
 
+class _WyrdToolSource(TypedDict):
+    kind: Literal["wyrd"]
+    only: NotRequired[Sequence[str]]
+
+class _McpToolSource(TypedDict):
+    kind: Literal["mcp"]
+    name: str
+    version: NotRequired[str]
+    only: NotRequired[Sequence[str]]
+
+ToolSourceWire: TypeAlias = _WyrdToolSource | _McpToolSource
+"""The canonical wire form of a ``ToolSource``."""
+
 class AgentRunConfigWire(TypedDict, total=False):
     """The canonical wire form of an ``AgentRunConfig``; an omitted field keeps the runtime's default."""
 
@@ -1185,6 +1198,7 @@ FieldInput: TypeAlias = (
     | Prompt
     | ComparisonOperator
     | ExecutionRoute
+    | ToolSource
     | AgentRunConfig
     | ArtifactFile
     | CodeSource
@@ -1648,6 +1662,7 @@ class AgentFields(TypedDict, total=False):
     prompt: Prompt | FieldInput
     execution_route: ExecutionRoute | ExecutionRouteWire
     tool_names: Sequence[str]
+    tool_sources: Sequence[ToolSource | ToolSourceWire]
     run_config: AgentRunConfig | AgentRunConfigWire
     verified_by: Sequence[BindingInput]
 
@@ -1750,6 +1765,22 @@ class Agent:
 
     def add_tool_name(self, item: str) -> Self:
         """Append one entry to ``tool_names``; returns this value.
+
+        Args:
+            item: The entry, captured as it is now.
+        """
+        ...
+
+    def tool_sources(self, items: Iterable[ToolSource | ToolSourceWire]) -> Self:
+        """Set the whole ``tool_sources`` list, replacing every earlier entry; returns this value.
+
+        Args:
+            items: The new ``tool_sources`` entries.
+        """
+        ...
+
+    def add_tool_source(self, item: ToolSource | ToolSourceWire) -> Self:
+        """Append one entry to ``tool_sources``; returns this value.
 
         Args:
             item: The entry, captured as it is now.
@@ -4039,6 +4070,35 @@ class ExecutionRoute:
         """
         ...
 
+class ToolSource:
+    """A catalog of tools an Agent selects; selecting grants no permission."""
+
+    @staticmethod
+    def wyrd(*, only: Sequence[str] | None = None) -> ToolSource:
+        """Wyrd's own tools: every one except ``publish``, or exactly ``only``.
+
+        Args:
+            only: The tool names to select instead of the whole catalog.
+        """
+        ...
+
+    @staticmethod
+    def mcp(
+        name: str, *, version: str | None = None, only: Sequence[str] | None = None
+    ) -> ToolSource:
+        """The tools of the registered Mcp Card ``name``.
+
+        Args:
+            name: The Mcp Card name.
+            version: The exact Card version; ``None`` takes the latest Active
+                version when an invocation starts.
+            only: The server's tool names to select instead of all of them.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an invalid name or version.
+        """
+        ...
+
 class AgentRunConfig:
     """An Agent's canonical run configuration; unset fields stay absent and keep the
     runtime's defaults."""
@@ -4100,6 +4160,7 @@ __all__ = [
     "Service",
     "Step",
     "Table",
+    "ToolSource",
     "Trigger",
     "VerdictTransform",
     "VerificationResult",

@@ -1,0 +1,18 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: catalog-judged
+  version: 1.0.0
+spec:
+  description: A judge Agent that selects the whole Wyrd catalog decides whether the answer agrees.
+  inputs:
+    answer: {type: json}
+  requirements:
+    - id: agrees
+      statement: The answer agrees with the customer
+      check:
+        kind: agent
+        agent: ./catalog-agent.yaml
+        inputs:
+          claim: requirement.statement
+          answer: inputs.answer

@@ -180,6 +180,11 @@ pub use wyrd_spec::envelope::{Card, Spec};
 /// Where an Agent's model calls go, as declared on every Agent Card.
 pub use wyrd_spec::ExecutionRoute;
 
+/// A catalog of tools an Agent Card selects through `tool_sources`: Wyrd's
+/// own tools, or the tools of a registered Mcp Card. Selecting grants no
+/// permission.
+pub use wyrd_spec::ToolSource;
+
 /// The compact result `observe().verify` and `Execution::wait` return: the
 /// decided verdict and one judgment per requirement. `Execution::details`
 /// returns [`VerificationDetails`]: the same judgments with each exact

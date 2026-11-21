@@ -129,6 +129,7 @@ impl PyAgentCard {
             prompt: prompt.borrow().inner.clone(),
             execution_route: execution_route_from_py(execution_route, "execution_route")?,
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         };

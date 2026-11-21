@@ -39,7 +39,7 @@ pub mod trace;
 pub mod vala;
 pub mod verification;
 
-pub use card::agent::{AgentCard, AgentRunConfigSpec, AgentSpec, ExecutionRoute};
+pub use card::agent::{AgentCard, AgentRunConfigSpec, AgentSpec, ExecutionRoute, ToolSource};
 pub use card::data::{
     ArrowFormat, ArrowMeta, ColValue, ColorMode, CustomDataMeta, DataInterface, DataSchema,
     DataSpec, DataSplit, DataStats, HuggingfaceMeta, ImageFormat, ImageMeta, Inequality,

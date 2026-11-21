@@ -648,6 +648,26 @@ export class Agent extends AuthoredCard {
   }
 
   /**
+   * Set the whole `tool_sources` list, replacing every earlier entry and whatever it referenced.
+   *
+   * @param items - The new entries.
+   * @returns This value.
+   */
+  toolSources(items: Value<AgentFields, "tool_sources">): this {
+    return set(this, "tool_sources", items);
+  }
+
+  /**
+   * Append one entry to `tool_sources`; a repeated Mcp source is refused at validation.
+   *
+   * @param item - The entry.
+   * @returns This value.
+   */
+  addToolSource(item: Item<AgentFields, "tool_sources">): this {
+    return add(this, "tool_sources", item);
+  }
+
+  /**
    * Set the whole `verified_by` list, replacing every earlier entry and whatever it referenced.
    *
    * @param items - The new entries.

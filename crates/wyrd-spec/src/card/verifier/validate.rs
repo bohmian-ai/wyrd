@@ -844,25 +844,10 @@ where
             return Ok(());
         };
         self.validate_placeholders(call, resolved.prompt, path)?;
-        let tools = &resolved.agent.tool_names;
-        let mut builtins = Vec::with_capacity(tools.len());
-        for name in tools {
-            let Some(tool) = BuiltinTool::from_name(name) else {
-                return Err(invalid(
-                    "agent_tools",
-                    path,
-                    format!("{name} is not a built-in tool"),
-                ));
-            };
-            if builtins.contains(&tool) {
-                return Err(invalid(
-                    "agent_tools",
-                    path,
-                    format!("{name} is selected more than once"),
-                ));
-            }
-            builtins.push(tool);
-        }
+        let builtins = resolved
+            .agent
+            .builtin_tools()
+            .map_err(|refusal| invalid("agent_tools", path, refusal))?;
         let fs_tool = builtins.iter().any(|tool| tool.is_filesystem());
         if fs_tool
             && call.workspace.is_empty()
@@ -2409,6 +2394,57 @@ mod tests {
             json!(["publish"]),
         );
         assert_eq!(rule(&publishes), "agent_tools", "a check cannot publish");
+    }
+
+    /// A `wyrd` tool source selects the built-in catalog for a step or a
+    /// check Agent with or without a workspace, beside `tool_names` it may
+    /// repeat; a narrowed source obeys the same rules as the names it lists.
+    ///
+    /// # Panics
+    /// Panics when a valid selection is refused or an invalid one admitted.
+    #[test]
+    fn verifier_spec_admits_tool_sources() {
+        let sources = |pointer: &str, sources: Value| with(review(), pointer, sources);
+        for body in [
+            sources(
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "wyrd"}]),
+            ),
+            with(
+                sources(
+                    "/steps/1/action/agent/tool_sources",
+                    json!([{"kind": "wyrd"}]),
+                ),
+                "/steps/1/action/workspace",
+                json!({}),
+            ),
+            sources(
+                "/requirements/2/check/agent/tool_sources",
+                json!([{"kind": "wyrd"}, {"kind": "mcp", "name": "mlflow"}]),
+            ),
+        ] {
+            parse(&body).validate().expect("a wyrd source validates");
+        }
+        for (pointer, selected) in [
+            (
+                "/requirements/2/check/agent/tool_sources",
+                json!([{"kind": "wyrd", "only": ["publish"]}]),
+            ),
+            (
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "wyrd", "only": ["http.fetch"]}]),
+            ),
+            (
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow"}]),
+            ),
+        ] {
+            assert_eq!(
+                rule(&sources(pointer, selected.clone())),
+                "agent_tools",
+                "{selected}"
+            );
+        }
     }
 
     /// Check Agents in either position, inline or resolver-supplied, must

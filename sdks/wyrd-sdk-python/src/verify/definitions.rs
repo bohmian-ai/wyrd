@@ -33,8 +33,8 @@ use wyrd_client::verify::{
     InputSlot, Mcp, Model, Operator, Requirement, Service, Step, Table, Trigger, VerdictTransform,
     Verifier,
 };
-use wyrd_spec::ExecutionRoute;
 use wyrd_spec::envelope::CardKind;
+use wyrd_spec::{ExecutionRoute, ToolSource};
 
 use crate::observe::{invalid_argument, json_value};
 use crate::operators::to_python;
@@ -211,7 +211,7 @@ pub(crate) fn declarable(value: &Bound<'_, PyAny>) -> Option<Declarable<'static>
 /// A value at any authoring position: a Card, which becomes a sibling
 /// reference; an authoring or `wyrd.cards` `CardRef`, which stays external;
 /// an original `wyrd.prompt.Prompt`, held inline; a canonical
-/// `ComparisonOperator`, `ExecutionRoute` or `AgentRunConfig`; any other
+/// `ComparisonOperator`, `ExecutionRoute`, `ToolSource` or `AgentRunConfig`; any other
 /// authoring value; a `dict` or `list` composed entry by entry, so these may
 /// stand anywhere inside it; or plain JSON, such as a reference string.
 ///
@@ -262,6 +262,7 @@ fn nested(field: &str, value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Field
     values!(
         PyComparisonOperator,
         PyExecutionRoute,
+        PyToolSource,
         PyAgentRunConfig,
         PyCardRef,
         PyArtifactFile,
@@ -764,7 +765,10 @@ card_class! {
     /// An Agent Card: a prompt run through an execution route with tools.
     PyAgent(Agent) = "Agent" {
         one { prompt: field, execution_route: field, run_config: field }
-        list { tool_names, add_tool_name: string, verified_by, add_verified_by: binding }
+        list {
+            tool_names, add_tool_name: string, tool_sources, add_tool_source: field,
+            verified_by, add_verified_by: binding
+        }
         map {}
     }
 }
@@ -1601,6 +1605,49 @@ impl PyExecutionRoute {
     }
 }
 
+/// A catalog of tools an Agent selects: `ToolSource.wyrd()` for Wyrd's own
+/// tools, or `ToolSource.mcp(name)` for a registered Mcp Card's tools.
+/// Selecting grants no permission.
+#[pyclass(module = "wyrd.verify", name = "ToolSource", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyToolSource {
+    /// The shared native source.
+    inner: ToolSource,
+}
+
+#[pymethods]
+impl PyToolSource {
+    /// Wyrd's own tools: every one except `publish`, or exactly `only`.
+    #[staticmethod]
+    #[pyo3(signature = (*, only=None))]
+    fn wyrd(only: Option<Vec<String>>) -> Self {
+        Self {
+            inner: ToolSource::Wyrd { only },
+        }
+    }
+
+    /// The tools of the registered Mcp Card `name`: its latest Active
+    /// version unless `version` pins one, and every tool unless `only`
+    /// names them.
+    ///
+    /// # Errors
+    /// Raises `WYRD_SPEC_400_VALIDATION` for an invalid Card name or version.
+    #[staticmethod]
+    #[pyo3(signature = (name, *, version=None, only=None))]
+    fn mcp(name: &str, version: Option<&str>, only: Option<Vec<String>>) -> PyResult<Self> {
+        let inner = serde_json::from_value(
+            json!({"kind": "mcp", "name": name, "version": version, "only": only}),
+        )
+        .map_err(|error| invalid_argument("tool_sources", error))?;
+        Ok(Self { inner })
+    }
+
+    /// The canonical wire form, as `repr`.
+    fn __repr__(&self) -> String {
+        format!("ToolSource({})", json!(self.inner))
+    }
+}
+
 /// An Agent's canonical run configuration; an unset field stays absent so
 /// the runtime keeps its default.
 #[pyclass(module = "wyrd.verify", name = "AgentRunConfig", frozen, eq)]
@@ -1679,6 +1726,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyCodeSource>()?;
     module.add_class::<PyComparisonOperator>()?;
     module.add_class::<PyExecutionRoute>()?;
+    module.add_class::<PyToolSource>()?;
     module.add_class::<PyAgentRunConfig>()?;
     Ok(())
 }

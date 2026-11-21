@@ -187,6 +187,10 @@ pub struct AgentSpec<F: PromptForm = Compiled> {
     /// Runtime-local tool names resolved from a local Skald tool registry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_names: Vec<String>,
+    /// Whole tool catalogs selected beside `tool_names`; the two form one
+    /// deduplicated selection, and selecting a catalog grants no permission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_sources: Vec<ToolSource>,
     /// Agent run configuration.
     #[serde(default, skip_serializing_if = "is_default_run_config")]
     pub run_config: AgentRunConfigSpec,
@@ -200,9 +204,119 @@ impl<F: PromptForm> AgentSpec<F> {
     /// publications only queued execution keeps. Pure: no IO.
     #[must_use]
     pub fn publishes(&self) -> bool {
-        self.tool_names
-            .iter()
-            .any(|name| name == BuiltinTool::Publish.as_str())
+        let publish = |name: &String| name == BuiltinTool::Publish.as_str();
+        self.tool_names.iter().any(publish)
+            || self.tool_sources.iter().any(|source| {
+                matches!(source, ToolSource::Wyrd { only: Some(only) } if only.iter().any(publish))
+            })
+    }
+
+    /// The built-in tools this Agent selects: its `tool_names`, then what
+    /// each `wyrd` source adds, each tool once in selection order.
+    ///
+    /// A whole `wyrd` source selects every built-in except `publish`, which
+    /// retains content for a step's successors and is selected only by name.
+    /// A name under a selected `mcp` source's `<name>.` prefix is that
+    /// server's tool, bound when the invocation starts, and is skipped here.
+    /// Pure: no IO.
+    ///
+    /// # Errors
+    /// Returns the refusal text when a name is no built-in, `tool_names`
+    /// repeats one, or two `mcp` sources select the same Card name, whose
+    /// qualified tool names would collide.
+    pub fn builtin_tools(&self) -> Result<Vec<BuiltinTool>, String> {
+        let builtin = |name: &str| {
+            BuiltinTool::from_name(name).ok_or_else(|| format!("{name} is not a built-in tool"))
+        };
+        let mut tools = Vec::with_capacity(self.tool_names.len());
+        for name in &self.tool_names {
+            if self.tool_sources.iter().any(|source| source.owns(name)) {
+                continue;
+            }
+            let tool = builtin(name)?;
+            if tools.contains(&tool) {
+                return Err(format!("{name} is selected more than once"));
+            }
+            tools.push(tool);
+        }
+        for (index, source) in self.tool_sources.iter().enumerate() {
+            let only = match source {
+                ToolSource::Wyrd { only } => only,
+                ToolSource::Mcp { name, .. } => {
+                    let repeated = self.tool_sources[..index].iter().any(
+                        |earlier| matches!(earlier, ToolSource::Mcp { name: other, .. } if other == name),
+                    );
+                    if repeated {
+                        return Err(format!("mcp source {name} is selected more than once"));
+                    }
+                    continue;
+                }
+            };
+            let selected = match only {
+                Some(names) => names
+                    .iter()
+                    .map(|name| builtin(name))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => BuiltinTool::ALL
+                    .into_iter()
+                    .filter(|tool| *tool != BuiltinTool::Publish)
+                    .collect(),
+            };
+            for tool in selected {
+                if !tools.contains(&tool) {
+                    tools.push(tool);
+                }
+            }
+        }
+        Ok(tools)
+    }
+}
+
+/// One tool catalog an Agent selects whole, optionally narrowed to exact
+/// tool names.
+///
+/// Selection is authoring convenience only: every call still needs its own
+/// `tool:invoke` grant and the tool's resource permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolSource {
+    /// The server's own built-in catalog, run in-process under the
+    /// invocation's accepted caller. Never inferred from a URL or a name.
+    Wyrd {
+        /// Exact built-in names to select instead of the whole catalog.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<String>>,
+    },
+    /// A registered external `Mcp` Card's catalog, reached through its
+    /// registered connection; its tools are named `<name>.<tool>`.
+    Mcp {
+        /// The `Mcp` Card name.
+        #[cfg_attr(feature = "server", schema(value_type = String))]
+        name: CardName,
+        /// The exact version; omitted, the tenant's latest Active version is
+        /// resolved once when an invocation starts and kept for all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+        version: Option<VersionBlock>,
+        /// Exact upstream tool names to select instead of the whole catalog.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<String>>,
+    },
+}
+
+impl ToolSource {
+    /// Whether the qualified tool `name` belongs to this source: never for
+    /// `wyrd`, whose tools are the built-ins, and for `mcp` any name under
+    /// its `<name>.` prefix.
+    #[must_use]
+    pub fn owns(&self, name: &str) -> bool {
+        match self {
+            Self::Wyrd { .. } => false,
+            Self::Mcp { name: source, .. } => name
+                .strip_prefix(source.as_str())
+                .is_some_and(|rest| rest.len() > 1 && rest.starts_with('.')),
+        }
     }
 }
 
@@ -496,6 +610,7 @@ mod agent_spec_tests {
             prompt: InlineableRef::from(prompt()),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: vec!["search_docs".to_owned()],
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(7),
                 tool_concurrency_cap: Some(2),
@@ -532,6 +647,7 @@ mod agent_spec_tests {
             }),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         };
@@ -567,6 +683,7 @@ mod agent_spec_tests {
                 prompt: InlineableRef::from(prompt()),
                 execution_route: crate::card::agent::ExecutionRoute::Native {},
                 tool_names: Vec::new(),
+                tool_sources: Vec::new(),
                 run_config: AgentRunConfigSpec::default(),
                 verified_by: Vec::new(),
             },
@@ -588,6 +705,94 @@ mod agent_spec_tests {
             serde_json::from_value(serialized).expect("agent card round trips");
         assert_eq!(restored.name, card.name);
         assert_eq!(restored.spec, card.spec);
+    }
+
+    /// Tool sources decode from the tagged authored form, serialize exactly
+    /// as authored, and select built-ins as one deduplicated union with
+    /// `tool_names`; a whole `wyrd` source leaves `publish` to explicit
+    /// selection, and unknown fields, unknown built-ins, and a repeated
+    /// `mcp` name are refused.
+    ///
+    /// # Panics
+    /// Panics when a source does not round-trip, selects the wrong tools,
+    /// or a refused shape is admitted.
+    #[test]
+    fn tool_sources_round_trip_and_select_builtins() {
+        use serde_json::{Value, json};
+
+        use crate::card::agent::BuiltinTool;
+
+        let agent = |names: Value, sources: Value| -> Result<AgentSpec, serde_json::Error> {
+            let mut authored = json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+            });
+            if names != json!([]) {
+                authored["tool_names"] = names;
+            }
+            authored["tool_sources"] = sources;
+            serde_json::from_value(authored)
+        };
+        let sources = json!([
+            {"kind": "wyrd"},
+            {"kind": "mcp", "name": "mlflow"},
+            {"kind": "mcp", "name": "tracker", "version": "1.0.0", "only": ["search_runs"]},
+        ]);
+        let spec = agent(json!(["fs.read", "mlflow.search_runs"]), sources.clone())
+            .expect("sources decode");
+        assert_eq!(
+            serde_json::to_value(&spec).expect("encodes")["tool_sources"],
+            sources,
+            "sources serialize exactly as authored"
+        );
+        let tools = spec.builtin_tools().expect("selects");
+        assert_eq!(tools[0], BuiltinTool::FsRead, "tool_names come first");
+        assert_eq!(tools.len(), BuiltinTool::ALL.len() - 1, "each tool once");
+        assert!(!tools.contains(&BuiltinTool::Publish));
+        assert!(!spec.publishes());
+
+        let narrowed = agent(
+            json!(["cards.get"]),
+            json!([{"kind": "wyrd", "only": ["cards.get", "publish"]}]),
+        )
+        .expect("narrowed source decodes");
+        assert_eq!(
+            narrowed.builtin_tools().expect("selects"),
+            vec![BuiltinTool::CardsGet, BuiltinTool::Publish]
+        );
+        assert!(narrowed.publishes());
+
+        for (names, sources, why) in [
+            (
+                json!([]),
+                json!([{"kind": "wyrd", "only": ["http.fetch"]}]),
+                "an unknown built-in",
+            ),
+            (
+                json!(["mlflow.search_runs"]),
+                json!([{"kind": "wyrd"}]),
+                "an unselected source's tool",
+            ),
+            (
+                json!([]),
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow", "version": "2.0.0"}]),
+                "a repeated mcp name",
+            ),
+        ] {
+            let spec = agent(names, sources).expect("decodes");
+            assert!(spec.builtin_tools().is_err(), "{why} is refused");
+        }
+        for sources in [
+            json!([{"kind": "wyrd", "url": "http://localhost/mcp"}]),
+            json!([{"kind": "mcp"}]),
+            json!([{"kind": "http", "name": "mlflow"}]),
+            json!([{"kind": "mcp", "name": "mlflow", "version": "^1"}]),
+        ] {
+            assert!(
+                agent(json!([]), sources.clone()).is_err(),
+                "{sources} is refused"
+            );
+        }
     }
 
     /// T01: an Agent carries a Prompt in either authored form, inline or by

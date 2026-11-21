@@ -10,7 +10,7 @@ use skald_prompt::Prompt;
 use skald_spec::{PreparedSchemas, Prompt as PromptSpec};
 use skald_tool::{AgentTool, ToolError, ToolResolver};
 use wyrd_spec::{
-    AgentCard, AgentRunConfigSpec, AgentSpec, CardMetadata, ExecutionRoute,
+    AgentCard, AgentRunConfigSpec, AgentSpec, CardMetadata, ExecutionRoute, ToolSource,
     card::verifier::VerificationBinding,
     envelope::CardKind,
     error::WyrdError,
@@ -203,6 +203,9 @@ pub struct Agent {
     authored_prompt: Arc<Prompt>,
     /// Runtime-local tool names preserved for YAML round trips.
     pub(crate) tool_names: Vec<String>,
+    /// Selected tool catalogs, preserved for Card round trips; the server
+    /// binds them when it hosts the Agent, and a local run binds none.
+    pub(crate) tool_sources: Vec<ToolSource>,
     /// Stable id used for tracing and diagnostics.
     pub id: String,
     /// Resolved native prompt.
@@ -743,6 +746,7 @@ impl Agent {
             annotations: card.annotations,
         };
         agent.tool_names = card.spec.tool_names;
+        agent.tool_sources = card.spec.tool_sources;
         agent.authored_run_config = Some(card.spec.run_config);
         agent.verified_by = card.spec.verified_by;
         Ok(agent)
@@ -818,6 +822,7 @@ impl Agent {
             meta: CardMetadata::default(),
             prompt_ref,
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             id,
             authored_prompt: Arc::clone(&prompt),
             prompt,
@@ -846,6 +851,7 @@ impl Agent {
             prompt: self.prompt_ref().clone(),
             execution_route: self.execution_route.clone(),
             tool_names: self.tool_names.clone(),
+            tool_sources: self.tool_sources.clone(),
             run_config: self.run_config_spec(),
             verified_by: self.verified_by.clone(),
         }

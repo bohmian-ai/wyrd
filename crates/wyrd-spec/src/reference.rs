@@ -1158,6 +1158,7 @@ mod tests {
             prompt,
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         }

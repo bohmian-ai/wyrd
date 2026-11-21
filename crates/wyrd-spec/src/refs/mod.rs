@@ -650,6 +650,7 @@ mod completeness_tests {
             prompt: InlineableRef::Inline(Box::new(prompt())),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(1),
                 ..AgentRunConfigSpec::default()

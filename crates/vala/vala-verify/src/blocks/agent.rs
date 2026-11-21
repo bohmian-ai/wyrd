@@ -463,14 +463,8 @@ impl AgentExecutor {
         let route = self.route(id, &resolved.spec.execution_route)?;
         let declared = resolved
             .spec
-            .tool_names
-            .iter()
-            .map(|name| {
-                BuiltinTool::from_name(name).ok_or_else(|| BlockError::Terminal {
-                    reason: format!("unknown built-in tool {name}"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .builtin_tools()
+            .map_err(|reason| BlockError::Terminal { reason })?;
         if declared.is_empty() && !call.workspace.is_empty() {
             return Err(terminal("a workspace needs a filesystem or code tool"));
         }

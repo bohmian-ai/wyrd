@@ -946,6 +946,7 @@ pub(crate) fn reviewer(tools: &[&str]) -> AgentCall {
             prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
             execution_route: ExecutionRoute::Native {},
             tool_names: tools.iter().map(|&name| name.to_owned()).collect(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         })),

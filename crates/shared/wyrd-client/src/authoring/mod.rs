@@ -129,8 +129,8 @@ impl Captures {
 /// Artifacts, and local code files it references.
 ///
 /// It converts from any JSON [`Value`] or string, from the canonical typed
-/// values a field takes, such as a [`skald_prompt::Prompt`] or an
-/// [`wyrd_spec::ExecutionRoute`], and from every authoring value that can
+/// values a field takes, such as a [`skald_prompt::Prompt`], an
+/// [`wyrd_spec::ExecutionRoute`] or a [`wyrd_spec::ToolSource`], and from every authoring value that can
 /// stand at a reference position: a Card, which becomes a sibling reference
 /// declared in the same graph; a [`CardRef`], which stays an external
 /// reference; an [`ArtifactFile`]; and a [`CodeSource`].
@@ -242,6 +242,7 @@ macro_rules! canonical_values {
 canonical_values!(
     skald_spec::Prompt,
     wyrd_spec::ExecutionRoute,
+    wyrd_spec::ToolSource,
     wyrd_spec::AgentRunConfigSpec,
     wyrd_spec::verification::ComparisonOperator,
     wyrd_spec::card::verifier::VerdictTransform,

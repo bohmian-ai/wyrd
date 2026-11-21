@@ -2693,6 +2693,187 @@ mod pg_tests {
         Ok(())
     }
 
+    /// A judge Agent authored with `tool_sources: [{kind: wyrd}]` is offered
+    /// the built-in catalog without naming a tool, and its hosted `cards.get`
+    /// returns the Card the same principal reads through public MCP. The
+    /// hosted call is an `execute_tool` span inside the execution, and every
+    /// request the server serves meanwhile continues the caller's span, so the
+    /// tool never travels to the server's own `/mcp`. A tool-less judge runs
+    /// first and is offered nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the offered catalog, the tool result, or the captured
+    /// requests differ from the expectation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn a_wyrd_tool_source_runs_handlers_in_process() -> Result<(), McpJourneyError> {
+        let (_telemetry, traces) =
+            wyrd_server::install_capture_runtime(wyrd_telemetry::TelemetryConfig::default())?;
+        let read = serde_json::json!({
+            "card_ref": {"kind": "Service", "name": "mcp-run-service", "version": "1.0.0"}
+        });
+        let arguments = read.to_string();
+        let judge = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+                let offered = body["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
+                let answered = body["messages"]
+                    .as_array()
+                    .is_some_and(|turns| turns.iter().any(|turn| turn["role"] == "tool"));
+                let (finish, message) = if offered && !answered {
+                    (
+                        "tool_calls",
+                        serde_json::json!({
+                            "role": "assistant", "content": null,
+                            "tool_calls": [{
+                                "id": "read-service", "type": "function",
+                                "function": {"name": "cards_get", "arguments": arguments},
+                            }],
+                        }),
+                    )
+                } else {
+                    (
+                        "stop",
+                        serde_json::json!({"role": "assistant", "content": AGREES}),
+                    )
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        server
+            .seed_role("mcp_catalog_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let admin = server
+            .bootstrap_service("mcp-catalog-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let mut requests = Vec::new();
+        for verifier in ["answer-judged", "catalog-judged"] {
+            let declared = Box::pin(cards.declare_from_path(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    "../../../fixtures/cards/verify_in_real_time/{verifier}.yaml"
+                )),
+            ))
+            .await?;
+            requests.push(serde_json::json!({
+                "verifier_card_uid": declared.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+                "card_uid": fixture.service_uid,
+                "inputs": { "answer": { "kind": "json", "value": "yes" } },
+            }));
+        }
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        let agent = server
+            .credential_registered_service(
+                &fixture.service_ref,
+                &["editor", "mcp_judge_invoker", "mcp_catalog_tools"],
+            )
+            .await?;
+        let caller = rooted_client(&server, &agent)?;
+
+        let public = connect_rooted(&server, &agent).await?;
+        let expected = structured(public.call_tool(call(CARDS_GET, read)?).await?)?;
+        public.cancel().await?;
+
+        let mut served = Vec::new();
+        for (request, trace) in requests.iter().zip([CALLER_TRACE, DELEGATED_TRACE]) {
+            let checkpoint = traces.checkpoint();
+            let parent = format!("00-{trace}-{CALLER_SPAN}-01");
+            execute_traced(
+                &server,
+                &caller,
+                request,
+                [("traceparent", &parent), ("tracestate", "wyrd=caller")],
+            )
+            .await?;
+            served.push(traces.finished_since(checkpoint));
+        }
+        server.shutdown().await?;
+
+        let turns: Vec<JsonValue> = judge
+            .received_requests()
+            .await
+            .ok_or("the judge records requests")?
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body))
+            .collect::<Result<_, _>>()?;
+        let offered: BTreeSet<&str> = turns
+            .iter()
+            .filter_map(|turn| turn["tools"].as_array())
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        let catalog: BTreeSet<String> = wyrd_spec::card::agent::BuiltinTool::ALL
+            .into_iter()
+            .filter(|tool| *tool != wyrd_spec::card::agent::BuiltinTool::Publish)
+            .map(|tool| tool.as_str().replace('.', "_"))
+            .collect();
+        assert_eq!(
+            offered,
+            catalog.iter().map(String::as_str).collect(),
+            "the source offers the catalog without naming a tool"
+        );
+        let returned = turns
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "read-service")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the model received the tool result")?;
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(returned)?,
+            expected,
+            "the hosted read is the Card public MCP returns"
+        );
+
+        let [_, sourced] = served.as_slice() else {
+            return Err("two executions were served".into());
+        };
+        assert!(
+            sourced.iter().any(|span| span.name == "execute_tool"
+                && span.trace_id == DELEGATED_TRACE
+                && span.attributes.get("gen_ai.tool.name").map(String::as_str)
+                    == Some("cards_get")),
+            "the tool ran inside the execution: {sourced:#?}"
+        );
+        let requests: Vec<_> = sourced
+            .iter()
+            .filter(|span| span.name == "request" && span.kind == "Server")
+            .collect();
+        assert!(!requests.is_empty(), "the capture sees served requests");
+        assert!(
+            requests
+                .iter()
+                .all(|span| span.parent_span_id == CALLER_SPAN),
+            "every request the server served came from the caller, none from itself: {requests:#?}"
+        );
+        Ok(())
+    }
+
     /// The one `group_end` binding of the Service `service_uid`, discovered
     /// over MCP: its Card names its bindings and each binding's status says
     /// whether it pins `group_end` settings.

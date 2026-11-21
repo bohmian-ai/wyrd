@@ -349,6 +349,7 @@ fn unknown_runtime_local_tool_uses_wyrd_code() {
             prompt: InlineableRef::Inline(Box::new(prompt())),
             execution_route: wyrd_spec::ExecutionRoute::Native {},
             tool_names: vec!["missing_tool".to_owned()],
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         },

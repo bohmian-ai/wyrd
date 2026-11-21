@@ -41,6 +41,7 @@ from wyrd.verify import (
     Service,
     Step,
     Table,
+    ToolSource,
     Trigger,
     Verifier,
 )
@@ -893,3 +894,21 @@ def test_local_artifacts_take_an_omitted_version() -> None:
     assert pinned.card_ref() == CardRef.artifact("company-sharing-policy", "2.0.0")
     with pytest.raises(TypeError):
         Artifact.from_path("company-sharing-policy")  # ty: ignore[no-matching-overload]
+
+
+def test_agent_selects_tool_sources() -> None:
+    agent = Agent(
+        "sourced",
+        "1.0.0",
+        tool_sources=[ToolSource.wyrd(), {"kind": "wyrd", "only": ["publish"]}],
+    ).add_tool_source(ToolSource.mcp("mlflow", version="1.2.0", only=["search_runs"]))
+
+    assert agent.spec()["tool_sources"] == [
+        {"kind": "wyrd"},
+        {"kind": "wyrd", "only": ["publish"]},
+        {"kind": "mcp", "name": "mlflow", "version": "1.2.0", "only": ["search_runs"]},
+    ]
+    assert ToolSource.mcp("mlflow") == ToolSource.mcp("mlflow")
+    with pytest.raises(WyrdError) as refused:
+        ToolSource.mcp("not a card name")
+    assert refused.value.code == "WYRD_SPEC_400_VALIDATION"

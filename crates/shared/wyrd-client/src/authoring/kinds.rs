@@ -105,6 +105,7 @@ fields!(Agent [card.spec] {
     one prompt: FieldValue = "prompt";
     one execution_route: FieldValue = "execution_route";
     list tool_names, add_tool_name: Value = "tool_names";
+    list tool_sources, add_tool_source: FieldValue = "tool_sources";
     one run_config: FieldValue = "run_config";
     list verified_by, add_verified_by: Binding = "verified_by";
 });

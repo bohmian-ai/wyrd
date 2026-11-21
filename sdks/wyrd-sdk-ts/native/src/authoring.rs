@@ -629,7 +629,10 @@ fields! {
     }
     Agent {
         one { prompt: field, execution_route: json, run_config: json }
-        list { tool_names, add_tool_name: string, verified_by, add_verified_by: binding }
+        list {
+            tool_names, add_tool_name: string, tool_sources, add_tool_source: json,
+            verified_by, add_verified_by: binding
+        }
         map { labels, add_label: string, annotations, add_annotation: string }
     }
     Verifier {

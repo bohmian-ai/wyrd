@@ -159,6 +159,22 @@ test("definitions_edit_offline", () => {
   );
 });
 
+test("agent_selects_tool_sources", () => {
+  const agent = new Agent("sourced", { version: "1.0.0", tool_sources: [{ kind: "wyrd" }] }).addToolSource({
+    kind: "mcp",
+    name: "mlflow",
+    version: "1.2.0",
+    only: ["search_runs"],
+  });
+  expect(spec(agent).tool_sources).toEqual([
+    { kind: "wyrd" },
+    { kind: "mcp", name: "mlflow", version: "1.2.0", only: ["search_runs"] },
+  ]);
+  expect(spec(agent.toolSources([{ kind: "wyrd", only: ["fs.read"] }])).tool_sources).toEqual([
+    { kind: "wyrd", only: ["fs.read"] },
+  ]);
+});
+
 test("schemas_and_slots_are_canonical", () => {
   const schema = { type: "object", properties: { text: { type: "string" } } };
   const verifier = new Verifier("plain", { version: "1.0.0", inputs: { report: schema } });

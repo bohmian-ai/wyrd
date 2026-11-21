@@ -6,7 +6,9 @@ section: Reference
 order: 3
 ---
 
-A Verifier's Agent calls server built-in tools, named in its `tool_names`. There is no fetch tool and no network access.
+A Verifier's Agent calls server built-in tools, named in its `tool_names` or selected as a catalog in its `tool_sources`. There is no fetch tool and no network access.
+
+`tool_sources: [{kind: wyrd}]` selects every built-in tool except `publish`; add `only: [<tool>, ...]` to select exact tools, which is the only way a source selects `publish`. The Agent's tools are the union of `tool_names` and `tool_sources`, each tool once. Selecting a tool grants nothing: every call still needs `tool:invoke` and the tool's resource permission. In Python a source is `ToolSource.wyrd()`; in Rust `ToolSource::Wyrd`; in TypeScript and YAML the mapping itself.
 
 ## Built-in tools
 

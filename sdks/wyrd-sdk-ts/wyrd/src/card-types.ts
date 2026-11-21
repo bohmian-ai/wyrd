@@ -146,6 +146,11 @@ export interface AgentSpec {
    */
   readonly tool_names?: readonly string[];
   /**
+   * Whole tool catalogs selected beside `tool_names`; the two form one
+   * deduplicated selection, and selecting a catalog grants no permission.
+   */
+  readonly tool_sources?: readonly ToolSource[];
+  /**
    * Continuous verification bindings owned by this standalone Agent.
    */
   readonly verified_by?: readonly VerificationBinding[];
@@ -7875,6 +7880,48 @@ export interface ToolCallRecord {
  * Who receives a tool call's output.
  */
 export type ToolRecipient = "model" | "code";
+
+/**
+ * One tool catalog an Agent selects whole, optionally narrowed to exact
+ * tool names.
+ *
+ * Selection is authoring convenience only: every call still needs its own
+ * `tool:invoke` grant and the tool's resource permission.
+ */
+export type ToolSource = ToolSourceWyrd | ToolSourceMcp;
+
+/**
+ * A registered external `Mcp` Card's catalog, reached through its
+ * registered connection; its tools are named `<name>.<tool>`.
+ */
+export interface ToolSourceMcp {
+  readonly kind: "mcp";
+  /**
+   * The `Mcp` Card name.
+   */
+  readonly name: CardName;
+  /**
+   * Exact upstream tool names to select instead of the whole catalog.
+   */
+  readonly only?: readonly string[] | null;
+  /**
+   * The exact version; omitted, the tenant's latest Active version is
+   * resolved once when an invocation starts and kept for all of it.
+   */
+  readonly version?: VersionBlock | null;
+}
+
+/**
+ * The server's own built-in catalog, run in-process under the
+ * invocation's accepted caller. Never inferred from a URL or a name.
+ */
+export interface ToolSourceWyrd {
+  readonly kind: "wyrd";
+  /**
+   * Exact built-in names to select instead of the whole catalog.
+   */
+  readonly only?: readonly string[] | null;
+}
 
 /**
  * Torch interface metadata.

@@ -830,6 +830,36 @@ mod tests {
             .collect()
     }
 
+    /// A handle on `run`'s delivery task that outlives the Run handle.
+    ///
+    /// # Panics
+    /// Panics when the handle has no delivery task.
+    fn delivery(run: &ExperimentRun) -> tokio::task::AbortHandle {
+        run.delivery
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .expect("a handle has a delivery task")
+    }
+
+    /// Wait until the delivery task behind `delivery` has stopped.
+    ///
+    /// # Panics
+    /// Panics when it is still running after thirty seconds.
+    async fn finished(delivery: &tokio::task::AbortHandle) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !delivery.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the delivery task stops");
+    }
+
+    /// Wait until `run`'s delivery task has stopped on a refusal.
+    async fn stopped(run: &ExperimentRun) {
+        finished(&delivery(run)).await;
+    }
+
     /// A full queue refuses a whole call and queues none of it, and what it
     /// already held is still delivered by `end`.
     #[tokio::test]
@@ -885,17 +915,10 @@ mod tests {
 
         run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
             .expect("the queue accepts the parameter before any delivery");
-        // The refusal reaches the handle once the delivery task has read it.
-        let surfaced = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Err(error) = run.set_description(None) {
-                    return error;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the refusal surfaces on a logging call");
+        stopped(&run).await;
+        let surfaced = run
+            .log_metric(loss(1))
+            .expect_err("the next logging call returns the refusal");
         assert_eq!(surfaced.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
 
         let ended = run
@@ -1005,11 +1028,7 @@ mod tests {
         .await;
         let run = recording(&server, SOON, 100);
         run.log_metric(loss(1)).expect("the sample queues");
-        let delivery = run
-            .delivery
-            .as_ref()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .expect("a handle has a delivery task");
+        let delivery = delivery(&run);
 
         tokio::time::timeout(Duration::from_secs(30), async {
             while received(&server, "/records").await.is_empty() {
@@ -1020,13 +1039,7 @@ mod tests {
         .expect("the batch is in flight");
         drop(run);
 
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !delivery.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("delivery stops although the server never answered");
+        finished(&delivery).await;
         assert!(received(&server, "/end").await.is_empty());
     }
 }

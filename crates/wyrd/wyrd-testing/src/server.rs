@@ -476,6 +476,8 @@ pub struct WyrdTestServerBuilder {
     auth_verify_settings: Option<WyrdAuthVerifySettings>,
     trusted_issuer_configs: Vec<IssuerEntry>,
     workload_binding_configs: Vec<WorkloadBindingEntry>,
+    /// `Mcp` Card files registered at startup for the fixture tenant.
+    mcp_registration_cards: Vec<std::path::PathBuf>,
     /// Provider-secret sealing keyring; `None` uses the deterministic test key.
     sealing_keyring: Option<Arc<SealingKeyring>>,
     forge_interval: Duration,
@@ -669,6 +671,7 @@ impl Default for WyrdTestServerBuilder {
             auth_verify_settings: None,
             trusted_issuer_configs: Vec::new(),
             workload_binding_configs: Vec::new(),
+            mcp_registration_cards: Vec::new(),
             sealing_keyring: None,
             forge_interval: Duration::from_mins(1),
             wal_sync_delay: Duration::ZERO,
@@ -4920,6 +4923,17 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Register `Mcp` Card files at startup through `[[mcp.registrations]]`.
+    ///
+    /// Start declares each file through the production boot path, bound to
+    /// the fixture's implicit tenant, exactly the way a deployment registers
+    /// the external MCP servers its `server.toml` lists.
+    #[must_use]
+    pub fn with_mcp_registrations(mut self, cards: Vec<std::path::PathBuf>) -> Self {
+        self.mcp_registration_cards = cards;
+        self
+    }
+
     /// Use a shorter Forge interval for scheduler-driven integration journeys.
     #[must_use]
     pub fn with_forge_interval(mut self, interval: Duration) -> Self {
@@ -5494,6 +5508,19 @@ impl WyrdTestServerBuilder {
                 .parse()
                 .map_err(|error: wyrd_spec::ids::IdError| start(error.to_string()))?,
         );
+        config.mcp.registrations = self
+            .mcp_registration_cards
+            .iter()
+            .map(|card| {
+                Ok(wyrd_server::config::McpRegistration {
+                    tenant_key: fixture
+                        .tenant_slug()
+                        .parse()
+                        .map_err(|error: wyrd_spec::ids::IdError| start(error.to_string()))?,
+                    card: card.clone(),
+                })
+            })
+            .collect::<Result<_, WyrdTestServerError>>()?;
         config.trusted_issuers = self.trusted_issuer_configs.clone();
         config.workload_bindings = self.workload_binding_configs.clone();
         if let Some(drain) = self.shutdown_drain_for_test {

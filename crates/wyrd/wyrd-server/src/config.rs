@@ -2450,6 +2450,47 @@ impl OperatorKeysConfig {
     }
 }
 
+/// External MCP servers the operator registers and the private destinations
+/// the deployment lets them use (`[mcp]`).
+///
+/// A registration names a tenant and an `Mcp` Card file. Startup declares that
+/// Card through the ordinary registry declaration, so it is the same Card a
+/// tenant could declare at runtime and is resolved by the same connection
+/// owner. No field holds a credential.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// `Mcp` Cards declared at startup (`[[mcp.registrations]]`).
+    #[serde(default)]
+    pub registrations: Vec<McpRegistration>,
+    /// Destination policy for every external MCP connection (`[mcp.network]`).
+    #[serde(default)]
+    pub network: McpNetworkConfig,
+}
+
+/// One `Mcp` Card an operator registers for one tenant at startup.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRegistration {
+    /// Slug of the tenant that owns the registration.
+    pub tenant_key: TenantSlug,
+    /// Path of the `Mcp` Card document.
+    pub card: PathBuf,
+}
+
+/// Operator-owned destination policy for external MCP connections.
+///
+/// Only the operator can list an origin here; no Card or runtime request can
+/// add one.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpNetworkConfig {
+    /// Origins on a private network that registered servers may be reached
+    /// at. Metadata and link-local addresses stay refused even when listed.
+    #[serde(default)]
+    pub private_origins: Vec<wyrd_spec::operator_connection::HttpsOrigin>,
+}
+
 /// The deployment's GitHub App (`[github]`, `WYRD_GITHUB_*`).
 ///
 /// Optional: when every field is unset the GitHub integration is unavailable
@@ -2888,6 +2929,9 @@ pub struct WyrdServerConfig {
     /// The deployment's optional GitHub App.
     #[serde(default)]
     pub github: GithubConfig,
+    /// Operator-registered external MCP servers and their network policy.
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 impl WyrdServerConfig {
@@ -7788,6 +7832,57 @@ provider = "anthropic"
                 "[github]\napp_id = 1\n{field} = \"value\"\n"
             ));
             assert!(parsed.is_err(), "{field} parsed from TOML");
+        }
+    }
+
+    /// The approved `[mcp]` section parses into registrations and the
+    /// operator's private origins, and holds nothing else: a credential or
+    /// any other unknown field is refused.
+    #[test]
+    fn mcp_section_parses_registrations_and_private_origins() {
+        let config = toml::from_str::<WyrdServerConfig>(
+            r#"
+            [[mcp.registrations]]
+            tenant_key = "retention"
+            card = "/etc/wyrd/mcp/mlflow.yaml"
+
+            [mcp.network]
+            private_origins = ["https://mlflow.internal.example"]
+            "#,
+        )
+        .expect("the approved section parses");
+
+        let [registration] = config.mcp.registrations.as_slice() else {
+            panic!("one registration parses");
+        };
+        assert_eq!(registration.tenant_key.to_string(), "retention");
+        assert_eq!(
+            registration.card,
+            PathBuf::from("/etc/wyrd/mcp/mlflow.yaml")
+        );
+        assert_eq!(
+            config
+                .mcp
+                .network
+                .private_origins
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["https://mlflow.internal.example"],
+        );
+        assert!(WyrdServerConfig::default().mcp.registrations.is_empty());
+
+        for refused in [
+            "[[mcp.registrations]]\ntenant_key = \"retention\"\n",
+            "[[mcp.registrations]]\ntenant_key = \"retention\"\ncard = \"a.yaml\"\ntoken = \"s\"\n",
+            "[mcp.network]\nprivate_origins = [\"http://mlflow.internal.example\"]\n",
+            "[mcp.network]\nprivate_origins = [\"https://mlflow.internal.example/mcp\"]\n",
+            "[mcp.network]\nallow_metadata = true\n",
+        ] {
+            assert!(
+                toml::from_str::<WyrdServerConfig>(refused).is_err(),
+                "{refused} must be refused",
+            );
         }
     }
 }

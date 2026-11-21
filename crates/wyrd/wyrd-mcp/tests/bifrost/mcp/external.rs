@@ -157,15 +157,17 @@ pub(crate) fn card_at(dir: &Path, url: &str) -> Result<std::path::PathBuf, McpJo
 
 /// The Postgres-backed half of the external registration journey.
 mod pg_tests {
-    use super::{REMOTE_TOOL, RemoteMcp, card_at};
-    use crate::connectivity::{McpJourneyError, client};
+    use super::{CHECKED_IN_URL, REMOTE_TOOL, RemoteMcp, card_at};
+    use crate::connectivity::{McpJourneyError, client, discover, structured, transport};
 
+    use rmcp::ClientServiceExt as _;
     use rmcp::model::CallToolRequestParams;
     use secrecy::ExposeSecret as _;
     use serde_json::json;
-    use wyrd_client::cards::Cards;
+    use wyrd_client::cards::{CardSelector, Cards};
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::registry::DeclarationOutcomeKind;
     use wyrd_testing::WyrdTestServer;
 
     /// A tenant declares the checked-in `Mcp` Card against a running server;
@@ -224,6 +226,127 @@ mod pg_tests {
             })),
         );
         assert_eq!(remote.calls(), 1, "the remote server answered the call");
+        Ok(())
+    }
+
+    /// A deployment registers the Card through `[[mcp.registrations]]`: after
+    /// boot the registry holds the same exact Card a runtime declaration
+    /// produces and the same connection owner reaches the server. Declaring
+    /// the identical document again adds nothing, changed content at that
+    /// identity conflicts, and a new version is declared normally. HTTP and
+    /// MCP registry reads project the one document.
+    ///
+    /// # Errors
+    ///
+    /// Returns server startup, bootstrap, declaration, or read failures.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn a_startup_registration_is_the_card_a_runtime_declaration_makes()
+    -> Result<(), McpJourneyError> {
+        let remote = RemoteMcp::default();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &url)?;
+        let server = WyrdTestServer::builder()
+            .with_mcp_registrations(vec![card.clone()])
+            .start_bound()
+            .await?;
+        let admin = server
+            .bootstrap_service("external-mcp-operator", &["admin"])
+            .await?;
+        let key = admin.api_key().ok_or("administrator has a machine key")?;
+        let credential = ResolvedCredential::ApiKey(key.expose_secret().to_owned().into());
+        let cards = Cards::connect_with(&client(&server, credential.clone())?).await?;
+        let name = wyrd_spec::ids::CardName::new("mlflow")?;
+
+        // Startup alone registered it: nothing has been declared at runtime.
+        let registered = cards
+            .get(CardSelector::named(CardKind::Mcp, name.clone()))
+            .await?;
+        assert_eq!(registered.metadata.name, name);
+        assert_eq!(
+            serde_json::to_value(&registered.spec)?,
+            json!({
+                "description": "Experiment tracking server reached over MCP.",
+                "transport": "http",
+                "url": url,
+            }),
+        );
+
+        // The identical runtime declaration is that same Card, not a second.
+        let again = Box::pin(cards.declare_from_path(&card)).await?;
+        assert_eq!(again.outcomes.len(), 1);
+        assert_eq!(
+            again.outcomes[0].outcome,
+            DeclarationOutcomeKind::IdempotentNoop,
+            "a pinned identical document is a no-op",
+        );
+        assert_eq!(again.root.version.as_str(), "1.0.0");
+        let tools = server
+            .state()
+            .external_mcp
+            .tools(server.data_tenant_id(), &again.root)
+            .await?;
+        assert_eq!(tools[0].name, REMOTE_TOOL);
+
+        // Changed content at the same identity conflicts.
+        let authored = std::fs::read_to_string(&card)?;
+        let changed = dir.path().join("changed.yaml");
+        std::fs::write(
+            &changed,
+            authored.replace("Experiment tracking server", "Another server"),
+        )?;
+        let refused = Box::pin(cards.declare_from_path(&changed))
+            .await
+            .expect_err("changed content at a registered identity conflicts");
+        assert_eq!(refused.code(), "WYRD_REGISTRY_409_SPEC_DRIFT");
+
+        // A new version follows ordinary declaration.
+        let next = dir.path().join("next.yaml");
+        std::fs::write(&next, authored.replace("1.0.0", "1.1.0"))?;
+        let declared = Box::pin(cards.declare_from_path(&next)).await?;
+        assert_eq!(
+            declared.outcomes[0].outcome,
+            DeclarationOutcomeKind::Declared
+        );
+        assert_eq!(declared.root.version.as_str(), "1.1.0");
+        let versions = cards
+            .list(wyrd_spec::registry::ListCardsRequest {
+                kind: Some(CardKind::Mcp),
+                name: Some(name),
+                version_range: None,
+                status: None,
+                filter: None,
+                include_prerelease: false,
+                limit: None,
+                cursor: None,
+            })
+            .await?;
+        assert_eq!(versions.items.len(), 2, "one Card per declared version");
+
+        // The MCP registry read projects the same document as HTTP.
+        let agent =
+            ().serve_with_lifecycle(transport(&server, credential, None)?, discover())
+                .await?;
+        let read = structured(
+            agent
+                .call_tool(
+                    CallToolRequestParams::new("cards.get").with_arguments(
+                        json!({ "card_ref": {
+                            "kind": "Mcp", "name": "mlflow", "version": "1.0.0",
+                        } })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                    ),
+                )
+                .await?,
+        )?;
+        assert_eq!(
+            read["card"]["spec"],
+            serde_json::to_value(&registered.spec)?
+        );
+        assert!(!url.contains(CHECKED_IN_URL));
         Ok(())
     }
 }

@@ -181,6 +181,17 @@ pub enum ServerBootError {
         /// The slug that failed to resolve.
         slug: String,
     },
+    /// A `[[mcp.registrations]]` Card could not be loaded or the registry
+    /// refused it, including a document whose content differs from the Card
+    /// already registered at that identity. Boot fails closed rather than
+    /// serving without a registration the operator configured.
+    #[error("mcp.registrations Card {card:?} could not be registered: {reason}")]
+    McpRegistration {
+        /// The configured Card file.
+        card: PathBuf,
+        /// Why the load or the declaration failed.
+        reason: String,
+    },
     /// A `[[workload_bindings]]` entry is malformed (bad issuer URL) or names
     /// no active Service account, caught at boot so the server fails closed
     /// rather than starting with a binding that can never authenticate.
@@ -1464,6 +1475,7 @@ impl AppState {
         sealing_key: Option<Arc<SealingKeyring>>,
     ) -> Result<(), ServerBootError> {
         seed_federation(&self.postgres, config, sealing_key.as_deref()).await?;
+        register_mcp_cards(self, config).await?;
         rewrap_sealed_secrets(self.postgres.operator_pool(), sealing_key).await?;
         self.production_validate()
             .map_err(ServerBootError::ProductionValidation)?;
@@ -2183,6 +2195,83 @@ async fn seed_federation(
 
         let bindings = build_workload_bindings(&config.workload_bindings, tenant_id)?;
         crate::boot::issuer::seed_workload_bindings(postgres.wyrd(), tenant_id, &bindings).await?;
+    }
+    Ok(())
+}
+
+/// Declare every `[[mcp.registrations]]` Card for its tenant.
+///
+/// Each file goes through the ordinary registry declaration, attributed to the
+/// tenant's SYSTEM principal because the operator's configuration, not a
+/// caller, asked for it. A startup registration is therefore the same Card a
+/// runtime declaration makes: an identical document already registered is a
+/// no-op, changed content at that identity is refused, and a new version is declared.
+/// There is no separate startup catalog.
+///
+/// # Errors
+/// Returns [`ServerBootError::TenantSlugUnresolved`] when a `tenant_key` names
+/// no active tenant, [`ServerBootError::Sql`] when the tenant cannot be read,
+/// and [`ServerBootError::McpRegistration`] when a file is not exactly one
+/// `Mcp` Card, the tenant has no SYSTEM principal, or the registry refuses the
+/// declaration.
+async fn register_mcp_cards(
+    state: &AppState,
+    config: &WyrdServerConfig,
+) -> Result<(), ServerBootError> {
+    for registration in &config.mcp.registrations {
+        let refused = |reason: String| ServerBootError::McpRegistration {
+            card: registration.card.clone(),
+            reason,
+        };
+        let tenant = crate::boot::issuer::resolve_implicit_tenant(
+            state.postgres.wyrd(),
+            &registration.tenant_key,
+        )
+        .await?;
+        let request = wyrd_loader::load(&registration.card)
+            .and_then(wyrd_loader::build_declaration_input)
+            .map_err(|error| refused(error.to_string()))?
+            .to_declare_card_request();
+        if !matches!(request.submissions.as_slice(), [card] if card.kind == wyrd_spec::envelope::CardKind::Mcp)
+        {
+            return Err(refused(
+                "the file must hold exactly one Mcp Card".to_owned(),
+            ));
+        }
+        let mut conn = state.postgres.tenant_conn(tenant).await?;
+        let system = wyrd_sql::queries::auth::service_accounts::system_principal_id(&mut conn)
+            .await
+            .map_err(|error| refused(error.to_string()))?
+            .ok_or_else(|| refused("the tenant has no active SYSTEM principal".to_owned()))?;
+        conn.commit()
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let caller = crate::components::auth::Caller {
+            data_tenant_id: tenant,
+            principal: wyrd_runtime::Principal::new(
+                wyrd_spec::auth::PrincipalId::new(system),
+                wyrd_runtime::PrincipalKind::System,
+                tenant,
+                Vec::new(),
+                wyrd_runtime::permission::PermissionSet::from_iter([wyrd_runtime::Permission {
+                    resource: wyrd_runtime::permission::Resource::Cards,
+                    action: wyrd_runtime::permission::Action::Write,
+                    scope: wyrd_runtime::permission::PermissionScope::All,
+                }]),
+            ),
+            request_id: wyrd_spec::request_id::RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        };
+        // A fresh key per boot: the registry's content rules, not replay of
+        // an earlier boot, decide whether this document is new, identical, or
+        // in conflict.
+        let key = format!("mcp-registration-{}", uuid::Uuid::now_v7());
+        let declared =
+            crate::components::cards::service::declare_card(state, &caller, &key, request)
+                .await
+                .map_err(|error| refused(error.to_string()))?;
+        tracing::info!(card = %declared.root.name, version = %declared.root.version, "external MCP registered from configuration");
     }
     Ok(())
 }

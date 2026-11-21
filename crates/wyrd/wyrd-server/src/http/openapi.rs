@@ -225,6 +225,10 @@ fn is_problem(content: Option<&Content>) -> bool {
             description = "Card registration, resolution, listing, and deletion"
         ),
         (
+            name = "Experiments",
+            description = "Experiment tracking Runs, records, and comparisons"
+        ),
+        (
             name = "Storage",
             description = "Card artifact upload and download plans"
         ),

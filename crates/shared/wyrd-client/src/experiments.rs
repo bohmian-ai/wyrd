@@ -30,8 +30,8 @@ pub use wyrd_spec::experiment::{
     SourceFilter,
 };
 use wyrd_spec::experiment::{
-    DescriptionChange, EndRunRequest, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, RecordRunRequest, RecordRunResponse,
-    StartRunRequest,
+    DescriptionChange, EndRunRequest, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, RecordRunRequest,
+    RecordRunResponse, StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::{LabelKey, LabelValue, Labels};
@@ -320,10 +320,11 @@ impl StartRunBuilder {
     /// Run name, description, a label, or the source violates the contract.
     pub fn build(self) -> Result<StartRun, WyrdError> {
         let experiment = match self.target {
-            Target::Name(name) => ExperimentSelector::Name(
-                CardName::new(&name)
-                    .map_err(|error| WyrdError::experiment_invalid_input("experiment", error.to_string()))?,
-            ),
+            Target::Name(name) => {
+                ExperimentSelector::Name(CardName::new(&name).map_err(|error| {
+                    WyrdError::experiment_invalid_input("experiment", error.to_string())
+                })?)
+            }
             Target::Exact(card) => ExperimentSelector::Exact(card),
         };
         let mut labels = Labels::new();
@@ -347,8 +348,9 @@ impl StartRunBuilder {
 
 /// Validate one user-authored label.
 fn label(key: &str, value: &str) -> Result<(LabelKey, LabelValue), WyrdError> {
-    let invalid =
-        |error: &dyn std::fmt::Display| WyrdError::experiment_invalid_input(format!("labels.{key}"), error.to_string());
+    let invalid = |error: &dyn std::fmt::Display| {
+        WyrdError::experiment_invalid_input(format!("labels.{key}"), error.to_string())
+    };
     Ok((
         LabelKey::new_user(key).map_err(|error| invalid(&error))?,
         LabelValue::new_user(value).map_err(|error| invalid(&error))?,
@@ -487,8 +489,9 @@ impl ExperimentRun {
             .into_iter()
             .map(|parameter| parameter.validate().map(|()| parameter))
             .collect::<Result<Vec<_>, WyrdError>>()?;
-        self.writer
-            .enqueue(parameters.len(), |queue| queue.parameters.extend(parameters))
+        self.writer.enqueue(parameters.len(), |queue| {
+            queue.parameters.extend(parameters);
+        })
     }
 
     /// Queue the association of one exact Card with the Run.
@@ -706,7 +709,9 @@ impl Writer {
                         self.lock().in_flight = 0;
                         attempts = 0;
                     }
-                    Err(error) if retryable(&error) && (!closing || attempts + 1 < FINAL_ATTEMPTS) => {
+                    Err(error)
+                        if retryable(&error) && (!closing || attempts + 1 < FINAL_ATTEMPTS) =>
+                    {
                         tracing::debug!(code = error.code(), "experiment batch deferred");
                         attempts += 1;
                         deferred = Some(batch);

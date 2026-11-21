@@ -3,6 +3,8 @@
 pub mod admin;
 pub mod auth;
 pub mod cards;
+/// Experiment tracking Runs, records, and comparisons.
+pub mod experiments;
 pub mod gateway;
 /// Tenant GitHub App connection, webhooks and installation tokens.
 pub mod github;

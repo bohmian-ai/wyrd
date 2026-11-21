@@ -99,13 +99,21 @@ async fn trial_records_and_reads_back() {
     .await;
     assert_eq!(record.summary.experiment_ref, experiment);
     assert_eq!(record.summary.status, RunStatus::Finished);
-    assert!(record.summary.ended_at.is_some_and(|ended| ended >= record.summary.started_at));
+    assert!(
+        record
+            .summary
+            .ended_at
+            .is_some_and(|ended| ended >= record.summary.started_at)
+    );
     assert_eq!(
         record.summary.parameters.get("max_depth"),
         Some(&ParameterValue::Int(8))
     );
     let [auc] = record.summary.metrics.as_slice() else {
-        panic!("one metric series is recorded: {:?}", record.summary.metrics);
+        panic!(
+            "one metric series is recorded: {:?}",
+            record.summary.metrics
+        );
     };
     assert_eq!((auc.name.as_str(), auc.value, auc.step), ("auc", 0.91, 1));
 
@@ -135,9 +143,15 @@ async fn trials_are_independent_and_parents_are_explicit() {
 
     // Reads of things that do not exist start nothing.
     let unknown = RunId::new();
-    let missing = experiments.get_run(&unknown).await.expect_err("no such Run");
+    let missing = experiments
+        .get_run(&unknown)
+        .await
+        .expect_err("no such Run");
     assert_eq!(missing.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
-    let resumed = experiments.resume_run(&unknown).await.expect_err("no such Run");
+    let resumed = experiments
+        .resume_run(&unknown)
+        .await
+        .expect_err("no such Run");
     assert_eq!(resumed.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
     cards
         .get(CardSelector::Named {
@@ -194,8 +208,14 @@ async fn trials_are_independent_and_parents_are_explicit() {
         )
         .await
         .expect("the child starts");
-    let child_record = experiments.get_run(child.run_id()).await.expect("the child reads");
-    assert_eq!(child_record.summary.parent_run_id.as_ref(), Some(first.run_id()));
+    let child_record = experiments
+        .get_run(child.run_id())
+        .await
+        .expect("the child reads");
+    assert_eq!(
+        child_record.summary.parent_run_id.as_ref(),
+        Some(first.run_id())
+    );
     assert_eq!(child_record.summary.experiment_ref, experiment);
 
     let orphan = experiments
@@ -221,8 +241,14 @@ async fn trials_are_independent_and_parents_are_explicit() {
 
     let first_id = first.run_id().clone();
     let second_id = second.run_id().clone();
-    first.end(RunStatus::Finished).await.expect("the first trial ends");
-    second.end(RunStatus::Failed).await.expect("the second trial ends");
+    first
+        .end(RunStatus::Finished)
+        .await
+        .expect("the first trial ends");
+    second
+        .end(RunStatus::Failed)
+        .await
+        .expect("the second trial ends");
     let closed = experiments
         .start_run(
             StartRun::builder("churn_prediction")

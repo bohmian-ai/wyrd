@@ -235,7 +235,9 @@ mod tests {
 
     /// Spell one column as `name: type` with `?` when nullable.
     fn spelled(schema: &SchemaRef, name: &str) -> String {
-        let field = schema.field_with_name(name).expect("the column is declared");
+        let field = schema
+            .field_with_name(name)
+            .expect("the column is declared");
         let ty = match field.data_type() {
             DataType::Utf8 => "Utf8",
             DataType::Int64 => "Int64",
@@ -282,7 +284,12 @@ mod tests {
             );
         }
         let names: BTreeSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(names.len(), schema.fields().len(), "{} repeats a column", T::NAME);
+        assert_eq!(
+            names.len(),
+            schema.fields().len(),
+            "{} repeats a column",
+            T::NAME
+        );
         assert!(!names.contains("tenant_id") && !names.contains("data_tenant_id"));
         let registered = builtin_table(T::NAMESPACE, T::NAME).expect("the table is a built-in");
         assert!(registered.fenced_only, "{} is fenced", T::NAME);
@@ -322,9 +329,18 @@ mod tests {
         };
         let limitation: Vec<String> = limitation
             .iter()
-            .map(|field| format!("{}{}", field.name(), if field.is_nullable() { "?" } else { "" }))
+            .map(|field| {
+                format!(
+                    "{}{}",
+                    field.name(),
+                    if field.is_nullable() { "?" } else { "" }
+                )
+            })
             .collect();
-        assert_eq!(limitation, ["producer_id?", "measurement", "reason", "observed_at"]);
+        assert_eq!(
+            limitation,
+            ["producer_id?", "measurement", "reason", "observed_at"]
+        );
         assert_schema::<ParametersTable>(&[
             "experiment_card_uid: Utf8",
             "run_sequence: Int64",

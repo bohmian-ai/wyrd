@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
@@ -85,6 +85,9 @@ use vala_bifrost_redux::gate::attribution::{CardRegistry, batch_card_uids, nativ
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
+use vala_bifrost_redux::tables::experiments::{
+    AssociationsTable, MetricsTable, ParametersTable, RunsTable,
+};
 use vala_bifrost_redux::tables::gateway::CallsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::ObjectsTable;
@@ -101,7 +104,8 @@ use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{AuditEvent, NodeId};
 use wyrd_spec::vala::{
-    ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_REQUEST_ID,
+    ACT_PRINCIPAL_ID, RUN_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID,
+    WYRD_REQUEST_ID,
 };
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_sql::WyrdPostgres;
@@ -352,6 +356,27 @@ pub enum ScribeWrite {
         /// sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
+    /// The rows one accepted Experiment Run operation records in one
+    /// `bifrost.experiments` table.
+    ///
+    /// Like [`Self::Fenced`] the rows are their own frame and Scribe batch,
+    /// identified by `batch`, which the operation and table derive, so a
+    /// retried operation offers the same identity and Scribe's batch-id
+    /// dedup keeps its rows once.
+    FencedRows {
+        /// The destination, one of the four tracking tables.
+        table: ScribeTable,
+        /// The batch identity of the operation's rows of `table`.
+        batch: Uuid,
+        /// The rows, in the table's staged schema.
+        rows: RecordBatch,
+        /// The recording caller, which Scribe stamps on every row.
+        attribution: Attribution,
+        /// Fired once Scribe acknowledges the rows' own frame, and only
+        /// then; a refused, unprojectable, or dropped write drops the
+        /// sender instead.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
 }
 
 /// One queued execution whose input record Scribe acknowledged. Only the
@@ -566,6 +591,16 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Row(row.clone()),
             }]),
+            Self::FencedRows {
+                table,
+                rows,
+                attribution,
+                ..
+            } => Ok(vec![Rows {
+                table: *table,
+                attribution: *attribution,
+                part: Part::Batch(rows.clone()),
+            }]),
             Self::Status { row, attribution } => Ok(vec![Rows {
                 table: ScribeTable::ExecutionEvents,
                 attribution: *attribution,
@@ -644,6 +679,7 @@ impl ScribeWrite {
             | Self::Object { .. }
             | Self::ExecutionState { .. }
             | Self::Fenced { .. }
+            | Self::FencedRows { .. }
             | Self::Status { .. } => {
                 return None;
             }
@@ -688,11 +724,19 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.experiments.runs`, one row per Run revision.
+    ExperimentRuns,
+    /// `bifrost.experiments.parameters`, one row per fixed parameter.
+    ExperimentParameters,
+    /// `bifrost.experiments.metrics`, one row per metric observation.
+    ExperimentMetrics,
+    /// `bifrost.experiments.associations`, one row per associated Card.
+    ExperimentAssociations,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 14] = [
         Self::AuditLog,
         Self::Calls,
         Self::Spans,
@@ -703,6 +747,10 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::ExperimentRuns,
+        Self::ExperimentParameters,
+        Self::ExperimentMetrics,
+        Self::ExperimentAssociations,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -719,6 +767,10 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::ExperimentRuns => "bifrost.experiments.runs",
+            Self::ExperimentParameters => "bifrost.experiments.parameters",
+            Self::ExperimentMetrics => "bifrost.experiments.metrics",
+            Self::ExperimentAssociations => "bifrost.experiments.associations",
         }
     }
 
@@ -752,6 +804,16 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::ExperimentRuns => TableRef::new(BifrostNamespace::Experiments, RunsTable::NAME),
+            Self::ExperimentParameters => {
+                TableRef::new(BifrostNamespace::Experiments, ParametersTable::NAME)
+            }
+            Self::ExperimentMetrics => {
+                TableRef::new(BifrostNamespace::Experiments, MetricsTable::NAME)
+            }
+            Self::ExperimentAssociations => {
+                TableRef::new(BifrostNamespace::Experiments, AssociationsTable::NAME)
+            }
         }
     }
 }
@@ -1568,7 +1630,9 @@ impl ScribeSink {
                 {
                     Some(payload.result_id().as_uuid())
                 }
-                ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                ScribeWrite::Fenced { batch, .. } | ScribeWrite::FencedRows { batch, .. } => {
+                    Some(*batch)
+                }
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -2095,7 +2159,8 @@ impl ScribeSink {
                         if let Some(
                             ScribeWrite::Object { acked, .. }
                             | ScribeWrite::ExecutionState { acked, .. }
-                            | ScribeWrite::Fenced { acked, .. },
+                            | ScribeWrite::Fenced { acked, .. }
+                            | ScribeWrite::FencedRows { acked, .. },
                         ) = items.get(position)
                             && let Some(sender) = acked
                                 .lock()
@@ -2166,6 +2231,12 @@ impl OutboxSink for ScribeSink {
                 ScribeTable::Evidence => row.text("commit"),
                 _ => row.text("execution_id"),
             },
+            // One Run's operations keep their order.
+            ScribeWrite::FencedRows { rows, .. } => rows
+                .column_by_name(RUN_ID)
+                .and_then(|column| column.as_string_opt::<i32>())
+                .filter(|runs| !runs.is_empty())
+                .map(|runs| runs.value(0)),
             ScribeWrite::ExecutionState { checkpoint, .. } => {
                 execution = checkpoint.execution_id().to_string();
                 Some(execution.as_str())
@@ -2197,6 +2268,9 @@ impl OutboxSink for ScribeSink {
             }
             ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
+            ScribeWrite::FencedRows { rows, .. } => {
+                wyrd_queue::retained_bytes(rows).unwrap_or_else(|| rows.get_array_memory_size())
+            }
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
         }

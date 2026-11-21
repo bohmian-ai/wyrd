@@ -1615,6 +1615,26 @@ mod tests {
         }
     }
 
+    /// A value that is not a number orders as the largest value: last
+    /// ascending and first descending. Recording refuses such a value; the
+    /// one fixed position keeps the order transitive if one is ever read.
+    ///
+    /// # Panics
+    /// Panics when the value is ordered between two numbers.
+    #[test]
+    fn a_value_that_is_not_a_number_has_one_position() {
+        let runs = vec![
+            key(1, None, Some(0.9)),
+            key(2, None, Some(f64::NAN)),
+            key(3, None, Some(0.7)),
+        ];
+        assert_eq!(
+            sorted(runs.clone(), &by_metric(SortDirection::Asc)),
+            [3, 1, 2]
+        );
+        assert_eq!(sorted(runs, &by_metric(SortDirection::Desc)), [2, 1, 3]);
+    }
+
     /// A cursor names its query and its last Run, and anything else is
     /// refused as invalid input instead of restarting the listing.
     ///

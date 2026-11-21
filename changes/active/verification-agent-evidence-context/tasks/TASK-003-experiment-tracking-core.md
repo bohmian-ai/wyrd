@@ -143,7 +143,8 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      `statuses`, `include_pending` and a metric predicate. Ordering and cursor:
      `components::experiments::service::tests::unfinished_runs_sort_after_finished_ones`,
      `best_follows_the_direction_and_missing_metrics_are_last`,
-     `a_cursor_round_trips_and_a_forged_one_is_refused` (C8). Query projection
+     `a_cursor_round_trips_and_a_forged_one_is_refused`,
+     `a_value_that_is_not_a_number_has_one_position` (C8). Query projection
      (Tier 2, C9): `components::experiments::history::tests::latest_is_the_highest_step_then_newest_per_series`
      and `history_pages_in_recording_order_within_a_context` run the reader's
      own SQL on the query engine over rows the writer stages and decode them
@@ -185,7 +186,7 @@ where it needs Postgres. All GREEN at the last commit.
 - **C6** `mise run test:bifrost:integration:redux`: 1038 passed.
 - **C7** `cargo nextest run --locked -p wyrd-spec --lib`: 797 passed, including `card::experiment::tests::run_membership_and_summaries_are_not_authored` (RED first: an authored `run_refs` decoded and was dropped).
 - **C9** `cargo nextest run --locked -p wyrd-server --lib -E 'test(/^components::experiments::history::tests::/)'`: 2 passed.
-- **C8** `cargo nextest run --locked -p wyrd-server --lib -E 'test(/^components::experiments::service::tests::/)'`: 3 passed.
+- **C8** `cargo nextest run --locked -p wyrd-server --lib -E 'test(/^components::experiments::service::tests::/)'`: 4 passed.
 - Checks: `mise run fmt`, `lints`, `check:deps`, `check:tenant-isolation`, `codegen:check`, `py:lints`, `py:typecheck`, `ts:napi:check`, `ts:typecheck`, `ts:lints`, `docs:check`, and `git diff --check` over `crates sdks docs`: all pass.
 
 Reuse and deviations:

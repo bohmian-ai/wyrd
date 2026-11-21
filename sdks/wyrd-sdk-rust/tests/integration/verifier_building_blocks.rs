@@ -2861,7 +2861,7 @@ pub(crate) fn grants(tool_scope: Value) -> [Value; 5] {
 
 /// The handbook judge's reply to `request`: first an evidence-view `fs.read`
 /// of its mount, then, once that read is back, a pass citing by its issued
-/// reference the one unit that holds a `MARKER-`. A missing or failed read, a wrong
+/// reference, and quoting whole, the one unit that holds a `MARKER-`. A missing or failed read, a wrong
 /// call ID or path, or no single marked line answers no Verdict.
 fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
@@ -2900,7 +2900,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
             json!({
                 "outcome": "passed",
                 "reason": format!("the handbook names {marker}"),
-                "citations": [{ "reference": unit["reference"], "quote": null }],
+                "citations": [{ "reference": unit["reference"], "quote": text }],
             })
             .to_string()
         }
@@ -3006,6 +3006,14 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
             matches!(citation.locator, Some(Locator::Lines { .. })),
             "{citation:?}"
         );
+        assert!(
+            citation
+                .quote
+                .as_deref()
+                .is_some_and(|quote| quote.contains(&marker)),
+            "the line the file holds once is the stored highlight: {citation:?}"
+        );
+        assert!(judged.rejected_citations.is_empty(), "{judged:?}");
     }
     let judges: Vec<Value> = upstream
         .received_requests()

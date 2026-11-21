@@ -548,6 +548,9 @@ Model/Data/Artifact helpers reuse existing Card declaration and byte publication
 log_table publishes an Artifact, not an analytical table. Tracking retains exact
 associations and producing Repository/commit independently of the reviewing PR.
 The four tracking-history tables and completeness projection belong to Bifrost.
+PostgreSQL coordinates tracking writes, while recorded Run lookup, history,
+outputs and comparison/search read Bifrost without a tracking-row fallback.
+Experiment definition listing and exact Card resolution remain registry operations.
 Optional producer hardware uses portable shared-client sampling, with unavailable
 measurements reported as limitations rather than zero. Sampler failure is nonfatal
 to training; recording-delivery failure remains explicit.

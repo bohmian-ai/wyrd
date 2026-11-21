@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-agent-evidence-context
-revision: 6
+revision: 7
 status: approved
 ---
 
@@ -18,6 +18,13 @@ Revision 6 is approved for task decomposition by the maintainer’s instruction 
 `wyrd-plan` on 2026-11-20. The eight tasks implement this single contract; they do
 not add requirements. The rejected multi-writer admission-ledger proposal remains
 outside scope.
+
+Revision 7 is approved by the maintainer's TASK-003 remediation instruction on
+2026-11-21. It retains `wyrd.experiment_runs` for write coordination, assigns all
+recorded-result reads and search to Bifrost, and adds terminal expected counts to
+the existing Run history table. It supersedes only those portions of revision 6;
+unaffected task assignments and requirements carry forward. This approval is a
+contract revision, not evidence that the candidate implements it.
 
 ## Scope and approach
 
@@ -66,8 +73,9 @@ These stages are distinct. An accepted parameter/request/sequence below means
 server-accepted, never merely locally queued. A terminal Run is
 **recording-complete** only when readers can retrieve its completed recording,
 including the records drained before its terminal transition. Terminal status
-alone is insufficient. The approved internal closed-sequence field supports this
-read projection; it does not require a public writer-coordination protocol.
+alone is insufficient. The internal closed sequence and terminal expected counts
+support this read projection entirely within Bifrost; they do not require a public
+writer-coordination protocol.
 
 ## Required behavior
 
@@ -174,6 +182,22 @@ Missing metrics do not satisfy comparisons. A latest-finished lookup explicitly
 selects finished, recording-complete results. Cursors retain the selected query
 and Experiment identity.
 
+Bifrost owns Run discovery, recorded metadata, evidence filters, completeness,
+ordering and pagination. The server uses its existing Bifrost query owner rather
+than selecting candidate Runs in PostgreSQL or filtering/ranking their evidence
+in application memory. Limits bound returned pages, not the searchable history.
+Card definition search and exact Card identity resolution remain with the registry.
+All recording consumers use the same server-owned recorded-result projection.
+
+`get_run`, `get_metric_history` and `list_artifacts` also read recorded Run state
+from Bifrost, without a PostgreSQL tracking-row fallback or metadata overlay.
+Start/resume/record/end responses may acknowledge coordination state before read
+visibility and must not claim complete history. Before its first Run revision is
+visible, a Run is absent from search and `get_run` returns the existing Run-not-found
+result; an accepted start does not promise immediate read visibility. Failed or
+truncated query execution is not a successful result, and degraded visibility
+cannot establish recording completeness.
+
 Record optional producing Repository/commit, URI and dirty state independently
 of a review's PR identity. Commit requires Repository identity; a source URI is
 not fetched automatically. Labels and description can change while running,
@@ -206,13 +230,37 @@ Run sequence gives recorded current state. User and hardware observations share
 the metrics table without a duplicate telemetry mirror. Associations reference
 existing Cards/manifests; original and derived files stay in object storage.
 No per-Run analytical table, PostgreSQL analytical-history copy or separate
-experiment registry is introduced.
+Experiment definition registry is introduced.
+
+The maintainer-approved `wyrd.experiment_runs` table coordinates Run writes:
+registration/start identity, exact Experiment and parent, lifecycle transitions,
+parameter validation, association validation, retry identity and accepted-record
+counts. It may retain the current state needed to validate writes and construct
+history revisions. It is not a source for recorded-result search, displayed Run
+metadata or read completeness; no recorded-result read depends on its row.
+
+Terminal Run revisions carry `expected_parameter_count`, `expected_metric_rows`
+and `expected_association_rows` with the existing `closed_sequence`. Values come
+from the same accepted terminal coordination snapshot and remain unchanged on
+same-status end replay. They count distinct immutable parameter names, all metric
+observation rows (including repeated samples and hardware), and all accepted
+association rows, respectively; they do not count latest summaries or only current
+outputs. Running revisions leave these totals null; terminal revisions require
+all three nonnegative Int64 values, including zero for empty recordings.
+
+Bifrost establishes complete recording only from a visible terminal revision and
+matching visible counts for that exact Experiment/Run through its closed sequence.
+Missing/inconsistent completion evidence remains pending; it cannot satisfy a
+complete-only search. Complete-only filtering occurs before result ordering/page
+selection. This schema change follows Bifrost's creation-only built-in policy:
+affected warehouses are rebuilt, without a schema migration, backfill or alias.
 
 Existing `bifrost.storage.objects` remains the durable completed-object inventory.
 PostgreSQL coordinates ordinary Card registration, upload sessions and declared
 manifests; Card listing/hydration/downloads continue serving completed declared
 files from that manifest, rather than querying Bifrost inventory. This change
-neither replaces that authority nor silently authorizes extra tracking SQL tables.
+neither replaces that authority nor authorizes additional tracking SQL tables
+beyond the explicitly retained Run write-coordination table.
 
 ### Select internal and external tool catalogs
 
@@ -686,6 +734,9 @@ bifrost.experiments.runs:
   started_at: Timestamp(us, UTC)
   ended_at: Timestamp(us, UTC)?
   closed_sequence: Int64?
+  expected_parameter_count: Int64?
+  expected_metric_rows: Int64?
+  expected_association_rows: Int64?
   description: Utf8?
   labels: Variant
   source_repository_uid, source_commit, source_uri: Utf8?
@@ -745,6 +796,9 @@ The owning architecture documents now record the approved changes:
   start/end times; analytical history stays in the four approved Bifrost tables.
   Finalization drains logging before successful completion. It does not wait for
   analytical visibility or change unrelated asynchronous recording boundaries.
+- Record the revision-7 write-coordination/read-projection boundary and terminal
+  expected counts in Bifrost's tracking authority. Card definition lookup stays
+  with PostgreSQL; recorded-result read/search/completeness stays with Bifrost.
 
 The multi-writer PostgreSQL admission/fingerprint/replay-ledger proposal is
 withdrawn. No additional design decision for that subsystem is required.
@@ -785,6 +839,14 @@ Revision history:
   and existing journals/observability retain accounting; no per-provider stores
   or new accounting table. Shared policy and adapter calculations have distinct
   verification observations.
+
+- Revision 7: maintainer-approved TASK-003 remediation retains the PostgreSQL
+  Run table solely for write coordination. Bifrost owns recorded-result reads,
+  discovery, filtering, completeness, ranking and pagination; terminal Run
+  revisions retain the three expected counts needed to prove completeness there.
+  The built-in change uses the existing creation-only warehouse policy. Full
+  recording/search journeys and a server-tier coordination-row independence
+  scenario verify the boundary. Existing findings and TDD history are preserved.
 
 Approval records the agreed contract, not implementation evidence. The task packet
 contains the proposed execution scenarios; no production change, migration or

@@ -2196,6 +2196,14 @@ column or per-Run table. Scribe owns accepted append-only history and Oracle own
 read projections; PostgreSQL retains ordinary registration/lifecycle metadata,
 not a second analytical-history copy or separate experiment registry.
 
+PostgreSQL's tracking Run row is write coordination: it enforces lifecycle,
+validation and retry decisions and retains the state needed to construct accepted
+history revisions. Bifrost owns all recorded-result reads, including Run lookup,
+metric history, output associations, discovery, filtering, ranking and pagination.
+Recorded reads never select tracking candidates, overlay current Run metadata or
+verify completeness through the PostgreSQL tracking row. Card definition listing
+and exact identity resolution remain registry operations.
+
 Each row names its exact Experiment and Run. Nonnegative Int64 Run sequences
 order accepted revisions; highest sequence projects current lifecycle/metadata.
 Parameters retain typed Variant values; metric rows retain finite Float64 values,
@@ -2209,6 +2217,17 @@ Tracking finalization drains buffered records before successful terminal complet
 it does not wait for analytical visibility or change other asynchronous recording
 boundaries. Internal closed-sequence completeness metadata supports pending/complete
 read projections: terminal status alone cannot certify visible complete history.
+The terminal Run revision also carries nullable Int64 `expected_parameter_count`,
+`expected_metric_rows` and `expected_association_rows`. Running revisions leave
+them null; terminal revisions require all three nonnegative values, including
+zero. They retain the accepted terminal snapshot's distinct immutable parameter
+names, metric observation rows and association rows. Same-status terminal replay
+preserves these values. Readers compare visible history through the exact Run's
+closed sequence against these totals entirely in Bifrost; missing or inconsistent
+evidence remains pending. Complete-only filtering precedes ordering/page selection.
+Failed/truncated queries do not return successful recorded results, and degraded
+visibility cannot certify completeness. Changed built-in schemas follow the
+creation-only rebuild policy above, without migration, backfill or aliases.
 No public writer-coordination receipt/end protocol or separate admission ledger is
 required. Existing registration, retry and lifecycle owners enforce immutable
 parameters, ordinary replay integrity and post-end refusal.

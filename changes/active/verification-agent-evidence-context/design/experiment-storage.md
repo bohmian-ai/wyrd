@@ -2,6 +2,12 @@
 
 Status: four-table Bifrost design, concrete field schemas/nullability and Artifact tool workflow approved and locked by the maintainer. The existing bifrost.storage.objects authority is retained unchanged. The approved single-writer lifecycle and nonnegative Int64 internal ranges apply; physical tuning remains implementation-owned.
 
+The maintainer's 2026-11-21 TASK-003 remediation approval is recorded in spec
+revision 7: retain `wyrd.experiment_runs` for write coordination, read/search all
+recorded results through Bifrost, and carry terminal expected counts in the Run
+revision. This is a subsequent approved correction, not part of the original
+four-table approval history. The spec is the behavioral authority.
+
 ## Complete new logical table inventory
 
 Exactly four new logical analytical tables are proposed for this change:
@@ -41,8 +47,20 @@ Purpose: append-only Run lifecycle and metadata revisions; latest accepted run_s
 | hardware_enabled | Whether hardware recording was enabled |
 | hardware_limitations | Typed producer/measurement/reason/time limitations |
 | closed_sequence? | Terminal recording boundary |
+| expected_parameter_count? | Terminal expected distinct immutable parameter names |
+| expected_metric_rows? | Terminal expected metric observation rows, including repeated/hardware samples |
+| expected_association_rows? | Terminal expected accepted association rows, including historical outputs |
 
 Registration and operational admission are not implemented by mutating this analytical table. No labels/description history is copied into another new table. Run read/search assembles this state with parameter, metric and association projections.
+
+The three expected totals are nullable Int64, null while running and all present
+and nonnegative when terminal. They come from the accepted terminal coordination
+snapshot and are unchanged on same-status end replay. Bifrost checks visible
+history through `closed_sequence` against them before classifying a Run complete.
+Its query path owns discovery, filters, completeness exclusion, order and paging;
+the PostgreSQL tracking row supplies none of those read results. Card registry
+lookups remain PostgreSQL operations. This built-in change uses the existing
+creation-only warehouse rebuild policy, without migration/backfill/aliases.
 
 ## bifrost.experiments.parameters
 
@@ -144,6 +162,9 @@ bifrost.experiments.runs
   started_at: Timestamp(us, UTC)
   ended_at: Timestamp(us, UTC)?
   closed_sequence: Int64?
+  expected_parameter_count: Int64?
+  expected_metric_rows: Int64?
+  expected_association_rows: Int64?
   description: Utf8?
   labels: Variant
   source_repository_uid: Utf8?

@@ -1092,7 +1092,7 @@ impl<'a> Tracking<'a> {
     }
 
     /// Search the tenant's Runs: every filter of `query` must hold, the
-    /// order is the query's explicit sort or newest first, and pages are
+    /// order is the query's explicit sort or latest finished first, and pages are
     /// continued by the cursor the previous page returned.
     ///
     /// # Errors
@@ -1273,24 +1273,25 @@ impl<'a> Tracking<'a> {
             SortDirection::Desc => order.reverse(),
         };
         let missing_last = |left: Option<Ordering>| left.unwrap_or(Ordering::Equal);
+        // Unless the query orders otherwise, the latest finished Run is first.
+        let sort = query.sort.clone().unwrap_or(RunSort::EndedAt {
+            direction: SortDirection::Desc,
+        });
         matches.sort_by(|(left, left_history), (right, right_history)| {
-            let order = match &query.sort {
-                None => right.row.started_at.cmp(&left.row.started_at),
-                Some(RunSort::StartedAt { direction }) => {
+            let order = match &sort {
+                RunSort::StartedAt { direction } => {
                     directed(*direction, left.row.started_at.cmp(&right.row.started_at))
                 }
-                Some(RunSort::EndedAt { direction }) => {
-                    match (left.row.ended_at, right.row.ended_at) {
-                        (Some(left), Some(right)) => directed(*direction, left.cmp(&right)),
-                        (left, right) => right.is_some().cmp(&left.is_some()),
-                    }
-                }
-                Some(RunSort::Metric {
+                RunSort::EndedAt { direction } => match (left.row.ended_at, right.row.ended_at) {
+                    (Some(left), Some(right)) => directed(*direction, left.cmp(&right)),
+                    (left, right) => right.is_some().cmp(&left.is_some()),
+                },
+                RunSort::Metric {
                     name,
                     model,
                     data,
                     direction,
-                }) => {
+                } => {
                     let context = [optional(model), optional(data)];
                     match (
                         latest(left_history, name, context),

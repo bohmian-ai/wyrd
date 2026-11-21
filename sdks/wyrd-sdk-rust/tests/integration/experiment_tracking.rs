@@ -4,13 +4,17 @@
 
 use std::time::Duration;
 
-use wyrd_ai::cards::{CardKind, CardSelector, Cards};
+use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards};
 use wyrd_ai::experiments::{
-    CardAssociation, CardRole, ExperimentRun, Experiments, Metric, MetricHistoryQuery, MetricPoint,
-    Page, Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunRecord, RunStatus,
-    StartRun,
+    CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
+    ExperimentSource, Experiments, Metric, MetricHistoryQuery, MetricPoint, MetricPredicate, Page,
+    Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
+    RunStatus, SortDirection, SourceFilter, StartRun,
 };
+use wyrd_ai::github::GithubConnection;
 use wyrd_ai::verify::{Artifact, Data, Model};
+use wyrd_testing::WyrdTestServer;
+use wyrd_testing::github::{GithubAppMock, GithubBrowser};
 
 use crate::support::Deployment;
 
@@ -37,6 +41,105 @@ async fn trial(experiments: &Experiments, experiment: &str, run_name: &str) -> E
         .build()
         .expect("the start is valid");
     experiments.start_run(start).await.expect("the Run starts")
+}
+
+/// Declare a Model named `name` and return its exact reference.
+///
+/// # Panics
+/// Panics when the declaration is refused.
+async fn model(cards: &Cards, name: &str) -> CardRef {
+    cards
+        .declare(
+            Model::new(name, None)
+                .interface(serde_json::json!({"kind": "Custom", "meta": {"framework_version": "0.1.0", "loader_module": "assistant", "loader_class": "LatencyModel", "extra": {}}}))
+                .task_type("Other")
+                .signature(serde_json::json!({"inputs": [{"name": "latency", "dtype": "float64"}], "outputs": [{"name": "score", "dtype": "float64"}]})),
+        )
+        .await
+        .expect("a Model declares")
+        .root
+}
+
+/// Declare a Data Card named `name` and return its exact reference.
+///
+/// # Panics
+/// Panics when the declaration is refused.
+async fn data(cards: &Cards, name: &str) -> CardRef {
+    cards
+        .declare(
+            Data::new(name, None)
+                .interface(serde_json::json!({"kind": "Parquet", "meta": {"compression": "Snappy"}}))
+                .schema(serde_json::json!({"columns": [{"name": "latency", "dtype": "float64"}]}))
+                .stats(serde_json::json!({"row_count": 1, "col_count": 1, "byte_count": 1, "sha256": "c4f7700b380aff2662e88d034154d1890c33d3c12c8dda1a0ca9481f43bb9906"})),
+        )
+        .await
+        .expect("a Data declares")
+        .root
+}
+
+/// A deployment whose tenant is connected to a GitHub installation holding
+/// `acme/ranking`, with that repository declared as a Repository Card.
+///
+/// # Panics
+/// Panics when the deployment cannot start, the connection fails, or the
+/// declaration is refused.
+async fn with_repository() -> (GithubAppMock, Deployment, CardRef) {
+    let mock = GithubAppMock::start().expect("the GitHub mock starts");
+    mock.add_installation(101, &[(2, "acme/ranking")]);
+    mock.add_user("octo", &[101]);
+    mock.sign_in("octo");
+    mock.install_target(101);
+    let deployment =
+        Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
+    let key = deployment.key("github_admin", &["admin"]).await;
+    let receipt = GithubConnection::connect_with(&deployment.client(&key))
+        .await
+        .expect("handle connects")
+        .begin()
+        .await
+        .expect("connection begins");
+    let answer = GithubBrowser::sign_in(
+        deployment.server().base_url().expect("bound"),
+        deployment.server().pg_fixture().tenant_slug(),
+        &key,
+    )
+    .await
+    .expect("browser signs in")
+    .open(receipt.authorization_url.as_str())
+    .await
+    .expect("browser navigates");
+    assert_eq!(answer.status, 200, "{:?}", answer.body);
+
+    let dir = tempfile::tempdir().expect("a directory is created");
+    let path = dir.path().join("repository.yaml");
+    std::fs::write(
+        &path,
+        "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: ranking-code\nspec:\n  repository_id: \"2\"\n",
+    )
+    .expect("the Card file is written");
+    let repository = deployment
+        .cards()
+        .await
+        .declare_from_path(&path)
+        .await
+        .expect("a Repository declares")
+        .root;
+    (mock, deployment, repository)
+}
+
+/// The names of the Runs on the page `query` selects, in the order returned.
+///
+/// # Panics
+/// Panics when the search fails.
+async fn found(experiments: &Experiments, query: RunQuery) -> Vec<String> {
+    experiments
+        .search_runs(&query)
+        .await
+        .expect("the search answers")
+        .items
+        .into_iter()
+        .filter_map(|run| run.run_name)
+        .collect()
 }
 
 /// Read `run_id` until `ready` accepts the record.
@@ -585,27 +688,9 @@ async fn refused_records_leave_history_unchanged() {
     let deployment = Deployment::start().await;
     let experiments = tracking(&deployment).await;
     let cards = deployment.cards().await;
-    let model = cards
-        .declare(
-            Model::new("churn-model", None)
-                .interface(serde_json::json!({"kind": "Custom", "meta": {"framework_version": "0.1.0", "loader_module": "assistant", "loader_class": "LatencyModel", "extra": {}}}))
-                .task_type("Other")
-                .signature(serde_json::json!({"inputs": [{"name": "latency", "dtype": "float64"}], "outputs": [{"name": "score", "dtype": "float64"}]})),
-        )
-        .await
-        .expect("a Model declares")
-        .root;
-    let data = cards
-        .declare(
-            Data::new("churn-holdout", None)
-                .interface(serde_json::json!({"kind": "Parquet", "meta": {"compression": "Snappy"}}))
-                .schema(serde_json::json!({"columns": [{"name": "latency", "dtype": "float64"}]}))
-                .stats(serde_json::json!({"row_count": 1, "col_count": 1, "byte_count": 1, "sha256": "c4f7700b380aff2662e88d034154d1890c33d3c12c8dda1a0ca9481f43bb9906"})),
-        )
-        .await
-        .expect("a Data declares")
-        .root;
-    let exact = |card: &wyrd_ai::cards::CardRef| wyrd_ai::cards::CardRef {
+    let model = model(&cards, "churn-model").await;
+    let data = data(&cards, "churn-holdout").await;
+    let exact = |card: &CardRef| CardRef {
         uid: None,
         ..card.clone()
     };
@@ -741,4 +826,314 @@ async fn refused_records_leave_history_unchanged() {
     assert_eq!(history.items.len(), 3, "refused records recorded nothing");
     assert_eq!(history.recording, Recording::Complete);
     assert_eq!(record.cards.len(), 2);
+}
+
+/// Two finished trials and one running trial of an Experiment are found by
+/// what was recorded on them: every filter must hold, latest and best are
+/// separate orders, a Run without a metric never satisfies a comparison and
+/// sorts last, pages continue in a stable order, and neither another tenant
+/// nor a caller without read permission receives a Run.
+///
+/// # Panics
+/// Panics when a search returns other Runs, or the same Runs in another
+/// order, than the recorded values select.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn runs_are_found_by_what_they_recorded() {
+    let (_github, deployment, repository) = with_repository().await;
+    let experiments = tracking(&deployment).await;
+    let cards = deployment.cards().await;
+    let model = model(&cards, "ranker").await;
+    let data = data(&cards, "ranking-holdout").await;
+    let exact = |card: &CardRef| CardRef {
+        uid: None,
+        ..card.clone()
+    };
+    // The source address is recorded, never requested.
+    let host = wiremock::MockServer::start().await;
+    let source = ExperimentSource {
+        repository: Some(repository.clone()),
+        commit: Some("a1".repeat(20)),
+        uri: Some(format!("{}/train.py", host.uri())),
+        dirty: Some(false),
+    };
+
+    // The shallow trial: sourced, scored against the Model and Data.
+    let start = StartRun::builder("ranking")
+        .run_name("shallow")
+        .label("team", "search")
+        .source(source.clone())
+        .build()
+        .expect("the start is valid");
+    let shallow = experiments.start_run(start).await.expect("the Run starts");
+    let shallow_id = shallow.run_id().clone();
+    let experiment = shallow.experiment_ref().clone();
+    shallow
+        .log_parameter(Parameter::new("max_depth", 4_i64).expect("valid"))
+        .expect("the parameter queues");
+    for (card, role) in [(&model, CardRole::Output), (&data, CardRole::Input)] {
+        shallow
+            .log_card(CardAssociation {
+                card: exact(card),
+                role,
+                context: None,
+                path: None,
+            })
+            .expect("the association queues");
+    }
+    for (value, step) in [(0.8, 1), (0.7, 2)] {
+        let scored = Metric::new("auc", value)
+            .and_then(|metric| metric.with_step(step))
+            .and_then(|metric| metric.with_model(exact(&model)))
+            .and_then(|metric| metric.with_data(exact(&data)))
+            .expect("valid");
+        shallow.log_metric(scored).expect("the metric queues");
+    }
+    // Changing a Run's labels and description leaves the Experiment as declared.
+    shallow
+        .set_label("stage", "tuned")
+        .expect("the label queues");
+    shallow
+        .set_description(Some("four levels".to_owned()))
+        .expect("the description queues");
+    shallow
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+
+    // The deep trial: no source, a better score, a second metric.
+    let start = StartRun::builder("ranking")
+        .run_name("deep")
+        .label("team", "ads")
+        .build()
+        .expect("the start is valid");
+    let deep = experiments.start_run(start).await.expect("the Run starts");
+    let deep_id = deep.run_id().clone();
+    deep.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
+        .expect("the parameter queues");
+    deep.log_card(CardAssociation {
+        card: exact(&data),
+        role: CardRole::Input,
+        context: None,
+        path: None,
+    })
+    .expect("the association queues");
+    deep.log_metrics([sample("auc", 0.9, 1), sample("loss", 0.1, 1)])
+        .expect("the metrics queue");
+    deep.end(RunStatus::Finished).await.expect("the Run ends");
+
+    // The idle trial is still running and has no metric.
+    let idle = trial(&experiments, "ranking", "idle").await;
+
+    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
+    let shallow_record = read_until(&experiments, &shallow_id, complete).await;
+    let deep_record = read_until(&experiments, &deep_id, complete).await;
+
+    // What each Run says of where it was produced is what it was given.
+    assert_eq!(shallow_record.summary.source.as_ref(), Some(&source));
+    assert_eq!(deep_record.summary.source, None);
+    assert_eq!(
+        serde_json::to_value(&shallow_record.summary.labels).expect("labels encode"),
+        serde_json::json!({"stage": "tuned", "team": "search"})
+    );
+    assert_eq!(deep_record.summary.experiment_ref, experiment);
+    assert_eq!(idle.experiment_ref(), &experiment);
+
+    let all = || RunQuery {
+        experiment: Some(ExperimentSelector::Exact(experiment.clone())),
+        ..RunQuery::default()
+    };
+    let auc = |op: Comparison, value: f64, model: Option<&CardRef>| MetricPredicate {
+        name: "auc".to_owned(),
+        op,
+        value,
+        model: model.map(exact),
+        data: None,
+    };
+    let best = |direction: SortDirection| RunSort::Metric {
+        name: "auc".to_owned(),
+        model: None,
+        data: None,
+        direction,
+    };
+
+    // By default the latest finished Run comes first and a running Run last.
+    let listed = found(&experiments, all()).await;
+    assert_eq!(listed, ["deep", "shallow", "idle"]);
+
+    // Every filter must hold.
+    let labelled = |team: &str, depth: i64| RunQuery {
+        labels: serde_json::from_value(serde_json::json!({"team": team})).expect("a valid label"),
+        parameters: [("max_depth".to_owned(), ParameterValue::Int(depth))].into(),
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, labelled("search", 4)).await,
+        ["shallow"]
+    );
+    assert_eq!(
+        found(&experiments, labelled("search", 8)).await,
+        Vec::<String>::new()
+    );
+
+    // A comparison reads the latest value; a Run without the metric never
+    // satisfies one, not even "not equal".
+    let scored = |predicate: MetricPredicate| RunQuery {
+        metrics: vec![predicate],
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, scored(auc(Comparison::Gt, 0.75, None))).await,
+        ["deep"]
+    );
+    assert_eq!(
+        found(
+            &experiments,
+            scored(auc(Comparison::Lt, 0.75, Some(&model)))
+        )
+        .await,
+        ["shallow"]
+    );
+    assert_eq!(
+        found(&experiments, scored(auc(Comparison::Ne, 5.0, None))).await,
+        ["deep", "shallow"]
+    );
+
+    // An association is matched by exact Card and, when given, its role.
+    let associated = |card: &CardRef, role: Option<CardRole>| RunQuery {
+        cards: vec![CardFilter {
+            card: exact(card),
+            role,
+            context: None,
+        }],
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, associated(&data, None)).await,
+        ["deep", "shallow"]
+    );
+    assert_eq!(
+        found(&experiments, associated(&model, Some(CardRole::Output))).await,
+        ["shallow"]
+    );
+    assert_eq!(
+        found(&experiments, associated(&model, Some(CardRole::Input))).await,
+        Vec::<String>::new()
+    );
+
+    // A source is matched by its exact Repository and commit.
+    let produced = |commit: String| RunQuery {
+        source: Some(SourceFilter {
+            repository: exact(&repository),
+            commit: Some(commit),
+        }),
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, produced("a1".repeat(20))).await,
+        ["shallow"]
+    );
+    assert_eq!(
+        found(&experiments, produced("b2".repeat(20))).await,
+        Vec::<String>::new()
+    );
+
+    // Latest finished and best are different questions.
+    let latest = RunQuery {
+        statuses: vec![RunStatus::Finished],
+        include_pending: false,
+        limit: Some(1),
+        ..all()
+    };
+    assert_eq!(found(&experiments, latest).await, ["deep"]);
+    let ranked = |direction: SortDirection| RunQuery {
+        sort: Some(best(direction)),
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, ranked(SortDirection::Desc)).await,
+        ["deep", "shallow", "idle"]
+    );
+    assert_eq!(
+        found(&experiments, ranked(SortDirection::Asc)).await,
+        ["shallow", "deep", "idle"]
+    );
+
+    // Pages of one Run each continue in the same order and then stop.
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    for _ in 0..3 {
+        let page = experiments
+            .search_runs(&RunQuery {
+                limit: Some(1),
+                cursor: cursor.take(),
+                ..ranked(SortDirection::Asc)
+            })
+            .await
+            .expect("the page answers");
+        paged.extend(page.items.into_iter().filter_map(|run| run.run_name));
+        cursor = page.next_cursor;
+    }
+    assert_eq!(paged, ["shallow", "deep", "idle"]);
+    assert_eq!(cursor, None);
+
+    // A cursor continues only the query that returned it.
+    let first = experiments
+        .search_runs(&RunQuery {
+            limit: Some(1),
+            ..ranked(SortDirection::Asc)
+        })
+        .await
+        .expect("the page answers");
+    let reused = experiments
+        .search_runs(&RunQuery {
+            limit: Some(1),
+            cursor: first.next_cursor,
+            ..ranked(SortDirection::Desc)
+        })
+        .await
+        .expect_err("a cursor of another query is refused");
+    assert_eq!(reused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
+    // The Experiment is still the one version the first start declared.
+    let declared = cards
+        .get(CardSelector::exact(experiment.clone()))
+        .await
+        .expect("the Experiment reads");
+    assert_eq!(declared.metadata.name, experiment.name);
+    assert!(
+        host.received_requests()
+            .await
+            .expect("requests are recorded")
+            .is_empty(),
+        "the source address was requested"
+    );
+
+    // Another tenant finds and reads nothing.
+    let foreign_key = deployment.other_tenant_admin("other-lab").await;
+    let foreign = Experiments::connect_with(&deployment.client(&foreign_key))
+        .await
+        .expect("handle connects");
+    assert_eq!(
+        found(&foreign, RunQuery::default()).await,
+        Vec::<String>::new()
+    );
+    let hidden = foreign
+        .get_run(&shallow_id)
+        .await
+        .expect_err("another tenant's Run is absent");
+    assert_eq!(hidden.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+
+    // A caller without read permission is refused, not answered with less.
+    let denied_key = deployment.key("no-tracking", &[]).await;
+    let denied = Experiments::connect_with(&deployment.client(&denied_key))
+        .await
+        .expect("handle connects");
+    let refused = denied
+        .search_runs(&all())
+        .await
+        .expect_err("the search is denied");
+    assert!(refused.code().contains("_403_"), "{refused:?}");
+
+    idle.end(RunStatus::Killed).await.expect("the Run ends");
 }

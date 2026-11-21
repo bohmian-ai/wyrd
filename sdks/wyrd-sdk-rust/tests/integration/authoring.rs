@@ -46,7 +46,8 @@ fn story(relative: &str) -> PathBuf {
 /// The policy judge's reply to `request`: a `fs.read` of the mounted policy
 /// evidence first, then a verdict on the rendered release, citing the policy
 /// line that permits external audits by the reference the read returned and
-/// quoting the report it was shown in its own prompt.
+/// quoting the report it was shown in its own prompt, wrongly at first and
+/// correctly once its citation is sent back.
 fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -76,9 +77,17 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     }) else {
         return completion(json!({ "role": "assistant", "content": "the policy did not read" }));
     };
+    // The first verdict quotes words the report does not hold; the judge
+    // quotes it correctly once the citation correction arrives.
+    let corrected = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .count()
+        > 1;
+    let quote = if corrected { "Synthetic" } else { "Audited" };
     let citations = json!([
         { "reference": line["reference"], "quote": null },
-        { "slot": "report", "locator": { "json_pointer": "/text" }, "quote": "Synthetic" },
+        { "slot": "report", "locator": { "json_pointer": "/text" }, "quote": quote },
     ]);
     let verdict = if release.contains("PROVIDER-UNCERTAIN") {
         json!({ "outcome": "inconclusive", "reason": "the policy does not settle this release", "citations": [] })
@@ -568,8 +577,8 @@ async fn multi_component_service_verifies_each_subject() {
     assert!(releases(&report, &access), "{report:#?} {access:#?}");
     assert_eq!(
         story_server.judge_calls().await,
-        2,
-        "only report-policy's judge runs: one policy read, then its verdict"
+        3,
+        "only report-policy's judge runs: one policy read, a misquoted verdict, then its correction"
     );
     let judged = requirement(&report, "sharing-policy-satisfied");
     assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");

@@ -470,7 +470,9 @@ def test_multi_component_service_verifies_each_subject(
             assert {step["id"] for step in executed} == steps, executed
             assert all(step["status"] == "succeeded" for step in executed), executed
         assert releases(report, access), (report.requirements, access.requirements)
-        assert judge_calls(receiver) - asked == 2, "one policy read, then the verdict"
+        assert judge_calls(receiver) - asked == 3, (
+            "one policy read, a misquoted verdict, then its correction"
+        )
         [policy] = [
             each for each in report.requirements if each["id"] == "sharing-policy-satisfied"
         ]

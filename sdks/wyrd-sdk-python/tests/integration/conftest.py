@@ -374,7 +374,8 @@ def sharing_verdict(messages: list[dict]) -> str:
     It is inconclusive for a release naming ``PROVIDER-UNCERTAIN``, fails one
     naming ``BANK-ACCOUNT-DEMO-001``, and otherwise passes; a decided Verdict
     cites the policy line permitting ``external-audit`` by its issued reference
-    and quotes the report from its own prompt.
+    and quotes the report from its own prompt, wrongly at first and correctly
+    once its citation is sent back.
     It answers no Verdict when the read carries no such line.
     """
     release = json.dumps([each["content"] for each in messages if each.get("role") == "user"])
@@ -386,9 +387,16 @@ def sharing_verdict(messages: list[dict]) -> str:
     lines = [unit for unit in output.get("units", []) if "external-audit" in unit["text"]]
     if not lines:
         return "the policy did not read"
+    # The first verdict quotes words the report does not hold; the judge
+    # quotes it correctly once the citation correction arrives.
+    corrected = sum(each.get("role") == "user" for each in messages) > 1
     citations = [
         {"reference": lines[0]["reference"], "quote": None},
-        {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": "Synthetic"},
+        {
+            "slot": "report",
+            "locator": {"json_pointer": "/text"},
+            "quote": "Synthetic" if corrected else "Audited",
+        },
     ]
     if "PROVIDER-UNCERTAIN" in release:
         verdict = {

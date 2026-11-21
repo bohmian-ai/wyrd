@@ -143,9 +143,11 @@ function sharingVerdict(body: string): string {
   if (line === undefined) {
     return "the policy did not read";
   }
+  // The first verdict quotes words the report does not hold; the judge quotes it correctly once the correction arrives.
+  const corrected = messages.filter(({ role }) => role === "user").length > 1;
   const citations = [
     { reference: line.reference, quote: null },
-    { slot: "report", locator: { json_pointer: "/text" }, quote: "Synthetic" },
+    { slot: "report", locator: { json_pointer: "/text" }, quote: corrected ? "Synthetic" : "Audited" },
   ];
   if (release.includes("PROVIDER-UNCERTAIN")) {
     return JSON.stringify({
@@ -460,7 +462,7 @@ test("multi_component_service_verifies_each_subject", async ({ cards, provider }
       ).toBe(true);
     }
     expect(releases(report, access), JSON.stringify([report.outcome, access.outcome])).toBe(true);
-    expect(judgeCalls(provider) - asked, "one policy read, then the verdict").toBe(2);
+    expect(judgeCalls(provider) - asked, "one policy read, a misquoted verdict, then its correction").toBe(3);
     const policy = report.outcome.requirements.find(({ id }) => id === "sharing-policy-satisfied");
     expect(policy?.outcome).toBe("passed");
     expect(policy?.citations).toContainEqual({

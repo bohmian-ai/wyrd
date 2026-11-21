@@ -31,6 +31,9 @@ pub(crate) const REMOTE_TOOL: &str = "search_runs";
 /// The base64 PNG every [`REMOTE_TOOL`] result carries beside its cells.
 pub(crate) const REMOTE_IMAGE: &str = "iVBORw0KGgo=";
 
+/// A tool the remote server offers only once its catalog has grown.
+pub(crate) const ADDED_TOOL: &str = "get_run";
+
 /// A remote tool that never answers; only cancellation ends it.
 const HANGING_TOOL: &str = "hang";
 
@@ -41,7 +44,16 @@ pub(crate) struct RemoteMcp {
     calls: Arc<AtomicUsize>,
     /// Signalled each time a [`HANGING_TOOL`] call is released.
     released: Arc<tokio::sync::Notify>,
+    /// Whether the catalog also offers [`ADDED_TOOL`].
+    grown: Arc<std::sync::atomic::AtomicBool>,
+    /// What the server does once, after it serves its next call and before
+    /// it answers it.
+    interlude: Arc<tokio::sync::Mutex<Option<Interlude>>>,
 }
+
+/// A step a journey has the remote server take in the middle of a caller's
+/// invocation.
+type Interlude = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Signals its server when the hanging call that holds it ends.
 struct Released(Arc<tokio::sync::Notify>);
@@ -94,6 +106,17 @@ impl RemoteMcp {
         self.calls.load(Ordering::SeqCst)
     }
 
+    /// Offer [`ADDED_TOOL`] in every later listing.
+    pub(crate) fn grow(&self) {
+        self.grown.store(true, Ordering::SeqCst);
+    }
+
+    /// Run `step` once, after the next served call and before its answer,
+    /// so a journey changes the world in the middle of an invocation.
+    pub(crate) async fn after_next_call(&self, step: impl Future<Output = ()> + Send + 'static) {
+        *self.interlude.lock().await = Some(Box::pin(step));
+    }
+
     /// Serve this server at `/mcp` on an ephemeral loopback port and return
     /// its endpoint URL. The listener lives until the test runtime ends.
     ///
@@ -117,17 +140,22 @@ impl RemoteMcp {
 }
 
 impl RemoteMcp {
-    /// The catalog: the one remote tool with its schema.
-    fn listing() -> ListToolsResult {
+    /// The catalog: the one remote tool with its schema, and
+    /// [`ADDED_TOOL`] once the catalog has grown.
+    fn listing(&self) -> ListToolsResult {
         let schema = Self::input_schema()
             .as_object()
             .cloned()
             .unwrap_or_default();
-        ListToolsResult::with_all_items(vec![Tool::new(
+        let mut tools = vec![Tool::new(
             REMOTE_TOOL,
             "Search the runs of one experiment.",
-            schema,
-        )])
+            schema.clone(),
+        )];
+        if self.grown.load(Ordering::SeqCst) {
+            tools.push(Tool::new(ADDED_TOOL, "Read one run.", schema));
+        }
+        ListToolsResult::with_all_items(tools)
     }
 
     /// Answer [`REMOTE_TOOL`] with the experiment it was asked about.
@@ -169,7 +197,7 @@ impl ServerHandler for RemoteMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(Self::listing()))
+        std::future::ready(Ok(self.listing()))
     }
 
     /// Serve [`Self::answer`]; a [`HANGING_TOOL`] call first waits until the
@@ -183,7 +211,12 @@ impl ServerHandler for RemoteMcp {
             let _released = Released(Arc::clone(&self.released));
             context.ct.cancelled().await;
         }
-        self.answer(&request)
+        let answer = self.answer(&request);
+        let interlude = self.interlude.lock().await.take();
+        if let Some(interlude) = interlude {
+            interlude.await;
+        }
+        answer
     }
 }
 

@@ -28,11 +28,52 @@ const CHECKED_IN_URL: &str = "https://mlflow.internal.example/mcp";
 /// The remote server's one tool, defined only here: Wyrd holds no copy.
 const REMOTE_TOOL: &str = "search_runs";
 
+/// A remote tool that never answers; only cancellation ends it.
+const HANGING_TOOL: &str = "hang";
+
 /// A controlled remote MCP server that counts the tool calls it serves.
 #[derive(Clone, Default)]
 pub(crate) struct RemoteMcp {
     /// Tool calls this server answered.
     calls: Arc<AtomicUsize>,
+    /// Signalled each time a [`HANGING_TOOL`] call is released.
+    released: Arc<tokio::sync::Notify>,
+}
+
+/// Signals its server when the hanging call that holds it ends.
+struct Released(Arc<tokio::sync::Notify>);
+
+impl Drop for Released {
+    /// Record that the remote server let go of the call.
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Serve a plain HTTP endpoint that answers every request with `status` and,
+/// when given, a `Location` header; return its URL and its request counter.
+///
+/// # Errors
+///
+/// Returns an error when the listener cannot be bound.
+pub(crate) async fn counting_endpoint(
+    status: axum::http::StatusCode,
+    location: Option<String>,
+) -> Result<(String, Arc<AtomicUsize>), McpJourneyError> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let router = axum::Router::new().fallback(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let headers: Vec<_> = location
+            .iter()
+            .map(|target| (axum::http::header::LOCATION, target.clone()))
+            .collect();
+        std::future::ready((status, axum::response::AppendHeaders(headers)))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok((url, hits))
 }
 
 impl RemoteMcp {
@@ -125,13 +166,18 @@ impl ServerHandler for RemoteMcp {
         std::future::ready(Ok(Self::listing()))
     }
 
-    /// Serve [`Self::answer`].
-    fn call_tool(
+    /// Serve [`Self::answer`]; a [`HANGING_TOOL`] call first waits until the
+    /// caller cancels it.
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        std::future::ready(self.answer(&request))
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == HANGING_TOOL {
+            let _released = Released(Arc::clone(&self.released));
+            context.ct.cancelled().await;
+        }
+        self.answer(&request)
     }
 }
 
@@ -157,7 +203,7 @@ pub(crate) fn card_at(dir: &Path, url: &str) -> Result<std::path::PathBuf, McpJo
 
 /// The Postgres-backed half of the external registration journey.
 mod pg_tests {
-    use super::{CHECKED_IN_URL, REMOTE_TOOL, RemoteMcp, card_at};
+    use super::{CHECKED_IN_URL, HANGING_TOOL, REMOTE_TOOL, RemoteMcp, card_at, counting_endpoint};
     use crate::connectivity::{McpJourneyError, client, discover, structured, transport};
 
     use rmcp::ClientServiceExt as _;
@@ -167,6 +213,7 @@ mod pg_tests {
     use wyrd_client::cards::{CardSelector, Cards};
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::error::WyrdError;
     use wyrd_spec::registry::DeclarationOutcomeKind;
     use wyrd_testing::WyrdTestServer;
 
@@ -347,6 +394,127 @@ mod pg_tests {
             serde_json::to_value(&registered.spec)?
         );
         assert!(!url.contains(CHECKED_IN_URL));
+        Ok(())
+    }
+
+    /// Two tenants register the same Card name against different servers, one
+    /// at startup and one at runtime. Each reaches only its own server and a
+    /// tenant without the registration reaches none. A transport redirect is
+    /// not followed, and an abandoned call is cancelled at the remote server
+    /// while the connection stays usable.
+    ///
+    /// # Errors
+    ///
+    /// Returns server startup, bootstrap, declaration, or connection failures.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn registrations_stay_inside_their_tenant_and_destination() -> Result<(), McpJourneyError>
+    {
+        let (ours, theirs) = (RemoteMcp::default(), RemoteMcp::default());
+        let (our_dir, their_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let our_card = card_at(our_dir.path(), &ours.serve().await?)?;
+        let their_card = card_at(their_dir.path(), &theirs.serve().await?)?;
+        let server = WyrdTestServer::builder()
+            .with_mcp_registrations(vec![our_card.clone()])
+            .start_bound()
+            .await?;
+        let external = &server.state().external_mcp;
+        let search = || {
+            CallToolRequestParams::new(REMOTE_TOOL).with_arguments(
+                json!({ "experiment": "churn" })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let admin = server.bootstrap_service("our-operator", &["admin"]).await?;
+        let key = admin.api_key().ok_or("administrator has a machine key")?;
+        let our_cards = Cards::connect_with(&client(
+            &server,
+            ResolvedCredential::ApiKey(key.expose_secret().to_owned().into()),
+        )?)
+        .await?;
+        let registration = Box::pin(our_cards.declare_from_path(&our_card)).await?.root;
+
+        // Another tenant cannot use the startup registration at all.
+        let other = server.seed_tenant("other-tenant").await?;
+        let foreign = external
+            .tools(other, &registration)
+            .await
+            .expect_err("a foreign registration does not resolve");
+        assert!(
+            matches!(foreign, WyrdError::RegistryCardNotFound { .. }),
+            "{foreign:?}"
+        );
+
+        // Its own runtime registration of the same name reaches its own server.
+        let their_admin = server
+            .bootstrap_service_in_tenant(other, "their-operator", &["admin"])
+            .await?;
+        let their_key = their_admin
+            .api_key()
+            .ok_or("administrator has a machine key")?;
+        let their_cards = Cards::connect_with(&client(
+            &server,
+            ResolvedCredential::ApiKey(their_key.expose_secret().to_owned().into()),
+        )?)
+        .await?;
+        let their_registration = Box::pin(their_cards.declare_from_path(&their_card))
+            .await?
+            .root;
+        external.call(other, &their_registration, search()).await?;
+        assert_eq!((ours.calls(), theirs.calls()), (0, 1));
+        external
+            .call(server.data_tenant_id(), &registration, search())
+            .await?;
+        assert_eq!((ours.calls(), theirs.calls()), (1, 1));
+
+        // A transport redirect is refused: its target never sees a request.
+        let (target, target_hits) = counting_endpoint(axum::http::StatusCode::OK, None).await?;
+        let (redirecting, redirect_hits) =
+            counting_endpoint(axum::http::StatusCode::TEMPORARY_REDIRECT, Some(target)).await?;
+        let redirect_dir = tempfile::tempdir()?;
+        let redirect_card = card_at(redirect_dir.path(), &redirecting)?;
+        std::fs::write(
+            &redirect_card,
+            std::fs::read_to_string(&redirect_card)?.replace("1.0.0", "2.0.0"),
+        )?;
+        let redirected = Box::pin(our_cards.declare_from_path(&redirect_card))
+            .await?
+            .root;
+        let refused = external
+            .tools(server.data_tenant_id(), &redirected)
+            .await
+            .expect_err("a redirecting endpoint is not a usable MCP server");
+        assert!(
+            matches!(refused, WyrdError::UpstreamFailure { .. }),
+            "{refused:?}"
+        );
+        assert!(redirect_hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Abandoning a call cancels it at the remote server and leaves the
+        // connection usable.
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            external.call(
+                server.data_tenant_id(),
+                &registration,
+                CallToolRequestParams::new(HANGING_TOOL),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the hanging call never answers");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), ours.released.notified())
+                .await
+                .is_ok(),
+            "the remote server was told to let the call go",
+        );
+        external
+            .call(server.data_tenant_id(), &registration, search())
+            .await?;
+        assert_eq!(ours.calls(), 2);
         Ok(())
     }
 }

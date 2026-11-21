@@ -1425,6 +1425,7 @@ impl AppState {
             external_mcp: crate::mcp::external::ExternalMcp::new(
                 Arc::clone(&dependencies.postgres),
                 config.deployment_profile.screened_http(),
+                config.mcp.network.private_origins.clone(),
             ),
             postgres: dependencies.postgres,
             storage: dependencies.storage,

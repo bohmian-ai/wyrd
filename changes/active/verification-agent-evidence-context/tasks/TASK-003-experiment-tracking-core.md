@@ -101,12 +101,10 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
    results. Rust Drop does not perform blocking completion. Tier 1 lifecycle and
    Tier 2 delivery tests; do not manufacture simultaneous writers or leases.
    - **Assertions:** `sdks/wyrd-sdk-rust/tests/integration/experiment_tracking.rs` `stopped_trial_resumes_and_ends_once` (resume keeps
-     metadata and parameters, finish/fail/kill, same-status end replay, conflicting
+     metadata, parameters and a recorded output, finish/fail/kill, same-status end replay, conflicting
      end, post-terminal write and resume). Tier 2:
      `experiments::tests::drop_neither_waits_nor_ends_the_run` (C2).
    - **RED:** none recorded. **GREEN:** C1, C2.
-   - **Limitation:** preserved outputs are asserted only as an empty artifact
-     listing; no output is recorded in this task.
    - **Status:** PASS. TDD: VIOLATED (tests after behavior).
 4. **Validate and retry without changing history** (REQ-003–005, REQ-009). Use
    valid typed records, including Int64 edges and exact Model/Data context, then

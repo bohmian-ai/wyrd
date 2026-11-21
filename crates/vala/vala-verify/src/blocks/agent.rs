@@ -840,8 +840,7 @@ pub(super) async fn citation_reasons(
                 (Ok(cited), Some(quote)) => citation.quote_rejection(
                     cited
                         .and_then(Value::as_str)
-                        .filter(|_| !quote.is_empty())
-                        .map_or(0, |text| text.matches(quote).count()),
+                        .map_or(0, |text| Citation::occurrences(text, quote)),
                 ),
             }
         } else {
@@ -870,13 +869,11 @@ const CITATION_REQUIRED: &str = "This check requires at least one citation of yo
     Reply again with the complete answer in the same format, citing the evidence that supports \
     the judgment.";
 
-/// Most refused citations one correction lists; the rest are counted.
-const MAX_LISTED_CITATIONS: usize = 20;
-
 /// The reviewer of a check Agent's schema-valid Verdict: it refuses the
 /// answer while any citation fails [`citation_reasons`] against `sources`,
 /// or names a reference `references` did not issue, and sends every refused
-/// citation back in one correction, each by its index and reason. With
+/// citation back in one correction, each by its index and reason, which
+/// the Agent loop cuts only at its bound on a correction turn. With
 /// `required` an answer citing nothing is sent back too. The correction
 /// never repeats a reference, a quote, or evidence text.
 ///
@@ -949,15 +946,8 @@ fn citation_review(
             lines.extend(
                 refused
                     .iter()
-                    .take(MAX_LISTED_CITATIONS)
                     .map(|(at, reason)| format!("- citations[{at}]: {reason}")),
             );
-            if refused.len() > MAX_LISTED_CITATIONS {
-                lines.push(format!(
-                    "- and {} more citations",
-                    refused.len() - MAX_LISTED_CITATIONS
-                ));
-            }
             Some(lines.join("\n"))
         })
     })
@@ -1099,5 +1089,35 @@ mod tests {
             block_error(gateway_problem("WYRD_PERMISSION_403_DENIED_RBAC", 403)),
             BlockError::Terminal { .. }
         ));
+    }
+
+    /// A quote in a retained pull-request string is counted as in any other
+    /// evidence: text starting twice there, overlapping itself, is repeated.
+    ///
+    /// # Panics
+    /// Panics when the overlapping quote is accepted or the unique one
+    /// refused.
+    #[tokio::test]
+    async fn pull_request_quotes_count_overlapping_occurrences() {
+        let slot = SlotName::new(PULL_REQUEST_SOURCE).expect("slot");
+        let quoting = |quote: &str| Citation {
+            slot: slot.clone(),
+            locator: Some(Locator::JsonPointer("/title".to_owned())),
+            quote: Some(quote.to_owned()),
+        };
+
+        let reasons = citation_reasons(
+            None,
+            &[quoting("ana"), quoting("ban")],
+            &BTreeSet::from([slot.clone()]),
+            Some(&serde_json::json!({"title": "banana"})),
+        )
+        .await
+        .expect("retained values are always readable");
+
+        assert!(
+            matches!(&reasons[..], [Some(reason), None] if reason.contains("more than once")),
+            "{reasons:?}"
+        );
     }
 }

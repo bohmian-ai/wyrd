@@ -1838,6 +1838,25 @@ impl Citation {
     /// The most Unicode scalar values a [`Citation::quote`] may hold.
     pub const MAX_QUOTE_CHARS: usize = 1000;
 
+    /// How many times `quote` starts in `text`, the count
+    /// [`Citation::quote_rejection`] judges: every start counts, so
+    /// occurrences that overlap are repeats, and an empty quote occurs
+    /// nowhere. The match is exact: no trimming, case folding, or
+    /// normalization.
+    #[must_use]
+    pub fn occurrences(text: &str, quote: &str) -> usize {
+        let Some(first) = quote.chars().next() else {
+            return 0;
+        };
+        let mut rest = text;
+        let mut found = 0;
+        while let Some(at) = rest.find(quote) {
+            found += 1;
+            rest = &rest[at + first.len_utf8()..];
+        }
+        found
+    }
+
     /// Why this citation's quote is refused when it occurs `occurrences`
     /// times in the text its locator names, or `None` for no quote or an
     /// accepted one: a quote is non-empty, within

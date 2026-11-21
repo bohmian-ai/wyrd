@@ -1364,9 +1364,9 @@ fn last_user_turn(request: &ProviderRequest) -> String {
 
 /// A workspace judge may cite a tool-read passage by reference and its own
 /// prompt input directly in one answer. Citations that do not hold, here an
-/// invented reference and a page the deck lacks, are sent back once, in one
-/// correction naming each by index without echoing it, and the corrected
-/// answer is the Verdict recorded.
+/// invented reference and twenty-one pages the deck lacks, are sent back
+/// once, in one correction naming every one by index and reason without
+/// echoing it, and the corrected answer is the Verdict recorded.
 ///
 /// # Panics
 /// Panics when the invalid answer ends the check, the correction is split
@@ -1393,13 +1393,14 @@ async fn check_agent_corrects_invalid_citations_in_one_message() {
             &json!({"outcome": "passed", "reason": "read", "citations": citations}).to_string(),
         )
     };
+    let mut invalid = vec![json!({"reference": "ref-invented-9", "quote": null})];
+    invalid.extend(
+        (9..30).map(|absent| json!({"slot": "deck", "locator": {"page": absent}, "quote": null})),
+    );
+    invalid.push(json!({"slot": "deck", "locator": {"page": 1}, "quote": null}));
     let (executor, provider) = recording(vec![
         read_call(),
-        answer(json!([
-            {"reference": "ref-invented-9", "quote": null},
-            {"slot": "deck", "locator": {"page": 9}, "quote": null},
-            {"slot": "deck", "locator": {"page": 1}, "quote": null},
-        ])),
+        answer(Value::Array(invalid)),
         answer(json!([
             {"reference": id, "quote": null},
             {"slot": "deck", "locator": {"page": 2}, "quote": null},
@@ -1421,9 +1422,16 @@ async fn check_agent_corrects_invalid_citations_in_one_message() {
     let requests = provider.requests.lock().expect("unpoisoned").clone();
     assert_eq!(requests.len(), 3, "one correction turn");
     let correction = last_user_turn(&requests[2]);
-    assert!(correction.contains("citations[0]"), "{correction}");
-    assert!(correction.contains("citations[1]"), "{correction}");
-    assert!(!correction.contains("citations[2]"), "{correction}");
+    assert!(
+        correction.contains("- citations[0]: the reference was not returned"),
+        "{correction}"
+    );
+    for absent in 1..=21 {
+        let listed = format!("- citations[{absent}]: slot deck has no such location");
+        assert!(correction.contains(&listed), "{absent}: {correction}");
+    }
+    assert!(!correction.contains("citations[22]"), "{correction}");
+    assert!(!correction.contains("more citations"), "{correction}");
     assert!(!correction.contains("ref-invented-9"), "{correction}");
 }
 

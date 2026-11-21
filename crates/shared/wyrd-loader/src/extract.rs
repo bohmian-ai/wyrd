@@ -21,7 +21,7 @@ use wyrd_spec::MediaFormat;
 use wyrd_spec::card::verifier::extract::{
     CellValue, DocxBlock, ExtractOutput, PdfPage, PptxSlide, Table, XlsxCell, XlsxSheet,
 };
-use wyrd_spec::verification::execution::Locator;
+use wyrd_spec::verification::execution::{Citation, Locator};
 use zip::ZipArchive;
 
 /// The extractor identity recorded as `extract` provenance.
@@ -610,7 +610,7 @@ pub fn locates(units: &[(Locator, String)], locator: &Locator) -> bool {
     }
 }
 
-/// How many times `quote` occurs, without overlap, in the text `locator`
+/// How many times `quote` occurs ([`Citation::occurrences`]) in the text `locator`
 /// names in `units`: a page, slide, or JSON leaf's own text, or a line
 /// range's lines joined by `\n`. Without a locator it is counted across
 /// the source's leading kind of unit, each searched on its own, so a quote
@@ -623,7 +623,7 @@ pub fn quoted(units: &[(Locator, String)], locator: Option<&Locator>, quote: &st
     if quote.is_empty() {
         return 0;
     }
-    let count = |text: &str| text.matches(quote).count();
+    let count = |text: &str| Citation::occurrences(text, quote);
     match locator {
         None => {
             let leading = units.first().map(|(unit, _)| std::mem::discriminant(unit));

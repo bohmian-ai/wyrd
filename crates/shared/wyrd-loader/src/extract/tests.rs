@@ -483,6 +483,7 @@ fn limits_refuse_extraction() {
 /// A quote is counted exactly within the text its locator names, across
 /// a line range's joined lines, and across the whole source when there is
 /// no locator; text elsewhere, containers, and empty quotes count zero.
+/// Occurrences that overlap are each counted.
 ///
 /// # Panics
 /// Panics when a count differs.
@@ -514,4 +515,21 @@ fn quoted_counts_exact_occurrences_at_the_location() {
         0,
         "units are searched apart"
     );
+    let repeats = units(
+        &ExtractOutput::Json {
+            value: json!({"fruit": "banana", "accent": "ééé"}),
+        },
+        b"",
+    );
+    let fruit = Locator::JsonPointer("/fruit".to_owned());
+    let accent = Locator::JsonPointer("/accent".to_owned());
+    assert_eq!(
+        quoted(&repeats, Some(&fruit), "ana"),
+        2,
+        "overlapping starts"
+    );
+    assert_eq!(quoted(&repeats, Some(&fruit), "ban"), 1);
+    assert_eq!(quoted(&repeats, Some(&fruit), "Ana"), 0, "exact case");
+    assert_eq!(quoted(&repeats, Some(&accent), "éé"), 2, "character starts");
+    assert_eq!(quoted(&repeats, Some(&accent), "e"), 0, "no normalization");
 }

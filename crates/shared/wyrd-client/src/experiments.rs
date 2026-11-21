@@ -797,7 +797,7 @@ mod tests {
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use wyrd_spec::experiment::{Metric, Parameter, RunStatus, RunSummary};
+    use wyrd_spec::experiment::{CardAssociation, Metric, Parameter, RunStatus, RunSummary};
 
     use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
 
@@ -1065,6 +1065,28 @@ mod tests {
             .set_label("wyrd.io/owner", "me")
             .expect_err("a reserved label key is refused");
         assert_eq!(reserved.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        // A decoded record skips its constructor's checks; the call applies
+        // them before it queues anything.
+        let step: Metric =
+            serde_json::from_value(json!({"name": "loss", "value": 0.5, "step": -1}))
+                .expect("the shape decodes");
+        let unnamed: Parameter =
+            serde_json::from_value(json!({"name": "", "value": {"type": "int", "value": 1}}))
+                .expect("the shape decodes");
+        let escaping: CardAssociation = serde_json::from_value(json!({
+            "card": {"kind": "Artifact", "name": "weights", "version": "1.0.0"},
+            "role": "output",
+            "path": "../weights",
+        }))
+        .expect("the shape decodes");
+        for refused in [
+            run.log_metric(step),
+            run.log_parameter(unnamed),
+            run.log_card(escaping),
+        ] {
+            let refused = refused.expect_err("an invalid record is refused");
+            assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        }
         run.end(RunStatus::Finished).await.expect("the Run ends");
         assert!(received(&server, "/records").await.is_empty());
     }

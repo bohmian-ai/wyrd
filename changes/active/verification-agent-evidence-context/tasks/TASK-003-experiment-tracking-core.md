@@ -82,6 +82,14 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      `deferred_batch_is_resent_under_the_same_identity` (C2).
    - **RED:** none recorded; the tests were written after the behavior.
      **GREEN:** C1, C2.
+   - **Assertion strength (mutation, each reverted):** the queue bound disabled
+     fails `full_queue_refuses_the_call_and_keeps_what_it_held`; `end` ignoring a
+     stopped delivery fails `refused_delivery_fails_the_next_call_and_the_end`; an
+     unbounded final drain fails `final_drain_failure_is_reported_and_the_run_stays_open`
+     (one extra attempt does not: the test bounds the drain, not its exact
+     count); a fresh identity on resend fails
+     `deferred_batch_is_resent_under_the_same_identity`; latest ordered by lowest
+     step fails `running_trial_is_readable_before_it_ends`.
    - **Diagnosis (unexpected failure in this journey).** Symptom: metric points read
      back with no Model/Data context. Evidence: the record trace showed contexts
      populated, and a read 194 ms later decoded `contexts=[]` beside rows carrying
@@ -105,6 +113,9 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      end, post-terminal write and resume). Tier 2:
      `experiments::tests::drop_neither_waits_nor_ends_the_run` (C2).
    - **RED:** none recorded. **GREEN:** C1, C2.
+   - **Assertion strength (mutation, each reverted):** a conflicting terminal end
+     accepted fails `stopped_trial_resumes_and_ends_once`; a Drop that waits and
+     ends fails `drop_neither_waits_nor_ends_the_run`.
    - **Status:** PASS. TDD: VIOLATED (tests after behavior).
 4. **Validate and retry without changing history** (REQ-003–005, REQ-009). Use
    valid typed records, including Int64 edges and exact Model/Data context, then
@@ -125,6 +136,11 @@ Append actual assertion locations, focused commands, RED/GREEN and limitations.
      `an_agent_records_and_reads_a_trial` (C3), CLI
      `experiment_commands_record_and_read_a_trial` (C5).
    - **RED:** none recorded for the Rust journey. **GREEN:** C1–C5, C7.
+   - **Assertion strength (mutation, each reverted):** a changed fixed parameter
+     accepted fails `refused_records_leave_history_unchanged`. Removing the
+     metric check before queueing first survived `invalid_record_is_never_queued`,
+     which covered only a label; the test now also refuses a decoded invalid
+     metric, parameter and association, and removing any one check fails it.
    - **Status:** PASS. TDD: VIOLATED (tests after behavior).
 5. **Search exact comparable results** (REQ-007, REQ-009). Record two Runs with
    different parameters, labels, metrics/contexts, associations and producing source.

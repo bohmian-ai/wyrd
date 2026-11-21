@@ -557,6 +557,54 @@ impl StartRunRequest {
     }
 }
 
+/// What one recording batch does to a Run's description.
+///
+/// On the wire the field is absent to keep the description, `null` to clear
+/// it, and a string to set it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DescriptionChange {
+    /// Leave the description as recorded.
+    #[default]
+    Keep,
+    /// Remove the description.
+    Clear,
+    /// Replace the description with this text.
+    Set(String),
+}
+
+impl DescriptionChange {
+    /// Whether the description is left as recorded.
+    #[must_use]
+    pub const fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+impl From<Option<String>> for DescriptionChange {
+    /// `None` clears the description and text sets it.
+    fn from(description: Option<String>) -> Self {
+        description.map_or(Self::Clear, Self::Set)
+    }
+}
+
+impl Serialize for DescriptionChange {
+    /// A set description is its text; a cleared one is `null`. A kept one is
+    /// skipped by its field and never serialized.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Set(description) => serializer.serialize_str(description),
+            Self::Keep | Self::Clear => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DescriptionChange {
+    /// A present field is a change: `null` clears and text sets.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<String>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// One batch of records for a running Run.
 ///
 /// Retrying with the same `idempotency_key` and content adds nothing; the
@@ -576,9 +624,11 @@ pub struct RecordRunRequest {
     /// Labels to set; a repeated key replaces its current value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: Labels,
-    /// New description: absent leaves it, an empty string clears it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    /// Description change: absent leaves it, `null` clears it, text sets it.
+    #[serde(default, skip_serializing_if = "DescriptionChange::is_keep")]
+    #[schemars(with = "Option<String>")]
+    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+    pub description: DescriptionChange,
     /// Exact Cards to associate with the Run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associations: Vec<CardAssociation>,
@@ -596,7 +646,7 @@ impl RecordRunRequest {
             metrics: Vec::new(),
             parameters: Vec::new(),
             labels: BTreeMap::new(),
-            description: None,
+            description: DescriptionChange::Keep,
             associations: Vec::new(),
             hardware: None,
         }
@@ -608,7 +658,7 @@ impl RecordRunRequest {
         self.metrics.is_empty()
             && self.parameters.is_empty()
             && self.labels.is_empty()
-            && self.description.is_none()
+            && self.description.is_keep()
             && self.associations.is_empty()
             && self.hardware.is_none()
     }
@@ -657,13 +707,8 @@ impl RecordRunRequest {
             }
         }
         user_labels(&self.labels)?;
-        if let Some(description) = &self.description
-            && description.chars().count() > MAX_TEXT_CHARS
-        {
-            return Err(WyrdError::experiment_invalid_input(
-                "description",
-                format!("must hold at most {MAX_TEXT_CHARS} characters"),
-            ));
+        if let DescriptionChange::Set(description) = &self.description {
+            bounded("description", description, MAX_TEXT_CHARS)?;
         }
         for association in &self.associations {
             association.validate()?;
@@ -897,17 +942,18 @@ pub enum Comparison {
 
 impl Comparison {
     /// Whether `left` compares to `right` under this comparison.
+    ///
+    /// Nothing holds against a value that has no order, such as NaN.
     #[must_use]
-    #[expect(clippy::float_cmp, reason = "eq and ne compare recorded values exactly")]
     pub fn holds(self, left: f64, right: f64) -> bool {
-        match self {
-            Self::Eq => left == right,
-            Self::Ne => left != right,
-            Self::Lt => left < right,
-            Self::Le => left <= right,
-            Self::Gt => left > right,
-            Self::Ge => left >= right,
-        }
+        left.partial_cmp(&right).is_some_and(|ordering| match self {
+            Self::Eq => ordering.is_eq(),
+            Self::Ne => ordering.is_ne(),
+            Self::Lt => ordering.is_lt(),
+            Self::Le => ordering.is_le(),
+            Self::Gt => ordering.is_gt(),
+            Self::Ge => ordering.is_ge(),
+        })
     }
 }
 
@@ -1225,8 +1271,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        CardAssociation, CardRole, Comparison, EndRunRequest, ExperimentSource, Metric, Parameter,
-        RecordRunRequest, RunQuery, RunStatus,
+        CardAssociation, CardRole, Comparison, DescriptionChange, EndRunRequest, ExperimentSource,
+        Metric, Parameter, RecordRunRequest, RunQuery, RunStatus,
     };
     use crate::card::common::ParameterValue;
     use crate::reference::CardRef;
@@ -1329,9 +1375,15 @@ mod tests {
             batch.validate().expect_err("two values conflict").code(),
             INVALID
         );
-        let cleared = decode(serde_json::json!({"idempotency_key": key, "description": ""}))
-            .expect("an empty description decodes");
-        cleared.validate().expect("an empty description clears it");
+        let cleared = decode(serde_json::json!({"idempotency_key": key, "description": null}))
+            .expect("null clears the description");
+        assert_eq!(cleared.description, DescriptionChange::Clear);
+        let kept = decode(serde_json::json!({ "idempotency_key": key })).expect("decodes");
+        assert_eq!(kept.description, DescriptionChange::Keep);
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("serializes")["description"],
+            serde_json::Value::Null
+        );
     }
 
     /// Sources, associations, ends, and searches refuse values outside the

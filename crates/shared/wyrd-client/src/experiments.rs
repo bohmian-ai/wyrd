@@ -30,7 +30,7 @@ pub use wyrd_spec::experiment::{
     SourceFilter,
 };
 use wyrd_spec::experiment::{
-    EndRunRequest, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, RecordRunRequest, RecordRunResponse,
+    DescriptionChange, EndRunRequest, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, RecordRunRequest, RecordRunResponse,
     StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
@@ -522,9 +522,8 @@ impl ExperimentRun {
     /// Returns `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the
     /// error that stopped an earlier delivery.
     pub fn set_description(&self, description: Option<String>) -> Result<(), WyrdError> {
-        self.writer.enqueue(1, |queue| {
-            queue.description = Some(description.unwrap_or_default());
-        })
+        self.writer
+            .enqueue(1, |queue| queue.description = description.into())
     }
 
     /// Deliver every queued record, then end the Run with `status`.
@@ -572,12 +571,13 @@ struct Queue {
     parameters: Vec<Parameter>,
     /// Queued label changes.
     labels: Labels,
-    /// Queued description change; empty clears it.
-    description: Option<String>,
+    /// Queued description change.
+    description: DescriptionChange,
     /// Queued Card associations.
     associations: Vec<CardAssociation>,
-    /// Records queued or in flight, bounded by the writer's capacity.
-    len: usize,
+    /// Records of the batch being delivered, which still count against the
+    /// writer's capacity until the server accepts them.
+    in_flight: usize,
     /// The error that stopped delivery; every later call returns it.
     failed: Option<WyrdError>,
     /// Whether `end` asked for the final drain.
@@ -585,6 +585,15 @@ struct Queue {
 }
 
 impl Queue {
+    /// Records waiting to be taken into a batch.
+    fn waiting(&self) -> usize {
+        self.metrics.len()
+            + self.parameters.len()
+            + self.associations.len()
+            + self.labels.len()
+            + usize::from(!self.description.is_keep())
+    }
+
     /// Take the next batch within the server's batch bounds under a fresh
     /// retry identity, or `None` when nothing is queued.
     ///
@@ -594,7 +603,7 @@ impl Queue {
         let mut batch = RecordRunRequest::new(Uuid::now_v7());
         batch.associations = drain_front(&mut self.associations, MAX_BATCH_ITEMS);
         batch.parameters = drain_front(&mut self.parameters, MAX_BATCH_ITEMS);
-        batch.description = self.description.take();
+        batch.description = std::mem::take(&mut self.description);
         while batch.labels.len() < MAX_BATCH_ITEMS
             && let Some((key, value)) = self.labels.pop_first()
         {
@@ -603,6 +612,7 @@ impl Queue {
         if self.associations.is_empty() {
             batch.metrics = drain_front(&mut self.metrics, MAX_BATCH_METRICS);
         }
+        self.in_flight = batch_len(&batch);
         (!batch.is_empty()).then_some(batch)
     }
 }
@@ -619,7 +629,7 @@ fn batch_len(batch: &RecordRunRequest) -> usize {
         + batch.parameters.len()
         + batch.associations.len()
         + batch.labels.len()
-        + usize::from(batch.description.is_some())
+        + usize::from(!batch.description.is_keep())
 }
 
 /// Whether the server deferred a batch that may be sent again unchanged.
@@ -645,20 +655,21 @@ impl Writer {
     }
 
     /// Add `records` records with `add` unless delivery failed or they would
-    /// exceed the bound.
+    /// exceed the bound. A replaced label or description counts as new, so
+    /// the bound is never exceeded.
     fn enqueue(&self, records: usize, add: impl FnOnce(&mut Queue)) -> Result<(), WyrdError> {
         let mut queue = self.lock();
         if let Some(error) = &queue.failed {
             return Err(error.clone());
         }
-        if queue.len + records > self.capacity {
+        let held = queue.waiting() + queue.in_flight;
+        if held + records > self.capacity {
             return Err(WyrdError::ClientQueueFull {
                 message: "the Run's local queue is full; no record of this call was queued"
                     .to_owned(),
-                details: serde_json::json!({ "capacity": self.capacity, "queued": queue.len }),
+                details: serde_json::json!({ "capacity": self.capacity, "queued": held }),
             });
         }
-        queue.len += records;
         add(&mut queue);
         drop(queue);
         Ok(())
@@ -692,7 +703,7 @@ impl Writer {
                     .await;
                 match sent {
                     Ok(_) => {
-                        self.lock().len -= batch_len(&batch);
+                        self.lock().in_flight = 0;
                         attempts = 0;
                     }
                     Err(error) if retryable(&error) && (!closing || attempts + 1 < FINAL_ATTEMPTS) => {

@@ -27,6 +27,7 @@ use wyrd_types::variant::is_variant;
 
 pub mod audit;
 pub mod drift;
+pub mod experiments;
 pub mod fields;
 pub mod gateway;
 pub mod logs;
@@ -41,6 +42,7 @@ pub mod verification;
 pub use audit::AuditLogTable;
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
+pub use experiments::{AssociationsTable, MetricsTable, ParametersTable, RunsTable};
 pub use gateway::CallsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
@@ -1283,8 +1285,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fourteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
+/// The single canonical list of eighteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1299,11 +1301,15 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
     definition::<AuditLogTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
+    definition::<RunsTable>(),
+    definition::<ParametersTable>(),
+    definition::<MetricsTable>(),
+    definition::<AssociationsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 14] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 18] {
     &BUILTIN_TABLES
 }
 
@@ -1315,7 +1321,7 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the fourteen built-in logical FQNs in canonical order.
+/// Return the eighteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1537,6 +1543,26 @@ mod tests {
                         "recorded_at",
                         PartitionTransformWire::Day,
                         &["storage_path", "sha256"],
+                    ),
+                    ("experiments", "runs") => (
+                        "started_at",
+                        PartitionTransformWire::Day,
+                        &["experiment_card_uid"],
+                    ),
+                    ("experiments", "parameters") => (
+                        WYRD_INGESTED_AT,
+                        PartitionTransformWire::Day,
+                        &["experiment_card_uid"],
+                    ),
+                    ("experiments", "metrics") => (
+                        "observed_at",
+                        PartitionTransformWire::Day,
+                        &["experiment_card_uid", "name"],
+                    ),
+                    ("experiments", "associations") => (
+                        WYRD_INGESTED_AT,
+                        PartitionTransformWire::Day,
+                        &["experiment_card_uid", "card_uid"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
                     _ => panic!("{fqn} declares no pinned time column"),

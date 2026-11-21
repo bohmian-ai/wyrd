@@ -367,6 +367,18 @@ mod tests {
         assert!(allowed(&destinations, "https://8.8.8.8/mcp").await);
     }
 
+    /// A name is judged by what it resolves to: one resolving to an internal
+    /// address is refused in production unless the operator allowlisted its
+    /// origin, and a name that does not resolve is never reachable.
+    #[tokio::test]
+    async fn a_name_is_screened_by_its_resolved_addresses() {
+        assert!(!allowed(&production(&[]), "https://localhost/mcp").await);
+        let destinations = production(&["https://localhost"]);
+        assert!(allowed(&destinations, "https://localhost/mcp").await);
+        assert!(!allowed(&destinations, "https://localhost:8443/mcp").await);
+        assert!(!allowed(&destinations, "https://unresolvable.invalid/mcp").await);
+    }
+
     /// Only the exact origin the operator allowlisted becomes reachable, over
     /// HTTPS; metadata and link-local addresses stay refused even when listed.
     #[tokio::test]

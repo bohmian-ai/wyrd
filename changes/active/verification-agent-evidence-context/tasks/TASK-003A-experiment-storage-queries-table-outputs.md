@@ -130,6 +130,12 @@ invariants need regression proof, not a claim of new RED evidence.
    invalid input inserts nothing, and parameter immutability survives resume.
    Tier 1 SDK → server → Bifrost; owner schema/layout tests prove partition/sort/
    Bloom definitions. The old four-table/Variant/context shape is the initial RED.
+   - Journey: `sdks/wyrd-sdk-rust/tests/integration/experiment_tracking.rs::revised_tracking_facts_read_back_through_bifrost`.
+     Command (S1): `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(=experiment_tracking::revised_tracking_facts_read_back_through_bifrost)'"`.
+   - RED (2026-11-21, before production changes): the Run revision read failed with
+     `QueryInvalidSql { "Schema error: No field named experiment_name ... Valid fields are
+     bifrost.experiments.runs.experiment_card_uid, ..." }`: the old runs table has no readable
+     Experiment descriptors.
 2. **Use all six relational journeys** (REQ-007, REQ-009).
    Record several Runs across Experiments with differing parameters, labels,
    parentage, Card associations and source, including missing metrics. Use real

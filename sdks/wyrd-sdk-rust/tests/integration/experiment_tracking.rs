@@ -11,6 +11,8 @@ use wyrd_ai::experiments::{
     Parameter, ParameterValue, RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery,
     RunRecord, RunSort, RunStatus, SortDirection, SourceFilter, StartRun,
 };
+use wyrd_ai::Bifrost;
+use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::github::GithubAppMock;
@@ -1850,4 +1852,296 @@ async fn a_named_search_continues_the_version_it_began_with() {
         [&fresh.run_id]
     );
     assert_eq!(selected.next_cursor, None);
+}
+
+/// One recorded fact of the revised tracking tables, read back through the
+/// public Bifrost query API.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct RecordedParameter {
+    /// Parameter name.
+    name: String,
+    /// The slot discriminator.
+    value_type: String,
+    /// The integer slot.
+    value_int: Option<i64>,
+    /// The float slot.
+    value_float: Option<f64>,
+    /// The text slot.
+    value_string: Option<String>,
+    /// The boolean slot.
+    value_bool: Option<bool>,
+    /// The JSON slot rendered as JSON text.
+    value_json: Option<String>,
+}
+
+/// A finished trial's facts are readable directly in the five tracking
+/// tables: Run revisions carry readable Experiment and source identities,
+/// parameters keep native typed slots without losing an Int64 or a JSON
+/// null, metrics are Run/name observations without Model/Data context, and
+/// associations carry readable exact Card identities; every child joins its
+/// Run on the Experiment and Run identity.
+///
+/// # Panics
+/// Panics when a table, column, value or join differs from the agreed shape.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn revised_tracking_facts_read_back_through_bifrost() {
+    let (_mock, deployment, repository) = with_repository().await;
+    let experiments = tracking(&deployment);
+    let cards = Cards::connect_with(&deployment.admin())
+        .await
+        .expect("handle connects");
+    let model = model(&cards, "churn-model").await;
+    let data = data(&cards, "churn-data").await;
+    let run = experiments
+        .start_run(
+            StartRun::builder("churn_prediction")
+                .run_name("typed")
+                .source(ExperimentSource {
+                    repository: Some(repository.clone()),
+                    commit: Some("abc123".to_owned()),
+                    uri: None,
+                    dirty: Some(false),
+                })
+                .build()
+                .expect("valid"),
+        )
+        .await
+        .expect("the Run starts");
+    let run_id = run.run_id().clone();
+    let experiment = run.experiment_ref().clone();
+    run.log_parameters(&[
+        Parameter::new("seed", i64::MAX).expect("valid"),
+        Parameter::new("rate", 0.25_f64).expect("valid"),
+        Parameter::new("optimizer", "adam").expect("valid"),
+        Parameter::new("shuffle", true).expect("valid"),
+        Parameter::new("layers", serde_json::json!({"sizes": [8, 4]})).expect("valid"),
+        Parameter::new("nothing", serde_json::Value::Null).expect("valid"),
+    ])
+    .expect("the parameters queue");
+    run.log_card(CardAssociation {
+        card: model.clone(),
+        role: CardRole::Output,
+        context: Some("candidate".to_owned()),
+        path: None,
+    })
+    .expect("the Model queues");
+    run.log_card(CardAssociation {
+        card: data.clone(),
+        role: CardRole::Input,
+        context: Some("training".to_owned()),
+        path: None,
+    })
+    .expect("the Data queues");
+    run.log_metrics(&[
+        Metric::new("val_auc", 0.8)
+            .and_then(|metric| metric.with_step(1))
+            .expect("valid"),
+        Metric::new("val_auc", 0.9)
+            .and_then(|metric| metric.with_step(2))
+            .expect("valid"),
+    ])
+    .expect("the metrics queue");
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let id = [QueryParam::String(run_id.to_string())];
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct RecordedRevision {
+        experiment_card_uid: String,
+        experiment_name: String,
+        experiment_version: String,
+        status: String,
+        source_repository_uid: Option<String>,
+        source_repository_name: Option<String>,
+        source_repository_version: Option<String>,
+        expected_parameter_count: Option<i64>,
+        expected_metric_rows: Option<i64>,
+        expected_hardware_rows: Option<i64>,
+        expected_association_rows: Option<i64>,
+    }
+    let revisions: Vec<RecordedRevision> = bifrost
+        .sql_as(
+            "SELECT experiment_card_uid, experiment_name, experiment_version, status, \
+                    source_repository_uid, source_repository_name, source_repository_version, \
+                    expected_parameter_count, expected_metric_rows, expected_hardware_rows, \
+                    expected_association_rows \
+               FROM bifrost.experiments.runs WHERE run_id = $1 ORDER BY run_sequence DESC LIMIT 1",
+            &id,
+        )
+        .await
+        .expect("the Run revisions read");
+    let uid = experiment.uid.as_ref().expect("an exact Experiment").to_string();
+    assert_eq!(
+        revisions,
+        [RecordedRevision {
+            experiment_card_uid: uid.clone(),
+            experiment_name: experiment.name.to_string(),
+            experiment_version: experiment.version.to_string(),
+            status: "finished".to_owned(),
+            source_repository_uid: repository.uid.as_ref().map(ToString::to_string),
+            source_repository_name: Some(repository.name.to_string()),
+            source_repository_version: Some(repository.version.to_string()),
+            expected_parameter_count: Some(6),
+            expected_metric_rows: Some(2),
+            expected_hardware_rows: Some(0),
+            expected_association_rows: Some(2),
+        }]
+    );
+
+    let parameters: Vec<RecordedParameter> = bifrost
+        .sql_as(
+            "SELECT name, value_type, value_int, value_float, value_string, value_bool, \
+                    to_json(value_json) AS value_json \
+               FROM bifrost.experiments.parameters WHERE run_id = $1 ORDER BY name",
+            &id,
+        )
+        .await
+        .expect("the parameters read");
+    let typed = |name: &str, value_type: &str| RecordedParameter {
+        name: name.to_owned(),
+        value_type: value_type.to_owned(),
+        value_int: None,
+        value_float: None,
+        value_string: None,
+        value_bool: None,
+        value_json: None,
+    };
+    assert_eq!(
+        parameters,
+        [
+            RecordedParameter {
+                value_json: Some(r#"{"sizes":[8,4]}"#.to_owned()),
+                ..typed("layers", "json")
+            },
+            RecordedParameter {
+                value_json: Some("null".to_owned()),
+                ..typed("nothing", "json")
+            },
+            RecordedParameter {
+                value_string: Some("adam".to_owned()),
+                ..typed("optimizer", "str")
+            },
+            RecordedParameter {
+                value_float: Some(0.25),
+                ..typed("rate", "float")
+            },
+            RecordedParameter {
+                value_int: Some(i64::MAX),
+                ..typed("seed", "int")
+            },
+            RecordedParameter {
+                value_bool: Some(true),
+                ..typed("shuffle", "bool")
+            },
+        ]
+    );
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Joined {
+        experiment_name: String,
+        name: String,
+        value: f64,
+        step: i64,
+    }
+    let joined: Vec<Joined> = bifrost
+        .sql_as(
+            "WITH current_runs AS (\
+               SELECT experiment_card_uid, run_id, \
+                      first_value(experiment_name ORDER BY run_sequence DESC) AS experiment_name \
+                 FROM bifrost.experiments.runs WHERE run_id = $1 \
+                GROUP BY experiment_card_uid, run_id) \
+             SELECT r.experiment_name, m.name, m.value, m.step \
+               FROM current_runs r JOIN bifrost.experiments.metrics m \
+                 ON m.experiment_card_uid = r.experiment_card_uid AND m.run_id = r.run_id \
+              ORDER BY m.step",
+            &id,
+        )
+        .await
+        .expect("metrics join their Run");
+    assert_eq!(
+        joined,
+        [
+            Joined {
+                experiment_name: experiment.name.to_string(),
+                name: "val_auc".to_owned(),
+                value: 0.8,
+                step: 1,
+            },
+            Joined {
+                experiment_name: experiment.name.to_string(),
+                name: "val_auc".to_owned(),
+                value: 0.9,
+                step: 2,
+            },
+        ]
+    );
+    let metric_columns = bifrost
+        .sql("SELECT * FROM bifrost.experiments.metrics WHERE run_id = $1", &id)
+        .await
+        .expect("the metrics read")
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    for removed in ["model_card_uid", "data_card_uid", "producer_id", "unit"] {
+        assert!(!metric_columns.iter().any(|column| column == removed), "{removed}");
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Associated {
+        card_uid: String,
+        card_kind: String,
+        card_name: String,
+        card_version: String,
+        role: String,
+        context: Option<String>,
+    }
+    let associated: Vec<Associated> = bifrost
+        .sql_as(
+            "SELECT card_uid, card_kind, card_name, card_version, role, context \
+               FROM bifrost.experiments.associations WHERE run_id = $1 ORDER BY card_kind",
+            &id,
+        )
+        .await
+        .expect("the associations read");
+    let exact = |card: &CardRef, role: &str, context: &str| Associated {
+        card_uid: card.uid.as_ref().expect("exact").to_string(),
+        card_kind: card.kind.wire_name().to_owned(),
+        card_name: card.name.to_string(),
+        card_version: card.version.to_string(),
+        role: role.to_owned(),
+        context: Some(context.to_owned()),
+    };
+    assert_eq!(
+        associated,
+        [
+            exact(&data, "input", "training"),
+            exact(&model, "output", "candidate"),
+        ]
+    );
+    let hardware: Vec<RecordedCount> = bifrost
+        .sql_as(
+            "SELECT count(*) AS n FROM bifrost.experiments.hardware WHERE run_id = $1",
+            &id,
+        )
+        .await
+        .expect("the hardware table reads");
+    assert_eq!(hardware, [RecordedCount { n: 0 }]);
+    deployment.shutdown().await;
+}
+
+/// One `count(*)` answer.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct RecordedCount {
+    /// The counted rows.
+    n: i64,
 }

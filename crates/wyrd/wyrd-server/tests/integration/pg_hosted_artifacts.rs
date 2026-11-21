@@ -381,13 +381,22 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         locator: Some(Locator::Lines { start: 9, end: 9 }),
         ..cited.clone()
     };
+    let whole = Citation {
+        locator: None,
+        quote: Some("alpha".to_owned()),
+        ..cited.clone()
+    };
+    let ranged = Citation {
+        quote: Some("alpha\nbeta".to_owned()),
+        ..cited.clone()
+    };
     let reasons = evidence
-        .validate(&[&beyond, &cited])
+        .validate(&[&beyond, &cited, &whole, &ranged])
         .await
         .expect("the citations are classified");
     assert!(
-        matches!(&reasons[..], [Some(reason), None] if reason.contains("has no location")),
-        "only the line the pinned file has is accepted: {reasons:?}"
+        matches!(&reasons[..], [Some(reason), None, None, None] if reason.contains("has no location")),
+        "only the lines the pinned file has, and text it holds once, are accepted: {reasons:?}"
     );
 
     let workspace = workspaces(HostedLimits::default())

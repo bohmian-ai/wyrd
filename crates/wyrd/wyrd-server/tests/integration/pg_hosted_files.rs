@@ -597,3 +597,87 @@ async fn citations_must_locate_pinned_evidence() {
         .await
         .expect("test server shuts down");
 }
+
+/// A quote is accepted only when it occurs once in the text cited. An
+/// uploaded text File's sentence is quoted across the whole source and
+/// within a line range; a line the File repeats is rejected wherever both
+/// copies are cited and accepted on one of its lines. In inline JSON a
+/// quote starting twice in its leaf, overlapping itself, is repeated too.
+///
+/// # Panics
+/// Panics when a unique quote is rejected or a repeated one accepted.
+#[tokio::test(flavor = "current_thread")]
+async fn quotes_must_occur_once_in_pinned_evidence() {
+    let uploads = Uploads::start().await;
+    let notes = b"Unique sentence.\nRepeated line.\nRepeated line.\n";
+    let sha256 = uploads.put(notes).await;
+    let slots = std::sync::Arc::new(BTreeMap::from([
+        (
+            SlotName::new("notes").expect("slot"),
+            file(sha256, notes.len() as u64, MediaFormat::Text),
+        ),
+        (
+            SlotName::new("fruit").expect("slot"),
+            InputDeclaration::Json {
+                value: serde_json::json!({"text": "banana"}),
+            },
+        ),
+    ]));
+    let lines = |start, end| Some(Locator::Lines { start, end });
+    let text = || Some(Locator::JsonPointer("/text".to_owned()));
+    let cases = [
+        ("notes", None, "Unique sentence.", None),
+        ("notes", lines(1, 1), "Unique sentence.", None),
+        (
+            "notes",
+            lines(1, 2),
+            "Unique sentence.\nRepeated line.",
+            None,
+        ),
+        ("notes", lines(2, 2), "Repeated line.", None),
+        ("notes", None, "Repeated line.", Some("more than once")),
+        (
+            "notes",
+            lines(2, 3),
+            "Repeated line.",
+            Some("more than once"),
+        ),
+        ("notes", lines(1, 1), "Repeated line.", Some("is not at")),
+        ("fruit", text(), "ban", None),
+        ("fruit", text(), "ana", Some("more than once")),
+    ];
+    let citations: Vec<Citation> = cases
+        .iter()
+        .map(|(slot, locator, quote, _)| Citation {
+            slot: SlotName::new(*slot).expect("slot"),
+            locator: locator.clone(),
+            quote: Some((*quote).to_owned()),
+        })
+        .collect();
+    let evidence = uploads.reader();
+    evidence
+        .admit(&BTreeMap::new(), &slots)
+        .await
+        .expect("the slots are admitted");
+
+    let reasons = evidence
+        .validate(&citations.iter().collect::<Vec<_>>())
+        .await
+        .expect("every citation is classified");
+
+    assert_eq!(reasons.len(), cases.len());
+    for ((citation, reason), (.., expected)) in citations.iter().zip(&reasons).zip(&cases) {
+        match (reason, expected) {
+            (None, None) => {}
+            (Some(reason), Some(expected)) => {
+                assert!(reason.contains(expected), "{citation:?}: {reason}");
+            }
+            _ => panic!("{citation:?} was classified {reason:?}"),
+        }
+    }
+    uploads
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}

@@ -175,7 +175,8 @@ impl TenantEvidence {
     /// The located units of pinned slot `declaration`, or `None` when it
     /// has none: inline JSON leaves, extracted file units, for a native
     /// image the single page a region may cite, and for UTF-8 bytes their
-    /// actual lines, the lines `fs.read` and `fs.search` serve. Artifact
+    /// actual lines, the lines `fs.read` and `fs.search` serve, each line
+    /// once. Artifact
     /// files are read raw, so a file with no supported content type is still
     /// citable by line.
     ///
@@ -223,7 +224,10 @@ impl TenantEvidence {
                 .and_then(|format| Extraction::new(&limits).run(&bytes, format).ok())
                 .map(|output| units(&output, &bytes))
                 .unwrap_or_default();
-            if let Ok(text) = std::str::from_utf8(&bytes) {
+            // A text format already extracts to its lines.
+            if !matches!(found.first(), Some((Locator::Lines { .. }, _)))
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
                 found.extend(lines(text));
             }
             found

@@ -1150,13 +1150,18 @@ impl<'a> Tracking<'a> {
     }
 
     /// The UID of the Card at the exact reference `card`, `None` when the
-    /// tenant has no such Card, so a filter naming it matches nothing.
+    /// tenant has no such Card or the reference carries the UID of another
+    /// one, so a filter naming it matches nothing.
     ///
     /// # Errors
     /// Returns registry errors other than not-found.
     async fn uid(conn: &mut TenantConn<'_>, card: &CardRef) -> Result<Option<String>, WyrdError> {
         match get_card_by_ref(conn, card.kind.clone(), &card.name, &card.version).await {
-            Ok(row) => Ok(Some(row.card_uid.to_string())),
+            Ok(row) => Ok(card
+                .uid
+                .as_ref()
+                .is_none_or(|uid| uid == &row.card_uid)
+                .then(|| row.card_uid.to_string())),
             Err(WyrdError::RegistryCardNotFound { .. }) => Ok(None),
             Err(error) => Err(error),
         }

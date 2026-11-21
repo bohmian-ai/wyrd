@@ -1121,6 +1121,400 @@ async fn runs_are_found_by_what_they_recorded() {
     idle.end(RunStatus::Killed).await.expect("the Run ends");
 }
 
+/// A scientist compares trials by what they recorded: a metric filter
+/// without a context reads every context a trial scored in, parameters
+/// keep their type, the latest labels replace the first, a child is found
+/// by its parent, and a reference whose UID names another Card selects
+/// nothing. A running trial is found before it ends but never as complete,
+/// and what is read before the recorded rows are published is what is read
+/// after.
+///
+/// # Panics
+/// Panics when a search selects other trials than the recorded values do,
+/// a value reads back changed, or publication changes an answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn trials_are_compared_by_every_context_and_exact_identity() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+    let cards = deployment.cards().await;
+    let ranker = model(&cards, "ranker").await;
+    let reranker = model(&cards, "reranker").await;
+    let holdout = data(&cards, "ranking-holdout").await;
+    let exact = |card: &CardRef| CardRef {
+        uid: None,
+        ..card.clone()
+    };
+    let scored = |value: f64, step: i64, model: &CardRef| {
+        sample("auc", value, step)
+            .with_model(exact(model))
+            .expect("valid")
+    };
+    let parameters = [
+        ("max_depth", ParameterValue::Int(4)),
+        ("rate", ParameterValue::Float(0.1)),
+        ("booster", ParameterValue::Str("gbtree".to_owned())),
+        ("shuffle", ParameterValue::Bool(true)),
+        (
+            "layers",
+            ParameterValue::Json(serde_json::json!({"units": [64, 32], "dropout": 0.5})),
+        ),
+    ];
+
+    // The wide trial scores two Models: the ranker falls to 0.6, the
+    // reranker reaches 0.95.
+    let start = StartRun::builder("ranking")
+        .run_name("wide")
+        .label("team", "search")
+        .build()
+        .expect("the start is valid");
+    let wide = experiments.start_run(start).await.expect("the Run starts");
+    let wide_id = wide.run_id().clone();
+    let experiment = wide.experiment_ref().clone();
+    for (card, role) in [
+        (&ranker, CardRole::Output),
+        (&reranker, CardRole::Output),
+        (&holdout, CardRole::Input),
+    ] {
+        wide.log_card(CardAssociation {
+            card: exact(card),
+            role,
+            context: Some("comparison".to_owned()),
+            path: None,
+        })
+        .expect("the association queues");
+    }
+    for (name, value) in &parameters {
+        wide.log_parameter(Parameter::new(*name, value.clone()).expect("valid"))
+            .expect("the parameter queues");
+    }
+    wide.log_metrics([
+        scored(0.7, 1, &ranker),
+        scored(0.6, 2, &ranker),
+        scored(0.95, 1, &reranker),
+        sample("loss", 0.3, 1),
+    ])
+    .expect("the metrics queue");
+    wide.set_label("team", "ads").expect("the label queues");
+
+    // Its child scores without a context; the active trial has one sample
+    // and is still running.
+    let start = StartRun::builder("ranking")
+        .run_name("child")
+        .parent(wide_id.clone())
+        .build()
+        .expect("the start is valid");
+    let child = experiments.start_run(start).await.expect("the Run starts");
+    let child_id = child.run_id().clone();
+    child
+        .log_metric(sample("auc", 0.2, 1))
+        .expect("the metric queues");
+    child.end(RunStatus::Failed).await.expect("the Run ends");
+    wide.end(RunStatus::Finished).await.expect("the Run ends");
+    let active = trial(&experiments, "ranking", "active").await;
+    let active_id = active.run_id().clone();
+    active
+        .log_metric(sample("auc", 0.4, 1))
+        .expect("the metric queues");
+
+    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
+    let wide_record = read_until(&experiments, &wide_id, complete).await;
+    read_until(&experiments, &child_id, complete).await;
+    read_until(&experiments, &active_id, |record| {
+        !record.summary.metrics.is_empty()
+    })
+    .await;
+
+    // Every parameter reads back with the type it was fixed with, and the
+    // latest label replaced the first.
+    assert_eq!(
+        wide_record.summary.parameters,
+        parameters
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect()
+    );
+    assert_eq!(
+        serde_json::to_value(&wide_record.summary.labels).expect("labels encode"),
+        serde_json::json!({"team": "ads"})
+    );
+
+    let all = || RunQuery {
+        experiment: Some(ExperimentSelector::Exact(experiment.clone())),
+        sort: Some(RunSort::StartedAt {
+            direction: SortDirection::Asc,
+        }),
+        ..RunQuery::default()
+    };
+    let auc = |op: Comparison, value: f64, model: Option<CardRef>| MetricPredicate {
+        name: "auc".to_owned(),
+        op,
+        value,
+        model,
+        data: None,
+    };
+    let none = Vec::<String>::new();
+    // The questions asked before and again after publication.
+    let answers = async || {
+        let mut answers = Vec::new();
+
+        // Without a context, any context a trial scored in may satisfy a
+        // comparison; with one, only that context does. Every comparison
+        // must hold, each by a context of its own.
+        for (predicates, expected) in [
+            (vec![auc(Comparison::Gt, 0.9, None)], vec!["wide"]),
+            (
+                vec![auc(Comparison::Lt, 0.65, None)],
+                vec!["wide", "child", "active"],
+            ),
+            (
+                vec![
+                    auc(Comparison::Gt, 0.9, None),
+                    auc(Comparison::Lt, 0.65, None),
+                ],
+                vec!["wide"],
+            ),
+            (vec![auc(Comparison::Gt, 0.9, Some(exact(&ranker)))], vec![]),
+            (
+                vec![auc(Comparison::Gt, 0.9, Some(exact(&reranker)))],
+                vec!["wide"],
+            ),
+            (
+                vec![auc(Comparison::Eq, 0.95, Some(exact(&reranker)))],
+                vec!["wide"],
+            ),
+            (
+                vec![auc(Comparison::Eq, 0.9, Some(exact(&reranker)))],
+                vec![],
+            ),
+            (
+                vec![auc(Comparison::Ne, 0.9, Some(exact(&reranker)))],
+                vec!["wide"],
+            ),
+            (
+                vec![auc(Comparison::Ne, 0.95, Some(exact(&reranker)))],
+                vec![],
+            ),
+            (
+                vec![auc(Comparison::Le, 0.95, Some(exact(&reranker)))],
+                vec!["wide"],
+            ),
+            (
+                vec![auc(Comparison::Lt, 0.95, Some(exact(&reranker)))],
+                vec![],
+            ),
+            (
+                vec![auc(Comparison::Ge, 0.95, Some(exact(&reranker)))],
+                vec!["wide"],
+            ),
+            (
+                vec![auc(Comparison::Gt, 0.95, Some(exact(&reranker)))],
+                vec![],
+            ),
+        ] {
+            let query = RunQuery {
+                metrics: predicates.clone(),
+                ..all()
+            };
+            let selected = found(&experiments, query).await;
+            assert_eq!(selected, expected, "{predicates:?}");
+            answers.push(selected);
+        }
+        // A trial without the metric satisfies no comparison of it.
+        let unscored = RunQuery {
+            metrics: vec![MetricPredicate {
+                name: "loss".to_owned(),
+                op: Comparison::Ne,
+                value: 5.0,
+                model: None,
+                data: None,
+            }],
+            ..all()
+        };
+        assert_eq!(found(&experiments, unscored).await, ["wide"]);
+
+        // A parameter matches by type and value.
+        for (name, value) in &parameters {
+            let fixed = RunQuery {
+                parameters: [((*name).to_owned(), value.clone())].into(),
+                ..all()
+            };
+            assert_eq!(found(&experiments, fixed).await, ["wide"], "{name}");
+        }
+        for (name, other) in [
+            ("max_depth", ParameterValue::Float(4.0)),
+            ("max_depth", ParameterValue::Str("4".to_owned())),
+            ("rate", ParameterValue::Float(0.2)),
+            (
+                "layers",
+                ParameterValue::Json(serde_json::json!({"units": [64], "dropout": 0.5})),
+            ),
+        ] {
+            let fixed = RunQuery {
+                parameters: [(name.to_owned(), other.clone())].into(),
+                ..all()
+            };
+            assert_eq!(found(&experiments, fixed).await, none, "{name} {other:?}");
+        }
+        // The same structure written in another key order is the same value.
+        let reordered = RunQuery {
+            parameters: [(
+                "layers".to_owned(),
+                ParameterValue::Json(serde_json::json!({"dropout": 0.5, "units": [64, 32]})),
+            )]
+            .into(),
+            ..all()
+        };
+        assert_eq!(found(&experiments, reordered).await, ["wide"]);
+
+        // The latest labels select; the replaced one does not.
+        let labelled = |team: &str| RunQuery {
+            labels: serde_json::from_value(serde_json::json!({"team": team}))
+                .expect("a valid label"),
+            ..all()
+        };
+        assert_eq!(found(&experiments, labelled("ads")).await, ["wide"]);
+        assert_eq!(found(&experiments, labelled("search")).await, none);
+
+        // A child is found by its parent, a status by itself.
+        let children = RunQuery {
+            parent_run_id: Some(wide_id.clone()),
+            ..all()
+        };
+        assert_eq!(found(&experiments, children).await, ["child"]);
+        let failed = RunQuery {
+            statuses: vec![RunStatus::Failed, RunStatus::Killed],
+            ..all()
+        };
+        assert_eq!(found(&experiments, failed).await, ["child"]);
+
+        // An association is matched by exact Card, role and context.
+        let associated = |card: CardRef, role: Option<CardRole>, context: Option<&str>| RunQuery {
+            cards: vec![CardFilter {
+                card,
+                role,
+                context: context.map(str::to_owned),
+            }],
+            ..all()
+        };
+        for (role, context, expected) in [
+            (None, None, vec!["wide"]),
+            (Some(CardRole::Output), Some("comparison"), vec!["wide"]),
+            (Some(CardRole::Input), None, vec![]),
+            (None, Some("baseline"), vec![]),
+        ] {
+            assert_eq!(
+                found(&experiments, associated(exact(&reranker), role, context)).await,
+                expected,
+                "{role:?} {context:?}"
+            );
+        }
+
+        // Best is the requested direction of one series; a trial that never
+        // scored in it comes last either way.
+        let best = |direction: SortDirection| RunQuery {
+            sort: Some(RunSort::Metric {
+                name: "auc".to_owned(),
+                model: None,
+                data: None,
+                direction,
+            }),
+            ..all()
+        };
+        let ascending = found(&experiments, best(SortDirection::Asc)).await;
+        let descending = found(&experiments, best(SortDirection::Desc)).await;
+        assert_eq!(ascending, ["child", "active", "wide"]);
+        assert_eq!(descending, ["wide", "active", "child"]);
+        let by_ranker = |direction: SortDirection| RunQuery {
+            sort: Some(RunSort::Metric {
+                name: "auc".to_owned(),
+                model: Some(exact(&ranker)),
+                data: None,
+                direction,
+            }),
+            ..all()
+        };
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let ranked = found(&experiments, by_ranker(direction)).await;
+            assert_eq!(ranked.first().map(String::as_str), Some("wide"));
+        }
+
+        // The running trial is found, and never as complete.
+        let page = experiments
+            .search_runs(&all())
+            .await
+            .expect("the search answers");
+        assert_eq!(page.recording, Recording::Pending);
+        let finished = experiments
+            .search_runs(&RunQuery {
+                include_pending: false,
+                ..all()
+            })
+            .await
+            .expect("the search answers");
+        assert_eq!(finished.recording, Recording::Complete);
+        let names = |page: Page<wyrd_ai::experiments::RunSummary>| -> Vec<String> {
+            page.items
+                .into_iter()
+                .filter_map(|run| run.run_name)
+                .collect()
+        };
+        assert_eq!(names(page), ["wide", "child", "active"]);
+        assert_eq!(names(finished), ["wide", "child"]);
+
+        answers.push(ascending);
+        answers.push(descending);
+        answers.push(vec![
+            serde_json::to_string(&experiments.get_run(&wide_id).await.expect("the Run reads"))
+                .expect("the Run encodes"),
+        ]);
+        answers
+    };
+
+    // What the live rows answer is what the published rows answer.
+    let live = answers().await;
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("the recorded rows publish");
+    assert_eq!(answers().await, live);
+
+    // A reference whose UID names another Card is no reference to either:
+    // it selects nothing, as a filter and as a metric context.
+    let contradictory = CardRef {
+        uid: ranker.uid.clone(),
+        ..reranker.clone()
+    };
+    let by_card = |card: CardRef| RunQuery {
+        cards: vec![CardFilter {
+            card,
+            role: None,
+            context: None,
+        }],
+        ..all()
+    };
+    let by_context = |card: CardRef| RunQuery {
+        metrics: vec![auc(Comparison::Gt, 0.0, Some(card))],
+        ..all()
+    };
+    assert_eq!(
+        found(&experiments, by_card(reranker.clone())).await,
+        ["wide"]
+    );
+    assert_eq!(
+        found(&experiments, by_context(reranker.clone())).await,
+        ["wide"]
+    );
+    assert_eq!(
+        found(&experiments, by_card(contradictory.clone())).await,
+        none
+    );
+    assert_eq!(found(&experiments, by_context(contradictory)).await, none);
+
+    active.end(RunStatus::Killed).await.expect("the Run ends");
+}
+
 /// Every Run the pages of `query` return, `limit` at a time, in order.
 ///
 /// # Panics

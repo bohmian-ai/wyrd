@@ -47,8 +47,8 @@ preserving its error; explicit cancellation ends killed. Abrupt client loss may
 leave running. Resume only continues unfinished Runs; terminal Runs remain closed.
 No scheduled state, heartbeat, writer lease or takeover system is required.
 
-Run registration holds lifecycle metadata; the four Bifrost tables retain tracking
-history. End drains logging before reporting successful completion, while query
+PostgreSQL tracking state coordinates writes; recorded reads and history belong
+to the Bifrost tables in [experiment-storage.md](experiment-storage.md). End drains logging before reporting successful completion, while query
 visibility remains eventual. Parameter immutability, ordinary retries and post-end
 rejection still apply. The earlier concurrent-writer premise and proposed compact
 PostgreSQL admission/fingerprint/replay ledger are withdrawn. No separate admission

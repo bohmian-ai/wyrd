@@ -3,7 +3,7 @@ id: TASK-006
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 8
 requirements: [REQ-017]
 depends_on: [TASK-004, TASK-005]
 ---
@@ -24,8 +24,19 @@ shared wyrd-ai-ui components and server-owned preview/reader endpoints; the mock
 presentation reference, not a second UI application to ship.
 
 TASK-004 supplies real SDK-published Runs, metrics, parameters, exact Card outputs
-and hardware/limitations. TASK-005 supplies real bounded file/selection APIs and
-provenance. Consume their outputs through existing UI/BFF/client patterns rather
+and hardware/limitations using TASK-003A's revised core. Explicit approval of
+draft spec revision 8 remains prerequisite to implementation. Native table outputs are discovered on Run
+metadata and queried through Oracle by exact Run/version, not Artifact JSON paths.
+Use explicit optional date/filter/sort inputs and existing Observe/Verify URL/range
+patterns; the API adds no hidden time bound. No new UI range preset is mandated.
+Hardware charts query bifrost.experiments.hardware through the existing
+Bifrost query API/UI server executor: exact Experiment/Run, typed bound optional
+observation/name/producer/scope/resource/unit filters and required-column projection.
+Use bounded ascending observed_at/run_sequence/record_ordinal pages, continuing
+after the last tuple; preserve producer/resource series and loaded ranges/gaps.
+get_run supplies enabled/limitation metadata, not sample arrays. No hardware-only
+endpoint or UI-owned store is added. TASK-005 supplies real bounded file/selection
+APIs and provenance. Consume their outputs through existing UI/BFF/client patterns rather
 than fixture-only data or browser-owned tracking logic. Reuse existing chart and
 syntax-coloring components; plot recorded points with no invented smoothing/noise.
 Preview presentation may differ from Agent content (isolated HTML/browser playback),
@@ -48,12 +59,16 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    should fail first. Tier 1 real SDK → server → UI/browser journey, with focused
    component interaction tests; compare against the approved mock visually.
 2. **Read and compare the selected trial** (REQ-017). For those same Runs, navigate
-   metrics, parameters, plots, hardware and lineage. Recorded history/context and
+   metrics, parameters, plots, hardware and lineage. Recorded Run/name history and
    available hardware/limitations match API readback; active step updates become
    visible before end through the existing refresh pattern. Compare selected trials
-   without mixing Model/Data contexts. Hover/focus metric/hardware points shows the
+   with Model/Data shown as Run associations. Native output rows are queried from
+   the returned Bifrost table for the selected Run/version; actual Artifact files
+   still use TASK-005 readers. Hover/focus metric/hardware points shows the
    existing chart tooltip pattern; straight recorded series contain no synthetic
-   noise. Tier 1 host integration plus component keyboard/chart tests.
+   noise. Hardware chart requests exercise the shared Bifrost executor with bounds,
+   filters and continuation; loaded pages are not presented as complete lifetime
+   curves and their bounds never change recording completeness. Tier 1 host integration plus component keyboard/chart tests.
 3. **Navigate real Artifact files** (REQ-017). Use TASK-004's uploaded directory
    and TASK-005's inventory/content path, select a file on the left and inspect it
    on the right. Image/JPEG, TIFF/GIF selection, PDF, CSV/table, bounded text and JSON

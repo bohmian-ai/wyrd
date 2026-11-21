@@ -544,16 +544,51 @@ terminal status alone does not establish recording completeness. Parameters are
 immutable, same-value replay succeeds, and normal delivery retries do not duplicate
 observations. This does not introduce multi-writer admission or lease machinery.
 
-Model/Data/Artifact helpers reuse existing Card declaration and byte publication;
-log_table publishes an Artifact, not an analytical table. Tracking retains exact
-associations and producing Repository/commit independently of the reviewing PR.
-The four tracking-history tables and completeness projection belong to Bifrost.
-PostgreSQL coordinates tracking writes, while recorded Run lookup, history,
-outputs and comparison/search read Bifrost without a tracking-row fallback.
-Experiment definition listing and exact Card resolution remain registry operations.
-Optional producer hardware uses portable shared-client sampling, with unavailable
-measurements reported as limitations rather than zero. Sampler failure is nonfatal
-to training; recording-delivery failure remains explicit.
+Model/Data/Artifact helpers reuse existing Card declaration and byte publication.
+Exact Model/Data relationships belong to Run associations; user metrics are named
+Run series without per-observation Model/Data selectors. Parameters retain typed
+scalar/JSON values, including full signed-64-bit integers. Tracking retains producing
+Repository/commit independently of the reviewing PR and readable descriptors
+alongside exact identities.
+
+log_table(data, name=..., schema=None, layout=None) publishes queryable rows to
+Bifrost, not an Artifact file. Infer/validate and register the initial schema using
+existing Bifrost catalog/Arrow ingestion. One destination per Experiment name and
+logical output name is reused across Experiment versions and Runs. Rows carry
+validated Experiment UID/name/version, managed Run ID and internal Run sequence.
+The native layout retains identity Blooms on experiment_card_uid, experiment_name,
+experiment_version and run_id; optional layout may add eligible columns within
+existing limits. Other omitted settings retain normal Bifrost defaults. No Data
+Card, destination override, publication ID, per-call snapshot or publication table
+is required. Repeated calls append; ordinary batch retries retain their identity.
+Incompatible definitions fail without silently altering/forking the table. The
+client sends Arrow batches; Scribe/Forge own Parquet/Iceberg publication.
+
+Run metadata lists each logical table output and resolved table identity, even for
+typed zero-row output. Terminal metadata additionally retains accepted row totals;
+existing lifecycle/acknowledgement owners fence close against output writes.
+Visible rows through the exact Run's closed sequence establish completeness;
+missing/degraded reads cannot certify it. Partial delivery preserves accepted
+batches and exposes failure, without silently ending successfully. Actual file
+snapshots continue using log_artifact and ordinary Artifact readers.
+
+The five tracking-history tables (runs, parameters, metrics, hardware, associations)
+and completeness projection belong to Bifrost. PostgreSQL coordinates tracking
+writes; recorded Run lookup, history, outputs and comparison/search read Bifrost
+without a tracking-row fallback. Experiment definition listing and exact Card
+resolution remain registry operations. Search has optional independent Run-date
+and metric-observation bounds, typed filters, explicit ordering and exact cursors;
+no implicit backend time range or live snapshot isolation is promised. Metric
+observation bounds select interval-latest; omitted bounds retain lifetime latest.
+
+Optional hardware uses portable shared-client sampling and a separate history
+table. Unavailable measurements are limitations, not zero; sampler failure is
+nonfatal while tracking delivery failure remains explicit. get_run provides hardware
+enabled/limitation metadata. Hardware chart samples use the existing authenticated
+Bifrost query API/UI executor with exact Experiment/Run, optional time and series
+filters, bounded pages and deterministic observed_at/sequence/ordinal order. Native
+table outputs use the same Oracle query machinery. API, SDK and UI share the server
+read/query owners; no UI-only tracking stream or hardware-only endpoint is added.
 
 ### Prompt
 A Prompt is authored once, in exactly one of two forms, and is stored,

@@ -1,6 +1,8 @@
 # Experiment tracking public interface
 
-Status: finalized design; spec revision 6 is approved
+Status: finalized TASK-003A design and unimplemented Python/TypeScript recording
+handoff. Spec revision 8 records this agreement as a draft pending explicit approval;
+revision 7 is the last approved baseline. Owning architecture is updated.
 
 This supplement explains the selected public interface. The approved spec owns the contract and its concrete types/defaults. The [design notes](notes.md) own the broader experiment discovery, MLflow, inspection and Agent-context agreement.
 
@@ -31,7 +33,7 @@ with start_run(
     training_ref = exp.log_data(training_card, role="input", context="training")
     exp.log_data(evaluation_card, role="input", context="evaluation")
     exp.log_metric(Metric("auc", 0.91, step=1))
-    exp.log_table(predictions, path="tables/predictions.json")
+    exp.log_table(predictions, name="predictions")
     exp.log_plot(residual_figure, path="plots/residuals.png")
     exp.log_artifact("reports/")
     model_ref = exp.log_model(model_card)
@@ -56,7 +58,7 @@ Python names below are the canonical operation names; Rust keeps snake_case and 
 | `log_parameters` | `parameters: Sequence[Parameter | ParameterInput] | Mapping[str, ParameterValue]` | `None` |
 | `log_artifact` | `source: PathLike | CardRef`, keyword `path=None` | exact Artifact `CardRef` |
 | `log_plot` | `source: rendered image bytes, image file, or a supported language plotting object`, keyword required `path` | exact Artifact `CardRef` |
-| `log_table` | `data: TableData`, keyword required `path` ending in `.json` | exact Artifact `CardRef` |
+| `log_table` | tabular `data`, logical `name`, optional `schema`, `layout` | resolved Bifrost table reference (proposed) |
 | `log_text` | `text: str`, keyword required `path` | exact Artifact `CardRef` |
 | `log_json` | `value: JSON`, keyword required `path` ending in `.json` | exact Artifact `CardRef` |
 | `log_model` (Python only) | `card: ModelCard | CardRef`, keyword `role="output"`, `context=None`, existing declaration `version_bump=None`, `save_args=None` where supported | exact Model `CardRef` |
@@ -74,16 +76,16 @@ The Python Model helper and shared Data helper are typed conveniences over the s
 Locked by the maintainer: concrete `Parameter` and `Metric` classes plus dictionary inputs. Python classes are PyO3 projections of the shared Rust values, not a separate Python recording implementation.
 
 - `Parameter(name: str, value: ParameterValue)` is one named Run setting, using the existing value contract.
-- `Metric(name: str, value: float, *, step: int = 0, timestamp=None, model=None, data=None)` is one complete observed sample.
+- `Metric(name: str, value: float, *, step: int = 0, timestamp=None)` is one complete observed sample.
 - Singular methods accept the typed object or its field dictionary: `log_parameter({"name": "max_depth", "value": 3})`, `log_metric({"name": "auc", "value": 0.91, "step": 1})`.
-- Plural methods accept a sequence of objects/field dictionaries, or a name/value mapping: `log_parameters({"max_depth": 3, "seed": 42})`, `log_metrics({"auc": 0.91}, step=1, data=evaluation_ref)`. A plural mapping always means name-to-value, never a single record; wrap record dictionaries in a sequence.
-- For metric name/value mappings only, keyword `step=0`, `timestamp=None`, `model=None`, `data=None` expand into each record. Sequence inputs carry those fields per record and reject batch options rather than silently overriding records.
+- Plural methods accept a sequence of objects/field dictionaries, or a name/value mapping: `log_parameters({"max_depth": 3, "seed": 42})`, `log_metrics({"val_auc": 0.91}, step=1)`. A plural mapping always means name-to-value, never a single record; wrap record dictionaries in a sequence.
+- For metric name/value mappings only, keyword `step=0`, `timestamp=None` expand into each record. Sequence inputs carry those fields per record and reject batch options rather than silently overriding records.
 - Dictionary forms normalize to the same records and undergo the same shared validation before enqueueing. Unknown record fields, invalid values and wrong reference kinds are refused. Classes provide typed constructors and authored stub signatures; dictionary inputs do not bypass validation.
 - Records have immutable fields. No required collection-wrapper class or arbitrary keyword metric names. Rust uses native typed records; Python accepts mappings and TypeScript accepts equivalent typed object literals/name-value objects as thin input conveniences.
 
-- A metric is a finite f64 value, name, nonnegative signed-64-bit step, optional observation timestamp, and optional exact Model/Data context. Each sample carries its own options, including within a batch.
-- Missing timestamp is captured on the producer when log_metric/log_metrics is called, so delayed batches retain observation time. Supplied timestamps describe observations, never coordination deadlines. Created/recorded times are server-owned. Metric history preserves repeated observations; the latest summary for each name/model/data combination uses largest step, then observation timestamp, then a stable server ordering tie-breaker.
-- `model` and `data`, when supplied, must be exact references of the matching kinds associated with this Run, including an association queued earlier on this handle. They connect an observation to the particular model and dataset being evaluated without multiplying metric names.
+- A metric belongs to its Run and has a finite f64 value, name, nonnegative signed-64-bit step and optional observation timestamp. Each sample carries its own options, including within a batch.
+- Missing timestamp is captured on the producer when log_metric/log_metrics is called, so delayed batches retain observation time. Supplied timestamps describe observations, never coordination deadlines. Created/recorded times are server-owned. Metric history preserves repeated observations; the latest summary for each Run/name series uses largest step, then observation timestamp, then a stable server ordering tie-breaker.
+- Model/Data Cards remain exact Run associations through log_card/log_data/log_model. Metrics carry no Model/Data selectors and can be recorded before any Card is linked. Distinguish measurements with names such as train_loss and val_loss. A Run association alone does not prove which metric measured a particular dataset; use distinct names or separate Runs when needed.
 - Parameters use the existing ParameterValue contract: signed-64-bit integer, finite float, string, boolean, or JSON. The first value for a parameter name is fixed for that Run. Same-value replay is accepted; a different value is a parameter conflict, not a silent update. Changed hyperparameters belong to another Run.
 - Python/TypeScript convenience values are normalized to that existing contract; booleans remain booleans, JSON null stays explicit, and integers outside the shared range are refused rather than rounded. Rust uses the existing typed ParameterValue. TypeScript accepts bigint for full-width integers, matching established binding rules; ordinary number inputs must be safe integers when interpreted as integers.
 - Logging validates before enqueueing. Single-value calls use the same batched recording path. A successful buffered log call means accepted by the bounded local writer, not durable or queryable. Periodic delivery and final end/context exit expose asynchronous delivery failures; queue saturation is explicit and never silently drops experiment measurements.
@@ -94,13 +96,146 @@ Locked by the maintainer: concrete `Parameter` and `Metric` classes plus diction
 
 Local uploads reuse ordinary Artifact publication and generate a registry-safe identity from the Run and logical output name, so users need not invent a registry name for every plot. The literal generated spelling is implementation-owned; the returned exact CardRef is the public identity. Success waits for ordinary upload completion/activation and enqueues its Run association. It does not certify that the association is queryable yet. Periodic background delivery and final end/context exit drain it. If upload/declaration succeeds but association fails, the error preserves the exact CardRef so the caller can attach it again without publishing another version. No cross-resource rollback deletes a published Card.
 
-Each logging call records a snapshot. Reusing a logical path with identical content can reuse the same Artifact identity; changed content records a new exact Artifact association and retains prior history. Inventory exposes the current selection plus an opt-in history flag; previously selected evidence keeps its own reference. `log_table` does not silently append rows to an existing file. Users can record a cumulative snapshot or log separate tables explicitly.
+Artifact logging records file snapshots. Reusing a logical path with identical
+content can reuse the same Artifact identity; changed content retains another
+exact Artifact association. Inventory exposes current selection and optional
+history. Warehouse-native log_table has the separate publication semantics below;
+it does not write or append an Artifact JSON file.
 
-`TableData` has one portable form: ordered `columns: list[str]` and `rows: list[list[JSON scalar]]`. Column names must be unique, each row must match the column count, and nonfinite numbers are refused; null represents a missing cell. Python additionally accepts a supported dataframe adapter which projects into that form without index columns unless explicitly materialized. Unsupported object cells require explicit conversion. A table Artifact is ordinary canonical UTF-8 JSON, preserving the ordered columns and rows and retaining source references. Rust and TypeScript support the portable form without requiring Python packages. Large datasets belong in Data Cards/Bifrost, not a table-preview helper.
+The portable TableData input retains ordered columns and rows of JSON scalars,
+unique names, equal row widths, finite numbers and explicit null cells. Python
+also supports its existing dataframe/Arrow conversion boundary. Warehouse inputs
+use the resulting Arrow schema and Bifrost's existing supported-type validation;
+unsupported object cells require conversion, not automatic opaque serialization.
 
 The portable `log_plot` input is PNG/JPEG bytes or a file; its path extension and decoded content must agree. Python initially supports Matplotlib figures through the existing plotting package when installed; it serializes without adding a server plotting dependency. Rust and TypeScript callers supply rendered bytes/files. This delivers the same recorded artifact and inspection capability; language-local rendering adapters are conveniences, not server behavior. Further chart libraries need an explicit supported adapter before being advertised.
 
 `log_json` accepts JSON-compatible values, and `log_text` accepts text without executing embedded markup. All publication/inspection resource limits and source validation apply; no pickle deserialization is implied.
+
+### Warehouse-native log_table: locked decisions
+
+Status: locked by the maintainer's explicit agreement. log_table appends queryable
+Bifrost rows, automatically registers the initial inferred/explicit schema and
+table, and stamps Experiment UID/name/version plus managed Run identity. One
+physical destination per Experiment name/output is reused across versions/Runs.
+Optional schema/layout inputs reuse Bifrost facilities. No Data Card, table routing
+override, publication_id, per-call snapshots or publication metadata table.
+Existing batch identities handle transport retries. These decisions are settled;
+the helper is not implemented; spec revision 8 records the amendment as a draft.
+
+```python
+# Designed interface; not implemented. Schema/layout can be inferred/defaulted.
+result = run.log_table(predictions_df, name="predictions")
+
+result = run.log_table(
+    predictions_df,
+    name="predictions",
+    schema=explicit_arrow_schema,
+    layout=table_layout,
+)
+```
+
+Derive one destination in bifrost.datasets from Experiment name plus logical
+output name, using existing identifier validation and stable collision-safe name
+derivation. All versions and Runs of that Experiment reuse it. Do not include
+Experiment version, Card UID or Run ID in the physical name. There is no public
+table override or automatic per-call/per-schema table fork. The exact generated
+identifier spelling is implementation-owned.
+
+An Experiment has no automatic version-update cadence. Republishing its authored
+Card definition creates a version under the existing registry lifecycle; starting
+trials or changing their actual parameters/Models/Data does not itself bump it.
+Run membership still pins an exact version while physical data tables are reused.
+
+On initial creation infer the user schema from Arrow/dataframe dtypes. An explicit
+schema is checked against the input. Reject unsupported types and protected-name
+collisions; untyped empty/all-null inputs need explicit types. Add the fixed
+tracking identity fields, then reuse TableConfig::from_arrow and existing Bifrost
+registration. Same destination/definition is idempotent under the catalog lock;
+conflicts are reported. Later calls reuse the resolved binding and registered
+schema. Supported compatible edits use existing explicit Bifrost alteration;
+do not silently alter the table or generate a version-suffixed destination.
+
+Native layouts inherit identity Blooms on experiment_card_uid, experiment_name,
+experiment_version and run_id because these injected columns scope dataset reads.
+A supplied layout retains this base set and may add eligible Bloom columns;
+union/deduplicate the lists and validate existing limits rather than silently drop
+the identity set. Other omitted settings use existing Bifrost defaults; sequence
+is a range boundary, not a default Bloom column. PhysicalLayoutWire remains the
+validator. Supplying options does not silently change an existing definition. Dataframe indexes are omitted
+unless explicitly materialized. Portable TableData and supported dataframe/Arrow
+inputs use Bifrost's existing supported-type rules, not opaque JSON fallback.
+
+```text
+dataframe / Arrow input
+  -> existing Arrow schema conversion / validation
+  -> existing table registration and resolved table version
+  -> bounded Arrow batches through existing Bifrost transport/admission
+  -> Scribe WAL + batch fences
+  -> Scribe staged/hot Parquet
+  -> Forge Iceberg promotion / maintenance
+  -> Oracle query
+```
+
+The client does not produce a Parquet Artifact or attach files directly to
+Iceberg. Bifrost writes its own files with its standard schema/layout, tenant
+footer, statistics and Blooms. A future Parquet-file input would feed Arrow
+batches through the same path; it is not an implemented/required input here.
+The existing bulk Arrow method has no Correlation argument: reuse/extend the
+shared batch correlation/stamping owner, rather than assume bare write_batch
+stamps Run metadata or serialize the dataframe to per-row JSON.
+
+Rows carry tracking-validated identity alongside user columns:
+
+```text
+experiment_card_uid  exact Experiment version UID
+experiment_name      readable Experiment name
+experiment_version   exact version selected by the Run
+run_id               existing managed Run correlation
+run_sequence         internal accepted ordering for output close-boundary reads
++ existing Bifrost managed principal/request/ingest-time columns
+```
+
+Reject these names in caller data. Derive/validate them against the accepted Run;
+name/version must agree with its exact UID. These are dataset tracking columns,
+not new universal managed fields. Other Run metadata remains in tracking tables.
+Filtering run_id selects one trial; experiment_version/UID selects one version;
+omitting them supports analysis across this Experiment's Runs/versions.
+
+Repeated log_table calls append additional rows to this same logical table.
+They do not replace earlier rows or create distinct per-call snapshots. Existing
+Scribe batch identities deduplicate transport retries of an accepted batch.
+Calling log_table again is a new append, not an implicit replay of an earlier
+call; do not promise whole-call atomicity for a multi-batch input. Preserve
+accepted batches and report failures using existing delivery semantics.
+
+Return the resolved Bifrost table reference, not a new Card or snapshot receipt.
+No publication_id column and no table_publications metadata table are required
+by this append model. Schema table_version remains a definition version, not a
+snapshot of rows. Do not expose private Parquet paths that Forge rewrites.
+
+The maintainer agreed the following TASK-003A integration. Run metadata exposes
+table_outputs: one logical name and resolved table identity per output. Terminal
+revisions include each output's accepted row total; running totals remain unknown.
+Repeated appends reuse that entry and typed empty output remains discoverable with
+zero expected rows at close. Existing Run coordination and Bifrost acknowledgements fence
+close against accepted writes. Internal run_sequence on output rows applies the
+same closed_sequence boundary; output completeness counts exact Experiment/Run
+rows through that boundary. Preserve accepted batches on partial delivery, expose
+failure and do not silently finish successfully after a failed delivery. Missing
+or degraded output reads cannot establish complete recording. No per-call
+snapshot/publication system is introduced.
+
+The UI reads table rows through Oracle, filtered by the selected Run/version.
+It must not pretend a .json Artifact exists. Actual files use log_artifact;
+log_data/log_card remain independent choices for users who want Data Cards.
+Table and Run permissions remain enforced by their existing owners.
+
+Grounding: wyrd-client bifrost/table.rs::TableConfig::from_arrow,
+bifrost/facade.rs::{register,resolve_table,write_batch},
+vala-bifrost-redux catalog/bifrost_catalog.rs::register_dataset,
+Python bifrost/mod.rs::{from_arrow_ipc,write_batch}, and Bifrost Scribe/Forge
+architecture. The helper reuses these mechanisms; it is not implemented yet.
 
 ### Card associations and provenance
 
@@ -195,7 +330,7 @@ Methods on `Experiments` (client-owned; matching top-level Python conveniences):
 |---|---|---|
 | `get_run` | `RunId` | `RunRecord` |
 | `search_runs` | `RunQuery` | `Page<RunSummary>` |
-| `get_metric_history` | `RunId`, metric name, optional exact `model`/`data`, `PageRequest` | `Page<MetricPoint>` |
+| `get_metric_history` | `RunId`, metric name, optional observation bounds/order/direction, `PageRequest` | `Page<MetricPoint>` |
 | `list_artifacts` | `RunId`, `path=""`, `history=False`, `PageRequest` | `Page<RunArtifact>` |
 | `download_artifact` | `RunId`, logical path, destination; optional exact Artifact ref to select a prior snapshot | existing `DownloadOutcome` |
 
@@ -204,17 +339,93 @@ Experiment definition create/get/list/update remains the ordinary Cards surface.
 Shared public result shapes:
 
 - `RunSummary`: `run_id`, exact `experiment_ref`, `run_name?`, `parent_run_id?`, `status`, server `started_at`, nullable `ended_at`, `description?`, `labels`, `parameters`, `metrics: list<MetricSummary>`, `source?`, `recording`.
-- `RunRecord`: summary plus `cards: list<RunCardAssociation>`, `hardware: HardwareRecording`. Metric history and output files use separate bounded pages.
+- `RunRecord`: summary plus `cards: list<RunCardAssociation>`, `hardware: HardwareRecording`, `table_outputs: list<RunTableOutput>`. Metric/hardware histories and output rows/files use separate bounded queries.
+- `RunTableOutput`: logical name, resolved table_uid/table_name and expected_rows (null while running, accepted nonnegative total at close).
 - `RunCardAssociation`: exact `card`, `role`, nullable `context`. Associations are deduplicated by those values.
 - `RunArtifact`: logical `path`, exact Artifact `card`, server `recorded_at`, `current: bool`. Resolve its file inventory through existing paged Cards artifact reads, without embedding an unbounded manifest here. It references stored bytes rather than embedding them.
-- `MetricPoint`: `name`, finite `value`, `step`, `timestamp`, server `recorded_at`, optional exact `model`/`data`.
-- `MetricSummary`: the same shape as the latest MetricPoint for its name/model/data context. History remains retrievable separately.
+- `MetricPoint`: `name`, finite `value`, `step`, `timestamp`, server `recorded_at`. Run identity comes from its owning read; no per-observation Model/Data fields.
+- `MetricSummary`: the same shape as the latest MetricPoint for its Run/name series. History remains retrievable separately.
 - `Page<T>`: `items`, `next_cursor?`, `recording`. `recording` describes completeness of the selected tracking source, independently of whether another result page exists. Cursors preserve query and ordering.
 - `PageRequest`: optional `cursor`, `limit` (default 50, maximum 200 proposed, matching existing bounded surfaces).
-- `RunQuery`: optional Experiment selector; status set; exact Model/Data association filters with optional role/context; label equality map; parameter equality map; metric predicates; exact source repository/commit filters; `parent_run_id`; `include_pending=True`; sort; cursor/limit.
-- `MetricPredicate`: metric `name`, comparison `eq | ne | lt | le | gt | ge`, finite value, optional Model/Data context. An unqualified predicate matches any context for that named metric; callers comparing a particular dataset supply its exact reference.
+- `RunQuery`: optional Experiment selector and Run IDs; status set; exact Model/Data association filters with optional role/context; label equality map; parameter equality map; metric predicates; exact source repository/commit filters; `parent_run_id`; independent optional Run start/end and metric observation bounds; `include_pending=True`; sort; cursor/limit. Bound semantics are defined below.
+- `MetricPredicate`: metric `name`, comparison `eq | ne | lt | le | gt | ge` and finite value. It compares the latest value in the requested observation interval, or lifetime latest when omitted. Dataset/Model filters apply to Run associations separately.
 - Query fields combine with AND. The Experiment selector is name or exact Experiment ref, resolved once for the request/cursor. Source commit requires repository. Missing metrics never satisfy a comparison, including `ne`; ambiguous natural language stays with the agent, not a new server query language.
-- Sort: latest finished first by default (server `ended_at` descending, then RunId); explicit `started_at asc|desc`, `ended_at asc|desc`, or a metric sort with name/model/data and direction. Null/missing sort values come last; RunId is the stable tie-breaker. Default statuses include running and terminal Runs, and default recording eligibility includes pending records for live tracking. A latest-completed agent lookup explicitly requests terminal status and include_pending=False. “Best” is an explicit metric sort, never inferred direction.
+- Sort: latest finished first by default (server `ended_at` descending, then RunId); explicit `started_at asc|desc`, `ended_at asc|desc`, or a metric sort with name and direction. Null/missing sort values come last; RunId is the stable tie-breaker. Default statuses include running and terminal Runs, and default recording eligibility includes pending records for live tracking. A latest-completed agent lookup explicitly requests terminal status and include_pending=False. “Best” is an explicit metric sort, never inferred direction.
+
+### Shared hardware sample reads
+
+RunRecord.hardware is enabled/measurement/limitation metadata, not sample history.
+Charts, SDK users and Query UI read bifrost.experiments.hardware through the
+existing authenticated Bifrost query API and UI server executor: Oracle, typed
+QueryParam binds, cancellation and query limits are shared. No hardware-only
+endpoint or browser tracking store is added. Chart requests use the selected exact Experiment UID/Run ID;
+optional observed_from/observed_before and name/producer/scope/resource/unit
+predicates use binds. Project required series/value fields and read bounded pages
+in observed_at, run_sequence, record_ordinal ascending order, continuing with a
+keyset predicate after the last tuple. Retain producer/resource series, gaps and
+loaded ranges. Chart bounds do not change recording completeness. Native outputs
+use the same query machinery for their discovered table and exact Experiment/Run.
+
+## Composable read contract
+
+Extend existing RunQuery, rather than adding per-screen endpoints or a new DSL.
+Keep current Experiment selector, status, labels, parameter equality, Card
+association filters, source, parent, include_pending, sort, cursor and limit.
+Add optional run_ids for selected-Run reads and these independent UTC bounds:
+
+```text
+started_from?, started_before?
+ended_from?, ended_before?
+metric_observed_from?, metric_observed_before?
+```
+
+All lower bounds are inclusive; all upper bounds exclusive. A supplied pair
+requires lower < upper; either endpoint can stand alone. Omission contributes no
+predicate. Null ended_at never satisfies an end-time predicate. Filters combine
+with AND, while values within status/run_ids sets are alternatives. Empty sets
+mean no restriction, matching existing status semantics.
+
+Run bounds select trials. Metric-observed bounds select observations contributing
+to metric predicates, metric sorting and metric summaries; latest then means
+latest within that explicit observation interval. With no metric-observed bounds,
+latest is lifetime latest. If an observation interval is supplied, it also limits
+the metric summaries returned in RunSummary; it never changes recording
+completeness. RunRecord/get_run without such a query retains lifetime summaries.
+MetricPredicate and RunSort::Metric now carry name/value/comparison/direction,
+not Model/Data selectors. Existing Model/Data association filters remain.
+
+MetricHistoryQuery gains optional observed_from/observed_before and explicit
+order/direction: recorded (default ASC), step or observed_at. Tie-breakers are
+sequence/ordinal for recorded; step, observed_at, sequence, ordinal for step;
+observed_at, sequence, ordinal for time. These orders support the existing
+chart/table views through server ordering rather than fetching all pages to sort.
+Existing limits and bounded continuation remain; partial loaded curves report
+loaded ranges and do not imply complete lifetime history.
+
+Default Run sort stays ended_at DESC NULLS LAST, then run_id ASC, preserving the
+approved API. Overview requests started_at DESC explicitly. A metric sort uses
+an explicit direction; missing values sort last, and run_id breaks ties. A metric
+predicate never matches a missing value, including ne. Top-N with only a metric
+sort can include missing values last if fewer N recorded values exist; require a
+metric predicate when requesting only Runs with values. No best direction is
+inferred from the metric name.
+
+Resolve a name-only Experiment to latest Active once, preserving current registry
+policy. Cursors bind exact Experiment UID, all filters/bounds, sort and last key.
+Keep keyset paging and exact timestamp values; remove the existing timestamp-to-
+Float64 sort/cursor conversion. Timestamp cursor values use exact UTC instants,
+metric cursor values finite Float64, with an explicit null case. Continuations
+are not snapshot-isolated across changing live data; no new snapshot guarantee.
+
+The UI reuses Observe/Verify's shared range controls and URL-state pattern.
+Recommended Experiment browsing preset is last 7 days, a presentation default
+users can change. Resolve the relative preset to absolute bounds on the first
+request and preserve them across pages. Browse passes started bounds. A chart
+passes observation bounds only when its user selects/zooms an observation
+interval; never silently apply the browse interval to lifetime curves or latest
+values. Live refresh starts a new query with updated absolute bounds and resets
+pagination. Exact selected Runs stay addressable independently of browse dates.
+No required range or implicit seven-day filter is added to backend/SDK/direct SQL.
 
 ## Rust and TypeScript projections
 
@@ -282,7 +493,7 @@ Python uses its existing shared-client runtime bridge, without an ad hoc runtime
 
 ## HTTP, MCP and agent surfaces
 
-The maintainer requires entity-owned Artifact tools, including artifacts.open and explicit list/download/consume behavior. [Agent tools and tracking storage](agent-evidence-tools.md) defines the current proposed journey and Bifrost schemas. Tracking facts/history belong in Bifrost; registration remains PostgreSQL. log_table remains Artifact publication, as explicitly clarified by the maintainer.
+The maintainer requires entity-owned Artifact tools, including artifacts.open and explicit list/download/consume behavior. [Agent tools and tracking storage](agent-evidence-tools.md) defines the current proposed journey and Bifrost schemas. Tracking facts/history belong in Bifrost; registration remains PostgreSQL. The maintainer revised log_table to warehouse-native publication; actual files remain Artifact publication. See the table-publication design above.
 
 These are proposed public operations, not a second implementation. Existing Card and artifact upload/download endpoints remain canonical. Local file/figure/table helpers prepare and declare through those existing endpoints; servers do not receive a client filesystem path.
 
@@ -294,7 +505,7 @@ These are proposed public operations, not a second implementation. Existing Card
 | `POST /v1/experiments/runs/{run_id}/end` | terminal status and ordinary retry identity → `RunSummary` |
 | `GET /v1/experiments/runs/{run_id}` | `RunRecord` |
 | `POST /v1/experiments/runs/search` | `RunQuery` → `Page<RunSummary>`; semantically read-only |
-| `GET /v1/experiments/runs/{run_id}/metrics/{name}` | model/data context and paging → `Page<MetricPoint>`; metric name URL-encoded |
+| `GET /v1/experiments/runs/{run_id}/metrics/{name}` | optional observation bounds/order/direction and paging → `Page<MetricPoint>`; metric name URL-encoded |
 | `GET /v1/experiments/runs/{run_id}/artifacts` | logical path/history/paging → `Page<RunArtifact>` |
 
 Recording batches use the typed metrics, parameters, metadata and exact associations
@@ -336,7 +547,7 @@ settled contract; actual content joins the shared bounded inspection path.
 
 - [Wyrd Card contracts](../../../../architecture/wyrd-design.md#per-kind-specs), [recording authority](../../../../architecture/wyrd-design.md#recording-and-eventual-consistency), and [current Run owner](../../../../crates/shared/wyrd-client/src/observe/mod.rs) govern identity, ownership and asynchronous recording. Existing Run construction is local and has no server Run resource; tracking start adds an explicit tracking workflow rather than silently changing ordinary Run construction.
 - [Existing Card declaration](../../../../sdks/wyrd-sdk-python/src/state/mod.rs:1994) and [shared Cards owner](../../../../crates/shared/wyrd-client/src/cards/handle.rs) already own model/data serialization and durable declaration.
-- [MLflow fluent API](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.html) supplies precedent for managed Runs, metrics/parameters, nested Runs, tables/figures and resume. Its global active-run behavior and append-to-table behavior are not required for Wyrd's explicit handle and immutable Artifact snapshots.
+- [MLflow fluent API](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.html) supplies precedent for managed Runs, metrics/parameters, nested Runs, tables/figures and resume. Its global active-run behavior and file-only log_table behavior are not adopted by the revised warehouse-native table design.
 - [MLflow system metrics](https://mlflow.org/docs/latest/ml/tracking/system-metrics/) supplies precedent for an optional per-run producer hardware sampler.
 
 Additional grounding for this revision: [MLflow Experiment/Run concepts](https://mlflow.org/docs/latest/tracking/) and [step metrics](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.html). [OpsML hardware samplers](/home/thorrester/Documents/GitHub/opsml/crates/opsml_types/src/cards/experiment.rs:335) and [background recording](/home/thorrester/Documents/GitHub/opsml/crates/opsml_experiment/src/hardware_queue.rs:28) were inspected; no sampler experiments were executed.
@@ -346,4 +557,8 @@ Additional grounding for this revision: [MLflow Experiment/Run concepts](https:/
 The maintainer approved the simple status/single-writer revision recorded in
 [remaining mechanics](remaining-mechanics.md#1-approved-simple-run-lifecycle).
 Public writer-coordination and multi-writer admission mechanics are outside scope.
-Analytical field schemas remain unchanged; spec revision 6 owns the final contract.
+The updated [storage design](experiment-storage.md) owns proposed schemas,
+layouts and direct-SQL journeys. This interface and the [Python example](python-run-example.md)
+are revised handoffs for their consumers. Revision 7 remains approved; the metric
+identity, five-table schema and optional read inputs are recorded in draft revision 8
+for explicit approval before implementation. No compatibility fields or aliases are proposed.

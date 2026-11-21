@@ -1,6 +1,8 @@
 # Agent evidence discovery and inspection
 
-Status: Artifact tool workflow and four-table storage design approved and locked by the maintainer; not implemented
+Status: Artifact tool workflow approved; revised tracking storage is owned by
+[experiment-storage.md](experiment-storage.md). Implementation evidence belongs
+to the corresponding tasks, not this design document.
 
 ## Gap and existing owners
 
@@ -12,7 +14,10 @@ Owners: architecture/wyrd-design.md sections Artifact and Agents, tools, and wor
 
 The maintainer rejected evidence.open: tools are named after their entity. Use artifacts.open; evidence capture/citations are internal consequences of inspecting an Artifact, not a parallel tool namespace. No compatibility alias is proposed. The list/download/open workflow and request/result direction below are approved; implementation must reconcile exact exported schemas with the existing inventory owner.
 
-The maintainer clarified that durable tracking storage tables belong in Bifrost, except registration. log_table remains an ordinary Artifact, not an automatic Bifrost user-table write. See experiment storage below.
+Durable tracking facts belong in Bifrost, with PostgreSQL retaining write
+coordination. The maintainer has revised log_table to publish queryable datasets
+with automatic initial registration; actual files remain Artifacts. The public
+interface and storage owners below carry that revised direction.
 
 ## Approved minimal tool journey
 
@@ -78,14 +83,20 @@ artifacts.open(source={workspace:{path:"/work/review/roc.png"}},
 
 An Agent can alternatively call artifacts.open on the exact Artifact/file directly; the host acquires the bounded selected representation internally. Explicit download is useful when later fs.read/search/extract or local permitted analysis needs original bytes. A successful download does not itself mean the model has visually consumed an image. A table open returns actual bounded cells; for a downloaded CSV existing fs.extract plus evidence-view fs.read/search remain reusable. Full-file download may be refused for a huge artifact even when bounded open can inspect it.
 
-## Experiment tracking storage proposal
+## Experiment tracking storage owner
 
-Locked placement: Card registration and declared manifests stay with existing registration owners in PostgreSQL; bifrost.storage.objects remains the durable completed-object inventory; runtime tracking facts and history go through Scribe into Bifrost, and reads use Oracle. Original/derived file bytes stay in wyrd-storage object storage. No metric, parameter or hardware-history payload table in PostgreSQL. Existing Bifrost catalog/coordination infrastructure remains as owned in architecture/bifrost-design.md, not relocated into analytical data.
+[Experiment storage](experiment-storage.md) owns the five-table schema direction,
+physical layouts, completeness, SQL relationships and data flow. The
+[public interface](experiment-public-interface.md) owns SDK/query inputs and the
+[Python example](python-run-example.md) preserves the scientist recording journey.
+Do not repeat table schemas or independent layout advice in this tool design.
 
-The four logical Bifrost tables and their responsibilities are approved. The complete column inventory and reused storage are maintained in [Experiment tracking tables](experiment-storage.md), including exact original-source relationships and the approved single-writer lifecycle. Do not create parallel table schemas here.
+Card registration/manifests and Bifrost catalog/coordination keep their existing
+owners. Runtime tracking facts read/write through Oracle/Scribe, original/derived
+bytes remain in the existing storage owner, and bifrost.storage.objects remains
+the completed-object inventory. The revised log_table publishes queryable Bifrost
+data and appends rows correlated to the exact Experiment version and Run; supplied files remain Artifacts. No
+metric, parameter or hardware-history payload is served from PostgreSQL.
 
-Bifrost built-in creation and physical layout use the canonical inventory/layout owner. Proposed experiment tables are tenant-local built-ins created by provisioning/startup, not one physical table per Run. Start with day-based time partitions on recorded/observed time and run/experiment pruning through the owning layout facilities; physical tuning needs measurements and is not a locked layout here.
-
-The supported Run lifecycle uses one active writer and sequential resume. Preserve
-parameter immutability, normal retry integrity and closed-Run refusal without a
-separate multi-writer admission ledger. Analytical field schemas remain unchanged.
+Preserve the approved one-writer lifecycle, sequential resume, immutable
+parameters, retries and terminal closure; no multi-writer ledger is introduced.

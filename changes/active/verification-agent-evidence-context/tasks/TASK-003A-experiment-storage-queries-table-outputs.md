@@ -1,0 +1,240 @@
+---
+id: TASK-003A
+kind: implementation
+status: in_progress
+spec: SPEC-verification-agent-evidence-context
+spec_revision: 8
+requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009]
+depends_on: [TASK-003]
+---
+
+# Revise experiment storage, queries and native table outputs
+
+A scientist records trials, finds them by configuration or result, compares them,
+and queries their tabular outputs directly in Bifrost. Replace TASK-003's affected
+schemas and read paths with the agreed relational design; do not add a second
+tracking store or a maintained summary service.
+
+## Contract prerequisite
+
+The maintainer agreed this design and requested TASK-003A through `wyrd-plan`.
+The spec and owning Experiment/Bifrost architecture now record the agreed
+replacement. The maintainer explicitly approved spec revision 8 on 2026-11-21
+before implementation; do not implement this replacement under revision 7's
+semantics.
+No material design decision remains open. The requirement IDs below map revision
+8's amended obligations. Preserve TASK-003 and its remediation/review evidence as historical records. This successor
+is not a review-finding remediation task and does not overwrite their verdicts.
+
+## Agreed flow and scope
+
+Use [storage schemas, relationships, layouts and six SQL journeys](../design/experiment-storage.md),
+[public inputs and native log_table](../design/experiment-public-interface.md),
+[Python recording example](../design/python-run-example.md) and
+[handoff boundaries](../design/handoff-proposal.md#proposed-task-003a-experiment-storage-queries-and-table-outputs).
+
+1. **Record relational tracking facts.** Replace the four built-ins with `runs`,
+   `parameters`, `metrics`, `hardware`, `associations`. Preserve managed identity,
+   attribution, tenant binding, append-only fencing and single-writer lifecycle.
+   Runs carry readable Experiment/source descriptors; associations carry readable
+   exact Card descriptors. Parameters use native typed scalar slots and JSON
+   fallback; preserve full Int64 and JSON-null semantics. Metrics are Run/name
+   observations; remove Model/Data context from metric writes, reads, predicates
+   and sort inputs. Model/Data remain Run associations. Hardware retains its own
+   producer/resource/unit/scope series and a separate terminal expected total.
+   Emit Run revisions for lifecycle/metadata changes, not every metric append.
+2. **Declare physical layouts.** Use the storage design's daily partition columns,
+   Experiment/series/Run physical sort keys and complete targeted Bloom lists.
+   Keep generic writer geometry and pruning owners. Physical UID sorting groups
+   equality matches; it does not define user-visible order. No bucket partition
+   or Service-first tracking sort is added.
+3. **Read with ordinary composable SQL.** Rework HistoryReader to use typed binds,
+   requested columns, safe source predicates, conditional joins/semijoins and
+   narrowed ordered latest-metric aggregation. Mutable Run predicates follow
+   latest-revision selection; metric-value comparisons follow latest selection.
+   Optional independent Run start/end and metric observation bounds are half-open;
+   no hidden date range or inferred observation range. Observation bounds select
+   latest within that interval; absent bounds retain lifetime latest. Apply
+   complete-only eligibility and requested ordering before LIMIT, then hydrate
+   only page Run IDs. Hardware chart samples use the existing authenticated
+   Bifrost query API/UI executor, with exact Experiment/Run, optional observation
+   and series filters, narrow projections and bounded ascending observed_at/
+   sequence/ordinal keyset pages. get_run supplies enabled/limitation metadata;
+   no hardware-only endpoint or browser-side store is added. Preserve missing-metric
+   semantics, exact timestamp cursor
+   keys and query/Experiment-version binding. Keep labels as Variant with existing
+   nested-query support. Direct Query UI uses the same tables and meanings.
+4. **Publish native table rows.** Shared client log_table accepts tabular data,
+   logical name and optional schema/layout. Infer/validate the initial Arrow
+   schema and register one destination per Experiment name/output, reused across
+   versions and Runs. Retain automatic identity Blooms on experiment_card_uid,
+   experiment_name, experiment_version and run_id even with optional user layout;
+   union eligible added columns under existing limits. Other omitted layout
+   settings retain ordinary Bifrost defaults. Stamp validated Experiment
+   UID/name/version, managed Run ID
+   and internal Run sequence. Extend existing batch correlation as needed; bare
+   bulk write_batch does not already supply it. Reuse table registration, Arrow
+   transport/admission, Scribe WAL/fences, Forge and Oracle. Do not serialize the
+   dataframe through row JSON or upload client-produced Parquet Artifacts.
+5. **Discover and close table outputs.** Run metadata carries a typed table_outputs
+   list: one logical output name and resolved table identity per output. Terminal
+   revisions additionally retain each output's accepted row total; running totals
+   remain unknown. Repeated appends reuse the entry; typed empty input registers
+   an output with zero expected rows at close. Existing coordination holds the bindings,
+   accepted counts and close state, never dataframe values. Fence close against
+   accepted output writes using existing lifecycle/acknowledgement owners. Readers
+   discover outputs from Bifrost Run revisions and count visible dataset rows for
+   the exact Experiment/Run through closed_sequence. Missing/degraded output reads
+   cannot establish complete recording. Preserve partial accepted batches and
+   expose delivery failure; failed delivery cannot silently become successful
+   finished completion. Return the ordinary resolved Bifrost table reference.
+
+TASK-003 supplies the existing lifecycle, writer, server projection and shipped
+Rust/HTTP/MCP/CLI surfaces to revise. Existing Bifrost catalog/ingest/query owners
+supply registration and row delivery; no placeholder infrastructure task is needed.
+TASK-004 consumes this revised core for full Python/TypeScript recording wrappers,
+framework conversions, other publication helpers and portable sampling. TASK-005
+consumes revised Run discovery while retaining actual Artifact readers. TASK-006
+owns production UI integration, including native tables through Oracle rather than
+pretending they are JSON files. Revise affected contracts, existing projections,
+stubs, fixtures, examples and reference docs together; retain the Python example.
+
+No new Data Card requirement, publication_id, table routing override, per-call
+snapshot, publication metadata table, projection worker, public flush or general
+Bifrost engine redesign. Full SDK experience and UI implementation remain in
+their existing tasks. No benchmark or latency/capacity target is part of this task.
+Unbounded searches still aggregate qualifying history; do not claim page-sized
+work or that every completed-Run recount disappears.
+
+Changed built-ins follow the existing creation-only rebuild policy, not backfill,
+aliases or an automatic warehouse reset. Do not perform destructive data actions
+as part of task implementation. Remove the unused PostgreSQL
+experiment_runs_by_experiment index through a forward migration after confirming
+its callers; never edit its applied creation migration.
+
+## Acceptance scenarios, in test-first order
+
+Each entry is the implementation evidence record. Add actual assertion locations,
+focused commands, observed RED, GREEN and limitations here. Approval of draft revision 8
+is a document prerequisite, not a manufactured failing test. Start behavioral
+implementation with scenario 1, then add the following variants. Existing correct
+invariants need regression proof, not a claim of new RED evidence.
+
+1. **Record and query the revised facts** (REQ-001, REQ-003–005, REQ-008–009).
+   Start one Run through the real Rust SDK/server, record typed scalar/JSON
+   parameters, named metrics, hardware records and exact Card associations, then
+   end and query Oracle through the public Bifrost client. Observe all five
+   declared schemas, readable identities, lossless Int64/JSON values and correct
+   Run/Experiment joins. Hardware is absent from user metric history/ranking;
+   Model/Data survive as associations. New metric context fields are refused,
+   invalid input inserts nothing, and parameter immutability survives resume.
+   Tier 1 SDK → server → Bifrost; owner schema/layout tests prove partition/sort/
+   Bloom definitions. The old four-table/Variant/context shape is the initial RED.
+2. **Use all six relational journeys** (REQ-007, REQ-009).
+   Record several Runs across Experiments with differing parameters, labels,
+   parentage, Card associations and source, including missing metrics. Use real
+   tracking search and direct bound SQL to discover recorded Experiments, search
+   Runs in one Experiment, search metrics, search parameters, compare selected
+   Runs and return top 10 by an explicitly directed metric. Returned values and
+   ordering agree; missing values cannot satisfy comparisons; child joins neither
+   multiply observations nor combine different Runs. Preserve cross-Experiment
+   search and existing optional filters. Tier 1 real recordings/readback plus
+   HistoryReader SQL integration using its actual query builder and decoders.
+3. **Bound dates and paginate exact latest values** (REQ-005, REQ-007, REQ-009).
+   From those recordings include boundary timestamps, repeated/tied steps,
+   late observations, missing sort values and Runs inside/outside a cohort.
+   Independently supply lower/upper Run and observation bounds, then omit them.
+   Observe inclusive lower/exclusive upper, interval-latest versus lifetime-latest,
+   deterministic accepted-order ties, explicit history ordering and no invented
+   bound. Reject reversed supplied ranges. Page by dates and metrics with exact
+   timestamp precision; publish another Experiment version between pages and keep
+   the original membership. Changed query/cursor combinations are refused.
+   Query hardware through the same public Bifrost path used by the UI: bounded
+   observation pages retain producer/resource dimensions, gaps and exact keyset
+   continuation; get_run does not embed sample history. Tier 1 search/history/
+   hardware-query journeys with focused query-projection/cursor tests.
+4. **Keep filters selective and data tenant-bound** (REQ-007, REQ-009; security
+   authority). Query the preceding recordings with time/Run/name selections and
+   values containing quotes/SQL-looking text. Bound values remain data and a
+   foreign principal cannot read matching Run IDs or output tables. Source/plan
+   inspection establishes direct timestamp predicates, narrow projections,
+   conditional child scans and ordered latest aggregation rather than a mandatory
+   whole-history window. Preserve valid results as filters are omitted. Tier 1
+   two-tenant SDK/HTTP journeys plus owning SQL/plan integration assertions where
+   needed; no benchmark or brittle complete physical-plan snapshot.
+5. **Register and reuse a native table output** (REQ-006–007, REQ-009).
+   On a real Run call the shared Rust log_table core with typed Arrow data and a
+   logical name; query the returned destination through Oracle. The inferred
+   registered schema and values agree, the accepted Run stamps match, and the
+   Bifrost Run read discovers that output. Inspect the registered definition:
+   identity Blooms remain present with both omitted and user-supplied layout.
+   Append again, use another Run and a
+   newly published version of the same Experiment name: all use one destination
+   with independently filterable Run/version rows. A typed empty output remains
+   discoverable with zero rows and a zero expected total at close. No Artifact/Data Card or per-call metadata table
+   is created. Tier 1 client → registration/ingest → Oracle/Run readback.
+6. **Reject incompatible table definitions without forks** (REQ-004, REQ-006,
+   REQ-009). Reuse scenario 5's destination with explicit compatible initial
+   schema/layout, unsupported input, reserved-column collisions, ambiguous untyped
+   input and conflicting registered definitions. Initial identical registration
+   reuses the table; invalid/conflicting input returns an error without silent
+   alteration, extra version-named destination or inserted invalid rows. Concurrent
+   identical first registration uses existing catalog idempotence. Tier 1 public
+   core journeys plus existing catalog validation/registration integration tests;
+   Python dataframe adaptation itself remains TASK-004.
+7. **Account for retries and partial output delivery** (REQ-002, REQ-004–006,
+   REQ-009). Submit multi-batch output through the actual shared delivery path;
+   replay an accepted transport batch, fail a later batch, and attempt cleanup.
+   Replay preserves accepted counts; a separate log_table invocation is a new
+   append. Accepted rows remain queryable, failure is exposed and close cannot
+   report successful finished completion after failed delivery. Table registration
+   alone does not assert row delivery. Tier 1 recording/readback with deterministic
+   faults at the existing ingest/acknowledgement seam; no whole-call atomicity or
+   implicit whole-call replay is promised.
+8. **Establish completion entirely from visible Bifrost facts** (REQ-002,
+   REQ-005–007, REQ-009). Close a Run containing all four child kinds and native
+   output rows, withhold one accepted source, then restore visibility. Its terminal
+   snapshot has stable counts and output references; recording remains pending
+   until all exact counts through closed_sequence agree, then becomes complete.
+   An empty output counts as zero, not absent metadata. Degraded/truncated reads
+   never certify complete; complete-only selection precedes LIMIT. Same-status
+   end replay preserves the snapshot and post-end appends fail. Remove the
+   PostgreSQL coordination row after recording: Bifrost discovery/get/history/
+   outputs remain readable without fallback. Tier 1 real server/Bifrost journeys
+   plus owning missing-source/count negative tests.
+9. **Deliver the revised contract to its consumers** (REQ-003, REQ-006–009).
+   Drive the affected existing HTTP, MCP and CLI recording/search/history flows
+   against the revised server and compare results with Rust readback. Update
+   existing Python/TS wire/type projections without introducing duplicate durable
+   behavior; run their appropriate export/type checks. Exercise native table core
+   through shared Rust in this task; full wrapper and UI journeys stay with
+   TASK-004/006. Update the six SQL examples, Python example and downstream
+   handoffs so they express the same metric, hardware, table-output and time-bound
+   contract. Real consumer journeys, generated-contract checks and documentation
+   inspection establish this; a disconnected fixture does not substitute.
+
+## Owners and verification
+
+- Contracts: crates/wyrd-spec/src/experiment.rs and the existing Bifrost query/
+  schema contracts. Keep Arrow/DataFusion out of wyrd-spec.
+- Storage: crates/vala/vala-bifrost-redux/src/tables/experiments.rs, existing table
+  registration/default layout wiring, catalog/layout.rs and writer properties.
+- Reads/writes: crates/wyrd/wyrd-server/src/components/experiments/{service,history}.rs;
+  crates/shared/wyrd-client/src/experiments.rs and existing bifrost/{facade,table}.rs.
+  Registration remains in catalog/bifrost_catalog.rs; do not duplicate its lock/
+  definition checks. Extend shared correlation/acknowledgement owners for Arrow
+  output writes instead of separate publication orchestration.
+- Journeys: sdks/wyrd-sdk-rust/tests/integration/experiment_tracking.rs;
+  crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs; existing
+  wyrd-mcp and wyrd-cli experiment journey modules. HistoryReader SQL tests remain
+  with the server; storage/catalog tests remain with vala-bifrost-redux.
+
+Existing environment-owning runners: `mise run test:rust-sdk:journey`,
+`mise run test:bifrost:journey:server`, `mise run test:bifrost:journey:mcp`,
+`mise run test:cli:journey`, `mise run test:bifrost:integration:redux`.
+Use the narrowest applicable runner and record exact focused commands after
+confirming actual test names, before RED. This task invents no test selectors.
+Run `mise run fmt`, `mise run lints`, `mise run check:deps`,
+`mise run check:tenant-isolation`, `mise run codegen:check` and affected Python/TS
+projection checks from mise.toml. Validate any forward coordination migration
+through the existing SQL lane. Full change review owns broad aggregate proof.

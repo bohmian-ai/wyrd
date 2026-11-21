@@ -5,7 +5,7 @@ UI approved and locked by the maintainer on 2026-11-20, including the final refi
 One self-contained Svelte 5 preview of the Experiment Card workspace: the run comparison overview, live step
 metrics, parameters, the artifact workspace (directory left, preview right), plots, producer hardware and lineage.
 It illustrates the product semantics in `../experiment-public-interface.md` and `../notes.md`. The data is sample
-data and every server response is simulated. It is not product code, and the public interface is still under design.
+data and every server response is simulated. It is not product code. The revised schemas/SQL live in `../experiment-storage.md`, and SDK/read inputs live in `../experiment-public-interface.md`. Fixture Data labels do not require per-metric Model/Data columns; those exact identities are Run associations in the revised design.
 
 ## Build and serve
 

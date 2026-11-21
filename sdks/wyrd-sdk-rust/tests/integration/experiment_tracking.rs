@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use wyrd_ai::cards::{CardKind, CardSelector, Cards};
 use wyrd_ai::experiments::{
-    ExperimentRun, Experiments, Metric, MetricHistoryQuery, MetricPoint, Page, Parameter,
-    ParameterValue, Recording, RunId, RunRecord, RunStatus, StartRun,
+    CardAssociation, CardRole, ExperimentRun, Experiments, Metric, MetricHistoryQuery, MetricPoint,
+    Page, Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunRecord, RunStatus,
+    StartRun,
 };
+use wyrd_ai::verify::{Artifact, Data, Model};
 
 use crate::support::Deployment;
 
@@ -402,4 +404,341 @@ async fn running_trial_is_readable_before_it_ends() {
     assert_eq!(rest.items.len(), 3);
     assert_eq!(rest.next_cursor, None);
     assert_eq!(rest.items[0].value, 0.7);
+}
+
+/// One sample of `name` at `step`.
+///
+/// # Panics
+/// Panics when the sample is invalid.
+fn sample(name: &str, value: f64, step: i64) -> Metric {
+    Metric::new(name, value)
+        .and_then(|metric| metric.with_step(step))
+        .expect("valid")
+}
+
+/// A handle stopped without ending leaves its Run unfinished; the next
+/// writer resumes the same Run with its metadata, parameters, and outputs,
+/// and only an explicit end closes it, once and with one status.
+///
+/// # Panics
+/// Panics when a lifecycle transition is not answered as specified.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn stopped_trial_resumes_and_ends_once() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+    let weights = deployment
+        .cards()
+        .await
+        .declare(
+            Artifact::new("churn-weights", None)
+                .artifact_kind("document")
+                .content_type("application/pdf"),
+        )
+        .await
+        .expect("an Artifact declares")
+        .root;
+    let start = StartRun::builder("churn_prediction")
+        .run_name("interrupted")
+        .description("first attempt")
+        .label("team", "growth")
+        .build()
+        .expect("the start is valid");
+    let run = experiments.start_run(start).await.expect("the Run starts");
+    let run_id = run.run_id().clone();
+    run.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
+        .expect("the parameter queues");
+    run.log_card(CardAssociation {
+        card: weights.clone(),
+        role: CardRole::Output,
+        context: None,
+        path: Some("model/weights".to_owned()),
+    })
+    .expect("the output queues");
+    run.log_metric(sample("auc", 0.8, 1))
+        .expect("the sample queues");
+    history_until(&experiments, &run_id, "auc", 1).await;
+
+    // The first writer stops without ending: nothing claims success.
+    drop(run);
+    let stopped = experiments.get_run(&run_id).await.expect("the Run reads");
+    assert_eq!(stopped.summary.status, RunStatus::Running);
+    assert_eq!(stopped.summary.ended_at, None);
+
+    let resumed = experiments
+        .resume_run(&run_id)
+        .await
+        .expect("the Run resumes");
+    assert_eq!(resumed.run_id(), &run_id);
+    let kept = read_until(&experiments, &run_id, |record| {
+        record.summary.parameters.contains_key("max_depth") && !record.cards.is_empty()
+    })
+    .await;
+    assert_eq!(kept.summary.run_name.as_deref(), Some("interrupted"));
+    assert_eq!(kept.summary.description.as_deref(), Some("first attempt"));
+    assert_eq!(
+        kept.summary
+            .labels
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>(),
+        [("team", "growth")]
+    );
+    assert_eq!(
+        kept.summary.parameters.get("max_depth"),
+        Some(&ParameterValue::Int(8))
+    );
+    let outputs = experiments
+        .list_artifacts(&run_id, &RunArtifactsQuery::default())
+        .await
+        .expect("the outputs read");
+    let [output] = outputs.items.as_slice() else {
+        panic!("one output is recorded: {:?}", outputs.items);
+    };
+    assert_eq!(output.path, "model/weights");
+    assert_eq!(
+        (&output.card.name, &output.card.version),
+        (&weights.name, &weights.version)
+    );
+    assert!(output.current);
+
+    // Handles for the transitions that follow the first end. Only one of
+    // them records at a time.
+    let again = experiments.resume_run(&run_id).await.expect("resumes");
+    let other = experiments.resume_run(&run_id).await.expect("resumes");
+    let late = experiments.resume_run(&run_id).await.expect("resumes");
+
+    resumed
+        .log_metric(sample("auc", 0.9, 2))
+        .expect("the sample queues");
+    let ended = resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    assert_eq!(ended.status, RunStatus::Finished);
+    let replayed = again
+        .end(RunStatus::Finished)
+        .await
+        .expect("ending with the same status again succeeds");
+    assert_eq!(replayed.ended_at, ended.ended_at);
+    let conflicting = other
+        .end(RunStatus::Failed)
+        .await
+        .expect_err("another terminal status is refused");
+    assert_eq!(conflicting.code(), "WYRD_EXPERIMENT_409_STATUS_CONFLICT");
+    late.log_metric(sample("auc", 0.99, 3))
+        .expect("the queue accepts locally");
+    let closed = late
+        .end(RunStatus::Finished)
+        .await
+        .expect_err("a record after the end is refused");
+    assert_eq!(closed.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
+    let refused = experiments
+        .resume_run(&run_id)
+        .await
+        .expect_err("an ended Run does not resume");
+    assert_eq!(refused.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
+    let missing = experiments
+        .resume_run(&RunId::new())
+        .await
+        .expect_err("an unknown Run does not resume");
+    assert_eq!(missing.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert_eq!(record.summary.status, RunStatus::Finished);
+    let history = history_until(&experiments, &run_id, "auc", 2).await;
+    assert_eq!(
+        history
+            .items
+            .iter()
+            .map(|point| point.step)
+            .collect::<Vec<_>>(),
+        [1, 2],
+        "the refused late sample is not recorded"
+    );
+
+    for status in [RunStatus::Failed, RunStatus::Killed] {
+        let run = trial(&experiments, "churn_prediction", "short").await;
+        let run_id = run.run_id().clone();
+        assert_eq!(run.end(status).await.expect("the Run ends").status, status);
+        let record = read_until(&experiments, &run_id, |record| {
+            record.summary.recording == Recording::Complete
+        })
+        .await;
+        assert_eq!(record.summary.status, status);
+    }
+}
+
+/// Typed records at the edges of their ranges and with exact Model and Data
+/// context are recorded as logged; malformed records never queue; a context
+/// the Run has not associated and another value of a fixed parameter are
+/// refused without changing what was recorded.
+///
+/// # Panics
+/// Panics when a record is accepted or refused other than as specified.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn refused_records_leave_history_unchanged() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+    let cards = deployment.cards().await;
+    let model = cards
+        .declare(
+            Model::new("churn-model", None)
+                .interface(serde_json::json!({"kind": "Custom", "meta": {"framework_version": "0.1.0", "loader_module": "assistant", "loader_class": "LatencyModel", "extra": {}}}))
+                .task_type("Other")
+                .signature(serde_json::json!({"inputs": [{"name": "latency", "dtype": "float64"}], "outputs": [{"name": "score", "dtype": "float64"}]})),
+        )
+        .await
+        .expect("a Model declares")
+        .root;
+    let data = cards
+        .declare(
+            Data::new("churn-holdout", None)
+                .interface(serde_json::json!({"kind": "Parquet", "meta": {"compression": "Snappy"}}))
+                .schema(serde_json::json!({"columns": [{"name": "latency", "dtype": "float64"}]}))
+                .stats(serde_json::json!({"row_count": 1, "col_count": 1, "byte_count": 1, "sha256": "c4f7700b380aff2662e88d034154d1890c33d3c12c8dda1a0ca9481f43bb9906"})),
+        )
+        .await
+        .expect("a Data declares")
+        .root;
+    let exact = |card: &wyrd_ai::cards::CardRef| wyrd_ai::cards::CardRef {
+        uid: None,
+        ..card.clone()
+    };
+
+    // Malformed records are refused where they are built or logged.
+    for refused in [
+        Metric::new("", 1.0).err(),
+        Metric::new("auc", f64::NAN).err(),
+        Metric::new("auc", 1.0)
+            .and_then(|metric| metric.with_step(-1))
+            .err(),
+        Parameter::new("", 1_i64).err(),
+        Metric::new("auc", 1.0)
+            .and_then(|metric| metric.with_model(exact(&data)))
+            .err(),
+        Metric::new("auc", 1.0)
+            .and_then(|metric| metric.with_data(exact(&model)))
+            .err(),
+    ] {
+        let refused = refused.expect("the malformed record is refused");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    }
+
+    let run = trial(&experiments, "churn_prediction", "typed").await;
+    let run_id = run.run_id().clone();
+    let reserved = run
+        .set_label("wyrd.io/owner", "me")
+        .expect_err("a reserved label is refused");
+    assert_eq!(reserved.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    run.log_parameters([
+        Parameter::new("largest", i64::MAX).expect("valid"),
+        Parameter::new("smallest", i64::MIN).expect("valid"),
+        Parameter::new("rate", 0.25_f64).expect("valid"),
+    ])
+    .expect("the parameters queue");
+    for (card, context) in [(&model, "candidate"), (&data, "evaluation")] {
+        run.log_card(CardAssociation {
+            card: exact(card),
+            role: CardRole::Input,
+            context: Some(context.to_owned()),
+            path: None,
+        })
+        .expect("the association queues");
+    }
+    let scored = |value: f64, step: i64| {
+        sample("auc", value, step)
+            .with_model(exact(&model))
+            .and_then(|metric| metric.with_data(exact(&data)))
+            .expect("valid")
+    };
+    run.log_metrics([scored(0.7, 1), scored(0.7, 1), sample("auc", 0.1, i64::MAX)])
+        .expect("the samples queue");
+    let recorded = history_until(&experiments, &run_id, "auc", 3).await;
+    assert_eq!(
+        recorded.items.len(),
+        3,
+        "equal repeated samples stay distinct"
+    );
+    assert_eq!(recorded.items[2].step, i64::MAX);
+    for point in &recorded.items[..2] {
+        assert_eq!(
+            point.model.as_ref().map(exact),
+            Some(exact(&model)),
+            "{:?}",
+            recorded.items
+        );
+        assert_eq!(point.data.as_ref().map(exact), Some(exact(&data)));
+    }
+    assert_eq!(
+        (&recorded.items[2].model, &recorded.items[2].data),
+        (&None, &None)
+    );
+    let narrowed = experiments
+        .get_metric_history(
+            &run_id,
+            "auc",
+            &MetricHistoryQuery {
+                model: Some(exact(&model).to_string()),
+                ..MetricHistoryQuery::default()
+            },
+        )
+        .await
+        .expect("the narrowed history reads");
+    assert_eq!(narrowed.items.len(), 2);
+
+    // A context the Run never associated is refused by the server, whole.
+    let stranger = wyrd_ai::cards::CardRef {
+        version: "9.9.9".parse().expect("a version"),
+        ..exact(&model)
+    };
+    run.log_metric(sample("auc", 0.5, 2).with_model(stranger).expect("valid"))
+        .expect("the queue accepts locally");
+    let unknown = run
+        .end(RunStatus::Finished)
+        .await
+        .expect_err("an unassociated context is refused");
+    assert_eq!(unknown.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
+    // After a resume, a fixed parameter keeps its first value.
+    let resumed = experiments.resume_run(&run_id).await.expect("resumes");
+    resumed
+        .log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
+        .expect("the queue accepts locally");
+    let conflict = resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect_err("another value of a fixed parameter is refused");
+    assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+
+    let resumed = experiments.resume_run(&run_id).await.expect("resumes");
+    resumed
+        .log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
+        .expect("the same value queues");
+    resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert_eq!(
+        record.summary.parameters,
+        [
+            ("largest".to_owned(), ParameterValue::Int(i64::MAX)),
+            ("rate".to_owned(), ParameterValue::Float(0.25)),
+            ("smallest".to_owned(), ParameterValue::Int(i64::MIN)),
+        ]
+        .into_iter()
+        .collect()
+    );
+    let history = history_until(&experiments, &run_id, "auc", 3).await;
+    assert_eq!(history.items.len(), 3, "refused records recorded nothing");
+    assert_eq!(history.recording, Recording::Complete);
+    assert_eq!(record.cards.len(), 2);
 }

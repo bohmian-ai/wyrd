@@ -50,6 +50,13 @@ const STARTED_SQL: &str = concat!(
     " FROM wyrd.experiment_runs WHERE start_key = $1"
 );
 
+/// Read the Runs among the given ids.
+const RUNS_SQL: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM wyrd.experiment_runs WHERE run_id = ANY($1)"
+);
+
 /// Read one Run, locking its row for the transaction.
 const LOCK_RUN_SQL: &str = concat!(
     "SELECT ",
@@ -206,6 +213,20 @@ pub async fn experiment_run(
     Ok(sqlx::query_as::<_, ExperimentRunRow>(sql)
         .bind(run_id)
         .fetch_optional(&mut **conn.transaction())
+        .await?)
+}
+
+/// Read the tenant's Runs among `run_ids`, in no particular order.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn experiment_runs(
+    conn: &mut TenantConn<'_>,
+    run_ids: &[Uuid],
+) -> Result<Vec<ExperimentRunRow>, SqlError> {
+    Ok(sqlx::query_as::<_, ExperimentRunRow>(RUNS_SQL)
+        .bind(run_ids)
+        .fetch_all(&mut **conn.transaction())
         .await?)
 }
 

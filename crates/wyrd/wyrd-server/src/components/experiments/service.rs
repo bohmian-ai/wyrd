@@ -42,7 +42,8 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{get_card_by_ref, get_card_by_uid, get_latest_card_by_range};
 use wyrd_sql::queries::experiment_runs::{
     ExperimentRunOperation, ExperimentRunRow, NewExperimentRun, accept_experiment_run_operation,
-    experiment_run, list_experiment_runs, register_experiment_run, started_experiment_run,
+    experiment_run, experiment_runs, list_experiment_runs, register_experiment_run,
+    started_experiment_run,
 };
 use wyrd_sql::row_types::cards::ParsedCardRow;
 
@@ -541,15 +542,52 @@ impl<'a> Tracking<'a> {
         }
     }
 
-    /// What is currently visible of `run`'s history.
+    /// Each registered Run among `runs` with what is visible of its history.
+    ///
+    /// The history is read first and the registration after it. An operation
+    /// commits its registration before it stages its rows, so a registration
+    /// read after the history is never older than the rows it describes:
+    /// every visible metric names a context the registration holds.
     ///
     /// # Errors
     /// Returns the errors of [`HistoryReader::open`] and
-    /// [`HistoryReader::histories`].
-    async fn history(&self, run: &Run) -> Result<RunHistory, WyrdError> {
+    /// [`HistoryReader::histories`], and registry errors.
+    async fn current(&self, runs: &[Uuid]) -> Result<Vec<(Run, RunHistory)>, WyrdError> {
         let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
-        let mut histories = reader.histories(&[run.row.run_id]).await?;
-        Ok(histories.remove(&run.row.run_id).unwrap_or_default())
+        let mut histories = reader.histories(runs).await?;
+        let mut conn = self.conn().await?;
+        let rows = experiment_runs(&mut conn, runs)
+            .await
+            .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let run = Run::decode(row)?;
+                let history = histories.remove(&run.row.run_id).unwrap_or_default();
+                Ok((run, history))
+            })
+            .collect()
+    }
+
+    /// The registered Run `run` with what is visible of its history, read
+    /// as [`Self::current`] reads them.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::current`].
+    async fn one(&self, run: &Run) -> Result<(Run, RunHistory), WyrdError> {
+        self.current(&[run.row.run_id])
+            .await?
+            .pop()
+            .ok_or_else(|| WyrdError::internal("a registered Run is never removed"))
+    }
+
+    /// The public summary of `run` as it currently reads.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::current`].
+    async fn summary(&self, run: &Run) -> Result<RunSummary, WyrdError> {
+        let (run, history) = self.one(run).await?;
+        Ok(run.summary(&history))
     }
 
     /// Start one fresh Run in the Experiment `request` selects.
@@ -591,7 +629,7 @@ impl<'a> Tracking<'a> {
                 self.stage(&run, 0, vec![(ScribeTable::ExperimentRuns, revision)])
                     .await?;
             }
-            return Ok(run.summary(&self.history(&run).await?));
+            return self.summary(&run).await;
         }
 
         let experiment = self.experiment(&request.experiment, key).await?;
@@ -689,7 +727,7 @@ impl<'a> Tracking<'a> {
         if run.status.is_terminal() {
             return Err(closed(&run));
         }
-        Ok(run.summary(&self.history(&run).await?))
+        self.summary(&run).await
     }
 
     /// Record one batch on the running Run `run_id`.
@@ -983,7 +1021,7 @@ impl<'a> Tracking<'a> {
             vec![(ScribeTable::ExperimentRuns, revision)],
         )
         .await?;
-        Ok(run.summary(&self.history(&run).await?))
+        self.summary(&run).await
     }
 
     /// Read the Run `run_id` with its associated Cards and hardware state.
@@ -1026,8 +1064,7 @@ impl<'a> Tracking<'a> {
         let mut conn = self.conn().await?;
         let run = Self::load(&mut conn, run_id, false).await?;
         conn.commit().await.map_err(registry_db_error)?;
-        let history = self.history(&run).await?;
-        Ok((run, history))
+        self.one(&run).await
     }
 
     /// The exact reference of the recorded Card `uid`.
@@ -1156,9 +1193,7 @@ impl<'a> Tracking<'a> {
 
         let uid = |card: &CardRef| named.get(&card.to_string()).map(String::as_str);
         let optional = |card: &Option<CardRef>| card.as_ref().map(uid);
-        let mut runs = Vec::new();
-        for row in rows {
-            let run = Run::decode(row)?;
+        let selected = |run: &Run| {
             let labelled = query
                 .labels
                 .iter()
@@ -1177,13 +1212,16 @@ impl<'a> Tracking<'a> {
                             .is_none_or(|commit| source.commit.as_ref() == Some(commit))
                 })
             });
-            if labelled && sourced {
-                runs.push(run);
+            labelled && sourced
+        };
+        let mut ids = Vec::new();
+        for row in rows {
+            let run = Run::decode(row)?;
+            if selected(&run) {
+                ids.push(run.row.run_id);
             }
         }
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
-        let ids: Vec<Uuid> = runs.iter().map(|run| run.row.run_id).collect();
-        let mut histories = reader.histories(&ids).await?;
+        let current = self.current(&ids).await?;
 
         // The latest value of the series a predicate or sort names.
         let latest = |history: &RunHistory, name: &str, context: [Option<Option<&str>>; 2]| {
@@ -1199,8 +1237,10 @@ impl<'a> Tracking<'a> {
                 .map(|metric| metric.value)
         };
         let mut matches: Vec<(Run, RunHistory)> = Vec::new();
-        for run in runs {
-            let history = histories.remove(&run.row.run_id).unwrap_or_default();
+        for (run, history) in current {
+            if !selected(&run) {
+                continue;
+            }
             let parameters = query
                 .parameters
                 .iter()
@@ -1359,6 +1399,8 @@ impl<'a> Tracking<'a> {
                 size + 1,
             )
             .await?;
+        // Name the points' contexts from a registration no older than them.
+        let (run, history) = self.one(&run).await?;
         let more = points.len() > size;
         points.truncate(size);
         let next_cursor = match points.last() {

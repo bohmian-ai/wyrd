@@ -145,7 +145,7 @@ function reduced(marker: string, body: string): string {
   return JSON.stringify({
     outcome: "failed",
     reason: "one note is over the limit",
-    citations: printed.references.map((reference) => ({ reference })),
+    citations: printed.references.map((reference) => ({ reference, quote: null })),
     data: { hits: printed.hits },
   });
 }
@@ -200,7 +200,14 @@ function upstream(request: ReceivedRequest): Reply {
       : body.includes("HUGE-DATA")
         ? { score: 0.9, category: "x".repeat(70_000) }
         : SCORED;
-    return judgeReply(JSON.stringify({ outcome: "passed", reason: "scored", citations: ANSWER_TEXT.map((cited) => ({ ...cited, quote: null })), data }));
+    return judgeReply(
+      JSON.stringify({
+        outcome: "passed",
+        reason: "scored",
+        citations: ANSWER_TEXT.map((cited) => ({ ...cited, quote: null })),
+        data,
+      }),
+    );
   }
   if (body.includes("Judge whether")) {
     // The built-in verdict format requires every citation to carry `quote`.

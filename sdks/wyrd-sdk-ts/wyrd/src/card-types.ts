@@ -981,6 +981,14 @@ export interface Citation {
    */
   readonly locator?: Locator | null;
   /**
+   * The highlighted passage: text copied exactly from the cited
+   * location, or from the whole source when there is no locator. The
+   * host accepts it only when it occurs there exactly once and is at
+   * most [`Citation::MAX_QUOTE_CHARS`] long; absent, or `null` in a
+   * model answer, highlights nothing.
+   */
+  readonly quote?: string | null;
+  /**
    * The original input slot.
    */
   readonly slot: SlotName;

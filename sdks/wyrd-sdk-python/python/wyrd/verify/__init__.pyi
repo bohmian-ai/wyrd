@@ -147,10 +147,16 @@ Locator: TypeAlias = PageLocator | SlideLocator | LinesLocator | JsonPointerLoca
 """A one-key location in an original input slot, such as ``{"page": 7}``."""
 
 class Citation(TypedDict):
-    """An original-evidence location supporting a judgment; a citation with no ``locator`` names the whole slot."""
+    """An original-evidence location supporting a judgment; a citation with no ``locator`` names the whole slot.
+
+    ``quote`` is the highlighted passage: text copied exactly from the cited
+    location, or from the whole slot when there is no ``locator``, that occurs
+    there exactly once. It is absent when the check highlighted nothing.
+    """
 
     slot: str
     locator: NotRequired[Locator | None]
+    quote: NotRequired[str | None]
 
 class RejectedCitation(TypedDict):
     """A citation the check answered that names no location of its evidence, and why."""

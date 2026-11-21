@@ -75,7 +75,7 @@ REPORT_SUPPORTED = (
 
 AUDIT_PURPOSE = (
     '{"outcome":"passed","reason":"the release serves the appointed auditor",'
-    '"citations":[{"slot":"release","locator":{"json_pointer":"/purpose"}}],'
+    '"citations":[{"slot":"release","locator":{"json_pointer":"/purpose"},"quote":null}],'
     '"data":{"audit_related":true}}'
 )
 """The modular finance Service's purpose judge's Verdict, with its typed custom data."""
@@ -458,9 +458,11 @@ def judge_turn(messages: list[dict]) -> dict:
     are made one per turn as in ``probe_turn``. Once each has returned, the
     judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, or
     ``{"result", "item"}`` naming the reference of that tool result's match or
-    unit, so it cites only what a tool actually returned.
+    unit, so it cites only what a tool actually returned. A citation
+    correction arrives as a later user message; the judge answers it with the
+    same verdict.
     """
-    [prompt] = [each["content"] for each in messages if each.get("role") == "user"]
+    prompt = next(each["content"] for each in messages if each.get("role") == "user")
     judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
     returned = [json.loads(each["content"]) for each in messages if each.get("role") == "tool"]
     if len(returned) < len(judge["calls"]):
@@ -802,6 +804,9 @@ def completion(body: dict) -> tuple[int, dict]:
         message = {"role": "assistant", "content": citing_verdict(text)}
     else:
         content = AGREES
+        if "Judge whether" in text:
+            # The built-in verdict format requires every citation to carry ``quote``.
+            content = AGREES.replace("}]}", ',"quote":null}]}')
         if "Rules:" in text:
             content = FOLLOWS
             for marker, verdict in (

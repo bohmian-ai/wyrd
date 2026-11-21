@@ -644,7 +644,7 @@ def test_invalid_optional_citation_keeps_the_judgment() -> None:
 
 
 @pytest.mark.usefixtures("policy_desk_bundle")
-def test_required_citation_needs_one_accepted_reference() -> None:
+def test_required_citation_needs_every_reference_accepted() -> None:
     refused = cited("ready", citations_required=True)
     assert (refused["outcome"], refused.get("citations", [])) == ("inconclusive", []), refused
     assert "no accepted citation" in refused["reason"], refused
@@ -657,8 +657,12 @@ def test_required_citation_needs_one_accepted_reference() -> None:
     precise = cited("precise", citations_required=True)
     assert (precise["outcome"], precise["citations"]) == ("passed", [LINE_ONE]), precise
     mixed = cited("mixed", citations_required=True)
-    assert (mixed["outcome"], mixed["citations"]) == ("passed", [LINE_ONE]), mixed
+    assert (mixed["outcome"], mixed.get("citations", [])) == ("inconclusive", []), mixed
+    assert "invalid citation" in mixed["reason"], "one rejected citation refuses the pass"
     assert [each["citation"] for each in mixed["rejected_citations"]] == [LINE_TWO]
+    kept = cited("mixed")
+    assert (kept["outcome"], kept["citations"]) == ("passed", [LINE_ONE]), kept
+    assert [each["citation"] for each in kept["rejected_citations"]] == [LINE_TWO]
     for answer in ("failing", "unsure"):
         judged = cited(answer, citations_required=True)
         assert judged["outcome"] == "inconclusive", judged
@@ -680,13 +684,16 @@ def test_citing_judge_is_asked_for_optional_whole_or_precise_references(
         for each in receiver.to("/v1/chat/completions")[asked:]
         if "CITING JUDGE" in json.dumps(each.body)
     ]
-    assert len(schemas) == 2
-    assert schemas[0] == schemas[1], "requiredness is the engine's, not the model's"
+    assert len(schemas) > 2, "an uncorrected citation is sent back within the turn budget"
+    assert all(each == schemas[0] for each in schemas), (
+        "requiredness is the engine's, not the model's"
+    )
     [schema] = schemas[:1]
     citations = schema["properties"]["citations"]
     assert "minItems" not in citations, citations
     citation = schema["$defs"]["Citation"]
-    assert citation["required"] == ["slot", "locator"], citation
+    assert citation["required"] == ["slot", "locator", "quote"], citation
+    assert "null" in citation["properties"]["quote"]["type"], citation
     assert schema["$defs"]["SlotName"]["enum"] == ["answer"], "the slots stay narrowed"
     locator = citation["properties"]["locator"]
     assert {"type": "null"} in locator["anyOf"], locator
@@ -1935,18 +1942,21 @@ def test_a_judge_cites_the_evidence_its_tools_returned(
     assert supported["outcome"] == "passed", supported
     assert supported["citations"] == [line(policy, 2)]
     assert "rejected_citations" not in supported
-    # The judge is asked to choose a reference, never to write a slot or locator.
+    # The judge chooses a reference for what its tools returned, or cites a
+    # source bound into its own prompt directly; it never writes a workspace locator.
     schema = next(
         each.body["response_format"]["json_schema"]["schema"]
         for each in receiver.to("/v1/chat/completions")[asked:]
         if "FS JUDGE" in json.dumps(each.body)
     )
-    assert schema["$defs"]["Citation"] == {
+    by_reference, direct = schema["$defs"]["Citation"]["anyOf"]
+    assert by_reference == {
         "type": "object",
-        "properties": {"reference": {"type": "string"}},
-        "required": ["reference"],
+        "properties": {"reference": {"type": "string"}, "quote": {"type": ["string", "null"]}},
+        "required": ["reference", "quote"],
         "additionalProperties": False,
     }, schema
+    assert direct["required"] == ["slot", "locator", "quote"], schema
 
 
 def test_a_judge_cites_only_references_its_own_attempt_returned(

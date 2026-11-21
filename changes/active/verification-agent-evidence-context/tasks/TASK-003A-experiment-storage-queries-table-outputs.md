@@ -136,6 +136,34 @@ invariants need regression proof, not a claim of new RED evidence.
      `QueryInvalidSql { "Schema error: No field named experiment_name ... Valid fields are
      bifrost.experiments.runs.experiment_card_uid, ..." }`: the old runs table has no readable
      Experiment descriptors.
+   - GREEN (2026-11-21): S1 passes (1 passed). The journey asserts the current runs revision
+     (Experiment/source descriptors, expected totals 6/2/2/2), typed parameter slots including
+     `i64::MAX` and JSON null (`to_json(value_json) = "null"`), metrics joined to
+     `current_runs` on `experiment_card_uid` + `run_id` with no context/producer/unit
+     columns, associations with readable `card_name`/`card_version`, two hardware rows with
+     producer/scope/resource/unit/interval, and hardware absent from `summary.metrics` and
+     `get_metric_history("cpu.utilization")`. Hardware enters through
+     `RecordRunRequest.hardware_measurements` (the TASK-004 sampler is its producer).
+   - Regression (same wrapper, `-E 'test(/^experiment_tracking::/)'`): 10 passed.
+     `refused_records_leave_history_unchanged` proves invalid records never queue/insert and
+     parameter immutability across resume; `trials_are_compared_by_latest_metric_and_exact_identity`
+     (renamed from the context variant) proves comparisons on the Run/name series.
+   - Owner tests: `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/tables::/)'`
+     (57 passed, incl. `tables::experiments::tests::tracking_tables_match_the_approved_schema`
+     and `tracking_tables_declare_the_approved_layouts`);
+     `cargo nextest run --locked -p wyrd-spec --lib -E 'test(/experiment::tests/)'` (4 passed;
+     `a_decoded_batch_cannot_bypass_validation` refuses metric `model`/`data` fields,
+     `typed_records_validate_values_steps_and_hardware` covers hardware validation);
+     `cargo nextest run --locked -p wyrd-server --lib -E 'test(/experiments|scribe_outbox/)'`
+     (39 passed); `cargo nextest run --locked -p wyrd-client --lib -E 'test(/experiments/)'` (7 passed).
+   - Removed with the metric context (spec rev 8): `Metric.with_model/with_data`, `ResumedRun`
+     (resume now answers `RunSummary`), the CLI `metrics --model/--data` flags, and the client
+     unit tests that only exercised context admission. Reads name Cards from recorded
+     descriptors, so get/search/history/artifacts no longer query the registry.
+   - Migration `20261121000000_experiment_hardware_rows.sql` adds `hardware_rows` and drops the
+     uncalled `experiment_runs_by_experiment` index (grep: no callers); applied by
+     `db:migrate:all:inner` (`pg_migration::pg_tests::migrations_apply_and_are_idempotent` passed).
+   - Status: behavioral PASS; TDD PASS (RED recorded before production code).
 2. **Use all six relational journeys** (REQ-007, REQ-009).
    Record several Runs across Experiments with differing parameters, labels,
    parentage, Card associations and source, including missing metrics. Use real

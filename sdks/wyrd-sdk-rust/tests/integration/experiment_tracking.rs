@@ -4,15 +4,16 @@
 
 use std::time::Duration;
 
+use wyrd_ai::Bifrost;
+use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards};
 use wyrd_ai::experiments::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
-    ExperimentSource, Experiments, Metric, MetricHistoryQuery, MetricPoint, MetricPredicate, Page,
-    Parameter, ParameterValue, RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery,
-    RunRecord, RunSort, RunStatus, SortDirection, SourceFilter, StartRun,
+    ExperimentSource, Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryQuery,
+    MetricPoint, MetricPredicate, Page, Parameter, ParameterValue, RecordRunRequest, Recording,
+    RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus, SortDirection, SourceFilter,
+    StartRun,
 };
-use wyrd_ai::Bifrost;
-use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::github::GithubAppMock;
@@ -659,11 +660,10 @@ async fn stopped_trial_resumes_and_ends_once() {
     }
 }
 
-/// Typed records at the edges of their ranges and with exact Model and Data
-/// context are recorded as logged; malformed records, a context the Run has
-/// not associated and an invalid description never queue; another value of
-/// a fixed parameter is refused without changing what was recorded; and a
-/// resumed handle keeps the contexts the Run already recorded.
+/// Typed records at the edges of their ranges are recorded as logged;
+/// malformed records and an invalid description never queue; another value
+/// of a fixed parameter is refused without changing what was recorded; and a
+/// resumed handle keeps the values the Run already fixed.
 ///
 /// # Panics
 /// Panics when a record is accepted or refused other than as specified.
@@ -688,12 +688,6 @@ async fn refused_records_leave_history_unchanged() {
             .and_then(|metric| metric.with_step(-1))
             .err(),
         Parameter::new("", 1_i64).err(),
-        Metric::new("auc", 1.0)
-            .and_then(|metric| metric.with_model(exact(&data)))
-            .err(),
-        Metric::new("auc", 1.0)
-            .and_then(|metric| metric.with_data(exact(&model)))
-            .err(),
     ] {
         let refused = refused.expect("the malformed record is refused");
         assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
@@ -721,14 +715,12 @@ async fn refused_records_leave_history_unchanged() {
         })
         .expect("the association queues");
     }
-    let scored = |value: f64, step: i64| {
-        sample("auc", value, step)
-            .with_model(exact(&model))
-            .and_then(|metric| metric.with_data(exact(&data)))
-            .expect("valid")
-    };
-    run.log_metrics(&[scored(0.7, 1), scored(0.7, 1), sample("auc", 0.1, i64::MAX)])
-        .expect("the samples queue");
+    run.log_metrics(&[
+        sample("auc", 0.7, 1),
+        sample("auc", 0.7, 1),
+        sample("auc", 0.1, i64::MAX),
+    ])
+    .expect("the samples queue");
     let recorded = history_until(&experiments, &run_id, "auc", 3).await;
     assert_eq!(
         recorded.items.len(),
@@ -736,51 +728,8 @@ async fn refused_records_leave_history_unchanged() {
         "equal repeated samples stay distinct"
     );
     assert_eq!(recorded.items[2].step, i64::MAX);
-    for point in &recorded.items[..2] {
-        assert_eq!(
-            point.model.as_ref().map(exact),
-            Some(exact(&model)),
-            "{:?}",
-            recorded.items
-        );
-        assert_eq!(point.data.as_ref().map(exact), Some(exact(&data)));
-    }
-    assert_eq!(
-        (&recorded.items[2].model, &recorded.items[2].data),
-        (&None, &None)
-    );
-    let narrowed = experiments
-        .get_metric_history(
-            &run_id,
-            "auc",
-            &MetricHistoryQuery {
-                model: Some(exact(&model).to_string()),
-                ..MetricHistoryQuery::default()
-            },
-        )
-        .await
-        .expect("the narrowed history reads");
-    assert_eq!(narrowed.items.len(), 2);
 
-    // A context the Run never associated and an empty description are
-    // refused when they are logged; nothing of them is queued.
-    let stranger = wyrd_ai::cards::CardRef {
-        version: "9.9.9".parse().expect("a version"),
-        ..exact(&model)
-    };
-    // The associated Model's reference carrying the UID of another Card.
-    let mistaken = wyrd_ai::cards::CardRef {
-        uid: data.uid.clone(),
-        ..model.clone()
-    };
-    let unassociated = run
-        .log_metric(
-            sample("auc", 0.5, 2)
-                .with_model(stranger.clone())
-                .expect("valid"),
-        )
-        .expect_err("the context is refused when logged");
-    assert_eq!(unassociated.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    // An empty description is refused when it is set; nothing is queued.
     let empty = run
         .set_description(Some(String::new()))
         .expect_err("an empty description is refused when set");
@@ -796,32 +745,14 @@ async fn refused_records_leave_history_unchanged() {
         .expect_err("another value of a fixed parameter is refused");
     assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
 
-    // A resumed handle keeps the fixed value and the associations the Run
-    // already recorded: their contexts are usable at once, and one it never
-    // recorded is still refused.
+    // A resumed handle keeps the fixed value the Run already recorded.
     let resumed = experiments.resume_run(&run_id).await.expect("resumes");
     resumed
         .log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
         .expect("the same value queues");
     resumed
-        .log_metric(scored(0.8, 2))
-        .expect("an association recorded before the resume is a context");
-    for refused in [stranger, mistaken.clone()] {
-        let refused = resumed
-            .log_metric(sample("auc", 0.5, 3).with_model(refused).expect("valid"))
-            .expect_err("a Card the Run never recorded is refused when logged");
-        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
-    }
-    // A request sent without a handle is held to the same rule by the server.
-    let mut direct: RecordRunRequest =
-        serde_json::from_value(serde_json::json!({ "idempotency_key": run_id }))
-            .expect("a Run id is a retry identity");
-    direct.metrics = vec![sample("auc", 0.5, 3).with_model(mistaken).expect("valid")];
-    let direct = experiments
-        .record(&run_id, &direct)
-        .await
-        .expect_err("the server refuses the UID of another Card");
-    assert_eq!(direct.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        .log_metric(sample("auc", 0.8, 2))
+        .expect("a sample queues after the resume");
     resumed
         .end(RunStatus::Finished)
         .await
@@ -903,8 +834,6 @@ async fn runs_are_found_by_what_they_recorded() {
     for (value, step) in [(0.8, 1), (0.7, 2)] {
         let scored = Metric::new("auc", value)
             .and_then(|metric| metric.with_step(step))
-            .and_then(|metric| metric.with_model(exact(&model)))
-            .and_then(|metric| metric.with_data(exact(&data)))
             .expect("valid");
         shallow.log_metric(scored).expect("the metric queues");
     }
@@ -962,17 +891,13 @@ async fn runs_are_found_by_what_they_recorded() {
         experiment: Some(ExperimentSelector::Exact(experiment.clone())),
         ..RunQuery::default()
     };
-    let auc = |op: Comparison, value: f64, model: Option<&CardRef>| MetricPredicate {
+    let auc = |op: Comparison, value: f64| MetricPredicate {
         name: "auc".to_owned(),
         op,
         value,
-        model: model.map(exact),
-        data: None,
     };
     let best = |direction: SortDirection| RunSort::Metric {
         name: "auc".to_owned(),
-        model: None,
-        data: None,
         direction,
     };
 
@@ -1002,19 +927,15 @@ async fn runs_are_found_by_what_they_recorded() {
         ..all()
     };
     assert_eq!(
-        found(&experiments, scored(auc(Comparison::Gt, 0.75, None))).await,
+        found(&experiments, scored(auc(Comparison::Gt, 0.75))).await,
         ["deep"]
     );
     assert_eq!(
-        found(
-            &experiments,
-            scored(auc(Comparison::Lt, 0.75, Some(&model)))
-        )
-        .await,
+        found(&experiments, scored(auc(Comparison::Lt, 0.75))).await,
         ["shallow"]
     );
     assert_eq!(
-        found(&experiments, scored(auc(Comparison::Ne, 5.0, None))).await,
+        found(&experiments, scored(auc(Comparison::Ne, 5.0))).await,
         ["deep", "shallow"]
     );
 
@@ -1157,8 +1078,8 @@ async fn runs_are_found_by_what_they_recorded() {
     idle.end(RunStatus::Killed).await.expect("the Run ends");
 }
 
-/// A scientist compares trials by what they recorded: a metric filter
-/// without a context reads every context a trial scored in, parameters
+/// A scientist compares trials by what they recorded: a metric filter reads
+/// the latest value of each trial's series of that name, parameters
 /// keep their type, the latest labels replace the first, a child is found
 /// by its parent, and a reference whose UID names another Card selects
 /// nothing. A running trial is found before it ends but never as complete,
@@ -1170,7 +1091,7 @@ async fn runs_are_found_by_what_they_recorded() {
 /// a value reads back changed, or publication changes an answer.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn trials_are_compared_by_every_context_and_exact_identity() {
+async fn trials_are_compared_by_latest_metric_and_exact_identity() {
     let deployment = Deployment::start().await;
     let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
@@ -1180,11 +1101,6 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
     let exact = |card: &CardRef| CardRef {
         uid: None,
         ..card.clone()
-    };
-    let scored = |value: f64, step: i64, model: &CardRef| {
-        sample("auc", value, step)
-            .with_model(exact(model))
-            .expect("valid")
     };
     let parameters = [
         ("max_depth", ParameterValue::Int(4)),
@@ -1197,8 +1113,7 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         ),
     ];
 
-    // The wide trial scores two Models: the ranker falls to 0.6, the
-    // reranker reaches 0.95.
+    // The wide trial's auc rises from 0.7 to 0.95.
     let start = StartRun::builder("ranking")
         .run_name("wide")
         .label("team", "search")
@@ -1225,15 +1140,14 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
             .expect("the parameter queues");
     }
     wide.log_metrics(&[
-        scored(0.7, 1, &ranker),
-        scored(0.6, 2, &ranker),
-        scored(0.95, 1, &reranker),
+        sample("auc", 0.7, 1),
+        sample("auc", 0.95, 2),
         sample("loss", 0.3, 1),
     ])
     .expect("the metrics queue");
     wide.set_label("team", "ads").expect("the label queues");
 
-    // Its child scores without a context; the active trial has one sample
+    // Its child scores once; the active trial has one sample
     // and is still running.
     let start = StartRun::builder("ranking")
         .run_name("child")
@@ -1282,71 +1196,34 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         }),
         ..RunQuery::default()
     };
-    let auc = |op: Comparison, value: f64, model: Option<CardRef>| MetricPredicate {
+    let auc = |op: Comparison, value: f64| MetricPredicate {
         name: "auc".to_owned(),
         op,
         value,
-        model,
-        data: None,
     };
     let none = Vec::<String>::new();
     // The questions asked before and again after publication.
     let answers = async || {
         let mut answers = Vec::new();
 
-        // Without a context, any context a trial scored in may satisfy a
-        // comparison; with one, only that context does. Every comparison
-        // must hold, each by a context of its own.
+        // Each comparison reads a trial's latest value of the series, and
+        // every comparison must hold of it.
         for (predicates, expected) in [
-            (vec![auc(Comparison::Gt, 0.9, None)], vec!["wide"]),
+            (vec![auc(Comparison::Gt, 0.9)], vec!["wide"]),
+            (vec![auc(Comparison::Lt, 0.65)], vec!["child", "active"]),
             (
-                vec![auc(Comparison::Lt, 0.65, None)],
-                vec!["wide", "child", "active"],
-            ),
-            (
-                vec![
-                    auc(Comparison::Gt, 0.9, None),
-                    auc(Comparison::Lt, 0.65, None),
-                ],
-                vec!["wide"],
-            ),
-            (vec![auc(Comparison::Gt, 0.9, Some(exact(&ranker)))], vec![]),
-            (
-                vec![auc(Comparison::Gt, 0.9, Some(exact(&reranker)))],
-                vec!["wide"],
-            ),
-            (
-                vec![auc(Comparison::Eq, 0.95, Some(exact(&reranker)))],
-                vec!["wide"],
-            ),
-            (
-                vec![auc(Comparison::Eq, 0.9, Some(exact(&reranker)))],
+                vec![auc(Comparison::Gt, 0.9), auc(Comparison::Lt, 0.65)],
                 vec![],
             ),
             (
-                vec![auc(Comparison::Ne, 0.9, Some(exact(&reranker)))],
+                vec![auc(Comparison::Gt, 0.7), auc(Comparison::Le, 0.95)],
                 vec!["wide"],
             ),
-            (
-                vec![auc(Comparison::Ne, 0.95, Some(exact(&reranker)))],
-                vec![],
-            ),
-            (
-                vec![auc(Comparison::Le, 0.95, Some(exact(&reranker)))],
-                vec!["wide"],
-            ),
-            (
-                vec![auc(Comparison::Lt, 0.95, Some(exact(&reranker)))],
-                vec![],
-            ),
-            (
-                vec![auc(Comparison::Ge, 0.95, Some(exact(&reranker)))],
-                vec!["wide"],
-            ),
-            (
-                vec![auc(Comparison::Gt, 0.95, Some(exact(&reranker)))],
-                vec![],
-            ),
+            (vec![auc(Comparison::Eq, 0.95)], vec!["wide"]),
+            (vec![auc(Comparison::Eq, 0.9)], vec![]),
+            (vec![auc(Comparison::Ne, 0.95)], vec!["child", "active"]),
+            (vec![auc(Comparison::Lt, 0.2)], vec![]),
+            (vec![auc(Comparison::Ge, 0.4)], vec!["wide", "active"]),
         ] {
             let query = RunQuery {
                 metrics: predicates.clone(),
@@ -1362,8 +1239,6 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
                 name: "loss".to_owned(),
                 op: Comparison::Ne,
                 value: 5.0,
-                model: None,
-                data: None,
             }],
             ..all()
         };
@@ -1451,8 +1326,6 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         let best = |direction: SortDirection| RunQuery {
             sort: Some(RunSort::Metric {
                 name: "auc".to_owned(),
-                model: None,
-                data: None,
                 direction,
             }),
             ..all()
@@ -1461,19 +1334,6 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         let descending = found(&experiments, best(SortDirection::Desc)).await;
         assert_eq!(ascending, ["child", "active", "wide"]);
         assert_eq!(descending, ["wide", "active", "child"]);
-        let by_ranker = |direction: SortDirection| RunQuery {
-            sort: Some(RunSort::Metric {
-                name: "auc".to_owned(),
-                model: Some(exact(&ranker)),
-                data: None,
-                direction,
-            }),
-            ..all()
-        };
-        for direction in [SortDirection::Asc, SortDirection::Desc] {
-            let ranked = found(&experiments, by_ranker(direction)).await;
-            assert_eq!(ranked.first().map(String::as_str), Some("wide"));
-        }
 
         // The running trial is found, and never as complete.
         let page = experiments
@@ -1517,7 +1377,7 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
     assert_eq!(answers().await, live);
 
     // A reference whose UID names another Card is no reference to either:
-    // it selects nothing, as a filter and as a metric context.
+    // it selects nothing.
     let contradictory = CardRef {
         uid: ranker.uid.clone(),
         ..reranker.clone()
@@ -1530,23 +1390,11 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         }],
         ..all()
     };
-    let by_context = |card: CardRef| RunQuery {
-        metrics: vec![auc(Comparison::Gt, 0.0, Some(card))],
-        ..all()
-    };
     assert_eq!(
         found(&experiments, by_card(reranker.clone())).await,
         ["wide"]
     );
-    assert_eq!(
-        found(&experiments, by_context(reranker.clone())).await,
-        ["wide"]
-    );
-    assert_eq!(
-        found(&experiments, by_card(contradictory.clone())).await,
-        none
-    );
-    assert_eq!(found(&experiments, by_context(contradictory)).await, none);
+    assert_eq!(found(&experiments, by_card(contradictory)).await, none);
 
     active.end(RunStatus::Killed).await.expect("the Run ends");
 }
@@ -1673,8 +1521,6 @@ async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
     };
     let best = RunSort::Metric {
         name: "auc".to_owned(),
-        model: None,
-        data: None,
         direction: SortDirection::Desc,
     };
 
@@ -1688,8 +1534,6 @@ async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
                 name: "auc".to_owned(),
                 op: Comparison::Gt,
                 value: 0.0,
-                model: None,
-                data: None,
             }],
             ..all.clone()
         },
@@ -1796,8 +1640,6 @@ async fn a_named_search_continues_the_version_it_began_with() {
         experiment: Some(ExperimentSelector::Name(original.name.clone())),
         sort: Some(RunSort::Metric {
             name: "auc".to_owned(),
-            model: None,
-            data: None,
             direction: SortDirection::Desc,
         }),
         limit: Some(1),
@@ -1852,6 +1694,84 @@ async fn a_named_search_continues_the_version_it_began_with() {
         [&fresh.run_id]
     );
     assert_eq!(selected.next_cursor, None);
+}
+
+/// The current revision of a Run as `bifrost.experiments.runs` holds it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct RecordedRevision {
+    /// The `experiment_card_uid` column.
+    experiment_card_uid: String,
+    /// The `experiment_name` column.
+    experiment_name: String,
+    /// The `experiment_version` column.
+    experiment_version: String,
+    /// The `status` column.
+    status: String,
+    /// The `source_repository_uid` column.
+    source_repository_uid: Option<String>,
+    /// The `source_repository_name` column.
+    source_repository_name: Option<String>,
+    /// The `source_repository_version` column.
+    source_repository_version: Option<String>,
+    /// The `expected_parameter_count` column.
+    expected_parameter_count: Option<i64>,
+    /// The `expected_metric_rows` column.
+    expected_metric_rows: Option<i64>,
+    /// The `expected_hardware_rows` column.
+    expected_hardware_rows: Option<i64>,
+    /// The `expected_association_rows` column.
+    expected_association_rows: Option<i64>,
+}
+
+/// One metric observation joined to its current Run revision.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Joined {
+    /// The `experiment_name` column.
+    experiment_name: String,
+    /// The `name` column.
+    name: String,
+    /// The `value` column.
+    value: f64,
+    /// The `step` column.
+    step: i64,
+}
+
+/// One association as `bifrost.experiments.associations` holds it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Associated {
+    /// The `card_uid` column.
+    card_uid: String,
+    /// The `card_kind` column.
+    card_kind: String,
+    /// The `card_name` column.
+    card_name: String,
+    /// The `card_version` column.
+    card_version: String,
+    /// The `role` column.
+    role: String,
+    /// The `context` column.
+    context: Option<String>,
+}
+
+/// One hardware measurement as `bifrost.experiments.hardware` holds it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Sampled {
+    /// The `experiment_card_uid` column.
+    experiment_card_uid: String,
+    /// The `producer_id` column.
+    producer_id: String,
+    /// The `name` column.
+    name: String,
+    /// The `value` column.
+    value: f64,
+    /// The `unit` column.
+    unit: String,
+    /// The `scope` column.
+    scope: String,
+    /// The `resource_key` column.
+    resource_key: Option<String>,
+    /// The `sample_interval_ms` column.
+    sample_interval_ms: Option<i64>,
 }
 
 /// One recorded fact of the revised tracking tables, read back through the
@@ -1942,31 +1862,63 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
             .expect("valid"),
     ])
     .expect("the metrics queue");
+    // Hardware samples are their own facts, never metric observations.
+    let sampled_at = chrono::Utc::now();
+    let measurement = |name: &str, value: f64, unit: &str, scope, resource_key: Option<&str>| {
+        HardwareMeasurement {
+            producer_id: "host-sampler".to_owned(),
+            name: name.to_owned(),
+            value,
+            observed_at: sampled_at,
+            unit: unit.to_owned(),
+            scope,
+            resource_key: resource_key.map(str::to_owned),
+            sample_interval_ms: Some(1_000),
+        }
+    };
+    let mut sampled: RecordRunRequest =
+        serde_json::from_value(serde_json::json!({ "idempotency_key": run_id }))
+            .expect("a retry identity");
+    sampled.hardware_measurements = vec![
+        measurement("cpu.utilization", 0.5, "ratio", HardwareScope::Host, None),
+        measurement(
+            "cpu.utilization",
+            0.75,
+            "ratio",
+            HardwareScope::Core,
+            Some("core-0"),
+        ),
+    ];
+    experiments
+        .record(&run_id, &sampled)
+        .await
+        .expect("the hardware samples are accepted");
     run.end(RunStatus::Finished).await.expect("the Run ends");
-    read_until(&experiments, &run_id, |record| {
+    let record = read_until(&experiments, &run_id, |record| {
         record.summary.recording == Recording::Complete
     })
     .await;
+    assert_eq!(
+        record
+            .summary
+            .metrics
+            .iter()
+            .map(|point| point.name.as_str())
+            .collect::<Vec<_>>(),
+        ["val_auc"],
+        "hardware is not a metric series"
+    );
+    let cpu = experiments
+        .get_metric_history(&run_id, "cpu.utilization", &MetricHistoryQuery::default())
+        .await
+        .expect("the metric history reads");
+    assert!(cpu.items.is_empty(), "{:?}", cpu.items);
 
     let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
         .await
         .expect("Bifrost connects");
     let id = [QueryParam::String(run_id.to_string())];
 
-    #[derive(Debug, PartialEq, serde::Deserialize)]
-    struct RecordedRevision {
-        experiment_card_uid: String,
-        experiment_name: String,
-        experiment_version: String,
-        status: String,
-        source_repository_uid: Option<String>,
-        source_repository_name: Option<String>,
-        source_repository_version: Option<String>,
-        expected_parameter_count: Option<i64>,
-        expected_metric_rows: Option<i64>,
-        expected_hardware_rows: Option<i64>,
-        expected_association_rows: Option<i64>,
-    }
     let revisions: Vec<RecordedRevision> = bifrost
         .sql_as(
             "SELECT experiment_card_uid, experiment_name, experiment_version, status, \
@@ -1978,7 +1930,11 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         )
         .await
         .expect("the Run revisions read");
-    let uid = experiment.uid.as_ref().expect("an exact Experiment").to_string();
+    let uid = experiment
+        .uid
+        .as_ref()
+        .expect("an exact Experiment")
+        .to_string();
     assert_eq!(
         revisions,
         [RecordedRevision {
@@ -1991,7 +1947,7 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
             source_repository_version: Some(repository.version.to_string()),
             expected_parameter_count: Some(6),
             expected_metric_rows: Some(2),
-            expected_hardware_rows: Some(0),
+            expected_hardware_rows: Some(2),
             expected_association_rows: Some(2),
         }]
     );
@@ -2044,13 +2000,6 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         ]
     );
 
-    #[derive(Debug, PartialEq, serde::Deserialize)]
-    struct Joined {
-        experiment_name: String,
-        name: String,
-        value: f64,
-        step: i64,
-    }
     let joined: Vec<Joined> = bifrost
         .sql_as(
             "WITH current_runs AS (\
@@ -2084,7 +2033,10 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         ]
     );
     let metric_columns = bifrost
-        .sql("SELECT * FROM bifrost.experiments.metrics WHERE run_id = $1", &id)
+        .sql(
+            "SELECT * FROM bifrost.experiments.metrics WHERE run_id = $1",
+            &id,
+        )
         .await
         .expect("the metrics read")
         .schema()
@@ -2093,18 +2045,12 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         .map(|field| field.name().clone())
         .collect::<Vec<_>>();
     for removed in ["model_card_uid", "data_card_uid", "producer_id", "unit"] {
-        assert!(!metric_columns.iter().any(|column| column == removed), "{removed}");
+        assert!(
+            !metric_columns.iter().any(|column| column == removed),
+            "{removed}"
+        );
     }
 
-    #[derive(Debug, PartialEq, serde::Deserialize)]
-    struct Associated {
-        card_uid: String,
-        card_kind: String,
-        card_name: String,
-        card_version: String,
-        role: String,
-        context: Option<String>,
-    }
     let associated: Vec<Associated> = bifrost
         .sql_as(
             "SELECT card_uid, card_kind, card_name, card_version, role, context \
@@ -2128,20 +2074,31 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
             exact(&model, "output", "candidate"),
         ]
     );
-    let hardware: Vec<RecordedCount> = bifrost
+    let hardware: Vec<Sampled> = bifrost
         .sql_as(
-            "SELECT count(*) AS n FROM bifrost.experiments.hardware WHERE run_id = $1",
+            "SELECT experiment_card_uid, producer_id, name, value, unit, scope, resource_key, \
+                    sample_interval_ms \
+               FROM bifrost.experiments.hardware WHERE run_id = $1 ORDER BY scope DESC",
             &id,
         )
         .await
         .expect("the hardware table reads");
-    assert_eq!(hardware, [RecordedCount { n: 0 }]);
+    let sample = |value: f64, scope: &str, resource_key: Option<&str>| Sampled {
+        experiment_card_uid: uid.clone(),
+        producer_id: "host-sampler".to_owned(),
+        name: "cpu.utilization".to_owned(),
+        value,
+        unit: "ratio".to_owned(),
+        scope: scope.to_owned(),
+        resource_key: resource_key.map(str::to_owned),
+        sample_interval_ms: Some(1_000),
+    };
+    assert_eq!(
+        hardware,
+        [
+            sample(0.5, "host", None),
+            sample(0.75, "core", Some("core-0"))
+        ]
+    );
     deployment.shutdown().await;
-}
-
-/// One `count(*)` answer.
-#[derive(Debug, PartialEq, serde::Deserialize)]
-struct RecordedCount {
-    /// The counted rows.
-    n: i64,
 }

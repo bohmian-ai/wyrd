@@ -86,7 +86,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
 use vala_bifrost_redux::tables::experiments::{
-    AssociationsTable, MetricsTable, ParametersTable, RunsTable,
+    AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable,
 };
 use vala_bifrost_redux::tables::gateway::CallsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
@@ -731,13 +731,15 @@ pub enum ScribeTable {
     ExperimentParameters,
     /// `bifrost.experiments.metrics`, one row per metric observation.
     ExperimentMetrics,
+    /// `bifrost.experiments.hardware`, one row per hardware measurement.
+    ExperimentHardware,
     /// `bifrost.experiments.associations`, one row per associated Card.
     ExperimentAssociations,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::AuditLog,
         Self::Calls,
         Self::Spans,
@@ -751,6 +753,7 @@ impl ScribeTable {
         Self::ExperimentRuns,
         Self::ExperimentParameters,
         Self::ExperimentMetrics,
+        Self::ExperimentHardware,
         Self::ExperimentAssociations,
     ];
 
@@ -771,6 +774,7 @@ impl ScribeTable {
             Self::ExperimentRuns => "bifrost.experiments.runs",
             Self::ExperimentParameters => "bifrost.experiments.parameters",
             Self::ExperimentMetrics => "bifrost.experiments.metrics",
+            Self::ExperimentHardware => "bifrost.experiments.hardware",
             Self::ExperimentAssociations => "bifrost.experiments.associations",
         }
     }
@@ -811,6 +815,9 @@ impl ScribeTable {
             }
             Self::ExperimentMetrics => {
                 TableRef::new(BifrostNamespace::Experiments, MetricsTable::NAME)
+            }
+            Self::ExperimentHardware => {
+                TableRef::new(BifrostNamespace::Experiments, HardwareTable::NAME)
             }
             Self::ExperimentAssociations => {
                 TableRef::new(BifrostNamespace::Experiments, AssociationsTable::NAME)

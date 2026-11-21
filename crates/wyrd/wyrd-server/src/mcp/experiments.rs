@@ -15,7 +15,7 @@ use wyrd_runtime::permission::{Action, Resource};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
     EndRunRequest, MetricHistoryQuery, MetricPoint, Page, RecordRunRequest, RecordRunResponse,
-    ResumedRun, RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
+    RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
 };
 use wyrd_spec::vala::ids::RunId;
 
@@ -136,8 +136,7 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
             "Search Experiment Runs",
             "Find Runs where every given filter holds: experiment (a name or exact reference), \
              statuses, labels and parameters by equality, metrics by comparison (eq, ne, lt, \
-             le, gt, ge) of each series' latest value, optionally for an exact Model or Data \
-             context, associated cards with optional role and context, source repository and \
+             le, gt, ge) of each series' latest value, associated cards with optional role and context, source repository and \
              commit, and parent_run_id. A Run without a metric satisfies no comparison on it. \
              The latest finished Run comes first unless sort orders by started_at, ended_at \
              or a metric with a direction; missing values sort last. For the latest finished \
@@ -150,9 +149,8 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
             GET_METRIC_HISTORY,
             "Read a Run's metric history",
             "Page every recorded sample of one metric of a Run in the order it was accepted, \
-             each with its value, step, observation time and exact Model and Data context. \
-             Narrow to one context with model or data as Kind/name@version. Pass next_cursor \
-             back as cursor to continue; limit defaults to 50, at most 200. Requires \
+             each with its value, step and observation time. Pass next_cursor back as cursor \
+             to continue; limit defaults to 50, at most 200. Requires \
              cards:read.",
             true,
         ),
@@ -186,12 +184,11 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
              cards:write.",
             false,
         ),
-        tool::<RunArgs, ResumedRun>(
+        tool::<RunArgs, RunSummary>(
             RESUME,
             "Resume an unfinished Run",
             "Continue recording on a Run that has not ended, keeping its metadata, parameters \
-             and outputs. Returns the Run with contexts: the Model and Data Cards it has \
-             associated, which are the only contexts a later metric may name. Only one writer \
+             and outputs, and return it. Only one writer \
              records on a Run at a time; an ended Run is refused (409 run closed). Requires \
              cards:write.",
             false,
@@ -200,10 +197,10 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             RECORD,
             "Record on a running Run",
             "Record one batch on a running Run: metrics (each with its observation timestamp), \
-             parameters (each value typed, as {type: int, value: 8}), labels, a description \
-             change and Card associations, accepted as a whole or not at all. A parameter \
-             keeps its first value (409 parameter conflict otherwise), and a metric's model or \
-             data context must already be associated with the Run. idempotency_key is a UUID \
+             hardware_measurements, parameters (each value typed, as {type: int, value: 8}), \
+             labels, a description change and Card associations, accepted as a whole or not at \
+             all. A parameter keeps its first value (409 parameter conflict otherwise). \
+             idempotency_key is a UUID \
              you choose per batch: repeating the same batch records nothing twice, and the \
              same key with other content is refused (409 request conflict). Accepted records \
              are durable and become readable shortly after. Requires cards:write.",

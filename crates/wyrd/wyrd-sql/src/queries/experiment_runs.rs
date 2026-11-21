@@ -21,7 +21,7 @@ macro_rules! columns {
     () => {
         "run_id, start_key, experiment_card_uid, parent_run_id, status, started_at, ended_at, \
          run_sequence, closed_sequence, last_request_key, last_request_hash, state, \
-         metric_rows, association_rows"
+         metric_rows, hardware_rows, association_rows"
     };
 }
 
@@ -58,7 +58,7 @@ const LOCK_RUN_SQL: &str = concat!(
     " FROM wyrd.experiment_runs WHERE run_id = $1 FOR UPDATE"
 );
 
-/// Accept the next operation of a running Run, ending it when $7 is set.
+/// Accept the next operation of a running Run, ending it when $8 is set.
 const ACCEPT_SQL: &str = concat!(
     "UPDATE wyrd.experiment_runs
         SET run_sequence = run_sequence + 1,
@@ -66,10 +66,11 @@ const ACCEPT_SQL: &str = concat!(
             last_request_hash = $3,
             state = $4,
             metric_rows = metric_rows + $5,
-            association_rows = association_rows + $6,
-            status = COALESCE($7, status),
-            ended_at = CASE WHEN $7::text IS NULL THEN NULL ELSE statement_timestamp() END,
-            closed_sequence = CASE WHEN $7::text IS NULL THEN NULL ELSE run_sequence + 1 END
+            hardware_rows = hardware_rows + $6,
+            association_rows = association_rows + $7,
+            status = COALESCE($8, status),
+            ended_at = CASE WHEN $8::text IS NULL THEN NULL ELSE statement_timestamp() END,
+            closed_sequence = CASE WHEN $8::text IS NULL THEN NULL ELSE run_sequence + 1 END
       WHERE run_id = $1 AND status = 'running'
       RETURNING ",
     columns!()
@@ -104,6 +105,8 @@ pub struct ExperimentRunRow {
     pub state: Value,
     /// Metric rows the accepted operations recorded.
     pub metric_rows: i64,
+    /// Hardware rows the accepted operations recorded.
+    pub hardware_rows: i64,
     /// Association rows the accepted operations recorded.
     pub association_rows: i64,
 }
@@ -136,6 +139,8 @@ pub struct ExperimentRunOperation<'a> {
     pub state: &'a Value,
     /// Metric rows the operation records.
     pub metric_rows: i64,
+    /// Hardware rows the operation records.
+    pub hardware_rows: i64,
     /// Association rows the operation records.
     pub association_rows: i64,
     /// Terminal status the operation ends the Run with, if it ends it.
@@ -213,6 +218,7 @@ pub async fn accept_experiment_run_operation(
         .bind(operation.hash)
         .bind(operation.state)
         .bind(operation.metric_rows)
+        .bind(operation.hardware_rows)
         .bind(operation.association_rows)
         .bind(operation.ended)
         .fetch_optional(&mut **conn.transaction())

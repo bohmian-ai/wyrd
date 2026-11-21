@@ -278,8 +278,9 @@ impl Parameter {
 /// One observed metric sample of a Run.
 ///
 /// A sample is a finite value at a nonnegative step, observed at
-/// `timestamp`, optionally measured for one exact Model and one exact Data
-/// Card associated with the Run. Repeated samples stay distinct in history.
+/// `timestamp`. Its series is the Run and its name: a Model or Data Card the
+/// Run used is a Run association, never a sample field. Repeated samples
+/// stay distinct in history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -294,16 +295,10 @@ pub struct Metric {
     /// Observation instant; captured when the sample is logged if omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timestamp: Option<DateTime<Utc>>,
-    /// Exact Model the sample measures.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<CardRef>,
-    /// Exact Data the sample was measured on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    data: Option<CardRef>,
 }
 
 impl Metric {
-    /// Build a validated sample at step 0 with no context.
+    /// Build a validated sample at step 0.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
@@ -314,8 +309,6 @@ impl Metric {
             value,
             step: 0,
             timestamp: None,
-            model: None,
-            data: None,
         };
         metric.validate()?;
         Ok(metric)
@@ -336,28 +329,6 @@ impl Metric {
     pub const fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
         self.timestamp = Some(timestamp);
         self
-    }
-
-    /// Name the exact Model the sample measures.
-    ///
-    /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `model` is not a
-    /// Model reference.
-    pub fn with_model(mut self, model: CardRef) -> Result<Self, WyrdError> {
-        self.model = Some(model);
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Name the exact Data the sample was measured on.
-    ///
-    /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `data` is not a Data
-    /// reference.
-    pub fn with_data(mut self, data: CardRef) -> Result<Self, WyrdError> {
-        self.data = Some(data);
-        self.validate()?;
-        Ok(self)
     }
 
     /// Metric name.
@@ -384,24 +355,11 @@ impl Metric {
         self.timestamp
     }
 
-    /// Exact Model context, when one was set.
-    #[must_use]
-    pub const fn model(&self) -> Option<&CardRef> {
-        self.model.as_ref()
-    }
-
-    /// Exact Data context, when one was set.
-    #[must_use]
-    pub const fn data(&self) -> Option<&CardRef> {
-        self.data.as_ref()
-    }
-
     /// Check a decoded sample against the published contract.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
-    /// too long, the value is not finite, the step is negative, or a context
-    /// reference is of the wrong Card kind.
+    /// too long, the value is not finite, or the step is negative.
     pub fn validate(&self) -> Result<(), WyrdError> {
         bounded("metric.name", &self.name, MAX_NAME_CHARS)?;
         if !self.value.is_finite() {
@@ -416,7 +374,7 @@ impl Metric {
                 "a metric step must be nonnegative",
             ));
         }
-        context_kinds("metric", self.model.as_ref(), self.data.as_ref())
+        Ok(())
     }
 }
 
@@ -501,6 +459,113 @@ pub struct HardwareRecording {
     /// Measurements the producer reported unavailable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limitations: Vec<HardwareLimitation>,
+}
+
+/// What one hardware measurement describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareScope {
+    /// The producing host as a whole.
+    Host,
+    /// The producing process.
+    Process,
+    /// One CPU core, named by `resource_key`.
+    Core,
+    /// One network interface, named by `resource_key`.
+    Interface,
+}
+
+impl HardwareScope {
+    /// The scope's wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Process => "process",
+            Self::Core => "core",
+            Self::Interface => "interface",
+        }
+    }
+}
+
+/// One hardware sample of a Run's producer, kept apart from user metrics.
+///
+/// A series is the producer, name, scope, resource and unit, so samples of
+/// different hosts, cores or interfaces never merge. `sample_interval_ms`
+/// is the elapsed interval an interval measurement such as received bytes
+/// covers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HardwareMeasurement {
+    /// Producer that took the sample.
+    pub producer_id: String,
+    /// Measurement name.
+    pub name: String,
+    /// Finite measured value.
+    pub value: f64,
+    /// When the producer observed the sample.
+    pub observed_at: DateTime<Utc>,
+    /// Unit of `value`, such as `percent` or `bytes`.
+    pub unit: String,
+    /// What the sample describes.
+    pub scope: HardwareScope,
+    /// Core or interface the sample describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    /// Positive elapsed interval the sample covers, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_interval_ms: Option<i64>,
+}
+
+impl HardwareMeasurement {
+    /// Check the sample against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a name is empty or
+    /// too long, the value is not finite, a core or interface sample names
+    /// no resource, or the interval is not positive.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        bounded(
+            "hardware_measurements.producer_id",
+            &self.producer_id,
+            MAX_NAME_CHARS,
+        )?;
+        bounded("hardware_measurements.name", &self.name, MAX_NAME_CHARS)?;
+        bounded("hardware_measurements.unit", &self.unit, MAX_NAME_CHARS)?;
+        if let Some(resource) = &self.resource_key {
+            bounded(
+                "hardware_measurements.resource_key",
+                resource,
+                MAX_NAME_CHARS,
+            )?;
+        }
+        if !self.value.is_finite() {
+            return Err(WyrdError::experiment_invalid_input(
+                "hardware_measurements.value",
+                "a hardware value must be finite",
+            ));
+        }
+        if matches!(self.scope, HardwareScope::Core | HardwareScope::Interface)
+            && self.resource_key.is_none()
+        {
+            return Err(WyrdError::experiment_invalid_input(
+                "hardware_measurements.resource_key",
+                "a core or interface sample names its resource",
+            ));
+        }
+        if self
+            .sample_interval_ms
+            .is_some_and(|interval| interval <= 0)
+        {
+            return Err(WyrdError::experiment_invalid_input(
+                "hardware_measurements.sample_interval_ms",
+                "a sample interval is positive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Request to start one fresh Run in an Experiment.
@@ -647,6 +712,9 @@ pub struct RecordRunRequest {
     /// New hardware recording state, when the producer's changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareRecording>,
+    /// Hardware samples of the producer, in observation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hardware_measurements: Vec<HardwareMeasurement>,
 }
 
 impl RecordRunRequest {
@@ -661,6 +729,7 @@ impl RecordRunRequest {
             description: DescriptionChange::Keep,
             associations: Vec::new(),
             hardware: None,
+            hardware_measurements: Vec::new(),
         }
     }
 
@@ -673,6 +742,7 @@ impl RecordRunRequest {
             && self.description.is_keep()
             && self.associations.is_empty()
             && self.hardware.is_none()
+            && self.hardware_measurements.is_empty()
     }
 
     /// Check every record of the batch against the published contract.
@@ -686,6 +756,11 @@ impl RecordRunRequest {
     pub fn validate(&self) -> Result<(), WyrdError> {
         for (field, len, max) in [
             ("metrics", self.metrics.len(), MAX_BATCH_METRICS),
+            (
+                "hardware_measurements",
+                self.hardware_measurements.len(),
+                MAX_BATCH_METRICS,
+            ),
             ("parameters", self.parameters.len(), MAX_BATCH_ITEMS),
             ("associations", self.associations.len(), MAX_BATCH_ITEMS),
             ("labels", self.labels.len(), MAX_BATCH_ITEMS),
@@ -722,6 +797,9 @@ impl RecordRunRequest {
         self.description.validate()?;
         for association in &self.associations {
             association.validate()?;
+        }
+        for measurement in &self.hardware_measurements {
+            measurement.validate()?;
         }
         for limitation in self.hardware.iter().flat_map(|state| &state.limitations) {
             bounded(
@@ -795,12 +873,6 @@ pub struct MetricPoint {
     pub timestamp: DateTime<Utc>,
     /// When the server recorded the sample.
     pub recorded_at: DateTime<Utc>,
-    /// Exact Model the sample measures.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<CardRef>,
-    /// Exact Data the sample was measured on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<CardRef>,
 }
 
 /// One exact Card associated with a Run, deduplicated by its three fields.
@@ -814,6 +886,22 @@ pub struct RunCardAssociation {
     /// User-chosen purpose of the association.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+}
+
+/// One native table output a Run has bound: its logical name and the
+/// resolved Bifrost table its rows are appended to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunTableOutput {
+    /// Logical output name.
+    pub name: String,
+    /// Resolved Bifrost table identity.
+    pub table_uid: String,
+    /// Resolved Bifrost table name.
+    pub table_name: String,
+    /// Rows the Run's accepted writes appended; known once the Run ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rows: Option<i64>,
 }
 
 /// One named Artifact output of a Run.
@@ -885,60 +973,6 @@ pub struct RunRecord {
     /// Recorded hardware state.
     #[serde(default)]
     pub hardware: HardwareRecording,
-}
-
-/// An unfinished Run as its resume returns it: the summary its write
-/// coordination holds and the Model and Data Cards it has associated, which
-/// are the contexts a metric of the Run may name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct ResumedRun {
-    /// The Run's summary fields.
-    #[serde(flatten)]
-    pub summary: RunSummary,
-    /// Exact Model and Data Cards the Run has associated, each with its UID.
-    #[serde(default)]
-    pub contexts: Vec<CardRef>,
-}
-
-/// The Card among a Run's associated `contexts` that the metric context
-/// `card` names, by kind, name and version.
-///
-/// A recording handle and the server both admit a metric context with this
-/// one rule, so a sample is refused when it is logged for the reason the
-/// server would refuse it.
-///
-/// # Errors
-/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `field` when the Run
-/// has not associated the Card, or `card` carries a UID that is not the
-/// associated Card's.
-pub fn associated_context<'c>(
-    field: &str,
-    contexts: impl IntoIterator<Item = &'c CardRef>,
-    card: &CardRef,
-) -> Result<&'c CardRef, WyrdError> {
-    let context = contexts
-        .into_iter()
-        .find(|context| {
-            context.kind == card.kind
-                && context.name == card.name
-                && context.version == card.version
-        })
-        .ok_or_else(|| {
-            WyrdError::experiment_invalid_input(
-                field,
-                "the Card is not associated with this Run; associate it first",
-            )
-        })?;
-    match (&card.uid, &context.uid) {
-        (Some(given), Some(associated)) if given != associated => {
-            Err(WyrdError::experiment_invalid_input(
-                field,
-                "its UID is not the UID of the Card associated at that reference",
-            ))
-        }
-        _ => Ok(context),
-    }
 }
 
 /// One bounded page of a tracking read.
@@ -1035,12 +1069,6 @@ pub struct MetricPredicate {
     pub op: Comparison,
     /// Finite value compared against.
     pub value: f64,
-    /// Exact Model context to match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<CardRef>,
-    /// Exact Data context to match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<CardRef>,
 }
 
 /// A filter on a Run's associated Cards.
@@ -1102,12 +1130,6 @@ pub enum RunSort {
     Metric {
         /// Metric name.
         name: String,
-        /// Exact Model context of the series.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<CardRef>,
-        /// Exact Data context of the series.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        data: Option<CardRef>,
         /// Sort direction.
         direction: SortDirection,
     },
@@ -1203,7 +1225,6 @@ impl RunQuery {
                     "a metric predicate compares against a finite value",
                 ));
             }
-            context_kinds("metrics", predicate.model.as_ref(), predicate.data.as_ref())?;
         }
         if let Some(source) = &self.source {
             kind_is(
@@ -1212,12 +1233,8 @@ impl RunQuery {
                 &CardKind::Repository,
             )?;
         }
-        if let Some(RunSort::Metric {
-            name, model, data, ..
-        }) = &self.sort
-        {
+        if let Some(RunSort::Metric { name, .. }) = &self.sort {
             bounded("sort.name", name, MAX_NAME_CHARS)?;
-            context_kinds("sort", model.as_ref(), data.as_ref())?;
         }
         PageRequest {
             cursor: None,
@@ -1233,12 +1250,6 @@ impl RunQuery {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields)]
 pub struct MetricHistoryQuery {
-    /// Exact Model context, as `Model/name@version`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Exact Data context, as `Data/name@version`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<String>,
     /// Continuation a previous page returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -1298,21 +1309,6 @@ fn kind_is(field: &str, card: &CardRef, kind: &CardKind) -> Result<(), WyrdError
     ))
 }
 
-/// Refuse a metric context whose Model or Data reference is of another kind.
-fn context_kinds(
-    field: &str,
-    model: Option<&CardRef>,
-    data: Option<&CardRef>,
-) -> Result<(), WyrdError> {
-    if let Some(model) = model {
-        kind_is(&format!("{field}.model"), model, &CardKind::Model)?;
-    }
-    if let Some(data) = data {
-        kind_is(&format!("{field}.data"), data, &CardKind::Data)?;
-    }
-    Ok(())
-}
-
 /// Refuse labels a user may not author: a reserved key or a secret-like
 /// value.
 fn user_labels(labels: &Labels) -> Result<(), WyrdError> {
@@ -1336,7 +1332,8 @@ mod tests {
 
     use super::{
         CardAssociation, CardRole, Comparison, DescriptionChange, EndRunRequest, ExperimentSource,
-        Metric, Parameter, RecordRunRequest, RunQuery, RunStatus,
+        HardwareMeasurement, HardwareScope, Metric, Parameter, RecordRunRequest, RunQuery,
+        RunStatus,
     };
     use crate::card::common::ParameterValue;
     use crate::reference::CardRef;
@@ -1352,12 +1349,12 @@ mod tests {
     }
 
     /// Typed records accept the full signed 64-bit range and refuse
-    /// nonfinite values, negative steps, and wrong-kind contexts.
+    /// nonfinite values, negative steps, and invalid hardware samples.
     ///
     /// # Panics
     /// Panics when a valid record is refused or an invalid one accepted.
     #[test]
-    fn typed_records_validate_values_steps_and_contexts() {
+    fn typed_records_validate_values_steps_and_hardware() {
         let edge = Metric::new("auc", 0.5).and_then(|metric| metric.with_step(i64::MAX));
         assert_eq!(edge.expect("the largest step is valid").step(), i64::MAX);
         assert!(Parameter::new("seed", i64::MIN).is_ok());
@@ -1369,17 +1366,48 @@ mod tests {
             Metric::new("auc", f64::INFINITY).map(|_| ()),
             Metric::new("", 0.1).map(|_| ()),
             metric().and_then(|metric| metric.with_step(-1)).map(|_| ()),
-            metric()
-                .and_then(|metric| metric.with_model(card("Data")))
-                .map(|_| ()),
-            metric()
-                .and_then(|metric| metric.with_data(card("Model")))
-                .map(|_| ()),
             Parameter::new("rate", f64::NAN).map(|_| ()),
             Parameter::new("", 1_i64).map(|_| ()),
         ] {
             assert_eq!(
                 refused.expect_err("an invalid record is refused").code(),
+                INVALID
+            );
+        }
+        let sample = HardwareMeasurement {
+            producer_id: "host-a".to_owned(),
+            name: "cpu_percent_per_core".to_owned(),
+            value: 12.5,
+            observed_at: Utc::now(),
+            unit: "percent".to_owned(),
+            scope: HardwareScope::Core,
+            resource_key: Some("0".to_owned()),
+            sample_interval_ms: Some(1_000),
+        };
+        assert!(sample.validate().is_ok());
+        for refused in [
+            HardwareMeasurement {
+                value: f64::NAN,
+                ..sample.clone()
+            },
+            HardwareMeasurement {
+                resource_key: None,
+                ..sample.clone()
+            },
+            HardwareMeasurement {
+                sample_interval_ms: Some(0),
+                ..sample.clone()
+            },
+            HardwareMeasurement {
+                producer_id: String::new(),
+                ..sample.clone()
+            },
+        ] {
+            assert_eq!(
+                refused
+                    .validate()
+                    .expect_err("an invalid sample is refused")
+                    .code(),
                 INVALID
             );
         }
@@ -1401,6 +1429,19 @@ mod tests {
             }))
             .is_err()
         );
+        for context in ["model", "data"] {
+            assert!(
+                decode(serde_json::json!({
+                    "idempotency_key": key,
+                    "metrics": [{
+                        "name": "auc", "value": 0.9, "timestamp": "2026-01-01T00:00:00Z",
+                        context: "Model/churn@1.0.0"
+                    }]
+                }))
+                .is_err(),
+                "a metric {context} context is refused"
+            );
+        }
         assert!(
             decode(serde_json::json!({
                 "idempotency_key": key,

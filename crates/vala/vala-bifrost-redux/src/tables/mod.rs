@@ -42,7 +42,7 @@ pub mod verification;
 pub use audit::AuditLogTable;
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
-pub use experiments::{AssociationsTable, MetricsTable, ParametersTable, RunsTable};
+pub use experiments::{AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable};
 pub use gateway::CallsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
@@ -1285,8 +1285,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of eighteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
+/// The single canonical list of nineteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 19] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1304,12 +1304,13 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 18] = [
     definition::<RunsTable>(),
     definition::<ParametersTable>(),
     definition::<MetricsTable>(),
+    definition::<HardwareTable>(),
     definition::<AssociationsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 18] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 19] {
     &BUILTIN_TABLES
 }
 
@@ -1321,7 +1322,7 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the eighteen built-in logical FQNs in canonical order.
+/// Return the nineteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1544,30 +1545,20 @@ mod tests {
                         PartitionTransformWire::Day,
                         &["storage_path", "sha256"],
                     ),
-                    ("experiments", "runs") => (
-                        "started_at",
-                        PartitionTransformWire::Day,
-                        &["experiment_card_uid"],
-                    ),
-                    ("experiments", "parameters") => (
-                        WYRD_INGESTED_AT,
-                        PartitionTransformWire::Day,
-                        &["experiment_card_uid"],
-                    ),
-                    ("experiments", "metrics") => (
-                        "observed_at",
-                        PartitionTransformWire::Day,
-                        &["experiment_card_uid", "name"],
-                    ),
-                    ("experiments", "associations") => (
-                        WYRD_INGESTED_AT,
-                        PartitionTransformWire::Day,
-                        &["experiment_card_uid", "card_uid"],
-                    ),
+                    ("experiments", "runs") => ("started_at", PartitionTransformWire::Day, &[]),
+                    ("experiments", "parameters" | "associations") => {
+                        ("run_started_at", PartitionTransformWire::Day, &[])
+                    }
+                    ("experiments", "metrics" | "hardware") => {
+                        ("observed_at", PartitionTransformWire::Day, &[])
+                    }
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
             let audit = definition.name == "audit_log";
+            // Tracking sorts and Blooms are their own approved layouts, pinned
+            // by `tables::experiments`' layout test.
+            let tracking = definition.namespace == "experiments";
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
             assert_eq!(
@@ -1585,7 +1576,9 @@ mod tests {
                     sort_desc(column),
                 ]
             };
-            assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
+            if !tracking {
+                assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
+            }
             let blooms: Vec<&str> = if audit {
                 vec![
                     "sub_principal_id",
@@ -1596,7 +1589,9 @@ mod tests {
             } else {
                 ATTRIBUTION.iter().chain(lookup).copied().collect()
             };
-            assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
+            if !tracking {
+                assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
+            }
             let schema = (definition.schema)();
             for dimension in SHARED_DIMENSIONS {
                 let declared: Vec<_> = schema

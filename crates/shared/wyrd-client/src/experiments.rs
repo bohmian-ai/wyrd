@@ -21,18 +21,15 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 pub use wyrd_spec::card::common::ParameterValue;
-use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::experiment::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentSelector, ExperimentSource,
-    HardwareLimitation, HardwareRecording, Metric, MetricHistoryQuery, MetricPoint,
-    MetricPredicate, Page, Parameter, Recording, ResumedRun, RunArtifact, RunArtifactsQuery,
-    RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
-    SourceFilter,
+    HardwareLimitation, HardwareMeasurement, HardwareRecording, HardwareScope, Metric,
+    MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, Recording, RunArtifact,
+    RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary,
+    RunTableOutput, SortDirection, SourceFilter,
 };
-use wyrd_spec::experiment::{
-    DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, associated_context,
-};
+use wyrd_spec::experiment::{DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS};
 pub use wyrd_spec::experiment::{
     EndRunRequest, RecordRunRequest, RecordRunResponse, StartRunRequest,
 };
@@ -117,7 +114,7 @@ impl Experiments {
     /// is closed.
     pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
         let summary = self.start(&start.request).await?;
-        Ok(self.recording(&summary, Vec::new()))
+        Ok(self.recording(&summary))
     }
 
     /// Send one start request and return the started Run, without opening a
@@ -132,14 +129,13 @@ impl Experiments {
         self.post(RUNS, request).await
     }
 
-    /// Check that one unfinished Run can be continued and return it with the
-    /// Model and Data Cards it has associated, without opening a recording
-    /// handle.
+    /// Check that one unfinished Run can be continued and return it, without
+    /// opening a recording handle.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
     /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
-    pub async fn resume(&self, run_id: &RunId) -> Result<ResumedRun, WyrdError> {
+    pub async fn resume(&self, run_id: &RunId) -> Result<RunSummary, WyrdError> {
         self.client
             .http
             .request_json(Method::POST, &run_path(run_id, "/resume"), None::<&()>)
@@ -190,7 +186,7 @@ impl Experiments {
     /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
     pub async fn resume_run(&self, run_id: &RunId) -> Result<ExperimentRun, WyrdError> {
         let resumed = self.resume(run_id).await?;
-        Ok(self.recording(&resumed.summary, resumed.contexts))
+        Ok(self.recording(&resumed))
     }
 
     /// Read one Run in full. A started Run becomes readable shortly after
@@ -245,13 +241,11 @@ impl Experiments {
             .await
     }
 
-    /// The recording handle of the Run `summary` describes, which has
-    /// already associated `contexts`.
-    fn recording(&self, summary: &RunSummary, contexts: Vec<CardRef>) -> ExperimentRun {
+    /// The recording handle of the Run `summary` describes.
+    fn recording(&self, summary: &RunSummary) -> ExperimentRun {
         ExperimentRun::open(
             Arc::clone(&self.client),
             summary,
-            contexts,
             DELIVERY_INTERVAL,
             QUEUE_CAPACITY,
         )
@@ -475,21 +469,16 @@ impl Drop for ExperimentRun {
 }
 
 impl ExperimentRun {
-    /// Open the handle of the Run `summary` describes, which has already
-    /// associated the Model and Data Cards `contexts`, and spawn its
-    /// delivery task on the current Tokio runtime.
+    /// Open the handle of the Run `summary` describes and spawn its delivery
+    /// task on the current Tokio runtime.
     fn open(
         client: Arc<WyrdClient>,
         summary: &RunSummary,
-        contexts: Vec<CardRef>,
         interval: Duration,
         capacity: usize,
     ) -> Self {
         let writer = Arc::new(Writer {
-            queue: Mutex::new(Queue {
-                contexts,
-                ..Queue::default()
-            }),
+            queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
             capacity,
         });
@@ -538,8 +527,7 @@ impl ExperimentRun {
     /// no observation timestamp.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid sample or
-    /// a Model or Data context the Run has not associated,
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid sample,
     /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
     /// stopped an earlier delivery.
     pub fn log_metric(&self, metric: Metric) -> Result<(), WyrdError> {
@@ -561,8 +549,7 @@ impl ExperimentRun {
     /// each that carries no observation timestamp.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a Model or Data
-    /// context the Run has not associated, and the queue's own refusals.
+    /// Returns the queue's own refusals.
     fn queue_metrics(&self, metrics: Vec<Metric>) -> Result<(), WyrdError> {
         let now = Utc::now();
         let metrics: Vec<Metric> = metrics
@@ -573,16 +560,6 @@ impl ExperimentRun {
             })
             .collect();
         self.writer.enqueue(metrics.len(), |queue| {
-            for metric in &metrics {
-                for (field, card) in [
-                    ("metrics.model", metric.model()),
-                    ("metrics.data", metric.data()),
-                ] {
-                    if let Some(card) = card {
-                        associated_context(field, &queue.contexts, card)?;
-                    }
-                }
-            }
             queue.metrics.extend(metrics);
             Ok(())
         })
@@ -614,8 +591,7 @@ impl ExperimentRun {
         })
     }
 
-    /// Queue the association of one exact Card with the Run. An associated
-    /// Model or Data Card is at once a context later samples may name.
+    /// Queue the association of one exact Card with the Run.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid context or
@@ -624,9 +600,6 @@ impl ExperimentRun {
     pub fn log_card(&self, association: CardAssociation) -> Result<(), WyrdError> {
         association.validate()?;
         self.writer.enqueue(1, |queue| {
-            if matches!(association.card.kind, CardKind::Model | CardKind::Data) {
-                queue.contexts.push(association.card.clone());
-            }
             queue.associations.push(association);
             Ok(())
         })
@@ -710,9 +683,6 @@ struct Queue {
     description: DescriptionChange,
     /// Queued Card associations.
     associations: Vec<CardAssociation>,
-    /// Model and Data Cards the Run has associated, on the server or in this
-    /// queue: the contexts a sample may name.
-    contexts: Vec<CardRef>,
     /// Records of the batch being delivered, which still count against the
     /// writer's capacity until the server accepts them.
     in_flight: usize,
@@ -734,9 +704,6 @@ impl Queue {
 
     /// Take the next batch within the server's batch bounds under a fresh
     /// retry identity, or `None` when nothing is queued.
-    ///
-    /// Metrics wait until every queued association has been taken, so a
-    /// sample never precedes the association its context names.
     fn take_batch(&mut self) -> Option<RecordRunRequest> {
         let mut batch = RecordRunRequest::new(Uuid::now_v7());
         batch.associations = drain_front(&mut self.associations, MAX_BATCH_ITEMS);
@@ -747,9 +714,7 @@ impl Queue {
         {
             batch.labels.insert(key, value);
         }
-        if self.associations.is_empty() {
-            batch.metrics = drain_front(&mut self.metrics, MAX_BATCH_METRICS);
-        }
+        batch.metrics = drain_front(&mut self.metrics, MAX_BATCH_METRICS);
         self.in_flight = batch_len(&batch);
         (!batch.is_empty()).then_some(batch)
     }
@@ -881,11 +846,10 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_spec::experiment::{
-        CardAssociation, CardRole, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
+        CardAssociation, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
     };
-    use wyrd_spec::reference::CardRef;
 
-    use super::{ExperimentRun, Experiments, FINAL_ATTEMPTS, RUNS};
+    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
 
     /// Run id every test records into.
     const RUN: &str = "01a1fbca-1a7f-7903-b019-f43880cc4523";
@@ -917,7 +881,6 @@ mod tests {
         ExperimentRun::open(
             Arc::new(client(server)),
             &summary("running"),
-            Vec::new(),
             interval,
             capacity,
         )
@@ -1014,28 +977,6 @@ mod tests {
         finished(&delivery(run)).await;
     }
 
-    /// An exact Model reference named `name`, with the UID `uid` when given.
-    ///
-    /// # Panics
-    /// Panics when the fixture is not a Card reference.
-    fn model(name: &str, uid: Option<&str>) -> CardRef {
-        let mut card = json!({ "kind": "Model", "name": name, "version": "1.0.0" });
-        if let Some(uid) = uid {
-            card["uid"] = json!(uid);
-        }
-        serde_json::from_value(card).expect("the fixture is a Card reference")
-    }
-
-    /// The association of `card` as an output.
-    fn output(card: CardRef) -> CardAssociation {
-        CardAssociation {
-            card,
-            role: CardRole::Output,
-            context: None,
-            path: None,
-        }
-    }
-
     /// Answer the Run's end with the finished Run.
     async fn ends(server: &MockServer) {
         Mock::given(method("POST"))
@@ -1043,105 +984,6 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
             .mount(server)
             .await;
-    }
-
-    /// UID of the fixture Model the server associated.
-    const RANKER_UID: &str = "01a1fbca-1a7f-7903-b019-f43880cc4524";
-    /// UID of another Card.
-    const OTHER_UID: &str = "01a1fbca-1a7f-7903-b019-f43880cc4525";
-
-    /// A sample whose context the Run never associated, or whose UID is not
-    /// the associated Card's, is refused by the call that logs it and never
-    /// queued: the valid records queued before it are delivered alone and
-    /// the Run ends.
-    #[tokio::test]
-    async fn unassociated_context_is_refused_and_queued_work_still_ends() {
-        let server = MockServer::start().await;
-        records(
-            &server,
-            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
-        )
-        .await;
-        ends(&server).await;
-        let run = recording(&server, NEVER, 16);
-        run.log_metric(loss(1)).expect("a valid sample queues");
-        run.log_card(output(model("ranker", Some(RANKER_UID))))
-            .expect("the association queues");
-
-        let scored = |card: CardRef| loss(2).with_model(card).expect("a Model context");
-        for (stranger, said) in [
-            (model("stranger", None), "not associated"),
-            (model("ranker", Some(OTHER_UID)), "UID"),
-        ] {
-            // A whole call is refused, valid samples included.
-            let refused = run
-                .log_metrics(&[loss(9), scored(stranger)])
-                .expect_err("the context is refused when logged");
-            assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
-            assert!(refused.to_string().contains(said), "{refused}");
-        }
-
-        run.end(RunStatus::Finished).await.expect("the Run ends");
-        let batches = received(&server, "/records").await;
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0]["metrics"].as_array().map(Vec::len), Some(1));
-        assert_eq!(batches[0]["metrics"][0]["step"], 1);
-    }
-
-    /// A context is usable as soon as its association is queued on the
-    /// handle, stays usable once that association is delivered, and is
-    /// usable on a resumed handle for every association the server holds.
-    #[tokio::test]
-    async fn a_context_is_usable_once_queued_delivered_or_resumed() {
-        let server = MockServer::start().await;
-        records(
-            &server,
-            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
-        )
-        .await;
-        ends(&server).await;
-        let mut resumed = serde_json::to_value(summary("running")).expect("a summary encodes");
-        resumed["contexts"] = json!([model("ranker", Some(RANKER_UID))]);
-        Mock::given(method("POST"))
-            .and(path(format!("{RUNS}/{RUN}/resume")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(resumed))
-            .mount(&server)
-            .await;
-        let scored =
-            |step: i64, card: CardRef| loss(step).with_model(card).expect("a Model context");
-
-        // Queued on this handle, then delivered.
-        let run = recording(&server, SOON, 16);
-        run.log_card(output(model("ranker", None)))
-            .expect("the association queues");
-        run.log_metric(scored(1, model("ranker", None)))
-            .expect("a queued association is a context");
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while received(&server, "/records").await.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the association is delivered");
-        run.log_metric(scored(2, model("ranker", None)))
-            .expect("a delivered association is a context");
-        run.end(RunStatus::Finished).await.expect("the Run ends");
-
-        // Held by the server when the Run is resumed.
-        let experiments = Experiments {
-            client: Arc::new(client(&server)),
-        };
-        let run_id = summary("running").run_id;
-        let run = experiments.resume_run(&run_id).await.expect("resumes");
-        run.log_metric(scored(3, model("ranker", None)))
-            .expect("a resumed association is a context");
-        run.log_metric(scored(4, model("ranker", Some(RANKER_UID))))
-            .expect("its exact UID is the same context");
-        let refused = run
-            .log_metric(scored(5, model("stranger", None)))
-            .expect_err("a Card the Run never associated is refused");
-        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
-        run.end(RunStatus::Finished).await.expect("the Run ends");
     }
 
     /// An empty or oversized description is refused by the call that sets

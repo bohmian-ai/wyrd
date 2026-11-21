@@ -8,11 +8,12 @@
 //! the same rows under the same batch identity, so Scribe keeps them once.
 //!
 //! Bifrost owns every recorded read. A search, a Run, its metric history and
-//! its outputs are what [`HistoryReader`] shows of the four tables, and a
+//! its outputs are what [`HistoryReader`] shows of the five tables, and a
 //! recording is complete only when Bifrost shows every row the Run's terminal
 //! revision expects. No read consults the coordination row, so a Run is
-//! absent from reads until its first revision is visible. The registry only
-//! names the exact Cards a recorded UID stands for.
+//! absent from reads until its first revision is visible. Recorded rows
+//! carry the readable identity of every exact Card they name, so a read
+//! needs no registry lookup.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -31,9 +32,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
     CardAssociation, CardRole, DescriptionChange, EndRunRequest, ExperimentSelector,
     ExperimentSource, HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest,
-    RecordRunRequest, RecordRunResponse, Recording, ResumedRun, RunArtifact, RunArtifactsQuery,
+    RecordRunRequest, RecordRunResponse, Recording, RunArtifact, RunArtifactsQuery,
     RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
-    StartRunRequest, associated_context,
+    StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::Labels;
@@ -42,7 +43,7 @@ use wyrd_spec::registry::DeclareCardRequest;
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_sql::TenantConn;
-use wyrd_sql::queries::cards::{get_card_by_ref, get_card_by_uid, get_latest_card_by_range};
+use wyrd_sql::queries::cards::{get_card_by_ref, get_latest_card_by_range};
 use wyrd_sql::queries::experiment_runs::{
     ExperimentRunOperation, ExperimentRunRow, NewExperimentRun, accept_experiment_run_operation,
     experiment_run, register_experiment_run, started_experiment_run,
@@ -51,7 +52,7 @@ use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
     AssociationFilter, AssociationRow, Completion, HistoryReader, MetricRow, Operation, OrderBy,
-    RecordedMetric, RecordedRun, Revision, RunHistory, Selection, Series, SeriesPredicate,
+    RecordedMetric, RecordedRun, Revision, RunHistory, Selection, SeriesPredicate,
 };
 use crate::audit;
 use crate::components::auth::Caller;
@@ -89,9 +90,6 @@ struct RunState {
     hardware: HardwareRecording,
     /// Fixed parameters by name.
     parameters: BTreeMap<String, FixedParameter>,
-    /// Associated Model and Data Cards by UID, the contexts a metric may
-    /// name.
-    contexts: BTreeMap<String, CardRef>,
 }
 
 /// One registered Run with its state decoded.
@@ -129,6 +127,7 @@ impl Run {
         Operation {
             run_id: self.row.run_id,
             experiment_uid: &self.row.experiment_card_uid,
+            started_at: self.row.started_at,
             sequence,
         }
     }
@@ -140,8 +139,11 @@ impl Run {
     /// end repeated with the same status restages the same totals.
     fn revision(&self) -> Revision {
         let source = self.state.source.as_ref();
+        let repository = source.and_then(|source| source.repository.as_ref());
         let count = |rows: usize| i64::try_from(rows).unwrap_or(i64::MAX);
         Revision {
+            experiment_name: self.state.experiment.name.to_string(),
+            experiment_version: self.state.experiment.version.to_string(),
             run_name: self.state.run_name.clone(),
             parent_run_id: self.row.parent_run_id,
             status: self.status,
@@ -151,19 +153,22 @@ impl Run {
                 closed_sequence,
                 parameters: count(self.state.parameters.len()),
                 metric_rows: self.row.metric_rows,
+                hardware_rows: self.row.hardware_rows,
                 association_rows: self.row.association_rows,
             }),
             description: self.state.description.clone(),
             labels: self.state.labels.clone(),
-            source_repository_uid: source
-                .and_then(|source| source.repository.as_ref())
+            source_repository_uid: repository
                 .and_then(|repository| repository.uid.as_ref())
                 .map(ToString::to_string),
+            source_repository_name: repository.map(|repository| repository.name.to_string()),
+            source_repository_version: repository.map(|repository| repository.version.to_string()),
             source_commit: source.and_then(|source| source.commit.clone()),
             source_uri: source.and_then(|source| source.uri.clone()),
             source_dirty: source.and_then(|source| source.dirty),
             hardware_enabled: self.state.hardware.enabled,
             hardware_limitations: self.state.hardware.limitations.clone(),
+            table_outputs: Vec::new(),
         }
     }
 
@@ -184,6 +189,43 @@ fn card_ref(row: &ParsedCardRow) -> CardRef {
         name: row.name.clone(),
         version: row.version.clone(),
         uid: Some(row.card_uid.clone()),
+    }
+}
+
+/// The exact reference a recorded row names by readable identity and UID.
+///
+/// # Errors
+/// Returns an internal error when the recorded identity is malformed.
+fn exact(kind: CardKind, name: &str, version: &str, uid: &str) -> Result<CardRef, WyrdError> {
+    let malformed = || WyrdError::internal("a recorded Card identity is malformed");
+    Ok(CardRef {
+        kind,
+        name: name.parse().map_err(|_| malformed())?,
+        version: version.parse().map_err(|_| malformed())?,
+        uid: Some(uid.parse().map_err(|_| malformed())?),
+    })
+}
+
+/// `metric` as a public point.
+fn point(metric: &RecordedMetric) -> MetricPoint {
+    MetricPoint {
+        name: metric.name.clone(),
+        value: metric.value,
+        step: metric.step,
+        timestamp: metric.observed_at,
+        recorded_at: metric.recorded_at,
+    }
+}
+
+impl AssociationRow {
+    /// The exact Card this association names.
+    ///
+    /// # Errors
+    /// Returns an internal error when the recorded identity is malformed.
+    fn card(&self) -> Result<CardRef, WyrdError> {
+        let kind = CardKind::from_wire_name(&self.card_kind)
+            .ok_or_else(|| WyrdError::internal("a recorded Card kind is unknown"))?;
+        exact(kind, &self.card_name, &self.card_version, &self.card_uid)
     }
 }
 
@@ -508,72 +550,22 @@ impl<'a> Tracking<'a> {
         }
     }
 
-    /// The exact reference of the recorded Card `uid`, read from the
-    /// registry once per `known`.
+    /// The public summary of `run` with `history`, its exact Cards named by
+    /// the readable identity its revision recorded.
     ///
     /// # Errors
-    /// Returns an internal error for a malformed UID and registry errors.
-    async fn named(
-        conn: &mut TenantConn<'_>,
-        known: &mut HashMap<String, CardRef>,
-        uid: &str,
-    ) -> Result<CardRef, WyrdError> {
-        if let Some(card) = known.get(uid) {
-            return Ok(card.clone());
-        }
-        let parsed = uid
-            .parse()
-            .map_err(|_| WyrdError::internal("a recorded Card UID is malformed"))?;
-        let card = card_ref(&get_card_by_uid(conn, &parsed).await?);
-        known.insert(uid.to_owned(), card.clone());
-        Ok(card)
-    }
-
-    /// `metric` as a public point, its contexts named by the registry.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::named`].
-    async fn point(
-        conn: &mut TenantConn<'_>,
-        known: &mut HashMap<String, CardRef>,
-        metric: &RecordedMetric,
-    ) -> Result<MetricPoint, WyrdError> {
-        let mut contexts = [None, None];
-        for (context, uid) in contexts
-            .iter_mut()
-            .zip([&metric.model_uid, &metric.data_uid])
-        {
-            if let Some(uid) = uid {
-                *context = Some(Self::named(conn, known, uid).await?);
-            }
-        }
-        let [model, data] = contexts;
-        Ok(MetricPoint {
-            name: metric.name.clone(),
-            value: metric.value,
-            step: metric.step,
-            timestamp: metric.observed_at,
-            recorded_at: metric.recorded_at,
-            model,
-            data,
-        })
-    }
-
-    /// The public summary of `run` with `history`, its Cards named by the
-    /// registry.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::named`].
-    async fn summarize(
-        conn: &mut TenantConn<'_>,
-        known: &mut HashMap<String, CardRef>,
-        run: &RecordedRun,
-        history: &RunHistory,
-    ) -> Result<RunSummary, WyrdError> {
+    /// Returns an internal error when a recorded identity is malformed.
+    fn summarize(run: &RecordedRun, history: &RunHistory) -> Result<RunSummary, WyrdError> {
         let revision = &run.revision;
-        let repository = match &revision.source_repository_uid {
-            Some(uid) => Some(Self::named(conn, known, uid).await?),
-            None => None,
+        let repository = match (
+            &revision.source_repository_uid,
+            &revision.source_repository_name,
+            &revision.source_repository_version,
+        ) {
+            (Some(uid), Some(name), Some(version)) => {
+                Some(exact(CardKind::Repository, name, version, uid)?)
+            }
+            _ => None,
         };
         let source = ExperimentSource {
             repository,
@@ -581,13 +573,14 @@ impl<'a> Tracking<'a> {
             uri: revision.source_uri.clone(),
             dirty: revision.source_dirty,
         };
-        let mut metrics = Vec::with_capacity(history.latest.len());
-        for metric in &history.latest {
-            metrics.push(Self::point(conn, known, metric).await?);
-        }
         Ok(RunSummary {
             run_id: RunId::from_string(run.run_id.to_string()),
-            experiment_ref: Self::named(conn, known, &run.experiment_uid).await?,
+            experiment_ref: exact(
+                CardKind::Experiment,
+                &revision.experiment_name,
+                &revision.experiment_version,
+                &run.experiment_uid,
+            )?,
             run_name: revision.run_name.clone(),
             parent_run_id: revision
                 .parent_run_id
@@ -598,7 +591,7 @@ impl<'a> Tracking<'a> {
             description: revision.description.clone(),
             labels: revision.labels.clone(),
             parameters: history.parameters.clone(),
-            metrics,
+            metrics: history.latest.iter().map(point).collect(),
             source: (source != ExperimentSource::default()).then_some(source),
             recording: recording(run.complete),
         })
@@ -609,8 +602,7 @@ impl<'a> Tracking<'a> {
     /// history. It claims a complete recording only when Bifrost shows one.
     ///
     /// # Errors
-    /// Returns the errors of [`HistoryReader::open`], its reads, and
-    /// [`Self::named`].
+    /// Returns the errors of [`HistoryReader::open`] and its reads.
     async fn acknowledged(&self, run: &Run) -> Result<RunSummary, WyrdError> {
         let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
         let id = [run.row.run_id];
@@ -624,30 +616,22 @@ impl<'a> Tracking<'a> {
             .await?
             .remove(&run.row.run_id)
             .unwrap_or_default();
-        self.accepted(run, &history, complete).await
+        Self::accepted(run, &history, complete)
     }
 
     /// The summary of the state `run`'s coordination accepted, with
     /// `history`.
     ///
     /// # Errors
-    /// Returns registry errors.
-    async fn accepted(
-        &self,
-        run: &Run,
-        history: &RunHistory,
-        complete: bool,
-    ) -> Result<RunSummary, WyrdError> {
+    /// Returns an internal error when the accepted state is malformed.
+    fn accepted(run: &Run, history: &RunHistory, complete: bool) -> Result<RunSummary, WyrdError> {
         let accepted = RecordedRun {
             run_id: run.row.run_id,
             experiment_uid: run.row.experiment_card_uid.clone(),
             revision: run.revision(),
             complete,
         };
-        let mut conn = self.conn().await?;
-        let summary = Self::summarize(&mut conn, &mut HashMap::new(), &accepted, history).await?;
-        conn.commit().await.map_err(registry_db_error)?;
-        Ok(summary)
+        Self::summarize(&accepted, history)
     }
 
     /// Start one fresh Run in the Experiment `request` selects.
@@ -739,7 +723,6 @@ impl<'a> Tracking<'a> {
             source,
             hardware: HardwareRecording::default(),
             parameters: BTreeMap::new(),
-            contexts: BTreeMap::new(),
         };
         let stored = serde_json::to_value(&state)
             .map_err(|error| WyrdError::internal(format!("Run state: {error}")))?;
@@ -764,7 +747,7 @@ impl<'a> Tracking<'a> {
         let revision = run.staged(0)?;
         self.stage(&run, 0, vec![(ScribeTable::ExperimentRuns, revision)])
             .await?;
-        self.accepted(&run, &RunHistory::default(), false).await
+        Self::accepted(&run, &RunHistory::default(), false)
     }
 
     /// Continue the unfinished Run `run_id`: the next writer of a Run whose
@@ -775,7 +758,7 @@ impl<'a> Tracking<'a> {
     /// `WYRD_EXPERIMENT_409_RUN_CLOSED` for an ended one, the permission
     /// denial, and read errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.resume", %run_id))]
-    pub async fn resume(&self, run_id: &RunId) -> Result<ResumedRun, WyrdError> {
+    pub async fn resume(&self, run_id: &RunId) -> Result<RunSummary, WyrdError> {
         self.authorize(
             &Permission::card_write(),
             "experiment.run.resume",
@@ -787,10 +770,7 @@ impl<'a> Tracking<'a> {
         if run.status.is_terminal() {
             return Err(closed(&run));
         }
-        Ok(ResumedRun {
-            summary: self.acknowledged(&run).await?,
-            contexts: run.state.contexts.into_values().collect(),
-        })
+        self.acknowledged(&run).await
     }
 
     /// Record one batch on the running Run `run_id`.
@@ -799,9 +779,8 @@ impl<'a> Tracking<'a> {
     /// the same key and content records nothing twice.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid batch, a
-    /// Card of the wrong kind, or a metric context the Run has not
-    /// associated; `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`;
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid batch;
+    /// `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`;
     /// `WYRD_EXPERIMENT_409_RUN_CLOSED` once the Run ended;
     /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` for another value of a fixed
     /// parameter; `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` for a reused key
@@ -833,7 +812,7 @@ impl<'a> Tracking<'a> {
         let run = if replay {
             run
         } else {
-            let state = Self::recorded(&run, request, &associations)?;
+            let state = Self::recorded(&run, request)?;
             let stored = serde_json::to_value(&state)
                 .map_err(|error| WyrdError::internal(format!("Run state: {error}")))?;
             let count = |rows: usize| i64::try_from(rows).unwrap_or(i64::MAX);
@@ -845,6 +824,7 @@ impl<'a> Tracking<'a> {
                     hash: &hash,
                     state: &stored,
                     metric_rows: count(request.metrics.len()),
+                    hardware_rows: count(request.hardware_measurements.len()),
                     association_rows: count(associations.len()),
                     ended: None,
                 },
@@ -858,11 +838,6 @@ impl<'a> Tracking<'a> {
 
         let sequence = run.row.run_sequence;
         let operation = run.operation(sequence);
-        // Every context was admitted against these associations above.
-        let context = |card: Option<&CardRef>| {
-            let card = associated_context("metrics", run.state.contexts.values(), card?).ok()?;
-            card.uid.as_ref().map(ToString::to_string)
-        };
         let metrics = request
             .metrics
             .iter()
@@ -872,8 +847,6 @@ impl<'a> Tracking<'a> {
                     observed_at: metric.timestamp().ok_or_else(|| {
                         WyrdError::experiment_invalid_input("metrics", "a metric has no timestamp")
                     })?,
-                    model_uid: context(metric.model()),
-                    data_uid: context(metric.data()),
                 })
             })
             .collect::<Result<Vec<_>, WyrdError>>()?;
@@ -897,6 +870,10 @@ impl<'a> Tracking<'a> {
                 operation.associations(&associations)?,
             ),
             (ScribeTable::ExperimentMetrics, operation.metrics(&metrics)?),
+            (
+                ScribeTable::ExperimentHardware,
+                operation.hardware(&request.hardware_measurements)?,
+            ),
         ];
         if !request.labels.is_empty()
             || !request.description.is_keep()
@@ -932,6 +909,8 @@ impl<'a> Tracking<'a> {
             rows.push(AssociationRow {
                 card_uid: card.card_uid.to_string(),
                 card_kind: card.kind.wire_name().to_owned(),
+                card_name: card.name.to_string(),
+                card_version: card.version.to_string(),
                 role: association.role,
                 context: association.context.clone(),
                 path: association.path.clone(),
@@ -940,18 +919,12 @@ impl<'a> Tracking<'a> {
         Ok(rows)
     }
 
-    /// `run`'s state after it accepts `request`, whose associations resolve
-    /// to `associations`.
+    /// `run`'s state after it accepts `request`.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` for another value of
-    /// a fixed parameter and `WYRD_EXPERIMENT_422_INVALID_INPUT` for a
-    /// metric context the Run has not associated.
-    fn recorded(
-        run: &Run,
-        request: &RecordRunRequest,
-        associations: &[AssociationRow],
-    ) -> Result<RunState, WyrdError> {
+    /// a fixed parameter.
+    fn recorded(run: &Run, request: &RecordRunRequest) -> Result<RunState, WyrdError> {
         let mut state = run.state.clone();
         let sequence = run.row.run_sequence + 1;
         for parameter in &request.parameters {
@@ -973,23 +946,6 @@ impl<'a> Tracking<'a> {
                 Some(_) => {}
                 None => {
                     state.parameters.insert(parameter.name().to_owned(), fixed);
-                }
-            }
-        }
-        for (association, row) in request.associations.iter().zip(associations) {
-            if matches!(association.card.kind, CardKind::Model | CardKind::Data) {
-                let mut card = association.card.clone();
-                card.uid = row.card_uid.parse().ok();
-                state.contexts.insert(row.card_uid.clone(), card);
-            }
-        }
-        for metric in &request.metrics {
-            for (field, card) in [
-                ("metrics.model", metric.model()),
-                ("metrics.data", metric.data()),
-            ] {
-                if let Some(card) = card {
-                    associated_context(field, state.contexts.values(), card)?;
                 }
             }
         }
@@ -1050,6 +1006,7 @@ impl<'a> Tracking<'a> {
                     hash: &digest(request)?,
                     state: &run.row.state,
                     metric_rows: 0,
+                    hardware_rows: 0,
                     association_rows: 0,
                     ended: Some(request.status.as_str()),
                 },
@@ -1087,18 +1044,19 @@ impl<'a> Tracking<'a> {
             .remove(&run.run_id)
             .unwrap_or_default();
         let associations = reader.associations(run.run_id).await?;
-        let mut conn = self.conn().await?;
-        let mut known = HashMap::new();
-        let summary = Self::summarize(&mut conn, &mut known, &run, &history).await?;
+        let summary = Self::summarize(&run, &history)?;
         let mut cards = Vec::with_capacity(associations.len());
         for association in associations {
-            cards.push(RunCardAssociation {
-                card: Self::named(&mut conn, &mut known, &association.row.card_uid).await?,
+            let card = association.row.card()?;
+            let association = RunCardAssociation {
+                card,
                 role: association.row.role,
                 context: association.row.context,
-            });
+            };
+            if !cards.contains(&association) {
+                cards.push(association);
+            }
         }
-        conn.commit().await.map_err(registry_db_error)?;
         Ok(RunRecord {
             summary,
             cards,
@@ -1234,16 +1192,8 @@ impl<'a> Tracking<'a> {
             }
         };
         let mut named: HashMap<String, String> = HashMap::new();
-        let sort_cards = match &query.sort {
-            Some(RunSort::Metric { model, data, .. }) => [model.as_ref(), data.as_ref()],
-            _ => [None, None],
-        };
         let mut cards: Vec<&CardRef> = query.cards.iter().map(|filter| &filter.card).collect();
-        for metric in &query.metrics {
-            cards.extend(metric.model.iter().chain(&metric.data));
-        }
         cards.extend(query.source.iter().map(|source| &source.repository));
-        cards.extend(sort_cards.into_iter().flatten());
         for card in cards {
             match Self::uid(&mut conn, card).await? {
                 Some(uid) => named.insert(card.to_string(), uid),
@@ -1258,25 +1208,12 @@ impl<'a> Tracking<'a> {
 
         // Every Card above resolved, so each has a UID here.
         let uid = |card: &CardRef| named.get(&card.to_string()).map(String::as_str);
-        let optional = |card: &Option<CardRef>| card.as_ref().and_then(uid);
         // Unless the query orders otherwise, the latest finished Run is first.
         let (order_by, direction) = match &query.sort {
             None => (OrderBy::Ended, SortDirection::Desc),
             Some(RunSort::StartedAt { direction }) => (OrderBy::Started, *direction),
             Some(RunSort::EndedAt { direction }) => (OrderBy::Ended, *direction),
-            Some(RunSort::Metric {
-                name,
-                model,
-                data,
-                direction,
-            }) => (
-                OrderBy::Metric(Series {
-                    name,
-                    model_uid: optional(model),
-                    data_uid: optional(data),
-                }),
-                *direction,
-            ),
+            Some(RunSort::Metric { name, direction }) => (OrderBy::Metric(name), *direction),
         };
         let selection = Selection {
             experiment_uid: experiment.as_deref(),
@@ -1303,11 +1240,7 @@ impl<'a> Tracking<'a> {
                 .metrics
                 .iter()
                 .map(|predicate| SeriesPredicate {
-                    series: Series {
-                        name: &predicate.name,
-                        model_uid: optional(&predicate.model),
-                        data_uid: optional(&predicate.data),
-                    },
+                    name: &predicate.name,
                     op: predicate.op,
                     value: predicate.value,
                 })
@@ -1340,8 +1273,6 @@ impl<'a> Tracking<'a> {
             .map(|run| (run.run_id, run))
             .collect();
         let mut histories = reader.histories(&ids).await?;
-        let mut conn = self.conn().await?;
-        let mut known = HashMap::new();
         let mut items = Vec::with_capacity(ids.len());
         for id in &ids {
             // A selected Run always has a revision; one read again is never
@@ -1350,9 +1281,8 @@ impl<'a> Tracking<'a> {
                 continue;
             };
             let history = histories.remove(id).unwrap_or_default();
-            items.push(Self::summarize(&mut conn, &mut known, &run, &history).await?);
+            items.push(Self::summarize(&run, &history)?);
         }
-        conn.commit().await.map_err(registry_db_error)?;
         let complete = items
             .iter()
             .all(|item| item.recording == Recording::Complete);
@@ -1364,11 +1294,11 @@ impl<'a> Tracking<'a> {
     }
 
     /// One page of the Run `run_id`'s observations of metric `name`, in
-    /// recording order, narrowed to the exact contexts `query` names.
+    /// recording order.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed context
-    /// reference, page size, or cursor, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed page size
+    /// or cursor, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
     /// the permission denial, and read errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.metrics", %run_id))]
     pub async fn metric_history(
@@ -1384,36 +1314,8 @@ impl<'a> Tracking<'a> {
         .page_size()?;
         let after: Option<(i64, i64)> = query.cursor.as_deref().map(position).transpose()?;
         let (reader, run) = self.read(run_id, "experiment.run.metrics").await?;
-        let mut conn = self.conn().await?;
-        let mut contexts = [None, None];
-        for (slot, (field, card)) in contexts
-            .iter_mut()
-            .zip([("model", &query.model), ("data", &query.data)])
-        {
-            let Some(card) = card else { continue };
-            let card: CardRef = card.parse().map_err(|_| {
-                WyrdError::experiment_invalid_input(field, "is not an exact Card reference")
-            })?;
-            match Self::uid(&mut conn, &card).await? {
-                Some(uid) => *slot = Some(uid),
-                // A context that is no Card has no observations.
-                None => {
-                    return Ok(Page {
-                        items: Vec::new(),
-                        next_cursor: None,
-                        recording: recording(run.complete),
-                    });
-                }
-            }
-        }
         let mut points = reader
-            .metric_history(
-                run.run_id,
-                name,
-                (contexts[0].as_deref(), contexts[1].as_deref()),
-                after,
-                size + 1,
-            )
+            .metric_history(run.run_id, name, after, size + 1)
             .await?;
         let more = points.len() > size;
         points.truncate(size);
@@ -1421,14 +1323,8 @@ impl<'a> Tracking<'a> {
             Some(last) if more => Some(cursor(&(last.sequence, last.ordinal))?),
             _ => None,
         };
-        let mut known = HashMap::new();
-        let mut items = Vec::with_capacity(points.len());
-        for point in &points {
-            items.push(Self::point(&mut conn, &mut known, point).await?);
-        }
-        conn.commit().await.map_err(registry_db_error)?;
         Ok(Page {
-            items,
+            items: points.iter().map(point).collect(),
             next_cursor,
             recording: recording(run.complete),
         })
@@ -1492,18 +1388,15 @@ impl<'a> Tracking<'a> {
             Some((key, ..)) if more => Some(cursor(key)?),
             _ => None,
         };
-        let mut conn = self.conn().await?;
-        let mut known = HashMap::new();
         let mut items = Vec::with_capacity(listed.len());
         for ((path, ..), selected, association) in listed {
             items.push(RunArtifact {
                 path,
-                card: Self::named(&mut conn, &mut known, &association.row.card_uid).await?,
+                card: association.row.card()?,
                 recorded_at: association.recorded_at,
                 current: selected,
             });
         }
-        conn.commit().await.map_err(registry_db_error)?;
         Ok(Page {
             items,
             next_cursor,

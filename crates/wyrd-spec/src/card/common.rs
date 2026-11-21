@@ -23,6 +23,21 @@ pub enum ParameterValue {
     Json(serde_json::Value),
 }
 
+impl ParameterValue {
+    /// The value's wire discriminator: `int`, `float`, `str`, `bool` or
+    /// `json`.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "int",
+            Self::Float(_) => "float",
+            Self::Str(_) => "str",
+            Self::Bool(_) => "bool",
+            Self::Json(_) => "json",
+        }
+    }
+}
+
 impl From<i64> for ParameterValue {
     /// An integer parameter value.
     fn from(value: i64) -> Self {

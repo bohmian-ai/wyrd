@@ -12,7 +12,7 @@ use utoipa_axum::routes;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::experiment::{
     EndRunRequest, MetricHistoryQuery, MetricPoint, Page, RecordRunRequest, RecordRunResponse,
-    ResumedRun, RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
+    RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
 };
 use wyrd_spec::vala::ids::RunId;
 
@@ -131,7 +131,7 @@ async fn get_run_http(
     path = "/experiments/runs/{run_id}/resume",
     params(("run_id" = String, Path, description = "Server-minted Run id")),
     responses(
-        (status = 200, description = "The resumed Run and the Model and Data Cards it has associated", body = ResumedRun),
+        (status = 200, description = "The resumed Run", body = RunSummary),
         (status = 404, description = "The tenant has no such Run (WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
         (status = 409, description = "The Run ended (WYRD_EXPERIMENT_409_RUN_CLOSED)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -145,7 +145,7 @@ async fn resume_run_http(
     State(state): State<AppState>,
     caller: Caller,
     run_id: Result<Path<RunId>, PathRejection>,
-) -> Result<Json<ResumedRun>, WyrdErrorResponse> {
+) -> Result<Json<RunSummary>, WyrdErrorResponse> {
     let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(Tracking::new(&state, &caller).resume(&run_id).await?))
 }

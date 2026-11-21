@@ -1,4 +1,4 @@
-//! Tracking history in the four `bifrost.experiments` tables.
+//! Tracking history in the five `bifrost.experiments` tables.
 //!
 //! [`Operation`] projects what one accepted Run operation records into the
 //! rows of each table. [`HistoryReader`] is the one owner of every recorded
@@ -27,8 +27,8 @@ use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::DomainTable;
 use vala_bifrost_redux::tables::experiments::{
-    AssociationsTable, EXPERIMENT_CARD_UID, MetricsTable, ParametersTable, RECORD_ORDINAL,
-    RUN_SEQUENCE, RunsTable,
+    AssociationsTable, EXPERIMENT_CARD_UID, HardwareTable, MetricsTable, ParametersTable,
+    RECORD_ORDINAL, RUN_SEQUENCE, RUN_STARTED_AT, RunsTable,
 };
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder, variant_cell_to_json};
 use wyrd_runtime::principal::PrincipalId;
@@ -36,7 +36,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::card::ParameterValue;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
-    CardRole, Comparison, HardwareLimitation, Metric, Parameter, RunStatus, SortDirection,
+    CardRole, Comparison, HardwareLimitation, HardwareMeasurement, Metric, Parameter, RunStatus,
+    RunTableOutput, SortDirection,
 };
 use wyrd_spec::metadata::Labels;
 use wyrd_spec::vala::BifrostError;
@@ -59,21 +60,19 @@ pub(super) struct Operation<'a> {
     pub run_id: Uuid,
     /// The Run's exact Experiment version.
     pub experiment_uid: &'a str,
+    /// When the Run started, which every child row carries.
+    pub started_at: DateTime<Utc>,
     /// The operation's accepted sequence.
     pub sequence: i64,
 }
 
-/// One metric observation with its context resolved to exact Card versions.
+/// One metric observation with its observation instant.
 #[derive(Debug, Clone)]
 pub(super) struct MetricRow<'a> {
     /// The observation.
     pub metric: &'a Metric,
     /// When the producer observed it.
     pub observed_at: DateTime<Utc>,
-    /// The exact Model the value was measured for.
-    pub model_uid: Option<String>,
-    /// The exact Data the value was measured on.
-    pub data_uid: Option<String>,
 }
 
 /// One Card association resolved to its exact Card version.
@@ -83,6 +82,10 @@ pub(super) struct AssociationRow {
     pub card_uid: String,
     /// The associated Card's kind, as its wire name.
     pub card_kind: String,
+    /// The associated Card's registered name.
+    pub card_name: String,
+    /// The associated Card's registered version.
+    pub card_version: String,
     /// Whether the Run consumed or produced the Card.
     pub role: CardRole,
     /// The user's purpose for the Card.
@@ -100,6 +103,8 @@ pub(super) struct Completion {
     pub parameters: i64,
     /// Metric observation rows the Run recorded, repeated samples included.
     pub metric_rows: i64,
+    /// Hardware measurement rows the Run recorded.
+    pub hardware_rows: i64,
     /// Association rows the Run recorded, superseded outputs included.
     pub association_rows: i64,
 }
@@ -108,6 +113,10 @@ pub(super) struct Completion {
 /// decodes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Revision {
+    /// Registered name of the Run's exact Experiment.
+    pub experiment_name: String,
+    /// Registered version of the Run's exact Experiment.
+    pub experiment_version: String,
     /// Display name.
     pub run_name: Option<String>,
     /// Parent Run of a child trial.
@@ -126,6 +135,10 @@ pub(super) struct Revision {
     pub labels: Labels,
     /// Exact Repository version the producing code came from.
     pub source_repository_uid: Option<String>,
+    /// Registered name of that Repository.
+    pub source_repository_name: Option<String>,
+    /// Registered version of that Repository.
+    pub source_repository_version: Option<String>,
     /// Producing commit.
     pub source_commit: Option<String>,
     /// Producing source location, recorded and never fetched.
@@ -136,6 +149,8 @@ pub(super) struct Revision {
     pub hardware_enabled: bool,
     /// Measurements the producer reported unavailable.
     pub hardware_limitations: Vec<HardwareLimitation>,
+    /// Native table outputs the Run has bound.
+    pub table_outputs: Vec<RunTableOutput>,
 }
 
 /// One Run as Bifrost currently shows it: its latest visible revision and
@@ -187,9 +202,9 @@ fn variants<T: serde::Serialize>(values: &[T]) -> Result<ArrayRef, WyrdError> {
 }
 
 impl Operation<'_> {
-    /// `rows` rows of table `T` in its staged schema: the Run, Experiment
-    /// and sequence columns, each column `column` supplies, and nulls for
-    /// the rest.
+    /// `rows` rows of table `T` in its staged schema: the Run, Experiment,
+    /// Run start and sequence columns, each column `column` supplies, and
+    /// nulls for the rest.
     ///
     /// # Errors
     /// Returns an internal error when a column does not fit the table.
@@ -213,6 +228,7 @@ impl Operation<'_> {
                         texts(std::iter::repeat_n(Some(self.experiment_uid), rows))
                     }
                     RUN_SEQUENCE => Arc::new(Int64Array::from(vec![self.sequence; rows])),
+                    RUN_STARTED_AT => instants(std::iter::repeat_n(Some(self.started_at), rows)),
                     name => match column(name)? {
                         Some(column) => column,
                         None => new_null_array(field.data_type(), rows),
@@ -248,28 +264,99 @@ impl Operation<'_> {
                     metrics.iter().map(|row| row.metric.step()),
                 )),
                 "observed_at" => instants(metrics.iter().map(|row| Some(row.observed_at))),
-                "model_card_uid" => texts(metrics.iter().map(|row| row.model_uid.as_deref())),
-                "data_card_uid" => texts(metrics.iter().map(|row| row.data_uid.as_deref())),
                 _ => return Ok(None),
             }))
         })
     }
 
-    /// The parameters the operation fixed.
+    /// The parameters the operation fixed, each value in the one slot its
+    /// type selects: an integer never passes through a float, and a JSON
+    /// value, JSON null included, stays structured.
     ///
     /// # Errors
     /// Returns an internal error when a value cannot be encoded.
     pub(super) fn parameters(&self, parameters: &[&Parameter]) -> Result<RecordBatch, WyrdError> {
+        let values = || parameters.iter().map(|parameter| parameter.value());
         self.batch::<ParametersTable>(parameters.len(), |name| {
             Ok(Some(match name {
                 "name" => texts(parameters.iter().map(|parameter| Some(parameter.name()))),
-                "value" => {
-                    let values: Vec<&ParameterValue> = parameters
-                        .iter()
-                        .map(|parameter| parameter.value())
-                        .collect();
-                    variants(&values)?
+                "value_type" => texts(values().map(|value| Some(value.type_name()))),
+                "value_int" => Arc::new(
+                    values()
+                        .map(|value| match value {
+                            ParameterValue::Int(value) => Some(*value),
+                            _ => None,
+                        })
+                        .collect::<Int64Array>(),
+                ),
+                "value_float" => Arc::new(
+                    values()
+                        .map(|value| match value {
+                            ParameterValue::Float(value) => Some(*value),
+                            _ => None,
+                        })
+                        .collect::<Float64Array>(),
+                ),
+                "value_string" => texts(values().map(|value| match value {
+                    ParameterValue::Str(value) => Some(value.as_str()),
+                    _ => None,
+                })),
+                "value_bool" => Arc::new(
+                    values()
+                        .map(|value| match value {
+                            ParameterValue::Bool(value) => Some(*value),
+                            _ => None,
+                        })
+                        .collect::<BooleanArray>(),
+                ),
+                "value_json" => {
+                    let mut column = VariantColumnBuilder::with_capacity(parameters.len());
+                    for value in values() {
+                        match value {
+                            ParameterValue::Json(json) => column.append(
+                                &EncodedVariant::from_json(json)
+                                    .map_err(|error| internal(format!("{error:?}")))?,
+                            ),
+                            _ => column.append_null(),
+                        }
+                    }
+                    column.finish()
                 }
+                _ => return Ok(None),
+            }))
+        })
+    }
+
+    /// The operation's hardware measurements, in request order.
+    ///
+    /// # Errors
+    /// Returns an internal error when the rows cannot be built.
+    pub(super) fn hardware(
+        &self,
+        measurements: &[HardwareMeasurement],
+    ) -> Result<RecordBatch, WyrdError> {
+        self.batch::<HardwareTable>(measurements.len(), |name| {
+            Ok(Some(match name {
+                RECORD_ORDINAL => Self::ordinals(measurements.len()),
+                "producer_id" => texts(
+                    measurements
+                        .iter()
+                        .map(|row| Some(row.producer_id.as_str())),
+                ),
+                "name" => texts(measurements.iter().map(|row| Some(row.name.as_str()))),
+                "value" => Arc::new(Float64Array::from_iter_values(
+                    measurements.iter().map(|row| row.value),
+                )),
+                "observed_at" => instants(measurements.iter().map(|row| Some(row.observed_at))),
+                "unit" => texts(measurements.iter().map(|row| Some(row.unit.as_str()))),
+                "scope" => texts(measurements.iter().map(|row| Some(row.scope.as_str()))),
+                "resource_key" => texts(measurements.iter().map(|row| row.resource_key.as_deref())),
+                "sample_interval_ms" => Arc::new(
+                    measurements
+                        .iter()
+                        .map(|row| row.sample_interval_ms)
+                        .collect::<Int64Array>(),
+                ),
                 _ => return Ok(None),
             }))
         })
@@ -288,6 +375,12 @@ impl Operation<'_> {
                 RECORD_ORDINAL => Self::ordinals(associations.len()),
                 "card_uid" => texts(associations.iter().map(|row| Some(row.card_uid.as_str()))),
                 "card_kind" => texts(associations.iter().map(|row| Some(row.card_kind.as_str()))),
+                "card_name" => texts(associations.iter().map(|row| Some(row.card_name.as_str()))),
+                "card_version" => texts(
+                    associations
+                        .iter()
+                        .map(|row| Some(row.card_version.as_str())),
+                ),
                 "role" => texts(associations.iter().map(|row| Some(row.role.as_str()))),
                 "context" => texts(associations.iter().map(|row| row.context.as_deref())),
                 "logical_path" => texts(associations.iter().map(|row| row.path.as_deref())),
@@ -298,8 +391,9 @@ impl Operation<'_> {
 
     /// The Run's state after the operation, as its one revision row.
     ///
-    /// A terminal revision carries its closed sequence and all three
-    /// expected totals; a running one carries none of them.
+    /// A terminal revision carries its closed sequence, all four expected
+    /// totals and each table output's row total; a running one carries
+    /// none of them.
     ///
     /// # Errors
     /// Returns an internal error when the row cannot be built.
@@ -310,6 +404,8 @@ impl Operation<'_> {
         };
         self.batch::<RunsTable>(1, |name| {
             Ok(Some(match name {
+                "experiment_name" => texts([Some(revision.experiment_name.as_str())]),
+                "experiment_version" => texts([Some(revision.experiment_version.as_str())]),
                 "run_name" => texts([revision.run_name.as_deref()]),
                 "parent_run_id" => texts([parent.as_deref()]),
                 "status" => texts([Some(revision.status.as_str())]),
@@ -318,15 +414,21 @@ impl Operation<'_> {
                 "closed_sequence" => total(|completion| completion.closed_sequence),
                 "expected_parameter_count" => total(|completion| completion.parameters),
                 "expected_metric_rows" => total(|completion| completion.metric_rows),
+                "expected_hardware_rows" => total(|completion| completion.hardware_rows),
                 "expected_association_rows" => total(|completion| completion.association_rows),
                 "description" => texts([revision.description.as_deref()]),
                 "labels" => variants(&[&revision.labels])?,
                 "source_repository_uid" => texts([revision.source_repository_uid.as_deref()]),
+                "source_repository_name" => texts([revision.source_repository_name.as_deref()]),
+                "source_repository_version" => {
+                    texts([revision.source_repository_version.as_deref()])
+                }
                 "source_commit" => texts([revision.source_commit.as_deref()]),
                 "source_uri" => texts([revision.source_uri.as_deref()]),
                 "source_dirty" => Arc::new(BooleanArray::from(vec![revision.source_dirty])),
                 "hardware_enabled" => Arc::new(BooleanArray::from(vec![revision.hardware_enabled])),
                 "hardware_limitations" => limitations(&revision.hardware_limitations)?,
+                "table_outputs" => table_outputs(&revision.table_outputs)?,
                 _ => return Ok(None),
             }))
         })
@@ -365,6 +467,43 @@ fn limitations(limitations: &[HardwareLimitation]) -> Result<ArrayRef, WyrdError
     Ok(Arc::new(list))
 }
 
+/// One row's `table_outputs` list.
+///
+/// # Errors
+/// Returns an internal error when the list does not fit the column type.
+fn table_outputs(outputs: &[RunTableOutput]) -> Result<ArrayRef, WyrdError> {
+    let DataType::List(item) = RunsTable::table_outputs_type() else {
+        return Err(internal("table outputs are a list"));
+    };
+    let DataType::Struct(fields) = item.data_type().clone() else {
+        return Err(internal("a table output is a struct"));
+    };
+    let columns = vec![
+        texts(outputs.iter().map(|output| Some(output.name.as_str()))),
+        texts(outputs.iter().map(|output| Some(output.table_uid.as_str()))),
+        texts(
+            outputs
+                .iter()
+                .map(|output| Some(output.table_name.as_str())),
+        ),
+        Arc::new(
+            outputs
+                .iter()
+                .map(|output| output.expected_rows)
+                .collect::<Int64Array>(),
+        ) as ArrayRef,
+    ];
+    let items = StructArray::try_new(fields, columns, None).map_err(internal)?;
+    let list = ListArray::try_new(
+        item,
+        OffsetBuffer::from_lengths([outputs.len()]),
+        Arc::new(items),
+        None,
+    )
+    .map_err(internal)?;
+    Ok(Arc::new(list))
+}
+
 /// One recorded metric observation.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RecordedMetric {
@@ -378,10 +517,6 @@ pub(super) struct RecordedMetric {
     pub observed_at: DateTime<Utc>,
     /// When the server recorded it.
     pub recorded_at: DateTime<Utc>,
-    /// Exact Model context.
-    pub model_uid: Option<String>,
-    /// Exact Data context.
-    pub data_uid: Option<String>,
     /// Sequence of the operation that recorded it.
     pub sequence: i64,
     /// Position within that operation.
@@ -444,39 +579,11 @@ impl Scope<'_> {
     }
 }
 
-/// One metric series a search names: a metric in the exact contexts given,
-/// or in any context where none is.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Series<'a> {
-    /// Metric name.
-    pub name: &'a str,
-    /// Exact Model context.
-    pub model_uid: Option<&'a str>,
-    /// Exact Data context.
-    pub data_uid: Option<&'a str>,
-}
-
-impl Series<'_> {
-    /// The predicate selecting this series' rows of the `series` projection.
-    fn filter(self) -> String {
-        let mut filter = format!("name = {}", ObservationWindow::text(self.name));
-        for (column, uid) in [
-            ("model_card_uid", self.model_uid),
-            ("data_card_uid", self.data_uid),
-        ] {
-            if let Some(uid) = uid {
-                filter = format!("{filter} AND {column} = {}", ObservationWindow::text(uid));
-            }
-        }
-        filter
-    }
-}
-
 /// A condition on the latest value of a metric series.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SeriesPredicate<'a> {
-    /// The series; without a context any series of the name may satisfy it.
-    pub series: Series<'a>,
+    /// Name of the Run's metric series.
+    pub name: &'a str,
     /// Comparison to apply.
     pub op: Comparison,
     /// Finite value compared against.
@@ -501,8 +608,8 @@ pub(super) enum OrderBy<'a> {
     Started,
     /// When the Run ended.
     Ended,
-    /// The latest value of one metric series.
-    Metric(Series<'a>),
+    /// The latest value of the Run's metric series of this name.
+    Metric(&'a str),
 }
 
 /// The Runs one search page selects, every filter of which must hold.
@@ -566,6 +673,7 @@ impl HistoryReader {
             RunsTable::NAME,
             ParametersTable::NAME,
             MetricsTable::NAME,
+            HardwareTable::NAME,
             AssociationsTable::NAME,
         ]
         .map(|name| TableRef::new(BifrostNamespace::Experiments, name));
@@ -695,17 +803,16 @@ impl HistoryReader {
         // sequential.
         let parameters = self
             .rows(format!(
-                "SELECT {RUN_ID}, name, value FROM bifrost.experiments.parameters AS history \
-                 WHERE {}",
+                "SELECT {RUN_ID}, name, value_type, value_int, value_float, value_string, \
+                        value_bool, value_json \
+                   FROM bifrost.experiments.parameters AS history WHERE {}",
                 scope.on("history")
             ))
             .await?;
         let latest = self.rows(Self::latest_sql(scope)).await?;
         for batch in &parameters {
             for row in 0..batch.num_rows() {
-                let value = variant_cell_to_json(column(batch, "value")?.as_ref(), row)
-                    .map_err(|error| internal(format!("{error:?}")))?;
-                let value = serde_json::from_value(value).map_err(internal)?;
+                let value = parameter(batch, row)?;
                 if let Some(history) = histories.get_mut(&run(batch, row)?) {
                     history
                         .parameters
@@ -721,13 +828,9 @@ impl HistoryReader {
             }
         }
         for history in histories.values_mut() {
-            history.latest.sort_by(|left, right| {
-                (&left.name, &left.model_uid, &left.data_uid).cmp(&(
-                    &right.name,
-                    &right.model_uid,
-                    &right.data_uid,
-                ))
-            });
+            history
+                .latest
+                .sort_by(|left, right| left.name.cmp(&right.name));
         }
         Ok(histories)
     }
@@ -743,8 +846,8 @@ impl HistoryReader {
     ) -> Result<Vec<RecordedAssociation>, WyrdError> {
         let batches = self
             .rows(format!(
-                "SELECT card_uid, card_kind, role, context, logical_path, {RUN_SEQUENCE}, \
-                        {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
+                "SELECT card_uid, card_kind, card_name, card_version, role, context, \
+                        logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
                  FROM bifrost.experiments.associations AS history WHERE {}",
                 Scope::Runs(&[run]).on("history")
             ))
@@ -756,6 +859,8 @@ impl HistoryReader {
                     row: AssociationRow {
                         card_uid: required(batch, "card_uid", row)?,
                         card_kind: required(batch, "card_kind", row)?,
+                        card_name: required(batch, "card_name", row)?,
+                        card_version: required(batch, "card_version", row)?,
                         role: CardRole::parse(&required(batch, "role", row)?)
                             .ok_or_else(|| internal("an association has an unknown role"))?,
                         context: text(batch, "context", row)?,
@@ -788,10 +893,10 @@ impl HistoryReader {
     /// whole recording is visible.
     ///
     /// A Run is complete only when its latest revision is terminal, names
-    /// the sequence it closed at, and the
-    /// distinct parameter names, metric rows and association rows visible
-    /// for that exact Experiment and Run through its closed sequence equal
-    /// the three totals the revision expects. A missing total, a missing
+    /// the sequence it closed at, and the distinct parameter names and the
+    /// metric, hardware and association rows visible for that exact
+    /// Experiment and Run through its closed sequence equal the four totals
+    /// the revision expects. A missing total, a missing
     /// row, or a row recorded after the closed sequence leaves it pending.
     fn complete_cte(scope: Scope<'_>) -> String {
         let counted = |name: &str, table: &str, count: &str| {
@@ -806,14 +911,16 @@ impl HistoryReader {
             )
         };
         format!(
-            "{}, {}, {}, complete AS (SELECT latest.{RUN_ID} FROM latest \
+            "{}, {}, {}, {}, complete AS (SELECT latest.{RUN_ID} FROM latest \
                LEFT JOIN parameter_counts ON parameter_counts.{RUN_ID} = latest.{RUN_ID} \
                LEFT JOIN metric_counts ON metric_counts.{RUN_ID} = latest.{RUN_ID} \
+               LEFT JOIN hardware_counts ON hardware_counts.{RUN_ID} = latest.{RUN_ID} \
                LEFT JOIN association_counts ON association_counts.{RUN_ID} = latest.{RUN_ID} \
               WHERE latest.status <> 'running' \
                 AND latest.closed_sequence IS NOT NULL \
                 AND coalesce(parameter_counts.seen, 0) = latest.expected_parameter_count \
                 AND coalesce(metric_counts.seen, 0) = latest.expected_metric_rows \
+                AND coalesce(hardware_counts.seen, 0) = latest.expected_hardware_rows \
                 AND coalesce(association_counts.seen, 0) = latest.expected_association_rows)",
             counted(
                 "parameter_counts",
@@ -821,6 +928,7 @@ impl HistoryReader {
                 "count(DISTINCT history.name)"
             ),
             counted("metric_counts", MetricsTable::NAME, "count(*)"),
+            counted("hardware_counts", HardwareTable::NAME, "count(*)"),
             counted("association_counts", AssociationsTable::NAME, "count(*)"),
         )
     }
@@ -828,13 +936,13 @@ impl HistoryReader {
     /// The `series` projection: the latest observation of every metric
     /// series of the Runs in `scope`.
     ///
-    /// A series is one metric name in one exact Model and Data context. Its
-    /// latest observation has the largest step, then the latest observation
-    /// time, then the last recorded position.
+    /// A series is one Run's metric name. Its latest observation has the
+    /// largest step, then the latest observation time, then the last
+    /// recorded position.
     fn series_cte(scope: Scope<'_>) -> String {
         format!(
             "series AS (SELECT {} FROM (SELECT {}, row_number() OVER (\
-                 PARTITION BY {RUN_ID}, name, model_card_uid, data_card_uid \
+                 PARTITION BY {RUN_ID}, name \
                  ORDER BY step DESC, observed_at DESC, {RUN_SEQUENCE} DESC, \
                           {RECORD_ORDINAL} DESC) AS series_position \
                FROM bifrost.experiments.metrics AS observation WHERE {}) AS ranked \
@@ -860,12 +968,14 @@ impl HistoryReader {
     fn recorded_sql(runs: &[Uuid]) -> String {
         let scope = Scope::Runs(runs);
         format!(
-            "WITH {}, {} SELECT latest.{RUN_ID}, latest.{EXPERIMENT_CARD_UID}, run_name, \
-                    parent_run_id, status, started_at, ended_at, closed_sequence, \
-                    expected_parameter_count, expected_metric_rows, \
-                    expected_association_rows, description, labels, source_repository_uid, \
-                    source_commit, source_uri, source_dirty, hardware_enabled, \
-                    hardware_limitations, complete.{RUN_ID} IS NOT NULL AS recording_complete \
+            "WITH {}, {} SELECT latest.{RUN_ID}, latest.{EXPERIMENT_CARD_UID}, \
+                    experiment_name, experiment_version, run_name, parent_run_id, status, \
+                    started_at, ended_at, closed_sequence, expected_parameter_count, \
+                    expected_metric_rows, expected_hardware_rows, expected_association_rows, \
+                    description, labels, source_repository_uid, source_repository_name, \
+                    source_repository_version, source_commit, source_uri, source_dirty, \
+                    hardware_enabled, hardware_limitations, table_outputs, \
+                    complete.{RUN_ID} IS NOT NULL AS recording_complete \
                FROM latest LEFT JOIN complete ON complete.{RUN_ID} = latest.{RUN_ID}",
             Self::latest_cte(scope),
             Self::complete_cte(scope),
@@ -897,14 +1007,10 @@ impl HistoryReader {
         let (sorted, join) = match selection.order_by {
             OrderBy::Started => (micros("started_at"), ""),
             OrderBy::Ended => (micros("ended_at"), ""),
-            OrderBy::Metric(series) => {
+            OrderBy::Metric(name) => {
                 projections.push(format!(
-                    "sorted AS (SELECT {RUN_ID}, value FROM (SELECT {RUN_ID}, value, \
-                         row_number() OVER (PARTITION BY {RUN_ID} \
-                           ORDER BY model_card_uid NULLS FIRST, data_card_uid NULLS FIRST) \
-                           AS context_position \
-                       FROM series WHERE {}) AS contexts WHERE context_position = 1)",
-                    series.filter()
+                    "sorted AS (SELECT {RUN_ID}, value FROM series WHERE name = {})",
+                    text(name)
                 ));
                 (
                     "sorted.value".to_owned(),
@@ -957,7 +1063,7 @@ impl HistoryReader {
                 format!(
                     "history.name = {} AND {}",
                     text(name),
-                    Self::parameter_is("history.value", value)
+                    Self::parameter_is("history", value)
                 ),
             ));
         }
@@ -981,8 +1087,9 @@ impl HistoryReader {
                 Comparison::Ge => ">=",
             };
             filters.push(format!(
-                "latest.{RUN_ID} IN (SELECT {RUN_ID} FROM series WHERE {} AND value {op} {:?})",
-                predicate.series.filter(),
+                "latest.{RUN_ID} IN (SELECT {RUN_ID} FROM series WHERE name = {} \
+                   AND value {op} {:?})",
+                text(predicate.name),
                 predicate.value
             ));
         }
@@ -1022,41 +1129,30 @@ impl HistoryReader {
         )
     }
 
-    /// The predicate that the parameter column `column` holds exactly
-    /// `value`: the same type and the same value.
-    ///
-    /// A number is compared as a number, converted so that a value of
-    /// another type under the same name is no match instead of an error. A
+    /// The predicate that the parameters row aliased `table` holds exactly
+    /// `value`: the same type in its own slot and the same value. A
     /// structured value is compared in Bifrost's one rendering of both
     /// sides, so key order and number spelling never decide a match.
-    fn parameter_is(column: &str, value: &ParameterValue) -> String {
+    fn parameter_is(table: &str, value: &ParameterValue) -> String {
         let text = ObservationWindow::text;
-        let held = format!("{column} ->> 'value'");
-        let (kind, same) = match value {
-            ParameterValue::Int(value) => ("int", format!("TRY_CAST({held} AS BIGINT) = {value}")),
-            ParameterValue::Float(value) => {
-                ("float", format!("TRY_CAST({held} AS DOUBLE) = {value:?}"))
-            }
-            ParameterValue::Str(value) => ("str", format!("{held} = {}", text(value))),
-            ParameterValue::Bool(value) => ("bool", format!("{held} = '{value}'")),
-            ParameterValue::Json(value) => (
-                "json",
-                format!(
-                    "to_json({column} -> 'value') = to_json(parse_json({}))",
-                    text(&value.to_string())
-                ),
+        let same = match value {
+            ParameterValue::Int(value) => format!("{table}.value_int = {value}"),
+            ParameterValue::Float(value) => format!("{table}.value_float = {value:?}"),
+            ParameterValue::Str(value) => format!("{table}.value_string = {}", text(value)),
+            ParameterValue::Bool(value) => format!("{table}.value_bool = {value}"),
+            ParameterValue::Json(value) => format!(
+                "to_json({table}.value_json) = to_json(parse_json({}))",
+                text(&value.to_string())
             ),
         };
-        format!("{column} ->> 'type' = '{kind}' AND {same}")
+        format!("{table}.value_type = '{}' AND {same}", value.type_name())
     }
 
     /// The query for up to `limit` observations of `run`'s metric `name`
-    /// in recording order, after the recorded position `after`, narrowed to
-    /// the exact Model and Data contexts given.
+    /// in recording order, after the recorded position `after`.
     fn metric_history_sql(
         run: Uuid,
         name: &str,
-        (model_uid, data_uid): (Option<&str>, Option<&str>),
         after: Option<(i64, i64)>,
         limit: usize,
     ) -> String {
@@ -1065,11 +1161,6 @@ impl HistoryReader {
             ObservationWindow::text(&run.to_string()),
             ObservationWindow::text(name)
         );
-        for (column, uid) in [("model_card_uid", model_uid), ("data_card_uid", data_uid)] {
-            if let Some(uid) = uid {
-                filter = format!("{filter} AND {column} = {}", ObservationWindow::text(uid));
-            }
-        }
         if let Some((sequence, ordinal)) = after {
             filter = format!(
                 "{filter} AND ({RUN_SEQUENCE} > {sequence} OR ({RUN_SEQUENCE} = {sequence} \
@@ -1085,11 +1176,10 @@ impl HistoryReader {
 
     /// Columns of one metric observation, in [`metric`] order.
     const METRIC_COLUMNS: &'static str = "run_id, name, value, step, observed_at, \
-         wyrd_ingested_at, model_card_uid, data_card_uid, run_sequence, record_ordinal";
+         wyrd_ingested_at, run_sequence, record_ordinal";
 
     /// Up to `limit` observations of `run`'s metric `name` in recording
-    /// order, after the recorded position `after`, narrowed to the exact
-    /// Model and Data contexts given.
+    /// order, after the recorded position `after`.
     ///
     /// # Errors
     /// Returns the query error when the read fails and an internal error
@@ -1098,18 +1188,11 @@ impl HistoryReader {
         &self,
         run: Uuid,
         name: &str,
-        (model_uid, data_uid): (Option<&str>, Option<&str>),
         after: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<Vec<RecordedMetric>, WyrdError> {
         let batches = self
-            .rows(Self::metric_history_sql(
-                run,
-                name,
-                (model_uid, data_uid),
-                after,
-                limit,
-            ))
+            .rows(Self::metric_history_sql(run, name, after, limit))
             .await?;
         let mut points = Vec::new();
         for batch in &batches {
@@ -1226,16 +1309,22 @@ fn recorded_run(batch: &RecordBatch, row: usize) -> Result<RecordedRun, WyrdErro
         total("closed_sequence")?,
         total("expected_parameter_count")?,
         total("expected_metric_rows")?,
+        total("expected_hardware_rows")?,
         total("expected_association_rows")?,
     ) {
-        (Some(closed_sequence), Some(parameters), Some(metric_rows), Some(association_rows)) => {
-            Some(Completion {
-                closed_sequence,
-                parameters,
-                metric_rows,
-                association_rows,
-            })
-        }
+        (
+            Some(closed_sequence),
+            Some(parameters),
+            Some(metric_rows),
+            Some(hardware_rows),
+            Some(association_rows),
+        ) => Some(Completion {
+            closed_sequence,
+            parameters,
+            metric_rows,
+            hardware_rows,
+            association_rows,
+        }),
         _ => None,
     };
     let labels = variant_cell_to_json(column(batch, "labels")?.as_ref(), row)
@@ -1259,10 +1348,31 @@ fn recorded_run(batch: &RecordBatch, row: usize) -> Result<RecordedRun, WyrdErro
             });
         }
     }
+    let outputs = column(batch, "table_outputs")?
+        .as_list_opt::<i32>()
+        .ok_or_else(|| internal("table outputs are not a list"))?;
+    let mut table_outputs = Vec::new();
+    if !outputs.is_null(row) {
+        let items = outputs.value(row);
+        let items = items
+            .as_struct_opt()
+            .ok_or_else(|| internal("a table output is not a struct"))?;
+        let items = RecordBatch::from(items);
+        for item in 0..items.num_rows() {
+            table_outputs.push(RunTableOutput {
+                name: required(&items, "name", item)?,
+                table_uid: required(&items, "table_uid", item)?,
+                table_name: required(&items, "table_name", item)?,
+                expected_rows: optional_int(&items, "expected_rows", item)?,
+            });
+        }
+    }
     Ok(RecordedRun {
         run_id: run(batch, row)?,
         experiment_uid: required(batch, EXPERIMENT_CARD_UID, row)?,
         revision: Revision {
+            experiment_name: required(batch, "experiment_name", row)?,
+            experiment_version: required(batch, "experiment_version", row)?,
             run_name: text(batch, "run_name", row)?,
             parent_run_id: text(batch, "parent_run_id", row)?
                 .map(|parent| Uuid::parse_str(&parent).map_err(internal))
@@ -1275,12 +1385,15 @@ fn recorded_run(batch: &RecordBatch, row: usize) -> Result<RecordedRun, WyrdErro
             description: text(batch, "description", row)?,
             labels: serde_json::from_value(labels).map_err(internal)?,
             source_repository_uid: text(batch, "source_repository_uid", row)?,
+            source_repository_name: text(batch, "source_repository_name", row)?,
+            source_repository_version: text(batch, "source_repository_version", row)?,
             source_commit: text(batch, "source_commit", row)?,
             source_uri: text(batch, "source_uri", row)?,
             source_dirty: flag(batch, "source_dirty", row)?,
             hardware_enabled: flag(batch, "hardware_enabled", row)?
                 .ok_or_else(|| internal("hardware_enabled is null"))?,
             hardware_limitations,
+            table_outputs,
         },
         complete: flag(batch, "recording_complete", row)?.unwrap_or(false),
     })
@@ -1292,6 +1405,40 @@ fn recorded_run(batch: &RecordBatch, row: usize) -> Result<RecordedRun, WyrdErro
 /// Returns an internal error when the cell is not a Run id.
 fn run(batch: &RecordBatch, row: usize) -> Result<Uuid, WyrdError> {
     Uuid::parse_str(&required(batch, RUN_ID, row)?).map_err(internal)
+}
+
+/// The parameter value of row `row` of `batch`, read from the slot its
+/// `value_type` selects.
+///
+/// # Errors
+/// Returns an internal error when the type is unknown or its slot is empty
+/// or malformed.
+fn parameter(batch: &RecordBatch, row: usize) -> Result<ParameterValue, WyrdError> {
+    let kind = required(batch, "value_type", row)?;
+    let empty = || internal(format!("a {kind} parameter has no value"));
+    Ok(match kind.as_str() {
+        "int" => ParameterValue::Int(optional_int(batch, "value_int", row)?.ok_or_else(empty)?),
+        "float" => ParameterValue::Float(
+            column(batch, "value_float")?
+                .as_primitive_opt::<Float64Type>()
+                .filter(|values| !values.is_null(row))
+                .map(|values| values.value(row))
+                .ok_or_else(empty)?,
+        ),
+        "str" => ParameterValue::Str(text(batch, "value_string", row)?.ok_or_else(empty)?),
+        "bool" => ParameterValue::Bool(flag(batch, "value_bool", row)?.ok_or_else(empty)?),
+        "json" => {
+            let json = column(batch, "value_json")?;
+            if json.is_null(row) {
+                return Err(empty());
+            }
+            ParameterValue::Json(
+                variant_cell_to_json(json.as_ref(), row)
+                    .map_err(|error| internal(format!("{error:?}")))?,
+            )
+        }
+        _ => return Err(internal(format!("a parameter has the unknown type {kind}"))),
+    })
 }
 
 /// Metric observation `row` of `batch`.
@@ -1310,8 +1457,6 @@ fn metric(batch: &RecordBatch, row: usize) -> Result<RecordedMetric, WyrdError> 
         step: int(batch, "step", row)?,
         observed_at: instant(batch, "observed_at", row)?,
         recorded_at: instant(batch, WYRD_INGESTED_AT, row)?,
-        model_uid: text(batch, "model_card_uid", row)?,
-        data_uid: text(batch, "data_card_uid", row)?,
         sequence: int(batch, RUN_SEQUENCE, row)?,
         ordinal: int(batch, RECORD_ORDINAL, row)?,
     })
@@ -1338,14 +1483,14 @@ mod tests {
             .expect("a valid instant")
     }
 
-    /// One observation to record: metric name, value, step, the second it
-    /// was observed, and its exact Model context.
-    type Sample<'a> = (&'a str, f64, i64, i64, Option<&'a str>);
+    /// One observation to record: metric name, value, step, and the second
+    /// it was observed.
+    type Sample<'a> = (&'a str, f64, i64, i64);
 
     /// The Experiment every fixture Run belongs to.
     const EXPERIMENT: &str = "experiment-uid";
 
-    /// The four tracking tables as Bifrost holds them: every row is staged by
+    /// The five tracking tables as Bifrost holds them: every row is staged by
     /// the production writer and gains the ingest time the catalog adds, and
     /// every read runs a production query through the production decoder.
     struct Warehouse {
@@ -1354,13 +1499,9 @@ mod tests {
     }
 
     impl Warehouse {
-        /// The four tables, empty.
+        /// The five tables, empty.
         fn new() -> Self {
-            let empty = Operation {
-                run_id: Uuid::nil(),
-                experiment_uid: EXPERIMENT,
-                sequence: 0,
-            };
+            let empty = Warehouse::operation(Uuid::nil(), 0);
             let mut warehouse = Self {
                 tables: BTreeMap::new(),
             };
@@ -1379,6 +1520,11 @@ mod tests {
                 MetricsTable::NAME,
                 0,
                 empty.batch::<MetricsTable>(0, none).expect("rows"),
+            );
+            warehouse.hold(
+                HardwareTable::NAME,
+                0,
+                empty.batch::<HardwareTable>(0, none).expect("rows"),
             );
             warehouse.hold(
                 AssociationsTable::NAME,
@@ -1414,6 +1560,7 @@ mod tests {
             Operation {
                 run_id: run,
                 experiment_uid: EXPERIMENT,
+                started_at: at(0),
                 sequence,
             }
         }
@@ -1452,11 +1599,9 @@ mod tests {
             let rows: Vec<MetricRow<'_>> = metrics
                 .iter()
                 .zip(samples)
-                .map(|(metric, (.., observed, model))| MetricRow {
+                .map(|(metric, (.., observed))| MetricRow {
                     metric,
                     observed_at: at(*observed),
-                    model_uid: model.map(str::to_owned),
-                    data_uid: None,
                 })
                 .collect();
             let staged = Self::operation(run, sequence)
@@ -1478,6 +1623,8 @@ mod tests {
                 .map(|(card, role, path)| AssociationRow {
                     card_uid: (*card).to_owned(),
                     card_kind: "Model".to_owned(),
+                    card_name: (*card).to_owned(),
+                    card_version: "1.0.0".to_owned(),
                     role: *role,
                     context: None,
                     path: path.map(str::to_owned),
@@ -1578,6 +1725,8 @@ mod tests {
     /// `completion` says its history holds.
     fn revision(started: i64, completion: Option<Completion>) -> Revision {
         Revision {
+            experiment_name: "experiment".to_owned(),
+            experiment_version: "1.0.0".to_owned(),
             run_name: Some("trial".to_owned()),
             parent_run_id: None,
             status: if completion.is_some() {
@@ -1591,15 +1740,18 @@ mod tests {
             description: None,
             labels: Labels::new(),
             source_repository_uid: None,
+            source_repository_name: None,
+            source_repository_version: None,
             source_commit: None,
             source_uri: None,
             source_dirty: None,
             hardware_enabled: false,
             hardware_limitations: Vec::new(),
+            table_outputs: Vec::new(),
         }
     }
 
-    /// A running revision expects nothing: its three totals are null, it
+    /// A running revision expects nothing: its four totals are null, it
     /// decodes without a completion, it is pending, and a complete-only
     /// search leaves it out.
     ///
@@ -1610,7 +1762,7 @@ mod tests {
         let run = Uuid::from_u128(1);
         let mut warehouse = Warehouse::new();
         warehouse.revise(run, 0, &revision(0, None));
-        warehouse.observe(run, 1, &[("auc", 0.5, 1, 10, None)]);
+        warehouse.observe(run, 1, &[("auc", 0.5, 1, 10)]);
 
         let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
 
@@ -1635,6 +1787,7 @@ mod tests {
                 closed_sequence: 1,
                 parameters: 0,
                 metric_rows: 0,
+                hardware_rows: 0,
                 association_rows: 0,
             }),
         );
@@ -1669,6 +1822,7 @@ mod tests {
                 closed_sequence: 5,
                 parameters: 2,
                 metric_rows: 3,
+                hardware_rows: 0,
                 association_rows: 2,
             }),
         );
@@ -1679,19 +1833,15 @@ mod tests {
         warehouse.revise(run, 5, &ended);
         warehouse.fix(run, 1, &[("depth", ParameterValue::Int(6))]);
         warehouse.fix(run, 2, &[("depth", ParameterValue::Int(6))]);
-        warehouse.observe(
-            run,
-            1,
-            &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
-        );
+        warehouse.observe(run, 1, &[("auc", 0.9, 2, 20), ("auc", 0.9, 2, 20)]);
         warehouse.associate(run, 1, &[("model-a", CardRole::Output, Some("model/best"))]);
         // Rows that are not the missing ones: recorded after the Run closed,
         // or by another Run.
         warehouse.fix(run, 6, &[("late", ParameterValue::Bool(true))]);
-        warehouse.observe(run, 6, &[("auc", 1.0, 3, 30, None)]);
+        warehouse.observe(run, 6, &[("auc", 1.0, 3, 30)]);
         warehouse.associate(run, 6, &[("model-c", CardRole::Input, None)]);
         warehouse.fix(other, 1, &[("rate", ParameterValue::Float(0.1))]);
-        warehouse.observe(other, 1, &[("auc", 0.1, 1, 10, None)]);
+        warehouse.observe(other, 1, &[("auc", 0.1, 1, 10)]);
         warehouse.associate(other, 1, &[("model-b", CardRole::Input, None)]);
 
         // The missing rows become visible one type at a time.
@@ -1703,7 +1853,7 @@ mod tests {
         seen.push(state(&warehouse).await);
         warehouse.fix(run, 3, &[("rate", ParameterValue::Float(0.1))]);
         seen.push(state(&warehouse).await);
-        warehouse.observe(run, 3, &[("loss", 0.2, 2, 21, None)]);
+        warehouse.observe(run, 3, &[("loss", 0.2, 2, 21)]);
         seen.push(state(&warehouse).await);
         warehouse.associate(run, 4, &[("model-b", CardRole::Output, Some("model/best"))]);
         seen.push(state(&warehouse).await);
@@ -1785,7 +1935,7 @@ mod tests {
         let (untotalled, unclosed, impossible) =
             (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         let mut warehouse = Warehouse::new();
-        // Terminal revisions that expect nothing, one without its three
+        // Terminal revisions that expect nothing, one without its four
         // totals and one without its closed sequence.
         for (run, missing) in [(untotalled, "expected_"), (unclosed, "closed_sequence")] {
             let staged = Warehouse::operation(run, 1)
@@ -1795,6 +1945,7 @@ mod tests {
                         closed_sequence: 1,
                         parameters: 0,
                         metric_rows: 0,
+                        hardware_rows: 0,
                         association_rows: 0,
                     }),
                 ))
@@ -1824,6 +1975,7 @@ mod tests {
                     closed_sequence: 1,
                     parameters: 0,
                     metric_rows: -1,
+                    hardware_rows: 0,
                     association_rows: 0,
                 }),
             ),
@@ -1840,9 +1992,9 @@ mod tests {
         assert_eq!(pending, [untotalled, unclosed, impossible]);
     }
 
-    /// The latest observation of a series is its highest step, then its
-    /// newest observation, then its last recorded position; a context is its
-    /// own series and another Run's rows are not read.
+    /// The latest observation of a Run's series of one name is its highest
+    /// step, then its newest observation, then its last recorded position;
+    /// another Run's rows are not read.
     ///
     /// # Panics
     /// Panics when a series' latest value is another observation's.
@@ -1854,9 +2006,9 @@ mod tests {
             run,
             1,
             &[
-                ("auc", 0.5, 1, 10, None),
-                ("auc", 0.7, 2, 11, Some("model-a")),
-                ("loss", 0.3, 5, 12, None),
+                ("auc", 0.5, 1, 10),
+                ("auc", 0.7, 2, 11),
+                ("loss", 0.3, 5, 12),
             ],
         );
         // A later operation logs a higher step, an older step again, and
@@ -1865,59 +2017,48 @@ mod tests {
             run,
             2,
             &[
-                ("auc", 0.9, 2, 20, None),
-                ("auc", 0.6, 1, 21, None),
-                ("loss", 0.2, 5, 12, None),
-                ("loss", 0.1, 5, 12, None),
+                ("auc", 0.9, 2, 20),
+                ("auc", 0.6, 1, 21),
+                ("loss", 0.2, 5, 12),
+                ("loss", 0.1, 5, 12),
             ],
         );
-        warehouse.observe(run, 3, &[("auc", 0.8, 2, 15, None)]);
-        warehouse.observe(other, 9, &[("auc", 1.0, 99, 99, None)]);
+        warehouse.observe(run, 3, &[("auc", 0.8, 2, 15)]);
+        warehouse.observe(other, 9, &[("auc", 1.0, 99, 99)]);
 
-        let mut latest: Vec<(String, Option<String>, f64)> = warehouse
+        let mut latest: Vec<(String, f64)> = warehouse
             .observations(&HistoryReader::latest_sql(Scope::Runs(&[run])))
             .await
             .into_iter()
-            .map(|metric| (metric.name, metric.model_uid, metric.value))
+            .map(|metric| (metric.name, metric.value))
             .collect();
-        latest.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        latest.sort_by(|left, right| left.0.cmp(&right.0));
 
-        assert_eq!(
-            latest,
-            [
-                ("auc".to_owned(), None, 0.9),
-                ("auc".to_owned(), Some("model-a".to_owned()), 0.7),
-                ("loss".to_owned(), None, 0.1),
-            ]
-        );
+        assert_eq!(latest, [("auc".to_owned(), 0.9), ("loss".to_owned(), 0.1)]);
     }
 
     /// A metric's history is every sample in recording order, repeated
-    /// samples included, continued after a recorded position, bounded by the
-    /// page size, and narrowed to an exact context.
+    /// samples included, continued after a recorded position, and bounded by
+    /// the page size.
     ///
     /// # Panics
     /// Panics when a page holds other samples or another order.
     #[tokio::test]
-    async fn history_pages_in_recording_order_within_a_context() {
+    async fn history_pages_in_recording_order() {
         let run = Uuid::from_u128(1);
         let mut warehouse = Warehouse::new();
-        warehouse.observe(
-            run,
-            2,
-            &[("auc", 0.9, 2, 20, None), ("auc", 0.9, 2, 20, None)],
-        );
+        warehouse.observe(run, 2, &[("auc", 0.9, 2, 20), ("auc", 0.9, 2, 20)]);
         warehouse.observe(
             run,
             1,
             &[
-                ("auc", 0.5, 1, 10, None),
-                ("loss", 0.3, 1, 10, None),
-                ("auc", 0.7, 1, 10, Some("model-a")),
+                ("auc", 0.5, 1, 10),
+                ("loss", 0.3, 1, 10),
+                ("auc", 0.7, 1, 10),
             ],
         );
-        let page = async |context, after, limit| -> Vec<(i64, i64, f64)> {
-            let sql = HistoryReader::metric_history_sql(run, "auc", (context, None), after, limit);
+        let page = async |after, limit| -> Vec<(i64, i64, f64)> {
+            let sql = HistoryReader::metric_history_sql(run, "auc", after, limit);
             warehouse
                 .observations(&sql)
                 .await
@@ -1927,14 +2068,10 @@ mod tests {
         };
 
         assert_eq!(
-            page(None, None, 10).await,
+            page(None, 10).await,
             [(1, 0, 0.5), (1, 2, 0.7), (2, 0, 0.9), (2, 1, 0.9)]
         );
-        assert_eq!(page(None, None, 2).await, [(1, 0, 0.5), (1, 2, 0.7)]);
-        assert_eq!(
-            page(None, Some((1, 2)), 10).await,
-            [(2, 0, 0.9), (2, 1, 0.9)]
-        );
-        assert_eq!(page(Some("model-a"), None, 10).await, [(1, 2, 0.7)]);
+        assert_eq!(page(None, 2).await, [(1, 0, 0.5), (1, 2, 0.7)]);
+        assert_eq!(page(Some((1, 2)), 10).await, [(2, 0, 0.9), (2, 1, 0.9)]);
     }
 }

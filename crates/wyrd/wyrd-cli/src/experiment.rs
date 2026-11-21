@@ -109,12 +109,6 @@ pub struct MetricsArgs {
     /// Metric name, as recorded.
     #[arg(value_name = "NAME")]
     pub name: String,
-    /// Only samples of this exact Model context, as `Model/name@version`.
-    #[arg(long)]
-    pub model: Option<String>,
-    /// Only samples of this exact Data context, as `Data/name@version`.
-    #[arg(long)]
-    pub data: Option<String>,
     /// Page size and continuation.
     #[command(flatten)]
     pub page: PageArgs,
@@ -209,8 +203,6 @@ pub async fn dispatch(command: ExperimentCommand) -> Result<ExitCode, WyrdCliErr
         }
         ExperimentCommand::Metrics(args) => {
             let query = MetricHistoryQuery {
-                model: args.model,
-                data: args.data,
                 cursor: args.page.cursor,
                 limit: args.page.limit,
             };

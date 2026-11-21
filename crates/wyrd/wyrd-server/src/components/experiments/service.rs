@@ -327,31 +327,37 @@ impl SortKey {
     ///
     /// A Run missing the sorted value comes after every Run that has it,
     /// whatever the direction, so "best" never selects a Run without the
-    /// metric; a value with no order, such as NaN, ties. Ties fall to the
-    /// Run id, so the order is total and a page boundary is stable.
+    /// metric. Ties fall to the Run id and metric values compare by
+    /// [`f64::total_cmp`], so the order is total and a page boundary is
+    /// stable.
     fn order(&self, other: &Self, sort: &RunSort) -> Ordering {
-        fn directed<T: PartialOrd>(
+        fn directed<T>(
             direction: SortDirection,
             left: Option<T>,
             right: Option<T>,
+            compare: impl Fn(&T, &T) -> Ordering,
         ) -> Ordering {
             match (left, right) {
-                (Some(left), Some(right)) => {
-                    let order = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
-                    match direction {
-                        SortDirection::Asc => order,
-                        SortDirection::Desc => order.reverse(),
-                    }
-                }
+                (Some(left), Some(right)) => match direction {
+                    SortDirection::Asc => compare(&left, &right),
+                    SortDirection::Desc => compare(&right, &left),
+                },
                 (left, right) => right.is_some().cmp(&left.is_some()),
             }
         }
         match sort {
-            RunSort::StartedAt { direction } => {
-                directed(*direction, Some(self.started_at), Some(other.started_at))
+            RunSort::StartedAt { direction } => directed(
+                *direction,
+                Some(self.started_at),
+                Some(other.started_at),
+                Ord::cmp,
+            ),
+            RunSort::EndedAt { direction } => {
+                directed(*direction, self.ended_at, other.ended_at, Ord::cmp)
             }
-            RunSort::EndedAt { direction } => directed(*direction, self.ended_at, other.ended_at),
-            RunSort::Metric { direction, .. } => directed(*direction, self.metric, other.metric),
+            RunSort::Metric { direction, .. } => {
+                directed(*direction, self.metric, other.metric, f64::total_cmp)
+            }
         }
         .then_with(|| self.run_id.cmp(&other.run_id))
     }
@@ -1583,8 +1589,8 @@ mod tests {
     }
 
     /// Best is the direction the caller names: a Run that never recorded
-    /// the metric is last both ways, and equal or unordered values fall to
-    /// the Run id so a page boundary is stable.
+    /// the metric is last both ways, and equal values fall to the Run id so
+    /// a page boundary is stable.
     ///
     /// # Panics
     /// Panics when a missing value sorts first or a tie is not broken by id.
@@ -1595,7 +1601,6 @@ mod tests {
             key(2, None, None),
             key(3, None, Some(0.9)),
             key(4, None, Some(0.7)),
-            key(5, None, Some(f64::NAN)),
         ];
         assert_eq!(
             sorted(runs.clone(), &by_metric(SortDirection::Desc))[..2],

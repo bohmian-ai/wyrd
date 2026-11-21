@@ -161,15 +161,14 @@ fields!(Experiment [card.spec] {
 });
 
 card_kind!(
-    /// An Mcp Card: an MCP server and the tools it exposes.
+    /// An Mcp Card: one external Streamable HTTP MCP connection.
     Mcp => Mcp
 );
 
 fields!(Mcp [card.spec] {
     one description: Value = "description";
-    one server_name: Value = "server_name";
     one transport: Value = "transport";
-    list tool_refs, add_tool_ref: FieldValue = "tool_refs";
+    one url: Value = "url";
     list scopes, add_scope: Value = "scopes";
     map details, add_detail: Value = "details";
 });

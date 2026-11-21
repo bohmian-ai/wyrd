@@ -229,7 +229,7 @@ test("every_native_family_constructs_canonical_specs", () => {
       ),
       "Experiment",
     ],
-    [new Mcp("authored", { version: "1.0.0", server_name: "files", transport: "stdio" }).addScope("read"), "Mcp"],
+    [new Mcp("authored", { version: "1.0.0", transport: "http", url: "https://files.example/mcp" }).addScope("read"), "Mcp"],
     [new Audit("authored", { version: "1.0.0", description: "Quarterly review" }), "Audit"],
     [new Trigger("authored", { version: "1.0.0", kind: "schedule", cron: "0 0 * * *" }), "Trigger"],
     [new Operator("authored", { version: "1.0.0" }).action(pager), "Operator"],
@@ -251,7 +251,7 @@ test("every_native_family_constructs_canonical_specs", () => {
     expect(verify, `${kind} is authorable by name`).toHaveProperty(kind);
   }
   expect("CardDefinition" in verify, "no generic constructor admits another kind").toBe(false);
-  expect(singles[3]?.[0].spec()).toEqual({ server_name: "files", transport: "stdio", scopes: ["read"] });
+  expect(singles[3]?.[0].spec()).toEqual({ transport: "http", url: "https://files.example/mcp", scopes: ["read"] });
   expect(singles[6]?.[0].spec(), "an Operator's action is flattened into its spec").toEqual(pager);
   expect(singles[2]?.[0].spec()).toMatchObject({ target_refs: [ref("Model", "ranker")] });
 

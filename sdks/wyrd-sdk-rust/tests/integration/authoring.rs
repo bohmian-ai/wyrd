@@ -1432,18 +1432,18 @@ fn public_paths_author_every_native_family() {
         json!({"experiment_type": "ab", "description": "Prompt comparison", "target_refs": [{"kind": "Model", "name": "ranker", "version": "1.0.0"}]}),
     );
     let mut mcp = Mcp::new("authored", "1.0.0")
-        .server_name("files")
-        .transport("stdio");
+        .transport("http")
+        .url("https://files.example/mcp");
     mcp.add_scope("read");
     let whole = Mcp::new("authored", "1.0.0")
-        .server_name("files")
-        .transport("stdio")
+        .transport("http")
+        .url("https://files.example/mcp")
         .scopes(["read"]);
     assert_eq!(mcp, whole, "an add method equals the whole-field setter");
     assert_authors(
         mcp,
         &CardKind::Mcp,
-        json!({"server_name": "files", "transport": "stdio", "scopes": ["read"]}),
+        json!({"transport": "http", "url": "https://files.example/mcp", "scopes": ["read"]}),
     );
     assert_authors(
         Audit::new("authored", "1.0.0").description("Quarterly review"),
@@ -2130,8 +2130,8 @@ mod pg_tests {
             .into(),
         experiment.into(),
         Mcp::new("authored-mcp", None)
-            .server_name("files")
-            .transport("stdio")
+            .transport("http")
+            .url("https://files.example/mcp")
             .into(),
         Audit::new("authored-audit", None)
             .description("Quarterly review")

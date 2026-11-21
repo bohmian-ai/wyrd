@@ -10,7 +10,6 @@ use crate::card::audit::AuditSpec;
 use crate::card::data::{DataInterface, DataSpec, SplitStrategy};
 use crate::card::drift::{DriftSignal, DriftSpec};
 use crate::card::experiment::ExperimentSpec;
-use crate::card::mcp::McpSpec;
 use crate::card::model::ModelSpec;
 use crate::card::operator::OperatorSpec;
 use crate::card::service::ServiceSpec;
@@ -194,6 +193,7 @@ impl ReferenceSlotVisitor {
             Spec::Model(model) => model.visit(&mut f),
             Spec::Experiment(experiment) => experiment.visit(&mut f),
             Spec::Prompt(_)
+            | Spec::Mcp(_)
             | Spec::Policy(_)
             | Spec::Trigger(_)
             | Spec::Source(_)
@@ -204,7 +204,6 @@ impl ReferenceSlotVisitor {
             Spec::Repository(repository) => {
                 visit_verified_by(&mut repository.verified_by, "spec.verified_by", &mut f);
             }
-            Spec::Mcp(mcp) => mcp.visit(&mut f),
             Spec::Audit(audit) => audit.visit(&mut f),
             Spec::Artifact(artifact) => artifact.visit(&mut f),
         }
@@ -433,20 +432,6 @@ impl Visit for ServiceSpec {
     }
 }
 
-impl Visit for McpSpec {
-    fn visit<F>(&mut self, f: &mut F)
-    where
-        F: FnMut(SlotEntry<'_>),
-    {
-        for (i, card_ref) in self.tool_refs.iter_mut().enumerate() {
-            f(SlotEntry {
-                path: format!("spec.tool_refs[{i}]"),
-                value: SlotValue::Durable(card_ref),
-            });
-        }
-    }
-}
-
 impl Visit for AuditSpec {
     fn visit<F>(&mut self, f: &mut F)
     where
@@ -607,7 +592,7 @@ mod completeness_tests {
     };
     use crate::card::experiment::ExperimentSpec;
     use crate::card::field::FieldSpec;
-    use crate::card::mcp::McpSpec;
+    use crate::card::mcp::{McpSpec, McpTransport, McpUrl};
     use crate::card::model::{ModelInterface, ModelSignature, ModelSpec, SklearnMeta, TaskType};
     use crate::card::operator::OperatorSpec;
     use crate::card::service::{ServiceComponent, ServiceSpec};
@@ -871,9 +856,11 @@ mod completeness_tests {
             ..AuditSpec::default()
         };
         let mut mcp = McpSpec {
-            server_name: "fixture".to_owned(),
-            tool_refs: vec![Ref::Ref(card_ref(CardKind::Service, "tool"))],
-            ..McpSpec::default()
+            description: None,
+            transport: McpTransport::Http,
+            url: McpUrl::parse("https://mcp.example/mcp").expect("static url is valid"),
+            scopes: Vec::new(),
+            details: BTreeMap::new(),
         };
         let mut service = ServiceSpec {
             components: vec![ServiceComponent {
@@ -919,7 +906,7 @@ mod completeness_tests {
         ] {
             count += visit_paths(spec).len();
         }
-        assert_eq!(count, 24);
+        assert_eq!(count, 23);
         assert!(visit_paths(Spec::Service(service.clone())).contains(&(
             "spec.components[0].verified_by[0].verifier".to_owned(),
             "durable"

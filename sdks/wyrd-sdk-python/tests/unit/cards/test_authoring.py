@@ -355,7 +355,7 @@ def test_every_native_family_constructs_canonical_specs() -> None:
             ),
             "Experiment",
         ),
-        (Mcp("authored", "1.0.0", server_name="files", transport="stdio").add_scope("read"), "Mcp"),
+        (Mcp("authored", "1.0.0", transport="http", url="https://files.example/mcp").add_scope("read"), "Mcp"),
         (Audit("authored", "1.0.0", description="Quarterly review"), "Audit"),
         (Trigger("authored", "1.0.0", kind="schedule", cron="0 0 * * *"), "Trigger"),
         (Operator("authored", "1.0.0").action(pager), "Operator"),
@@ -373,8 +373,8 @@ def test_every_native_family_constructs_canonical_specs() -> None:
         assert reference is not None and reference.kind == getattr(CardKind, kind)
         card.validate()
     assert singles[3][0].spec() == {
-        "server_name": "files",
-        "transport": "stdio",
+        "transport": "http",
+        "url": "https://files.example/mcp",
         "scopes": ["read"],
     }
     assert singles[6][0].spec() == pager, "an Operator's action is flattened into its spec"

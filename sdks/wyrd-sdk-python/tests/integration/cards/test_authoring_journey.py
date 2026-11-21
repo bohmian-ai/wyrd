@@ -868,7 +868,7 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
         Experiment("authored-experiment", experiment_type="ab").add_target_ref(
             CardRef.model(model.root.name, model.root.version)
         ),
-        Mcp("authored-mcp", server_name="files", transport="stdio"),
+        Mcp("authored-mcp", transport="http", url="https://files.example/mcp"),
         Audit("authored-audit", description="Quarterly review"),
         Artifact("authored-artifact", artifact_kind="document", content_type="application/pdf"),
     ):

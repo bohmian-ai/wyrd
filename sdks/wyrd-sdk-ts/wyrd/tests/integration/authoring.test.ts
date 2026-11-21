@@ -870,7 +870,7 @@ test("definitions_register_all_kinds", async ({ cards }) => {
     new Experiment("authored-experiment", { experiment_type: "ab" }).addTargetRef(
       CardRef.model(model.root.name, model.root.version),
     ),
-    new Mcp("authored-mcp", { server_name: "files", transport: "stdio" }),
+    new Mcp("authored-mcp", { transport: "http", url: "https://files.example/mcp" }),
     new Audit("authored-audit", { description: "Quarterly review" }),
     new Artifact("authored-artifact", { artifact_kind: "document", content_type: "application/pdf" }),
   ];

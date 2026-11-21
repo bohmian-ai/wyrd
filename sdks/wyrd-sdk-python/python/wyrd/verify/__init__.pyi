@@ -2688,14 +2688,13 @@ class McpFields(TypedDict, total=False):
     labels: Mapping[str, str]
     annotations: Mapping[str, str]
     description: JsonInput
-    server_name: JsonInput
     transport: JsonInput
-    tool_refs: Sequence[FieldInput]
+    url: JsonInput
     scopes: Sequence[JsonInput]
     details: Mapping[str, JsonInput]
 
 class Mcp:
-    """An Mcp Card: an MCP server and the tools it exposes."""
+    """An Mcp Card: one external Streamable HTTP MCP connection."""
 
     def __init__(self, name: str, version: str | None = None, **fields: Unpack[McpFields]) -> None:
         """An empty Card; nothing is validated until its graph is.
@@ -2773,14 +2772,6 @@ class Mcp:
         """
         ...
 
-    def server_name(self, value: JsonInput) -> Self:
-        """Set ``server_name``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``server_name``.
-        """
-        ...
-
     def transport(self, value: JsonInput) -> Self:
         """Set ``transport``, replacing its earlier value; returns this value.
 
@@ -2789,19 +2780,11 @@ class Mcp:
         """
         ...
 
-    def tool_refs(self, items: Iterable[FieldInput]) -> Self:
-        """Set the whole ``tool_refs`` list, replacing every earlier entry; returns this value.
+    def url(self, value: JsonInput) -> Self:
+        """Set ``url``, replacing its earlier value; returns this value.
 
         Args:
-            items: The new ``tool_refs`` entries.
-        """
-        ...
-
-    def add_tool_ref(self, item: FieldInput) -> Self:
-        """Append one entry to ``tool_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
+            value: The new ``url``.
         """
         ...
 

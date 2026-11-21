@@ -3863,7 +3863,12 @@ export interface LocatorSlide {
 }
 
 /**
- * MCP server or tool catalog metadata.
+ * Registration of one external MCP connection.
+ *
+ * Card metadata owns the name and version; the remote server owns its tool
+ * schemas, which Wyrd discovers through the protocol and never copies into
+ * Cards. An operator `server.toml` registration and a runtime declaration
+ * carry this same document. No field holds a credential.
  */
 export interface McpSpec {
   /**
@@ -3879,18 +3884,32 @@ export interface McpSpec {
    */
   readonly scopes?: readonly string[];
   /**
-   * Server name.
+   * Transport used to reach the server.
    */
-  readonly server_name: string;
+  readonly transport: McpTransport;
   /**
-   * Tool references.
+   * Streamable HTTP endpoint of the server.
    */
-  readonly tool_refs?: readonly Ref[];
-  /**
-   * Transport descriptor.
-   */
-  readonly transport?: string | null;
+  readonly url: McpUrl;
 }
+
+/**
+ * How Wyrd reaches a registered external MCP server.
+ *
+ * Closed: Wyrd connects only to independently deployed Streamable HTTP
+ * servers and never spawns a local process.
+ */
+export type McpTransport = "http";
+
+/**
+ * The absolute `http` or `https` endpoint of an external MCP server.
+ *
+ * Carries no userinfo and no fragment, so a Card can never hold a credential
+ * in its URL. Whether the destination may be reached (HTTPS in production,
+ * screened addresses, operator-allowed private origins) is deployment policy
+ * decided when the server connects, not here.
+ */
+export type McpUrl = string;
 
 export type MediaFormat = "png" | "jpeg" | "gif" | "webp" | "pdf" | "text" | "markdown" | "csv" | "json" | "html" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "tar_gz" | "zip";
 

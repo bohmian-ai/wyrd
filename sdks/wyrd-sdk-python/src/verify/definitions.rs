@@ -889,10 +889,10 @@ card_class! {
 }
 
 card_class! {
-    /// An Mcp Card: an MCP server and the tools it exposes.
+    /// An Mcp Card: one external Streamable HTTP MCP connection.
     PyMcp(Mcp) = "Mcp" {
-        one { description: json, server_name: json, transport: json }
-        list { tool_refs, add_tool_ref: field, scopes, add_scope: json }
+        one { description: json, transport: json, url: json }
+        list { scopes, add_scope: json }
         map { details, add_detail: json }
     }
 }

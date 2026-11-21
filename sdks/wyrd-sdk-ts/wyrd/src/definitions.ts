@@ -1063,16 +1063,6 @@ export class Mcp extends AuthoredCard {
   }
 
   /**
-   * Set `server_name`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `server_name`.
-   * @returns This value.
-   */
-  serverName(value: Value<McpFields, "server_name">): this {
-    return set(this, "server_name", value);
-  }
-
-  /**
    * Set `transport`, replacing its earlier value and whatever it referenced.
    *
    * @param value - The new `transport`.
@@ -1083,23 +1073,13 @@ export class Mcp extends AuthoredCard {
   }
 
   /**
-   * Set the whole `tool_refs` list, replacing every earlier entry and whatever it referenced.
+   * Set `url`, replacing its earlier value and whatever it referenced.
    *
-   * @param items - The new entries.
+   * @param value - The new `url`.
    * @returns This value.
    */
-  toolRefs(items: Value<McpFields, "tool_refs">): this {
-    return set(this, "tool_refs", items);
-  }
-
-  /**
-   * Append one entry to `tool_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addToolRef(item: Item<McpFields, "tool_refs">): this {
-    return add(this, "tool_refs", item);
+  url(value: Value<McpFields, "url">): this {
+    return set(this, "url", value);
   }
 
   /**

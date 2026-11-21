@@ -761,7 +761,7 @@ mod tests {
 
     use super::*;
     use crate::card::agent::{AgentRunConfigSpec, AgentSpec};
-    use crate::card::mcp::McpSpec;
+    use crate::card::audit::AuditSpec;
     use crate::card::service::{ServiceComponent, ServiceSpec};
 
     fn sample_ref() -> CardRef {
@@ -964,21 +964,23 @@ mod tests {
             uid: None,
             ..authored_ref.clone()
         };
-        let spec = Spec::Mcp(McpSpec {
-            server_name: "tools".to_owned(),
-            tool_refs: vec![authored_ref.into()],
-            ..McpSpec::default()
+        let spec = Spec::Audit(AuditSpec {
+            subject_refs: vec![authored_ref.into()],
+            ..AuditSpec::default()
         });
 
-        let bound =
-            bind_scoped_card_ref_uids(&CardKind::Mcp, spec, &[(lookup_ref, resolved_uid.clone())])
-                .expect("MCP spec remains valid after UID binding");
+        let bound = bind_scoped_card_ref_uids(
+            &CardKind::Audit,
+            spec,
+            &[(lookup_ref, resolved_uid.clone())],
+        )
+        .expect("Audit spec remains valid after UID binding");
 
-        let Spec::Mcp(bound) = bound else {
-            panic!("expected an MCP spec");
+        let Spec::Audit(bound) = bound else {
+            panic!("expected an Audit spec");
         };
         assert_eq!(
-            bound.tool_refs[0]
+            bound.subject_refs[0]
                 .as_card_ref()
                 .and_then(|card_ref| card_ref.uid.clone()),
             Some(resolved_uid)

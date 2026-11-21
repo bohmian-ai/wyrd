@@ -1,0 +1,1402 @@
+//! Experiment tracking contract: the wire shapes of Run lifecycle, recording,
+//! and read operations.
+//!
+//! An Experiment Card is the versioned comparison group; a Run is one trial
+//! inside it. Clients start or resume a Run, record typed [`Metric`] and
+//! [`Parameter`] values and exact Card associations in batches, and end it
+//! with a terminal [`RunStatus`]. Reads return [`RunRecord`], [`RunSummary`],
+//! and bounded [`Page`]s, each reporting whether its history is still
+//! [`Recording::Pending`]. Every value is validated here once, so the client
+//! refuses an invalid record before queueing it and the server refuses the
+//! same record from any other surface.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
+
+use crate::card::common::ParameterValue;
+use crate::envelope::CardKind;
+use crate::error::WyrdError;
+use crate::ids::CardName;
+use crate::metadata::{LabelKey, LabelValue, Labels};
+use crate::reference::CardRef;
+use crate::vala::ids::RunId;
+
+/// Most characters a metric, parameter, or Run name, an association context,
+/// or a source commit may hold.
+pub const MAX_NAME_CHARS: usize = 256;
+/// Most characters a Run description or source URI may hold.
+pub const MAX_TEXT_CHARS: usize = 4_096;
+/// Most metrics one recording batch may carry.
+pub const MAX_BATCH_METRICS: usize = 1_000;
+/// Most parameters, associations, or label changes one recording batch may
+/// carry.
+pub const MAX_BATCH_ITEMS: usize = 200;
+/// Page size used when a read names none.
+pub const DEFAULT_PAGE_LIMIT: u32 = 50;
+/// Largest page size a read may request.
+pub const MAX_PAGE_LIMIT: u32 = 200;
+
+/// Lifecycle status of a Run.
+///
+/// Status is lifecycle metadata with start and end times; it is not a writer
+/// lease or proof that the producing process is alive.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// The Run accepts records and may be resumed.
+    Running,
+    /// The Run ended successfully.
+    Finished,
+    /// The Run ended after an application failure.
+    Failed,
+    /// The Run was cancelled.
+    Killed,
+}
+
+impl RunStatus {
+    /// Wire spelling of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+
+    /// Parse a stored wire spelling; `None` for any other text.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Running, Self::Finished, Self::Failed, Self::Killed]
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+
+    /// Whether the Run is closed to new records and resume.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// Whether a read reflects every record its Run accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Recording {
+    /// The Run is still running, or accepted records are not all visible
+    /// yet; the history is usable for progress and may grow.
+    Pending,
+    /// The Run is terminal and every record it accepted is visible.
+    Complete,
+}
+
+/// Role of a Card associated with a Run.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CardRole {
+    /// The Run consumed the Card.
+    Input,
+    /// The Run produced the Card.
+    Output,
+}
+
+impl CardRole {
+    /// Wire spelling of this role.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
+
+    /// Parse a stored wire spelling; `None` for any other text.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Input, Self::Output]
+            .into_iter()
+            .find(|role| role.as_str() == value)
+    }
+}
+
+/// The Experiment a Run starts in or a search reads: a name, which selects
+/// the latest Active version, or one exact reference, which is never
+/// retargeted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ExperimentSelector {
+    /// The latest Active Experiment of this name; a start declares a minimal
+    /// Experiment when none exists.
+    Name(CardName),
+    /// This exact Experiment version; never created or retargeted.
+    Exact(CardRef),
+}
+
+/// Where the code that produced a Run came from, recorded independently of
+/// any pull request that later uses its results.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentSource {
+    /// Exact producing Repository Card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<CardRef>,
+    /// Producing commit; requires `repository`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Notebook, job, or source location. Recorded only; never fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Whether the producing checkout had uncommitted changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+}
+
+impl ExperimentSource {
+    /// Check the source against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `repository` is not a
+    /// Repository reference, a commit is given without a repository, or a
+    /// commit or URI is empty or too long.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if let Some(repository) = &self.repository {
+            kind_is("source.repository", repository, &CardKind::Repository)?;
+        }
+        if let Some(commit) = &self.commit {
+            bounded("source.commit", commit, MAX_NAME_CHARS)?;
+            if self.repository.is_none() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "source.commit",
+                    "a commit requires the producing repository",
+                ));
+            }
+        }
+        if let Some(uri) = &self.uri {
+            bounded("source.uri", uri, MAX_TEXT_CHARS)?;
+        }
+        Ok(())
+    }
+}
+
+/// One named, immutable setting of a Run.
+///
+/// The first value recorded for a name is fixed for that Run: recording the
+/// same value again succeeds and a different value conflicts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Parameter {
+    /// Parameter name.
+    name: String,
+    /// Typed value: signed 64-bit integer, finite float, string, boolean, or
+    /// JSON.
+    value: ParameterValue,
+}
+
+impl Parameter {
+    /// Build a validated parameter.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
+    /// too long or a float value is not finite.
+    pub fn new(
+        name: impl Into<String>,
+        value: impl Into<ParameterValue>,
+    ) -> Result<Self, WyrdError> {
+        let parameter = Self {
+            name: name.into(),
+            value: value.into(),
+        };
+        parameter.validate()?;
+        Ok(parameter)
+    }
+
+    /// Parameter name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Typed parameter value.
+    #[must_use]
+    pub const fn value(&self) -> &ParameterValue {
+        &self.value
+    }
+
+    /// Check a decoded parameter against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
+    /// too long or a float value is not finite.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        bounded("parameter.name", &self.name, MAX_NAME_CHARS)?;
+        if let ParameterValue::Float(value) = self.value
+            && !value.is_finite()
+        {
+            return Err(WyrdError::experiment_invalid_input(
+                "parameter.value",
+                "a float parameter must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One observed metric sample of a Run.
+///
+/// A sample is a finite value at a nonnegative step, observed at
+/// `timestamp`, optionally measured for one exact Model and one exact Data
+/// Card associated with the Run. Repeated samples stay distinct in history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    /// Metric name.
+    name: String,
+    /// Finite observed value.
+    value: f64,
+    /// Nonnegative training or evaluation step.
+    #[serde(default)]
+    step: i64,
+    /// Observation instant; captured when the sample is logged if omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp: Option<DateTime<Utc>>,
+    /// Exact Model the sample measures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<CardRef>,
+    /// Exact Data the sample was measured on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<CardRef>,
+}
+
+impl Metric {
+    /// Build a validated sample at step 0 with no context.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
+    /// too long or the value is not finite.
+    pub fn new(name: impl Into<String>, value: f64) -> Result<Self, WyrdError> {
+        let metric = Self {
+            name: name.into(),
+            value,
+            step: 0,
+            timestamp: None,
+            model: None,
+            data: None,
+        };
+        metric.validate()?;
+        Ok(metric)
+    }
+
+    /// Set the sample's step.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `step` is negative.
+    pub fn with_step(mut self, step: i64) -> Result<Self, WyrdError> {
+        self.step = step;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Set the instant the sample was observed.
+    #[must_use]
+    pub const fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
+    /// Name the exact Model the sample measures.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `model` is not a
+    /// Model reference.
+    pub fn with_model(mut self, model: CardRef) -> Result<Self, WyrdError> {
+        self.model = Some(model);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Name the exact Data the sample was measured on.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `data` is not a Data
+    /// reference.
+    pub fn with_data(mut self, data: CardRef) -> Result<Self, WyrdError> {
+        self.data = Some(data);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Metric name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Observed value.
+    #[must_use]
+    pub const fn value(&self) -> f64 {
+        self.value
+    }
+
+    /// Training or evaluation step.
+    #[must_use]
+    pub const fn step(&self) -> i64 {
+        self.step
+    }
+
+    /// Observation instant, when one was set.
+    #[must_use]
+    pub const fn timestamp(&self) -> Option<DateTime<Utc>> {
+        self.timestamp
+    }
+
+    /// Exact Model context, when one was set.
+    #[must_use]
+    pub const fn model(&self) -> Option<&CardRef> {
+        self.model.as_ref()
+    }
+
+    /// Exact Data context, when one was set.
+    #[must_use]
+    pub const fn data(&self) -> Option<&CardRef> {
+        self.data.as_ref()
+    }
+
+    /// Check a decoded sample against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
+    /// too long, the value is not finite, the step is negative, or a context
+    /// reference is of the wrong Card kind.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        bounded("metric.name", &self.name, MAX_NAME_CHARS)?;
+        if !self.value.is_finite() {
+            return Err(WyrdError::experiment_invalid_input(
+                "metric.value",
+                "a metric value must be finite",
+            ));
+        }
+        if self.step < 0 {
+            return Err(WyrdError::experiment_invalid_input(
+                "metric.step",
+                "a metric step must be nonnegative",
+            ));
+        }
+        context_kinds("metric", self.model.as_ref(), self.data.as_ref())
+    }
+}
+
+/// One exact Card to associate with a Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CardAssociation {
+    /// Exact associated Card.
+    pub card: CardRef,
+    /// Whether the Run consumed or produced the Card.
+    pub role: CardRole,
+    /// User-chosen purpose such as `training` or `evaluation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Run-relative logical path of a named Artifact output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl CardAssociation {
+    /// Check the association against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the context is empty
+    /// or too long, or the path is not a relative `/`-separated path of
+    /// non-empty segments without traversal on an Artifact association.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if let Some(context) = &self.context {
+            bounded("association.context", context, MAX_NAME_CHARS)?;
+        }
+        if let Some(path) = &self.path {
+            bounded("association.path", path, MAX_TEXT_CHARS)?;
+            if self.card.kind != CardKind::Artifact {
+                return Err(WyrdError::experiment_invalid_input(
+                    "association.path",
+                    "only an Artifact association has a logical path",
+                ));
+            }
+            if path.contains('\\')
+                || path
+                    .split('/')
+                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+            {
+                return Err(WyrdError::experiment_invalid_input(
+                    "association.path",
+                    "a logical path is relative, uses /, and has no empty or traversal segment",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One unavailable hardware measurement of a Run's producer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HardwareLimitation {
+    /// Producer that could not measure, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_id: Option<String>,
+    /// The unavailable measurement.
+    pub measurement: String,
+    /// Why it is unavailable.
+    pub reason: String,
+    /// When the producer observed the limitation.
+    pub observed_at: DateTime<Utc>,
+}
+
+/// Recorded hardware state of a Run: whether its producer sampled hardware,
+/// which measurements were recorded, and which were unavailable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HardwareRecording {
+    /// Whether hardware recording was enabled for the Run.
+    pub enabled: bool,
+    /// Names of the hardware measurements recorded so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<String>,
+    /// Measurements the producer reported unavailable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<HardwareLimitation>,
+}
+
+/// Request to start one fresh Run in an Experiment.
+///
+/// Retrying with the same `idempotency_key` and content returns the Run the
+/// first request started; the same key with other content conflicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StartRunRequest {
+    /// Retry identity of this start.
+    pub idempotency_key: Uuid,
+    /// The Experiment the Run belongs to.
+    pub experiment: ExperimentSelector,
+    /// Display and search name of the Run; not its identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_name: Option<String>,
+    /// Run description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Run labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: Labels,
+    /// Active parent Run in the same exact Experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,
+    /// Producing source provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ExperimentSource>,
+}
+
+impl StartRunRequest {
+    /// Check the request against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when an exact selector is
+    /// not an Experiment reference, the Run name or description is empty or
+    /// too long, a label key is reserved, or the source is invalid.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if let ExperimentSelector::Exact(experiment) = &self.experiment {
+            kind_is("experiment", experiment, &CardKind::Experiment)?;
+        }
+        if let Some(run_name) = &self.run_name {
+            bounded("run_name", run_name, MAX_NAME_CHARS)?;
+        }
+        if let Some(description) = &self.description {
+            bounded("description", description, MAX_TEXT_CHARS)?;
+        }
+        user_labels(&self.labels)?;
+        if let Some(source) = &self.source {
+            source.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// One batch of records for a running Run.
+///
+/// Retrying with the same `idempotency_key` and content adds nothing; the
+/// same key with other content conflicts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RecordRunRequest {
+    /// Retry identity of this batch.
+    pub idempotency_key: Uuid,
+    /// Metric samples, in observation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<Metric>,
+    /// Parameters to fix for the Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<Parameter>,
+    /// Labels to set; a repeated key replaces its current value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: Labels,
+    /// New description: absent leaves it, `null` clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+    pub description: Option<Option<String>>,
+    /// Exact Cards to associate with the Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associations: Vec<CardAssociation>,
+    /// New hardware recording state, when the producer's changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareRecording>,
+}
+
+impl RecordRunRequest {
+    /// An empty batch under `idempotency_key`.
+    #[must_use]
+    pub const fn new(idempotency_key: Uuid) -> Self {
+        Self {
+            idempotency_key,
+            metrics: Vec::new(),
+            parameters: Vec::new(),
+            labels: BTreeMap::new(),
+            description: None,
+            associations: Vec::new(),
+            hardware: None,
+        }
+    }
+
+    /// Whether the batch records nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.metrics.is_empty()
+            && self.parameters.is_empty()
+            && self.labels.is_empty()
+            && self.description.is_none()
+            && self.associations.is_empty()
+            && self.hardware.is_none()
+    }
+
+    /// Check every record of the batch against the published contract.
+    ///
+    /// Every metric must carry its observation timestamp, and one parameter
+    /// name may appear with one value only.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming the first invalid
+    /// record or exceeded batch bound.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        for (field, len, max) in [
+            ("metrics", self.metrics.len(), MAX_BATCH_METRICS),
+            ("parameters", self.parameters.len(), MAX_BATCH_ITEMS),
+            ("associations", self.associations.len(), MAX_BATCH_ITEMS),
+            ("labels", self.labels.len(), MAX_BATCH_ITEMS),
+        ] {
+            if len > max {
+                return Err(WyrdError::experiment_invalid_input(
+                    field,
+                    format!("a batch holds at most {max} {field}"),
+                ));
+            }
+        }
+        for metric in &self.metrics {
+            metric.validate()?;
+            if metric.timestamp.is_none() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "metric.timestamp",
+                    "a recorded metric carries its observation timestamp",
+                ));
+            }
+        }
+        let mut seen = BTreeMap::new();
+        for parameter in &self.parameters {
+            parameter.validate()?;
+            if let Some(first) = seen.insert(parameter.name(), parameter.value())
+                && first != parameter.value()
+            {
+                return Err(WyrdError::experiment_invalid_input(
+                    "parameter.value",
+                    format!("parameter {} appears with two values", parameter.name()),
+                ));
+            }
+        }
+        user_labels(&self.labels)?;
+        if let Some(Some(description)) = &self.description {
+            bounded("description", description, MAX_TEXT_CHARS)?;
+        }
+        for association in &self.associations {
+            association.validate()?;
+        }
+        for limitation in self.hardware.iter().flat_map(|state| &state.limitations) {
+            bounded(
+                "hardware.limitations.measurement",
+                &limitation.measurement,
+                MAX_NAME_CHARS,
+            )?;
+            bounded(
+                "hardware.limitations.reason",
+                &limitation.reason,
+                MAX_TEXT_CHARS,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Acknowledgement that the server accepted one recording batch.
+///
+/// Accepted records are durable; they become readable eventually.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RecordRunResponse {
+    /// The Run that accepted the batch.
+    pub run_id: RunId,
+}
+
+/// Request to end a Run with a terminal status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EndRunRequest {
+    /// Retry identity of this end.
+    pub idempotency_key: Uuid,
+    /// Terminal status: `finished`, `failed`, or `killed`.
+    pub status: RunStatus,
+}
+
+impl EndRunRequest {
+    /// Check the request against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the status is not
+    /// terminal.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if self.status.is_terminal() {
+            Ok(())
+        } else {
+            Err(WyrdError::experiment_invalid_input(
+                "status",
+                "a Run ends finished, failed, or killed",
+            ))
+        }
+    }
+}
+
+/// One recorded metric sample, as reads return it.
+///
+/// A [`RunSummary`] carries the latest point of each series: the largest
+/// step, then the latest observation, then the latest accepted record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct MetricPoint {
+    /// Metric name.
+    pub name: String,
+    /// Observed value.
+    pub value: f64,
+    /// Training or evaluation step.
+    pub step: i64,
+    /// When the producer observed the sample.
+    pub timestamp: DateTime<Utc>,
+    /// When the server recorded the sample.
+    pub recorded_at: DateTime<Utc>,
+    /// Exact Model the sample measures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<CardRef>,
+    /// Exact Data the sample was measured on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<CardRef>,
+}
+
+/// One exact Card associated with a Run, deduplicated by its three fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunCardAssociation {
+    /// Exact associated Card.
+    pub card: CardRef,
+    /// Whether the Run consumed or produced the Card.
+    pub role: CardRole,
+    /// User-chosen purpose of the association.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// One named Artifact output of a Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunArtifact {
+    /// Run-relative logical path.
+    pub path: String,
+    /// Exact Artifact Card holding the output.
+    pub card: CardRef,
+    /// When the server recorded the association.
+    pub recorded_at: DateTime<Utc>,
+    /// Whether this is the path's current selection.
+    pub current: bool,
+}
+
+/// A Run with its current metadata, parameters, and latest metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunSummary {
+    /// Run identity.
+    pub run_id: RunId,
+    /// Exact Experiment the Run belongs to.
+    pub experiment_ref: CardRef,
+    /// Display and search name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_name: Option<String>,
+    /// Parent Run, for a child trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,
+    /// Lifecycle status.
+    pub status: RunStatus,
+    /// When the server started the Run.
+    pub started_at: DateTime<Utc>,
+    /// When the server ended the Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Current description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Current labels.
+    #[serde(default)]
+    pub labels: Labels,
+    /// Recorded parameters by name.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, ParameterValue>,
+    /// Latest point of each metric series.
+    #[serde(default)]
+    pub metrics: Vec<MetricPoint>,
+    /// Producing source provenance; absent when none was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ExperimentSource>,
+    /// Whether every accepted record of the Run is visible.
+    pub recording: Recording,
+}
+
+/// One Run in full: its summary, associated Cards, and hardware state.
+///
+/// Metric history and output files are read as separate bounded pages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunRecord {
+    /// The Run's summary fields.
+    #[serde(flatten)]
+    pub summary: RunSummary,
+    /// Exact Cards associated with the Run.
+    #[serde(default)]
+    pub cards: Vec<RunCardAssociation>,
+    /// Recorded hardware state.
+    #[serde(default)]
+    pub hardware: HardwareRecording,
+}
+
+/// One bounded page of a tracking read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct Page<T> {
+    /// The page's items, in the read's order.
+    pub items: Vec<T>,
+    /// Continuation of the same read; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Whether the selected history is complete, independent of whether
+    /// another page exists.
+    pub recording: Recording,
+}
+
+/// Paging of a tracking read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PageRequest {
+    /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size, 50 by default and at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl PageRequest {
+    /// The page size this request selects.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the limit is zero or
+    /// above [`MAX_PAGE_LIMIT`].
+    pub fn page_size(&self) -> Result<usize, WyrdError> {
+        match self.limit.unwrap_or(DEFAULT_PAGE_LIMIT) {
+            limit @ 1..=MAX_PAGE_LIMIT => Ok(limit as usize),
+            _ => Err(WyrdError::experiment_invalid_input(
+                "limit",
+                format!("a page holds 1 to {MAX_PAGE_LIMIT} items"),
+            )),
+        }
+    }
+}
+
+/// Comparison a [`MetricPredicate`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    /// Equal.
+    Eq,
+    /// Not equal.
+    Ne,
+    /// Less than.
+    Lt,
+    /// Less than or equal.
+    Le,
+    /// Greater than.
+    Gt,
+    /// Greater than or equal.
+    Ge,
+}
+
+impl Comparison {
+    /// Whether `left` compares to `right` under this comparison.
+    #[must_use]
+    #[expect(clippy::float_cmp, reason = "eq and ne compare recorded values exactly")]
+    pub fn holds(self, left: f64, right: f64) -> bool {
+        match self {
+            Self::Eq => left == right,
+            Self::Ne => left != right,
+            Self::Lt => left < right,
+            Self::Le => left <= right,
+            Self::Gt => left > right,
+            Self::Ge => left >= right,
+        }
+    }
+}
+
+/// A condition on a Run's latest metric value.
+///
+/// Without a context the predicate matches any series of the name. A Run
+/// without the metric satisfies no comparison, `ne` included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MetricPredicate {
+    /// Metric name.
+    pub name: String,
+    /// Comparison to apply.
+    pub op: Comparison,
+    /// Finite value compared against.
+    pub value: f64,
+    /// Exact Model context to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<CardRef>,
+    /// Exact Data context to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<CardRef>,
+}
+
+/// A filter on a Run's associated Cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CardFilter {
+    /// Exact associated Model or Data Card.
+    pub card: CardRef,
+    /// Role the association must have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<CardRole>,
+    /// Context the association must have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// A filter on a Run's producing source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SourceFilter {
+    /// Exact producing Repository Card.
+    pub repository: CardRef,
+    /// Exact producing commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// Direction of a sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    /// Smallest first.
+    Asc,
+    /// Largest first.
+    Desc,
+}
+
+/// Explicit order of a Run search. Missing values come last and the Run id
+/// breaks ties.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunSort {
+    /// By server start time.
+    StartedAt {
+        /// Sort direction.
+        direction: SortDirection,
+    },
+    /// By server end time.
+    EndedAt {
+        /// Sort direction.
+        direction: SortDirection,
+    },
+    /// By the latest value of one metric series: "best" is this sort with an
+    /// explicit direction.
+    Metric {
+        /// Metric name.
+        name: String,
+        /// Exact Model context of the series.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<CardRef>,
+        /// Exact Data context of the series.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<CardRef>,
+        /// Sort direction.
+        direction: SortDirection,
+    },
+}
+
+/// A search over Runs. Every filter given must hold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RunQuery {
+    /// Experiment to search; a name resolves once per search and its cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentSelector>,
+    /// Statuses to include; empty includes running and terminal Runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<RunStatus>,
+    /// Exact Model or Data associations the Run must have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<CardFilter>,
+    /// Labels the Run must carry with these values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: Labels,
+    /// Parameters the Run must have recorded with these values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, ParameterValue>,
+    /// Conditions on the Run's latest metric values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricPredicate>,
+    /// Producing source the Run must have recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceFilter>,
+    /// Parent whose child Runs are selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,
+    /// Whether Runs whose recording is still pending are included.
+    #[serde(default = "include_pending")]
+    pub include_pending: bool,
+    /// Order; latest ended first when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<RunSort>,
+    /// Continuation a previous page of this same search returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size, 50 by default and at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl Default for RunQuery {
+    /// Every readable Run, pending recording included, latest ended first.
+    fn default() -> Self {
+        Self {
+            experiment: None,
+            statuses: Vec::new(),
+            cards: Vec::new(),
+            labels: BTreeMap::new(),
+            parameters: BTreeMap::new(),
+            metrics: Vec::new(),
+            source: None,
+            parent_run_id: None,
+            include_pending: true,
+            sort: None,
+            cursor: None,
+            limit: None,
+        }
+    }
+}
+
+impl RunQuery {
+    /// Check the search against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a selector or filter
+    /// names the wrong Card kind, a metric predicate value is not finite, or
+    /// the page size is out of range.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if let Some(ExperimentSelector::Exact(experiment)) = &self.experiment {
+            kind_is("experiment", experiment, &CardKind::Experiment)?;
+        }
+        for filter in &self.cards {
+            if !matches!(filter.card.kind, CardKind::Model | CardKind::Data) {
+                return Err(WyrdError::experiment_invalid_input(
+                    "cards.card",
+                    "an association filter names an exact Model or Data Card",
+                ));
+            }
+        }
+        for predicate in &self.metrics {
+            bounded("metrics.name", &predicate.name, MAX_NAME_CHARS)?;
+            if !predicate.value.is_finite() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "metrics.value",
+                    "a metric predicate compares against a finite value",
+                ));
+            }
+            context_kinds("metrics", predicate.model.as_ref(), predicate.data.as_ref())?;
+        }
+        if let Some(source) = &self.source {
+            kind_is(
+                "source.repository",
+                &source.repository,
+                &CardKind::Repository,
+            )?;
+        }
+        if let Some(RunSort::Metric {
+            name, model, data, ..
+        }) = &self.sort
+        {
+            bounded("sort.name", name, MAX_NAME_CHARS)?;
+            context_kinds("sort", model.as_ref(), data.as_ref())?;
+        }
+        PageRequest {
+            cursor: None,
+            limit: self.limit,
+        }
+        .page_size()
+        .map(|_| ())
+    }
+}
+
+/// Query of a metric history read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct MetricHistoryQuery {
+    /// Exact Model context, as `Model/name@version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Exact Data context, as `Data/name@version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size, 50 by default and at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Query of a Run artifact listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[serde(deny_unknown_fields)]
+pub struct RunArtifactsQuery {
+    /// Logical path prefix; empty lists every output.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    /// Whether earlier selections of each path are listed too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
+    /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Page size, 50 by default and at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Serde default of [`RunQuery::include_pending`].
+const fn include_pending() -> bool {
+    true
+}
+
+/// Decode a present field, `null` included, as `Some`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Refuse `value` for `field` when it is empty or longer than `max`
+/// characters.
+fn bounded(field: &str, value: &str, max: usize) -> Result<(), WyrdError> {
+    if value.is_empty() || value.chars().count() > max {
+        return Err(WyrdError::experiment_invalid_input(
+            field,
+            format!("must hold 1 to {max} characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `card` for `field` unless it is a `kind` reference.
+fn kind_is(field: &str, card: &CardRef, kind: &CardKind) -> Result<(), WyrdError> {
+    if &card.kind == kind {
+        return Ok(());
+    }
+    Err(WyrdError::experiment_invalid_input(
+        field,
+        format!(
+            "must be an exact {} reference, not {}",
+            kind.wire_name(),
+            card.kind.wire_name()
+        ),
+    ))
+}
+
+/// Refuse a metric context whose Model or Data reference is of another kind.
+fn context_kinds(
+    field: &str,
+    model: Option<&CardRef>,
+    data: Option<&CardRef>,
+) -> Result<(), WyrdError> {
+    if let Some(model) = model {
+        kind_is(&format!("{field}.model"), model, &CardKind::Model)?;
+    }
+    if let Some(data) = data {
+        kind_is(&format!("{field}.data"), data, &CardKind::Data)?;
+    }
+    Ok(())
+}
+
+/// Refuse labels a user may not author: a reserved key or a secret-like
+/// value.
+fn user_labels(labels: &Labels) -> Result<(), WyrdError> {
+    for (key, value) in labels {
+        LabelKey::new_user(key.as_str())
+            .and_then(|_| LabelValue::new_user(value.as_str()))
+            .map_err(|error| {
+                WyrdError::experiment_invalid_input(
+                    format!("labels.{}", key.as_str()),
+                    error.to_string(),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    use super::{
+        CardAssociation, CardRole, Comparison, EndRunRequest, ExperimentSource, Metric, Parameter,
+        RecordRunRequest, RunQuery, RunStatus,
+    };
+    use crate::card::common::ParameterValue;
+    use crate::reference::CardRef;
+
+    /// The stable code every refused tracking value carries.
+    const INVALID: &str = "WYRD_EXPERIMENT_422_INVALID_INPUT";
+
+    /// An exact reference of `kind`.
+    fn card(kind: &str) -> CardRef {
+        format!("{kind}/churn@1.0.0")
+            .parse()
+            .expect("a canonical reference parses")
+    }
+
+    /// Typed records accept the full signed 64-bit range and refuse
+    /// nonfinite values, negative steps, and wrong-kind contexts.
+    ///
+    /// # Panics
+    /// Panics when a valid record is refused or an invalid one accepted.
+    #[test]
+    fn typed_records_validate_values_steps_and_contexts() {
+        let edge = Metric::new("auc", 0.5).and_then(|metric| metric.with_step(i64::MAX));
+        assert_eq!(edge.expect("the largest step is valid").step(), i64::MAX);
+        assert!(Parameter::new("seed", i64::MIN).is_ok());
+        assert!(Parameter::new("nothing", serde_json::Value::Null).is_ok());
+        assert_eq!(ParameterValue::from(3_i64), ParameterValue::Int(3));
+        let metric = || Metric::new("auc", 0.1);
+        for refused in [
+            Metric::new("auc", f64::NAN).map(|_| ()),
+            Metric::new("auc", f64::INFINITY).map(|_| ()),
+            Metric::new("", 0.1).map(|_| ()),
+            metric().and_then(|metric| metric.with_step(-1)).map(|_| ()),
+            metric()
+                .and_then(|metric| metric.with_model(card("Data")))
+                .map(|_| ()),
+            metric()
+                .and_then(|metric| metric.with_data(card("Model")))
+                .map(|_| ()),
+            Parameter::new("rate", f64::NAN).map(|_| ()),
+            Parameter::new("", 1_i64).map(|_| ()),
+        ] {
+            assert_eq!(
+                refused.expect_err("an invalid record is refused").code(),
+                INVALID
+            );
+        }
+    }
+
+    /// A decoded batch is held to the same rules as typed constructors:
+    /// unknown fields, missing timestamps, timestamps without a zone, and one
+    /// parameter with two values are refused.
+    ///
+    /// # Panics
+    /// Panics when a malformed batch decodes and validates.
+    #[test]
+    fn a_decoded_batch_cannot_bypass_validation() {
+        let key = Uuid::now_v7();
+        let decode = |body: serde_json::Value| serde_json::from_value::<RecordRunRequest>(body);
+        assert!(
+            decode(serde_json::json!({
+                "idempotency_key": key, "metrics": [{"name": "auc", "value": 0.9, "extra": 1}]
+            }))
+            .is_err()
+        );
+        assert!(
+            decode(serde_json::json!({
+                "idempotency_key": key,
+                "metrics": [{"name": "auc", "value": 0.9, "timestamp": "2026-01-01T00:00:00"}]
+            }))
+            .is_err()
+        );
+        let untimed = decode(serde_json::json!({
+            "idempotency_key": key, "metrics": [{"name": "auc", "value": 0.9}]
+        }))
+        .expect("the shape decodes");
+        assert_eq!(
+            untimed
+                .validate()
+                .expect_err("a timestamp is required")
+                .code(),
+            INVALID
+        );
+        let mut batch = RecordRunRequest::new(key);
+        batch.metrics = vec![
+            Metric::new("auc", 0.9)
+                .expect("valid")
+                .with_timestamp(Utc::now()),
+        ];
+        batch.parameters = vec![
+            Parameter::new("depth", 3_i64).expect("valid"),
+            Parameter::new("depth", 3_i64).expect("valid"),
+        ];
+        batch
+            .validate()
+            .expect("a repeated equal parameter is one value");
+        batch
+            .parameters
+            .push(Parameter::new("depth", 4_i64).expect("valid"));
+        assert_eq!(
+            batch.validate().expect_err("two values conflict").code(),
+            INVALID
+        );
+        let cleared = decode(serde_json::json!({"idempotency_key": key, "description": null}))
+            .expect("null clears the description");
+        assert_eq!(cleared.description, Some(None));
+    }
+
+    /// Sources, associations, ends, and searches refuse values outside the
+    /// contract, and a comparison never holds against a missing value.
+    ///
+    /// # Panics
+    /// Panics when an invalid value is accepted.
+    #[test]
+    fn sources_paths_ends_and_queries_are_bounded() {
+        let orphan = ExperimentSource {
+            commit: Some("abc123".to_owned()),
+            ..ExperimentSource::default()
+        };
+        assert_eq!(
+            orphan
+                .validate()
+                .expect_err("a commit needs its repository")
+                .code(),
+            INVALID
+        );
+        for path in ["/abs", "a//b", "../up", "a/./b"] {
+            let association = CardAssociation {
+                card: card("Artifact"),
+                role: CardRole::Output,
+                context: None,
+                path: Some(path.to_owned()),
+            };
+            assert_eq!(
+                association
+                    .validate()
+                    .expect_err("an unsafe path is refused")
+                    .code(),
+                INVALID
+            );
+        }
+        let end = EndRunRequest {
+            idempotency_key: Uuid::now_v7(),
+            status: RunStatus::Running,
+        };
+        assert_eq!(
+            end.validate().expect_err("running is not terminal").code(),
+            INVALID
+        );
+        let query = RunQuery {
+            limit: Some(201),
+            ..RunQuery::default()
+        };
+        assert_eq!(
+            query.validate().expect_err("the page is bounded").code(),
+            INVALID
+        );
+        assert!(
+            serde_json::from_str::<RunQuery>("{}")
+                .expect("an empty query decodes")
+                .include_pending
+        );
+        assert!(Comparison::Ne.holds(1.0, 2.0) && !Comparison::Lt.holds(2.0, 1.0));
+    }
+}

@@ -14,6 +14,7 @@ pub mod auth;
 pub mod card;
 pub mod envelope;
 pub mod error;
+pub mod experiment;
 pub mod format;
 pub mod gateway;
 /// Tenant GitHub App connection contracts.

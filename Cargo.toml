@@ -91,8 +91,9 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 axum = "0.8"
 # Official Rust MCP SDK. Wyrd pins one version workspace-wide and each owner
 # opts into the narrowest transport surface it serves: `wyrd-server` mounts the
-# Streamable HTTP server, `wyrd-mcp` connects the Streamable HTTP client, and
-# `wyrd-cli` bridges a host's stdio session onto that client.
+# Streamable HTTP server and connects the client to registered external
+# servers, `wyrd-mcp` connects the Streamable HTTP client, and `wyrd-cli`
+# bridges a host's stdio session onto that client.
 rmcp = { version = "3.2.0", default-features = false }
 # Server-sent-event types named in `rmcp`'s Streamable HTTP client trait
 # signatures. Wyrd never parses SSE itself; it only has to name the type.

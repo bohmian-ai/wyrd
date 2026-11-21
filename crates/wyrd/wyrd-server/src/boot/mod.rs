@@ -1411,6 +1411,10 @@ impl AppState {
                 role: config.role,
                 limits: config.limits.into_state(),
             },
+            external_mcp: crate::mcp::external::ExternalMcp::new(
+                Arc::clone(&dependencies.postgres),
+                config.deployment_profile.screened_http(),
+            ),
             postgres: dependencies.postgres,
             storage: dependencies.storage,
             bifrost,

@@ -1,0 +1,229 @@
+//! Tier-1 journey: a tenant registers an external MCP server and Wyrd reaches it.
+//!
+//! The remote server is a real `rmcp` Streamable HTTP server on its own
+//! listener, independent of the Wyrd test server. The tenant declares the
+//! checked-in `Mcp` Card through the public SDK; Wyrd's registered connection
+//! then discovers and calls the remote tool, with no restart and no tool
+//! definition copied into Wyrd.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, InitializeResult,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{RoleServer, ServerHandler};
+use serde_json::json;
+
+use crate::connectivity::McpJourneyError;
+
+/// The endpoint the checked-in Card names; a journey points it at its fixture.
+const CHECKED_IN_URL: &str = "https://mlflow.internal.example/mcp";
+
+/// The remote server's one tool, defined only here: Wyrd holds no copy.
+const REMOTE_TOOL: &str = "search_runs";
+
+/// A controlled remote MCP server that counts the tool calls it serves.
+#[derive(Clone, Default)]
+pub(crate) struct RemoteMcp {
+    /// Tool calls this server answered.
+    calls: Arc<AtomicUsize>,
+}
+
+impl RemoteMcp {
+    /// The input schema this server alone publishes for [`REMOTE_TOOL`].
+    fn input_schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": { "experiment": { "type": "string" } },
+            "required": ["experiment"],
+        })
+    }
+
+    /// Tool calls this server answered.
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Serve this server at `/mcp` on an ephemeral loopback port and return
+    /// its endpoint URL. The listener lives until the test runtime ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the listener cannot be bound.
+    pub(crate) async fn serve(&self) -> Result<String, McpJourneyError> {
+        let remote = self.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(remote.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().nest_service("/mcp", service)).await
+        });
+        Ok(url)
+    }
+}
+
+impl RemoteMcp {
+    /// The catalog: the one remote tool with its schema.
+    fn listing() -> ListToolsResult {
+        let schema = Self::input_schema()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        ListToolsResult::with_all_items(vec![Tool::new(
+            REMOTE_TOOL,
+            "Search the runs of one experiment.",
+            schema,
+        )])
+    }
+
+    /// Answer [`REMOTE_TOOL`] with the experiment it was asked about.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid parameters for any other tool name.
+    fn answer(&self, request: &CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
+        if request.name != REMOTE_TOOL {
+            return Err(ErrorData::invalid_params("unknown tool", None));
+        }
+        let served = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let experiment = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("experiment"))
+            .cloned();
+        Ok(CallToolResult::structured(json!({
+            "experiment": experiment,
+            "served_by": "remote-mlflow-fixture",
+            "served": served,
+        }))
+        .into())
+    }
+}
+
+impl ServerHandler for RemoteMcp {
+    /// Advertise the tools capability.
+    fn get_info(&self) -> ServerInfo {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    /// Publish [`Self::listing`].
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(Self::listing()))
+    }
+
+    /// Serve [`Self::answer`].
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
+        std::future::ready(self.answer(&request))
+    }
+}
+
+/// Write the checked-in `Mcp` Card into `dir` with its endpoint pointed at
+/// `url`, and return the file to declare.
+///
+/// # Errors
+///
+/// Returns an error when the fixture cannot be read or the copy written.
+pub(crate) fn card_at(dir: &Path, url: &str) -> Result<std::path::PathBuf, McpJourneyError> {
+    let checked_in = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/cards/external_mcp/mlflow.yaml"
+    ))?;
+    assert!(
+        checked_in.contains(CHECKED_IN_URL),
+        "fixture names its endpoint"
+    );
+    let path = dir.join("mlflow.yaml");
+    std::fs::write(&path, checked_in.replace(CHECKED_IN_URL, url))?;
+    Ok(path)
+}
+
+/// The Postgres-backed half of the external registration journey.
+mod pg_tests {
+    use super::{REMOTE_TOOL, RemoteMcp, card_at};
+    use crate::connectivity::{McpJourneyError, client};
+
+    use rmcp::model::CallToolRequestParams;
+    use secrecy::ExposeSecret as _;
+    use serde_json::json;
+    use wyrd_client::cards::Cards;
+    use wyrd_client::transport::credential::ResolvedCredential;
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_testing::WyrdTestServer;
+
+    /// A tenant declares the checked-in `Mcp` Card against a running server;
+    /// the registered connection then discovers the remote server's own tool
+    /// schema and a call returns the remote server's own result.
+    ///
+    /// # Errors
+    ///
+    /// Returns server startup, bootstrap, declaration, or connection failures.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn a_runtime_registration_reaches_the_remote_server() -> Result<(), McpJourneyError> {
+        let server = WyrdTestServer::start_bound().await?;
+        let remote = RemoteMcp::default();
+        let url = remote.serve().await?;
+        let admin = server
+            .bootstrap_service("external-mcp-admin", &["admin"])
+            .await?;
+        let key = admin.api_key().ok_or("administrator has a machine key")?;
+        let credential = ResolvedCredential::ApiKey(key.expose_secret().to_owned().into());
+        let cards = Cards::connect_with(&client(&server, credential)?).await?;
+        let dir = tempfile::tempdir()?;
+
+        let receipt = Box::pin(cards.declare_from_path(card_at(dir.path(), &url)?)).await?;
+
+        assert_eq!(receipt.root.kind, CardKind::Mcp);
+        assert_eq!(receipt.root.name.as_str(), "mlflow");
+        assert_eq!(receipt.root.version.as_str(), "1.0.0");
+        let external = &server.state().external_mcp;
+        let tools = external
+            .tools(server.data_tenant_id(), &receipt.root)
+            .await?;
+        assert_eq!(tools.len(), 1, "the catalog is exactly the remote server's");
+        assert_eq!(tools[0].name, REMOTE_TOOL);
+        assert_eq!(
+            serde_json::Value::Object(tools[0].input_schema.as_ref().clone()),
+            RemoteMcp::input_schema(),
+            "the schema is the one only the remote server defines",
+        );
+
+        let arguments = json!({ "experiment": "churn" });
+        let result = external
+            .call(
+                server.data_tenant_id(),
+                &receipt.root,
+                CallToolRequestParams::new(REMOTE_TOOL)
+                    .with_arguments(arguments.as_object().cloned().unwrap_or_default()),
+            )
+            .await?;
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "experiment": "churn",
+                "served_by": "remote-mlflow-fixture",
+                "served": 1,
+            })),
+        );
+        assert_eq!(remote.calls(), 1, "the remote server answered the call");
+        Ok(())
+    }
+}

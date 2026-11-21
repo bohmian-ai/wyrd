@@ -2296,6 +2296,8 @@ pub struct AppStateInner {
     pub verification: Verification,
     /// The `/mcp` surface's in-flight work.
     pub mcp: Mcp,
+    /// Outbound connections to the external MCP servers tenants registered.
+    pub external_mcp: crate::mcp::external::ExternalMcp,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<crate::components::github::GithubApp>>,

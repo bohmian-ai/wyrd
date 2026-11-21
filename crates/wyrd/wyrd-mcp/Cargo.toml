@@ -57,6 +57,14 @@ jsonschema = { workspace = true }
 sqlx = { workspace = true }
 # The local judge provider the trace-continuity journey's Verifier calls.
 wiremock = { workspace = true }
+# The independent remote MCP server the external registration journey
+# registers: a real Streamable HTTP server on its own listener.
+rmcp = { workspace = true, features = [
+    "server",
+    "transport-streamable-http-server",
+] }
+axum = { workspace = true }
+tempfile = { workspace = true }
 # Encodes a publication manifest's digest as a download plan carries it.
 base64 = { workspace = true }
 # Content-addresses the frames the grouped media journey uploads.

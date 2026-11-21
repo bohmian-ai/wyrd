@@ -54,12 +54,14 @@ tokio-util = { workspace = true }
 bytes = { workspace = true }
 url = { workspace = true }
 axum = { workspace = true }
-# Streamable HTTP MCP server only: `wyrd-server` serves the protocol, it never
-# connects as an MCP client.
+# `wyrd-server` serves its own Streamable HTTP MCP surface and connects, as a
+# standard MCP client, to the external servers tenants register as Mcp Cards.
 rmcp = { workspace = true, features = [
     "server",
     "macros",
     "transport-streamable-http-server",
+    "client",
+    "transport-streamable-http-client-reqwest",
 ] }
 vala-drift = { workspace = true }
 vala-verify = { workspace = true }

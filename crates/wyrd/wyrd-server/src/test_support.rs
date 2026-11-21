@@ -169,6 +169,10 @@ pub fn shell_owners(
             role: ServerTarget::Combined,
             limits: LimitsConfig::default(),
         },
+        external_mcp: crate::mcp::external::ExternalMcp::new(
+            Arc::clone(&postgres),
+            wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
+        ),
         postgres,
         storage,
         bifrost,

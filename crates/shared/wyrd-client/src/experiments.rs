@@ -732,3 +732,301 @@ impl Writer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wyrd_spec::experiment::{Metric, Parameter, RunStatus, RunSummary};
+
+    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
+
+    /// Run id every test records into.
+    const RUN: &str = "01a1fbca-1a7f-7903-b019-f43880cc4523";
+    /// A delivery interval long enough that only `end` delivers.
+    const NEVER: Duration = Duration::from_secs(3600);
+    /// A delivery interval short enough that a logged record is sent at once.
+    const SOON: Duration = Duration::from_millis(5);
+
+    /// The summary the server would return for the running Run.
+    ///
+    /// # Panics
+    /// Panics when the fixture is not a Run summary.
+    fn summary(status: &str) -> RunSummary {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "experiment_ref": { "kind": "Experiment", "name": "churn", "version": "1.0.0" },
+            "status": status,
+            "started_at": "2026-01-01T00:00:00Z",
+            "recording": "pending",
+        }))
+        .expect("the fixture is a Run summary")
+    }
+
+    /// A recording handle for the Run against `server`.
+    ///
+    /// # Panics
+    /// Panics when the static configuration cannot build a client.
+    fn recording(server: &MockServer, interval: Duration, capacity: usize) -> ExperimentRun {
+        let client = crate::WyrdClient::with_config(crate::config::ClientConfig {
+            credential: Some(SecretString::from("test-api-key")),
+            http: crate::transport::HttpConfig {
+                base_url: server.uri(),
+                ..crate::transport::HttpConfig::default()
+            },
+            ..crate::config::ClientConfig::default()
+        })
+        .expect("static config builds a client");
+        ExperimentRun::open(Arc::new(client), &summary("running"), interval, capacity)
+    }
+
+    /// One metric sample at `step`.
+    ///
+    /// # Panics
+    /// Panics when the sample is invalid.
+    fn loss(step: i64) -> Metric {
+        Metric::new("loss", 0.5)
+            .and_then(|metric| metric.with_step(step))
+            .expect("the sample is valid")
+    }
+
+    /// Answer every record batch of the Run with `response`.
+    async fn records(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/records")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A stable problem answer with `status` and `code`.
+    fn problem(status: u16, code: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(json!({
+            "type": "about:blank",
+            "title": "refused",
+            "status": status,
+            "code": code,
+            "detail": "refused by the test server",
+        }))
+    }
+
+    /// Bodies of the requests `server` received at a path ending in `suffix`.
+    ///
+    /// # Panics
+    /// Panics when a received body is not JSON.
+    async fn received(server: &MockServer, suffix: &str) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with(suffix))
+            .map(|request| request.body_json().expect("the body is JSON"))
+            .collect()
+    }
+
+    /// A full queue refuses a whole call and queues none of it, and what it
+    /// already held is still delivered by `end`.
+    #[tokio::test]
+    async fn full_queue_refuses_the_call_and_keeps_what_it_held() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, NEVER, 3);
+
+        run.log_metrics([loss(1), loss(2)])
+            .expect("two records fit");
+        let refused = run
+            .log_metrics([loss(3), loss(4)])
+            .expect_err("two more records exceed the bound");
+        assert_eq!(refused.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("one record still fits");
+        let full = run
+            .set_label("team", "growth")
+            .expect_err("the queue is full");
+        assert_eq!(full.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        let batches = received(&server, "/records").await;
+        let steps: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| batch["metrics"].as_array().cloned().unwrap_or_default())
+            .filter_map(|metric| metric["step"].as_i64())
+            .collect();
+        assert_eq!(steps, [1, 2], "only the accepted samples were delivered");
+        assert_eq!(received(&server, "/end").await.len(), 1);
+    }
+
+    /// A batch the server refuses stops delivery: the next logging call and
+    /// `end` both return the refusal, and the Run is not ended.
+    #[tokio::test]
+    async fn refused_delivery_fails_the_next_call_and_the_end() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            problem(409, "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("the queue accepts the parameter before any delivery");
+        // The refusal reaches the handle once the delivery task has read it.
+        let surfaced = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Err(error) = run.set_description(None) {
+                    return error;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refusal surfaces on a logging call");
+        assert_eq!(surfaced.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+
+        let ended = run
+            .end(RunStatus::Finished)
+            .await
+            .expect_err("a Run with undelivered records does not end");
+        assert_eq!(ended.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+        assert!(received(&server, "/end").await.is_empty());
+    }
+
+    /// The final drain sends a deferred batch again unchanged, under the same
+    /// retry identity, a bounded number of times, then fails `end` without
+    /// ending the Run.
+    #[tokio::test]
+    async fn final_drain_failure_is_reported_and_the_run_stays_open() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            problem(503, "WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE"),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+
+        let ended = run
+            .end(RunStatus::Finished)
+            .await
+            .expect_err("the drain fails");
+        assert!(
+            super::retryable(&ended),
+            "the deferral the server kept answering is what end returns: {ended:?}"
+        );
+        let batches = received(&server, "/records").await;
+        let attempts = usize::try_from(FINAL_ATTEMPTS).expect("fits");
+        assert!(batches.len() >= attempts, "{} attempts", batches.len());
+        let last = &batches[batches.len() - attempts..];
+        assert!(
+            last.iter().all(|batch| batch == &last[0]),
+            "a deferred batch is resent unchanged, key included"
+        );
+        assert!(received(&server, "/end").await.is_empty());
+    }
+
+    /// A batch the server defers once is delivered again under the same
+    /// retry identity, and the Run then ends.
+    #[tokio::test]
+    async fn deferred_batch_is_resent_under_the_same_identity() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/records")))
+            .respond_with(problem(503, "WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+
+        let ended = run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert_eq!(ended.status, RunStatus::Finished);
+        let batches = received(&server, "/records").await;
+        assert_eq!(batches.len(), 2, "one deferral, one acceptance");
+        assert_eq!(batches[0], batches[1]);
+        assert!(batches[0]["idempotency_key"].is_string());
+    }
+
+    /// An invalid record is refused before it is queued, so nothing of it is
+    /// ever sent.
+    #[tokio::test]
+    async fn invalid_record_is_never_queued() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, NEVER, 100);
+
+        let reserved = run
+            .set_label("wyrd.io/owner", "me")
+            .expect_err("a reserved label key is refused");
+        assert_eq!(reserved.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert!(received(&server, "/records").await.is_empty());
+    }
+
+    /// Dropping the handle returns without waiting for a delivery in flight
+    /// and never ends the Run.
+    #[tokio::test]
+    async fn drop_neither_waits_nor_ends_the_run() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "run_id": RUN }))
+                .set_delay(Duration::from_secs(600)),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+        let delivery = run
+            .delivery
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .expect("a handle has a delivery task");
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while received(&server, "/records").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the batch is in flight");
+        drop(run);
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !delivery.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("delivery stops although the server never answered");
+        assert!(received(&server, "/end").await.is_empty());
+    }
+}

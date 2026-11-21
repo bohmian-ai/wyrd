@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use wyrd_ai::cards::{CardKind, CardSelector, Cards};
 use wyrd_ai::experiments::{
-    ExperimentRun, Experiments, Metric, MetricHistoryQuery, Parameter, ParameterValue, Recording,
-    RunId, RunRecord, RunStatus, StartRun,
+    ExperimentRun, Experiments, Metric, MetricHistoryQuery, MetricPoint, Page, Parameter,
+    ParameterValue, Recording, RunId, RunRecord, RunStatus, StartRun,
 };
 
 use crate::support::Deployment;
@@ -273,4 +273,133 @@ async fn trials_are_independent_and_parents_are_explicit() {
         Some(&ParameterValue::Int(4))
     );
     assert_eq!(second_record.summary.status, RunStatus::Failed);
+}
+
+/// Read `run_id`'s history of `metric` until it holds `points` observations.
+///
+/// # Panics
+/// Panics when a read fails or the observations never become visible
+/// within [`VISIBLE`].
+async fn history_until(
+    experiments: &Experiments,
+    run_id: &RunId,
+    metric: &str,
+    points: usize,
+) -> Page<MetricPoint> {
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    loop {
+        let history = experiments
+            .get_metric_history(run_id, metric, &MetricHistoryQuery::default())
+            .await
+            .expect("the history reads");
+        if history.items.len() >= points {
+            return history;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Run {run_id} never showed {points} observations of {metric}: {history:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A running trial that logs one sample and then stays silent is readable
+/// before it ends, without any flush; later and repeated samples keep their
+/// full history, and the latest value of a series is the one at the largest
+/// step, then the latest observation.
+///
+/// # Panics
+/// Panics when the running Run's samples do not read back as logged.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn running_trial_is_readable_before_it_ends() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+    let run = trial(&experiments, "churn_prediction", "sparse").await;
+    let run_id = run.run_id().clone();
+    let observed = |second: u32| {
+        chrono::DateTime::from_timestamp(1_800_000_000 + i64::from(second), 0)
+            .expect("a valid instant")
+    };
+    let sample = |value: f64, step: i64, second: u32| {
+        Metric::new("loss", value)
+            .and_then(|metric| metric.with_step(step))
+            .expect("valid")
+            .with_timestamp(observed(second))
+    };
+
+    run.log_metric(sample(0.9, 1, 1))
+        .expect("the sample queues");
+    let first = history_until(&experiments, &run_id, "loss", 1).await;
+    assert_eq!(first.recording, Recording::Pending, "the Run is still open");
+    assert_eq!(first.items.len(), 1);
+    let running = experiments.get_run(&run_id).await.expect("the Run reads");
+    assert_eq!(running.summary.status, RunStatus::Running);
+    assert_eq!(running.summary.recording, Recording::Pending);
+
+    // A later step, an earlier step logged late, and two more samples of the
+    // largest step, the second of them observed before the first.
+    run.log_metrics([
+        sample(0.5, 3, 5),
+        sample(0.7, 2, 6),
+        sample(0.4, 3, 9),
+        sample(0.45, 3, 7),
+    ])
+    .expect("the samples queue");
+    let history = history_until(&experiments, &run_id, "loss", 5).await;
+    let values: Vec<(f64, i64)> = history
+        .items
+        .iter()
+        .map(|point| (point.value, point.step))
+        .collect();
+    assert_eq!(
+        values,
+        [(0.9, 1), (0.5, 3), (0.7, 2), (0.4, 3), (0.45, 3)],
+        "every sample is kept, in recording order"
+    );
+    assert_eq!(history.items[3].timestamp, observed(9));
+    assert!(
+        history
+            .items
+            .iter()
+            .all(|point| point.recorded_at >= running.summary.started_at)
+    );
+
+    let latest = experiments.get_run(&run_id).await.expect("the Run reads");
+    let [loss] = latest.summary.metrics.as_slice() else {
+        panic!("one series is recorded: {:?}", latest.summary.metrics);
+    };
+    assert_eq!(
+        (loss.value, loss.step, loss.timestamp),
+        (0.4, 3, observed(9))
+    );
+    assert_eq!(latest.summary.status, RunStatus::Running);
+    assert_eq!(latest.summary.recording, Recording::Pending);
+
+    let first_page = experiments
+        .get_metric_history(
+            &run_id,
+            "loss",
+            &MetricHistoryQuery {
+                limit: Some(2),
+                ..MetricHistoryQuery::default()
+            },
+        )
+        .await
+        .expect("the first page reads");
+    assert_eq!(first_page.items.len(), 2);
+    let rest = experiments
+        .get_metric_history(
+            &run_id,
+            "loss",
+            &MetricHistoryQuery {
+                cursor: first_page.next_cursor.clone(),
+                ..MetricHistoryQuery::default()
+            },
+        )
+        .await
+        .expect("the rest reads");
+    assert_eq!(rest.items.len(), 3);
+    assert_eq!(rest.next_cursor, None);
+    assert_eq!(rest.items[0].value, 0.7);
 }

@@ -51,8 +51,9 @@ use wyrd_sql::queries::experiment_runs::{
 use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
-    AssociationFilter, AssociationRow, Completion, HistoryReader, MetricRow, Operation, OrderBy,
-    RecordedMetric, RecordedRun, Revision, RunHistory, Selection, SeriesPredicate,
+    AssociationFilter, AssociationRow, Completion, HistoryOrder, HistoryReader, Interval,
+    MetricRow, Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunHistory, Selection,
+    SeriesPredicate, SortKey,
 };
 use crate::audit;
 use crate::components::auth::Caller;
@@ -308,11 +309,21 @@ struct SearchPosition {
     /// The exact Experiment version the first page selected, when the query
     /// names an Experiment.
     experiment: Option<String>,
-    /// Sorted value of the previous page's last Run; absent when it has
-    /// none.
-    value: Option<f64>,
+    /// Sorted value of the previous page's last Run, at its exact
+    /// precision; absent when it has none.
+    value: Option<SortKey>,
     /// Last Run of the previous page.
     after: Uuid,
+}
+
+/// Where a metric history page ended: the read it belongs to and the order
+/// keys of its last observation.
+#[derive(Debug, Serialize, Deserialize)]
+struct HistoryPosition {
+    /// Content hash of the Run, metric and query without its paging.
+    query: String,
+    /// The order keys of the previous page's last observation.
+    after: [i64; 4],
 }
 
 /// Experiment tracking for one caller.
@@ -612,7 +623,7 @@ impl<'a> Tracking<'a> {
             .first()
             .is_some_and(|recorded| recorded.complete);
         let history = reader
-            .histories(&id)
+            .histories(&id, Interval::default())
             .await?
             .remove(&run.row.run_id)
             .unwrap_or_default();
@@ -1039,11 +1050,12 @@ impl<'a> Tracking<'a> {
     pub async fn get(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
         let (reader, run) = self.read(run_id, "experiment.run.read").await?;
         let history = reader
-            .histories(&[run.run_id])
+            .histories(&[run.run_id], Interval::default())
             .await?
             .remove(&run.run_id)
             .unwrap_or_default();
         let associations = reader.associations(run.run_id).await?;
+        let measurements = reader.hardware_measurements(run.run_id).await?;
         let summary = Self::summarize(&run, &history)?;
         let mut cards = Vec::with_capacity(associations.len());
         for association in associations {
@@ -1062,7 +1074,7 @@ impl<'a> Tracking<'a> {
             cards,
             hardware: HardwareRecording {
                 enabled: run.revision.hardware_enabled,
-                measurements: Vec::new(),
+                measurements,
                 limitations: run.revision.hardware_limitations,
             },
         })
@@ -1205,6 +1217,19 @@ impl<'a> Tracking<'a> {
         let Ok(parent) = parent else {
             return Ok(empty);
         };
+        // An id no Run can have selects nothing; only the others may match.
+        let run_ids: Vec<Uuid> = query
+            .run_ids
+            .iter()
+            .filter_map(|run_id| run_uuid(run_id).ok())
+            .collect();
+        if run_ids.is_empty() && !query.run_ids.is_empty() {
+            return Ok(empty);
+        }
+        let observed = Interval {
+            from: query.metric_observed_from,
+            before: query.metric_observed_before,
+        };
 
         // Every Card above resolved, so each has a UID here.
         let uid = |card: &CardRef| named.get(&card.to_string()).map(String::as_str);
@@ -1219,6 +1244,16 @@ impl<'a> Tracking<'a> {
             experiment_uid: experiment.as_deref(),
             statuses: &query.statuses,
             parent,
+            run_ids: &run_ids,
+            started: Interval {
+                from: query.started_from,
+                before: query.started_before,
+            },
+            ended: Interval {
+                from: query.ended_from,
+                before: query.ended_before,
+            },
+            observed,
             labels: &query.labels,
             source: query
                 .source
@@ -1272,7 +1307,7 @@ impl<'a> Tracking<'a> {
             .into_iter()
             .map(|run| (run.run_id, run))
             .collect();
-        let mut histories = reader.histories(&ids).await?;
+        let mut histories = reader.histories(&ids, observed).await?;
         let mut items = Vec::with_capacity(ids.len());
         for id in &ids {
             // A selected Run always has a revision; one read again is never
@@ -1293,12 +1328,13 @@ impl<'a> Tracking<'a> {
         })
     }
 
-    /// One page of the Run `run_id`'s observations of metric `name`, in
-    /// recording order.
+    /// One page of the Run `run_id`'s observations of metric `name` inside
+    /// the query's observation bounds, in its order: accepted order
+    /// ascending unless it names another.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed page size
-    /// or cursor, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for reversed bounds, a
+    /// malformed page size, or a cursor of another read, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
     /// the permission denial, and read errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.metrics", %run_id))]
     pub async fn metric_history(
@@ -1307,20 +1343,59 @@ impl<'a> Tracking<'a> {
         name: &str,
         query: &MetricHistoryQuery,
     ) -> Result<Page<MetricPoint>, WyrdError> {
+        query.validate()?;
         let size = PageRequest {
             cursor: None,
             limit: query.limit,
         }
         .page_size()?;
-        let after: Option<(i64, i64)> = query.cursor.as_deref().map(position).transpose()?;
+        let identity = digest(&(
+            run_id,
+            name,
+            MetricHistoryQuery {
+                cursor: None,
+                limit: None,
+                ..query.clone()
+            },
+        ))?;
+        let after = match &query.cursor {
+            Some(cursor) => {
+                let position: HistoryPosition = position(cursor)?;
+                if position.query != identity {
+                    return Err(WyrdError::experiment_invalid_input(
+                        "cursor",
+                        "belongs to another read",
+                    ));
+                }
+                Some(position.after)
+            }
+            None => None,
+        };
+        let order = HistoryOrder {
+            keys: query.order.unwrap_or_default(),
+            direction: query.direction.unwrap_or(SortDirection::Asc),
+        };
+        let observed = Interval {
+            from: query.observed_from,
+            before: query.observed_before,
+        };
         let (reader, run) = self.read(run_id, "experiment.run.metrics").await?;
         let mut points = reader
-            .metric_history(run.run_id, name, after, size + 1)
+            .metric_history(
+                run.run_id,
+                name,
+                (observed, order),
+                after.as_ref().map(|keys| &keys[..]),
+                size + 1,
+            )
             .await?;
         let more = points.len() > size;
         points.truncate(size);
         let next_cursor = match points.last() {
-            Some(last) if more => Some(cursor(&(last.sequence, last.ordinal))?),
+            Some(last) if more => Some(cursor(&HistoryPosition {
+                query: identity,
+                after: order.key(last),
+            })?),
             _ => None,
         };
         Ok(Page {
@@ -1409,7 +1484,7 @@ impl<'a> Tracking<'a> {
 mod tests {
     use uuid::Uuid;
 
-    use super::{SearchPosition, cursor, position};
+    use super::{SearchPosition, SortKey, cursor, position};
 
     /// A cursor names its query and its last Run, and anything else is
     /// refused as invalid input instead of restarting the listing.
@@ -1422,7 +1497,7 @@ mod tests {
         let token = cursor(&SearchPosition {
             query: "digest".to_owned(),
             experiment: Some("experiment-uid".to_owned()),
-            value: Some(0.9),
+            value: Some(SortKey::Micros(1_800_000_000_123_457)),
             after,
         })
         .expect("a position encodes");
@@ -1434,7 +1509,12 @@ mod tests {
                 read.value,
                 read.after
             ),
-            ("digest", Some("experiment-uid"), Some(0.9), after)
+            (
+                "digest",
+                Some("experiment-uid"),
+                Some(SortKey::Micros(1_800_000_000_123_457)),
+                after
+            )
         );
 
         let refused = position::<SearchPosition>("not-a-cursor").expect_err("a forged cursor");

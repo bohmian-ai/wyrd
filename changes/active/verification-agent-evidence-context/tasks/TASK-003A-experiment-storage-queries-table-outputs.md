@@ -198,6 +198,48 @@ invariants need regression proof, not a claim of new RED evidence.
    observation pages retain producer/resource dimensions, gaps and exact keyset
    continuation; get_run does not embed sample history. Tier 1 search/history/
    hardware-query journeys with focused query-projection/cursor tests.
+   - Journey: `experiment_tracking.rs::bounded_searches_page_exact_latest_values`.
+     Command (S3): S1's wrapper with `-E 'test(=experiment_tracking::bounded_searches_page_exact_latest_values)'`.
+   - RED (2026-11-21, contract fields added and the server not yet reading them): the
+     panic at the first started-bound assertion, `left: ["early", "middle", "late"]`,
+     `right: ["middle"]`. Bounds were ignored.
+   - GREEN (2026-11-21, 1 passed). The test asserts the following:
+     - Run start and end bounds use the returned instants: lower bound inclusive, upper
+       exclusive, each side independent. A running Run matches no end bound.
+     - `run_ids` selects only the named Runs, and omitting every bound selects the
+       whole cohort.
+     - Equal or reversed started and observation pairs are refused with 422.
+     - Inside `metric_observed` [0, 60 min), early's latest is 0.5. Its lifetime latest
+       is 0.8, the later accepted of two step-2 samples at one instant. The bound
+       drives predicates, metric sort and the returned summaries; `get_run` stays lifetime.
+     - Limit-1 pages equal the unpaged order for start time and for metric sort, with
+       and without bounds. An old cursor on a changed query is refused.
+     - Metric history pages in recorded order, step descending and observed_at, with
+       half-open observation bounds. A cursor carried into another order is refused,
+       and so are reversed bounds.
+     - Hardware is paged through `Bifrost::sql_as` on exact
+       `(observed_at, run_sequence, record_ordinal)` keyset binds. Each sample keeps its
+       producer and resource, and the gap between minute 1 and minute 5 stays a gap.
+     - `get_run` names the measurements (`cpu.utilization`, `memory.used`). Its
+       hardware JSON has only `enabled` and `measurements`, with no samples.
+   - Version membership across pages: the existing
+     `a_named_search_continues_the_version_it_began_with`, which passed in the regression run.
+   - Search orders start and end times as exact i64 microseconds (`SortKey::Micros`) and no
+     longer as f64. The cursor test `a_cursor_round_trips_and_a_forged_one_is_refused` carries
+     an odd-microsecond key.
+   - Focused unit test: `cargo nextest run --locked -p wyrd-server --lib -E
+     'test(=components::experiments::history::tests::history_pages_continue_in_any_order_within_bounds)'`
+     passed.
+   - Diagnosis during GREEN:
+     - Symptom: step-descending history returned [0.9, 0.5].
+     - Evidence: a limit-1 page returned 0.9 with key `[2,…,1,1]`.
+     - Cause: `metric_history` re-sorted the rows into recorded order after the SQL.
+     - Fix site: the same function now sorts by the requested order's key. It has one
+       caller (`service.rs` metric history).
+   - Regression (S1 wrapper, `-E 'test(/^experiment_tracking::/)'`): 12 passed.
+     `cargo nextest run --locked -p wyrd-server --lib -E 'test(/components::experiments::/)'`:
+     9 passed.
+   - Status: behavioral PASS; TDD PASS (RED recorded before production code).
 4. **Keep filters selective and data tenant-bound** (REQ-007, REQ-009; security
    authority). Query the preceding recordings with time/Run/name selections and
    values containing quotes/SQL-looking text. Bound values remain data and a

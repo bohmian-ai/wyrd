@@ -25,9 +25,9 @@ use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::experiment::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentSelector, ExperimentSource,
     HardwareLimitation, HardwareMeasurement, HardwareRecording, HardwareScope, Metric,
-    MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, Recording, RunArtifact,
-    RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary,
-    RunTableOutput, SortDirection, SourceFilter,
+    MetricHistoryOrder, MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter,
+    Recording, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort,
+    RunStatus, RunSummary, RunTableOutput, SortDirection, SourceFilter,
 };
 use wyrd_spec::experiment::{DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS};
 pub use wyrd_spec::experiment::{

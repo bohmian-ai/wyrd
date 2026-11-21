@@ -205,6 +205,7 @@ pub async fn dispatch(command: ExperimentCommand) -> Result<ExitCode, WyrdCliErr
             let query = MetricHistoryQuery {
                 cursor: args.page.cursor,
                 limit: args.page.limit,
+                ..MetricHistoryQuery::default()
             };
             let experiments = crate::client::experiments(args.run.endpoint.server.as_str()).await?;
             print_json(

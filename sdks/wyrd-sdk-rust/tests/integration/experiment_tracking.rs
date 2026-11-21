@@ -9,10 +9,10 @@ use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards};
 use wyrd_ai::experiments::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
-    ExperimentSource, Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryQuery,
-    MetricPoint, MetricPredicate, Page, Parameter, ParameterValue, RecordRunRequest, Recording,
-    RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus, SortDirection, SourceFilter,
-    StartRun,
+    ExperimentSource, Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
+    MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
+    RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus,
+    SortDirection, SourceFilter, StartRun,
 };
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
@@ -2431,5 +2431,443 @@ async fn relational_questions_agree_between_search_and_sql() {
     )
     .await;
     assert_eq!(ranked, named(&["only", "wide", "child", "bare"]));
+    deployment.shutdown().await;
+}
+
+/// One hardware sample as the UI's bounded chart query pages it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct ChartSample {
+    /// Observation instant, as UTC microseconds: the exact keyset key.
+    observed_micros: i64,
+    /// Measured value.
+    value: f64,
+    /// Producer that took the sample.
+    producer_id: String,
+    /// Resource it measured.
+    resource_key: Option<String>,
+    /// Accepted sequence, the second keyset key.
+    run_sequence: i64,
+    /// Position in the accepted batch, the third keyset key.
+    record_ordinal: i64,
+}
+
+/// An instant `minutes` after `base`, at microsecond precision.
+fn minutes_after(
+    base: chrono::DateTime<chrono::Utc>,
+    minutes: i64,
+) -> chrono::DateTime<chrono::Utc> {
+    base + chrono::Duration::minutes(minutes)
+}
+
+/// A scientist narrows trials by when they ran and when their metrics were
+/// observed. Every bound is independent and half-open, lower inclusive and
+/// upper exclusive at exact precision; an omitted bound adds nothing; a
+/// reversed pair is refused. Observation bounds pick the latest value within
+/// the interval for comparisons, sorting and returned summaries, while a Run
+/// read keeps its lifetime latest; equal steps at one instant resolve by
+/// accepted order. Pages continue exactly on time and metric keys, and a
+/// cursor is refused for any other query. A metric's history pages within
+/// observation bounds in an explicit order. Hardware samples page through
+/// the public Bifrost query with their producer and resource dimensions,
+/// and the Run read names the measurements without embedding any sample.
+///
+/// # Panics
+/// Panics when a bound selects other Runs or observations than specified,
+/// a page skips or repeats a key, or a refused query is accepted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn bounded_searches_page_exact_latest_values() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let base = chrono::DateTime::from_timestamp_micros(
+        chrono::Utc::now().timestamp_micros() - 3 * 3_600_000_000 + 7,
+    )
+    .expect("a valid instant");
+    let observed = |value: f64, step: i64, minutes: i64| {
+        sample("auc", value, step).with_timestamp(minutes_after(base, minutes))
+    };
+
+    // early improves late; its two step-2 samples share one instant, so the
+    // later accepted one is its latest. middle scores once; late never does
+    // and is still running.
+    let early = trial(&experiments, "cohort", "early").await;
+    early
+        .log_metrics(&[observed(0.5, 1, 0), observed(0.9, 2, 60)])
+        .expect("the metrics queue");
+    early
+        .log_metric(observed(0.8, 2, 60))
+        .expect("the metric queues");
+    let middle = trial(&experiments, "cohort", "middle").await;
+    middle
+        .log_metric(observed(0.7, 1, 30))
+        .expect("the metric queues");
+    let late = trial(&experiments, "cohort", "late").await;
+    let (early_id, middle_id, late_id) = (
+        early.run_id().clone(),
+        middle.run_id().clone(),
+        late.run_id().clone(),
+    );
+    // Hardware samples of two producers with a gap between minutes 1 and 5.
+    let measurement = |producer: &str, name: &str, value: f64, minutes: i64, core: Option<&str>| {
+        HardwareMeasurement {
+            producer_id: producer.to_owned(),
+            name: name.to_owned(),
+            value,
+            observed_at: minutes_after(base, minutes),
+            unit: "ratio".to_owned(),
+            scope: if core.is_some() {
+                HardwareScope::Core
+            } else {
+                HardwareScope::Host
+            },
+            resource_key: core.map(str::to_owned),
+            sample_interval_ms: Some(60_000),
+        }
+    };
+    let mut sampled: RecordRunRequest =
+        serde_json::from_value(serde_json::json!({ "idempotency_key": early_id }))
+            .expect("a retry identity");
+    sampled.hardware_measurements = vec![
+        measurement("host-sampler", "cpu.utilization", 0.25, 0, None),
+        measurement("host-sampler", "cpu.utilization", 0.5, 1, None),
+        measurement("core-sampler", "cpu.utilization", 0.75, 1, Some("core-1")),
+        measurement("host-sampler", "cpu.utilization", 0.125, 5, None),
+        measurement("host-sampler", "memory.used", 0.5, 5, None),
+    ];
+    experiments
+        .record(&early_id, &sampled)
+        .await
+        .expect("the hardware samples are accepted");
+    early.end(RunStatus::Finished).await.expect("the Run ends");
+    middle.end(RunStatus::Finished).await.expect("the Run ends");
+    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
+    let early_record = read_until(&experiments, &early_id, complete).await;
+    let middle_record = read_until(&experiments, &middle_id, complete).await;
+    let late_record = read_until(&experiments, &late_id, |_| true).await;
+
+    let cohort = || RunQuery {
+        experiment: Some(ExperimentSelector::Name("cohort".parse().expect("a name"))),
+        sort: Some(RunSort::StartedAt {
+            direction: SortDirection::Asc,
+        }),
+        ..RunQuery::default()
+    };
+    let named =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+
+    // Run bounds: lower inclusive, upper exclusive, each independent; a
+    // running Run has no end to bound.
+    let started = |from: Option<&RunRecord>, before: Option<&RunRecord>| RunQuery {
+        started_from: from.map(|record| record.summary.started_at),
+        started_before: before.map(|record| record.summary.started_at),
+        ..cohort()
+    };
+    assert_eq!(
+        found(
+            &experiments,
+            started(Some(&middle_record), Some(&late_record))
+        )
+        .await,
+        named(&["middle"])
+    );
+    assert_eq!(
+        found(&experiments, started(Some(&middle_record), None)).await,
+        named(&["middle", "late"])
+    );
+    assert_eq!(
+        found(&experiments, started(None, Some(&middle_record))).await,
+        named(&["early"])
+    );
+    let ended_before = RunQuery {
+        ended_before: middle_record.summary.ended_at,
+        ..cohort()
+    };
+    assert_eq!(found(&experiments, ended_before).await, named(&["early"]));
+    let ended_from = RunQuery {
+        ended_from: early_record.summary.ended_at,
+        ..cohort()
+    };
+    assert_eq!(
+        found(&experiments, ended_from).await,
+        named(&["early", "middle"])
+    );
+    let chosen = RunQuery {
+        run_ids: vec![late_id.clone(), early_id.clone()],
+        ..cohort()
+    };
+    assert_eq!(found(&experiments, chosen).await, named(&["early", "late"]));
+    assert_eq!(
+        found(&experiments, cohort()).await,
+        named(&["early", "middle", "late"])
+    );
+
+    // A reversed or empty pair is refused, never answered as nothing.
+    for reversed in [
+        started(Some(&middle_record), Some(&middle_record)),
+        started(Some(&late_record), Some(&early_record)),
+        RunQuery {
+            metric_observed_from: Some(minutes_after(base, 1)),
+            metric_observed_before: Some(minutes_after(base, 1)),
+            ..cohort()
+        },
+    ] {
+        let refused = experiments
+            .search_runs(&reversed)
+            .await
+            .expect_err("a reversed range is refused");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    }
+
+    // Observation bounds pick the latest within them: early's is 0.5 in
+    // [0, 60) and 0.8, the later of its tied step-2 samples, for its lifetime.
+    let auc = |op: Comparison, value: f64| MetricPredicate {
+        name: "auc".to_owned(),
+        op,
+        value,
+    };
+    let within = |query: RunQuery| RunQuery {
+        metric_observed_from: Some(base),
+        metric_observed_before: Some(minutes_after(base, 60)),
+        ..query
+    };
+    let above = |value: f64| RunQuery {
+        metrics: vec![auc(Comparison::Gt, value)],
+        ..cohort()
+    };
+    assert_eq!(
+        found(&experiments, within(above(0.6))).await,
+        named(&["middle"])
+    );
+    assert_eq!(
+        found(&experiments, above(0.6)).await,
+        named(&["early", "middle"])
+    );
+    let best = || RunQuery {
+        sort: Some(RunSort::Metric {
+            name: "auc".to_owned(),
+            direction: SortDirection::Desc,
+        }),
+        ..cohort()
+    };
+    assert_eq!(
+        found(&experiments, within(best())).await,
+        named(&["middle", "early", "late"])
+    );
+    assert_eq!(
+        found(&experiments, best()).await,
+        named(&["early", "middle", "late"])
+    );
+    let summaries = experiments
+        .search_runs(&within(RunQuery {
+            run_ids: vec![early_id.clone()],
+            ..cohort()
+        }))
+        .await
+        .expect("the search answers");
+    assert_eq!(summaries.items[0].metrics[0].value, 0.5);
+    assert_eq!(early_record.summary.metrics[0].value, 0.8);
+
+    // Pages continue exactly on time and metric keys, and a cursor is
+    // refused for any other query.
+    for query in [cohort(), within(best()), best()] {
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = experiments
+                .search_runs(&RunQuery {
+                    cursor: cursor.clone(),
+                    limit: Some(1),
+                    ..query.clone()
+                })
+                .await
+                .expect("the page answers");
+            paged.extend(page.items.into_iter().filter_map(|run| run.run_name));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, found(&experiments, query.clone()).await, "{query:?}");
+    }
+    let first = experiments
+        .search_runs(&RunQuery {
+            limit: Some(1),
+            ..cohort()
+        })
+        .await
+        .expect("the page answers");
+    let changed = experiments
+        .search_runs(&RunQuery {
+            limit: Some(1),
+            cursor: first.next_cursor.clone(),
+            ..started(Some(&early_record), None)
+        })
+        .await
+        .expect_err("a cursor belongs to its query");
+    assert_eq!(changed.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
+    // A metric history pages within observation bounds, in an explicit
+    // order, and its cursor belongs to that order.
+    let history = |query: MetricHistoryQuery| {
+        let experiments = &experiments;
+        let early_id = &early_id;
+        async move {
+            let mut values = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = experiments
+                    .get_metric_history(
+                        early_id,
+                        "auc",
+                        &MetricHistoryQuery {
+                            cursor: cursor.clone(),
+                            limit: Some(1),
+                            ..query.clone()
+                        },
+                    )
+                    .await
+                    .expect("the history reads");
+                values.extend(page.items.iter().map(|point| point.value));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break values;
+                }
+            }
+        }
+    };
+    assert_eq!(
+        history(MetricHistoryQuery::default()).await,
+        [0.5, 0.9, 0.8]
+    );
+    let by_step = MetricHistoryQuery {
+        order: Some(MetricHistoryOrder::Step),
+        direction: Some(SortDirection::Desc),
+        ..MetricHistoryQuery::default()
+    };
+    assert_eq!(history(by_step.clone()).await, [0.8, 0.9, 0.5]);
+    let observed_late = MetricHistoryQuery {
+        order: Some(MetricHistoryOrder::ObservedAt),
+        observed_from: Some(minutes_after(base, 60)),
+        ..MetricHistoryQuery::default()
+    };
+    assert_eq!(history(observed_late).await, [0.9, 0.8]);
+    let observed_early = MetricHistoryQuery {
+        observed_before: Some(minutes_after(base, 60)),
+        ..MetricHistoryQuery::default()
+    };
+    assert_eq!(history(observed_early).await, [0.5]);
+    let stepped = experiments
+        .get_metric_history(
+            &early_id,
+            "auc",
+            &MetricHistoryQuery {
+                limit: Some(1),
+                ..by_step
+            },
+        )
+        .await
+        .expect("the history reads");
+    let reordered = experiments
+        .get_metric_history(
+            &early_id,
+            "auc",
+            &MetricHistoryQuery {
+                limit: Some(1),
+                cursor: stepped.next_cursor,
+                ..MetricHistoryQuery::default()
+            },
+        )
+        .await
+        .expect_err("a history cursor belongs to its order");
+    assert_eq!(reordered.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    let reversed = experiments
+        .get_metric_history(
+            &early_id,
+            "auc",
+            &MetricHistoryQuery {
+                observed_from: Some(minutes_after(base, 60)),
+                observed_before: Some(base),
+                ..MetricHistoryQuery::default()
+            },
+        )
+        .await
+        .expect_err("a reversed range is refused");
+    assert_eq!(reversed.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
+    // Hardware pages through the public Bifrost query: exact keyset pages
+    // keep each producer and resource, and the gap stays a gap. The Run
+    // read names the measurements and embeds no sample.
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let experiment_uid = early_record
+        .summary
+        .experiment_ref
+        .uid
+        .as_ref()
+        .expect("an exact Experiment")
+        .to_string();
+    let mut charted: Vec<ChartSample> = Vec::new();
+    let mut after = (i64::MIN, -1_i64, -1_i64);
+    loop {
+        let page: Vec<ChartSample> = bifrost
+            .sql_as(
+                "SELECT CAST(observed_at AS BIGINT) AS observed_micros, value, producer_id, \
+                        resource_key, run_sequence, record_ordinal \
+                   FROM bifrost.experiments.hardware \
+                  WHERE experiment_card_uid = $1 AND run_id = $2 AND name = $3 \
+                    AND CAST(observed_at AS BIGINT) >= $4 \
+                    AND (CAST(observed_at AS BIGINT) > $5 \
+                         OR (CAST(observed_at AS BIGINT) = $5 AND (run_sequence > $6 \
+                             OR (run_sequence = $6 AND record_ordinal > $7)))) \
+                  ORDER BY observed_at, run_sequence, record_ordinal LIMIT 2",
+                &[
+                    QueryParam::String(experiment_uid.clone()),
+                    QueryParam::String(early_id.to_string()),
+                    QueryParam::String("cpu.utilization".to_owned()),
+                    QueryParam::Int(base.timestamp_micros()),
+                    QueryParam::Int(after.0),
+                    QueryParam::Int(after.1),
+                    QueryParam::Int(after.2),
+                ],
+            )
+            .await
+            .expect("the hardware page reads");
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = (last.observed_micros, last.run_sequence, last.record_ordinal);
+        charted.extend(page);
+    }
+    let at = |minutes| minutes_after(base, minutes).timestamp_micros();
+    assert_eq!(
+        charted
+            .iter()
+            .map(|sample| (
+                sample.observed_micros,
+                sample.value,
+                sample.producer_id.as_str(),
+                sample.resource_key.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (at(0), 0.25, "host-sampler", None),
+            (at(1), 0.5, "host-sampler", None),
+            (at(1), 0.75, "core-sampler", Some("core-1")),
+            (at(5), 0.125, "host-sampler", None),
+        ]
+    );
+    assert_eq!(
+        early_record.hardware.measurements,
+        named(&["cpu.utilization", "memory.used"])
+    );
+    let encoded = serde_json::to_value(&early_record.hardware).expect("the record encodes");
+    assert_eq!(
+        encoded
+            .as_object()
+            .map(|fields| fields.keys().cloned().collect::<Vec<_>>()),
+        Some(named(&["enabled", "measurements"]))
+    );
+    late.end(RunStatus::Killed).await.expect("the Run ends");
     deployment.shutdown().await;
 }

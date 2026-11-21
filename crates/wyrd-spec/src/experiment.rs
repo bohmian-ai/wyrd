@@ -1164,6 +1164,29 @@ pub struct RunQuery {
     /// Parent whose child Runs are selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<RunId>,
+    /// Runs to select, any of which may match; empty selects every Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_ids: Vec<RunId>,
+    /// Earliest Run start selected, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_from: Option<DateTime<Utc>>,
+    /// Run start selected Runs precede, exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_before: Option<DateTime<Utc>>,
+    /// Earliest Run end selected, inclusive; a running Run has no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_from: Option<DateTime<Utc>>,
+    /// Run end selected Runs precede, exclusive; a running Run has no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_before: Option<DateTime<Utc>>,
+    /// Earliest metric observation the metric predicates, metric sort and
+    /// returned summaries read, inclusive; their latest is then the latest
+    /// within the bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_observed_from: Option<DateTime<Utc>>,
+    /// Metric observation those reads precede, exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_observed_before: Option<DateTime<Utc>>,
     /// Whether Runs whose recording is still pending are included.
     #[serde(default = "include_pending")]
     pub include_pending: bool,
@@ -1190,6 +1213,13 @@ impl Default for RunQuery {
             metrics: Vec::new(),
             source: None,
             parent_run_id: None,
+            run_ids: Vec::new(),
+            started_from: None,
+            started_before: None,
+            ended_from: None,
+            ended_before: None,
+            metric_observed_from: None,
+            metric_observed_before: None,
             include_pending: true,
             sort: None,
             cursor: None,
@@ -1203,9 +1233,23 @@ impl RunQuery {
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a selector or filter
-    /// names the wrong Card kind, a metric predicate value is not finite, or
-    /// the page size is out of range.
+    /// names the wrong Card kind, a metric predicate value is not finite, a
+    /// supplied pair of bounds is empty or reversed, more Runs are named
+    /// than a page holds, or the page size is out of range.
     pub fn validate(&self) -> Result<(), WyrdError> {
+        ordered("started", self.started_from, self.started_before)?;
+        ordered("ended", self.ended_from, self.ended_before)?;
+        ordered(
+            "metric_observed",
+            self.metric_observed_from,
+            self.metric_observed_before,
+        )?;
+        if self.run_ids.len() > MAX_PAGE_LIMIT as usize {
+            return Err(WyrdError::experiment_invalid_input(
+                "run_ids",
+                format!("names at most {MAX_PAGE_LIMIT} Runs"),
+            ));
+        }
         if let Some(ExperimentSelector::Exact(experiment)) = &self.experiment {
             kind_is("experiment", experiment, &CardKind::Experiment)?;
         }
@@ -1245,11 +1289,39 @@ impl RunQuery {
     }
 }
 
+/// What orders a metric history page; the direction applies to every key.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MetricHistoryOrder {
+    /// Accepted order: sequence, then position in the batch.
+    #[default]
+    Recorded,
+    /// Step, then observation time, then accepted order.
+    Step,
+    /// Observation time, then accepted order.
+    ObservedAt,
+}
+
 /// Query of a metric history read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields)]
 pub struct MetricHistoryQuery {
+    /// Earliest observation read, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_from: Option<DateTime<Utc>>,
+    /// Observation the read observations precede, exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_before: Option<DateTime<Utc>>,
+    /// Page order; accepted order when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<MetricHistoryOrder>,
+    /// Direction of the order; ascending when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<SortDirection>,
     /// Continuation a previous page returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -1275,6 +1347,41 @@ pub struct RunArtifactsQuery {
     /// Page size, 50 by default and at most 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+impl MetricHistoryQuery {
+    /// Check the read against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the supplied
+    /// observation bounds are empty or reversed, or the page size is out of
+    /// range.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        ordered("observed", self.observed_from, self.observed_before)?;
+        PageRequest {
+            cursor: None,
+            limit: self.limit,
+        }
+        .page_size()
+        .map(|_| ())
+    }
+}
+
+/// Refuse the bounds `{name}_from` and `{name}_before` when both are given
+/// and the lower is not before the upper: a half-open interval that selects
+/// nothing is a mistake, not a query.
+fn ordered(
+    name: &str,
+    from: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
+) -> Result<(), WyrdError> {
+    match (from, before) {
+        (Some(from), Some(before)) if from >= before => Err(WyrdError::experiment_invalid_input(
+            format!("{name}_from"),
+            format!("must precede {name}_before"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Serde default of [`RunQuery::include_pending`].

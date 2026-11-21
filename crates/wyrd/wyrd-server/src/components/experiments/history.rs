@@ -21,6 +21,7 @@ use arrow::array::{
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, TimestampMicrosecondType};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_bifrost_redux::catalog::TableRef;
@@ -36,8 +37,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::card::ParameterValue;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
-    CardRole, Comparison, HardwareLimitation, HardwareMeasurement, Metric, Parameter, RunStatus,
-    RunTableOutput, SortDirection,
+    CardRole, Comparison, HardwareLimitation, HardwareMeasurement, Metric, MetricHistoryOrder,
+    Parameter, RunStatus, RunTableOutput, SortDirection,
 };
 use wyrd_spec::metadata::Labels;
 use wyrd_spec::vala::BifrostError;
@@ -579,6 +580,121 @@ impl Scope<'_> {
     }
 }
 
+/// A half-open interval of instants: from inclusive, before exclusive;
+/// either side absent leaves that side open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Interval {
+    /// Earliest instant inside, inclusive.
+    pub from: Option<DateTime<Utc>>,
+    /// Instant every one inside precedes, exclusive.
+    pub before: Option<DateTime<Utc>>,
+}
+
+impl Interval {
+    /// The predicates holding `column` inside the interval, compared at the
+    /// column's own microsecond precision so the bound reaches the source
+    /// column; none for an open interval.
+    fn on(self, column: &str) -> Vec<String> {
+        let instant = |at: DateTime<Utc>| format!("to_timestamp_micros({})", at.timestamp_micros());
+        let mut predicates = Vec::new();
+        if let Some(from) = self.from {
+            predicates.push(format!("{column} >= {}", instant(from)));
+        }
+        if let Some(before) = self.before {
+            predicates.push(format!("{column} < {}", instant(before)));
+        }
+        predicates
+    }
+}
+
+/// One Run's sorted value in a search: an instant as its exact
+/// microseconds, or a metric value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) enum SortKey {
+    /// A start or end time, as UTC microseconds.
+    Micros(i64),
+    /// A metric's latest value.
+    Value(f64),
+}
+
+impl SortKey {
+    /// The SQL literal of this key.
+    fn literal(self) -> String {
+        match self {
+            Self::Micros(micros) => micros.to_string(),
+            Self::Value(value) => format!("{value:?}"),
+        }
+    }
+}
+
+/// What orders a page of a metric's history, with its direction.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HistoryOrder {
+    /// The keys, most significant first.
+    pub keys: MetricHistoryOrder,
+    /// Their direction.
+    pub direction: SortDirection,
+}
+
+impl HistoryOrder {
+    /// The key expressions of this order, most significant first; every
+    /// order ends in the accepted position, which is unique.
+    fn columns(self) -> &'static [&'static str] {
+        match self.keys {
+            MetricHistoryOrder::Recorded => &[RUN_SEQUENCE, RECORD_ORDINAL],
+            MetricHistoryOrder::Step => &[
+                "step",
+                "CAST(observed_at AS BIGINT)",
+                RUN_SEQUENCE,
+                RECORD_ORDINAL,
+            ],
+            MetricHistoryOrder::ObservedAt => {
+                &["CAST(observed_at AS BIGINT)", RUN_SEQUENCE, RECORD_ORDINAL]
+            }
+        }
+    }
+
+    /// The keys of `metric` under this order, in [`Self::columns`] order,
+    /// padded with zeros past the order's own keys so every key of one
+    /// order compares without allocating.
+    pub(super) fn key(self, metric: &RecordedMetric) -> [i64; 4] {
+        let observed = metric.observed_at.timestamp_micros();
+        match self.keys {
+            MetricHistoryOrder::Recorded => [metric.sequence, metric.ordinal, 0, 0],
+            MetricHistoryOrder::Step => [metric.step, observed, metric.sequence, metric.ordinal],
+            MetricHistoryOrder::ObservedAt => [observed, metric.sequence, metric.ordinal, 0],
+        }
+    }
+
+    /// The predicate selecting rows strictly after `after` in this order.
+    fn beyond(self, after: &[i64]) -> String {
+        let op = match self.direction {
+            SortDirection::Asc => ">",
+            SortDirection::Desc => "<",
+        };
+        self.columns()
+            .iter()
+            .zip(after)
+            .rev()
+            .fold("false".to_owned(), |inner, (column, value)| {
+                format!("({column} {op} {value} OR ({column} = {value} AND {inner}))")
+            })
+    }
+
+    /// The ORDER BY list of this order.
+    fn order_by(self) -> String {
+        let direction = match self.direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        self.columns()
+            .iter()
+            .map(|column| format!("{column} {direction}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// A condition on the latest value of a metric series.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SeriesPredicate<'a> {
@@ -621,6 +737,15 @@ pub(super) struct Selection<'a> {
     pub statuses: &'a [RunStatus],
     /// Parent whose children are selected.
     pub parent: Option<Uuid>,
+    /// Runs selected, any of which may match; every Run when empty.
+    pub run_ids: &'a [Uuid],
+    /// When selected Runs started.
+    pub started: Interval,
+    /// When selected Runs ended; a running Run has no end and matches no
+    /// bound.
+    pub ended: Interval,
+    /// The observations the metric predicates and metric order read.
+    pub observed: Interval,
     /// Labels the latest revision must carry.
     pub labels: &'a Labels,
     /// Producing Repository and, when given, commit.
@@ -638,7 +763,7 @@ pub(super) struct Selection<'a> {
     /// The direction of the sorted value; the Run id always ascends.
     pub direction: SortDirection,
     /// The sorted value and Run the previous page ended at.
-    pub after: Option<(Option<f64>, Uuid)>,
+    pub after: Option<(Option<SortKey>, Uuid)>,
     /// Most Runs selected.
     pub limit: usize,
 }
@@ -763,26 +888,34 @@ impl HistoryReader {
     pub(super) async fn select(
         &self,
         selection: &Selection<'_>,
-    ) -> Result<Vec<(Uuid, Option<f64>)>, WyrdError> {
+    ) -> Result<Vec<(Uuid, Option<SortKey>)>, WyrdError> {
         let batches = self.rows(Self::select_sql(selection)).await?;
         if selection.complete_only && self.degraded() {
             return Err(BifrostError::QueryVisibilityUnavailable.into());
         }
         let mut selected = Vec::new();
         for batch in &batches {
-            let values = column(batch, "sort_value")?
-                .as_primitive_opt::<Float64Type>()
-                .ok_or_else(|| internal("sort_value is not a float"))?;
+            let sorted = column(batch, "sort_value")?;
             for row in 0..batch.num_rows() {
-                let value = (!values.is_null(row)).then(|| values.value(row));
-                selected.push((run(batch, row)?, value));
+                let key = if sorted.is_null(row) {
+                    None
+                } else if let Some(micros) = sorted.as_primitive_opt::<Int64Type>() {
+                    Some(SortKey::Micros(micros.value(row)))
+                } else {
+                    let values = sorted
+                        .as_primitive_opt::<Float64Type>()
+                        .ok_or_else(|| internal("sort_value is neither a time nor a value"))?;
+                    Some(SortKey::Value(values.value(row)))
+                };
+                selected.push((run(batch, row)?, key));
             }
         }
         Ok(selected)
     }
 
     /// What is currently visible of each of `runs`' parameters and latest
-    /// metrics; a Run with no visible row has an empty history.
+    /// metrics, the latest read of the observations inside `observed`; a
+    /// Run with no visible row has an empty history.
     ///
     /// # Errors
     /// Returns the query error when a read fails and an internal error when
@@ -790,6 +923,7 @@ impl HistoryReader {
     pub(super) async fn histories(
         &self,
         runs: &[Uuid],
+        observed: Interval,
     ) -> Result<HashMap<Uuid, RunHistory>, WyrdError> {
         let mut histories: HashMap<Uuid, RunHistory> = runs
             .iter()
@@ -809,7 +943,7 @@ impl HistoryReader {
                 scope.on("history")
             ))
             .await?;
-        let latest = self.rows(Self::latest_sql(scope)).await?;
+        let latest = self.rows(Self::latest_sql(scope, observed)).await?;
         for batch in &parameters {
             for row in 0..batch.num_rows() {
                 let value = parameter(batch, row)?;
@@ -833,6 +967,29 @@ impl HistoryReader {
                 .sort_by(|left, right| left.name.cmp(&right.name));
         }
         Ok(histories)
+    }
+
+    /// The distinct names of the hardware measurements `run` recorded, in
+    /// name order; never the samples themselves.
+    ///
+    /// # Errors
+    /// Returns the query error when the read fails and an internal error
+    /// when a row is malformed.
+    pub(super) async fn hardware_measurements(&self, run: Uuid) -> Result<Vec<String>, WyrdError> {
+        let batches = self
+            .rows(format!(
+                "SELECT DISTINCT name FROM bifrost.experiments.hardware AS history \
+                 WHERE {} ORDER BY name",
+                Scope::Runs(&[run]).on("history")
+            ))
+            .await?;
+        let mut names = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                names.push(required(batch, "name", row)?);
+            }
+        }
+        Ok(names)
     }
 
     /// Every Card association `run` recorded, in recording order.
@@ -936,10 +1093,12 @@ impl HistoryReader {
     /// The `series` projection: the latest observation of every metric
     /// series of the Runs in `scope`.
     ///
-    /// A series is one Run's metric name. Its latest observation has the
-    /// largest step, then the latest observation time, then the last
-    /// recorded position.
-    fn series_cte(scope: Scope<'_>) -> String {
+    /// A series is one Run's metric name. Its latest observation is, of
+    /// those observed inside `observed`, the one with the largest step, then
+    /// the latest observation time, then the last recorded position.
+    fn series_cte(scope: Scope<'_>, observed: Interval) -> String {
+        let mut filters = vec![scope.on("observation")];
+        filters.extend(observed.on("observation.observed_at"));
         format!(
             "series AS (SELECT {} FROM (SELECT {}, row_number() OVER (\
                  PARTITION BY {RUN_ID}, name \
@@ -949,16 +1108,16 @@ impl HistoryReader {
              WHERE series_position = 1)",
             Self::METRIC_COLUMNS,
             Self::METRIC_COLUMNS,
-            scope.on("observation")
+            filters.join(" AND ")
         )
     }
 
-    /// The query for the latest observation of every metric series of the
-    /// Runs in `scope`.
-    fn latest_sql(scope: Scope<'_>) -> String {
+    /// The query for the latest observation inside `observed` of every
+    /// metric series of the Runs in `scope`.
+    fn latest_sql(scope: Scope<'_>, observed: Interval) -> String {
         format!(
             "WITH {} SELECT {} FROM series",
-            Self::series_cte(scope),
+            Self::series_cte(scope, observed),
             Self::METRIC_COLUMNS
         )
     }
@@ -989,8 +1148,7 @@ impl HistoryReader {
     /// before the order and the limit, so the limit bounds the page and
     /// never the history searched. A Run without the sorted value follows
     /// every Run that has one in either direction, and the Run id breaks
-    /// every tie. A time is ordered as its microseconds, which a float holds
-    /// exactly until the year 2255.
+    /// every tie. A time is ordered as its exact microseconds.
     fn select_sql(selection: &Selection<'_>) -> String {
         let text = ObservationWindow::text;
         let scope = selection
@@ -1001,9 +1159,9 @@ impl HistoryReader {
             projections.push(Self::complete_cte(scope));
         }
         if !selection.metrics.is_empty() || matches!(selection.order_by, OrderBy::Metric(_)) {
-            projections.push(Self::series_cte(scope));
+            projections.push(Self::series_cte(scope, selection.observed));
         }
-        let micros = |column: &str| format!("CAST(CAST(latest.{column} AS BIGINT) AS DOUBLE)");
+        let micros = |column: &str| format!("CAST(latest.{column} AS BIGINT)");
         let (sorted, join) = match selection.order_by {
             OrderBy::Started => (micros("started_at"), ""),
             OrderBy::Ended => (micros("ended_at"), ""),
@@ -1020,6 +1178,11 @@ impl HistoryReader {
         };
 
         let mut filters = vec!["true".to_owned()];
+        filters.extend(selection.started.on("latest.started_at"));
+        filters.extend(selection.ended.on("latest.ended_at"));
+        if !selection.run_ids.is_empty() {
+            filters.push(Scope::Runs(selection.run_ids).on("latest"));
+        }
         if !selection.statuses.is_empty() {
             let statuses: Vec<String> = selection
                 .statuses
@@ -1112,9 +1275,10 @@ impl HistoryReader {
                 )
             }
             Some((Some(value), run)) => format!(
-                "(sort_value {beyond} {value:?} OR (sort_value = {value:?} AND {RUN_ID} > {}) \
+                "(sort_value {beyond} {value} OR (sort_value = {value} AND {RUN_ID} > {}) \
                   OR sort_value IS NULL)",
-                text(&run.to_string())
+                text(&run.to_string()),
+                value = value.literal()
             ),
         };
         format!(
@@ -1149,28 +1313,28 @@ impl HistoryReader {
     }
 
     /// The query for up to `limit` observations of `run`'s metric `name`
-    /// in recording order, after the recorded position `after`.
+    /// inside `observed`, in `order`, strictly after the keys `after`.
     fn metric_history_sql(
         run: Uuid,
         name: &str,
-        after: Option<(i64, i64)>,
+        observed: Interval,
+        order: HistoryOrder,
+        after: Option<&[i64]>,
         limit: usize,
     ) -> String {
-        let mut filter = format!(
-            "{RUN_ID} = {} AND name = {}",
-            ObservationWindow::text(&run.to_string()),
-            ObservationWindow::text(name)
-        );
-        if let Some((sequence, ordinal)) = after {
-            filter = format!(
-                "{filter} AND ({RUN_SEQUENCE} > {sequence} OR ({RUN_SEQUENCE} = {sequence} \
-                 AND {RECORD_ORDINAL} > {ordinal}))"
-            );
+        let mut filters = vec![
+            format!("{RUN_ID} = {}", ObservationWindow::text(&run.to_string())),
+            format!("name = {}", ObservationWindow::text(name)),
+        ];
+        filters.extend(observed.on("observed_at"));
+        if let Some(after) = after {
+            filters.push(order.beyond(after));
         }
         format!(
-            "SELECT {} FROM bifrost.experiments.metrics WHERE {filter} \
-             ORDER BY {RUN_SEQUENCE}, {RECORD_ORDINAL} LIMIT {limit}",
-            Self::METRIC_COLUMNS
+            "SELECT {} FROM bifrost.experiments.metrics WHERE {} ORDER BY {} LIMIT {limit}",
+            Self::METRIC_COLUMNS,
+            filters.join(" AND "),
+            order.order_by()
         )
     }
 
@@ -1178,8 +1342,8 @@ impl HistoryReader {
     const METRIC_COLUMNS: &'static str = "run_id, name, value, step, observed_at, \
          wyrd_ingested_at, run_sequence, record_ordinal";
 
-    /// Up to `limit` observations of `run`'s metric `name` in recording
-    /// order, after the recorded position `after`.
+    /// Up to `limit` observations of `run`'s metric `name` inside
+    /// `observed`, in `order`, strictly after the keys `after`.
     ///
     /// # Errors
     /// Returns the query error when the read fails and an internal error
@@ -1188,11 +1352,14 @@ impl HistoryReader {
         &self,
         run: Uuid,
         name: &str,
-        after: Option<(i64, i64)>,
+        (observed, order): (Interval, HistoryOrder),
+        after: Option<&[i64]>,
         limit: usize,
     ) -> Result<Vec<RecordedMetric>, WyrdError> {
         let batches = self
-            .rows(Self::metric_history_sql(run, name, after, limit))
+            .rows(Self::metric_history_sql(
+                run, name, observed, order, after, limit,
+            ))
             .await?;
         let mut points = Vec::new();
         for batch in &batches {
@@ -1200,7 +1367,10 @@ impl HistoryReader {
                 points.push(metric(batch, row)?);
             }
         }
-        points.sort_by_key(|point| (point.sequence, point.ordinal));
+        points.sort_by_key(|point| order.key(point));
+        if order.direction == SortDirection::Desc {
+            points.reverse();
+        }
         Ok(points)
     }
 }
@@ -1700,6 +1870,10 @@ mod tests {
                 experiment_uid: Some(EXPERIMENT),
                 statuses: &[],
                 parent: None,
+                run_ids: &[],
+                started: Interval::default(),
+                ended: Interval::default(),
+                observed: Interval::default(),
                 labels: &labels,
                 source: None,
                 parameters,
@@ -2027,7 +2201,10 @@ mod tests {
         warehouse.observe(other, 9, &[("auc", 1.0, 99, 99)]);
 
         let mut latest: Vec<(String, f64)> = warehouse
-            .observations(&HistoryReader::latest_sql(Scope::Runs(&[run])))
+            .observations(&HistoryReader::latest_sql(
+                Scope::Runs(&[run]),
+                Interval::default(),
+            ))
             .await
             .into_iter()
             .map(|metric| (metric.name, metric.value))
@@ -2057,8 +2234,19 @@ mod tests {
                 ("auc", 0.7, 1, 10),
             ],
         );
-        let page = async |after, limit| -> Vec<(i64, i64, f64)> {
-            let sql = HistoryReader::metric_history_sql(run, "auc", after, limit);
+        let recorded = HistoryOrder {
+            keys: MetricHistoryOrder::Recorded,
+            direction: SortDirection::Asc,
+        };
+        let page = async |after: Option<&[i64]>, limit| -> Vec<(i64, i64, f64)> {
+            let sql = HistoryReader::metric_history_sql(
+                run,
+                "auc",
+                Interval::default(),
+                recorded,
+                after,
+                limit,
+            );
             warehouse
                 .observations(&sql)
                 .await
@@ -2072,6 +2260,86 @@ mod tests {
             [(1, 0, 0.5), (1, 2, 0.7), (2, 0, 0.9), (2, 1, 0.9)]
         );
         assert_eq!(page(None, 2).await, [(1, 0, 0.5), (1, 2, 0.7)]);
-        assert_eq!(page(Some((1, 2)), 10).await, [(2, 0, 0.9), (2, 1, 0.9)]);
+        assert_eq!(page(Some(&[1, 2]), 10).await, [(2, 0, 0.9), (2, 1, 0.9)]);
+    }
+
+    /// A history page in another order continues strictly after its last
+    /// observation's keys in that order and direction: by step descending,
+    /// equal steps at one instant resolve by the later accepted position
+    /// first; by observation time ascending, bounds are half-open.
+    ///
+    /// # Panics
+    /// Panics when a page skips, repeats or misorders an observation.
+    #[tokio::test]
+    async fn history_pages_continue_in_any_order_within_bounds() {
+        let run = Uuid::from_u128(1);
+        let mut warehouse = Warehouse::new();
+        warehouse.observe(
+            run,
+            1,
+            &[("auc", 0.5, 1, 0), ("auc", 0.9, 2, 60), ("auc", 0.8, 2, 60)],
+        );
+        let pages = async |order: HistoryOrder, observed: Interval| -> Vec<f64> {
+            let mut values = Vec::new();
+            let mut after: Option<[i64; 4]> = None;
+            loop {
+                let sql = HistoryReader::metric_history_sql(
+                    run,
+                    "auc",
+                    observed,
+                    order,
+                    after.as_ref().map(|keys| &keys[..]),
+                    1,
+                );
+                let page = warehouse.observations(&sql).await;
+                let Some(last) = page.last() else {
+                    break values;
+                };
+                after = Some(order.key(last));
+                values.extend(page.iter().map(|metric| metric.value));
+            }
+        };
+        let order = |keys, direction| HistoryOrder { keys, direction };
+
+        assert_eq!(
+            pages(
+                order(MetricHistoryOrder::Step, SortDirection::Desc),
+                Interval::default()
+            )
+            .await,
+            [0.8, 0.9, 0.5]
+        );
+        assert_eq!(
+            pages(
+                order(MetricHistoryOrder::Recorded, SortDirection::Asc),
+                Interval::default()
+            )
+            .await,
+            [0.5, 0.9, 0.8]
+        );
+        let late = Interval {
+            from: Some(at(60)),
+            before: None,
+        };
+        assert_eq!(
+            pages(
+                order(MetricHistoryOrder::ObservedAt, SortDirection::Asc),
+                late
+            )
+            .await,
+            [0.9, 0.8]
+        );
+        let early = Interval {
+            from: None,
+            before: Some(at(60)),
+        };
+        assert_eq!(
+            pages(
+                order(MetricHistoryOrder::ObservedAt, SortDirection::Asc),
+                early
+            )
+            .await,
+            [0.5]
+        );
     }
 }

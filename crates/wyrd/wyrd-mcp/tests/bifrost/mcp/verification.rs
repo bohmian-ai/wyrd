@@ -5842,7 +5842,7 @@ mod pg_tests {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|reference| serde_json::json!({ "reference": reference }))
+            .map(|reference| serde_json::json!({ "reference": reference, "quote": null }))
             .collect();
         serde_json::json!({
             "outcome": "failed", "reason": "one note is over the limit",

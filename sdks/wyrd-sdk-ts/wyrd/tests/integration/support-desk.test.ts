@@ -31,7 +31,7 @@ const ANSWERS = [
   ],
   [
     "Claim:",
-    '{"outcome":"passed","reason":"consistent with the policy","citations":[{"slot":"policy","locator":{"page":1}}]}',
+    '{"outcome":"passed","reason":"consistent with the policy","citations":[{"slot":"policy","locator":{"page":1},"quote":null}]}',
   ],
   ["refund", "You have a guaranteed refund."],
   ["Answer the customer", "Your order is on its way."],

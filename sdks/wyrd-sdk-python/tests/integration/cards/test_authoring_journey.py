@@ -476,7 +476,8 @@ def test_multi_component_service_verifies_each_subject(
         ]
         assert policy["outcome"] == "passed", policy
         citations = policy.get("citations", [])
-        assert {"slot": "report", "locator": {"json_pointer": "/text"}} in citations, citations
+        quoted = {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": "Synthetic"}
+        assert quoted in citations, citations
         assert any(
             each["slot"].startswith("attachment_") and "lines" in (each.get("locator") or {})
             for each in citations

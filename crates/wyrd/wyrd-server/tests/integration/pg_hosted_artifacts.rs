@@ -1084,8 +1084,8 @@ async fn recovered_authority_bounds_every_agent_tool() {
         answer(
             Some(
                 &json!({"outcome": "passed", "reason": "grounded", "citations": [
-                    cited,
-                    {"slot": "notes", "locator": {"lines": {"start": 9, "end": 9}}}
+                    {"slot": "notes", "locator": {"lines": {"start": 1, "end": 1}}, "quote": null},
+                    {"slot": "notes", "locator": {"lines": {"start": 9, "end": 9}}, "quote": null}
                 ]})
                 .to_string(),
             ),
@@ -1196,7 +1196,13 @@ async fn recovered_authority_bounds_every_agent_tool() {
         "the caught denial is the safe problem with no rows, and the repair succeeds"
     );
 
-    let check = Check::Agent(reviewer(&[]).into());
+    // One turn leaves no room for a citation correction, so the judge's
+    // verdict comes back as it wrote it.
+    let mut judge = reviewer(&[]);
+    if let InlineableRef::Inline(spec) = &mut judge.agent {
+        spec.run_config.max_iterations = Some(1);
+    }
+    let check = Check::Agent(judge.into());
     let checked = ToolCallsOwner::default();
     let verdict = CheckExecutor::execute(
         executor,

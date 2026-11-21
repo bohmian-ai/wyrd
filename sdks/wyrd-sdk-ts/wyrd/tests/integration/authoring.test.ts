@@ -143,7 +143,10 @@ function sharingVerdict(body: string): string {
   if (line === undefined) {
     return "the policy did not read";
   }
-  const citations = [{ reference: line.reference }];
+  const citations = [
+    { reference: line.reference, quote: null },
+    { slot: "report", locator: { json_pointer: "/text" }, quote: "Synthetic" },
+  ];
   if (release.includes("PROVIDER-UNCERTAIN")) {
     return JSON.stringify({
       outcome: "inconclusive",
@@ -460,7 +463,11 @@ test("multi_component_service_verifies_each_subject", async ({ cards, provider }
     expect(judgeCalls(provider) - asked, "one policy read, then the verdict").toBe(2);
     const policy = report.outcome.requirements.find(({ id }) => id === "sharing-policy-satisfied");
     expect(policy?.outcome).toBe("passed");
-    expect(policy?.citations).toContainEqual({ slot: "report", locator: { json_pointer: "/text" } });
+    expect(policy?.citations).toContainEqual({
+      slot: "report",
+      locator: { json_pointer: "/text" },
+      quote: "Synthetic",
+    });
     expect(citesPolicy(report), "the judge cites the policy line it read").toBe(true);
 
     const prohibited = {

@@ -200,10 +200,11 @@ function upstream(request: ReceivedRequest): Reply {
       : body.includes("HUGE-DATA")
         ? { score: 0.9, category: "x".repeat(70_000) }
         : SCORED;
-    return judgeReply(JSON.stringify({ outcome: "passed", reason: "scored", citations: ANSWER_TEXT, data }));
+    return judgeReply(JSON.stringify({ outcome: "passed", reason: "scored", citations: ANSWER_TEXT.map((cited) => ({ ...cited, quote: null })), data }));
   }
   if (body.includes("Judge whether")) {
-    return judgeReply(FOLLOWS);
+    // The built-in verdict format requires every citation to carry `quote`.
+    return judgeReply(FOLLOWS.replace("}]}", ',"quote":null}]}'));
   }
   for (const [marker, verdict] of [
     ["REFUSE-POLICY", BREAKS],
@@ -252,7 +253,7 @@ function handbookVerdict(body: string): string {
   return JSON.stringify({
     outcome: "passed",
     reason: `the handbook names ${marker}`,
-    citations: [{ reference: unit.reference }],
+    citations: [{ reference: unit.reference, quote: null }],
   });
 }
 

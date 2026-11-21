@@ -346,7 +346,7 @@ def _evidence_step(tools: set[str], prompt: str, results: list[Any]) -> dict[str
     best = max(
         results[-1]["matches"], key=lambda match: len(_words(match["text"]) & _words(prompt))
     )
-    return {"verdict": {**VERDICT, "citations": [{"reference": best["reference"]}]}}
+    return {"verdict": {**VERDICT, "citations": [{"reference": best["reference"], "quote": None}]}}
 
 
 def _chat_evidence_turn(body: dict[str, Any]) -> dict[str, Any] | None:

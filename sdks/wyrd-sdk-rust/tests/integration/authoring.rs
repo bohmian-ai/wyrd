@@ -45,7 +45,8 @@ fn story(relative: &str) -> PathBuf {
 
 /// The policy judge's reply to `request`: a `fs.read` of the mounted policy
 /// evidence first, then a verdict on the rendered release, citing the policy
-/// line that permits external audits by the reference the read returned.
+/// line that permits external audits by the reference the read returned and
+/// quoting the report it was shown in its own prompt.
 fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -75,7 +76,10 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     }) else {
         return completion(json!({ "role": "assistant", "content": "the policy did not read" }));
     };
-    let citations = json!([{ "reference": line["reference"] }]);
+    let citations = json!([
+        { "reference": line["reference"], "quote": null },
+        { "slot": "report", "locator": { "json_pointer": "/text" }, "quote": "Synthetic" },
+    ]);
     let verdict = if release.contains("PROVIDER-UNCERTAIN") {
         json!({ "outcome": "inconclusive", "reason": "the policy does not settle this release", "citations": [] })
     } else if release.contains("BANK-ACCOUNT-DEMO-001") {
@@ -574,8 +578,9 @@ async fn multi_component_service_verifies_each_subject() {
             .citations
             .iter()
             .any(|citation| citation.slot.as_str() == "report"
-                && citation.locator == Some(Locator::JsonPointer("/text".to_owned()))),
-        "{judged:#?}"
+                && citation.locator == Some(Locator::JsonPointer("/text".to_owned()))
+                && citation.quote.as_deref() == Some("Synthetic")),
+        "the judge's quote of its prompt input is kept: {judged:#?}"
     );
     assert!(
         judged.citations.iter().any(|citation| {

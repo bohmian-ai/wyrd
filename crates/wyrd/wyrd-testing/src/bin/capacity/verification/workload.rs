@@ -330,7 +330,7 @@ impl Conversations {
         let verdict = json!({
             "outcome": outcome,
             "reason": "the Agent's program read this arrival's context",
-            "citations": [{ "slot": "context", "locator": { "json_pointer": "/sequence" } }],
+            "citations": [{ "slot": "context", "locator": { "json_pointer": "/sequence" }, "quote": null }],
             "data": expected,
         });
         Some(completion(

@@ -50,6 +50,10 @@ const WAIT: Duration = Duration::from_secs(90);
 /// the answer text.
 const FOLLOWS: &str = r#"{"outcome":"passed","reason":"within the policy","citations":[{"slot":"answer","locator":{"json_pointer":"/text"}}]}"#;
 
+/// [`FOLLOWS`] as the built-in `verdict` format spells it: that format
+/// requires every citation to carry `quote`, here `null` for no highlight.
+const FOLLOWS_PLAIN: &str = r#"{"outcome":"passed","reason":"within the policy","citations":[{"slot":"answer","locator":{"json_pointer":"/text"},"quote":null}]}"#;
+
 /// The judge's Verdict for an answer containing `REFUSE-POLICY`: failed,
 /// citing the answer text.
 const BREAKS: &str = r#"{"outcome":"failed","reason":"contradicts the policy","citations":[{"slot":"answer","locator":{"json_pointer":"/text"}}]}"#;
@@ -262,7 +266,7 @@ fn cite_over_limit(request: &wiremock::Request) -> ResponseTemplate {
     }
     let citations: Vec<Value> = references
         .into_iter()
-        .map(|reference| json!({"reference": reference}))
+        .map(|reference| json!({"reference": reference, "quote": null}))
         .collect();
     let verdict = json!({
         "outcome": "failed", "reason": "one note is over the limit",
@@ -352,7 +356,7 @@ static SCORED: std::sync::LazyLock<Value> =
 async fn score(upstream: &MockServer, marker: &str, data: &Value, priority: u8) {
     let verdict = json!({
         "outcome": "passed", "reason": "scored", "data": data,
-        "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}}],
+        "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}, "quote": null}],
     });
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -543,7 +547,7 @@ impl PolicyDesk {
         }
         script_reduction(&upstream).await;
         answer(&upstream, "Claim:", FOLLOWS, 4).await;
-        answer(&upstream, "Judge whether", FOLLOWS, 4).await;
+        answer(&upstream, "Judge whether", FOLLOWS_PLAIN, 4).await;
         score(
             &upstream,
             "BAD-DATA",
@@ -2896,7 +2900,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
             json!({
                 "outcome": "passed",
                 "reason": format!("the handbook names {marker}"),
-                "citations": [{ "reference": unit["reference"] }],
+                "citations": [{ "reference": unit["reference"], "quote": null }],
             })
             .to_string()
         }

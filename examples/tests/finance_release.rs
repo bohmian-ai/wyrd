@@ -18,7 +18,7 @@ const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/finance-release");
 
 /// The policy judge's reply: the release follows the policy, citing the
 /// report text.
-const APPROVES: &str = r#"{"outcome":"passed","reason":"an external audit may receive this report","citations":[{"slot":"report","locator":{"json_pointer":"/text"}}]}"#;
+const APPROVES: &str = r#"{"outcome":"passed","reason":"an external audit may receive this report","citations":[{"slot":"report","locator":{"json_pointer":"/text"},"quote":null}]}"#;
 
 /// The program prints a passing `release-check` for the permitted release,
 /// and a failing one, on its bank account assertion, for the release that

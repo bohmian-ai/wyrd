@@ -63,13 +63,13 @@ AGREES = (
 
 RELEASE_APPROVED = (
     '{"outcome":"passed","reason":"an external audit may receive this report",'
-    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"}}]}'
+    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"},"quote":null}]}'
 )
 """The finance release example judge's Verdict: every release follows the policy, citing the report."""
 
 REPORT_SUPPORTED = (
     '{"outcome":"passed","reason":"the report matches its source",'
-    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"}}]}'
+    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"},"quote":null}]}'
 )
 """The modular finance Service's report judge's Verdict: every report matches its source."""
 
@@ -127,7 +127,8 @@ def citing_verdict(text: str) -> str:
     """The citing judge's Verdict for the one-word ``Report:`` a prompt carrying ``text`` shows."""
     [answer] = re.findall(r"Report: (\w+)", text)
     outcome, citations = CITING[answer]
-    return json.dumps({"outcome": outcome, "reason": f"judged {answer}", "citations": citations})
+    cited = [{**citation, "quote": None} for citation in citations]
+    return json.dumps({"outcome": outcome, "reason": f"judged {answer}", "citations": cited})
 
 
 def scored(text: str) -> str:
@@ -146,7 +147,7 @@ def scored(text: str) -> str:
         {
             "outcome": "passed",
             "reason": "scored",
-            "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}}],
+            "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}, "quote": None}],
             "data": data,
         }
     )
@@ -242,7 +243,7 @@ def reduced(marker: str, messages: list[dict]) -> str:
         {
             "outcome": "failed",
             "reason": "one note is over the limit",
-            "citations": [{"reference": each} for each in printed["references"]],
+            "citations": [{"reference": each, "quote": None} for each in printed["references"]],
             "data": {"hits": printed["hits"]},
         }
     )
@@ -345,7 +346,7 @@ def handbook_verdict(messages: list[dict]) -> str:
     if len(hits) != 1:
         return "not a verdict"
     [(unit, found)] = hits
-    citation = {"reference": unit["reference"]}
+    citation = {"reference": unit["reference"], "quote": None}
     reason = f"the handbook names {found[0]}"
     return json.dumps({"outcome": "passed", "reason": reason, "citations": [citation]})
 
@@ -372,7 +373,8 @@ def sharing_verdict(messages: list[dict]) -> str:
 
     It is inconclusive for a release naming ``PROVIDER-UNCERTAIN``, fails one
     naming ``BANK-ACCOUNT-DEMO-001``, and otherwise passes; a decided Verdict
-    cites the policy line permitting ``external-audit`` by its issued reference.
+    cites the policy line permitting ``external-audit`` by its issued reference
+    and quotes the report from its own prompt.
     It answers no Verdict when the read carries no such line.
     """
     release = json.dumps([each["content"] for each in messages if each.get("role") == "user"])
@@ -384,7 +386,10 @@ def sharing_verdict(messages: list[dict]) -> str:
     lines = [unit for unit in output.get("units", []) if "external-audit" in unit["text"]]
     if not lines:
         return "the policy did not read"
-    citations = [{"reference": lines[0]["reference"]}]
+    citations = [
+        {"reference": lines[0]["reference"], "quote": None},
+        {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": "Synthetic"},
+    ]
     if "PROVIDER-UNCERTAIN" in release:
         verdict = {
             "outcome": "inconclusive",
@@ -463,11 +468,11 @@ def judge_turn(messages: list[dict]) -> dict:
     citations = []
     for cite in judge["cite"]:
         if "reference" in cite:
-            citations.append({"reference": cite["reference"]})
+            citations.append({"reference": cite["reference"], "quote": None})
             continue
         found = returned[cite["result"]]
         items = found.get("matches", found.get("units", []))
-        citations.append({"reference": items[cite["item"]]["reference"]})
+        citations.append({"reference": items[cite["item"]]["reference"], "quote": None})
     verdict = {
         "outcome": "passed",
         "reason": "the cited evidence supports the claim",

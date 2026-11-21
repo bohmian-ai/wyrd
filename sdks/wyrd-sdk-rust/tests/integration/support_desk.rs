@@ -77,7 +77,7 @@ async fn support_desk_answers_verifies_and_explains_every_request() {
     answer(
         &upstream,
         "Claim:",
-        r#"{"outcome":"passed","reason":"consistent with the policy","citations":[{"slot":"policy","locator":{"page":1}}]}"#,
+        r#"{"outcome":"passed","reason":"consistent with the policy","citations":[{"slot":"policy","locator":{"page":1},"quote":null}]}"#,
         1,
     )
     .await;

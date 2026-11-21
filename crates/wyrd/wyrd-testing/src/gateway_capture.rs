@@ -100,7 +100,7 @@ impl GatewayCapture {
             json!({
                 "outcome": "passed",
                 "reason": "the fixture judges every answer acceptable",
-                "citations": [{"slot": slot, "locator": {"json_pointer": ""}}],
+                "citations": [{"slot": slot, "locator": {"json_pointer": ""}, "quote": null}],
             })
             .to_string()
         );

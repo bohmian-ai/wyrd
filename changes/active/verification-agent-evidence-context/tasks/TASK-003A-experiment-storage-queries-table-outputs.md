@@ -249,6 +249,50 @@ invariants need regression proof, not a claim of new RED evidence.
    whole-history window. Preserve valid results as filters are omitted. Tier 1
    two-tenant SDK/HTTP journeys plus owning SQL/plan integration assertions where
    needed; no benchmark or brittle complete physical-plan snapshot.
+   - Journey: `experiment_tracking.rs::quoted_values_stay_data_and_tenants_stay_apart`.
+     Command (S4): S1's wrapper with `-E 'test(=experiment_tracking::quoted_values_stay_data_and_tenants_stay_apart)'`.
+   - No behavioral RED: the first run passed (2026-11-21, 1 passed), because the old reader
+     escaped quotes in its literal SQL. It is recorded as regression proof, and the reader
+     moved to typed binds afterwards. The test asserts:
+     - A string parameter holding `it's'; DROP TABLE …; --` or `x' OR '1'='1` matches only
+       the Run that recorded exactly that text, and a prefix matches nothing.
+     - A metric named `auc' OR name <> '` selects both Runs and reads its own history, while
+       `auc` matches nothing. Omitting the filters keeps both Runs.
+     - Labels cannot carry quotes: `RunQuery` refuses such a value on decode, before any
+       request.
+     - A second tenant records a Run with the same Experiment, name, label and metric. It finds
+       only its own by search and nothing by `run_ids`. `get_run` and `get_metric_history`
+       both answer `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`. Public `Bifrost::sql_as` over
+       `runs`, `metrics` and `parameters` with the first tenant's ids returns only its own
+       Run.
+     - Output-table isolation is part of scenario 5's journey, since output tables
+       arrive there.
+   - Structure (source, `history.rs`):
+     - Every requested or recorded value reaches Bifrost as a `QueryParam` through
+       `Binds` (`$n`), and `BifrostQueryRequest.params` carries them. No
+       `ObservationWindow::text` literal remains. The Oracle binds each `$n` as a literal
+       before optimization (`oracle/mod.rs::plan_logical`), so pruning and coercion are
+       unchanged.
+     - A scope is bound once per statement (`BoundScope`).
+     - Time bounds are direct `column >= to_timestamp_micros($n)` predicates.
+     - Child tables are read only through conditional `IN (SELECT …)` filters. `series` is
+       built only for a metric predicate or metric order, and ranks only the named series
+       (`observation.name IN (…)`), never the whole history.
+   - Plan assertion (unit, real DataFusion over the fixture tables):
+     `cargo nextest run --locked -p wyrd-server --lib -E
+     'test(=components::experiments::history::tests::a_search_scans_only_the_tables_and_series_it_reads)'`
+     passed. It checks the optimized plan, not a full snapshot:
+     - A start-ordered search scans no metrics table and projects none of `table_outputs`,
+       `hardware_limitations` or `description`.
+     - A metric search filters metrics to `auc` and `loss`.
+     - Mutation check: passing `None` for the series names fails the test at the name assertion.
+   - The unit fixture binds `$n` like the Oracle (`with_param_values`). All 10
+     `components::experiments::` unit tests passed, including the JSON-parameter match
+     through `parse_json($n)`.
+   - Regression (S1 wrapper, `-E 'test(/^experiment_tracking::/)'`): 13 passed.
+   - Status: behavioral PASS. TDD: regression proof only for the journey (no behavioral
+     RED existed). Typed binds and narrowing are structural, proven by the source and the
+     plan test.
 5. **Register and reuse a native table output** (REQ-006–007, REQ-009).
    On a real Run call the shared Rust log_table core with typed Arrow data and a
    logical name; query the returned destination through Oracle. The inferred

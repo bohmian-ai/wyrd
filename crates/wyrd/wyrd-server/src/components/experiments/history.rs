@@ -42,7 +42,7 @@ use wyrd_spec::experiment::{
 };
 use wyrd_spec::metadata::Labels;
 use wyrd_spec::vala::BifrostError;
-use wyrd_spec::vala::api::{BifrostQueryRequest, QueryTerminalOutcome};
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::managed_columns::{
     RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
 };
@@ -51,7 +51,6 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
-use crate::verification::drift::ObservationWindow;
 use crate::verification::inputs::TABLE_NOT_FOUND;
 
 /// One accepted Run operation, the identity every row it records carries.
@@ -558,25 +557,55 @@ pub(super) enum Scope<'a> {
 }
 
 impl Scope<'_> {
-    /// The predicate selecting this scope's rows of the table aliased
-    /// `table`.
-    fn on(self, table: &str) -> String {
+    /// This scope with its values bound once in `binds`, so every table
+    /// of one statement selects the same rows by the same placeholders.
+    fn bind(self, binds: &mut Binds) -> BoundScope {
         match self {
             Self::Runs(runs) => {
                 let list: Vec<String> = runs
                     .iter()
-                    .map(|run| ObservationWindow::text(&run.to_string()))
+                    .map(|run| binds.text(&run.to_string()))
                     .collect();
-                format!("{table}.{RUN_ID} IN ({})", list.join(", "))
+                BoundScope(Some((RUN_ID, list.join(", "))))
             }
-            Self::Experiment(uid) => {
-                format!(
-                    "{table}.{EXPERIMENT_CARD_UID} = {}",
-                    ObservationWindow::text(uid)
-                )
-            }
-            Self::Tenant => "true".to_owned(),
+            Self::Experiment(uid) => BoundScope(Some((EXPERIMENT_CARD_UID, binds.text(uid)))),
+            Self::Tenant => BoundScope(None),
         }
+    }
+}
+
+/// A [`Scope`] whose values are bound: the column it selects on and the
+/// placeholders of the values selected, or no condition for the tenant.
+#[derive(Debug, Clone)]
+struct BoundScope(Option<(&'static str, String)>);
+
+impl BoundScope {
+    /// The predicate selecting this scope's rows of the table aliased
+    /// `table`.
+    fn on(&self, table: &str) -> String {
+        match &self.0 {
+            Some((column, values)) => format!("{table}.{column} IN ({values})"),
+            None => "true".to_owned(),
+        }
+    }
+}
+
+/// The typed values one statement binds, in placeholder order: the value
+/// at index `i` replaces `$(i + 1)`, so a recorded or requested value is
+/// always data and never SQL text.
+#[derive(Debug, Default)]
+pub(super) struct Binds(Vec<QueryParam>);
+
+impl Binds {
+    /// The placeholder of `value`, bound next.
+    fn bind(&mut self, value: QueryParam) -> String {
+        self.0.push(value);
+        format!("${}", self.0.len())
+    }
+
+    /// The placeholder of the text `value`, bound next.
+    fn text(&mut self, value: &str) -> String {
+        self.bind(QueryParam::String(value.to_owned()))
     }
 }
 
@@ -594,8 +623,13 @@ impl Interval {
     /// The predicates holding `column` inside the interval, compared at the
     /// column's own microsecond precision so the bound reaches the source
     /// column; none for an open interval.
-    fn on(self, column: &str) -> Vec<String> {
-        let instant = |at: DateTime<Utc>| format!("to_timestamp_micros({})", at.timestamp_micros());
+    fn on(self, column: &str, binds: &mut Binds) -> Vec<String> {
+        let mut instant = |at: DateTime<Utc>| {
+            format!(
+                "to_timestamp_micros({})",
+                binds.bind(QueryParam::Int(at.timestamp_micros()))
+            )
+        };
         let mut predicates = Vec::new();
         if let Some(from) = self.from {
             predicates.push(format!("{column} >= {}", instant(from)));
@@ -618,12 +652,12 @@ pub(super) enum SortKey {
 }
 
 impl SortKey {
-    /// The SQL literal of this key.
-    fn literal(self) -> String {
-        match self {
-            Self::Micros(micros) => micros.to_string(),
-            Self::Value(value) => format!("{value:?}"),
-        }
+    /// The placeholder of this key, bound in `binds` at its own type.
+    fn bind(self, binds: &mut Binds) -> String {
+        binds.bind(match self {
+            Self::Micros(micros) => QueryParam::Int(micros),
+            Self::Value(value) => QueryParam::Float(value),
+        })
     }
 }
 
@@ -667,14 +701,18 @@ impl HistoryOrder {
     }
 
     /// The predicate selecting rows strictly after `after` in this order.
-    fn beyond(self, after: &[i64]) -> String {
+    fn beyond(self, after: &[i64], binds: &mut Binds) -> String {
         let op = match self.direction {
             SortDirection::Asc => ">",
             SortDirection::Desc => "<",
         };
-        self.columns()
+        let keys: Vec<(&str, String)> = self
+            .columns()
             .iter()
             .zip(after)
+            .map(|(column, value)| (*column, binds.bind(QueryParam::Int(*value))))
+            .collect();
+        keys.iter()
             .rev()
             .fold("false".to_owned(), |inner, (column, value)| {
                 format!("({column} {op} {value} OR ({column} = {value} AND {inner}))")
@@ -817,16 +855,16 @@ impl HistoryReader {
         })
     }
 
-    /// Every batch `sql` returns; a table the tenant never wrote reads as
-    /// no rows.
+    /// Every batch `sql` returns with `binds` bound; a table the tenant
+    /// never wrote reads as no rows.
     ///
     /// # Errors
     /// Returns the query's own error when it fails.
-    async fn rows(&self, sql: String) -> Result<Vec<RecordBatch>, WyrdError> {
+    async fn rows(&self, (sql, binds): (String, Binds)) -> Result<Vec<RecordBatch>, WyrdError> {
         let mut batches = Vec::new();
         let run = self.query.run_with(
             BifrostQueryRequest {
-                params: Vec::new(),
+                params: binds.0,
                 sql,
                 deadline_ms: Some(i64::try_from(self.budget.as_millis()).unwrap_or(i64::MAX)),
             },
@@ -935,14 +973,14 @@ impl HistoryReader {
         let scope = Scope::Runs(runs);
         // One query context runs one query at a time, so the reads are
         // sequential.
-        let parameters = self
-            .rows(format!(
-                "SELECT {RUN_ID}, name, value_type, value_int, value_float, value_string, \
-                        value_bool, value_json \
-                   FROM bifrost.experiments.parameters AS history WHERE {}",
-                scope.on("history")
-            ))
-            .await?;
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT {RUN_ID}, name, value_type, value_int, value_float, value_string, \
+                    value_bool, value_json \
+               FROM bifrost.experiments.parameters AS history WHERE {}",
+            scope.bind(&mut binds).on("history")
+        );
+        let parameters = self.rows((sql, binds)).await?;
         let latest = self.rows(Self::latest_sql(scope, observed)).await?;
         for batch in &parameters {
             for row in 0..batch.num_rows() {
@@ -976,13 +1014,13 @@ impl HistoryReader {
     /// Returns the query error when the read fails and an internal error
     /// when a row is malformed.
     pub(super) async fn hardware_measurements(&self, run: Uuid) -> Result<Vec<String>, WyrdError> {
-        let batches = self
-            .rows(format!(
-                "SELECT DISTINCT name FROM bifrost.experiments.hardware AS history \
-                 WHERE {} ORDER BY name",
-                Scope::Runs(&[run]).on("history")
-            ))
-            .await?;
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT DISTINCT name FROM bifrost.experiments.hardware AS history \
+             WHERE {} ORDER BY name",
+            Scope::Runs(&[run]).bind(&mut binds).on("history")
+        );
+        let batches = self.rows((sql, binds)).await?;
         let mut names = Vec::new();
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -1001,14 +1039,14 @@ impl HistoryReader {
         &self,
         run: Uuid,
     ) -> Result<Vec<RecordedAssociation>, WyrdError> {
-        let batches = self
-            .rows(format!(
-                "SELECT card_uid, card_kind, card_name, card_version, role, context, \
-                        logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
-                 FROM bifrost.experiments.associations AS history WHERE {}",
-                Scope::Runs(&[run]).on("history")
-            ))
-            .await?;
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT card_uid, card_kind, card_name, card_version, role, context, \
+                    logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
+             FROM bifrost.experiments.associations AS history WHERE {}",
+            Scope::Runs(&[run]).bind(&mut binds).on("history")
+        );
+        let batches = self.rows((sql, binds)).await?;
         let mut associations = Vec::new();
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -1035,7 +1073,7 @@ impl HistoryReader {
 
     /// The `latest` projection: the highest-sequence revision of each Run
     /// in `scope`, which is the Run as recorded.
-    fn latest_cte(scope: Scope<'_>) -> String {
+    fn latest_cte(scope: &BoundScope) -> String {
         format!(
             "latest AS (SELECT * FROM (SELECT revision.*, row_number() OVER (\
                  PARTITION BY revision.{RUN_ID} ORDER BY revision.{RUN_SEQUENCE} DESC) \
@@ -1055,7 +1093,7 @@ impl HistoryReader {
     /// Experiment and Run through its closed sequence equal the four totals
     /// the revision expects. A missing total, a missing
     /// row, or a row recorded after the closed sequence leaves it pending.
-    fn complete_cte(scope: Scope<'_>) -> String {
+    fn complete_cte(scope: &BoundScope) -> String {
         let counted = |name: &str, table: &str, count: &str| {
             format!(
                 "{name} AS (SELECT history.{RUN_ID}, {count} AS seen \
@@ -1095,10 +1133,21 @@ impl HistoryReader {
     ///
     /// A series is one Run's metric name. Its latest observation is, of
     /// those observed inside `observed`, the one with the largest step, then
-    /// the latest observation time, then the last recorded position.
-    fn series_cte(scope: Scope<'_>, observed: Interval) -> String {
+    /// the latest observation time, then the last recorded position. When
+    /// `names` is given only those series are ranked, so a search reads the
+    /// series it compares or sorts and never the rest of the history.
+    fn series_cte(
+        scope: &BoundScope,
+        observed: Interval,
+        names: Option<&[&str]>,
+        binds: &mut Binds,
+    ) -> String {
         let mut filters = vec![scope.on("observation")];
-        filters.extend(observed.on("observation.observed_at"));
+        filters.extend(observed.on("observation.observed_at", binds));
+        if let Some(names) = names {
+            let names: Vec<String> = names.iter().map(|name| binds.text(name)).collect();
+            filters.push(format!("observation.name IN ({})", names.join(", ")));
+        }
         format!(
             "series AS (SELECT {} FROM (SELECT {}, row_number() OVER (\
                  PARTITION BY {RUN_ID}, name \
@@ -1114,19 +1163,23 @@ impl HistoryReader {
 
     /// The query for the latest observation inside `observed` of every
     /// metric series of the Runs in `scope`.
-    fn latest_sql(scope: Scope<'_>, observed: Interval) -> String {
-        format!(
+    fn latest_sql(scope: Scope<'_>, observed: Interval) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let scope = scope.bind(&mut binds);
+        let sql = format!(
             "WITH {} SELECT {} FROM series",
-            Self::series_cte(scope, observed),
+            Self::series_cte(&scope, observed, None, &mut binds),
             Self::METRIC_COLUMNS
-        )
+        );
+        (sql, binds)
     }
 
     /// The query for each of `runs` as recorded: its latest revision and
     /// whether its recording is complete.
-    fn recorded_sql(runs: &[Uuid]) -> String {
-        let scope = Scope::Runs(runs);
-        format!(
+    fn recorded_sql(runs: &[Uuid]) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let scope = Scope::Runs(runs).bind(&mut binds);
+        let sql = format!(
             "WITH {}, {} SELECT latest.{RUN_ID}, latest.{EXPERIMENT_CARD_UID}, \
                     experiment_name, experiment_version, run_name, parent_run_id, status, \
                     started_at, ended_at, closed_sequence, expected_parameter_count, \
@@ -1136,9 +1189,10 @@ impl HistoryReader {
                     hardware_enabled, hardware_limitations, table_outputs, \
                     complete.{RUN_ID} IS NOT NULL AS recording_complete \
                FROM latest LEFT JOIN complete ON complete.{RUN_ID} = latest.{RUN_ID}",
-            Self::latest_cte(scope),
-            Self::complete_cte(scope),
-        )
+            Self::latest_cte(&scope),
+            Self::complete_cte(&scope),
+        );
+        (sql, binds)
     }
 
     /// The query for one page of the Runs `selection` selects: each Run's
@@ -1149,17 +1203,29 @@ impl HistoryReader {
     /// never the history searched. A Run without the sorted value follows
     /// every Run that has one in either direction, and the Run id breaks
     /// every tie. A time is ordered as its exact microseconds.
-    fn select_sql(selection: &Selection<'_>) -> String {
-        let text = ObservationWindow::text;
+    fn select_sql(selection: &Selection<'_>) -> (String, Binds) {
+        let mut binds = Binds::default();
         let scope = selection
             .experiment_uid
-            .map_or(Scope::Tenant, Scope::Experiment);
-        let mut projections = vec![Self::latest_cte(scope)];
+            .map_or(Scope::Tenant, Scope::Experiment)
+            .bind(&mut binds);
+        let mut projections = vec![Self::latest_cte(&scope)];
         if selection.complete_only {
-            projections.push(Self::complete_cte(scope));
+            projections.push(Self::complete_cte(&scope));
         }
-        if !selection.metrics.is_empty() || matches!(selection.order_by, OrderBy::Metric(_)) {
-            projections.push(Self::series_cte(scope, selection.observed));
+        let mut series: Vec<&str> = selection.metrics.iter().map(|metric| metric.name).collect();
+        if let OrderBy::Metric(name) = selection.order_by {
+            series.push(name);
+        }
+        if !series.is_empty() {
+            series.sort_unstable();
+            series.dedup();
+            projections.push(Self::series_cte(
+                &scope,
+                selection.observed,
+                Some(&series),
+                &mut binds,
+            ));
         }
         let micros = |column: &str| format!("CAST(latest.{column} AS BIGINT)");
         let (sorted, join) = match selection.order_by {
@@ -1168,7 +1234,7 @@ impl HistoryReader {
             OrderBy::Metric(name) => {
                 projections.push(format!(
                     "sorted AS (SELECT {RUN_ID}, value FROM series WHERE name = {})",
-                    text(name)
+                    binds.text(name)
                 ));
                 (
                     "sorted.value".to_owned(),
@@ -1178,39 +1244,39 @@ impl HistoryReader {
         };
 
         let mut filters = vec!["true".to_owned()];
-        filters.extend(selection.started.on("latest.started_at"));
-        filters.extend(selection.ended.on("latest.ended_at"));
+        filters.extend(selection.started.on("latest.started_at", &mut binds));
+        filters.extend(selection.ended.on("latest.ended_at", &mut binds));
         if !selection.run_ids.is_empty() {
-            filters.push(Scope::Runs(selection.run_ids).on("latest"));
+            filters.push(Scope::Runs(selection.run_ids).bind(&mut binds).on("latest"));
         }
         if !selection.statuses.is_empty() {
             let statuses: Vec<String> = selection
                 .statuses
                 .iter()
-                .map(|status| text(status.as_str()))
+                .map(|status| binds.text(status.as_str()))
                 .collect();
             filters.push(format!("latest.status IN ({})", statuses.join(", ")));
         }
         if let Some(parent) = selection.parent {
             filters.push(format!(
                 "latest.parent_run_id = {}",
-                text(&parent.to_string())
+                binds.text(&parent.to_string())
             ));
         }
         for (key, value) in selection.labels {
             filters.push(format!(
                 "latest.labels ->> {} = {}",
-                text(key.as_str()),
-                text(value.as_str())
+                binds.text(key.as_str()),
+                binds.text(value.as_str())
             ));
         }
         if let Some((repository, commit)) = selection.source {
             filters.push(format!(
                 "latest.source_repository_uid = {}",
-                text(repository)
+                binds.text(repository)
             ));
             if let Some(commit) = commit {
-                filters.push(format!("latest.source_commit = {}", text(commit)));
+                filters.push(format!("latest.source_commit = {}", binds.text(commit)));
             }
         }
         let recorded = |table: &str, filter: String| {
@@ -1221,22 +1287,20 @@ impl HistoryReader {
             )
         };
         for (name, value) in selection.parameters {
-            filters.push(recorded(
-                ParametersTable::NAME,
-                format!(
-                    "history.name = {} AND {}",
-                    text(name),
-                    Self::parameter_is("history", value)
-                ),
-            ));
+            let filter = format!(
+                "history.name = {} AND {}",
+                binds.text(name),
+                Self::parameter_is("history", value, &mut binds)
+            );
+            filters.push(recorded(ParametersTable::NAME, filter));
         }
         for association in &selection.associations {
-            let mut filter = format!("history.card_uid = {}", text(association.card_uid));
+            let mut filter = format!("history.card_uid = {}", binds.text(association.card_uid));
             if let Some(role) = association.role {
-                filter = format!("{filter} AND history.role = {}", text(role.as_str()));
+                filter = format!("{filter} AND history.role = {}", binds.text(role.as_str()));
             }
             if let Some(context) = association.context {
-                filter = format!("{filter} AND history.context = {}", text(context));
+                filter = format!("{filter} AND history.context = {}", binds.text(context));
             }
             filters.push(recorded(AssociationsTable::NAME, filter));
         }
@@ -1251,9 +1315,9 @@ impl HistoryReader {
             };
             filters.push(format!(
                 "latest.{RUN_ID} IN (SELECT {RUN_ID} FROM series WHERE name = {} \
-                   AND value {op} {:?})",
-                text(predicate.name),
-                predicate.value
+                   AND value {op} {})",
+                binds.text(predicate.name),
+                binds.bind(QueryParam::Float(predicate.value))
             ));
         }
         if selection.complete_only {
@@ -1271,17 +1335,19 @@ impl HistoryReader {
             Some((None, run)) => {
                 format!(
                     "sort_value IS NULL AND {RUN_ID} > {}",
-                    text(&run.to_string())
+                    binds.text(&run.to_string())
                 )
             }
-            Some((Some(value), run)) => format!(
-                "(sort_value {beyond} {value} OR (sort_value = {value} AND {RUN_ID} > {}) \
-                  OR sort_value IS NULL)",
-                text(&run.to_string()),
-                value = value.literal()
-            ),
+            Some((Some(value), run)) => {
+                let value = value.bind(&mut binds);
+                format!(
+                    "(sort_value {beyond} {value} OR (sort_value = {value} AND {RUN_ID} > {}) \
+                      OR sort_value IS NULL)",
+                    binds.text(&run.to_string())
+                )
+            }
         };
-        format!(
+        let sql = format!(
             "WITH {} SELECT {RUN_ID}, sort_value FROM (\
                  SELECT latest.{RUN_ID} AS {RUN_ID}, {sorted} AS sort_value \
                    FROM latest{join} WHERE {}) AS matched \
@@ -1290,23 +1356,36 @@ impl HistoryReader {
             projections.join(", "),
             filters.join(" AND "),
             selection.limit
-        )
+        );
+        (sql, binds)
     }
 
     /// The predicate that the parameters row aliased `table` holds exactly
     /// `value`: the same type in its own slot and the same value. A
     /// structured value is compared in Bifrost's one rendering of both
     /// sides, so key order and number spelling never decide a match.
-    fn parameter_is(table: &str, value: &ParameterValue) -> String {
-        let text = ObservationWindow::text;
+    fn parameter_is(table: &str, value: &ParameterValue, binds: &mut Binds) -> String {
         let same = match value {
-            ParameterValue::Int(value) => format!("{table}.value_int = {value}"),
-            ParameterValue::Float(value) => format!("{table}.value_float = {value:?}"),
-            ParameterValue::Str(value) => format!("{table}.value_string = {}", text(value)),
-            ParameterValue::Bool(value) => format!("{table}.value_bool = {value}"),
+            ParameterValue::Int(value) => {
+                format!(
+                    "{table}.value_int = {}",
+                    binds.bind(QueryParam::Int(*value))
+                )
+            }
+            ParameterValue::Float(value) => format!(
+                "{table}.value_float = {}",
+                binds.bind(QueryParam::Float(*value))
+            ),
+            ParameterValue::Str(value) => {
+                format!("{table}.value_string = {}", binds.text(value))
+            }
+            ParameterValue::Bool(value) => format!(
+                "{table}.value_bool = {}",
+                binds.bind(QueryParam::Bool(*value))
+            ),
             ParameterValue::Json(value) => format!(
                 "to_json({table}.value_json) = to_json(parse_json({}))",
-                text(&value.to_string())
+                binds.text(&value.to_string())
             ),
         };
         format!("{table}.value_type = '{}' AND {same}", value.type_name())
@@ -1321,21 +1400,23 @@ impl HistoryReader {
         order: HistoryOrder,
         after: Option<&[i64]>,
         limit: usize,
-    ) -> String {
+    ) -> (String, Binds) {
+        let mut binds = Binds::default();
         let mut filters = vec![
-            format!("{RUN_ID} = {}", ObservationWindow::text(&run.to_string())),
-            format!("name = {}", ObservationWindow::text(name)),
+            format!("{RUN_ID} = {}", binds.text(&run.to_string())),
+            format!("name = {}", binds.text(name)),
         ];
-        filters.extend(observed.on("observed_at"));
+        filters.extend(observed.on("observed_at", &mut binds));
         if let Some(after) = after {
-            filters.push(order.beyond(after));
+            filters.push(order.beyond(after, &mut binds));
         }
-        format!(
+        let sql = format!(
             "SELECT {} FROM bifrost.experiments.metrics WHERE {} ORDER BY {} LIMIT {limit}",
             Self::METRIC_COLUMNS,
             filters.join(" AND "),
             order.order_by()
-        )
+        );
+        (sql, binds)
     }
 
     /// Columns of one metric observation, in [`metric`] order.
@@ -1643,6 +1724,7 @@ mod tests {
     };
     use datafusion::datasource::MemTable;
     use datafusion::prelude::SessionContext;
+    use datafusion::scalar::ScalarValue;
 
     use super::*;
 
@@ -1810,7 +1892,7 @@ mod tests {
         ///
         /// # Panics
         /// Panics when the SQL does not plan or run.
-        async fn answer(&self, sql: &str) -> Vec<RecordBatch> {
+        async fn answer(&self, (sql, binds): &(String, Binds)) -> Vec<RecordBatch> {
             let experiments = Arc::new(MemorySchemaProvider::new());
             for (name, batches) in &self.tables {
                 let table =
@@ -1825,9 +1907,21 @@ mod tests {
                 .expect("the schema registers");
             let context = SessionContext::new();
             context.register_catalog("bifrost", catalog);
+            let values: Vec<ScalarValue> = binds
+                .0
+                .iter()
+                .map(|value| match value {
+                    QueryParam::Null => ScalarValue::Null,
+                    QueryParam::Bool(value) => ScalarValue::Boolean(Some(*value)),
+                    QueryParam::Int(value) => ScalarValue::Int64(Some(*value)),
+                    QueryParam::Float(value) => ScalarValue::Float64(Some(*value)),
+                    QueryParam::String(value) => ScalarValue::Utf8(Some(value.clone())),
+                })
+                .collect();
             context
                 .sql(sql)
                 .await
+                .and_then(|frame| frame.with_param_values(values))
                 .expect("the query plans")
                 .collect()
                 .await
@@ -1836,7 +1930,7 @@ mod tests {
 
         /// The observations `sql` selects, in the order the query returned
         /// them.
-        async fn observations(&self, sql: &str) -> Vec<RecordedMetric> {
+        async fn observations(&self, sql: &(String, Binds)) -> Vec<RecordedMetric> {
             let mut observations = Vec::new();
             for batch in &self.answer(sql).await {
                 for row in 0..batch.num_rows() {
@@ -2340,6 +2434,75 @@ mod tests {
             )
             .await,
             [0.5]
+        );
+    }
+
+    /// A search reads only what it asks about: without a metric predicate
+    /// or metric order it scans no metric, a metric search ranks only the
+    /// series it names, and no search projects the revision columns only a
+    /// Run read decodes.
+    ///
+    /// # Panics
+    /// Panics when the optimized plan of a search reads a table or column
+    /// it does not need.
+    #[tokio::test]
+    async fn a_search_scans_only_the_tables_and_series_it_reads() {
+        let warehouse = Warehouse::new();
+        let labels = Labels::default();
+        let parameters = BTreeMap::new();
+        let selection = |metrics: Vec<SeriesPredicate<'static>>, order_by| Selection {
+            experiment_uid: Some(EXPERIMENT),
+            statuses: &[],
+            parent: None,
+            run_ids: &[],
+            started: Interval {
+                from: Some(at(0)),
+                before: None,
+            },
+            ended: Interval::default(),
+            observed: Interval::default(),
+            labels: &labels,
+            source: None,
+            parameters: &parameters,
+            associations: Vec::new(),
+            metrics,
+            order_by,
+            direction: SortDirection::Asc,
+            complete_only: false,
+            after: None,
+            limit: 10,
+        };
+        let plan = async |selection: &Selection<'_>| {
+            let (sql, binds) = HistoryReader::select_sql(selection);
+            warehouse
+                .answer(&(format!("EXPLAIN {sql}"), binds))
+                .await
+                .iter()
+                .map(|batch| {
+                    arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))
+                        .expect("a plan prints")
+                        .to_string()
+                })
+                .collect::<String>()
+        };
+
+        let by_start = plan(&selection(Vec::new(), OrderBy::Started)).await;
+        assert!(!by_start.contains("experiments.metrics"), "{by_start}");
+        for column in ["table_outputs", "hardware_limitations", "description"] {
+            assert!(!by_start.contains(column), "{column}: {by_start}");
+        }
+
+        let auc = vec![SeriesPredicate {
+            name: "auc",
+            op: Comparison::Gt,
+            value: 0.5,
+        }];
+        let by_loss = plan(&selection(auc, OrderBy::Metric("loss"))).await;
+        assert!(by_loss.contains("experiments.metrics"), "{by_loss}");
+        assert!(
+            by_loss.contains(r#"name IN ([Utf8("auc"), Utf8("loss")])"#)
+                || by_loss.contains(r#"name = Utf8("auc") OR"#),
+            "{by_loss}"
         );
     }
 }

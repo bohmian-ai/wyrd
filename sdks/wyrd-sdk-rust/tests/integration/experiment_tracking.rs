@@ -2871,3 +2871,174 @@ async fn bounded_searches_page_exact_latest_values() {
     late.end(RunStatus::Killed).await.expect("the Run ends");
     deployment.shutdown().await;
 }
+
+/// A scientist searches with values that look like SQL. Quotes and query
+/// text in a parameter or a metric name stay data: they match only
+/// the Run that recorded exactly that text, never widen a search, and
+/// omitting the filters keeps every Run. Another tenant that records a Run
+/// of the same names finds none of the first tenant's Runs by search, id,
+/// metric history or the public Bifrost query.
+///
+/// # Panics
+/// Panics when a value containing SQL changes what a search selects, or
+/// another tenant reads a Run that is not its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn quoted_values_stay_data_and_tenants_stay_apart() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let injected = "x' OR '1'='1";
+    let note = "it's'; DROP TABLE bifrost.experiments.runs; --";
+    let record = |run_name: &'static str, team: &'static str, note: &'static str| {
+        let experiments = &experiments;
+        async move {
+            let start = StartRun::builder("quoted")
+                .run_name(run_name)
+                .label("team", team)
+                .build()
+                .expect("the start is valid");
+            let run = experiments.start_run(start).await.expect("the Run starts");
+            run.log_parameter(
+                Parameter::new("note", ParameterValue::Str(note.to_owned())).expect("valid"),
+            )
+            .expect("the parameter queues");
+            run.log_metric(sample("auc' OR name <> '", 0.9, 1))
+                .expect("the metric queues");
+            let run_id = run.run_id().clone();
+            run.end(RunStatus::Finished).await.expect("the Run ends");
+            run_id
+        }
+    };
+    let plain_id = record("plain", "obrien", note).await;
+    let decoy_id = record("decoy", "decoy", injected).await;
+    for run_id in [&plain_id, &decoy_id] {
+        read_until(&experiments, run_id, |record| {
+            record.summary.recording == Recording::Complete
+        })
+        .await;
+    }
+    let quoted = || RunQuery {
+        experiment: Some(ExperimentSelector::Name("quoted".parse().expect("a name"))),
+        sort: Some(RunSort::StartedAt {
+            direction: SortDirection::Asc,
+        }),
+        ..RunQuery::default()
+    };
+    let labelled = |team: &str| RunQuery {
+        labels: serde_json::from_value(serde_json::json!({ "team": team })).expect("a label"),
+        ..quoted()
+    };
+    let named =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+
+    // A label value cannot hold quotes: the query refuses one before it is sent.
+    assert!(
+        serde_json::from_value::<RunQuery>(serde_json::json!({ "labels": { "team": injected } }))
+            .is_err()
+    );
+    assert_eq!(
+        found(&experiments, labelled("obrien")).await,
+        named(&["plain"])
+    );
+    let noted = |value: &str| RunQuery {
+        parameters: [("note".to_owned(), ParameterValue::Str(value.to_owned()))].into(),
+        ..quoted()
+    };
+    assert_eq!(found(&experiments, noted(note)).await, named(&["plain"]));
+    assert_eq!(
+        found(&experiments, noted(injected)).await,
+        named(&["decoy"])
+    );
+    assert_eq!(found(&experiments, noted("it's")).await, named(&[]));
+    assert_eq!(found(&experiments, noted("x")).await, named(&[]));
+    let scored = |name: &str| RunQuery {
+        metrics: vec![MetricPredicate {
+            name: name.to_owned(),
+            op: Comparison::Ge,
+            value: 0.0,
+        }],
+        ..quoted()
+    };
+    assert_eq!(
+        found(&experiments, scored("auc' OR name <> '")).await,
+        named(&["plain", "decoy"])
+    );
+    assert_eq!(found(&experiments, scored("auc")).await, named(&[]));
+    let history = experiments
+        .get_metric_history(
+            &plain_id,
+            "auc' OR name <> '",
+            &MetricHistoryQuery::default(),
+        )
+        .await
+        .expect("the history reads");
+    assert_eq!(history.items.len(), 1);
+    assert_eq!(
+        found(&experiments, quoted()).await,
+        named(&["plain", "decoy"])
+    );
+
+    // Another tenant records Runs of the same names and still reads only
+    // its own.
+    let foreign_key = deployment.other_tenant_admin("other-lab").await;
+    let foreign_client = deployment.client(&foreign_key);
+    let foreign = Experiments::connect_with(&foreign_client)
+        .await
+        .expect("handle connects");
+    let start = StartRun::builder("quoted")
+        .run_name("plain")
+        .label("team", "obrien")
+        .build()
+        .expect("the start is valid");
+    let own = foreign.start_run(start).await.expect("the Run starts");
+    own.log_metric(sample("auc' OR name <> '", 0.1, 1))
+        .expect("the metric queues");
+    let own_id = own.run_id().clone();
+    own.end(RunStatus::Finished).await.expect("the Run ends");
+    read_until(&foreign, &own_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert_eq!(found(&foreign, labelled("obrien")).await, named(&["plain"]));
+    let chosen = RunQuery {
+        run_ids: vec![plain_id.clone(), decoy_id.clone()],
+        ..RunQuery::default()
+    };
+    assert_eq!(found(&foreign, chosen).await, named(&[]));
+    for run_id in [&plain_id, &decoy_id] {
+        let hidden = foreign
+            .get_run(run_id)
+            .await
+            .expect_err("another tenant's Run is absent");
+        assert_eq!(hidden.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+        let hidden = foreign
+            .get_metric_history(run_id, "auc' OR name <> '", &MetricHistoryQuery::default())
+            .await
+            .expect_err("another tenant's history is absent");
+        assert_eq!(hidden.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+    }
+    let bifrost = Bifrost::connect_with(&foreign_client, BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    for table in ["runs", "metrics", "parameters"] {
+        let rows: Vec<serde_json::Value> = bifrost
+            .sql_as(
+                &format!(
+                    "SELECT run_id FROM bifrost.experiments.{table} WHERE run_id IN ($1, $2, $3)"
+                ),
+                &[
+                    QueryParam::String(plain_id.to_string()),
+                    QueryParam::String(decoy_id.to_string()),
+                    QueryParam::String(own_id.to_string()),
+                ],
+            )
+            .await
+            .expect("the tenant's own tables read");
+        assert!(
+            rows.iter()
+                .all(|row| row["run_id"] == serde_json::json!(own_id.to_string())),
+            "{table}: {rows:?}"
+        );
+    }
+    deployment.shutdown().await;
+}

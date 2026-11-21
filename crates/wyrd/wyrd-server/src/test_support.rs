@@ -171,6 +171,7 @@ pub fn shell_owners(
         },
         external_mcp: crate::mcp::external::ExternalMcp::new(
             Arc::clone(&postgres),
+            Arc::clone(verification.operator_keys()),
             wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
             Vec::new(),
         ),

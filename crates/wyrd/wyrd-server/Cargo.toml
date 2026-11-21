@@ -62,6 +62,7 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-server",
     "client",
     "transport-streamable-http-client-reqwest",
+    "auth",
 ] }
 vala-drift = { workspace = true }
 vala-verify = { workspace = true }

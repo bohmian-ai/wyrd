@@ -181,6 +181,180 @@ impl ServerHandler for RemoteMcp {
     }
 }
 
+/// The client identity the controlled authorization server knows.
+const CLIENT_ID: &str = "wyrd-integration";
+
+/// The client secret the controlled authorization server knows.
+const CLIENT_SECRET: &str = "integration-client-secret";
+
+/// A controlled authorization server and the protected MCP server it guards,
+/// each on its own origin.
+#[derive(Clone, Default)]
+pub(crate) struct Protected {
+    /// The MCP server behind the guard.
+    remote: RemoteMcp,
+    /// The `Authorization` value of every MCP request; empty when absent.
+    presented: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The `resource` of every token request.
+    resources: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The one access token the MCP server currently accepts.
+    accepted: Arc<std::sync::Mutex<Option<String>>>,
+    /// Tokens issued so far.
+    issued: Arc<AtomicUsize>,
+    /// Whether the authorization server refuses every token request.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Protected {
+    /// Serve both servers on ephemeral loopback ports and return the MCP
+    /// endpoint URL and the authorization server's origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a listener cannot be bound.
+    pub(crate) async fn serve(&self) -> Result<(String, String), McpJourneyError> {
+        use axum::http::{StatusCode, header};
+        use axum::routing::{get, post};
+
+        let issuer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let issuer = format!("http://{}", issuer_listener.local_addr()?);
+        let origin = format!("http://{}", mcp_listener.local_addr()?);
+        let endpoint = format!("{origin}/mcp");
+
+        let metadata = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "grant_types_supported": ["client_credentials"],
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        });
+        let this = self.clone();
+        let authorization_server = axum::Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || std::future::ready(axum::Json(metadata.clone()))),
+            )
+            .route(
+                "/token",
+                post(
+                    move |axum::Form(form): axum::Form<
+                        std::collections::HashMap<String, String>,
+                    >| { std::future::ready(this.token(&form)) },
+                ),
+            );
+
+        let resource = json!({ "resource": endpoint, "authorization_servers": [issuer] });
+        let described = move || std::future::ready(axum::Json(resource.clone()));
+        let challenge =
+            format!("Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource\"");
+        let this = self.clone();
+        let remote = self.remote.clone();
+        let guarded = axum::Router::new()
+            .nest_service(
+                "/mcp",
+                StreamableHttpService::new(
+                    move || Ok(remote.clone()),
+                    Arc::new(LocalSessionManager::default()),
+                    StreamableHttpServerConfig::default(),
+                ),
+            )
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let presented = request
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let allowed = this.present(presented);
+                    let challenge = challenge.clone();
+                    async move {
+                        if allowed {
+                            next.run(request).await
+                        } else {
+                            axum::response::IntoResponse::into_response((
+                                StatusCode::UNAUTHORIZED,
+                                [(header::WWW_AUTHENTICATE, challenge)],
+                            ))
+                        }
+                    }
+                },
+            ))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(described.clone()),
+            )
+            .route("/.well-known/oauth-protected-resource/mcp", get(described));
+
+        tokio::spawn(async move { axum::serve(issuer_listener, authorization_server).await });
+        tokio::spawn(async move { axum::serve(mcp_listener, guarded).await });
+        Ok((endpoint, issuer))
+    }
+
+    /// Answer one token request: a new access token for the known client
+    /// asking for client credentials, and a refusal for anything else.
+    fn token(
+        &self,
+        form: &std::collections::HashMap<String, String>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        let field = |name: &str| form.get(name).map(String::as_str);
+        let known = field("grant_type") == Some("client_credentials")
+            && field("client_id") == Some(CLIENT_ID)
+            && field("client_secret") == Some(CLIENT_SECRET);
+        if !known || self.refusing.load(Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({ "error": "invalid_client" })),
+            );
+        }
+        self.resources
+            .lock()
+            .expect("resources lock")
+            .push(field("resource").unwrap_or_default().to_owned());
+        let token = format!(
+            "integration-token-{}",
+            self.issued.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        *self.accepted.lock().expect("accepted lock") = Some(token.clone());
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(json!({
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })),
+        )
+    }
+
+    /// Record what one MCP request presented and decide whether it may pass.
+    fn present(&self, authorization: String) -> bool {
+        let allowed = self
+            .accepted
+            .lock()
+            .expect("accepted lock")
+            .as_ref()
+            .is_some_and(|token| authorization == format!("Bearer {token}"));
+        self.presented
+            .lock()
+            .expect("presented lock")
+            .push(authorization);
+        allowed
+    }
+
+    /// Every `Authorization` value the MCP server received, in order.
+    pub(crate) fn presented(&self) -> Vec<String> {
+        self.presented.lock().expect("presented lock").clone()
+    }
+
+    /// Stop accepting the token issued so far.
+    pub(crate) fn revoke(&self) {
+        *self.accepted.lock().expect("accepted lock") = None;
+    }
+}
+
 /// Write the checked-in `Mcp` Card into `dir` with its endpoint pointed at
 /// `url`, and return the file to declare.
 ///
@@ -203,7 +377,10 @@ pub(crate) fn card_at(dir: &Path, url: &str) -> Result<std::path::PathBuf, McpJo
 
 /// The Postgres-backed half of the external registration journey.
 mod pg_tests {
-    use super::{CHECKED_IN_URL, HANGING_TOOL, REMOTE_TOOL, RemoteMcp, card_at, counting_endpoint};
+    use super::{
+        CHECKED_IN_URL, CLIENT_ID, CLIENT_SECRET, HANGING_TOOL, Protected, REMOTE_TOOL, RemoteMcp,
+        card_at, counting_endpoint,
+    };
     use crate::connectivity::{McpJourneyError, client, discover, structured, transport};
 
     use rmcp::ClientServiceExt as _;
@@ -515,6 +692,153 @@ mod pg_tests {
             .call(server.data_tenant_id(), &registration, search())
             .await?;
         assert_eq!(ours.calls(), 2);
+        Ok(())
+    }
+
+    /// A protected server is reached through standard authorization: Wyrd
+    /// discovers the authorization server, identifies itself with the client
+    /// credentials the tenant keeps in an Operator connection for that
+    /// server's origin, and presents only the token issued for this MCP
+    /// resource. Without that identity, or once tokens stop being issued,
+    /// the failure is explicit; a later use acquires a fresh token. No Wyrd
+    /// credential is ever presented, no secret appears in the Card or in an
+    /// error, and another tenant cannot use this tenant's identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns server startup, bootstrap, declaration, or connection failures.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn a_protected_server_is_reached_with_its_own_integration_token()
+    -> Result<(), McpJourneyError> {
+        use std::sync::atomic::Ordering;
+        use wyrd_spec::auth::SecretBearer;
+        use wyrd_spec::operator_connection::{
+            CreateOperatorConnectionRequest, HttpConnectionAuth, HttpsOrigin,
+        };
+
+        let protected = Protected::default();
+        let (endpoint, issuer) = protected.serve().await?;
+        let server = WyrdTestServer::start_bound().await?;
+        let admin = server
+            .bootstrap_service("protected-mcp-admin", &["admin"])
+            .await?;
+        let key = admin.api_key().ok_or("administrator has a machine key")?;
+        let wyrd = client(
+            &server,
+            ResolvedCredential::ApiKey(key.expose_secret().to_owned().into()),
+        )?;
+        let cards = Cards::connect_with(&wyrd).await?;
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &endpoint)?;
+        let registration = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let external = &server.state().external_mcp;
+        let tenant = server.data_tenant_id();
+        let search = || {
+            CallToolRequestParams::new(REMOTE_TOOL).with_arguments(
+                json!({ "experiment": "churn" })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+
+        // No client identity yet: an explicit refusal, and nothing presented.
+        let unidentified = external
+            .tools(tenant, &registration)
+            .await
+            .expect_err("a protected server refuses an unidentified client");
+        assert!(
+            matches!(unidentified, WyrdError::UpstreamFailure { .. }),
+            "{unidentified:?}"
+        );
+        assert!(protected.presented().iter().all(String::is_empty));
+
+        // The tenant keeps the client identity in its existing secure owner.
+        wyrd_client::operator_connections::OperatorConnections::connect_with(&wyrd)
+            .await?
+            .create(&CreateOperatorConnectionRequest::Http {
+                name: "mlflow-authorization".parse()?,
+                origin: HttpsOrigin::parse(&issuer)?,
+                auth: HttpConnectionAuth::Basic {
+                    username: SecretBearer::new(CLIENT_ID.to_owned()),
+                    password: SecretBearer::new(CLIENT_SECRET.to_owned()),
+                },
+            })
+            .await?;
+        external.call(tenant, &registration, search()).await?;
+        assert_eq!(protected.remote.calls(), 1);
+        let presented = protected.presented();
+        assert!(
+            presented
+                .iter()
+                .all(|value| value.is_empty() || value == "Bearer integration-token-1"),
+            "only the integration token is presented: {presented:?}"
+        );
+        assert!(
+            presented
+                .iter()
+                .all(|value| !value.contains(key.expose_secret()))
+        );
+        assert_eq!(
+            *protected.resources.lock().expect("resources lock"),
+            std::slice::from_ref(&endpoint),
+            "the token was requested for this MCP resource",
+        );
+        let registered = serde_json::to_string(
+            &cards
+                .get(CardSelector::named(
+                    CardKind::Mcp,
+                    registration.name.clone(),
+                ))
+                .await?,
+        )?;
+        assert!(!registered.contains(CLIENT_SECRET) && !registered.contains("integration-token"));
+
+        // Tokens stop being accepted and issued: the failure is explicit and
+        // carries no secret.
+        protected.revoke();
+        protected.refusing.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            let failed = external
+                .call(tenant, &registration, search())
+                .await
+                .expect_err("no token is accepted or issued");
+            assert!(
+                matches!(failed, WyrdError::UpstreamFailure { .. }),
+                "{failed:?}"
+            );
+            let shown = format!("{failed:?}");
+            assert!(!shown.contains(CLIENT_SECRET) && !shown.contains("integration-token"));
+        }
+
+        // Issuance resumes: the next use acquires and presents a fresh token.
+        protected.refusing.store(false, Ordering::SeqCst);
+        external.call(tenant, &registration, search()).await?;
+        assert_eq!(protected.remote.calls(), 2);
+        assert_eq!(
+            protected.presented().last().map(String::as_str),
+            Some("Bearer integration-token-2")
+        );
+
+        // Another tenant's registration of the same server cannot use this
+        // tenant's client identity.
+        let other = server.seed_tenant("other-tenant").await?;
+        let their_admin = server
+            .bootstrap_service_in_tenant(other, "their-operator", &["admin"])
+            .await?;
+        let their_key = their_admin
+            .api_key()
+            .ok_or("administrator has a machine key")?;
+        let their_cards = Cards::connect_with(&client(
+            &server,
+            ResolvedCredential::ApiKey(their_key.expose_secret().to_owned().into()),
+        )?)
+        .await?;
+        let theirs = Box::pin(their_cards.declare_from_path(&card)).await?.root;
+        let issued = protected.issued.load(Ordering::SeqCst);
+        assert!(external.tools(other, &theirs).await.is_err());
+        assert_eq!(protected.issued.load(Ordering::SeqCst), issued);
         Ok(())
     }
 }

@@ -6,6 +6,14 @@
 //! an `Mcp` Card. An operator `server.toml` registration and a runtime
 //! registry declaration both produce that Card, so this one owner resolves
 //! and connects either.
+//!
+//! A protected server is reached through the protocol's standard
+//! authorization: the SDK discovers the server's authorization server and runs
+//! the client-credentials grant. The client identity is the tenant's own
+//! Operator connection for that authorization server's origin, so it stays in
+//! the existing envelope-encrypted credential owner. The only credential an
+//! external server ever sees is the token issued for it; no Wyrd caller token
+//! leaves the process.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,18 +25,28 @@ use rmcp::model::{
 };
 use rmcp::service::{Peer, PeerRequestOptions, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::auth::{
+    AuthClient, AuthorizationManager, ClientCredentialsConfig, OAuthHttpClient,
+    OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
+    OAuthState,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
 use url::Url;
+use wyrd_auth_oidc::screening::read_bounded_body;
 use wyrd_auth_oidc::{ScreenError, ScreenedHttp};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::mcp::McpSpec;
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
-use wyrd_spec::operator_connection::HttpsOrigin;
+use wyrd_spec::operator_connection::{
+    ConnectionSecret, HttpAuthScheme, HttpsOrigin, OperatorConnectionConfig,
+    OperatorConnectionStatus,
+};
 use wyrd_spec::reference::CardRef;
 
+use crate::components::operators::keys::OperatorKeys;
 use crate::postgres::ServerPostgres;
 use crate::state::registry_db_error;
 
@@ -36,6 +54,9 @@ use crate::state::registry_db_error;
 // ponytail: one ceiling for calls and the server-push stream, which the
 // transport reopens after each expiry; split them if long-lived streams matter.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Redirects one authorization discovery request may follow.
+const MAX_AUTHORIZATION_REDIRECTS: usize = 5;
 
 /// Where this deployment lets an external MCP connection go.
 ///
@@ -76,6 +97,78 @@ impl Destinations {
     }
 }
 
+/// Carries the SDK's authorization requests under the same destination policy
+/// as the MCP connection itself.
+///
+/// Every discovery and token request, and every redirect hop of a discovery
+/// request, goes through a client screened and pinned for exactly that
+/// destination, with a bounded response body. Only a credential-free `GET` is
+/// ever followed across a redirect, so client credentials reach no destination
+/// other than the token endpoint they were addressed to.
+struct ScreenedAuthorization {
+    /// Where an authorization request may go.
+    destinations: Arc<Destinations>,
+}
+
+impl ScreenedAuthorization {
+    /// Send `request` to its screened destination and return the raw answer,
+    /// following redirects of a `GET` when `follow` is set.
+    ///
+    /// # Errors
+    /// Returns an error when a destination is refused or unreachable, the
+    /// answer exceeds the body cap, or the redirects exceed
+    /// [`MAX_AUTHORIZATION_REDIRECTS`].
+    async fn send(
+        &self,
+        request: axum::http::Request<Vec<u8>>,
+        follow: bool,
+    ) -> Result<axum::http::Response<Vec<u8>>, OAuthHttpClientError> {
+        {
+            let (parts, body) = request.into_parts();
+            let follow = follow && parts.method == reqwest::Method::GET;
+            let mut url = Url::parse(&parts.uri.to_string())?;
+            for _ in 0..=MAX_AUTHORIZATION_REDIRECTS {
+                let response = self
+                    .destinations
+                    .client_for(&url)
+                    .await?
+                    .request(parts.method.clone(), url.clone())
+                    .headers(parts.headers.clone())
+                    .body(body.clone())
+                    .send()
+                    .await?;
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|location| location.to_str().ok());
+                if follow
+                    && response.status().is_redirection()
+                    && let Some(location) = location
+                {
+                    url = url.join(location)?;
+                    continue;
+                }
+                let mut answer = axum::http::Response::builder().status(response.status());
+                for (name, value) in response.headers() {
+                    answer = answer.header(name, value);
+                }
+                return Ok(answer.body(read_bounded_body(response).await?)?);
+            }
+            Err(OAuthHttpClientError::from(
+                "the authorization server redirected too many times",
+            ))
+        }
+    }
+}
+
+impl OAuthHttpClient for ScreenedAuthorization {
+    /// Send one authorization request under the redirect policy it asks for.
+    fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+        let follow = request.redirect_policy == OAuthHttpRedirectPolicy::Follow;
+        Box::pin(self.send(request.request, follow))
+    }
+}
+
 /// One live protocol session with an external MCP server.
 type Connection = RunningService<RoleClient, ()>;
 
@@ -91,27 +184,32 @@ type Connection = RunningService<RoleClient, ()>;
 pub struct ExternalMcp {
     /// Tenant-scoped registry reads.
     postgres: Arc<ServerPostgres>,
-    /// Where a connection may go.
-    destinations: Destinations,
+    /// Opens the tenant's sealed Operator connection secrets.
+    keys: Arc<OperatorKeys>,
+    /// Where a connection and its authorization requests may go.
+    destinations: Arc<Destinations>,
     /// Live connections by tenant and exact Card.
     connections: tokio::sync::Mutex<HashMap<(DataTenantId, CardUid), Arc<Connection>>>,
 }
 
 impl ExternalMcp {
     /// Own external connections over `postgres` under the destination policy
-    /// `http`, plus the operator's allowlisted `private_origins`.
+    /// `http`, plus the operator's allowlisted `private_origins`, opening
+    /// tenant client identities with `keys`.
     #[must_use]
     pub fn new(
         postgres: Arc<ServerPostgres>,
+        keys: Arc<OperatorKeys>,
         http: ScreenedHttp,
         private_origins: Vec<HttpsOrigin>,
     ) -> Self {
         Self {
             postgres,
-            destinations: Destinations {
+            keys,
+            destinations: Arc::new(Destinations {
                 http: http.with_timeout(REQUEST_TIMEOUT),
                 private_origins,
-            },
+            }),
             connections: tokio::sync::Mutex::default(),
         }
     }
@@ -127,11 +225,14 @@ impl ExternalMcp {
         tenant: DataTenantId,
         card: &CardRef,
     ) -> Result<Vec<Tool>, WyrdError> {
-        let connection = self.connection(tenant, card).await?;
-        connection
-            .list_all_tools()
-            .await
-            .map_err(|error| upstream("external MCP tool discovery failed", &error))
+        let (key, connection) = self.connection(tenant, card).await?;
+        match connection.list_all_tools().await {
+            Ok(tools) => Ok(tools),
+            Err(error) => {
+                self.forget(key, &connection).await;
+                Err(upstream("external MCP tool discovery failed", &error))
+            }
+        }
     }
 
     /// Call one tool of the registered server `card` of `tenant`, passing the
@@ -152,59 +253,81 @@ impl ExternalMcp {
         card: &CardRef,
         request: CallToolRequestParams,
     ) -> Result<CallToolResult, WyrdError> {
-        let connection = self.connection(tenant, card).await?;
-        let handle = connection
-            .peer()
-            .send_cancellable_request(
-                ClientRequest::CallToolRequest(CallToolRequest::new(request)),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .map_err(|error| upstream("external MCP tool call failed", &error))?;
-        let mut abandoned = Abandoned {
-            peer: handle.peer.clone(),
-            request: Some(handle.id.clone()),
-        };
-        let response = handle.await_response().await;
-        abandoned.request = None;
-        match response.map_err(|error| upstream("external MCP tool call failed", &error))? {
-            ServerResult::CallToolResult(result) => Ok(result),
-            _ => Err(upstream(
+        let (key, connection) = self.connection(tenant, card).await?;
+        let response = async {
+            let handle = connection
+                .peer()
+                .send_cancellable_request(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(request)),
+                    PeerRequestOptions::no_options(),
+                )
+                .await?;
+            let mut abandoned = Abandoned {
+                peer: handle.peer.clone(),
+                request: Some(handle.id.clone()),
+            };
+            let response = handle.await_response().await;
+            abandoned.request = None;
+            response
+        }
+        .await;
+        match response {
+            Ok(ServerResult::CallToolResult(result)) => Ok(result),
+            Ok(_) => Err(upstream(
                 "external MCP tool call failed",
                 &"the server did not return a tool result",
             )),
+            Err(error) => {
+                self.forget(key, &connection).await;
+                Err(upstream("external MCP tool call failed", &error))
+            }
         }
     }
 
-    /// Resolve `card` in `tenant` and return its live connection, connecting
-    /// on first use.
+    /// Drop the cached `connection` after a failed exchange, so the next use
+    /// reconnects and, for a protected server, acquires a fresh token.
+    // ponytail: any failed exchange reconnects, including a request the
+    // server merely rejected; tell those apart if reconnects become costly.
+    async fn forget(&self, key: (DataTenantId, CardUid), connection: &Arc<Connection>) {
+        let mut connections = self.connections.lock().await;
+        if connections
+            .get(&key)
+            .is_some_and(|cached| Arc::ptr_eq(cached, connection))
+        {
+            connections.remove(&key);
+        }
+    }
+
+    /// Resolve `card` in `tenant` and return its live connection and cache
+    /// key, connecting on first use.
     ///
     /// # Errors
     /// Returns `WYRD_SPEC_400_VALIDATION` when `card` is not an `Mcp` Card or
     /// its destination is refused by deployment policy, the registry's
     /// not-found or unavailable errors for the tenant read, and
-    /// `WYRD_SPEC_502_UPSTREAM_FAILURE` when the server cannot be reached or
-    /// does not complete the protocol handshake.
+    /// `WYRD_SPEC_502_UPSTREAM_FAILURE` when the server cannot be reached,
+    /// its authorization fails, or it does not complete the protocol
+    /// handshake.
     async fn connection(
         &self,
         tenant: DataTenantId,
         card: &CardRef,
-    ) -> Result<Arc<Connection>, WyrdError> {
+    ) -> Result<((DataTenantId, CardUid), Arc<Connection>), WyrdError> {
         let (uid, spec) = self.registration(tenant, card).await?;
         let key = (tenant, uid);
         if let Some(connection) = self.connections.lock().await.get(&key)
             && !connection.is_closed()
         {
-            return Ok(Arc::clone(connection));
+            return Ok((key, Arc::clone(connection)));
         }
-        let connection = Arc::new(self.connect(&spec).await?);
+        let connection = Arc::new(self.connect(tenant, &spec).await?);
         // Two first uses may both connect; the later one replaces the earlier,
         // whose session closes when its last caller drops it.
         self.connections
             .lock()
             .await
-            .insert(key, Arc::clone(&connection));
-        Ok(connection)
+            .insert(key.clone(), Arc::clone(&connection));
+        Ok((key, connection))
     }
 
     /// Read the exact active `Mcp` Card `card` under `tenant`'s isolation.
@@ -244,11 +367,13 @@ impl ExternalMcp {
         }
     }
 
-    /// Open a protocol session with the server `spec` registers.
+    /// Open a protocol session with the server `spec` registers for
+    /// `tenant`, authorized when the server is protected and the tenant holds
+    /// a client identity for its authorization server.
     ///
     /// # Errors
     /// See [`Self::connection`].
-    async fn connect(&self, spec: &McpSpec) -> Result<Connection, WyrdError> {
+    async fn connect(&self, tenant: DataTenantId, spec: &McpSpec) -> Result<Connection, WyrdError> {
         let endpoint = spec.url.as_str();
         let url = Url::parse(endpoint).map_err(|error| refused(&error))?;
         // The client reaches only the screened addresses it was pinned to and
@@ -264,19 +389,134 @@ impl ExternalMcp {
                     upstream("external MCP server could not be reached", &error)
                 }
             })?;
-        let transport = StreamableHttpClientTransport::with_client(
-            client,
-            StreamableHttpClientTransportConfig::with_uri(endpoint),
-        );
-        ().serve_with_lifecycle(
-            transport,
-            ClientLifecycleMode::Auto {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                legacy_version: None,
-            },
-        )
-        .await
+        let config = StreamableHttpClientTransportConfig::with_uri(endpoint);
+        let lifecycle = ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: None,
+        };
+        // Without a client identity the session is opened plainly; a
+        // protected server then refuses it and the handshake fails explicitly.
+        if let Some(authorization) = self.authorization(tenant, &url, spec).await? {
+            let client = AuthClient::new(client, authorization);
+            let transport = StreamableHttpClientTransport::with_client(client, config);
+            ().serve_with_lifecycle(transport, lifecycle).await
+        } else {
+            let transport = StreamableHttpClientTransport::with_client(client, config);
+            ().serve_with_lifecycle(transport, lifecycle).await
+        }
         .map_err(|error| upstream("external MCP server did not complete the handshake", &error))
+    }
+
+    /// Acquire `tenant`'s integration token for the protected server at
+    /// `url` through the standard client-credentials grant.
+    ///
+    /// `None` means the connection carries no credential: the server
+    /// publishes no authorization metadata, or the tenant holds no client
+    /// identity for the authorization server it names. The token is requested
+    /// for exactly this MCP resource and the Card's scopes.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_502_UPSTREAM_FAILURE` when discovery fails or the
+    /// authorization server issues no token, and the errors of
+    /// [`Self::client_identity`].
+    async fn authorization(
+        &self,
+        tenant: DataTenantId,
+        url: &Url,
+        spec: &McpSpec,
+    ) -> Result<Option<AuthorizationManager>, WyrdError> {
+        let failed =
+            |error: &dyn std::fmt::Display| upstream("external MCP authorization failed", error);
+        let http: Arc<dyn OAuthHttpClient> = Arc::new(ScreenedAuthorization {
+            destinations: Arc::clone(&self.destinations),
+        });
+        let manager = AuthorizationManager::new_with_oauth_http_client(url.as_str(), http)
+            .await
+            .map_err(|error| failed(&error))?;
+        let resolution = manager
+            .resolve_metadata()
+            .await
+            .map_err(|error| failed(&error))?;
+        if !resolution.source.is_discovered() {
+            return Ok(None);
+        }
+        let token_endpoint =
+            Url::parse(&resolution.metadata.token_endpoint).map_err(|error| failed(&error))?;
+        let issuer = HttpsOrigin::of_url(&token_endpoint).map_err(|error| failed(&error))?;
+        let Some((client_id, client_secret)) = self.client_identity(tenant, &issuer).await? else {
+            return Ok(None);
+        };
+        // ponytail: the SDK rediscovers the metadata inside the grant; pass
+        // the resolved metadata through if the extra round trips matter.
+        let mut state = OAuthState::Unauthorized(manager);
+        state
+            .authenticate_client_credentials(ClientCredentialsConfig::ClientSecret {
+                client_id,
+                client_secret,
+                scopes: spec.scopes.clone(),
+                resource: Some(url.as_str().to_owned()),
+            })
+            .await
+            .map_err(|error| failed(&error))?;
+        Ok(state.into_authorization_manager())
+    }
+
+    /// Read `tenant`'s client identity for the authorization server at
+    /// `issuer`: the username and password of its active HTTP Operator
+    /// connection with basic credentials for exactly that origin.
+    ///
+    /// The read runs under the tenant's row-level security and the secret
+    /// opens only under the tenant's own key context, so one tenant can never
+    /// use another's identity.
+    ///
+    /// # Errors
+    /// Returns the registry's unavailable error when the tenant read fails,
+    /// and `WYRD_SPEC_502_UPSTREAM_FAILURE` when the stored credential cannot
+    /// be opened.
+    async fn client_identity(
+        &self,
+        tenant: DataTenantId,
+        issuer: &HttpsOrigin,
+    ) -> Result<Option<(String, String)>, WyrdError> {
+        let mut conn = self
+            .postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(registry_db_error)?;
+        let stored = wyrd_sql::queries::operator_connections::list_connections(&mut conn)
+            .await
+            .map_err(registry_db_error)?;
+        conn.commit().await.map_err(registry_db_error)?;
+        // ponytail: the first matching connection in name order; add an
+        // explicit choice if a tenant needs two identities at one origin.
+        let Some(stored) = stored.into_iter().find(|stored| {
+            stored.view.status == OperatorConnectionStatus::Active
+                && matches!(
+                    &stored.view.config,
+                    OperatorConnectionConfig::Http { origin, auth: HttpAuthScheme::Basic }
+                        if origin == issuer
+                )
+        }) else {
+            return Ok(None);
+        };
+        let unusable = || {
+            upstream(
+                "external MCP authorization failed",
+                &"the tenant's stored client identity could not be opened",
+            )
+        };
+        let plaintext = self
+            .keys
+            .open(tenant, &stored)
+            .await
+            .map_err(|_| unusable())?;
+        match serde_json::from_slice(&plaintext) {
+            Ok(ConnectionSecret::Basic { username, password }) => Ok(Some((
+                username.expose().to_owned(),
+                password.expose().to_owned(),
+            ))),
+            _ => Err(unusable()),
+        }
     }
 }
 
@@ -377,6 +617,98 @@ mod tests {
         assert!(allowed(&destinations, "https://localhost/mcp").await);
         assert!(!allowed(&destinations, "https://localhost:8443/mcp").await);
         assert!(!allowed(&destinations, "https://unresolvable.invalid/mcp").await);
+    }
+
+    /// A loopback endpoint answering every request with `status` and, when
+    /// given, a `Location`; returns its URL and how often it was asked.
+    async fn endpoint(
+        status: axum::http::StatusCode,
+        location: Option<String>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let location = location.clone().unwrap_or_default();
+            std::future::ready((status, [(axum::http::header::LOCATION, location)]))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds a loopback port");
+        let url = format!("http://{}/", listener.local_addr().expect("has an address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, hits)
+    }
+
+    /// Send one authorization request with `method` to `url`.
+    async fn sent(
+        authorization: &ScreenedAuthorization,
+        method: reqwest::Method,
+        url: &str,
+        follow: bool,
+    ) -> Result<axum::http::StatusCode, OAuthHttpClientError> {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(url)
+            .body(Vec::new())
+            .expect("test request builds");
+        Ok(authorization.send(request, follow).await?.status())
+    }
+
+    /// An authorization redirect is followed only for a discovery `GET` that
+    /// asks for it, and every hop is screened again: a hop to a refused
+    /// destination fails, a request that may carry credentials is never
+    /// re-sent elsewhere, and a redirect loop ends.
+    #[tokio::test]
+    async fn authorization_redirects_stay_inside_destination_policy() {
+        use axum::http::StatusCode;
+        use reqwest::Method;
+        use std::sync::atomic::Ordering;
+
+        let development = ScreenedAuthorization {
+            destinations: Arc::new(Destinations {
+                http: ScreenedHttp::allowing_internal(),
+                private_origins: Vec::new(),
+            }),
+        };
+        let (target, reached) = endpoint(StatusCode::OK, None).await;
+        let (hop, _) = endpoint(StatusCode::FOUND, Some(target.clone())).await;
+
+        let followed = sent(&development, Method::GET, &hop, true).await;
+        assert_eq!(followed.expect("the hop is allowed"), StatusCode::OK);
+        assert_eq!(reached.load(Ordering::SeqCst), 1);
+
+        let stopped = sent(&development, Method::GET, &hop, false).await;
+        assert_eq!(stopped.expect("the answer is returned"), StatusCode::FOUND);
+        let posted = sent(&development, Method::POST, &hop, true).await;
+        assert_eq!(posted.expect("the answer is returned"), StatusCode::FOUND);
+        assert_eq!(reached.load(Ordering::SeqCst), 1, "nothing was re-sent");
+
+        let metadata = Some("http://169.254.169.254/latest/meta-data".to_owned());
+        let (to_metadata, _) = endpoint(StatusCode::FOUND, metadata).await;
+        assert!(
+            sent(&development, Method::GET, &to_metadata, true)
+                .await
+                .is_err()
+        );
+
+        let (looping, asked) = endpoint(StatusCode::FOUND, Some("/again".to_owned())).await;
+        assert!(
+            sent(&development, Method::GET, &looping, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            MAX_AUTHORIZATION_REDIRECTS + 1
+        );
+
+        // Production screens the first destination as well as every hop.
+        let production = ScreenedAuthorization {
+            destinations: Arc::new(production(&[])),
+        };
+        assert!(sent(&production, Method::GET, &target, true).await.is_err());
+        assert_eq!(reached.load(Ordering::SeqCst), 1);
     }
 
     /// Only the exact origin the operator allowlisted becomes reachable, over

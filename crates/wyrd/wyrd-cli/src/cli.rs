@@ -8,6 +8,7 @@ use crate::card::{
 };
 use crate::evidence::EvidenceCommand;
 use crate::execution::ExecutionCommand;
+use crate::experiment::ExperimentCommand;
 use crate::gateway::GatewayCommand;
 use crate::github::GithubCommand;
 use crate::init::InitArgs;
@@ -70,6 +71,9 @@ impl Cli {
             Command::Evidence(command) => {
                 crate::evidence::dispatch(command).await.map_err(Into::into)
             }
+            Command::Experiment(command) => crate::experiment::dispatch(command)
+                .await
+                .map_err(Into::into),
             Command::Gateway(command) => command.dispatch().await,
             Command::Init(args) => args.run().await.map_err(Into::into),
             Command::Server(command) => command.dispatch().await.map_err(Into::into),
@@ -123,6 +127,10 @@ pub enum Command {
     /// commit.
     #[command(subcommand)]
     Evidence(EvidenceCommand),
+    /// Record and read Experiment Runs: start, resume, record on and end a
+    /// Run from typed request documents, and get, list and page Runs.
+    #[command(subcommand)]
+    Experiment(ExperimentCommand),
     /// Administer tenant gateway credentials, deployments, and policies.
     Gateway(GatewayCommand),
     /// Migrate, start, and configure a local Wyrd server, then hand off the

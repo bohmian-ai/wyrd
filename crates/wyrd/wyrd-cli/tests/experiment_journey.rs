@@ -1,0 +1,207 @@
+//! Real-server journey for the compiled `wyrd experiment` command.
+
+use std::path::Path;
+use std::process::Output;
+use std::time::Duration;
+
+use secrecy::ExposeSecret as _;
+use serde_json::{Value, json};
+use wyrd_testing::WyrdTestServer;
+
+use crate::principal_journey::run_cli_async_with_credential;
+
+/// How long a read may take to show records the server accepted.
+const VISIBLE: Duration = Duration::from_secs(60);
+
+/// Write the request document `request` as `name` under `dir` and return
+/// its path.
+///
+/// # Panics
+/// Panics when the file cannot be written.
+fn document(dir: &Path, name: &str, request: &Value) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, request.to_string()).expect("the request document is written");
+    path.to_str().expect("a UTF-8 path").to_owned()
+}
+
+/// The JSON a successful command printed.
+///
+/// # Panics
+/// Panics when the command failed or printed anything but one JSON document.
+fn printed(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "the command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("the command prints JSON")
+}
+
+/// Assert a command was refused with the stable error `code`.
+///
+/// # Panics
+/// Panics when the command succeeded or reported another error.
+fn refused(output: &Output, code: &str) {
+    assert!(!output.status.success(), "the command succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(code), "the CLI reports {code}: {stderr}");
+}
+
+/// An editor starts a trial, records a batch twice, ends the Run and reads
+/// it back with the compiled CLI: the retried batch records once, changed
+/// content under its retry identity is refused, an ended Run cannot be
+/// resumed, and a viewer can read but not record.
+///
+/// # Panics
+/// Panics when a command is refused or accepted other than as specified, or
+/// the Run does not read back as recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn experiment_commands_record_and_read_a_trial() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    let base = server.base_url().expect("bound").to_owned();
+    let mut keys = Vec::new();
+    for (name, role) in [
+        ("cli-tracking-editor", "editor"),
+        ("cli-tracking-viewer", "viewer"),
+    ] {
+        let principal = server
+            .bootstrap_service(name, &[role])
+            .await
+            .expect("principal bootstraps");
+        keys.push(
+            principal
+                .api_key()
+                .expect("a service bootstraps with a machine key")
+                .expose_secret()
+                .to_owned(),
+        );
+    }
+    let [editor, viewer] = keys.try_into().expect("two principals");
+    let run = |mut arguments: Vec<String>, key: &str| {
+        arguments.extend(["--server".to_owned(), base.clone()]);
+        run_cli_async_with_credential(arguments, "WYRD_API_KEY", key.to_owned())
+    };
+    let command = |verb: &[&str]| -> Vec<String> {
+        std::iter::once("experiment")
+            .chain(verb.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let dir = tempfile::tempdir().expect("a directory is created");
+
+    let start = document(
+        dir.path(),
+        "start.json",
+        &json!({
+            "idempotency_key": "01a1fc00-0000-7000-8000-00000000000a",
+            "experiment": "ranking",
+            "run_name": "from-the-cli",
+        }),
+    );
+    let started = printed(&run(command(&["start", "--file", &start]), &editor).await);
+    assert_eq!(started["status"], "running");
+    let run_id = started["run_id"].as_str().expect("a Run id").to_owned();
+    let resumed = printed(&run(command(&["resume", &run_id]), &editor).await);
+    assert_eq!(resumed["run_id"], run_id.as_str());
+
+    // The same batch twice is one batch; other content under its identity
+    // is refused, and a viewer may not record at all.
+    let mut batch = json!({
+        "idempotency_key": "01a1fc00-0000-7000-8000-00000000000b",
+        "parameters": [{"name": "max_depth", "value": {"type": "int", "value": 8}}],
+        "metrics": [{
+            "name": "auc",
+            "value": 0.9,
+            "step": 1,
+            "timestamp": "2026-11-20T00:00:00Z",
+        }],
+    });
+    let record = document(dir.path(), "record.json", &batch);
+    for _ in 0..2 {
+        let accepted =
+            printed(&run(command(&["record", &run_id, "--file", &record]), &editor).await);
+        assert_eq!(accepted["run_id"], run_id.as_str());
+    }
+    batch["metrics"][0]["value"] = json!(0.1);
+    let changed = document(dir.path(), "changed.json", &batch);
+    refused(
+        &run(command(&["record", &run_id, "--file", &changed]), &editor).await,
+        "WYRD_EXPERIMENT_409_REQUEST_CONFLICT",
+    );
+    refused(
+        &run(command(&["record", &run_id, "--file", &changed]), &viewer).await,
+        "WYRD_PERMISSION_403_DENIED_RBAC",
+    );
+
+    let end = document(
+        dir.path(),
+        "end.json",
+        &json!({
+            "idempotency_key": "01a1fc00-0000-7000-8000-00000000000c",
+            "status": "finished",
+        }),
+    );
+    let ended = printed(&run(command(&["end", &run_id, "--file", &end]), &editor).await);
+    assert_eq!(ended["status"], "finished");
+    refused(
+        &run(command(&["resume", &run_id]), &editor).await,
+        "WYRD_EXPERIMENT_409_RUN_CLOSED",
+    );
+
+    // The viewer reads the finished Run once its recording is complete.
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    let record = loop {
+        let record = printed(&run(command(&["get", &run_id]), &viewer).await);
+        if record["recording"] == "complete" {
+            break record;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the Run never read back complete: {record}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(
+        record["parameters"],
+        json!({"max_depth": {"type": "int", "value": 8}})
+    );
+
+    let history = printed(
+        &run(
+            command(&["metrics", &run_id, "auc", "--limit", "5"]),
+            &viewer,
+        )
+        .await,
+    );
+    let points = history["items"].as_array().expect("a page of points");
+    assert_eq!(
+        points.len(),
+        1,
+        "the retried batch recorded once: {history}"
+    );
+    assert_eq!(points[0]["value"], 0.9);
+
+    let query = document(
+        dir.path(),
+        "query.json",
+        &json!({
+            "experiment": "ranking",
+            "statuses": ["finished"],
+            "include_pending": false,
+            "metrics": [{"name": "auc", "op": "gt", "value": 0.5}],
+        }),
+    );
+    let found = printed(&run(command(&["list", "--file", &query]), &viewer).await);
+    let runs = found["items"].as_array().expect("a page of Runs");
+    assert_eq!(runs.len(), 1, "{found}");
+    assert_eq!(runs[0]["run_id"], run_id.as_str());
+    let everything = printed(&run(command(&["list"]), &viewer).await);
+    assert_eq!(everything["items"].as_array().map(Vec::len), Some(1));
+
+    let outputs = printed(&run(command(&["artifacts", &run_id]), &viewer).await);
+    assert_eq!(outputs["items"], json!([]));
+
+    server.shutdown().await.expect("the server stops");
+}

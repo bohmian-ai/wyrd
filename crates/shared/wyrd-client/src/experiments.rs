@@ -29,9 +29,9 @@ pub use wyrd_spec::experiment::{
     RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
     SourceFilter,
 };
-use wyrd_spec::experiment::{
-    DescriptionChange, EndRunRequest, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, RecordRunRequest,
-    RecordRunResponse, StartRunRequest,
+use wyrd_spec::experiment::{DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS};
+pub use wyrd_spec::experiment::{
+    EndRunRequest, RecordRunRequest, RecordRunResponse, StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::{LabelKey, LabelValue, Labels};
@@ -101,8 +101,67 @@ impl Experiments {
     /// Experiment, the Experiment or parent Run does not exist, or the parent
     /// is closed.
     pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
-        let summary = self.post(RUNS, &start.request).await?;
+        let summary = self.start(&start.request).await?;
         Ok(self.recording(&summary))
+    }
+
+    /// Send one start request and return the started Run, without opening a
+    /// recording handle: for a tool that holds the typed request document.
+    /// Repeating the request returns the Run it started.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid request,
+    /// and the server's stable error as [`Self::start_run`] does.
+    pub async fn start(&self, request: &StartRunRequest) -> Result<RunSummary, WyrdError> {
+        request.validate()?;
+        self.post(RUNS, request).await
+    }
+
+    /// Check that one unfinished Run can be continued and return it, without
+    /// opening a recording handle.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
+    pub async fn resume(&self, run_id: &RunId) -> Result<RunSummary, WyrdError> {
+        self.client
+            .http
+            .request_json(Method::POST, &run_path(run_id, "/resume"), None::<&()>)
+            .await
+    }
+
+    /// Send one recording batch for a running Run and wait for the server to
+    /// accept it. Repeating the batch records nothing twice.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid batch,
+    /// `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal Run,
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` for another value of a fixed
+    /// parameter, and `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` when the retry
+    /// identity was used with other content.
+    pub async fn record(
+        &self,
+        run_id: &RunId,
+        request: &RecordRunRequest,
+    ) -> Result<RecordRunResponse, WyrdError> {
+        request.validate()?;
+        self.post(&run_path(run_id, "/records"), request).await
+    }
+
+    /// Send one end request for a Run and return the ended Run. Ending again
+    /// with the status a Run already has succeeds.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a status that is not
+    /// terminal and `WYRD_EXPERIMENT_409_RUN_CLOSED` when the Run ended with
+    /// another status.
+    pub async fn end(
+        &self,
+        run_id: &RunId,
+        request: &EndRunRequest,
+    ) -> Result<RunSummary, WyrdError> {
+        request.validate()?;
+        self.post(&run_path(run_id, "/end"), request).await
     }
 
     /// Resume one unfinished Run and return a new recording handle for it.
@@ -114,11 +173,7 @@ impl Experiments {
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
     /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
     pub async fn resume_run(&self, run_id: &RunId) -> Result<ExperimentRun, WyrdError> {
-        let summary: RunSummary = self
-            .client
-            .http
-            .request_json(Method::POST, &run_path(run_id, "/resume"), None::<&()>)
-            .await?;
+        let summary = self.resume(run_id).await?;
         Ok(self.recording(&summary))
     }
 

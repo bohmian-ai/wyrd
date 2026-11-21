@@ -556,6 +556,26 @@ impl EvidenceReader for PinnedDeck {
     }
 }
 
+/// `answered` citations as a result records them: an absent quote, the
+/// `null` a model answer spells, is omitted.
+fn recorded(mut answered: Value) -> Value {
+    match &mut answered {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                *item = recorded(item.take());
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|key, value| key != "quote" || !value.is_null());
+            for value in map.values_mut() {
+                *value = recorded(value.take());
+            }
+        }
+        _ => {}
+    }
+    answered
+}
+
 /// One JSON input derived from the `deck` slot.
 ///
 /// # Panics
@@ -588,12 +608,12 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
             &json!({"outcome": outcome, "reason": "judged", "citations": citations}).to_string(),
         )
     };
-    let unreachable = json!([{"slot": "policy", "locator": {"page": 1}}]);
+    let unreachable = json!([{"slot": "policy", "locator": {"page": 1}, "quote": null}]);
     let authored =
         executor(vec![answer("passed", &unreachable)]).with_evidence(Arc::new(PinnedDeck));
     let output = check(
         &authored,
-        &agent(verdict_prompt(), &[]),
+        &once(agent(verdict_prompt(), &[])),
         from_deck(json!("x")),
     )
     .await
@@ -601,11 +621,11 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(
         serde_json::to_value(&output.verdict.citations).expect("citations"),
-        unreachable
+        recorded(unreachable.clone())
     );
 
-    let page = |page: u32| json!([{"slot": "deck", "locator": {"page": page}}]);
-    let whole = json!([{"slot": "deck", "locator": null}]);
+    let page = |page: u32| json!([{"slot": "deck", "locator": {"page": page}, "quote": null}]);
+    let whole = json!([{"slot": "deck", "locator": null, "quote": null}]);
     let none = json!([]);
     let cases = [
         (
@@ -666,10 +686,17 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
         ),
     ];
     for (outcome, citations, expected, reason, accepted, rejected) in cases {
+        // A rejected citation is judged as answered: one iteration leaves
+        // no correction turn.
+        let judge = if rejected == none {
+            named_judge(json!("verdict"))
+        } else {
+            once(named_judge(json!("verdict")))
+        };
         let spec: wyrd_spec::card::verifier::VerifierSpec = serde_json::from_value(json!({
             "inputs": {"deck": {"type": "json"}, "policy": {"type": "json"}},
             "requirements": [{"id": "grounded", "statement": "Grounded", "check": {
-                "kind": "agent", "agent": named_judge(json!("verdict")).agent,
+                "kind": "agent", "agent": judge.agent,
                 "inputs": {"response": "inputs.deck"}}}]
         }))
         .expect("Verifier");
@@ -702,12 +729,12 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
         assert_eq!(result.reason, reason, "{outcome} {citations}");
         assert_eq!(
             serde_json::to_value(&result.citations).expect("citations"),
-            accepted,
+            recorded(accepted),
             "{outcome} {citations}"
         );
         assert_eq!(
             serde_json::to_value(&result.rejected_citations).expect("rejected"),
-            rejected,
+            recorded(rejected),
             "{outcome} {citations}"
         );
     }
@@ -722,7 +749,7 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
 async fn benchmark_check_agent_times_each_phase() {
     wyrd_benchmark::install().expect("the only recorder");
     let pinned = executor(vec![openai_text_response(
-        &json!({"outcome": "passed", "reason": "grounded", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+        &json!({"outcome": "passed", "reason": "grounded", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
             .to_string(),
     )])
     .with_evidence(Arc::new(PinnedDeck));
@@ -782,7 +809,7 @@ async fn check_agent_validates_custom_data() {
     let data = json!({"type": "object", "properties": {"score": {"type": "number"}, "note": {"type": "string"}, "tree": {}},
         "required": ["score", "note"], "additionalProperties": false});
     let custom = once(named_judge(json!({"kind": "verdict", "data": data})));
-    let cited = json!([{"slot": "deck", "locator": {"page": 3}}]);
+    let cited = json!([{"slot": "deck", "locator": {"page": 3}, "quote": null}]);
     let answer = |outcome: &str, extra: Value| {
         let mut body = json!({"outcome": outcome, "reason": "judged", "citations": cited});
         body.as_object_mut()
@@ -1102,7 +1129,7 @@ fn sourced(value: &str, slots: &[&str]) -> BTreeMap<String, CallInput> {
 async fn check_agent_narrows_citation_slots_per_call() {
     let verdict = |slot: &str| {
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "r", "citations": [{"slot": slot, "locator": {"page": 3}}]})
+            &json!({"outcome": "passed", "reason": "r", "citations": [{"slot": slot, "locator": {"page": 3}, "quote": null}]})
                 .to_string(),
         )
     };
@@ -1132,7 +1159,7 @@ async fn check_agent_narrows_citation_slots_per_call() {
     );
     first.expect("first check");
     second.expect("second check");
-    check(&executor, &judge, sourced("call-c", &[]))
+    check(&executor, &once(judge.clone()), sourced("call-c", &[]))
         .await
         .expect("unsourced check");
     for request in provider.requests.lock().expect("unpoisoned").iter() {
@@ -1159,7 +1186,7 @@ async fn check_agent_reads_its_workspace_through_declared_tools() {
     let executor = executor(vec![
         read_call(),
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
                 .to_string(),
         ),
     ])
@@ -1274,6 +1301,7 @@ impl AgentToolset for ReferencedToolset {
 async fn workspace_check(
     executor: &AgentExecutor,
     call: &AgentCall,
+    inputs: BTreeMap<String, CallInput>,
 ) -> Result<vala_verify::blocks::CheckOutput, BlockError> {
     let id = tid("grounded");
     let block = Check::Agent(call.clone().into());
@@ -1284,7 +1312,7 @@ async fn workspace_check(
             id: &id,
             position: Position::VerifierCheck,
             block: &block,
-            inputs: input("response", json!("ok")),
+            inputs,
             workspace: BTreeMap::from([(
                 "/inputs/report.txt".to_owned(),
                 CallInput {
@@ -1304,6 +1332,101 @@ async fn workspace_check(
     output
 }
 
+/// `call` given `fs.read` and the `deck` slot mounted as its workspace.
+///
+/// # Panics
+/// Panics when the fixed mount does not decode.
+fn reading(mut call: AgentCall) -> AgentCall {
+    if let InlineableRef::Inline(spec) = &mut call.agent {
+        spec.tool_names = vec!["fs.read".to_owned()];
+    }
+    call.workspace = BTreeMap::from([(
+        "/inputs/report.txt".to_owned(),
+        serde_json::from_value(json!("inputs.deck")).expect("the mount decodes"),
+    )]);
+    call
+}
+
+/// The text of the last user turn `request` sends.
+fn last_user_turn(request: &ProviderRequest) -> String {
+    let body = serde_json::to_value(request).expect("request serializes");
+    body["body"]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// A workspace judge may cite a tool-read passage by reference and its own
+/// prompt input directly in one answer. Citations that do not hold, here an
+/// invented reference and a page the deck lacks, are sent back once, in one
+/// correction naming each by index without echoing it, and the corrected
+/// answer is the Verdict recorded.
+///
+/// # Panics
+/// Panics when the invalid answer ends the check, the correction is split
+/// or echoes the invented reference, or the corrected citations differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_agent_corrects_invalid_citations_in_one_message() {
+    let references = EvidenceReferences::new();
+    let page = |number| Citation {
+        slot: SlotName::new("deck").expect("slot"),
+        locator: Some(Locator::Page(number)),
+        quote: None,
+    };
+    let mut id = String::new();
+    references.issue_with(&page(3), |issued| {
+        issued.clone_into(&mut id);
+        true
+    });
+    let toolset = Arc::new(ReferencedToolset {
+        references,
+        id: id.clone(),
+    });
+    let answer = |citations: Value| {
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": citations}).to_string(),
+        )
+    };
+    let (executor, provider) = recording(vec![
+        read_call(),
+        answer(json!([
+            {"reference": "ref-invented-9", "quote": null},
+            {"slot": "deck", "locator": {"page": 9}, "quote": null},
+            {"slot": "deck", "locator": {"page": 1}, "quote": null},
+        ])),
+        answer(json!([
+            {"reference": id, "quote": null},
+            {"slot": "deck", "locator": {"page": 2}, "quote": null},
+        ])),
+    ]);
+    let executor = executor
+        .with_toolset(toolset)
+        .with_evidence(Arc::new(PinnedDeck));
+
+    let output = workspace_check(
+        &executor,
+        &reading(named_judge(json!("verdict"))),
+        from_deck(json!("ok")),
+    )
+    .await
+    .expect("the corrected answer is the Verdict");
+
+    assert_eq!(output.verdict.citations, vec![page(3), page(2)]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 3, "one correction turn");
+    let correction = last_user_turn(&requests[2]);
+    assert!(correction.contains("citations[0]"), "{correction}");
+    assert!(correction.contains("citations[1]"), "{correction}");
+    assert!(!correction.contains("citations[2]"), "{correction}");
+    assert!(!correction.contains("ref-invented-9"), "{correction}");
+}
+
 /// Only the named `verdict` format cites by reference. A raw schema equal
 /// to the canonical Verdict, `$defs/Citation` included, keeps its slot and
 /// locator citation item in the provider request, and its canonical answer
@@ -1320,6 +1443,7 @@ async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
     let page = Citation {
         slot: SlotName::new("deck").expect("slot"),
         locator: Some(Locator::Page(3)),
+        quote: None,
     };
     let mut id = String::new();
     references.issue_with(&page, |issued| {
@@ -1336,29 +1460,23 @@ async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
     };
     let canonical = Verdict::response_format(&NamedResponseFormat::Name("verdict".to_owned()))
         .expect("the named format resolves");
-    let reading = |mut call: AgentCall| {
-        if let InlineableRef::Inline(spec) = &mut call.agent {
-            spec.tool_names = vec!["fs.read".to_owned()];
-        }
-        call.workspace = BTreeMap::from([(
-            "/inputs/report.txt".to_owned(),
-            serde_json::from_value(json!("inputs.deck")).expect("the mount decodes"),
-        )]);
-        call
-    };
     let raw = reading(named_judge(Value::Object(canonical.clone())));
     let named = reading(named_judge(json!("verdict")));
 
     let (executor, provider) = recording(vec![
         read_call(),
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
                 .to_string(),
         ),
     ]);
-    let output = workspace_check(&executor.with_toolset(toolset.clone()), &raw)
-        .await
-        .expect("the raw canonical answer passes");
+    let output = workspace_check(
+        &executor.with_toolset(toolset.clone()),
+        &raw,
+        input("response", json!("ok")),
+    )
+    .await
+    .expect("the raw canonical answer passes");
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(output.verdict.citations, vec![page.clone()]);
     let requests = provider.requests.lock().expect("unpoisoned").clone();
@@ -1370,13 +1488,17 @@ async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
     let (executor, provider) = recording(vec![
         read_call(),
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "read", "citations": [{"reference": id}]})
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"reference": id, "quote": null}]})
                 .to_string(),
         ),
     ]);
-    let output = workspace_check(&executor.with_toolset(toolset), &named)
-        .await
-        .expect("the named reference resolves");
+    let output = workspace_check(
+        &executor.with_toolset(toolset),
+        &named,
+        input("response", json!("ok")),
+    )
+    .await
+    .expect("the named reference resolves");
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(output.verdict.citations, vec![page]);
     let requests = provider.requests.lock().expect("unpoisoned").clone();
@@ -1384,8 +1506,9 @@ async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
     for request in &requests {
         assert_eq!(
             sent_citation(request),
-            json!({"type": "object", "properties": {"reference": {"type": "string"}},
-                "required": ["reference"], "additionalProperties": false})
+            json!({"type": "object",
+                "properties": {"reference": {"type": "string"}, "quote": {"type": ["string", "null"]}},
+                "required": ["reference", "quote"], "additionalProperties": false})
         );
     }
 }

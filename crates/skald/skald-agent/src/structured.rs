@@ -37,6 +37,17 @@ pub(crate) struct StructuredOutput {
     validator: Arc<Validator>,
 }
 
+/// `correction` cut to [`MAX_CORRECTION_BYTES`] on a character boundary,
+/// the bound every correction turn keeps.
+pub(crate) fn bounded_correction(mut correction: String) -> String {
+    let mut end = correction.len().min(MAX_CORRECTION_BYTES);
+    while !correction.is_char_boundary(end) {
+        end -= 1;
+    }
+    correction.truncate(end);
+    correction
+}
+
 /// Why a proposed final answer was refused.
 pub(crate) struct Rejection {
     /// Bounded correction for the model, citing the reply and its schema.

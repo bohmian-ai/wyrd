@@ -2484,6 +2484,7 @@ fn whole(slot: SlotName) -> Box<[Unit]> {
         Citation {
             slot,
             locator: None,
+            quote: None,
         },
         String::new(),
     )])
@@ -2503,6 +2504,7 @@ fn cited(slot: &SlotName, units: Vec<(Locator, String)>, precise: bool) -> Box<[
                 Citation {
                     slot: slot.clone(),
                     locator: precise.then_some(locator),
+                    quote: None,
                 },
                 text,
             )

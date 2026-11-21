@@ -734,3 +734,83 @@ async fn structured_output_does_not_repair_refusals() {
         assert!(!error.to_string().contains("s3cr3t"), "{error}");
     }
 }
+
+/// A reviewer refusing every answer whose `foo` is not `"cited"`, with
+/// the fixed correction `Fix foo.`.
+fn foo_reviewer() -> skald_agent::ReviewOutputFn {
+    Arc::new(|_, answer| {
+        let accepted = answer["foo"] == "cited";
+        Box::pin(async move { (!accepted).then(|| "Fix foo.".to_owned()) })
+    })
+}
+
+/// A schema-valid answer its reviewer refuses stays in the conversation,
+/// the reviewer's correction is the next user turn, and the corrected
+/// answer ends the run.
+///
+/// # Panics
+/// Panics when the refused answer ends the run or the correction is not
+/// sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewed_answer_is_corrected_inside_the_budget() {
+    let provider = RecordingProvider::named(
+        ProviderName::OpenAi,
+        vec![
+            ProviderResponse::text(r#"{"foo": "invented", "bar": "b"}"#),
+            ProviderResponse::text(r#"{"foo": "cited", "bar": "b"}"#),
+        ],
+    );
+    let journal = RecordingJournal::new();
+    let agent = agent(chat_prompt(foo_bar()), 3, &journal).review_output(foo_reviewer());
+
+    let run = agent
+        .run_prompt(&registry(&provider), &agent.prompt, &[])
+        .await
+        .expect("the corrected answer ends the run");
+
+    assert_eq!(run.iterations, 2);
+    assert_eq!(run.structured_output.expect("structured")["foo"], "cited");
+    let requests = provider.requests();
+    assert_eq!(last_user(&requests[1]), "Fix foo.");
+    assert!(
+        text_of(&requests[1]).contains("invented"),
+        "the reply is kept"
+    );
+}
+
+/// When the budget ends before the reviewer is satisfied, the run returns
+/// the last schema-valid answer for its caller to judge: the final
+/// iteration's answer unreviewed, or the held one when the final reply is
+/// malformed. Without a held answer a malformed final reply still fails.
+///
+/// # Panics
+/// Panics when an exhausted run fails despite a schema-valid answer, or
+/// returns another answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exhausted_review_returns_the_last_valid_answer() {
+    for (replies, kept) in [
+        (
+            vec![
+                r#"{"foo": "first", "bar": "b"}"#,
+                r#"{"foo": "second", "bar": "b"}"#,
+            ],
+            "second",
+        ),
+        (vec![r#"{"foo": "first", "bar": "b"}"#, "not json"], "first"),
+    ] {
+        let provider = RecordingProvider::named(
+            ProviderName::OpenAi,
+            replies.into_iter().map(ProviderResponse::text).collect(),
+        );
+        let journal = RecordingJournal::new();
+        let agent = agent(chat_prompt(foo_bar()), 2, &journal).review_output(foo_reviewer());
+
+        let run = agent
+            .run_prompt(&registry(&provider), &agent.prompt, &[])
+            .await
+            .unwrap_or_else(|error| panic!("{kept}: {error}"));
+
+        assert_eq!(provider.requests().len(), 2, "{kept}");
+        assert_eq!(run.structured_output.expect("structured")["foo"], kept);
+    }
+}

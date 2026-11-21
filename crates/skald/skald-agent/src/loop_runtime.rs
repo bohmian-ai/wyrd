@@ -24,7 +24,15 @@ use crate::request_builder::{
 };
 use crate::run::{AgentRun, FinishReason};
 use crate::session::{Role, SessionId, SessionTurn, session_turn_to_conversation_turn};
-use crate::structured::StructuredOutput;
+use crate::structured::{StructuredOutput, bounded_correction};
+
+/// A final answer: its text, its provider response, and its parsed
+/// structured output when the Prompt declares a schema.
+type Answer = (
+    String,
+    ProviderResponse,
+    Option<serde_json::Map<String, serde_json::Value>>,
+);
 
 #[derive(Debug, Clone)]
 struct ToolCall {
@@ -366,7 +374,11 @@ impl Agent {
     /// `before_model` hooks; an invalid answer stays in the conversation,
     /// followed by a bounded correction turn, and the next iteration asks
     /// again, so repairs spend the same budget as tool turns. A provider
-    /// refusal without an answer is never repaired.
+    /// refusal without an answer is never repaired. A schema-valid answer
+    /// goes to the `review_output` callback, when one is set and iterations
+    /// remain, whose correction is sent the same way; if the budget ends
+    /// before a later answer is accepted, the latest schema-valid answer is
+    /// the run's answer.
     ///
     /// # Errors
     ///
@@ -409,6 +421,9 @@ impl Agent {
             self.structured_output(&template, None)?
         };
 
+        // The latest schema-valid answer its reviewer sent back, returned if
+        // the budget ends before a later answer replaces it.
+        let mut held: Option<Answer> = None;
         for iteration in 0..max_iterations {
             self.journal
                 .append(JournalEvent::Iteration { index: iteration })
@@ -524,54 +539,50 @@ impl Agent {
                         violations: vec!["provider refused without an answer".to_owned()],
                     });
                 }
-                let structured_output = match structured.as_ref().map(|s| s.check(&output)) {
-                    None => None,
-                    Some(Ok(map)) => Some(map),
-                    Some(Err(rejection)) if iteration + 1 == max_iterations => {
-                        return Err(AgentError::StructuredOutputInvalid {
-                            agent: self.id.clone(),
-                            violations: rejection.violations,
-                        });
+                let last = iteration + 1 == max_iterations;
+                // The answer that ends the run, or the correction to send.
+                let step = match structured.as_ref().map(|s| s.check(&output)) {
+                    None => Ok((output, response, None)),
+                    Some(Ok(map)) => {
+                        let correction = match &self.callbacks.review_output {
+                            Some(review) if !last => review(&ctx, &map).await,
+                            _ => None,
+                        };
+                        let answer = (output, response, Some(map));
+                        match correction {
+                            None => Ok(answer),
+                            Some(correction) => {
+                                held = Some(answer);
+                                Err(bounded_correction(correction))
+                            }
+                        }
                     }
-                    Some(Err(rejection)) => {
-                        conversation.append_user(rejection.correction.as_str());
+                    Some(Err(rejection)) if last => match held.take() {
+                        Some(answer) => Ok(answer),
+                        None => {
+                            return Err(AgentError::StructuredOutputInvalid {
+                                agent: self.id.clone(),
+                                violations: rejection.violations,
+                            });
+                        }
+                    },
+                    Some(Err(rejection)) => Err(rejection.correction),
+                };
+                return match step {
+                    Ok(answer) => self.finish(&ctx, answer, iteration + 1, conversation),
+                    Err(correction) => {
+                        conversation.append_user(correction.as_str());
                         self.append_session_turn(
                             session_id,
                             SessionTurn {
                                 role: Role::User,
-                                content: rejection.correction,
+                                content: correction,
                                 call_id: None,
                             },
                         )
                         .await?;
                         continue;
                     }
-                };
-                let run = AgentRun {
-                    output,
-                    final_response: Some(std::sync::Arc::new(response)),
-                    iterations: iteration + 1,
-                    finish_reason: FinishReason::ModelStopped,
-                    conversation,
-                    error: None,
-                    errors: Vec::new(),
-                    structured_output,
-                };
-                return match apply_chain_with_panic_catch(
-                    &self.callbacks.after_agent,
-                    &ctx,
-                    run,
-                    "after_agent",
-                )? {
-                    ChainResult::Abort(error, held) => Ok(AgentRun {
-                        output: String::new(),
-                        final_response: None,
-                        finish_reason: FinishReason::CallbackAborted,
-                        error: Some(error),
-                        structured_output: None,
-                        ..held
-                    }),
-                    ChainResult::Replaced(replacement) => Ok(replacement),
                 };
             }
 
@@ -729,7 +740,53 @@ impl Agent {
             }
         }
 
-        Err(AgentError::max_iterations(&self.id, max_iterations))
+        // A reviewed answer whose correction spent the rest of the budget on
+        // tool calls is still the run's answer.
+        match held {
+            Some(answer) => {
+                let ctx =
+                    self.agent_context_with_session(session_id, max_iterations - 1, &conversation);
+                self.finish(&ctx, answer, max_iterations, conversation)
+            }
+            None => Err(AgentError::max_iterations(&self.id, max_iterations)),
+        }
+    }
+
+    /// End the run with `answer`, the final text, its response, and its
+    /// parsed structured output, through the `after_agent` chain.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::CallbackPanic`] when an `after_agent` callback
+    /// panics.
+    fn finish(
+        &self,
+        ctx: &AgentContext,
+        answer: Answer,
+        iterations: u32,
+        conversation: Conversation,
+    ) -> AgentResult<AgentRun> {
+        let (output, response, structured_output) = answer;
+        let run = AgentRun {
+            output,
+            final_response: Some(std::sync::Arc::new(response)),
+            iterations,
+            finish_reason: FinishReason::ModelStopped,
+            conversation,
+            error: None,
+            errors: Vec::new(),
+            structured_output,
+        };
+        match apply_chain_with_panic_catch(&self.callbacks.after_agent, ctx, run, "after_agent")? {
+            ChainResult::Abort(error, held) => Ok(AgentRun {
+                output: String::new(),
+                final_response: None,
+                finish_reason: FinishReason::CallbackAborted,
+                error: Some(error),
+                structured_output: None,
+                ..held
+            }),
+            ChainResult::Replaced(replacement) => Ok(replacement),
+        }
     }
 
     /// Seed `conversation` with the most recent turns of `session_id`.

@@ -1560,7 +1560,7 @@ static PLAIN_VERDICT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
         .and_then(|citation| citation.get_mut("required"))
         .and_then(Value::as_array_mut)
         .expect("the generated Citation definition requires its slot")
-        .push(Value::from("locator"));
+        .extend([Value::from("locator"), Value::from("quote")]);
     schema
 });
 
@@ -1659,23 +1659,37 @@ impl Verdict {
         }
     }
 
-    /// Makes a resolved Verdict schema cite by server-issued reference: each
-    /// citation becomes the closed `{"reference": string}` an evidence tool
-    /// returned beside a passage, never a model-written slot or locator.
+    /// Makes a resolved Verdict schema cite tool-read evidence by
+    /// server-issued reference: a citation is the closed
+    /// `{"reference": string, "quote": string | null}` an evidence tool
+    /// returned beside a passage, never a model-written locator into a
+    /// workspace file. With non-empty `slots`, the original sources bound
+    /// into the check's own prompt, a citation may instead be the declared
+    /// slot-and-locator form naming one of them.
     ///
     /// Hosts apply it to the per-call copy a workspace check with evidence
     /// tools sends, then resolve each reference to its canonical
     /// [`Citation`] before the Verdict decodes. Custom `data` is unchanged.
     /// A schema without the generated `Citation` definition is left as is.
-    pub fn cite_by_reference(schema: &mut Value) {
+    pub fn cite_by_reference(schema: &mut Value, slots: &BTreeSet<SlotName>) {
         if let Some(citation) = schema.pointer_mut("/$defs/Citation") {
-            *citation = serde_json::json!({
+            let reference = serde_json::json!({
                 "type": "object",
-                "properties": {"reference": {"type": "string"}},
-                "required": ["reference"],
+                "properties": {
+                    "reference": {"type": "string"},
+                    "quote": {"type": ["string", "null"]},
+                },
+                "required": ["reference", "quote"],
                 "additionalProperties": false,
             });
+            let direct = citation.take();
+            *citation = if slots.is_empty() {
+                reference
+            } else {
+                serde_json::json!({"anyOf": [reference, direct]})
+            };
         }
+        Self::restrict_slots(schema, slots);
         if let Some(citations) = schema.pointer_mut("/properties/citations")
             && let Some(citations) = citations.as_object_mut()
         {
@@ -1683,7 +1697,9 @@ impl Verdict {
                 "description".to_owned(),
                 Value::from(
                     "Evidence supporting the judgment, possibly none: each the `reference` \
-                     fs.search or fs.read returned with a passage in its evidence view.",
+                     fs.search or fs.read returned with a passage in its evidence view, or a \
+                     `slot` of your own prompt inputs. `quote` highlights text copied exactly \
+                     from the cited passage, where it occurs once.",
                 ),
             );
         }
@@ -1700,6 +1716,7 @@ impl Verdict {
         };
         for citation in citations.iter_mut().filter_map(Value::as_object_mut) {
             citation.entry("locator").or_insert(Value::Null);
+            citation.entry("quote").or_insert(Value::Null);
         }
     }
 
@@ -1808,6 +1825,47 @@ pub struct Citation {
     /// whole source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<Locator>,
+    /// The highlighted passage: text copied exactly from the cited
+    /// location, or from the whole source when there is no locator. The
+    /// host accepts it only when it occurs there exactly once and is at
+    /// most [`Citation::MAX_QUOTE_CHARS`] long; absent, or `null` in a
+    /// model answer, highlights nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+impl Citation {
+    /// The most Unicode scalar values a [`Citation::quote`] may hold.
+    pub const MAX_QUOTE_CHARS: usize = 1000;
+
+    /// Why this citation's quote is refused when it occurs `occurrences`
+    /// times in the text its locator names, or `None` for no quote or an
+    /// accepted one: a quote is non-empty, within
+    /// [`Citation::MAX_QUOTE_CHARS`], and found exactly once. The reason
+    /// names the slot, never the quote, which is model output.
+    #[must_use]
+    pub fn quote_rejection(&self, occurrences: usize) -> Option<String> {
+        let quote = self.quote.as_deref()?;
+        let slot = &self.slot;
+        if quote.is_empty() {
+            return Some("the quote is empty".to_owned());
+        }
+        if quote.chars().count() > Self::MAX_QUOTE_CHARS {
+            return Some(format!(
+                "the quote is longer than {} characters",
+                Self::MAX_QUOTE_CHARS
+            ));
+        }
+        match occurrences {
+            1 => None,
+            0 => Some(format!(
+                "the quoted text is not at the cited location of slot {slot}"
+            )),
+            _ => Some(format!(
+                "the quoted text occurs more than once at the cited location of slot {slot}"
+            )),
+        }
+    }
 }
 
 /// A supplied citation the engine did not accept as evidence, with why.
@@ -2608,10 +2666,12 @@ mod tests {
         let whole = Citation {
             slot: SlotName::new("answer").expect("slot"),
             locator: None,
+            quote: None,
         };
         for form in [
             json!({"slot": "answer"}),
             json!({"slot": "answer", "locator": null}),
+            json!({"slot": "answer", "locator": null, "quote": null}),
         ] {
             assert_eq!(
                 serde_json::from_value::<Citation>(form).expect("decodes"),
@@ -2633,7 +2693,7 @@ mod tests {
         Verdict::spell_whole_source(&mut response);
         assert_eq!(
             response["citations"][0],
-            json!({"slot": "answer", "locator": null})
+            json!({"slot": "answer", "locator": null, "quote": null})
         );
         assert_eq!(
             response["citations"][1],
@@ -2659,15 +2719,68 @@ mod tests {
         .expect("format");
         let declared = Value::Object(Verdict::response_format(&format).expect("resolves"));
         let mut schema = declared.clone();
-        Verdict::cite_by_reference(&mut schema);
+        Verdict::cite_by_reference(&mut schema, &BTreeSet::new());
         assert_eq!(schema["properties"]["data"], declared["properties"]["data"]);
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
         let answer = |citation: Value| json!({"outcome": "passed", "reason": "r", "citations": [citation], "data": {"n": 1}});
-        assert!(validator.is_valid(&answer(json!({"reference": "ref-a-1"}))));
+        for cited in [
+            json!({"reference": "ref-a-1", "quote": null}),
+            json!({"reference": "ref-a-1", "quote": "one sentence"}),
+        ] {
+            assert!(validator.is_valid(&answer(cited.clone())), "{cited}");
+        }
         for wrong in [
-            json!({"slot": "answer", "locator": null}),
+            json!({"reference": "ref-a-1"}),
+            json!({"slot": "answer", "locator": null, "quote": null}),
             json!({"reference": "ref-a-1", "slot": "answer"}),
             json!({"reference": 1}),
+        ] {
+            assert!(!validator.is_valid(&answer(wrong.clone())), "{wrong}");
+        }
+    }
+
+    /// A highlight is the quoted text on a citation: it round-trips, and
+    /// a citation without one serializes as before.
+    ///
+    /// # Panics
+    /// Panics when the quote is lost or an absent one is written.
+    #[test]
+    fn a_citation_carries_its_quoted_highlight() {
+        let wire =
+            json!({"slot": "book", "locator": {"json_pointer": "/text"}, "quote": "one sentence"});
+        let cited: Citation = serde_json::from_value(wire.clone()).expect("decodes");
+        assert_eq!(cited.quote.as_deref(), Some("one sentence"));
+        assert_eq!(serde_json::to_value(&cited).expect("encodes"), wire);
+    }
+
+    /// A reference-citing schema given the check's prompt sources also
+    /// admits a direct citation of one of them, with an optional quote, and
+    /// still refuses a slot the prompt does not carry.
+    ///
+    /// # Panics
+    /// Panics when a prompt source cannot be cited directly, a reference is
+    /// refused, or another slot is admitted.
+    #[test]
+    fn a_reference_schema_also_cites_the_prompt_sources() {
+        let mut schema = Value::Object(
+            Verdict::response_format(&NamedResponseFormat::Name(VERDICT_FORMAT.to_owned()))
+                .expect("resolves"),
+        );
+        let prompt = BTreeSet::from([SlotName::new("report").expect("slot")]);
+        Verdict::cite_by_reference(&mut schema, &prompt);
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let answer =
+            |citation: Value| json!({"outcome": "passed", "reason": "r", "citations": [citation]});
+        for cited in [
+            json!({"reference": "ref-a-1", "quote": null}),
+            json!({"slot": "report", "locator": {"json_pointer": "/text"}, "quote": null}),
+            json!({"slot": "report", "locator": null, "quote": "one sentence"}),
+        ] {
+            assert!(validator.is_valid(&answer(cited.clone())), "{cited}");
+        }
+        for wrong in [
+            json!({"slot": "policy", "locator": null, "quote": null}),
+            json!({"slot": "report", "reference": "ref-a-1", "locator": null, "quote": null}),
         ] {
             assert!(!validator.is_valid(&answer(wrong.clone())), "{wrong}");
         }

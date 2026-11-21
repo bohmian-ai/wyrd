@@ -1293,6 +1293,7 @@ mod tests {
         let line = |n: u32| Citation {
             slot: SlotName::new("evidence").expect("slot"),
             locator: Some(Locator::Lines { start: n, end: n }),
+            quote: None,
         };
         let [mine, other] = [EvidenceReferences::new(), EvidenceReferences::new()];
         let attempts = [&mine, &other];

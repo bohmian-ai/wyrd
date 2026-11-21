@@ -1388,6 +1388,7 @@ fn evidence_views_cite_original_units_within_the_result_limit() {
     let cited = |locator: Locator| Citation {
         slot: slot.clone(),
         locator: Some(locator),
+        quote: None,
     };
 
     let terms = workspace
@@ -1581,6 +1582,7 @@ fn evidence_at(locator: Option<Locator>) -> Citation {
     Citation {
         slot: SlotName::new("evidence").expect("slot"),
         locator,
+        quote: None,
     }
 }
 

@@ -46,14 +46,15 @@ use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::ApprovalReceipt;
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, ExecutedOutcome, ExecutedRequirement, InputDeclaration,
-    InvocationSettlement, Locator, Producer, ProducerInvocation, RejectedCitation,
-    RequirementDetail, RequirementDetails, RequirementOutcome, RequirementResult, Speculation,
-    StepResult, StepStatus, ToolCallRecord,
+    InvocationSettlement, Producer, ProducerInvocation, RejectedCitation, RequirementDetail,
+    RequirementDetails, RequirementOutcome, RequirementResult, Speculation, StepResult, StepStatus,
+    ToolCallRecord,
 };
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, ExecutionState};
 use wyrd_spec::verification::{ComparisonOperator, ContextCapture};
 
 use super::BoundJson;
+use super::agent::citation_reasons;
 use super::drift::DriftChecks;
 use super::scope::{
     Cause, Done, Frame, Iteration, Ledger, Missing, Scope, Settled, StepDone, attempt_records,
@@ -78,6 +79,11 @@ const EMPTY_SELECTION: &str = "empty_selection";
 
 /// Requirement reason when a check requiring citations has none accepted.
 const UNCITED: &str = "invalid citation: the check requires a citation and no accepted citation supports the judgment";
+
+/// The reason a check requiring citations is inconclusive when a citation
+/// it supplied is still rejected once its corrections are spent.
+const MISCITED: &str =
+    "invalid citation: the check requires citations and one it supplied was rejected";
 
 /// Step or requirement reason when the run's `max_agent_invocations` budget
 /// is spent.
@@ -2002,39 +2008,8 @@ impl VerificationEngine {
         sources: &BTreeSet<SlotName>,
         pull_request: Option<&Value>,
     ) -> Result<(Vec<Citation>, Vec<RejectedCitation>), BlockError> {
-        let mut reasons = Vec::with_capacity(citations.len());
-        let mut pinned = Vec::new();
-        for (at, citation) in citations.iter().enumerate() {
-            let reason = if !sources.contains(&citation.slot) {
-                Some(format!(
-                    "slot {} is not evidence this check reaches",
-                    citation.slot
-                ))
-            } else if let Some(extraction) =
-                pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE)
-            {
-                match &citation.locator {
-                    None => None,
-                    Some(Locator::JsonPointer(pointer)) => extraction
-                        .pointer(pointer)
-                        .is_none()
-                        .then(|| format!("slot {PULL_REQUEST_SOURCE} has no location {pointer}")),
-                    Some(_) => Some(format!(
-                        "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
-                    )),
-                }
-            } else {
-                pinned.push(at);
-                None
-            };
-            reasons.push(reason);
-        }
-        if let Some(reader) = self.evidence.as_ref().filter(|_| !pinned.is_empty()) {
-            let asked: Vec<&Citation> = pinned.iter().map(|&at| &citations[at]).collect();
-            for (at, reason) in pinned.iter().zip(reader.validate(&asked).await?) {
-                reasons[*at] = reason;
-            }
-        }
+        let reasons =
+            citation_reasons(self.evidence.as_deref(), &citations, sources, pull_request).await?;
         let mut accepted = Vec::with_capacity(citations.len());
         let mut rejected = Vec::new();
         for (citation, reason) in citations.into_iter().zip(reasons) {
@@ -2160,13 +2135,23 @@ impl VerificationEngine {
                 };
                 tool_calls.settle().await;
                 let (judged, ok) = match result {
-                    Ok((output, rejected)) if required && output.verdict.citations.is_empty() => (
-                        Ok(Judged {
-                            rejected_citations: rejected,
-                            ..Judged::inconclusive(UNCITED.to_owned())
-                        }),
-                        false,
-                    ),
+                    Ok((output, rejected))
+                        if required
+                            && (output.verdict.citations.is_empty() || !rejected.is_empty()) =>
+                    {
+                        let reason = if output.verdict.citations.is_empty() {
+                            UNCITED
+                        } else {
+                            MISCITED
+                        };
+                        (
+                            Ok(Judged {
+                                rejected_citations: rejected,
+                                ..Judged::inconclusive(reason.to_owned())
+                            }),
+                            false,
+                        )
+                    }
                     Ok((output, rejected)) => (
                         Judged::checked(output, capture).map(|judged| Judged {
                             rejected_citations: rejected,

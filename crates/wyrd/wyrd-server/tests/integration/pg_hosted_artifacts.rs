@@ -375,6 +375,7 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
     let cited = Citation {
         slot: notes(),
         locator: Some(Locator::Lines { start: 1, end: 2 }),
+        quote: None,
     };
     let beyond = Citation {
         locator: Some(Locator::Lines { start: 9, end: 9 }),
@@ -760,6 +761,7 @@ async fn evidence_metadata_is_resolved_once() {
     let cited = Citation {
         slot: doc.clone(),
         locator: Some(Locator::Lines { start: 1, end: 1 }),
+        quote: None,
     };
     let beyond = Citation {
         locator: Some(Locator::Lines { start: 9, end: 9 }),

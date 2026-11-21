@@ -20,6 +20,7 @@ use wyrd_spec::{
 
 use crate::callbacks::{
     AfterAgentFn, AfterModelFn, AfterToolFn, BeforeAgentFn, BeforeModelFn, BeforeToolFn,
+    ReviewOutputFn,
 };
 use crate::card_error::AgentCardError;
 use crate::error::{AgentError, AgentResult};
@@ -134,7 +135,7 @@ pub fn clear_prompt_card_registry() {
     }
 }
 
-/// Six-callback bundle for a live agent.
+/// Callback bundle for a live agent.
 #[derive(Clone, Default)]
 pub struct AgentCallbacks {
     /// Callbacks fired before the agent run begins.
@@ -149,6 +150,8 @@ pub struct AgentCallbacks {
     pub before_tool: Vec<BeforeToolFn>,
     /// Callbacks fired after tool invocations.
     pub after_tool: Vec<AfterToolFn>,
+    /// Reviewer of schema-valid structured final answers.
+    pub review_output: Option<ReviewOutputFn>,
 }
 
 /// Runnable Wyrd Agent with local card projection and Skald loop execution.
@@ -545,6 +548,14 @@ impl Agent {
     #[must_use]
     pub fn after_tool(mut self, callback: AfterToolFn) -> Self {
         self.callbacks.after_tool.push(callback);
+        self
+    }
+
+    /// Reviews each schema-valid structured final answer with `callback`,
+    /// replacing any earlier reviewer.
+    #[must_use]
+    pub fn review_output(mut self, callback: ReviewOutputFn) -> Self {
+        self.callbacks.review_output = Some(callback);
         self
     }
 

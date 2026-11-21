@@ -610,6 +610,46 @@ pub fn locates(units: &[(Locator, String)], locator: &Locator) -> bool {
     }
 }
 
+/// How many times `quote` occurs, without overlap, in the text `locator`
+/// names in `units`: a page, slide, or JSON leaf's own text, or a line
+/// range's lines joined by `\n`. Without a locator it is counted across
+/// the source's leading kind of unit, each searched on its own, so a quote
+/// never spans two units. A container pointer, a region, an absent location,
+/// and an empty quote have no text to match and count zero.
+///
+/// The match is exact: no trimming, case folding, or normalization.
+#[must_use]
+pub fn quoted(units: &[(Locator, String)], locator: Option<&Locator>, quote: &str) -> usize {
+    if quote.is_empty() {
+        return 0;
+    }
+    let count = |text: &str| text.matches(quote).count();
+    match locator {
+        None => {
+            let leading = units.first().map(|(unit, _)| std::mem::discriminant(unit));
+            units
+                .iter()
+                .take_while(|(unit, _)| Some(std::mem::discriminant(unit)) == leading)
+                .map(|(_, text)| count(text))
+                .sum()
+        }
+        Some(Locator::Lines { start, end }) => {
+            let within = |unit: &Locator| matches!(unit, Locator::Lines { start: at, .. } if start <= at && at <= end);
+            let lines: Vec<&str> = units
+                .iter()
+                .filter(|(unit, _)| within(unit))
+                .map(|(_, text)| text.as_str())
+                .collect();
+            count(&lines.join("\n"))
+        }
+        Some(Locator::Region { .. }) => 0,
+        Some(locator) => units
+            .iter()
+            .find(|(unit, _)| unit == locator)
+            .map_or(0, |(_, text)| count(text)),
+    }
+}
+
 /// Collect the leaves under `value` as JSON-pointer units, including null,
 /// empty strings, and empty containers with empty text so their locations
 /// stay citable; with `canonical`, skip the `format` and `kind` discriminants and DOCX

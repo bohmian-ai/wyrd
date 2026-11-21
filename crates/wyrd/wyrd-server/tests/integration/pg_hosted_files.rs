@@ -514,6 +514,7 @@ async fn citations_must_locate_pinned_evidence() {
         let cite = |locator| Citation {
             slot: SlotName::new(slot).expect("slot"),
             locator,
+            quote: None,
         };
         let accepted = std::iter::once(None).chain(accepted.into_iter().map(Some));
         let mut rejected = rejected.into_iter().map(Some);
@@ -544,6 +545,7 @@ async fn citations_must_locate_pinned_evidence() {
         Citation {
             slot: SlotName::new("ghost").expect("slot"),
             locator: Some(page(1)),
+            quote: None,
         },
         false,
     ));
@@ -551,6 +553,7 @@ async fn citations_must_locate_pinned_evidence() {
         Citation {
             slot: SlotName::new("ghost").expect("slot"),
             locator: None,
+            quote: None,
         },
         false,
     ));

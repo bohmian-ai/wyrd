@@ -392,6 +392,7 @@ fn answer_text() -> [Citation; 1] {
     [Citation {
         slot: "answer".parse().expect("slot name"),
         locator: Some(Locator::JsonPointer("/text".to_owned())),
+        quote: None,
     }]
 }
 
@@ -1485,6 +1486,7 @@ async fn invalid_judge_verdicts_are_inconclusive() {
     let foreign = Citation {
         slot: "answer".parse().expect("slot name"),
         locator: Some(Locator::JsonPointer("/note".to_owned())),
+        quote: None,
     };
     let judged = requirement(&result, "follows-policy");
     assert_eq!(
@@ -1859,6 +1861,7 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
     let cited = [Citation {
         slot: "notes".parse().expect("slot name"),
         locator: Some(Locator::JsonPointer(format!("/{OVER}"))),
+        quote: None,
     }];
     let hits = json!({"hits": [OVER]});
 

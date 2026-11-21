@@ -37,7 +37,7 @@ pub use agent::{
 };
 pub use callbacks::{
     AfterAgentFn, AfterModelFn, AfterToolFn, AgentContext, BeforeAgentFn, BeforeModelFn,
-    BeforeToolFn, CallbackOutcome,
+    BeforeToolFn, CallbackOutcome, ReviewOutputFn,
 };
 pub use card_error::AgentCardError;
 pub use conversation::{Conversation, ConversationTurn};

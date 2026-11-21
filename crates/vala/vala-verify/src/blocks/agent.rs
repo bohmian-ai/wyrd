@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use skald_agent::{
-    Agent, AgentError, WyrdGatewayCaller, agent_error_retryable,
+    Agent, AgentError, ReviewOutputFn, WyrdGatewayCaller, agent_error_retryable,
     run_config_from_agent_run_config_spec,
 };
 use skald_prompt::Prompt;
@@ -25,13 +25,14 @@ use skald_providers::ProviderError;
 use skald_runtime::{ProviderRegistry, SkaldRuntimeError};
 use skald_spec::{MediaRef, PreparedSchemas, ProviderResponse, ResponseType, SharedSchema};
 use wyrd_spec::card::agent::{AgentSpec, BuiltinTool, ExecutionRoute};
+use wyrd_spec::card::verifier::pull_request::PULL_REQUEST_SOURCE;
 use wyrd_spec::card::verifier::{Action, AgentCall, Check, InputSlot};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    CallProvenance, Citation, InputDeclaration, Producer, VERDICT_FORMAT, Verdict,
+    CallProvenance, Citation, InputDeclaration, Locator, Producer, VERDICT_FORMAT, Verdict,
 };
 
 use super::tools::{AgentToolset, EvidenceReferences, ToolSession};
@@ -117,8 +118,10 @@ pub trait EvidenceReader: Send + Sync {
     /// Classify each of `citations`, whose slots the engine has already
     /// found reachable, against its slot's pinned original evidence: the
     /// rejection reason of each, in order, `None` for one that names a
-    /// pinned slot and, when it has a locator, a location in it. A
-    /// whole-source citation, one without a locator, is never located.
+    /// pinned slot and, when it has a locator, a location in it, and, when
+    /// it has a quote, text occurring exactly once there
+    /// ([`Citation::quote_rejection`]). A whole-source citation without a
+    /// quote is never located.
     ///
     /// # Errors
     /// Returns [`BlockError::Retryable`] or [`BlockError::Busy`] when cited
@@ -317,9 +320,11 @@ impl AgentExecutor {
     /// Non-empty `slots` narrow the copy's Verdict citation slots, so the
     /// provider and the Agent's validation admit only the reachable ones;
     /// the prepared schemas reuse an earlier narrowing to the same slots.
-    /// With `by_reference` the copy instead cites by evidence reference
-    /// ([`Verdict::cite_by_reference`]), and the declared Verdict schema the
-    /// resolved answer decodes against is returned beside it.
+    /// With `by_reference` the copy instead cites tool-read evidence by
+    /// reference and the original sources of `inputs`, the check's own
+    /// prompt, directly ([`Verdict::cite_by_reference`]), and the declared
+    /// Verdict schema the resolved answer decodes against is returned
+    /// beside it.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a placeholder mismatch, evidence
@@ -380,9 +385,15 @@ impl AgentExecutor {
         let mut verdict_schema = None;
         if by_reference {
             verdict_schema = ResponseType::schema(&bound.request).map(|(_, schema)| schema.clone());
+            let prompted: BTreeSet<SlotName> = inputs
+                .values()
+                .flat_map(|input| input.sources.iter().cloned())
+                .collect();
+            let names: Vec<&str> = prompted.iter().map(SlotName::as_str).collect();
+            let edit = format!("verdict-references:{}", names.join(","));
             bound
-                .edit_response_schema_mut(&self.schemas, "verdict-references", |schema| {
-                    Verdict::cite_by_reference(schema);
+                .edit_response_schema_mut(&self.schemas, &edit, |schema| {
+                    Verdict::cite_by_reference(schema, &prompted);
                 })
                 .map_err(|error| BlockError::Terminal {
                     reason: format!("the Verdict cannot cite by reference: {error}"),
@@ -463,9 +474,13 @@ impl AgentExecutor {
         if declared.is_empty() && !call.workspace.is_empty() {
             return Err(terminal("a workspace needs a filesystem or code tool"));
         }
-        let (slots, producer, verdict) = match role {
-            Role::Step(producer) => (&BTreeSet::new(), Some(producer), false),
-            Role::Check { slots, verdict } => (*slots, None, *verdict),
+        let (slots, producer, verdict, required) = match role {
+            Role::Step(producer) => (&BTreeSet::new(), Some(producer), false, false),
+            Role::Check {
+                slots,
+                verdict,
+                required,
+            } => (*slots, None, *verdict, *required),
         };
         // A named-Verdict check that searches or reads its workspace cites
         // the evidence its tools returned, by the reference issued with it;
@@ -519,6 +534,14 @@ impl AgentExecutor {
         }
         if let Some(session) = &session {
             agent = agent.before_model(session.halt_before_model());
+        }
+        if verdict {
+            agent = agent.review_output(citation_review(
+                self.evidence.clone(),
+                session.as_ref().and_then(ToolSession::references).cloned(),
+                Arc::new(slots.clone()),
+                required,
+            ));
         }
         let borrowed: Vec<(&str, &str)> = vars
             .iter()
@@ -622,6 +645,7 @@ impl CheckExecutor for AgentExecutor {
                 &Role::Check {
                     slots: &reachable,
                     verdict: agent.verdict_transform.is_none(),
+                    required: agent.citations_required,
                 },
             )
             .await?;
@@ -693,6 +717,8 @@ enum Role<'a> {
         slots: &'a BTreeSet<SlotName>,
         /// The Agent answers the Verdict itself.
         verdict: bool,
+        /// The check requires an accepted citation.
+        required: bool,
     },
 }
 
@@ -762,9 +788,179 @@ fn resolve_references(
             .locator
             .as_ref()
             .map_or(Value::Null, |locator| serde_json::json!(locator));
-        *citation = serde_json::json!({"slot": resolved.slot, "locator": locator});
+        let quote = citation.get("quote").cloned().unwrap_or(Value::Null);
+        *citation = serde_json::json!({"slot": resolved.slot, "locator": locator, "quote": quote});
     }
     Ok(())
+}
+
+/// The rejection reason of each of `citations`, in order, `None` for an
+/// accepted one: its slot must be one of `sources`, the original evidence
+/// the check reaches, and its locator and quote must name a location and
+/// text there. A [`PULL_REQUEST_SOURCE`] citation is located only by a JSON
+/// pointer into `pull_request`, the execution's retained extraction, and
+/// any other through `evidence` when a reader is installed. A whole-source
+/// citation without a quote is never located, and each citation is
+/// classified on its own.
+///
+/// # Errors
+/// Returns the reader's [`BlockError::Retryable`] or [`BlockError::Busy`]
+/// when cited evidence cannot be read now, never a rejection.
+pub(super) async fn citation_reasons(
+    evidence: Option<&dyn EvidenceReader>,
+    citations: &[Citation],
+    sources: &BTreeSet<SlotName>,
+    pull_request: Option<&Value>,
+) -> Result<Vec<Option<String>>, BlockError> {
+    let mut reasons = Vec::with_capacity(citations.len());
+    let mut pinned = Vec::new();
+    for (at, citation) in citations.iter().enumerate() {
+        let reason = if !sources.contains(&citation.slot) {
+            Some(format!(
+                "slot {} is not evidence this check reaches",
+                citation.slot
+            ))
+        } else if let Some(extraction) =
+            pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE)
+        {
+            let cited = match &citation.locator {
+                None => Ok(None),
+                Some(Locator::JsonPointer(pointer)) => extraction
+                    .pointer(pointer)
+                    .map(Some)
+                    .ok_or_else(|| format!("slot {PULL_REQUEST_SOURCE} has no location {pointer}")),
+                Some(_) => Err(format!(
+                    "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
+                )),
+            };
+            match (cited, citation.quote.as_deref()) {
+                (Err(reason), _) => Some(reason),
+                (Ok(_), None) => None,
+                // A quote is matched in the string its pointer names.
+                (Ok(cited), Some(quote)) => citation.quote_rejection(
+                    cited
+                        .and_then(Value::as_str)
+                        .filter(|_| !quote.is_empty())
+                        .map_or(0, |text| text.matches(quote).count()),
+                ),
+            }
+        } else {
+            pinned.push(at);
+            None
+        };
+        reasons.push(reason);
+    }
+    if let Some(reader) = evidence.filter(|_| !pinned.is_empty()) {
+        let asked: Vec<&Citation> = pinned.iter().map(|&at| &citations[at]).collect();
+        for (at, reason) in pinned.iter().zip(reader.validate(&asked).await?) {
+            reasons[*at] = reason;
+        }
+    }
+    Ok(reasons)
+}
+
+/// Opening of the one correction turn a check's refused citations get.
+const CITATION_CORRECTION: &str = "Some citations in your previous answer were not accepted. \
+    Reply again with the complete answer in the same format, changing only the citations listed \
+    below: correct each one or remove it. A quote must be copied exactly from the cited location \
+    and occur there once; when it repeats, quote more of the surrounding text.";
+
+/// The correction sent when a check requiring a citation answers without one.
+const CITATION_REQUIRED: &str = "This check requires at least one citation of your evidence. \
+    Reply again with the complete answer in the same format, citing the evidence that supports \
+    the judgment.";
+
+/// Most refused citations one correction lists; the rest are counted.
+const MAX_LISTED_CITATIONS: usize = 20;
+
+/// The reviewer of a check Agent's schema-valid Verdict: it refuses the
+/// answer while any citation fails [`citation_reasons`] against `sources`,
+/// or names a reference `references` did not issue, and sends every refused
+/// citation back in one correction, each by its index and reason. With
+/// `required` an answer citing nothing is sent back too. The correction
+/// never repeats a reference, a quote, or evidence text.
+///
+/// It accepts what it cannot judge now, an answer whose citations are not
+/// in the Verdict form, a [`PULL_REQUEST_SOURCE`] citation, and evidence
+/// that cannot be read: the engine classifies the final answer again and
+/// reports those.
+fn citation_review(
+    evidence: Option<Arc<dyn EvidenceReader>>,
+    references: Option<EvidenceReferences>,
+    sources: Arc<BTreeSet<SlotName>>,
+    required: bool,
+) -> ReviewOutputFn {
+    Arc::new(move |_, answer| {
+        let supplied = answer
+            .get("citations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (evidence, references, sources) =
+            (evidence.clone(), references.clone(), Arc::clone(&sources));
+        Box::pin(async move {
+            if supplied.is_empty() {
+                return required.then(|| CITATION_REQUIRED.to_owned());
+            }
+            let mut refused: Vec<(usize, String)> = Vec::new();
+            let mut cited = Vec::new();
+            for (at, value) in supplied.into_iter().enumerate() {
+                let reference = value.get("reference").and_then(Value::as_str);
+                let citation = match reference {
+                    Some(reference) => references
+                        .as_ref()
+                        .and_then(|references| references.resolve(reference))
+                        .map(|resolved| Citation {
+                            quote: value
+                                .get("quote")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            ..resolved
+                        }),
+                    None => Some(serde_json::from_value::<Citation>(value).ok()?),
+                };
+                match citation {
+                    // ponytail: pull-request citations are judged only after
+                    // the loop; pass the extraction here if they need repair.
+                    Some(citation) if citation.slot.as_str() == PULL_REQUEST_SOURCE => {}
+                    Some(citation) => cited.push((at, citation)),
+                    None => refused.push((
+                        at,
+                        "the reference was not returned by fs.read or fs.search in this run"
+                            .to_owned(),
+                    )),
+                }
+            }
+            let (indexes, citations): (Vec<usize>, Vec<Citation>) = cited.into_iter().unzip();
+            let reasons = citation_reasons(evidence.as_deref(), &citations, &sources, None)
+                .await
+                .ok()?;
+            refused.extend(
+                indexes
+                    .into_iter()
+                    .zip(reasons)
+                    .filter_map(|(at, reason)| Some((at, reason?))),
+            );
+            if refused.is_empty() {
+                return None;
+            }
+            refused.sort_by_key(|(at, _)| *at);
+            let mut lines = vec![CITATION_CORRECTION.to_owned()];
+            lines.extend(
+                refused
+                    .iter()
+                    .take(MAX_LISTED_CITATIONS)
+                    .map(|(at, reason)| format!("- citations[{at}]: {reason}")),
+            );
+            if refused.len() > MAX_LISTED_CITATIONS {
+                lines.push(format!(
+                    "- and {} more citations",
+                    refused.len() - MAX_LISTED_CITATIONS
+                ));
+            }
+            Some(lines.join("\n"))
+        })
+    })
 }
 
 /// The stable code of a server that cannot take the call now.

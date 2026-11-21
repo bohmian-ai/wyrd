@@ -479,3 +479,39 @@ fn limits_refuse_extraction() {
     let error = extract(&bomb, MediaFormat::Docx).expect_err("ratio limit");
     assert!(error.to_string().contains("limit"), "{error}");
 }
+
+/// A quote is counted exactly within the text its locator names, across
+/// a line range's joined lines, and across the whole source when there is
+/// no locator; text elsewhere, containers, and empty quotes count zero.
+///
+/// # Panics
+/// Panics when a count differs.
+#[test]
+fn quoted_counts_exact_occurrences_at_the_location() {
+    let json = units(
+        &ExtractOutput::Json {
+            value: json!({"text": "Rain fell. Rain fell. It stopped.", "note": "It stopped."}),
+        },
+        b"",
+    );
+    let text = Locator::JsonPointer("/text".to_owned());
+    assert_eq!(quoted(&json, Some(&text), "It stopped."), 1);
+    assert_eq!(quoted(&json, Some(&text), "Rain fell."), 2);
+    assert_eq!(quoted(&json, Some(&text), "it stopped."), 0, "exact case");
+    assert_eq!(quoted(&json, Some(&text), ""), 0);
+    assert_eq!(
+        quoted(&json, Some(&Locator::JsonPointer(String::new())), "It"),
+        0
+    );
+    assert_eq!(quoted(&json, None, "It stopped."), 2, "both leaves");
+    let file = lines("alpha\nbeta gamma\ndelta");
+    let range = |start, end| Locator::Lines { start, end };
+    assert_eq!(quoted(&file, Some(&range(1, 2)), "alpha\nbeta"), 1);
+    assert_eq!(quoted(&file, Some(&range(3, 3)), "beta"), 0);
+    assert_eq!(quoted(&file, None, "gamma"), 1);
+    assert_eq!(
+        quoted(&file, None, "alpha\nbeta"),
+        0,
+        "units are searched apart"
+    );
+}

@@ -524,6 +524,7 @@ async fn judged_answer_passes_the_agent_check() {
         [Citation {
             slot: "answer".parse().expect("slot name"),
             locator: Some(Locator::JsonPointer(String::new())),
+            quote: None,
         }]
     );
     let details = assistant.deployment.details(result.execution_id).await;

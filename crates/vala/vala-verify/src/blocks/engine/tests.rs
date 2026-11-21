@@ -16,8 +16,8 @@ use wyrd_spec::vala::trace::{InstrumentationScope, Resource, SpanKind, SpanRecor
 use wyrd_spec::verification::DriftWindow;
 use wyrd_spec::verification::PublicationName;
 use wyrd_spec::verification::execution::{
-    ApprovalStatus, ExecutedRequirement, Producer, ProducerInvocation, PublicationCollection,
-    Speculation, Verdict,
+    ApprovalStatus, ExecutedRequirement, Locator, Producer, ProducerInvocation,
+    PublicationCollection, Speculation, Verdict,
 };
 
 use super::*;
@@ -1986,8 +1986,8 @@ fn citing_agent(required: bool) -> Value {
 /// is accepted, and an unreachable or unlocated one is rejected with its
 /// reason without changing an optional check's judgment; a whole-source
 /// citation is accepted without locating anything. A check requiring
-/// citations keeps any judgment with one accepted and is inconclusive, any
-/// outcome, with none. A transient evidence failure is never a rejection,
+/// citations is inconclusive, any outcome, with none accepted or with one
+/// rejected, which stays listed. A transient evidence failure is never a rejection,
 /// even after a known-invalid citation: it stays inconclusive, or busy.
 ///
 /// # Panics
@@ -2062,7 +2062,7 @@ async fn citations_are_classified_without_losing_the_judgment() {
             ("mixed", RequirementOutcome::Passed),
             ("whole", RequirementOutcome::Failed),
             ("required-none", RequirementOutcome::Inconclusive),
-            ("required-mixed", RequirementOutcome::Failed),
+            ("required-mixed", RequirementOutcome::Inconclusive),
             ("required-empty", RequirementOutcome::Inconclusive),
             ("optional-agent", RequirementOutcome::Passed),
             ("transient", RequirementOutcome::Inconclusive),
@@ -2114,8 +2114,17 @@ async fn citations_are_classified_without_losing_the_judgment() {
         "{}",
         requirement(&outcome, "required-none").reason
     );
-    assert_eq!(cited("required-mixed"), json!([text]));
-    assert_eq!(requirement(&outcome, "required-mixed").reason, "scripted");
+    assert_eq!(
+        rejected("required-mixed"),
+        [(missing.clone(), "slot answer has no such location")]
+    );
+    assert!(
+        requirement(&outcome, "required-mixed")
+            .reason
+            .contains("one it supplied was rejected"),
+        "{}",
+        requirement(&outcome, "required-mixed").reason
+    );
     assert!(
         requirement(&outcome, "required-empty")
             .reason

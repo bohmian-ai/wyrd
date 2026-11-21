@@ -1,6 +1,8 @@
 //! Callback type aliases and context snapshots for agent runs.
 
 use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use skald_spec::{ProviderRequest, ProviderResponse};
@@ -64,6 +66,22 @@ pub type BeforeModelFn =
 /// Callback fired after one provider response is received.
 pub type AfterModelFn = Arc<
     dyn Fn(&AgentContext, &ProviderResponse) -> CallbackOutcome<ProviderResponse> + Send + Sync,
+>;
+
+/// Callback reviewing a final answer that already satisfies the Prompt's
+/// response schema, for rules a schema cannot state, such as whether cited
+/// evidence exists. `None` accepts the answer; `Some(correction)` keeps
+/// it in the conversation, sends `correction` as the next user turn, and
+/// asks again, spending the iteration budget exactly as a schema repair
+/// does. It is never asked about the last iteration's answer, which is
+/// returned as it stands, and it must not panic.
+pub type ReviewOutputFn = Arc<
+    dyn Fn(
+            &AgentContext,
+            &serde_json::Map<String, serde_json::Value>,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Callback fired before one tool invocation.

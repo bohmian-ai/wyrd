@@ -38,7 +38,7 @@ use tokio::io::AsyncWriteExt as _;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
 };
-use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, locates, units};
+use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, locates, quoted, units};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Workload};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::verifier::{Action, InputSlot};
@@ -814,10 +814,11 @@ impl EvidenceReader for TenantEvidence {
     }
 
     /// Classify each citation against its slot's pinned evidence: rejected
-    /// when the slot is not pinned, or when its locator names no location in
-    /// the slot's extraction. A whole-source citation of a pinned slot is
-    /// accepted without reading it; each precisely cited slot is read and
-    /// extracted once per call.
+    /// when the slot is not pinned, when its locator names no location in
+    /// the slot's extraction, or when its quote does not occur exactly once
+    /// in the text cited ([`quoted`]). A whole-source citation of a pinned
+    /// slot with no quote is accepted without reading it; each precisely
+    /// cited or quoted slot is read and extracted once per call.
     ///
     /// # Errors
     /// Returns [`BlockError::Retryable`] or [`BlockError::Busy`] when cited
@@ -837,23 +838,33 @@ impl EvidenceReader for TenantEvidence {
                 )));
                 continue;
             };
-            let Some(locator) = &citation.locator else {
+            if citation.locator.is_none() && citation.quote.is_none() {
                 reasons.push(None);
                 continue;
-            };
+            }
             if !located.contains_key(&citation.slot) {
                 let units = self.located(declaration).await?;
                 located.insert(&citation.slot, units);
             }
-            let found =
-                matches!(located.get(&citation.slot), Some(Some(units)) if locates(units, locator));
-            reasons.push((!found).then(|| {
-                format!(
+            let units = located
+                .get(&citation.slot)
+                .and_then(Option::as_deref)
+                .unwrap_or_default();
+            let locator = citation.locator.as_ref();
+            let absent = locator.filter(|locator| !locates(units, locator));
+            reasons.push(if let Some(absent) = absent {
+                Some(format!(
                     "slot {} has no location {}",
                     citation.slot,
-                    serde_json::to_string(locator).unwrap_or_default()
-                )
-            }));
+                    serde_json::to_string(absent).unwrap_or_default()
+                ))
+            } else {
+                let found = citation
+                    .quote
+                    .as_deref()
+                    .map_or(0, |quote| quoted(units, locator, quote));
+                citation.quote_rejection(found)
+            });
         }
         Ok(reasons)
     }

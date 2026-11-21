@@ -1790,13 +1790,23 @@ silently discard a rejected reference or downgrade its invalid locator to a
 whole-source reference. A reference establishes source/location existence, not
 semantic support for a judgment.
 
+A citation may carry a `quote`, the highlight: text copied exactly from the
+cited location, or from the whole source when it has no locator. The server
+accepts it only when it is non-empty, at most 1,000 characters, and occurs
+exactly once in that text, with no trimming, case folding or normalization; a
+line range is its lines joined by a newline, and a container pointer or a
+region has no text to quote. An absent, over-long, missing or repeated quote
+rejects the citation like an invalid location. The accepted quote is recorded
+on the citation under the evidence capture and access rules, so a reader can
+show the highlight in the source; no offsets are stored.
+
 Direct-Verdict Agent checks declare `citations_required: bool`, default false.
 With false, an otherwise valid authored judgment is preserved with any accepted
-and rejected references, including when none is accepted. With true, at least
-one accepted citation is required for every judgment: zero accepted references
-is an explicit check validation error on the existing inconclusive error path;
-one or more preserves the judgment, with any additional rejected references
-still exposed. True does not mean all supplied references are valid. Code
+and rejected references, including when none is accepted. With true, every
+judgment needs at least one citation and every supplied citation accepted: zero
+accepted references, or any rejected one, is an explicit check validation error
+on the existing inconclusive error path, with the rejected references still
+exposed. A required-citation judgment never stands beside a rejected one. Code
 checks use the optional-citation policy without an additional requiredness
 setting. Native verdict transforms retain their empty-citation behavior;
 true with such a transform is refused at declaration.
@@ -1804,8 +1814,13 @@ true with such a transform is refused at declaration.
 Malformed output and invalid declared data retain existing error behavior.
 Temporary inability to validate evidence retains existing retryable, busy or
 infrastructure handling; it is not a rejected reference. Existing per-invocation
-slot narrowing and structured-output correction remain, with no citation-specific
-prompt injection or retry. Whole-source and optional located references share
+slot narrowing and structured-output correction remain. A direct-Verdict Agent
+check's schema-valid answer whose citations would be rejected, or which cites
+nothing when citations are required, is sent back inside the Agent's existing
+iteration budget, exactly as a schema repair is: one correction turn lists every
+refused citation by its index and reason and never repeats a reference, a quote
+or evidence text. The last iteration's answer is never sent back; when the
+budget ends, the latest schema-valid answer is classified as above. Whole-source and optional located references share
 the canonical Verdict contract. Historical precise citations remain readable;
 missing rejection metadata does not imply historical revalidation. An authored
 requirement may demand particular evidence. Requirement aggregation, source
@@ -1815,13 +1830,17 @@ image-region geometry checks, or add Agent input capabilities.
 
 A direct named-Verdict Agent check with a workspace and declared fs.search or
 fs.read uses an invocation-specific reference-selection response schema instead:
-model-facing citation items are `{reference: string}` for references returned
-by its evidence-view tool calls. Resolve these IDs to canonical Citation values
+model-facing citation items are `{reference: string, quote: string | null}` for
+references returned by its evidence-view tool calls, or the canonical slot,
+locator and quote form naming an original source bound into the check's own
+prompt, which no tool issues a reference for. A workspace file is cited only by
+reference. Resolve these IDs to canonical Citation values, keeping the quote,
 while the attempt's ToolSession is alive, before existing engine validation,
-citations_required and aggregation. Unknown, foreign or expired IDs are invalid
-model output on the existing check-error path even when citations are optional;
-they are not structurally valid canonical references to classify as rejected.
-Preserve custom data and the stored Card; do not add correction turns or retries.
+citations_required and aggregation. An unknown, foreign or expired ID is sent
+back in the citation correction turn; one still unknown when the budget ends
+is invalid model output on the existing check-error path even when citations
+are optional, not a structurally valid canonical reference to classify as
+rejected. Preserve custom data and the stored Card.
 Reference state is bounded, attempt-local and expires at teardown. Existing
 interrupted/retry behavior gets fresh state, with no independently resumable
 registry. Recorded results contain canonical original-source citations, never

@@ -505,6 +505,162 @@ async fn step_agent_records_declared_tool_calls() {
     assert_eq!(record.returned_bytes, returned.len() as u64);
 }
 
+/// A toolset whose `fs.read` returns an image beside its text, and which
+/// binds `shared` external tools under one provider-facing name.
+struct MediaToolset {
+    /// External tools bound under the same name.
+    shared: usize,
+}
+
+/// [`FixedRead`] returning a chart image with its text for a model's call.
+struct ChartRead;
+
+#[async_trait]
+impl AgentTool for ChartRead {
+    /// The built-in wire name.
+    fn name(&self) -> &'static str {
+        "fs.read"
+    }
+
+    /// Fixed description.
+    fn description(&self) -> &'static str {
+        "Read a chart."
+    }
+
+    /// Any object.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// The text alone.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({"text": "revenue is 42"}))
+    }
+
+    /// The text with the chart image.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke_content(
+        &self,
+        _call_id: &str,
+        _args: Value,
+    ) -> Result<skald_tool::ToolOutput, ToolError> {
+        Ok(skald_tool::ToolOutput {
+            value: json!({"text": "revenue is 42"}),
+            media: vec![chart()],
+        })
+    }
+}
+
+/// The image [`ChartRead`] returns.
+fn chart() -> skald_spec::MediaRef {
+    skald_spec::MediaRef {
+        kind: skald_spec::MediaKind::Image,
+        source: skald_spec::MediaSource::Base64 {
+            mime_type: "image/png".to_owned(),
+            data: "iVBORw0KGgo=".to_owned(),
+        },
+    }
+}
+
+#[async_trait]
+impl AgentToolset for MediaToolset {
+    /// Open a session holding [`ChartRead`] and the shared-name external
+    /// tools.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool or the fixed UID
+    /// is invalid.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ChartRead))
+            .expect("one tool registers");
+        let card: wyrd_spec::reference::CardRef = serde_json::from_value(json!({
+            "kind": "Mcp", "name": "mlflow", "version": "1.0.0",
+            "uid": "01900000-0000-7000-8000-000000000001",
+        }))
+        .expect("a fixed Card reference");
+        let external = (0..self.shared)
+            .map(|at| vala_verify::blocks::ExternalBinding {
+                tool: wyrd_spec::card::agent::ExternalTool {
+                    mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
+                    tool: format!("search.{at}"),
+                },
+                card: card.clone(),
+                inner: Arc::new(FixedRead),
+            })
+            .collect();
+        Ok(ToolSession::new(registry, limits(), Box::new(())).with_external(external))
+    }
+}
+
+/// A bound tool's image is delivered with its value: the record's bytes
+/// and digest cover both. Two tools bound under one provider-facing name
+/// are refused before any model call.
+///
+/// # Panics
+/// Panics when the image is dropped or the shared name is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_tools_deliver_media_and_refuse_a_shared_name() {
+    let executor = executor(vec![read_call(), openai_text_response("revenue is 42")])
+        .with_toolset(Arc::new(MediaToolset { shared: 1 }));
+    let calls = ToolCallsOwner::default();
+    step_recording(
+        &executor,
+        &agent(text_prompt(), &["fs.read"]),
+        input("document", json!("report")),
+        &calls,
+    )
+    .await
+    .expect("the step runs");
+    let returned = format!(
+        "{}{}",
+        json!({"text": "revenue is 42"}),
+        serde_json::to_string(&[chart()]).expect("media encodes")
+    );
+    let records = calls.settled();
+    assert_eq!(
+        records[0].output_sha256,
+        Some(Sha256Hex::digest(returned.as_bytes())),
+        "the image is delivered and counted with the value"
+    );
+    assert_eq!(records[0].returned_bytes, returned.len() as u64);
+
+    let shared = self::executor(Vec::new()).with_toolset(Arc::new(MediaToolset { shared: 2 }));
+    let error = step(
+        &shared,
+        &agent(text_prompt(), &["fs.read"]),
+        input("document", json!("x")),
+    )
+    .await
+    .expect_err("two tools share one name");
+    assert!(
+        matches!(&error, BlockError::Terminal { reason } if reason.contains("both named")),
+        "{error}"
+    );
+}
+
 /// An undeclared built-in name is refused before any model call.
 ///
 /// # Panics

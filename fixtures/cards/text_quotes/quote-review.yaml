@@ -1,0 +1,21 @@
+# Reads a text file, sent as a File or as a registered Artifact's file, and
+# has a judge cite and quote it by its `notes` slot.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: quote-review
+  version: 1.0.0
+spec:
+  description: The notes support the claim, with quoted lines.
+  inputs:
+    notes: {type: media, formats: [text], max_bytes: 65536}
+  steps:
+    - id: read
+      action: {kind: extract, from: inputs.notes}
+  requirements:
+    - id: notes-quoted
+      statement: The notes support the claim
+      check:
+        kind: agent
+        agent: ./quote-judge.yaml
+        inputs: {claim: requirement.statement, notes: steps.read.output}

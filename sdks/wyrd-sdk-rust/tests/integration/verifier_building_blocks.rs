@@ -14,7 +14,8 @@
 //! answer texts also fail the reader's provider, schema, and deadline and the
 //! code step and check; scoped and delegated principals exercise every tool
 //! grant. `handbook-desk`'s judges mount an uploaded, extracted Artifact
-//! and cite the line `fs.read` returned.
+//! and cite the line `fs.read` returned. `quote-desk`'s judge quotes a text
+//! file sent as a File and as a registered Artifact's file.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -3035,6 +3036,104 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
         assert!(
             !body.to_string().contains("rota"),
             "unselected files stay out"
+        );
+    }
+    deployment.shutdown().await;
+}
+
+/// The `quote-judge`'s Verdict: the notes' one unique sentence quoted from
+/// the whole file and across its first two lines, and the line the notes
+/// repeat quoted from the whole file.
+const QUOTES: &str = r#"{"outcome":"passed","reason":"the notes say so","citations":[{"slot":"notes","locator":null,"quote":"Unique sentence."},{"slot":"notes","locator":{"lines":{"start":1,"end":2}},"quote":"Unique sentence.\nRepeated line."},{"slot":"notes","locator":null,"quote":"Repeated line."}]}"#;
+
+/// A judge quotes an ordinary text file, sent once as an uploaded File and
+/// once as the same file of a registered Artifact: the stored result keeps
+/// the quote of the sentence the file holds once, from the whole file and
+/// from a line range, and records the quote of its repeated line as rejected
+/// for occurring more than once, beside the exact file it pinned.
+///
+/// # Panics
+/// Panics when a declaration or verification fails, or a stored citation or
+/// pinned file differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn text_file_quotes_are_stored_with_the_verdict() {
+    use wyrd_ai::verify::ArtifactRef;
+
+    let upstream = MockServer::start().await;
+    answer(&upstream, "QUOTE JUDGE", QUOTES, 1).await;
+    let deployment = Deployment::start_with(
+        WyrdTestServer::builder()
+            .with_verification_runtime_for_test()
+            .with_gateway_provider_root_for_test(
+                upstream.uri().parse().expect("upstream URL parses"),
+            ),
+    )
+    .await;
+    configure_gateway(&deployment.admin()).await;
+    let cards = deployment.cards().await;
+    let notes = declare(&cards, "cards/text_quotes/quote-notes.yaml")
+        .await
+        .root;
+    let desk = declare(&cards, "cards/text_quotes/quote-desk.yaml").await;
+    let bundle = pull(&cards, &desk.root).await;
+    let state = WyrdState::from_path_with(
+        bundle.path().join("bundle"),
+        deployment.service_client(&desk.root).await,
+    )
+    .expect("bundle loads offline");
+
+    let quoted = |locator: Option<Locator>, quote: &str| Citation {
+        slot: "notes".parse().expect("slot name"),
+        locator,
+        quote: Some(quote.to_owned()),
+    };
+    let file = fixture("cards/text_quotes/notes.txt");
+    let bytes = std::fs::read(&file).expect("the notes read");
+    let uploaded = json!({
+        "kind": "file",
+        "sha256": wyrd_spec::auth::Sha256Hex::digest(&bytes).to_string(),
+        "size_bytes": bytes.len(),
+        "format": "text",
+        "filename": "notes.txt",
+    });
+    let registered = json!({ "kind": "artifact", "artifact": notes, "path": "notes.txt" });
+    for (input, pinned) in [
+        (Input::from(File::path(file)), uploaded),
+        (
+            Input::from(ArtifactRef::new(notes, Some("notes.txt".to_owned()))),
+            registered,
+        ),
+    ] {
+        let result = state
+            .run()
+            .observe()
+            .verify("quote-review", input)
+            .await
+            .expect("the judge runs");
+        let judged = requirement(&result, "notes-quoted");
+        assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
+        assert_eq!(
+            judged.citations,
+            [
+                quoted(None, "Unique sentence."),
+                quoted(
+                    Some(Locator::Lines { start: 1, end: 2 }),
+                    "Unique sentence.\nRepeated line."
+                ),
+            ],
+            "the quotes the file holds once are stored: {judged:#?}"
+        );
+        let [repeated] = &judged.rejected_citations[..] else {
+            panic!("one rejected citation: {judged:#?}");
+        };
+        assert_eq!(repeated.citation, quoted(None, "Repeated line."));
+        assert!(repeated.reason.contains("more than once"), "{repeated:?}");
+        let details = deployment.details(result.execution_id).await;
+        assert_eq!(
+            serde_json::to_value(&details.outcome.evidence).expect("evidence encodes"),
+            json!({ "notes": pinned }),
+            "the quoted file is the one pinned"
         );
     }
     deployment.shutdown().await;

@@ -1,0 +1,16 @@
+# A tool-less judge that quotes the notes rendered into its prompt.
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: quote-judge
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  run_config: {max_iterations: 2}
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: "QUOTE JUDGE. Claim: {{claim}}. Notes: {{notes}}"
+    response_format: verdict

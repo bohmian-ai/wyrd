@@ -2538,10 +2538,11 @@ mod tests {
                     "type": "object",
                     "properties": {
                         "slot": {"$ref": "#/$defs/SlotName"},
-                        "locator": {"anyOf": [{"$ref": "#/$defs/Locator"}, {"type": "null"}]}
+                        "locator": {"anyOf": [{"$ref": "#/$defs/Locator"}, {"type": "null"}]},
+                        "quote": {"type": ["string", "null"]}
                     },
                     "additionalProperties": false,
-                    "required": ["slot", "locator"]
+                    "required": ["slot", "locator", "quote"]
                 },
                 "SlotName": {"type": "string"},
                 "Locator": {"anyOf": [
@@ -2569,7 +2570,7 @@ mod tests {
         assert_eq!(structure(&schema), target, "{schema:#}");
         portable(&schema);
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
-        let verdict = |outcome: Value, locator: Value| json!({"outcome": outcome, "reason": "r", "citations": [{"slot": "order", "locator": locator}]});
+        let verdict = |outcome: Value, locator: Value| json!({"outcome": outcome, "reason": "r", "citations": [{"slot": "order", "locator": locator, "quote": null}]});
         for locator in [
             Value::Null,
             json!({"page": 1}),
@@ -2591,6 +2592,8 @@ mod tests {
             json!({"outcome": "passed", "reason": "r"}),
             json!({"outcome": "passed", "reason": "r", "citations": [], "extra": 1}),
             json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order"}]}),
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order", "locator": null}]}),
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order", "locator": null, "quote": 7}]}),
         ] {
             assert!(!validator.is_valid(&value), "{value}");
         }

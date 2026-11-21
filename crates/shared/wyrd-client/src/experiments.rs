@@ -69,6 +69,18 @@ impl Debug for Experiments {
     }
 }
 
+impl WyrdClient {
+    /// Experiment tracking as this client's principal. Nothing is sent: the
+    /// first tracking request completes any credential exchange the client
+    /// still requires.
+    #[must_use]
+    pub fn experiments(&self) -> Experiments {
+        Experiments {
+            client: Arc::new(self.clone()),
+        }
+    }
+}
+
 impl Experiments {
     /// Connect the handle through the ambient client, as
     /// [`WyrdClient::from_global`] resolves it.
@@ -157,8 +169,8 @@ impl Experiments {
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a status that is not
-    /// terminal and `WYRD_EXPERIMENT_409_RUN_CLOSED` when the Run ended with
-    /// another status.
+    /// terminal and `WYRD_EXPERIMENT_409_STATUS_CONFLICT` when the Run ended
+    /// with another status.
     pub async fn end(
         &self,
         run_id: &RunId,
@@ -181,11 +193,12 @@ impl Experiments {
         Ok(self.recording(&resumed.summary, resumed.contexts))
     }
 
-    /// Read one Run in full.
+    /// Read one Run in full. A started Run becomes readable shortly after
+    /// its start is accepted.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
-    /// unreadable Run.
+    /// unreadable Run, or one whose start is not yet readable.
     pub async fn get_run(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
         self.get(&run_path(run_id, "")).await
     }
@@ -430,6 +443,10 @@ pub struct ExperimentRun {
     run_id: RunId,
     /// Exact Experiment the Run belongs to.
     experiment_ref: CardRef,
+    /// Name the Run was started with.
+    run_name: Option<String>,
+    /// Status the server reported when this handle was opened.
+    status: RunStatus,
     /// Client the final end is sent through.
     client: Arc<WyrdClient>,
     /// Queue shared with the delivery task.
@@ -484,6 +501,8 @@ impl ExperimentRun {
         Self {
             run_id: summary.run_id.clone(),
             experiment_ref: summary.experiment_ref.clone(),
+            run_name: summary.run_name.clone(),
+            status: summary.status,
             client,
             writer,
             delivery: Some(delivery),
@@ -502,6 +521,19 @@ impl ExperimentRun {
         &self.experiment_ref
     }
 
+    /// Name the Run was started with, `None` when it has none.
+    #[must_use]
+    pub fn run_name(&self) -> Option<&str> {
+        self.run_name.as_deref()
+    }
+
+    /// Status of the Run when this handle was opened. A handle records only
+    /// a running Run, and [`Self::end`] consumes it.
+    #[must_use]
+    pub const fn status(&self) -> RunStatus {
+        self.status
+    }
+
     /// Queue one metric sample, stamping the current time when it carries
     /// no observation timestamp.
     ///
@@ -511,25 +543,35 @@ impl ExperimentRun {
     /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
     /// stopped an earlier delivery.
     pub fn log_metric(&self, metric: Metric) -> Result<(), WyrdError> {
-        self.log_metrics([metric])
+        metric.validate()?;
+        self.queue_metrics(vec![metric])
     }
 
-    /// Queue metric samples in order; all are queued or none.
+    /// Queue metric samples in order; all are queued or none. The caller
+    /// keeps its batch: it is copied once every sample has passed validation.
     ///
     /// # Errors
     /// As [`Self::log_metric`].
-    pub fn log_metrics(&self, metrics: impl IntoIterator<Item = Metric>) -> Result<(), WyrdError> {
+    pub fn log_metrics(&self, metrics: &[Metric]) -> Result<(), WyrdError> {
+        metrics.iter().try_for_each(Metric::validate)?;
+        self.queue_metrics(metrics.to_vec())
+    }
+
+    /// Queue the validated samples `metrics`, stamping the current time on
+    /// each that carries no observation timestamp.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a Model or Data
+    /// context the Run has not associated, and the queue's own refusals.
+    fn queue_metrics(&self, metrics: Vec<Metric>) -> Result<(), WyrdError> {
         let now = Utc::now();
-        let metrics = metrics
+        let metrics: Vec<Metric> = metrics
             .into_iter()
-            .map(|metric| {
-                metric.validate()?;
-                Ok(match metric.timestamp() {
-                    Some(_) => metric,
-                    None => metric.with_timestamp(now),
-                })
+            .map(|metric| match metric.timestamp() {
+                Some(_) => metric,
+                None => metric.with_timestamp(now),
             })
-            .collect::<Result<Vec<_>, WyrdError>>()?;
+            .collect();
         self.writer.enqueue(metrics.len(), |queue| {
             for metric in &metrics {
                 for (field, card) in [
@@ -553,23 +595,21 @@ impl ExperimentRun {
     /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
     /// stopped an earlier delivery.
     pub fn log_parameter(&self, parameter: Parameter) -> Result<(), WyrdError> {
-        self.log_parameters([parameter])
+        parameter.validate()?;
+        self.writer.enqueue(1, |queue| {
+            queue.parameters.push(parameter);
+            Ok(())
+        })
     }
 
-    /// Queue parameters; all are queued or none.
+    /// Queue parameters; all are queued or none. The caller keeps its batch.
     ///
     /// # Errors
     /// As [`Self::log_parameter`].
-    pub fn log_parameters(
-        &self,
-        parameters: impl IntoIterator<Item = Parameter>,
-    ) -> Result<(), WyrdError> {
-        let parameters = parameters
-            .into_iter()
-            .map(|parameter| parameter.validate().map(|()| parameter))
-            .collect::<Result<Vec<_>, WyrdError>>()?;
+    pub fn log_parameters(&self, parameters: &[Parameter]) -> Result<(), WyrdError> {
+        parameters.iter().try_for_each(Parameter::validate)?;
         self.writer.enqueue(parameters.len(), |queue| {
-            queue.parameters.extend(parameters);
+            queue.parameters.extend_from_slice(parameters);
             Ok(())
         })
     }
@@ -1035,7 +1075,7 @@ mod tests {
         ] {
             // A whole call is refused, valid samples included.
             let refused = run
-                .log_metrics([loss(9), scored(stranger)])
+                .log_metrics(&[loss(9), scored(stranger)])
                 .expect_err("the context is refused when logged");
             assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
             assert!(refused.to_string().contains(said), "{refused}");
@@ -1154,10 +1194,10 @@ mod tests {
             .await;
         let run = recording(&server, NEVER, 3);
 
-        run.log_metrics([loss(1), loss(2)])
+        run.log_metrics(&[loss(1), loss(2)])
             .expect("two records fit");
         let refused = run
-            .log_metrics([loss(3), loss(4)])
+            .log_metrics(&[loss(3), loss(4)])
             .expect_err("two more records exceed the bound");
         assert_eq!(refused.code(), "WYRD_CLIENT_429_QUEUE_FULL");
         run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))

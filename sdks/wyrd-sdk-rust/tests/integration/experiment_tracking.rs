@@ -21,13 +21,8 @@ use crate::support::Deployment;
 const VISIBLE: Duration = Duration::from_secs(60);
 
 /// The administrator's tracking handle.
-///
-/// # Panics
-/// Panics when the handle cannot connect.
-async fn tracking(deployment: &Deployment) -> Experiments {
-    Experiments::connect_with(&deployment.admin())
-        .await
-        .expect("handle connects")
+fn tracking(deployment: &Deployment) -> Experiments {
+    deployment.admin().experiments()
 }
 
 /// Start one trial of the Experiment named `experiment`.
@@ -157,7 +152,7 @@ async fn read_until(
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn trial_records_and_reads_back() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
 
     let run = trial(&experiments, "churn_prediction", "depth-8").await;
     let run_id = run.run_id().clone();
@@ -224,7 +219,7 @@ async fn trial_records_and_reads_back() {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn trials_are_independent_and_parents_are_explicit() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let cards = Cards::connect_with(&deployment.admin())
         .await
         .expect("handle connects");
@@ -402,7 +397,7 @@ async fn history_until(
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn running_trial_is_readable_before_it_ends() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let run = trial(&experiments, "churn_prediction", "sparse").await;
     let run_id = run.run_id().clone();
     let observed = |second: u32| {
@@ -427,7 +422,7 @@ async fn running_trial_is_readable_before_it_ends() {
 
     // A later step, an earlier step logged late, and two more samples of the
     // largest step, the second of them observed before the first.
-    run.log_metrics([
+    run.log_metrics(&[
         sample(0.5, 3, 5),
         sample(0.7, 2, 6),
         sample(0.4, 3, 9),
@@ -512,7 +507,7 @@ fn sample(name: &str, value: f64, step: i64) -> Metric {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn stopped_trial_resumes_and_ends_once() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let weights = deployment
         .cards()
         .await
@@ -532,6 +527,8 @@ async fn stopped_trial_resumes_and_ends_once() {
         .expect("the start is valid");
     let run = experiments.start_run(start).await.expect("the Run starts");
     let run_id = run.run_id().clone();
+    assert_eq!(run.run_name(), Some("interrupted"));
+    assert_eq!(run.status(), RunStatus::Running);
     run.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
         .expect("the parameter queues");
     run.log_card(CardAssociation {
@@ -556,6 +553,8 @@ async fn stopped_trial_resumes_and_ends_once() {
         .await
         .expect("the Run resumes");
     assert_eq!(resumed.run_id(), &run_id);
+    assert_eq!(resumed.run_name(), Some("interrupted"));
+    assert_eq!(resumed.status(), RunStatus::Running);
     let kept = read_until(&experiments, &run_id, |record| {
         record.summary.parameters.contains_key("max_depth") && !record.cards.is_empty()
     })
@@ -670,7 +669,7 @@ async fn stopped_trial_resumes_and_ends_once() {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn refused_records_leave_history_unchanged() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
     let model = model(&cards, "churn-model").await;
     let data = data(&cards, "churn-holdout").await;
@@ -704,12 +703,13 @@ async fn refused_records_leave_history_unchanged() {
         .set_label("wyrd.io/owner", "me")
         .expect_err("a reserved label is refused");
     assert_eq!(reserved.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
-    run.log_parameters([
+    // The caller keeps the batch it logged.
+    let fixed = [
         Parameter::new("largest", i64::MAX).expect("valid"),
         Parameter::new("smallest", i64::MIN).expect("valid"),
         Parameter::new("rate", 0.25_f64).expect("valid"),
-    ])
-    .expect("the parameters queue");
+    ];
+    run.log_parameters(&fixed).expect("the parameters queue");
     for (card, context) in [(&model, "candidate"), (&data, "evaluation")] {
         run.log_card(CardAssociation {
             card: exact(card),
@@ -725,7 +725,7 @@ async fn refused_records_leave_history_unchanged() {
             .and_then(|metric| metric.with_data(exact(&data)))
             .expect("valid")
     };
-    run.log_metrics([scored(0.7, 1), scored(0.7, 1), sample("auc", 0.1, i64::MAX)])
+    run.log_metrics(&[scored(0.7, 1), scored(0.7, 1), sample("auc", 0.1, i64::MAX)])
         .expect("the samples queue");
     let recorded = history_until(&experiments, &run_id, "auc", 3).await;
     assert_eq!(
@@ -858,7 +858,7 @@ async fn refused_records_leave_history_unchanged() {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn runs_are_found_by_what_they_recorded() {
     let (_github, deployment, repository) = with_repository().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
     let model = model(&cards, "ranker").await;
     let data = data(&cards, "ranking-holdout").await;
@@ -935,7 +935,7 @@ async fn runs_are_found_by_what_they_recorded() {
         path: None,
     })
     .expect("the association queues");
-    deep.log_metrics([sample("auc", 0.9, 1), sample("loss", 0.1, 1)])
+    deep.log_metrics(&[sample("auc", 0.9, 1), sample("loss", 0.1, 1)])
         .expect("the metrics queue");
     deep.end(RunStatus::Finished).await.expect("the Run ends");
 
@@ -1170,7 +1170,7 @@ async fn runs_are_found_by_what_they_recorded() {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn trials_are_compared_by_every_context_and_exact_identity() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
     let ranker = model(&cards, "ranker").await;
     let reranker = model(&cards, "reranker").await;
@@ -1222,7 +1222,7 @@ async fn trials_are_compared_by_every_context_and_exact_identity() {
         wide.log_parameter(Parameter::new(*name, value.clone()).expect("valid"))
             .expect("the parameter queues");
     }
-    wide.log_metrics([
+    wide.log_metrics(&[
         scored(0.7, 1, &ranker),
         scored(0.6, 2, &ranker),
         scored(0.95, 1, &reranker),
@@ -1610,7 +1610,7 @@ async fn found_until(experiments: &Experiments, query: &RunQuery, count: usize) 
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
 
     // The oldest trial is the only one with this depth and has the best
     // complete score. It keeps training while a thousand others come and go.
@@ -1768,7 +1768,7 @@ async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn a_named_search_continues_the_version_it_began_with() {
     let deployment = Deployment::start().await;
-    let experiments = tracking(&deployment).await;
+    let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
     let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
     let scored = async |run_name: &str| {

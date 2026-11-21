@@ -5430,11 +5430,11 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `experiments.get_metric_history` | `cards:read` | `{run_id, name, model?, data?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples in recording order |
 | `experiments.list_artifacts` | `cards:read` | `{run_id, path?, history?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page a Run's named outputs |
 | `experiments.start` | `cards:write` | StartRunRequest → RunSummary | Start one Run; a missing named Experiment is declared |
-| `experiments.resume` | `cards:write` | `{run_id}` → RunSummary | Check that an unfinished Run can be continued |
+| `experiments.resume` | `cards:write` | `{run_id}` → ResumedRun | Check that an unfinished Run can be continued; `contexts` lists the Model and Data Cards it has associated |
 | `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, and Card associations |
 | `experiments.end` | `cards:write` | `{run_id}` plus EndRunRequest → RunSummary | End a Run as `finished`, `failed`, or `killed` |
 
-Each write carries an `idempotency_key`. Repeating a request with its key changes nothing; the same key with other content is refused. A read reports `recording: pending` until every accepted record is readable.
+Each write carries an `idempotency_key`. Repeating a request with its key changes nothing; the same key with other content is refused. An accepted write is durable before it is readable: a read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
 
 ## Bifrost
 
@@ -5525,10 +5525,10 @@ A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem wit
 | --- | --- |
 | `WYRD_QUERY_400_INVALID_SYNTAX` | Malformed `cards.list` filter |
 | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | The Run does not exist or the caller cannot read it |
-| `WYRD_EXPERIMENT_409_RUN_CLOSED` | A write or resume named a Run that already ended |
+| `WYRD_EXPERIMENT_409_RUN_CLOSED` | A record or resume named a Run that already ended |
 | `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter was recorded again with another value |
 | `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` | An `idempotency_key` was reused with other content |
-| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | A Run was ended again with another status |
+| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | A Run was ended again with another status; ending again with the status it has succeeds |
 | `WYRD_EXPERIMENT_422_INVALID_INPUT` | A tracking request, page size, or cursor is invalid |
 | `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE` | The query result is too large to return |
 
@@ -5545,7 +5545,7 @@ Page: /wyrd/reference/experiment-commands/
 | Command | Permission | Prints | Purpose |
 | --- | --- | --- | --- |
 | `wyrd experiment start --file <PATH>` | `cards:write` | RunSummary | Start one Run from a StartRunRequest; a missing named Experiment is declared |
-| `wyrd experiment resume <RUN_ID>` | `cards:write` | RunSummary | Check that an unfinished Run can be continued |
+| `wyrd experiment resume <RUN_ID>` | `cards:write` | ResumedRun | Check that an unfinished Run can be continued; the answer lists the Model and Data Cards it has associated |
 | `wyrd experiment record <RUN_ID> --file <PATH>` | `cards:write` | `{run_id}` | Record one batch of parameters, metrics, and Card associations from a RecordRunRequest |
 | `wyrd experiment end <RUN_ID> --file <PATH>` | `cards:write` | RunSummary | End a Run as `finished`, `failed`, or `killed` from an EndRunRequest |
 | `wyrd experiment get <RUN_ID>` | `cards:read` | RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, and whether its recording is `pending` or `complete` |
@@ -5570,16 +5570,18 @@ The request and answer shapes are the ones the [MCP tracking tools](/wyrd/refere
 
 Each write document carries an `idempotency_key`. Repeating a command with the same document changes nothing; the same key with other content is refused.
 
+An accepted write is durable before it is readable. A read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
+
 ## Errors
 
 | Condition | Result |
 | --- | --- |
 | The request document is unreadable or is not the command's request shape | The command fails before any request is sent |
 | The Run does not exist or the caller cannot read it | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` |
-| `record`, `end`, or `resume` names a Run that already ended | `WYRD_EXPERIMENT_409_RUN_CLOSED` |
+| `record` or `resume` names a Run that already ended | `WYRD_EXPERIMENT_409_RUN_CLOSED` |
 | A parameter is recorded again with another value | `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` |
 | An `idempotency_key` is reused with other content | `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` |
-| A Run is ended again with another status | `WYRD_EXPERIMENT_409_STATUS_CONFLICT` |
+| A Run is ended again with another status; ending again with the status it has succeeds | `WYRD_EXPERIMENT_409_STATUS_CONFLICT` |
 | A request, page size, or cursor is invalid | `WYRD_EXPERIMENT_422_INVALID_INPUT` |
 | The credential lacks the command's permission | `WYRD_PERMISSION_403_DENIED_RBAC` |
 

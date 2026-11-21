@@ -47,6 +47,7 @@ pub fn experiments_router() -> OpenApiRouter<AppState> {
         (status = 200, description = "The started Run", body = RunSummary),
         (status = 404, description = "The Experiment, source Repository, or parent Run does not exist (WYRD_REGISTRY_404_CARD_NOT_FOUND, WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
         (status = 409, description = "The parent Run ended, or the idempotency key was used with other content (WYRD_EXPERIMENT_409_RUN_CLOSED, WYRD_EXPERIMENT_409_REQUEST_CONFLICT)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -75,6 +76,7 @@ async fn start_run_http(
     request_body = RunQuery,
     responses(
         (status = 200, description = "One page of matching Runs", body = Page<RunSummary>),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -162,6 +164,7 @@ async fn resume_run_http(
         (status = 200, description = "The batch is recorded", body = RecordRunResponse),
         (status = 404, description = "The Run or an associated Card does not exist (WYRD_EXPERIMENT_404_RUN_NOT_FOUND, WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
         (status = 409, description = "The Run ended, a fixed parameter was given another value, or the idempotency key was used with other content (WYRD_EXPERIMENT_409_RUN_CLOSED, WYRD_EXPERIMENT_409_PARAMETER_CONFLICT, WYRD_EXPERIMENT_409_REQUEST_CONFLICT)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -199,6 +202,7 @@ async fn record_run_http(
         (status = 200, description = "The ended Run", body = RunSummary),
         (status = 404, description = "The tenant has no such Run (WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
         (status = 409, description = "The Run already ended with another status (WYRD_EXPERIMENT_409_STATUS_CONFLICT)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -238,6 +242,7 @@ async fn end_run_http(
     responses(
         (status = 200, description = "One page of observations in recording order", body = Page<MetricPoint>),
         (status = 404, description = "The tenant has no such Run (WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
@@ -273,6 +278,7 @@ async fn metric_history_http(
     responses(
         (status = 200, description = "One page of named outputs", body = Page<RunArtifact>),
         (status = 404, description = "The tenant has no such Run (WYRD_EXPERIMENT_404_RUN_NOT_FOUND)", body = WyrdProblem),
+        (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not perform this operation (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),

@@ -126,8 +126,9 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
             "Read one Run: its exact Experiment, status, labels, parameters, the latest point \
              of each metric series, producing source and associated Cards. recording is \
              complete only once a finished Run's whole history is readable; pending means \
-             values may still arrive, so poll again. Reading never starts or resumes a Run. \
-             Requires cards:read.",
+             values may still arrive, so poll again. A Run becomes readable shortly after its \
+             start is accepted; until then the read answers 404 run not found, so retry. \
+             Reading never starts or resumes a Run. Requires cards:read.",
             true,
         ),
         tool::<RunQuery, Page<RunSummary>>(
@@ -211,9 +212,10 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
         tool::<ForRun<EndRunRequest>, RunSummary>(
             END,
             "End a Run",
-            "End a running Run as finished, failed or killed. Repeating the end with the same \
-             status returns the ended Run; another status, or any later record or resume, is \
-             refused (409 run closed). Requires cards:write.",
+            "End a running Run as finished, failed or killed. Ending again with the status the \
+             Run has returns the ended Run; another status is refused (409 status conflict), \
+             and any later record or resume is refused (409 run closed). Requires \
+             cards:write.",
             false,
         ),
     ]

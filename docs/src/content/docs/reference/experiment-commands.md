@@ -38,15 +38,17 @@ The request and answer shapes are the ones the [MCP tracking tools](/reference/m
 
 Each write document carries an `idempotency_key`. Repeating a command with the same document changes nothing; the same key with other content is refused.
 
+An accepted write is durable before it is readable. A read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
+
 ## Errors
 
 | Condition | Result |
 | --- | --- |
 | The request document is unreadable or is not the command's request shape | The command fails before any request is sent |
 | The Run does not exist or the caller cannot read it | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` |
-| `record`, `end`, or `resume` names a Run that already ended | `WYRD_EXPERIMENT_409_RUN_CLOSED` |
+| `record` or `resume` names a Run that already ended | `WYRD_EXPERIMENT_409_RUN_CLOSED` |
 | A parameter is recorded again with another value | `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` |
 | An `idempotency_key` is reused with other content | `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` |
-| A Run is ended again with another status | `WYRD_EXPERIMENT_409_STATUS_CONFLICT` |
+| A Run is ended again with another status; ending again with the status it has succeeds | `WYRD_EXPERIMENT_409_STATUS_CONFLICT` |
 | A request, page size, or cursor is invalid | `WYRD_EXPERIMENT_422_INVALID_INPUT` |
 | The credential lacks the command's permission | `WYRD_PERMISSION_403_DENIED_RBAC` |

@@ -2415,6 +2415,95 @@ fn documented_description(document: &Value, path: &str, method: &str, status: u1
         .to_owned()
 }
 
+/// Every tracking operation that decodes a body or a query refuses input
+/// outside its closed shape with `400 WYRD_SPEC_400_VALIDATION`, and lists
+/// that code under its `400`.
+///
+/// # Panics
+/// Panics when the server cannot start, the credential cannot be exchanged,
+/// or a refusal disagrees with the published contract.
+#[tokio::test]
+async fn tracking_operations_document_their_closed_shape_refusal() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let editor = server
+        .bootstrap_service("openapi-tracking", &["editor"])
+        .await
+        .expect("service bootstraps");
+    let token = server
+        .exchange_api_key(editor.api_key().expect("machine has key"))
+        .await
+        .expect("api key exchanges");
+
+    let run = "/v1/experiments/runs/01a1fc00-0000-7000-8000-000000000001";
+    let cases = [
+        (
+            "post",
+            "/v1/experiments/runs".to_owned(),
+            "/v1/experiments/runs",
+        ),
+        (
+            "post",
+            "/v1/experiments/runs/search".to_owned(),
+            "/v1/experiments/runs/search",
+        ),
+        (
+            "post",
+            format!("{run}/records"),
+            "/v1/experiments/runs/{run_id}/records",
+        ),
+        (
+            "post",
+            format!("{run}/end"),
+            "/v1/experiments/runs/{run_id}/end",
+        ),
+        (
+            "get",
+            format!("{run}/metrics/auc?flush=true"),
+            "/v1/experiments/runs/{run_id}/metrics/{name}",
+        ),
+        (
+            "get",
+            format!("{run}/artifacts?flush=true"),
+            "/v1/experiments/runs/{run_id}/artifacts",
+        ),
+    ];
+    for (method, uri, path) in cases {
+        let body = if method == "post" {
+            Body::from(json!({"flush": true}).to_string())
+        } else {
+            Body::empty()
+        };
+        let response = server
+            .oneshot_authenticated(
+                &token,
+                Request::builder()
+                    .method(method.to_uppercase().as_str())
+                    .uri(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let problem = problem_json(response).await;
+        assert_eq!(
+            problem["code"], "WYRD_SPEC_400_VALIDATION",
+            "{method} {uri}: {problem}"
+        );
+        assert!(
+            documented_description(&document, path, method, 400)
+                .contains("WYRD_SPEC_400_VALIDATION"),
+            "{method} {path} lists WYRD_SPEC_400_VALIDATION on its 400"
+        );
+    }
+
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// A storage lookup that finds nothing must answer with the stable code its own
 /// operation documents, not with an undocumented shape.
 #[tokio::test]

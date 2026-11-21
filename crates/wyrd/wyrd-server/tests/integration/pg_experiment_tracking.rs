@@ -359,7 +359,7 @@ async fn a_partially_rejected_recording_does_not_end_the_run() {
     .await;
     let run = trial(&experiments, "oversized").await;
     let run_id = run.run_id().clone();
-    run.log_parameters([
+    run.log_parameters(&[
         Parameter::new("max_depth", 8_i64).expect("valid"),
         Parameter::new("rate", 0.25_f64).expect("valid"),
         Parameter::new("vocabulary", "x".repeat(2 * SMALL_REQUEST_BYTES)).expect("valid"),

@@ -237,6 +237,7 @@ mod tests {
         let _ = super::cards::Cards::connect_with;
         let _ = super::Experiments::connect;
         let _ = super::Experiments::connect_with;
+        let _ = super::WyrdClient::experiments;
         let _ = super::experiments::StartRun::exact;
         let _ = super::auth::Principals::connect;
         let _ = super::auth::Principals::connect_with;

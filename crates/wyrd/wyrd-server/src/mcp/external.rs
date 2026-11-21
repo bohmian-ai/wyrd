@@ -28,7 +28,6 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{
     AuthClient, AuthorizationManager, ClientCredentialsConfig, OAuthHttpClient,
     OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
-    OAuthState,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
@@ -415,50 +414,63 @@ impl ExternalMcp {
     /// identity for the authorization server it names. The token is requested
     /// for exactly this MCP resource and the Card's scopes.
     ///
+    /// Discovery runs once. The identity is selected for the token endpoint
+    /// that discovery named and exchanged against that same metadata, so the
+    /// server cannot name a different authorization server between selection
+    /// and delivery.
+    ///
     /// # Errors
     /// Returns `WYRD_SPEC_502_UPSTREAM_FAILURE` when discovery fails or the
     /// authorization server issues no token, and the errors of
-    /// [`Self::client_identity`].
+    /// [`Self::client_identity`]. The error names the step that failed and
+    /// never repeats what the remote servers answered: an authorization
+    /// server's refusal may echo the client secret it was sent.
     async fn authorization(
         &self,
         tenant: DataTenantId,
         url: &Url,
         spec: &McpSpec,
     ) -> Result<Option<AuthorizationManager>, WyrdError> {
-        let failed =
-            |error: &dyn std::fmt::Display| upstream("external MCP authorization failed", error);
+        let failed = |step: &'static str| upstream("external MCP authorization failed", &step);
+        let discovery = |_| failed("authorization server discovery did not complete");
         let http: Arc<dyn OAuthHttpClient> = Arc::new(ScreenedAuthorization {
             destinations: Arc::clone(&self.destinations),
         });
-        let manager = AuthorizationManager::new_with_oauth_http_client(url.as_str(), http)
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(url.as_str(), http)
             .await
-            .map_err(|error| failed(&error))?;
-        let resolution = manager
-            .resolve_metadata()
-            .await
-            .map_err(|error| failed(&error))?;
+            .map_err(discovery)?;
+        let resolution = manager.resolve_metadata().await.map_err(discovery)?;
         if !resolution.source.is_discovered() {
             return Ok(None);
         }
+        let unusable = || failed("the authorization server names an unusable token endpoint");
         let token_endpoint =
-            Url::parse(&resolution.metadata.token_endpoint).map_err(|error| failed(&error))?;
-        let issuer = HttpsOrigin::of_url(&token_endpoint).map_err(|error| failed(&error))?;
+            Url::parse(&resolution.metadata.token_endpoint).map_err(|_| unusable())?;
+        let issuer = HttpsOrigin::of_url(&token_endpoint).map_err(|_| unusable())?;
         let Some((client_id, client_secret)) = self.client_identity(tenant, &issuer).await? else {
             return Ok(None);
         };
-        // ponytail: the SDK rediscovers the metadata inside the grant; pass
-        // the resolved metadata through if the extra round trips matter.
-        let mut state = OAuthState::Unauthorized(manager);
-        state
-            .authenticate_client_credentials(ClientCredentialsConfig::ClientSecret {
-                client_id,
-                client_secret,
-                scopes: spec.scopes.clone(),
-                resource: Some(url.as_str().to_owned()),
-            })
+        let grant = ClientCredentialsConfig::ClientSecret {
+            client_id,
+            client_secret,
+            scopes: spec.scopes.clone(),
+            resource: Some(url.as_str().to_owned()),
+        };
+        // The SDK's one-call grant discovers the metadata again; its steps
+        // are run here on the metadata the identity was selected for.
+        let refused = |_| failed("the authorization server did not issue a token");
+        manager.set_metadata(resolution.metadata);
+        manager
+            .validate_client_credentials_metadata(&grant)
+            .map_err(refused)?;
+        manager
+            .configure_client_credentials(&grant)
+            .map_err(refused)?;
+        manager
+            .exchange_client_credentials(&grant)
             .await
-            .map_err(|error| failed(&error))?;
-        Ok(state.into_authorization_manager())
+            .map_err(refused)?;
+        Ok(Some(manager))
     }
 
     /// Read `tenant`'s client identity for the authorization server at
@@ -574,6 +586,9 @@ mod tests {
     use super::*;
 
     /// A production deployment's policy with the operator's `allowlist`.
+    ///
+    /// # Panics
+    /// Panics when an `allowlist` entry is not a bare HTTPS origin.
     fn production(allowlist: &[&str]) -> Destinations {
         Destinations {
             http: ScreenedHttp::new(AddressPolicy::BlockInternal),
@@ -585,6 +600,9 @@ mod tests {
     }
 
     /// Whether `destinations` lets a connection be built toward `url`.
+    ///
+    /// # Panics
+    /// Panics when `url` is not a valid URL.
     async fn allowed(destinations: &Destinations, url: &str) -> bool {
         let url = Url::parse(url).expect("test URL parses");
         destinations.client_for(&url).await.is_ok()
@@ -621,6 +639,10 @@ mod tests {
 
     /// A loopback endpoint answering every request with `status` and, when
     /// given, a `Location`; returns its URL and how often it was asked.
+    ///
+    /// # Panics
+    /// Panics when no loopback port can be bound or the bound listener
+    /// reports no address.
     async fn endpoint(
         status: axum::http::StatusCode,
         location: Option<String>,

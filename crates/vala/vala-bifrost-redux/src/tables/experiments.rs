@@ -31,8 +31,13 @@ pub const RECORD_ORDINAL: &str = "record_ordinal";
 /// highest `run_sequence` is the Run as recorded. `status` is `running`,
 /// `finished`, `failed`, or `killed`; `started_at` and `ended_at` are
 /// server instants. `closed_sequence` is set on the terminal revision and
-/// names the last operation the Run accepted: a reader holds the complete
-/// history only once every table shows that sequence. `labels` is the
+/// names the last operation the Run accepted. The terminal revision also
+/// carries what that history holds: `expected_parameter_count` distinct
+/// parameter names, `expected_metric_rows` metric observation rows, and
+/// `expected_association_rows` association rows, each null while the Run
+/// runs and nonnegative, zero included, once it ended. A reader holds the
+/// complete history only when the rows visible through `closed_sequence`
+/// match all three. `labels` is the
 /// current label map; the `source_*` columns record where the producing code
 /// came from and are never fetched. `hardware_enabled` and
 /// `hardware_limitations` record the producer's sampler state.
@@ -75,6 +80,9 @@ impl DomainTable for RunsTable {
             ts_us_utc("started_at", false),
             ts_us_utc("ended_at", true),
             int64("closed_sequence", true),
+            int64("expected_parameter_count", true),
+            int64("expected_metric_rows", true),
+            int64("expected_association_rows", true),
             utf8("description", true),
             variant_field("labels", false),
             utf8("source_repository_uid", true),
@@ -312,6 +320,9 @@ mod tests {
             "started_at: Timestamp",
             "ended_at: Timestamp?",
             "closed_sequence: Int64?",
+            "expected_parameter_count: Int64?",
+            "expected_metric_rows: Int64?",
+            "expected_association_rows: Int64?",
             "description: Utf8?",
             "labels: Variant",
             "source_repository_uid: Utf8?",

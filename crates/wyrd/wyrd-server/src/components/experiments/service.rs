@@ -1115,7 +1115,9 @@ impl<'a> Tracking<'a> {
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` when Bifrost shows no
-    /// revision of the Run, the permission denial, and read errors.
+    /// revision of the Run, `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when
+    /// it shows none because the query ran without one of its sources, the
+    /// permission denial, and read errors.
     async fn read(
         &self,
         run_id: &RunId,
@@ -1128,11 +1130,13 @@ impl<'a> Tracking<'a> {
         )?;
         let run = run_uuid(run_id)?;
         let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
-        let recorded = reader
-            .recorded(&[run])
-            .await?
-            .pop()
-            .ok_or_else(|| WyrdError::experiment_run_not_found(run_id.as_str()))?;
+        let recorded = reader.recorded(&[run]).await?.pop().ok_or_else(|| {
+            if reader.degraded() {
+                BifrostError::QueryVisibilityUnavailable.into()
+            } else {
+                WyrdError::experiment_run_not_found(run_id.as_str())
+            }
+        })?;
         Ok((reader, recorded))
     }
 

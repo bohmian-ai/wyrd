@@ -614,8 +614,8 @@ impl HistoryReader {
     }
 
     /// Whether a query of this reader ran without one of its sources, so
-    /// what it read cannot show a recording complete.
-    fn degraded(&self) -> bool {
+    /// what it read cannot show a recording complete or a Run absent.
+    pub(super) fn degraded(&self) -> bool {
         self.degraded.load(Ordering::Relaxed)
     }
 

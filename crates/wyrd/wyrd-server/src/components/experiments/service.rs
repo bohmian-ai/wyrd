@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
@@ -305,6 +306,55 @@ struct SearchPosition {
     query: String,
     /// Last Run of the previous page.
     after: Uuid,
+}
+
+/// What a search orders one Run by.
+#[derive(Debug, Clone, Copy)]
+struct SortKey {
+    /// The Run, which breaks every tie.
+    run_id: Uuid,
+    /// When the Run started.
+    started_at: DateTime<Utc>,
+    /// When the Run ended; absent while it runs.
+    ended_at: Option<DateTime<Utc>>,
+    /// Latest value of the metric series the sort names; absent when the
+    /// Run never recorded it or the sort names no metric.
+    metric: Option<f64>,
+}
+
+impl SortKey {
+    /// Order this Run against `other` under `sort`.
+    ///
+    /// A Run missing the sorted value comes after every Run that has it,
+    /// whatever the direction, so "best" never selects a Run without the
+    /// metric; a value with no order, such as NaN, ties. Ties fall to the
+    /// Run id, so the order is total and a page boundary is stable.
+    fn order(&self, other: &Self, sort: &RunSort) -> Ordering {
+        fn directed<T: PartialOrd>(
+            direction: SortDirection,
+            left: Option<T>,
+            right: Option<T>,
+        ) -> Ordering {
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    let order = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+                    match direction {
+                        SortDirection::Asc => order,
+                        SortDirection::Desc => order.reverse(),
+                    }
+                }
+                (left, right) => right.is_some().cmp(&left.is_some()),
+            }
+        }
+        match sort {
+            RunSort::StartedAt { direction } => {
+                directed(*direction, Some(self.started_at), Some(other.started_at))
+            }
+            RunSort::EndedAt { direction } => directed(*direction, self.ended_at, other.ended_at),
+            RunSort::Metric { direction, .. } => directed(*direction, self.metric, other.metric),
+        }
+        .then_with(|| self.run_id.cmp(&other.run_id))
+    }
 }
 
 /// Experiment tracking for one caller.
@@ -1266,45 +1316,23 @@ impl<'a> Tracking<'a> {
             }
         }
 
-        // Missing values come last whatever the direction; the Run id
-        // breaks ties.
-        let directed = |direction: SortDirection, order: Ordering| match direction {
-            SortDirection::Asc => order,
-            SortDirection::Desc => order.reverse(),
-        };
-        let missing_last = |left: Option<Ordering>| left.unwrap_or(Ordering::Equal);
         // Unless the query orders otherwise, the latest finished Run is first.
         let sort = query.sort.clone().unwrap_or(RunSort::EndedAt {
             direction: SortDirection::Desc,
         });
-        matches.sort_by(|(left, left_history), (right, right_history)| {
-            let order = match &sort {
-                RunSort::StartedAt { direction } => {
-                    directed(*direction, left.row.started_at.cmp(&right.row.started_at))
-                }
-                RunSort::EndedAt { direction } => match (left.row.ended_at, right.row.ended_at) {
-                    (Some(left), Some(right)) => directed(*direction, left.cmp(&right)),
-                    (left, right) => right.is_some().cmp(&left.is_some()),
-                },
+        let key = |run: &Run, history: &RunHistory| SortKey {
+            run_id: run.row.run_id,
+            started_at: run.row.started_at,
+            ended_at: run.row.ended_at,
+            metric: match &sort {
                 RunSort::Metric {
-                    name,
-                    model,
-                    data,
-                    direction,
-                } => {
-                    let context = [optional(model), optional(data)];
-                    match (
-                        latest(left_history, name, context),
-                        latest(right_history, name, context),
-                    ) {
-                        (Some(left), Some(right)) => {
-                            directed(*direction, missing_last(left.partial_cmp(&right)))
-                        }
-                        (left, right) => right.is_some().cmp(&left.is_some()),
-                    }
-                }
-            };
-            order.then_with(|| left.row.run_id.cmp(&right.row.run_id))
+                    name, model, data, ..
+                } => latest(history, name, [optional(model), optional(data)]),
+                _ => None,
+            },
+        };
+        matches.sort_by(|(left, left_history), (right, right_history)| {
+            key(left, left_history).order(&key(right, right_history), &sort)
         });
 
         let start = match after {
@@ -1489,5 +1517,116 @@ impl<'a> Tracking<'a> {
             next_cursor,
             recording: run.recording(&history),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeZone as _, Utc};
+    use uuid::Uuid;
+    use wyrd_spec::experiment::{RunSort, SortDirection};
+
+    use super::{SearchPosition, SortKey, cursor, position};
+
+    /// A Run numbered `run` that started at second `run`, ended at second
+    /// `ended` and last recorded `metric`.
+    fn key(run: u8, ended: Option<i64>, metric: Option<f64>) -> SortKey {
+        let at = |second: i64| -> DateTime<Utc> {
+            Utc.timestamp_opt(second, 0)
+                .single()
+                .expect("a valid instant")
+        };
+        SortKey {
+            run_id: Uuid::from_u128(u128::from(run)),
+            started_at: at(i64::from(run)),
+            ended_at: ended.map(at),
+            metric,
+        }
+    }
+
+    /// The Run numbers of `keys` in the order `sort` gives them.
+    fn sorted(mut keys: Vec<SortKey>, sort: &RunSort) -> Vec<u128> {
+        keys.sort_by(|left, right| left.order(right, sort));
+        keys.iter().map(|key| key.run_id.as_u128()).collect()
+    }
+
+    /// The metric sort a "best Run" search uses.
+    fn by_metric(direction: SortDirection) -> RunSort {
+        RunSort::Metric {
+            name: "auc".to_owned(),
+            model: None,
+            data: None,
+            direction,
+        }
+    }
+
+    /// Latest finished first puts the newest ended Run first and every
+    /// unfinished Run after the finished ones, in either direction.
+    ///
+    /// # Panics
+    /// Panics when an unfinished Run sorts before a finished one.
+    #[test]
+    fn unfinished_runs_sort_after_finished_ones() {
+        let runs = vec![
+            key(1, Some(10), None),
+            key(2, None, None),
+            key(3, Some(20), None),
+        ];
+        let latest = RunSort::EndedAt {
+            direction: SortDirection::Desc,
+        };
+        let oldest = RunSort::EndedAt {
+            direction: SortDirection::Asc,
+        };
+        assert_eq!(sorted(runs.clone(), &latest), [3, 1, 2]);
+        assert_eq!(sorted(runs, &oldest), [1, 3, 2]);
+    }
+
+    /// Best is the direction the caller names: a Run that never recorded
+    /// the metric is last both ways, and equal or unordered values fall to
+    /// the Run id so a page boundary is stable.
+    ///
+    /// # Panics
+    /// Panics when a missing value sorts first or a tie is not broken by id.
+    #[test]
+    fn best_follows_the_direction_and_missing_metrics_are_last() {
+        let runs = vec![
+            key(1, None, Some(0.7)),
+            key(2, None, None),
+            key(3, None, Some(0.9)),
+            key(4, None, Some(0.7)),
+            key(5, None, Some(f64::NAN)),
+        ];
+        assert_eq!(
+            sorted(runs.clone(), &by_metric(SortDirection::Desc))[..2],
+            [3, 1]
+        );
+        assert_eq!(
+            sorted(runs.clone(), &by_metric(SortDirection::Asc))[..2],
+            [1, 4]
+        );
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            assert_eq!(sorted(runs.clone(), &by_metric(direction)).last(), Some(&2));
+        }
+    }
+
+    /// A cursor names its query and its last Run, and anything else is
+    /// refused as invalid input instead of restarting the listing.
+    ///
+    /// # Panics
+    /// Panics when a cursor does not round-trip or a forged one is accepted.
+    #[test]
+    fn a_cursor_round_trips_and_a_forged_one_is_refused() {
+        let after = Uuid::from_u128(7);
+        let token = cursor(&SearchPosition {
+            query: "digest".to_owned(),
+            after,
+        })
+        .expect("a position encodes");
+        let read: SearchPosition = position(&token).expect("its own cursor decodes");
+        assert_eq!((read.query.as_str(), read.after), ("digest", after));
+
+        let refused = position::<SearchPosition>("not-a-cursor").expect_err("a forged cursor");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
     }
 }

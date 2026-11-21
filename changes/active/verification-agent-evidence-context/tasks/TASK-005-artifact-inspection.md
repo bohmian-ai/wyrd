@@ -1,0 +1,107 @@
+---
+id: TASK-005
+kind: implementation
+status: proposed
+spec: SPEC-verification-agent-evidence-context
+spec_revision: 6
+requirements: [REQ-007, REQ-013, REQ-014, REQ-015, REQ-016]
+depends_on: [TASK-002, TASK-003]
+---
+
+# Discover, download and open bounded Artifact content
+
+A review Agent finds a prior result independently of a PR, lists its files,
+downloads a selected original into /work and consumes actual bounded plot pixels
+or table cells. The same readers serve mounted, delayed-CI and external content.
+
+## Flow and owners
+
+Use [Artifact tool design](../design/agent-evidence-tools.md) and
+[inspection requirements](../spec.md#inspect-published-material).
+TASK-003 provides real Run search/outputs; TASK-002 supplies catalog bindings,
+registered external calls and typed model-visible results. Existing Card inventory,
+manifest/download/storage planning, HostedTools, Workspace, fs.extract readers and
+hosted evidence/custody owners supply the acquisition and invocation boundary.
+Extend those owners; do not duplicate an artifact inventory, extraction engine,
+workspace allocator or capture system. Existing fs.read is text-only and fs.extract
+is structure extraction; neither currently establishes visual image delivery.
+
+Expose entity-owned artifacts.list_files/download/open through shared handlers and
+all shipped SDK/MCP/HTTP/CLI projections, contracts/errors/docs. Workspace operations
+remain invocation-bound; standalone clients use their admitted context rather than
+claiming another execution's /work. Use one bounded reader path for exact Artifact,
+workspace and opaque admitted external-file sources. External tools must actually
+supply content access, not merely metadata URLs. No arbitrary URL fetch, OCR,
+notebook execution, pickle or Agent browser execution.
+
+Outputs are verified local originals and bounded typed content with pinned source,
+digest, location, selection, continuation and limitations. TASK-006 uses compatible
+reader/preview APIs; TASK-007 uses retained references for rereads; TASK-008 tests
+these actual discover → download → workspace-open outputs. Full-original transfer
+and bounded inspection are distinct operations and budgets.
+
+## Acceptance scenarios, in implementation order
+
+Append actual assertion locations, exact commands, RED/GREEN and limitations.
+
+1. **Open a mounted image and table** (REQ-013, REQ-015–016). Starting from ordinary
+   exact Artifact publication and an existing admitted mount, the hosted Agent lists
+   its inventory then opens a selected image/table portion. Actual pixels and ordered
+   cells must reach the TASK-002 provider request with original locators/digest;
+   listing alone transfers no originals. Tier 1 real storage/hosted/provider journey
+   plus reader Tier 2 tests. Current missing open/media behavior should fail first;
+   a descriptor/path-only fixture cannot pass.
+2. **Discover and consume a downloaded original** (REQ-007, REQ-014–016).
+   Produce two Runs using TASK-003 and existing Artifact declaration, then invoke a
+   reviewer without prebound outputs. It searches finished/recording-complete,
+   resolves exact outputs, lists files, downloads one original and opens the returned
+   /work path. Verify transferred digest, pixel/cell content and original Run/Card/
+   file citations; preserve producing provenance independently of review PR.
+   Another Run finishing cannot retarget continuation; an explicit new search can
+   select it. No-match/ambiguous provenance cannot become candidate-code validation.
+   Tier 1 registered verification flow using real query/download/workspace readers.
+3. **Consume the required CI publication** (REQ-015–016; existing deferred-input
+   authority). Start a registered review with a declared delayed input and existing
+   independent work. Publish matching CI artifacts through the existing public
+   deferred-publication path; the waiting consumer resumes and opens that exact
+   content using the same reader. Wrong tenant/commit/input cannot satisfy it;
+   timeout/conflict remain explicit. Tier 1 queued verification journey, not a
+   direct reader call with a hand-built matching source.
+4. **Read bounded large and mixed formats** (REQ-014–016). Publish large tables,
+   images and multipage PDF/TIFF plus supported text/document/GIF selections. List
+   under default 50/max 200; open rows/columns/sheet or page/frame/crop/text range,
+   follow continuation and verify stable selection/citations/actual bytes and cells.
+   Observe bounded IO/memory, not just response length; no eager collection render.
+   Full download can fail while bounded open succeeds. Invalid/stale source-query
+   continuation, unsupported readers/vision and oversized structured results are
+   explicit; never truncate JSON or pretend metadata is inspection. HTML yields
+   text/structure to Agents. Tier 2 parser/render/resource tests plus real Tier 1
+   tool/media readback for supported forms.
+5. **Enforce transfer, custody and source authority** (REQ-014–016; security
+   authority). Test traversal, overwrite, budget exhaustion, cancellation and
+   corrupted/partial transfer through actual storage faults. Failed staging leaves
+   no usable partial file; modification invalidates original-source mapping.
+   A readable Experiment/catalog cannot grant access to denied Card bytes or foreign
+   workspace/tenant handles. Capture retains consumed originals under policy;
+   missing retention is explicit. Tier 2 transfer/resource faults and Tier 1 two-
+   principal/tool journeys with no unauthorized byte delivery.
+6. **Consume a registered external experiment** (REQ-013, REQ-015–016 and spec
+   external-MCP acceptance). Through TASK-001/002's actual registered controlled MCP,
+   search an external Run, list files and consume image/table content through this
+   shared path. Preserve external server/tool/Run/file identity and consumed digest,
+   without automatic native Run/Card import. Standard protected/unprotected servers
+   work; denied credentials, absent artifact access and disallowed destinations
+   fail explicitly. Preserve upstream schemas/cursors; no MLflow-specific adapter.
+   Tier 1 external fixture → registered tool → reader → model request.
+
+## Verification owners and runners
+
+Extend hosted tools/workspace/custody journeys, shared extractor/provider tests,
+Card storage journeys and the existing MCP capability binary. Existing runners:
+`mise run test:wyrd`, `mise run test:skald`,
+`mise run test:bifrost:journey:server`, `mise run test:bifrost:journey:mcp`,
+`mise run test:rust-sdk:journey`, `mise run py:test:integration`,
+`mise run ts:test:integration`, `mise run test:cli:journey` as surfaces ship.
+Record exact new selectors before RED. Run Rust format/lints/check:deps/
+check:tenant-isolation/codegen:check and changed SDK export/type checks. No new
+large-file search index or separate evidence.open namespace.

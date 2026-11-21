@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Evaluation report: churn-classifier</title>
+<style>
+  body { margin: 0; padding: 24px 28px; font: 14px/1.5 system-ui, sans-serif; color: #1c2126; background: #fbfaf7; }
+  h1 { margin: 0 0 2px; font-size: 20px; }
+  h2 { margin: 24px 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: #5a646e; }
+  .sub { margin: 0; color: #5a646e; font-size: 12px; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+  .tile { border: 1px solid #d5d2c8; padding: 8px 14px; min-width: 110px; }
+  .tile b { display: block; font: 600 20px ui-monospace, monospace; }
+  .tile span { font-size: 12px; color: #5a646e; }
+  table { border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid #d5d2c8; padding: 5px 14px 5px 0; text-align: left; }
+  td.n, th.n { text-align: right; font-family: ui-monospace, monospace; }
+  svg text { font: 11px ui-monospace, monospace; fill: #5a646e; }
+  figure { margin: 0; }
+  figcaption { font-size: 12px; color: #5a646e; }
+</style>
+</head>
+<body>
+  <h1>Evaluation report: churn-classifier</h1>
+  <p class="sub">depth-8 / seed-42 · evaluated on retention-holdout@2.1.0 · commit 8f3a9d2</p>
+
+  <div class="tiles">
+    <div class="tile"><b>0.951</b><span>val_auc</span></div>
+    <div class="tile"><b>0.884</b><span>val_pr_auc</span></div>
+    <div class="tile"><b>0.181</b><span>val_loss</span></div>
+    <div class="tile"><b>12,480</b><span>holdout rows</span></div>
+  </div>
+
+  <h2>ROC curve</h2>
+  <figure>
+    <svg viewBox="0 0 360 250" width="360" height="250" role="img" aria-label="ROC curve: true positive rate against false positive rate, area 0.951">
+      <g stroke="#d5d2c8">
+        <line x1="40" y1="210" x2="340" y2="210"/><line x1="40" y1="10" x2="40" y2="210"/>
+        <line x1="40" y1="110" x2="340" y2="110" stroke-dasharray="3 3"/><line x1="190" y1="10" x2="190" y2="210" stroke-dasharray="3 3"/>
+      </g>
+      <line x1="40" y1="210" x2="340" y2="10" stroke="#9aa3ab" stroke-dasharray="4 4"/>
+      <polyline fill="none" stroke="#2b6cb0" stroke-width="1.8" points="40,210 46,150 55,104 70,70 91,48 121,34 160,25 220,18 280,13 340,10"/>
+      <text x="36" y="214" text-anchor="end">0</text><text x="36" y="114" text-anchor="end">0.5</text><text x="36" y="14" text-anchor="end">1</text>
+      <text x="190" y="226" text-anchor="middle">0.5</text><text x="340" y="226" text-anchor="end">1</text>
+      <text x="190" y="244" text-anchor="middle">False positive rate</text>
+    </svg>
+    <figcaption>Solid: classifier (area 0.951). Dashed: chance.</figcaption>
+  </figure>
+
+  <h2>By cohort</h2>
+  <table>
+    <thead><tr><th>Cohort</th><th class="n">Rows</th><th class="n">val_auc</th><th class="n">Churn rate</th></tr></thead>
+    <tbody>
+      <tr><td>new</td><td class="n">4,102</td><td class="n">0.938</td><td class="n">21.4%</td></tr>
+      <tr><td>returning</td><td class="n">5,236</td><td class="n">0.954</td><td class="n">12.9%</td></tr>
+      <tr><td>loyal</td><td class="n">3,142</td><td class="n">0.961</td><td class="n">6.2%</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>

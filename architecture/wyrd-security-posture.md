@@ -781,13 +781,26 @@ Before fetching any user- or tenant-supplied URL, the server must:
 3. Reject the request if any resolved address violates the deployment network
    policy. Cloud-metadata and link-local ranges are always rejected;
    loopback, private, carrier-grade NAT, and unique-local ranges are rejected
-   in production profiles.
+   in production profiles, except an external MCP connection may use a private
+   origin explicitly allowlisted by the operator. That exception is identical
+   for startup and runtime registrations; runtime Card authors cannot widen it.
+   Metadata/link-local denial and screened, pinned connection requirements remain.
 4. Connect to the screened address without re-resolution while preserving the
    intended TLS server name and certificate verification.
 5. Re-run the full procedure for each permitted redirect. Redirects cannot
    change to a disallowed scheme, credential authority, or network class.
 6. Apply connection, read, body-size, decompression, and total-operation
    bounds, then release all resources on cancellation.
+
+External MCP uses the official SDK's standard HTTP authorization, including
+protected-resource/authorization-server discovery and applicable client registration,
+identification, acquisition and refresh. Tokens/client secrets stay in existing
+secure tenant-bound credential storage; Card specs, model arguments and diagnostics
+never contain them. Enforce standard resource/audience rules and never forward a
+Wyrd caller credential. Production MCP endpoints require HTTPS. Automatic MCP
+transport redirects are disabled; standard authorization redirects remain supported
+and undergo the same destination validation. Unauthenticated servers also work;
+no Wyrd-specific API-key-header or credential-binding protocol substitutes for MCP.
 
 A string allowlist without resolved-address validation and connection pinning
 is not an SSRF control.

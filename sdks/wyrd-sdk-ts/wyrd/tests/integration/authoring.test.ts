@@ -126,14 +126,14 @@ function changed(slot: "recipient" | "destination", change: Release): Release {
   return { ...release, [slot]: { ...(release[slot] as Release), ...change } };
 }
 
-/** The policy judge's first turn: read its mounted policy. */
-const READ_POLICY = [toolCall("call-policy", "fs.read", { path: "/inputs/policy.json" })];
+/** The policy judge's first turn: read its mounted policy's evidence view. */
+const READ_POLICY = [toolCall("call-policy", "fs.read", { path: "/inputs/policy.json", view: "evidence" })];
 
 /** The policy judge's Verdict once `body` carries its `fs.read` result; no Verdict when the read has no `external-audit` line. */
 function sharingVerdict(body: string): string {
   const messages = (JSON.parse(body) as { messages: { role: string; content: string | null }[] }).messages;
   const release = JSON.stringify(messages.filter(({ role }) => role === "user").map(({ content }) => content));
-  let output: { sources?: string[]; units?: { text: string; locator: unknown }[] };
+  let output: { units?: { text: string; reference: string }[] };
   try {
     output = JSON.parse(messages.find(({ role }) => role === "tool")?.content ?? "") as typeof output;
   } catch {
@@ -143,10 +143,7 @@ function sharingVerdict(body: string): string {
   if (line === undefined) {
     return "the policy did not read";
   }
-  const citations = [
-    { slot: "report", locator: { json_pointer: "/text" } },
-    { slot: output.sources?.[0], locator: line.locator },
-  ];
+  const citations = [{ reference: line.reference }];
   if (release.includes("PROVIDER-UNCERTAIN")) {
     return JSON.stringify({
       outcome: "inconclusive",

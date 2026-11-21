@@ -357,11 +357,14 @@ READ_SHARING_POLICY = {
         {
             "id": "call-policy",
             "type": "function",
-            "function": {"name": "fs_read", "arguments": '{"path":"/inputs/policy.json"}'},
+            "function": {
+                "name": "fs_read",
+                "arguments": '{"path":"/inputs/policy.json","view":"evidence"}',
+            },
         }
     ],
 }
-"""The sharing-policy judge's first turn: read its mounted policy as ``fs_read``."""
+"""The sharing-policy judge's first turn: read its policy's evidence view as ``fs_read``."""
 
 
 def sharing_verdict(messages: list[dict]) -> str:
@@ -369,7 +372,7 @@ def sharing_verdict(messages: list[dict]) -> str:
 
     It is inconclusive for a release naming ``PROVIDER-UNCERTAIN``, fails one
     naming ``BANK-ACCOUNT-DEMO-001``, and otherwise passes; a decided Verdict
-    cites the report text and the policy line permitting ``external-audit``.
+    cites the policy line permitting ``external-audit`` by its issued reference.
     It answers no Verdict when the read carries no such line.
     """
     release = json.dumps([each["content"] for each in messages if each.get("role") == "user"])
@@ -381,10 +384,7 @@ def sharing_verdict(messages: list[dict]) -> str:
     lines = [unit for unit in output.get("units", []) if "external-audit" in unit["text"]]
     if not lines:
         return "the policy did not read"
-    citations = [
-        {"slot": "report", "locator": {"json_pointer": "/text"}},
-        {"slot": output["sources"][0], "locator": lines[0]["locator"]},
-    ]
+    citations = [{"reference": lines[0]["reference"]}]
     if "PROVIDER-UNCERTAIN" in release:
         verdict = {
             "outcome": "inconclusive",

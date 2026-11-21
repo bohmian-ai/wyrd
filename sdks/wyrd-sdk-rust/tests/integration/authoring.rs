@@ -44,8 +44,8 @@ fn story(relative: &str) -> PathBuf {
 }
 
 /// The policy judge's reply to `request`: a `fs.read` of the mounted policy
-/// first, then a verdict on the rendered release, citing the report text and
-/// the policy line that permits external audits.
+/// evidence first, then a verdict on the rendered release, citing the policy
+/// line that permits external audits by the reference the read returned.
 fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -58,7 +58,7 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-policy",
             "fs.read",
-            &json!({ "path": "/inputs/policy.json" }),
+            &json!({ "path": "/inputs/policy.json", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -75,10 +75,7 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     }) else {
         return completion(json!({ "role": "assistant", "content": "the policy did not read" }));
     };
-    let citations = json!([
-        { "slot": "report", "locator": { "json_pointer": "/text" } },
-        { "slot": output["sources"][0], "locator": line["locator"] },
-    ]);
+    let citations = json!([{ "reference": line["reference"] }]);
     let verdict = if release.contains("PROVIDER-UNCERTAIN") {
         json!({ "outcome": "inconclusive", "reason": "the policy does not settle this release", "citations": [] })
     } else if release.contains("BANK-ACCOUNT-DEMO-001") {

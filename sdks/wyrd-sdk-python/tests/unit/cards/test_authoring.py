@@ -355,7 +355,12 @@ def test_every_native_family_constructs_canonical_specs() -> None:
             ),
             "Experiment",
         ),
-        (Mcp("authored", "1.0.0", transport="http", url="https://files.example/mcp").add_scope("read"), "Mcp"),
+        (
+            Mcp("authored", "1.0.0", transport="http", url="https://files.example/mcp").add_scope(
+                "read"
+            ),
+            "Mcp",
+        ),
         (Audit("authored", "1.0.0", description="Quarterly review"), "Audit"),
         (Trigger("authored", "1.0.0", kind="schedule", cron="0 0 * * *"), "Trigger"),
         (Operator("authored", "1.0.0").action(pager), "Operator"),

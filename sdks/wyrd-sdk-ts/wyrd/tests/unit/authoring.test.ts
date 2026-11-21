@@ -229,7 +229,10 @@ test("every_native_family_constructs_canonical_specs", () => {
       ),
       "Experiment",
     ],
-    [new Mcp("authored", { version: "1.0.0", transport: "http", url: "https://files.example/mcp" }).addScope("read"), "Mcp"],
+    [
+      new Mcp("authored", { version: "1.0.0", transport: "http", url: "https://files.example/mcp" }).addScope("read"),
+      "Mcp",
+    ],
     [new Audit("authored", { version: "1.0.0", description: "Quarterly review" }), "Audit"],
     [new Trigger("authored", { version: "1.0.0", kind: "schedule", cron: "0 0 * * *" }), "Trigger"],
     [new Operator("authored", { version: "1.0.0" }).action(pager), "Operator"],

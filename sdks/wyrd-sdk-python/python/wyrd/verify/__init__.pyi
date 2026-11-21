@@ -2480,15 +2480,11 @@ class ExperimentFields(TypedDict, total=False):
     description: JsonInput
     target_refs: Sequence[FieldInput]
     default_parameters: Mapping[str, JsonInput]
-    run_refs: Sequence[JsonInput]
-    summary_metrics: Sequence[JsonInput]
-    best_run_ref: JsonInput
     card_refs: Sequence[FieldInput]
     details: Mapping[str, JsonInput]
 
 class Experiment:
-    """An Experiment Card: the targets and parameters of a set of runs, with their summary
-    metrics and best run."""
+    """An Experiment Card: the targets and parameters of a set of Runs."""
 
     def __init__(
         self, name: str, version: str | None = None, **fields: Unpack[ExperimentFields]
@@ -2606,46 +2602,6 @@ class Experiment:
         Args:
             key: The entry's key.
             value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def run_refs(self, items: Iterable[JsonInput]) -> Self:
-        """Set the whole ``run_refs`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``run_refs`` entries.
-        """
-        ...
-
-    def add_run_ref(self, item: JsonInput) -> Self:
-        """Append one entry to ``run_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def summary_metrics(self, items: Iterable[JsonInput]) -> Self:
-        """Set the whole ``summary_metrics`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``summary_metrics`` entries.
-        """
-        ...
-
-    def add_summary_metric(self, item: JsonInput) -> Self:
-        """Append one entry to ``summary_metrics``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def best_run_ref(self, value: JsonInput) -> Self:
-        """Set ``best_run_ref``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``best_run_ref``.
         """
         ...
 

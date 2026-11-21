@@ -142,9 +142,8 @@ fields!(Data [card.spec] {
 });
 
 card_kind!(
-    /// An Experiment Card: the targets and parameters of a set of runs,
-    /// with their summary metrics and best run. A heavy Card, it is
-    /// registered before any graph that references it.
+    /// An Experiment Card: the targets and parameters of a set of Runs. A
+    /// heavy Card, it is registered before any graph that references it.
     Experiment => Experiment
 );
 
@@ -153,9 +152,6 @@ fields!(Experiment [card.spec] {
     one description: Value = "description";
     list target_refs, add_target_ref: FieldValue = "target_refs";
     map default_parameters, add_default_parameter: Value = "default_parameters";
-    list run_refs, add_run_ref: Value = "run_refs";
-    list summary_metrics, add_summary_metric: Value = "summary_metrics";
-    one best_run_ref: Value = "best_run_ref";
     list card_refs, add_card_ref: FieldValue = "card_refs";
     map details, add_detail: Value = "details";
 });

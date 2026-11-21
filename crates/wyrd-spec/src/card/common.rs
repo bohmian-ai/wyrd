@@ -65,28 +65,6 @@ impl From<serde_json::Value> for ParameterValue {
     }
 }
 
-/// Metric summary entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct MetricEntry {
-    /// Metric name.
-    pub name: String,
-    /// Numeric metric value.
-    pub value: f64,
-    /// Optional step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<i64>,
-    /// Metric event timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    /// Metric creation timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Whether this metric came from evaluation.
-    #[serde(default)]
-    pub is_evaluation: bool,
-}
-
 /// Protocol-specific public metadata for an agent or service interface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

@@ -1179,6 +1179,24 @@ mod tests {
         );
     }
 
+    /// The CLI check accepts the checked-in external MCP document that the
+    /// SDKs declare and the server registers at startup.
+    ///
+    /// # Panics
+    /// Panics when the check refuses the document or reports another Card.
+    #[test]
+    fn check_accepts_the_checked_in_external_mcp_card() {
+        let report = declare_check(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/external_mcp/mlflow.yaml"
+        ))
+        .expect("the checked-in Mcp Card loads");
+        let [card] = report.cards.as_slice() else {
+            panic!("one Card is declared: {report:?}");
+        };
+        assert_eq!((card.kind.as_str(), card.name.as_str()), ("Mcp", "mlflow"));
+    }
+
     /// A named selector whose kind is not a Card kind, refused before any
     /// client is built.
     fn unknown_kind_selector() -> SelectorArgs {

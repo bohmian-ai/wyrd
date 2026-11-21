@@ -2699,7 +2699,8 @@ mod pg_tests {
     /// hosted call is an `execute_tool` span inside the execution, and every
     /// request the server serves meanwhile continues the caller's span, so the
     /// tool never travels to the server's own `/mcp`. A tool-less judge runs
-    /// first and is offered nothing.
+    /// first and is offered nothing. A Service without the tool grant runs
+    /// the same judge: its call is refused and returns no Card.
     ///
     /// # Errors
     ///
@@ -2812,6 +2813,25 @@ mod pg_tests {
             .await?;
             served.push(traces.finished_since(checkpoint));
         }
+        // The same Service without the tool grant: the source still offers
+        // the catalog, and the call it makes is refused.
+        let ungranted = server
+            .bootstrap_service("mcp-catalog-ungranted", &["editor", "mcp_judge_invoker"])
+            .await?;
+        let before = judge.received_requests().await.map_or(0, |seen| seen.len());
+        execute_traced(
+            &server,
+            &rooted_client(&server, &ungranted)?,
+            &requests[1],
+            [
+                (
+                    "traceparent",
+                    &format!("00-{CALLER_TRACE}-{CALLER_SPAN}-01"),
+                ),
+                ("tracestate", "wyrd=ungranted"),
+            ],
+        )
+        .await?;
         server.shutdown().await?;
 
         let turns: Vec<JsonValue> = judge
@@ -2837,7 +2857,19 @@ mod pg_tests {
             catalog.iter().map(String::as_str).collect(),
             "the source offers the catalog without naming a tool"
         );
-        let returned = turns
+        let refused = turns[before..]
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "read-service")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the ungranted model received a tool result")?;
+        assert!(
+            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                && !refused.contains(&fixture.service_uid),
+            "selecting the catalog grants no call, and a refusal returns no Card: {refused}"
+        );
+        let returned = turns[..before]
             .iter()
             .filter_map(|turn| turn["messages"].as_array())
             .flatten()

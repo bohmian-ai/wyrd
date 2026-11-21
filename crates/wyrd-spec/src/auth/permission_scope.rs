@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::card::agent::BuiltinTool;
+use crate::card::agent::ToolId;
 use crate::ids::{CardUid, ModelId, ProviderDeploymentName};
 
 /// Longest accepted catalog or schema identifier segment.
@@ -51,8 +51,9 @@ pub enum PermissionScope {
     Gateway(GatewayAccess),
     /// One Verifier Card, by its exact UID.
     Verifier(CardUid),
-    /// One exact built-in Agent tool, never a prefix or path.
-    Tool(BuiltinTool),
+    /// One exact Agent tool, never a prefix or path: a built-in, or an
+    /// external tool by its exact `Mcp` Card UID and upstream name.
+    Tool(ToolId),
 }
 
 /// The gateway deployment objects one invoke grant reaches.
@@ -436,6 +437,50 @@ mod tests {
             )
             .is_err(),
             "the retired provider scope does not decode"
+        );
+    }
+
+    /// Proves an external tool grant covers only its exact Card UID and
+    /// upstream name, never another version's UID, another tool, or a
+    /// built-in, while `All` covers it, with the approved wire projection.
+    ///
+    /// # Panics
+    /// Panics when a scope covers another tool or the wire form differs.
+    #[test]
+    fn external_tool_scope_covers_only_its_exact_card_and_tool() {
+        use crate::card::agent::{BuiltinTool, ExternalTool, ToolId};
+        use crate::ids::CardUid;
+        let uid = |text: &str| CardUid::new(text).expect("a UUIDv7");
+        let first = uid("01890a5d-ac96-774b-bcce-b302099a8057");
+        let second = uid("01890a5d-ac96-774b-bcce-b302099a8058");
+        let external = |uid: &CardUid, tool: &str| {
+            PermissionScope::Tool(ToolId::External(ExternalTool {
+                mcp_card_uid: uid.clone(),
+                tool: tool.to_owned(),
+            }))
+        };
+        let builtin = PermissionScope::Tool(BuiltinTool::CardsGet.into());
+
+        assert!(external(&first, "get_run").covers(&external(&first, "get_run")));
+        assert!(!external(&first, "get_run").covers(&external(&second, "get_run")));
+        assert!(!external(&first, "get_run").covers(&external(&first, "list_runs")));
+        assert!(!external(&first, "cards.get").covers(&builtin));
+        assert!(!builtin.covers(&external(&first, "cards.get")));
+        assert!(PermissionScope::All.covers(&external(&first, "get_run")));
+        let wire = serde_json::json!({
+            "tool": {"mcp_card_uid": first.to_string(), "tool": "get_run"}
+        });
+        assert_eq!(
+            serde_json::to_value(external(&first, "get_run")).expect("scope serializes"),
+            wire
+        );
+        assert_eq!(
+            serde_json::from_value::<PermissionScope>(wire).expect("scope decodes"),
+            external(&first, "get_run")
+        );
+        assert_eq!(
+            serde_json::to_value(&builtin).expect("scope serializes"),
+            serde_json::json!({"tool": "cards.get"})
         );
     }
 

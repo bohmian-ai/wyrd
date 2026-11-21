@@ -409,7 +409,7 @@ async function assertTools(
     question,
   ).toEqual([...TOOLS]);
   for (const call of calls) {
-    if (allowed.includes(call.tool)) {
+    if (typeof call.tool === "string" && allowed.includes(call.tool)) {
       expect(call.error ?? null, `${question} ${call.tool}`).toBeNull();
       expect(call.output_sha256, `${question} ${call.tool}`).toBeTruthy();
       expect(call.returned_bytes, `${question} ${call.tool}`).toBeGreaterThan(0);
@@ -1006,7 +1006,7 @@ function notes(): Record<string, string> {
 const Hits = z.object({ hits: z.array(z.string()) }).strict();
 
 /** Each of `calls` as its recipient and tool, in start order. */
-function recipients(calls: readonly CardTypes.ToolCallRecord[] | undefined): [string, string][] {
+function recipients(calls: readonly CardTypes.ToolCallRecord[] | undefined): [string, CardTypes.ToolId][] {
   return (calls ?? []).map((call) => [call.recipient, call.tool]);
 }
 
@@ -1031,9 +1031,9 @@ async function assertReduced(result: VerificationResult<unknown>): Promise<void>
   for (const calls of [prepared?.tool_calls, checked?.tool_calls]) {
     expect(recipients(calls)).toEqual(expected);
     for (const call of calls ?? []) {
-      expect(call.error ?? null, call.tool).toBeNull();
-      expect(call.output_sha256, call.tool).toMatch(/^[0-9a-f]{64}$/);
-      expect(call.returned_bytes, call.tool).toBeGreaterThanOrEqual(call.tool === "fs.read" ? 4096 : 1);
+      expect(call.error ?? null, JSON.stringify(call.tool)).toBeNull();
+      expect(call.output_sha256, JSON.stringify(call.tool)).toMatch(/^[0-9a-f]{64}$/);
+      expect(call.returned_bytes, JSON.stringify(call.tool)).toBeGreaterThanOrEqual(call.tool === "fs.read" ? 4096 : 1);
     }
   }
 }

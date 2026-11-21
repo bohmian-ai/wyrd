@@ -2502,6 +2502,24 @@ export interface ExperimentSpec {
 export type ExternalSecretReference = string;
 
 /**
+ * One tool of a registered external MCP server.
+ *
+ * The exact `Mcp` Card version, by its tenant-local UID, and the upstream
+ * tool name as that server spells it. A new version of the Card is a new
+ * UID, so this identity never follows a re-registration.
+ */
+export interface ExternalTool {
+  /**
+   * UID of the exact registered `Mcp` Card.
+   */
+  readonly mcp_card_uid: CardUid;
+  /**
+   * Upstream tool name, unchanged.
+   */
+  readonly tool: string;
+}
+
+/**
  * The extractor an `extract` action runs instead of reading a media slot.
  */
 export type Extractor = "pull_request";
@@ -7855,6 +7873,11 @@ export interface ToolCallRecord {
    */
   readonly error?: string | null;
   /**
+   * The pinned `Mcp` Card an external tool was called through, with its
+   * exact version and UID; absent for a built-in.
+   */
+  readonly mcp_card?: CardRef | null;
+  /**
    * SHA-256 of the bounded output delivered to the recipient; absent
    * when the call delivered none.
    */
@@ -7871,10 +7894,20 @@ export interface ToolCallRecord {
    */
   readonly returned_bytes: number;
   /**
-   * The built-in called.
+   * The tool called: a built-in, or an external tool by its exact `Mcp`
+   * Card UID and upstream name.
    */
-  readonly tool: BuiltinTool;
+  readonly tool: ToolId;
 }
+
+/**
+ * The identity of one Agent tool: a built-in or an external MCP tool.
+ *
+ * The object a `tool:invoke` permission is scoped to and the tool a
+ * tool-call record names. A built-in is its wire name, as before; an
+ * external tool is an object, so the two never share a spelling.
+ */
+export type ToolId = BuiltinTool | ExternalTool;
 
 /**
  * Who receives a tool call's output.

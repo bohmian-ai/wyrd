@@ -424,6 +424,18 @@ BuiltinTool: TypeAlias = Literal[
     "publish",
 ]
 
+class ExternalTool(TypedDict):
+    """One tool of a registered external MCP server.
+
+    ``mcp_card_uid`` is the UID of the exact registered ``Mcp`` Card version
+    and ``tool`` is the upstream tool name, unchanged.
+    """
+
+    mcp_card_uid: str
+    tool: str
+
+ToolId: TypeAlias = BuiltinTool | ExternalTool
+
 ToolRecipient: TypeAlias = Literal["model", "code"]
 
 class ToolCallRecord(TypedDict):
@@ -435,7 +447,8 @@ class ToolCallRecord(TypedDict):
     never kept.
     """
 
-    tool: BuiltinTool
+    tool: ToolId
+    mcp_card: NotRequired[CardRefWire]
     arguments: JsonValue
     recipient: ToolRecipient
     output_sha256: NotRequired[str]

@@ -72,7 +72,7 @@ from .support import (
 from .test_local_development import configure_gateway
 
 if TYPE_CHECKING:
-    from wyrd.verify import RequirementResult, StepResult, ToolCallRecord
+    from wyrd.verify import RequirementResult, StepResult, ToolCallRecord, ToolId
 
 pytestmark = pytest.mark.integration
 
@@ -1024,7 +1024,7 @@ def notes() -> dict[str, str]:
     }
 
 
-def recipients(calls: list[ToolCallRecord]) -> list[tuple[str, str]]:
+def recipients(calls: list[ToolCallRecord]) -> list[tuple[str, ToolId]]:
     """Each of ``calls`` as its recipient and tool, in start order."""
     return [(call["recipient"], call["tool"]) for call in calls]
 
@@ -1610,7 +1610,7 @@ def hits(found: dict[str, Any]) -> list[tuple[str, int]]:
     return [(hit["path"], hit["locator"]["lines"]["start"]) for hit in found["matches"]]
 
 
-def tools_called(record: StepResult) -> list[str]:
+def tools_called(record: StepResult) -> list[ToolId]:
     """The tools ``record``'s Agent called, in call order."""
     return [call["tool"] for call in record.get("tool_calls", [])]
 

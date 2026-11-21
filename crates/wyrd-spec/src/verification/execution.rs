@@ -27,7 +27,7 @@ use super::{
 };
 use crate::auth::PrincipalId;
 use crate::auth::Sha256Hex;
-use crate::card::agent::{Authored, BuiltinTool, Compiled, ExecutionRoute, PromptForm};
+use crate::card::agent::{Authored, Compiled, ExecutionRoute, PromptForm, ToolId};
 use crate::card::verifier::{Check, CodeRuntime};
 use crate::error::WyrdError;
 use crate::ids::{ApprovalId, CardUid, EvidenceId, ExecutionId, GroupId, RepositoryId, SlotName};
@@ -1259,8 +1259,13 @@ pub struct CancelExecutionResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct ToolCallRecord {
-    /// The built-in called.
-    pub tool: BuiltinTool,
+    /// The tool called: a built-in, or an external tool by its exact `Mcp`
+    /// Card UID and upstream name.
+    pub tool: ToolId,
+    /// The pinned `Mcp` Card an external tool was called through, with its
+    /// exact version and UID; absent for a built-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_card: Option<CardRef>,
     /// Call arguments.
     pub arguments: Value,
     /// Where the output went, or would have gone: the model for a direct

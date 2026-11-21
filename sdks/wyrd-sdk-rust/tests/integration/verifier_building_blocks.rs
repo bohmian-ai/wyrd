@@ -697,7 +697,7 @@ impl PolicyDesk {
         let called: Vec<Value> = investigate
             .tool_calls
             .iter()
-            .map(|call| serde_json::to_value(call.tool).expect("the tool serializes"))
+            .map(|call| serde_json::to_value(&call.tool).expect("the tool serializes"))
             .collect();
         assert_eq!(called, TOOLS.map(|tool| json!(tool)), "{question}");
         for (call, tool) in investigate.tool_calls.iter().zip(TOOLS) {
@@ -769,7 +769,7 @@ impl PolicyDesk {
                 );
                 (
                     serde_json::to_value(call.recipient).expect("the recipient serializes"),
-                    serde_json::to_value(call.tool).expect("the tool serializes"),
+                    serde_json::to_value(&call.tool).expect("the tool serializes"),
                     call.error.is_none(),
                 )
             })
@@ -842,7 +842,7 @@ async fn policy_review_runs_every_action_and_check_kind() {
     let tools: Vec<Value> = rules
         .tool_calls
         .iter()
-        .map(|call| serde_json::to_value(call.tool).expect("the tool serializes"))
+        .map(|call| serde_json::to_value(&call.tool).expect("the tool serializes"))
         .collect();
     assert_eq!(tools, [json!("fs.extract")]);
     let facts = step(&desk.deployment, &result, "answer-facts").await;
@@ -1789,7 +1789,7 @@ fn leaves(records: &[ToolCallRecord]) -> Vec<(Value, Option<String>, u64)> {
     records
         .iter()
         .filter(|record| {
-            serde_json::to_value(record.tool).expect("the tool serializes") == json!("fs.read")
+            serde_json::to_value(&record.tool).expect("the tool serializes") == json!("fs.read")
         })
         .map(|record| {
             (
@@ -1809,7 +1809,7 @@ fn tools_for(records: &[ToolCallRecord], recipient: ToolRecipient) -> Vec<Value>
     records
         .iter()
         .filter(|record| record.recipient == recipient)
-        .map(|record| serde_json::to_value(record.tool).expect("the tool serializes"))
+        .map(|record| serde_json::to_value(&record.tool).expect("the tool serializes"))
         .collect()
 }
 

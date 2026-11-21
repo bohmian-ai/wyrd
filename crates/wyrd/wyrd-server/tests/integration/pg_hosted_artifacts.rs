@@ -1159,7 +1159,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
         .iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 serde_json::to_value(record.recipient).expect("recipient"),
                 record.arguments["sql"].clone(),
                 record
@@ -1172,14 +1172,24 @@ async fn recovered_authority_bounds_every_agent_tool() {
     assert_eq!(
         nested_records,
         [
-            (BuiltinTool::CodeRun, json!("model"), Value::Null, None),
             (
-                BuiltinTool::BifrostQuery,
+                BuiltinTool::CodeRun.into(),
+                json!("model"),
+                Value::Null,
+                None
+            ),
+            (
+                BuiltinTool::BifrostQuery.into(),
                 json!("code"),
                 json!(SPANS),
                 Some(true)
             ),
-            (BuiltinTool::BifrostQuery, json!("code"), json!(LOGS), None),
+            (
+                BuiltinTool::BifrostQuery.into(),
+                json!("code"),
+                json!(LOGS),
+                None
+            ),
         ],
         "nested calls keep the accepted authority's narrow scope"
     );
@@ -1598,8 +1608,8 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     assert_eq!(
         ran,
         [
-            (BuiltinTool::CodeRun, None, true),
-            (BuiltinTool::FsRead, None, true),
+            (BuiltinTool::CodeRun.into(), None, true),
+            (BuiltinTool::FsRead.into(), None, true),
         ],
         "the program and its nested read both ran and returned"
     );
@@ -2496,7 +2506,7 @@ raise ValueError('after delivery')
         .iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 serde_json::to_value(record.recipient).expect("recipient"),
                 record.error.is_some(),
             )
@@ -2505,12 +2515,12 @@ raise ValueError('after delivery')
     assert_eq!(
         shape,
         [
-            (BuiltinTool::CodeRun, json!("model"), false),
-            (BuiltinTool::FsList, json!("code"), false),
-            (BuiltinTool::FsRead, json!("code"), false),
-            (BuiltinTool::CardsGet, json!("code"), false),
-            (BuiltinTool::FsRead, json!("code"), true),
-            (BuiltinTool::FsRead, json!("code"), true),
+            (BuiltinTool::CodeRun.into(), json!("model"), false),
+            (BuiltinTool::FsList.into(), json!("code"), false),
+            (BuiltinTool::FsRead.into(), json!("code"), false),
+            (BuiltinTool::CardsGet.into(), json!("code"), false),
+            (BuiltinTool::FsRead.into(), json!("code"), true),
+            (BuiltinTool::FsRead.into(), json!("code"), true),
         ],
         "only admitted calls are recorded, in start order: {records:?}"
     );
@@ -2532,8 +2542,8 @@ raise ValueError('after delivery')
     );
     let records = failing.settled();
     assert_eq!(
-        (records[0].tool, records[0].error.is_some()),
-        (BuiltinTool::CodeRun, true),
+        (records[0].tool.clone(), records[0].error.is_some()),
+        (BuiltinTool::CodeRun.into(), true),
         "{records:?}"
     );
     assert!(
@@ -2761,21 +2771,21 @@ print(json.dumps({
             .iter()
             .map(|record| {
                 (
-                    record.tool,
+                    record.tool.clone(),
                     record.arguments["start"].clone(),
                     record.error.clone(),
                 )
             })
             .collect();
-        let query = (BuiltinTool::BifrostQuery, Value::Null, None);
+        let query = (BuiltinTool::BifrostQuery.into(), Value::Null, None);
         assert_eq!(
             order,
             [
-                (BuiltinTool::CodeRun, Value::Null, None),
-                (BuiltinTool::FsRead, json!(1), None),
-                (BuiltinTool::FsRead, json!(0), None),
-                (BuiltinTool::FsRead, json!(1), None),
-                (BuiltinTool::FsRead, json!(0), None),
+                (BuiltinTool::CodeRun.into(), Value::Null, None),
+                (BuiltinTool::FsRead.into(), json!(1), None),
+                (BuiltinTool::FsRead.into(), json!(0), None),
+                (BuiltinTool::FsRead.into(), json!(1), None),
+                (BuiltinTool::FsRead.into(), json!(0), None),
                 query.clone(),
                 query,
             ],
@@ -2890,7 +2900,10 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     );
     let records = calls.settled();
     assert_eq!(
-        records.iter().map(|record| record.tool).collect::<Vec<_>>(),
+        records
+            .iter()
+            .map(|record| record.tool.clone())
+            .collect::<Vec<_>>(),
         [
             BuiltinTool::CodeRun,
             BuiltinTool::FsRead,
@@ -2983,7 +2996,7 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
         .into_iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 record.output_sha256,
                 record.returned_bytes,
                 record.error,
@@ -2994,8 +3007,8 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     assert_eq!(
         cancelled,
         [
-            (BuiltinTool::CodeRun, None, 0, gone.clone()),
-            (BuiltinTool::BifrostQuery, None, 0, gone.clone()),
+            (BuiltinTool::CodeRun.into(), None, 0, gone.clone()),
+            (BuiltinTool::BifrostQuery.into(), None, 0, gone.clone()),
         ],
         "the later read never dispatches"
     );
@@ -3034,8 +3047,11 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     assert_eq!(
         errors,
         [
-            (BuiltinTool::CodeRun, errors[0].1.clone()),
-            (BuiltinTool::BifrostQuery, gone.clone().unwrap_or_default()),
+            (BuiltinTool::CodeRun.into(), errors[0].1.clone()),
+            (
+                BuiltinTool::BifrostQuery.into(),
+                gone.clone().unwrap_or_default()
+            ),
         ],
         "the stop cancels the pending query and dispatches nothing more"
     );

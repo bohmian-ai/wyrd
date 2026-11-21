@@ -8,7 +8,7 @@ pub use wyrd_spec::auth::{
     BifrostPermissionScope, BifrostSchemaScope, BifrostTableScope, GatewayAccess, PermissionScope,
     PermissionScopeError,
 };
-use wyrd_spec::card::agent::BuiltinTool;
+use wyrd_spec::card::agent::ToolId;
 use wyrd_spec::ids::CardUid;
 
 /// One operation/object authorization triple.
@@ -866,21 +866,21 @@ impl Permission {
         }
     }
 
-    /// Invoke the one built-in Agent tool `tool`.
+    /// Invoke the one Agent tool `tool`, a built-in or an external tool.
     ///
     /// The permission each tool call requires before it runs: only a grant of
     /// this exact tool, [`Self::tool_invoke_any`], or a covering wildcard
     /// covers it. It grants none of the tool's underlying data access.
     #[must_use]
-    pub const fn tool_invoke(tool: BuiltinTool) -> Self {
+    pub fn tool_invoke(tool: impl Into<ToolId>) -> Self {
         Self {
             resource: Resource::Tool,
             action: Action::Invoke,
-            scope: PermissionScope::Tool(tool),
+            scope: PermissionScope::Tool(tool.into()),
         }
     }
 
-    /// Invoke every built-in Agent tool.
+    /// Invoke every Agent tool, built-in and external.
     #[must_use]
     pub const fn tool_invoke_any() -> Self {
         Self {

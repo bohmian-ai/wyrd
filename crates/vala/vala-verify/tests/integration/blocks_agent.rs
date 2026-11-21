@@ -2041,7 +2041,11 @@ async fn agent_tool_budget_spans_attempts_without_refund() {
         dropped.load(std::sync::atomic::Ordering::SeqCst),
         "the timed-out query was dropped"
     );
-    let tools: Vec<_> = step.tool_calls.iter().map(|record| record.tool).collect();
+    let tools: Vec<_> = step
+        .tool_calls
+        .iter()
+        .map(|record| record.tool.clone())
+        .collect();
     assert_eq!(tools, [BuiltinTool::FsRead, BuiltinTool::BifrostQuery]);
     let cancelled = &step.tool_calls[1];
     assert_eq!(cancelled.output_sha256, None);
@@ -2310,15 +2314,15 @@ async fn code_bridge_shares_the_recorded_path() {
         let records = calls.settled();
         let shape: Vec<_> = records
             .iter()
-            .map(|record| (record.tool, record.recipient))
+            .map(|record| (record.tool.clone(), record.recipient))
             .collect();
         assert_eq!(
             shape,
             [
-                (BuiltinTool::CodeRun, ToolRecipient::Model),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
+                (BuiltinTool::CodeRun.into(), ToolRecipient::Model),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
             ]
         );
         for received in &records[1..3] {
@@ -2554,14 +2558,14 @@ async fn admitted_waiters_survive_halt_without_dispatch() {
     let records = calls.settled();
     let shape: Vec<_> = records
         .iter()
-        .map(|record| (record.tool, record.arguments["path"].clone()))
+        .map(|record| (record.tool.clone(), record.arguments["path"].clone()))
         .collect();
     assert_eq!(
         shape,
         [
-            (BuiltinTool::CodeRun, Value::Null),
-            (BuiltinTool::FsRead, json!("/held")),
-            (BuiltinTool::FsRead, json!("/waiting")),
+            (BuiltinTool::CodeRun.into(), Value::Null),
+            (BuiltinTool::FsRead.into(), json!("/held")),
+            (BuiltinTool::FsRead.into(), json!("/waiting")),
         ],
         "admitted calls in start order; the refused request has no record"
     );
@@ -3014,7 +3018,7 @@ async fn interrupted_blocking_work_keeps_its_permit() {
         )),
         "the read waited for the work's permit: {records:?}"
     );
-    let shape: Vec<_> = records.iter().map(|record| record.tool).collect();
+    let shape: Vec<_> = records.iter().map(|record| record.tool.clone()).collect();
     assert_eq!(
         shape,
         [
@@ -3699,13 +3703,13 @@ async fn nested_calls_refuse_writable_tools_and_model_calls_keep_their_call_id()
     let records = calls.settled();
     let shape: Vec<_> = records
         .iter()
-        .map(|record| (record.tool, record.recipient))
+        .map(|record| (record.tool.clone(), record.recipient))
         .collect();
     assert_eq!(
         shape,
         [
-            (BuiltinTool::Publish, ToolRecipient::Model),
-            (BuiltinTool::CodeRun, ToolRecipient::Model),
+            (BuiltinTool::Publish.into(), ToolRecipient::Model),
+            (BuiltinTool::CodeRun.into(), ToolRecipient::Model),
         ],
         "refused nested requests are not recorded"
     );

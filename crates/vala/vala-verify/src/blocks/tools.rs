@@ -881,7 +881,8 @@ impl Dispatch {
             )));
         }
         let mut record = ToolCallRecord {
-            tool,
+            tool: tool.into(),
+            mcp_card: None,
             arguments: args.clone(),
             recipient,
             output_sha256: None,

@@ -98,6 +98,64 @@ pub enum BuiltinTool {
     Publish,
 }
 
+/// One tool of a registered external MCP server.
+///
+/// The exact `Mcp` Card version, by its tenant-local UID, and the upstream
+/// tool name as that server spells it. A new version of the Card is a new
+/// UID, so this identity never follows a re-registration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTool {
+    /// UID of the exact registered `Mcp` Card.
+    pub mcp_card_uid: CardUid,
+    /// Upstream tool name, unchanged.
+    pub tool: String,
+}
+
+/// The identity of one Agent tool: a built-in or an external MCP tool.
+///
+/// The object a `tool:invoke` permission is scoped to and the tool a
+/// tool-call record names. A built-in is its wire name, as before; an
+/// external tool is an object, so the two never share a spelling.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ToolId {
+    /// A server-owned built-in.
+    Builtin(BuiltinTool),
+    /// A tool of a registered external MCP server.
+    External(ExternalTool),
+}
+
+impl From<BuiltinTool> for ToolId {
+    fn from(tool: BuiltinTool) -> Self {
+        Self::Builtin(tool)
+    }
+}
+
+impl From<ExternalTool> for ToolId {
+    fn from(tool: ExternalTool) -> Self {
+        Self::External(tool)
+    }
+}
+
+impl PartialEq<BuiltinTool> for ToolId {
+    fn eq(&self, other: &BuiltinTool) -> bool {
+        matches!(self, Self::Builtin(tool) if tool == other)
+    }
+}
+
+impl std::fmt::Display for ToolId {
+    /// The built-in's wire name, or `<mcp card uid>/<upstream tool>`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Builtin(tool) => formatter.write_str(tool.as_str()),
+            Self::External(tool) => write!(formatter, "{}/{}", tool.mcp_card_uid, tool.tool),
+        }
+    }
+}
+
 impl BuiltinTool {
     /// Every built-in, in catalog order.
     pub const ALL: [Self; 12] = [

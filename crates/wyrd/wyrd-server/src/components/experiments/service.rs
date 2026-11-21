@@ -31,9 +31,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
     CardAssociation, CardRole, DescriptionChange, EndRunRequest, ExperimentSelector,
     ExperimentSource, HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest,
-    RecordRunRequest, RecordRunResponse, Recording, RunArtifact, RunArtifactsQuery,
+    RecordRunRequest, RecordRunResponse, Recording, ResumedRun, RunArtifact, RunArtifactsQuery,
     RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
-    StartRunRequest,
+    StartRunRequest, associated_context,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::Labels;
@@ -775,7 +775,7 @@ impl<'a> Tracking<'a> {
     /// `WYRD_EXPERIMENT_409_RUN_CLOSED` for an ended one, the permission
     /// denial, and read errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.resume", %run_id))]
-    pub async fn resume(&self, run_id: &RunId) -> Result<RunSummary, WyrdError> {
+    pub async fn resume(&self, run_id: &RunId) -> Result<ResumedRun, WyrdError> {
         self.authorize(
             &Permission::card_write(),
             "experiment.run.resume",
@@ -787,7 +787,10 @@ impl<'a> Tracking<'a> {
         if run.status.is_terminal() {
             return Err(closed(&run));
         }
-        self.acknowledged(&run).await
+        Ok(ResumedRun {
+            summary: self.acknowledged(&run).await?,
+            contexts: run.state.contexts.into_values().collect(),
+        })
     }
 
     /// Record one batch on the running Run `run_id`.
@@ -855,9 +858,10 @@ impl<'a> Tracking<'a> {
 
         let sequence = run.row.run_sequence;
         let operation = run.operation(sequence);
+        // Every context was admitted against these associations above.
         let context = |card: Option<&CardRef>| {
-            card.and_then(|card| Self::context(&run.state, card))
-                .map(ToOwned::to_owned)
+            let card = associated_context("metrics", run.state.contexts.values(), card?).ok()?;
+            card.uid.as_ref().map(ToString::to_string)
         };
         let metrics = request
             .metrics
@@ -904,20 +908,6 @@ impl<'a> Tracking<'a> {
         Ok(RecordRunResponse {
             run_id: run.run_id(),
         })
-    }
-
-    /// The UID of the Model or Data Card `card` among `state`'s associated
-    /// contexts.
-    fn context<'s>(state: &'s RunState, card: &CardRef) -> Option<&'s str> {
-        state
-            .contexts
-            .iter()
-            .find(|(_, context)| {
-                context.kind == card.kind
-                    && context.name == card.name
-                    && context.version == card.version
-            })
-            .map(|(uid, _)| uid.as_str())
     }
 
     /// The exact Cards `associations` link, each read-authorized.
@@ -998,11 +988,8 @@ impl<'a> Tracking<'a> {
                 ("metrics.model", metric.model()),
                 ("metrics.data", metric.data()),
             ] {
-                if card.is_some_and(|card| Self::context(&state, card).is_none()) {
-                    return Err(WyrdError::experiment_invalid_input(
-                        field,
-                        "the Card is not associated with this Run; associate it first",
-                    ));
+                if let Some(card) = card {
+                    associated_context(field, state.contexts.values(), card)?;
                 }
             }
         }

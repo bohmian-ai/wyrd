@@ -8,8 +8,8 @@ use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards};
 use wyrd_ai::experiments::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
     ExperimentSource, Experiments, Metric, MetricHistoryQuery, MetricPoint, MetricPredicate, Page,
-    Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
-    RunStatus, SortDirection, SourceFilter, StartRun,
+    Parameter, ParameterValue, RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery,
+    RunRecord, RunSort, RunStatus, SortDirection, SourceFilter, StartRun,
 };
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
@@ -659,9 +659,10 @@ async fn stopped_trial_resumes_and_ends_once() {
 }
 
 /// Typed records at the edges of their ranges and with exact Model and Data
-/// context are recorded as logged; malformed records never queue; a context
-/// the Run has not associated and another value of a fixed parameter are
-/// refused without changing what was recorded.
+/// context are recorded as logged; malformed records, a context the Run has
+/// not associated and an invalid description never queue; another value of
+/// a fixed parameter is refused without changing what was recorded; and a
+/// resumed handle keeps the contexts the Run already recorded.
 ///
 /// # Panics
 /// Panics when a record is accepted or refused other than as specified.
@@ -759,34 +760,66 @@ async fn refused_records_leave_history_unchanged() {
         .expect("the narrowed history reads");
     assert_eq!(narrowed.items.len(), 2);
 
-    // A context the Run never associated is refused by the server, whole.
+    // A context the Run never associated and an empty description are
+    // refused when they are logged; nothing of them is queued.
     let stranger = wyrd_ai::cards::CardRef {
         version: "9.9.9".parse().expect("a version"),
         ..exact(&model)
     };
-    run.log_metric(sample("auc", 0.5, 2).with_model(stranger).expect("valid"))
-        .expect("the queue accepts locally");
-    let unknown = run
-        .end(RunStatus::Finished)
-        .await
-        .expect_err("an unassociated context is refused");
-    assert_eq!(unknown.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    // The associated Model's reference carrying the UID of another Card.
+    let mistaken = wyrd_ai::cards::CardRef {
+        uid: data.uid.clone(),
+        ..model.clone()
+    };
+    let unassociated = run
+        .log_metric(
+            sample("auc", 0.5, 2)
+                .with_model(stranger.clone())
+                .expect("valid"),
+        )
+        .expect_err("the context is refused when logged");
+    assert_eq!(unassociated.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    let empty = run
+        .set_description(Some(String::new()))
+        .expect_err("an empty description is refused when set");
+    assert_eq!(empty.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
 
-    // After a resume, a fixed parameter keeps its first value.
-    let resumed = experiments.resume_run(&run_id).await.expect("resumes");
-    resumed
-        .log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
+    // Another value of a fixed parameter is the server's to refuse; the Run
+    // stays open.
+    run.log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
         .expect("the queue accepts locally");
-    let conflict = resumed
+    let conflict = run
         .end(RunStatus::Finished)
         .await
         .expect_err("another value of a fixed parameter is refused");
     assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
 
+    // A resumed handle keeps the fixed value and the associations the Run
+    // already recorded: their contexts are usable at once, and one it never
+    // recorded is still refused.
     let resumed = experiments.resume_run(&run_id).await.expect("resumes");
     resumed
         .log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
         .expect("the same value queues");
+    resumed
+        .log_metric(scored(0.8, 2))
+        .expect("an association recorded before the resume is a context");
+    for refused in [stranger, mistaken.clone()] {
+        let refused = resumed
+            .log_metric(sample("auc", 0.5, 3).with_model(refused).expect("valid"))
+            .expect_err("a Card the Run never recorded is refused when logged");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    }
+    // A request sent without a handle is held to the same rule by the server.
+    let mut direct: RecordRunRequest =
+        serde_json::from_value(serde_json::json!({ "idempotency_key": run_id }))
+            .expect("a Run id is a retry identity");
+    direct.metrics = vec![sample("auc", 0.5, 3).with_model(mistaken).expect("valid")];
+    let direct = experiments
+        .record(&run_id, &direct)
+        .await
+        .expect_err("the server refuses the UID of another Card");
+    assert_eq!(direct.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
     resumed
         .end(RunStatus::Finished)
         .await
@@ -805,8 +838,9 @@ async fn refused_records_leave_history_unchanged() {
         .into_iter()
         .collect()
     );
-    let history = history_until(&experiments, &run_id, "auc", 3).await;
-    assert_eq!(history.items.len(), 3, "refused records recorded nothing");
+    let history = history_until(&experiments, &run_id, "auc", 4).await;
+    assert_eq!(history.items.len(), 4, "refused records recorded nothing");
+    assert_eq!(record.summary.description, None);
     assert_eq!(history.recording, Recording::Complete);
     assert_eq!(record.cards.len(), 2);
 }

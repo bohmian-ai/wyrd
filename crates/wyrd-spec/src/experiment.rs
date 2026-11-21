@@ -578,6 +578,18 @@ impl DescriptionChange {
     pub const fn is_keep(&self) -> bool {
         matches!(self, Self::Keep)
     }
+
+    /// Check the change against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a set description
+    /// is empty or longer than [`MAX_TEXT_CHARS`] characters.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        match self {
+            Self::Set(description) => bounded("description", description, MAX_TEXT_CHARS),
+            Self::Keep | Self::Clear => Ok(()),
+        }
+    }
 }
 
 impl From<Option<String>> for DescriptionChange {
@@ -707,9 +719,7 @@ impl RecordRunRequest {
             }
         }
         user_labels(&self.labels)?;
-        if let DescriptionChange::Set(description) = &self.description {
-            bounded("description", description, MAX_TEXT_CHARS)?;
-        }
+        self.description.validate()?;
         for association in &self.associations {
             association.validate()?;
         }
@@ -875,6 +885,60 @@ pub struct RunRecord {
     /// Recorded hardware state.
     #[serde(default)]
     pub hardware: HardwareRecording,
+}
+
+/// An unfinished Run as its resume returns it: the summary its write
+/// coordination holds and the Model and Data Cards it has associated, which
+/// are the contexts a metric of the Run may name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct ResumedRun {
+    /// The Run's summary fields.
+    #[serde(flatten)]
+    pub summary: RunSummary,
+    /// Exact Model and Data Cards the Run has associated, each with its UID.
+    #[serde(default)]
+    pub contexts: Vec<CardRef>,
+}
+
+/// The Card among a Run's associated `contexts` that the metric context
+/// `card` names, by kind, name and version.
+///
+/// A recording handle and the server both admit a metric context with this
+/// one rule, so a sample is refused when it is logged for the reason the
+/// server would refuse it.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `field` when the Run
+/// has not associated the Card, or `card` carries a UID that is not the
+/// associated Card's.
+pub fn associated_context<'c>(
+    field: &str,
+    contexts: impl IntoIterator<Item = &'c CardRef>,
+    card: &CardRef,
+) -> Result<&'c CardRef, WyrdError> {
+    let context = contexts
+        .into_iter()
+        .find(|context| {
+            context.kind == card.kind
+                && context.name == card.name
+                && context.version == card.version
+        })
+        .ok_or_else(|| {
+            WyrdError::experiment_invalid_input(
+                field,
+                "the Card is not associated with this Run; associate it first",
+            )
+        })?;
+    match (&card.uid, &context.uid) {
+        (Some(given), Some(associated)) if given != associated => {
+            Err(WyrdError::experiment_invalid_input(
+                field,
+                "its UID is not the UID of the Card associated at that reference",
+            ))
+        }
+        _ => Ok(context),
+    }
 }
 
 /// One bounded page of a tracking read.

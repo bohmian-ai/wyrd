@@ -63,7 +63,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `experiments.get_metric_history` | `cards:read` | `{run_id, name, model?, data?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples in recording order |
 | `experiments.list_artifacts` | `cards:read` | `{run_id, path?, history?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page a Run's named outputs |
 | `experiments.start` | `cards:write` | StartRunRequest → RunSummary | Start one Run; a missing named Experiment is declared |
-| `experiments.resume` | `cards:write` | `{run_id}` → RunSummary | Check that an unfinished Run can be continued |
+| `experiments.resume` | `cards:write` | `{run_id}` → ResumedRun | Check that an unfinished Run can be continued; `contexts` lists the Model and Data Cards it has associated |
 | `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, and Card associations |
 | `experiments.end` | `cards:write` | `{run_id}` plus EndRunRequest → RunSummary | End a Run as `finished`, `failed`, or `killed` |
 

@@ -13,7 +13,7 @@ order: 6
 | Command | Permission | Prints | Purpose |
 | --- | --- | --- | --- |
 | `wyrd experiment start --file <PATH>` | `cards:write` | RunSummary | Start one Run from a StartRunRequest; a missing named Experiment is declared |
-| `wyrd experiment resume <RUN_ID>` | `cards:write` | RunSummary | Check that an unfinished Run can be continued |
+| `wyrd experiment resume <RUN_ID>` | `cards:write` | ResumedRun | Check that an unfinished Run can be continued; the answer lists the Model and Data Cards it has associated |
 | `wyrd experiment record <RUN_ID> --file <PATH>` | `cards:write` | `{run_id}` | Record one batch of parameters, metrics, and Card associations from a RecordRunRequest |
 | `wyrd experiment end <RUN_ID> --file <PATH>` | `cards:write` | RunSummary | End a Run as `finished`, `failed`, or `killed` from an EndRunRequest |
 | `wyrd experiment get <RUN_ID>` | `cards:read` | RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, and whether its recording is `pending` or `complete` |

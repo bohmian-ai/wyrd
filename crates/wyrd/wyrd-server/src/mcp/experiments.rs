@@ -15,7 +15,7 @@ use wyrd_runtime::permission::{Action, Resource};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
     EndRunRequest, MetricHistoryQuery, MetricPoint, Page, RecordRunRequest, RecordRunResponse,
-    RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
+    ResumedRun, RunArtifact, RunArtifactsQuery, RunQuery, RunRecord, RunSummary, StartRunRequest,
 };
 use wyrd_spec::vala::ids::RunId;
 
@@ -185,12 +185,14 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
              cards:write.",
             false,
         ),
-        tool::<RunArgs, RunSummary>(
+        tool::<RunArgs, ResumedRun>(
             RESUME,
             "Resume an unfinished Run",
             "Continue recording on a Run that has not ended, keeping its metadata, parameters \
-             and outputs. Only one writer records on a Run at a time; an ended Run is refused \
-             (409 run closed). Requires cards:write.",
+             and outputs. Returns the Run with contexts: the Model and Data Cards it has \
+             associated, which are the only contexts a later metric may name. Only one writer \
+             records on a Run at a time; an ended Run is refused (409 run closed). Requires \
+             cards:write.",
             false,
         ),
         tool::<ForRun<RecordRunRequest>, RecordRunResponse>(

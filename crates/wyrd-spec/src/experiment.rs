@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::card::common::ParameterValue;
@@ -576,14 +576,9 @@ pub struct RecordRunRequest {
     /// Labels to set; a repeated key replaces its current value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: Labels,
-    /// New description: absent leaves it, `null` clears it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
-    pub description: Option<Option<String>>,
+    /// New description: absent leaves it, an empty string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Exact Cards to associate with the Run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associations: Vec<CardAssociation>,
@@ -662,8 +657,13 @@ impl RecordRunRequest {
             }
         }
         user_labels(&self.labels)?;
-        if let Some(Some(description)) = &self.description {
-            bounded("description", description, MAX_TEXT_CHARS)?;
+        if let Some(description) = &self.description
+            && description.chars().count() > MAX_TEXT_CHARS
+        {
+            return Err(WyrdError::experiment_invalid_input(
+                "description",
+                format!("must hold at most {MAX_TEXT_CHARS} characters"),
+            ));
         }
         for association in &self.associations {
             association.validate()?;
@@ -1161,15 +1161,6 @@ const fn include_pending() -> bool {
     true
 }
 
-/// Decode a present field, `null` included, as `Some`.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Refuse `value` for `field` when it is empty or longer than `max`
 /// characters.
 fn bounded(field: &str, value: &str, max: usize) -> Result<(), WyrdError> {
@@ -1338,9 +1329,9 @@ mod tests {
             batch.validate().expect_err("two values conflict").code(),
             INVALID
         );
-        let cleared = decode(serde_json::json!({"idempotency_key": key, "description": null}))
-            .expect("null clears the description");
-        assert_eq!(cleared.description, Some(None));
+        let cleared = decode(serde_json::json!({"idempotency_key": key, "description": ""}))
+            .expect("an empty description decodes");
+        cleared.validate().expect("an empty description clears it");
     }
 
     /// Sources, associations, ends, and searches refuse values outside the

@@ -787,7 +787,8 @@ impl HistoryReader {
     /// The `complete` projection over `latest`: the Runs in `scope` whose
     /// whole recording is visible.
     ///
-    /// A Run is complete only when its latest revision is terminal and the
+    /// A Run is complete only when its latest revision is terminal, names
+    /// the sequence it closed at, and the
     /// distinct parameter names, metric rows and association rows visible
     /// for that exact Experiment and Run through its closed sequence equal
     /// the three totals the revision expects. A missing total, a missing
@@ -810,6 +811,7 @@ impl HistoryReader {
                LEFT JOIN metric_counts ON metric_counts.{RUN_ID} = latest.{RUN_ID} \
                LEFT JOIN association_counts ON association_counts.{RUN_ID} = latest.{RUN_ID} \
               WHERE latest.status <> 'running' \
+                AND latest.closed_sequence IS NOT NULL \
                 AND coalesce(parameter_counts.seen, 0) = latest.expected_parameter_count \
                 AND coalesce(metric_counts.seen, 0) = latest.expected_metric_rows \
                 AND coalesce(association_counts.seen, 0) = latest.expected_association_rows)",
@@ -1773,43 +1775,46 @@ mod tests {
     }
 
     /// Completion evidence that is missing or impossible certifies nothing:
-    /// a terminal status with a closed sequence but without its totals, and
-    /// a total no history can equal, both stay pending however much history
-    /// is visible.
+    /// a terminal status without its totals, one without its closed
+    /// sequence, and a total no history can equal all stay pending.
     ///
     /// # Panics
     /// Panics when such a Run reads as complete.
     #[tokio::test]
     async fn missing_or_invalid_completion_evidence_stays_pending() {
-        let (untotalled, impossible) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (untotalled, unclosed, impossible) =
+            (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         let mut warehouse = Warehouse::new();
-        // A terminal revision whose three totals are null.
-        let staged = Warehouse::operation(untotalled, 1)
-            .revision(&revision(
-                0,
-                Some(Completion {
-                    closed_sequence: 1,
-                    parameters: 0,
-                    metric_rows: 0,
-                    association_rows: 0,
-                }),
-            ))
-            .expect("the revision builds");
-        let schema = staged.schema();
-        let columns = schema
-            .fields()
-            .iter()
-            .zip(staged.columns())
-            .map(|(field, column)| {
-                if field.name().starts_with("expected_") {
-                    new_null_array(field.data_type(), 1)
-                } else {
-                    Arc::clone(column)
-                }
-            })
-            .collect();
-        let staged = RecordBatch::try_new(schema, columns).expect("a revision without totals");
-        warehouse.hold(RunsTable::NAME, 1, staged);
+        // Terminal revisions that expect nothing, one without its three
+        // totals and one without its closed sequence.
+        for (run, missing) in [(untotalled, "expected_"), (unclosed, "closed_sequence")] {
+            let staged = Warehouse::operation(run, 1)
+                .revision(&revision(
+                    0,
+                    Some(Completion {
+                        closed_sequence: 1,
+                        parameters: 0,
+                        metric_rows: 0,
+                        association_rows: 0,
+                    }),
+                ))
+                .expect("the revision builds");
+            let schema = staged.schema();
+            let columns = schema
+                .fields()
+                .iter()
+                .zip(staged.columns())
+                .map(|(field, column)| {
+                    if field.name().starts_with(missing) {
+                        new_null_array(field.data_type(), 1)
+                    } else {
+                        Arc::clone(column)
+                    }
+                })
+                .collect();
+            let staged = RecordBatch::try_new(schema, columns).expect("an incomplete revision");
+            warehouse.hold(RunsTable::NAME, 1, staged);
+        }
         warehouse.revise(
             impossible,
             1,
@@ -1824,13 +1829,15 @@ mod tests {
             ),
         );
 
-        for run in [untotalled, impossible] {
+        for run in [untotalled, unclosed, impossible] {
             let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
             assert_eq!(recorded.revision.status, RunStatus::Finished);
             assert!(!recorded.complete, "{run} certifies nothing");
         }
         assert!(warehouse.selected(true).await.is_empty());
-        assert_eq!(warehouse.selected(false).await, [untotalled, impossible]);
+        let mut pending = warehouse.selected(false).await;
+        pending.sort();
+        assert_eq!(pending, [untotalled, unclosed, impossible]);
     }
 
     /// The latest observation of a series is its highest step, then its

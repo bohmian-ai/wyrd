@@ -263,6 +263,9 @@ fn position<T: serde::de::DeserializeOwned>(cursor: &str) -> Result<T, WyrdError
 struct SearchPosition {
     /// Content hash of the query without its paging.
     query: String,
+    /// The exact Experiment version the first page selected, when the query
+    /// names an Experiment.
+    experiment: Option<String>,
     /// Sorted value of the previous page's last Run; absent when it has
     /// none.
     value: Option<f64>,
@@ -1166,8 +1169,9 @@ impl<'a> Tracking<'a> {
     ///
     /// The registry resolves the exact Cards the query names; Bifrost alone
     /// selects, filters, orders and pages the Runs, over the whole recorded
-    /// history. A cursor continues after the sorted value and Run its page
-    /// ended at, in whatever the Runs currently record.
+    /// history. A cursor continues the exact Experiment version its first
+    /// page selected, after the sorted value and Run its page ended at, in
+    /// whatever the Runs currently record.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid query or a
@@ -1199,7 +1203,7 @@ impl<'a> Tracking<'a> {
                         "belongs to another query",
                     ));
                 }
-                Some((position.value, position.after))
+                Some(position)
             }
             None => None,
         };
@@ -1212,8 +1216,13 @@ impl<'a> Tracking<'a> {
         // Resolve every Card the query names once; one that does not exist
         // matches no Run.
         let mut conn = self.conn().await?;
+        // A continued search keeps the exact Experiment its first page
+        // selected, whatever the name selects by now.
         let experiment = match &query.experiment {
             None => None,
+            Some(_) if after.is_some() => after
+                .as_ref()
+                .and_then(|position| position.experiment.clone()),
             Some(ExperimentSelector::Exact(card)) => match Self::uid(&mut conn, card).await? {
                 Some(uid) => Some(uid),
                 None => return Ok(empty),
@@ -1310,7 +1319,7 @@ impl<'a> Tracking<'a> {
             complete_only: !query.include_pending,
             order_by,
             direction,
-            after,
+            after: after.map(|position| (position.value, position.after)),
             limit: size + 1,
         };
 
@@ -1321,6 +1330,7 @@ impl<'a> Tracking<'a> {
         let next_cursor = match selected.last() {
             Some((after, value)) if more => Some(cursor(&SearchPosition {
                 query: identity,
+                experiment: experiment.clone(),
                 value: *value,
                 after: *after,
             })?),
@@ -1522,14 +1532,20 @@ mod tests {
         let after = Uuid::from_u128(7);
         let token = cursor(&SearchPosition {
             query: "digest".to_owned(),
+            experiment: Some("experiment-uid".to_owned()),
             value: Some(0.9),
             after,
         })
         .expect("a position encodes");
         let read: SearchPosition = position(&token).expect("its own cursor decodes");
         assert_eq!(
-            (read.query.as_str(), read.value, read.after),
-            ("digest", Some(0.9), after)
+            (
+                read.query.as_str(),
+                read.experiment.as_deref(),
+                read.value,
+                read.after
+            ),
+            ("digest", Some("experiment-uid"), Some(0.9), after)
         );
 
         let refused = position::<SearchPosition>("not-a-cursor").expect_err("a forged cursor");

@@ -11,7 +11,7 @@ use wyrd_ai::experiments::{
     Parameter, ParameterValue, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
     RunStatus, SortDirection, SourceFilter, StartRun,
 };
-use wyrd_ai::verify::{Artifact, Data, Model};
+use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::github::GithubAppMock;
 
@@ -1119,4 +1119,307 @@ async fn runs_are_found_by_what_they_recorded() {
     assert!(refused.code().contains("_403_"), "{refused:?}");
 
     idle.end(RunStatus::Killed).await.expect("the Run ends");
+}
+
+/// Every Run the pages of `query` return, `limit` at a time, in order.
+///
+/// # Panics
+/// Panics when a page fails, or a page that is not the last is empty.
+async fn every_page(experiments: &Experiments, query: &RunQuery, limit: u32) -> Vec<RunId> {
+    let mut runs = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = experiments
+            .search_runs(&RunQuery {
+                limit: Some(limit),
+                cursor: cursor.take(),
+                ..query.clone()
+            })
+            .await
+            .expect("the page answers");
+        assert!(
+            !page.items.is_empty() || page.next_cursor.is_none(),
+            "an empty page claims more Runs"
+        );
+        runs.extend(page.items.into_iter().map(|run| run.run_id));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return runs,
+        }
+    }
+}
+
+/// Search `query` until it selects `count` Runs, and return them in order.
+///
+/// # Panics
+/// Panics when the search never selects `count` Runs within [`VISIBLE`].
+async fn found_until(experiments: &Experiments, query: &RunQuery, count: usize) -> Vec<RunId> {
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    loop {
+        let runs = every_page(experiments, query, 200).await;
+        if runs.len() == count {
+            return runs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the search selects {} Runs, never {count}",
+            runs.len()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A scientist who has run more than a thousand trials of one Experiment
+/// still finds the oldest one: by the parameter only it fixed, as the best
+/// score, and as the latest to finish. Pages enumerate every trial exactly
+/// once, and a trial whose recording is pending is left out before a page
+/// is cut, not after.
+///
+/// # Panics
+/// Panics when the oldest trial is not found or ranked, a page repeats or
+/// skips a trial, or a pending trial takes a complete one's place.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+
+    // The oldest trial is the only one with this depth and has the best
+    // complete score. It keeps training while a thousand others come and go.
+    let veteran = trial(&experiments, "sweep", "veteran").await;
+    let veteran_id = veteran.run_id().clone();
+    let experiment = veteran.experiment_ref().clone();
+    veteran
+        .log_parameter(Parameter::new("max_depth", 99_i64).expect("valid"))
+        .expect("the parameter queues");
+    veteran
+        .log_metric(sample("auc", 0.99, 1))
+        .expect("the metric queues");
+
+    let mut newer = tokio::task::JoinSet::new();
+    for chunk in 0..20 {
+        for position in 0..50 {
+            let experiments = experiments.clone();
+            newer.spawn(async move {
+                let name = format!("trial-{chunk}-{position}");
+                let run = trial(&experiments, "sweep", &name).await;
+                run.log_parameter(Parameter::new("max_depth", 4_i64).expect("valid"))
+                    .expect("the parameter queues");
+                run.log_metric(sample("auc", 0.5, 1))
+                    .expect("the metric queues");
+                run.end(RunStatus::Finished)
+                    .await
+                    .expect("the Run ends")
+                    .run_id
+            });
+        }
+        // One chunk of trials at a time, as a sweep runs them.
+        while newer.len() > 50 {
+            newer.join_next().await.expect("a trial").expect("it ends");
+        }
+    }
+    while let Some(ended) = newer.join_next().await {
+        ended.expect("the trial ends");
+    }
+
+    // The newest trial scores higher still but is running: pending.
+    let unfinished = trial(&experiments, "sweep", "unfinished").await;
+    let unfinished_id = unfinished.run_id().clone();
+    unfinished
+        .log_metric(sample("auc", 1.0, 1))
+        .expect("the metric queues");
+    veteran
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+
+    let all = RunQuery {
+        experiment: Some(ExperimentSelector::Exact(experiment)),
+        ..RunQuery::default()
+    };
+    let complete = RunQuery {
+        include_pending: false,
+        ..all.clone()
+    };
+    let best = RunSort::Metric {
+        name: "auc".to_owned(),
+        model: None,
+        data: None,
+        direction: SortDirection::Desc,
+    };
+
+    // Every trial becomes visible: 1,001 complete and one pending.
+    let finished = found_until(&experiments, &complete, 1_001).await;
+    let recorded = found_until(
+        &experiments,
+        &RunQuery {
+            sort: Some(best.clone()),
+            metrics: vec![MetricPredicate {
+                name: "auc".to_owned(),
+                op: Comparison::Gt,
+                value: 0.0,
+                model: None,
+                data: None,
+            }],
+            ..all.clone()
+        },
+        1_002,
+    )
+    .await;
+
+    // Pages enumerate every trial once.
+    let distinct = |runs: &[RunId]| {
+        runs.iter()
+            .map(RunId::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(distinct(&finished), 1_001);
+    assert_eq!(distinct(&recorded), 1_002);
+    assert!(!finished.contains(&unfinished_id));
+
+    // The oldest trial is the latest to finish, the best complete score,
+    // and the only one with its depth.
+    assert_eq!(finished.first(), Some(&veteran_id));
+    assert_eq!(recorded[..2], [unfinished_id.clone(), veteran_id.clone()]);
+    let first = async |query: RunQuery| {
+        let page = experiments
+            .search_runs(&RunQuery {
+                limit: Some(1),
+                ..query
+            })
+            .await
+            .expect("the search answers");
+        (
+            page.items.into_iter().map(|run| run.run_id).next(),
+            page.next_cursor.is_some(),
+        )
+    };
+    // The pending best is left out before the page is cut: the page of one
+    // holds the best complete trial and more follow.
+    assert_eq!(
+        first(RunQuery {
+            sort: Some(best.clone()),
+            ..complete.clone()
+        })
+        .await,
+        (Some(veteran_id.clone()), true)
+    );
+    assert_eq!(
+        first(RunQuery {
+            sort: Some(best),
+            ..all.clone()
+        })
+        .await,
+        (Some(unfinished_id), true)
+    );
+    assert_eq!(
+        first(RunQuery {
+            parameters: [("max_depth".to_owned(), ParameterValue::Int(99))].into(),
+            ..all
+        })
+        .await,
+        (Some(veteran_id), false)
+    );
+
+    unfinished
+        .end(RunStatus::Killed)
+        .await
+        .expect("the Run ends");
+}
+
+/// A search by Experiment name continues in the version it began with: a
+/// version published between pages changes what a fresh search selects,
+/// never what a cursor continues. Trials with the same score page in one
+/// stable order, each exactly once.
+///
+/// # Panics
+/// Panics when a continued page leaves the first version, repeats or skips
+/// a trial, or a fresh search does not select the new version.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_named_search_continues_the_version_it_began_with() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment).await;
+    let cards = deployment.cards().await;
+    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
+    let scored = async |run_name: &str| {
+        let run = trial(&experiments, "paging", run_name).await;
+        run.log_metric(sample("auc", 0.5, 1))
+            .expect("the metric queues");
+        let ended = run.end(RunStatus::Finished).await.expect("the Run ends");
+        read_until(&experiments, &ended.run_id, complete)
+            .await
+            .summary
+    };
+
+    // Three trials of the first version tie on their score.
+    let mut first_version = Vec::new();
+    for run_name in ["one", "two", "three"] {
+        first_version.push(scored(run_name).await);
+    }
+    let original = first_version[0].experiment_ref.clone();
+    let mut expected: Vec<RunId> = first_version.iter().map(|run| run.run_id.clone()).collect();
+    expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+
+    let by_name = || RunQuery {
+        experiment: Some(ExperimentSelector::Name(original.name.clone())),
+        sort: Some(RunSort::Metric {
+            name: "auc".to_owned(),
+            model: None,
+            data: None,
+            direction: SortDirection::Desc,
+        }),
+        limit: Some(1),
+        ..RunQuery::default()
+    };
+    let page = experiments
+        .search_runs(&by_name())
+        .await
+        .expect("the page answers");
+    let mut paged: Vec<RunId> = page.items.iter().map(|run| run.run_id.clone()).collect();
+    let mut cursor = page.next_cursor;
+    assert!(cursor.is_some(), "more trials follow the first");
+
+    // A second version is published and gets a trial of its own.
+    let published = cards
+        .declare(Experiment::new("paging", None).description("Second protocol"))
+        .await
+        .expect("a second version declares")
+        .root;
+    assert_ne!(published.version, original.version);
+    let fresh = scored("fresh").await;
+    assert_eq!(fresh.experiment_ref, published);
+
+    // The cursor continues the first version to its end.
+    while let Some(next) = cursor.take() {
+        let page = experiments
+            .search_runs(&RunQuery {
+                cursor: Some(next),
+                ..by_name()
+            })
+            .await
+            .expect("the page answers");
+        paged.extend(page.items.into_iter().map(|run| {
+            assert_eq!(run.experiment_ref, original);
+            run.run_id
+        }));
+        cursor = page.next_cursor;
+    }
+    assert_eq!(paged, expected);
+
+    // A fresh search by the same name selects the new version.
+    let selected = experiments
+        .search_runs(&by_name())
+        .await
+        .expect("the search answers");
+    assert_eq!(
+        selected
+            .items
+            .iter()
+            .map(|run| &run.run_id)
+            .collect::<Vec<_>>(),
+        [&fresh.run_id]
+    );
+    assert_eq!(selected.next_cursor, None);
 }

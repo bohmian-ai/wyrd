@@ -66,6 +66,7 @@ impl Mcp {
 
 pub(crate) mod bifrost;
 pub(crate) mod cards;
+mod experiments;
 mod gateway;
 /// Tenant GitHub connection over MCP.
 mod github;
@@ -171,8 +172,8 @@ impl WyrdMcpHandler {
     ///
     /// Ordinary startup — production and an ordinary `WyrdTestServer` alike —
     /// advertises the three read-only Bifrost tools, the read-only principal
-    /// credential listing, the Card, Verification, Operator connection and
-    /// GitHub connection read tools, and the gateway tools, whose replacement and delete
+    /// credential listing, the Card, Verification, Experiment tracking, Operator
+    /// connection and GitHub connection read tools, and the gateway tools, whose replacement and delete
     /// operations require explicit gateway write or delete scopes at dispatch.
     /// Principal write tools are per caller and the test-support probe is
     /// opt-in, so neither belongs here.
@@ -181,6 +182,7 @@ impl WyrdMcpHandler {
         catalog.extend(principals::descriptors_unscoped());
         catalog.extend(cards::descriptors());
         catalog.extend(verification::descriptors_unscoped());
+        catalog.extend(experiments::descriptors_unscoped());
         catalog.extend(operators::descriptors_unscoped());
         catalog.extend(github::descriptors_unscoped());
         catalog.extend(gateway::descriptors_unscoped());
@@ -231,6 +233,7 @@ impl ServerHandler for WyrdMcpHandler {
             .chain(principals::admin_descriptors())
             .chain(verification::write_descriptors())
             .chain(verification::approve_descriptors())
+            .chain(experiments::write_descriptors())
             .chain(operators::write_descriptors())
             .chain(github::write_descriptors())
             .chain(gateway::descriptors())
@@ -265,6 +268,9 @@ impl ServerHandler for WyrdMcpHandler {
             }
             if verification::may_approve(&caller) {
                 catalog.extend(verification::approve_descriptors());
+            }
+            if experiments::may_record(&caller) {
+                catalog.extend(experiments::write_descriptors());
             }
             if operators::may_manage(&caller) {
                 catalog.extend(operators::write_descriptors());
@@ -466,6 +472,13 @@ impl WyrdMcpHandler {
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
+            name if experiments::TOOLS.contains(&name) => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited by the operation.
+                self.mcp_experiments(name, caller, request.arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
             name if gateway::TOOLS.contains(&name) => {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 self.gateway_tool(name, caller, request.arguments).await
@@ -568,7 +581,9 @@ pub(crate) fn wyrd_error_to_mcp(error: WyrdError) -> ErrorData {
 
 #[cfg(test)]
 mod tests {
-    use super::{WyrdMcpHandler, gateway, github, operators, principals, verification};
+    use super::{
+        WyrdMcpHandler, experiments, gateway, github, operators, principals, verification,
+    };
 
     /// Top-level input keywords OpenAI function tools refuse, rejecting the
     /// whole tool list when any advertised tool carries one.
@@ -590,6 +605,7 @@ mod tests {
             .chain(principals::admin_descriptors())
             .chain(verification::write_descriptors())
             .chain(verification::approve_descriptors())
+            .chain(experiments::write_descriptors())
             .chain(operators::write_descriptors())
             .chain(github::write_descriptors())
             .chain(gateway::descriptors())

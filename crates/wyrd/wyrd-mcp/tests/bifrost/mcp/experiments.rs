@@ -18,7 +18,11 @@ mod pg_tests {
     use rmcp::service::{RoleClient, RunningService};
     use secrecy::ExposeSecret as _;
     use serde_json::{Value as JsonValue, json};
+    use wyrd_client::WyrdClient;
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::experiments::{Experiments, RunId};
     use wyrd_client::transport::credential::ResolvedCredential;
+    use wyrd_client::transport::{GrpcConfig, HttpConfig};
     use wyrd_testing::WyrdTestServer;
 
     /// How long a read may take to show records the server accepted.
@@ -214,6 +218,30 @@ mod pg_tests {
         )?;
         assert!(denied.contains("WYRD_PERMISSION_403"), "{denied}");
 
+        // Later scores and one hardware sample, apart from the user metrics.
+        let later = json!({
+            "run_id": run_id,
+            "idempotency_key": "01a1fc00-0000-7000-8000-000000000005",
+            "metrics": [
+                {"name": "auc", "value": 0.92, "step": 2, "timestamp": "2026-11-20T00:01:00Z"},
+                {"name": "auc", "value": 0.95, "step": 3, "timestamp": "2026-11-20T00:02:00Z"},
+            ],
+            "hardware": {"enabled": true, "measurements": ["cpu_percent"]},
+            "hardware_measurements": [{
+                "producer_id": "mcp-host",
+                "name": "cpu_percent",
+                "value": 41.5,
+                "observed_at": "2026-11-20T00:01:00Z",
+                "unit": "percent",
+                "scope": "host",
+            }],
+        });
+        structured(
+            editor
+                .call_tool(call("experiments.record", &later)?)
+                .await?,
+        )?;
+
         let ended = structured(
             editor
                 .call_tool(call(
@@ -268,12 +296,73 @@ mod pg_tests {
                 .await?,
         )?;
         let points = history["items"].as_array().ok_or("a page of points")?;
+        let values: Vec<&JsonValue> = points.iter().map(|point| &point["value"]).collect();
         assert_eq!(
-            points.len(),
-            1,
+            values,
+            [&json!(0.9), &json!(0.92), &json!(0.95)],
             "the retried batch recorded once: {history}"
         );
-        assert_eq!(points[0]["value"], 0.9);
+
+        // A half-open observation window, newest step first.
+        let window = structured(
+            viewer
+                .call_tool(call(
+                    "experiments.get_metric_history",
+                    &json!({
+                        "run_id": run_id,
+                        "name": "auc",
+                        "observed_from": "2026-11-20T00:01:00Z",
+                        "observed_before": "2026-11-20T00:02:00Z",
+                        "order": "step",
+                        "direction": "desc",
+                    }),
+                )?)
+                .await?,
+        )?;
+        let steps: Vec<&JsonValue> = window["items"]
+            .as_array()
+            .ok_or("a page of points")?
+            .iter()
+            .map(|point| &point["step"])
+            .collect();
+        assert_eq!(steps, [&json!(2)], "{window}");
+        let removed = refusal(
+            viewer
+                .call_tool(call(
+                    "experiments.get_metric_history",
+                    &json!({"run_id": run_id, "name": "auc", "model": "Model/m@1.0.0"}),
+                )?)
+                .await,
+        )?;
+        assert!(
+            removed.contains("unknown field `model`"),
+            "metrics carry no Model context: {removed}"
+        );
+
+        // MCP answers what the shared Rust client reads.
+        assert_eq!(
+            record["hardware"],
+            json!({"enabled": true, "measurements": ["cpu_percent"]})
+        );
+        assert_eq!(record["table_outputs"], json!([]));
+        let reader = server
+            .bootstrap_service("mcp-tracking-reader", &["viewer"])
+            .await?;
+        let reader = Experiments::connect_with(&WyrdClient::with_config(ClientConfig {
+            grpc: GrpcConfig {
+                endpoint: server.grpc_url().ok_or("a gRPC URL")?,
+                ..GrpcConfig::default()
+            },
+            http: HttpConfig {
+                base_url: server.base_url().ok_or("an HTTP URL")?.to_owned(),
+                ..HttpConfig::default()
+            },
+            credential: Some(reader.api_key().ok_or("a machine API key")?.clone()),
+            ..ClientConfig::default()
+        })?)
+        .await?;
+        let read = reader.get_run(&RunId::from_string(run_id.clone())).await?;
+        assert_eq!(serde_json::to_value(&read)?, record);
 
         let found = structured(
             viewer
@@ -291,6 +380,34 @@ mod pg_tests {
         let runs = found["items"].as_array().ok_or("a page of Runs")?;
         assert_eq!(runs.len(), 1, "{found}");
         assert_eq!(runs[0]["run_id"], run_id.as_str());
+        let ended_at = record["ended_at"].as_str().ok_or("an end time")?;
+        for (bounds, expected) in [
+            (json!({"ended_from": ended_at}), 1),
+            (json!({"ended_before": ended_at}), 0),
+            (json!({"started_from": "2999-01-01T00:00:00Z"}), 0),
+            (
+                json!({"metric_observed_before": "2026-11-20T00:01:00Z",
+                    "metrics": [{"name": "auc", "op": "lt", "value": 0.91}]}),
+                1,
+            ),
+            (
+                json!({"metrics": [{"name": "auc", "op": "lt", "value": 0.91}]}),
+                0,
+            ),
+        ] {
+            let mut bounded = bounds.clone();
+            bounded["experiment"] = json!("ranking");
+            let found = structured(
+                viewer
+                    .call_tool(call("experiments.search_runs", &bounded)?)
+                    .await?,
+            )?;
+            assert_eq!(
+                found["items"].as_array().map(Vec::len),
+                Some(expected),
+                "{bounds}: {found}"
+            );
+        }
 
         let outputs = structured(
             viewer

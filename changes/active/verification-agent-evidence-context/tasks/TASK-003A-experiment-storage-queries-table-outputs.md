@@ -462,9 +462,9 @@ invariants need regression proof, not a claim of new RED evidence.
    - Diagnosis: `missing_or_invalid_completion_evidence_stays_pending` failed with a SQL `ParserError`.
      - Cause (confirmed by a read-only diagnostician): the test harness `Warehouse::settled(&[])` built `run_id IN ()`. Production `recorded` guards against empty input.
      - Fix site: the harness guard. No production caller was affected.
-   - Regression before the harness fix: SDK tracking journeys 15 passed, wyrd-testing tracking journeys 3 passed, `check:tenant-isolation` passed.
-     After the harness and clippy fixes: experiments units: ──────────── Summary [ 1.759s] 11 tests run: 11 passed, 695 skipped; clippy: see the note below.
-   - Status: IN PROGRESS. See "Where work stopped".
+   - Regression after the harness and clippy fixes (2026-11-22): `mise run lints` passed; server tracking journeys `-p wyrd-testing --test server --run-ignored=all -E 'test(/^experiment_tracking::/)'` 3 passed; SDK tracking journeys `-p wyrd-ai --test integration --run-ignored=all -E 'test(/experiment_tracking::/)'` 15 passed; experiments units 11 passed.
+   - Complete-only refill cost: each refill round reads `recorded` for that page's Run IDs only (one Run-revision read, plus one count per output table present). The work is page-sized, not history-sized. Accepted as is.
+   - Status: PASS.
    - TDD: PASS for output counting (unit RED first). VIOLATED for the complete-only page refill and the coordination-row removal: the journey came after the code. Mutants show the assertions bite.
 9. **Deliver the revised contract to its consumers** (REQ-003, REQ-006–009).
    Drive the affected existing HTTP, MCP and CLI recording/search/history flows
@@ -485,11 +485,7 @@ Work was paused at the maintainer's request.
 - Scenarios 1–7.
 - Scenario 8 code and tests, committed as work in progress.
 
-**Scenario 8 remaining:**
-- Re-run the S8 journey and both tracking journey sets after the last harness and clippy fixes.
-- Confirm `clippy output: error: unnecessary use of `clone` to create a slice from a reference    --> crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs:737:5     | 737 |     assert_eq!(found().await?, [run_id.clone()]);     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^     |     = help: for further in`.
-- Decide whether `select`'s extra `recorded` read per complete-only page is acceptable. Today it adds one read per page even when no Run has outputs.
-- Mark S8 PASS.
+**Scenario 8:** done (2026-11-22, resumed session).
 
 **Scenario 9 not started:**
 - HTTP, MCP and CLI flows.

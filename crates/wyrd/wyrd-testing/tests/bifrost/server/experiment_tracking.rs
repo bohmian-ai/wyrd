@@ -734,7 +734,7 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
             .map(|run| run.run_id)
             .collect())
     };
-    assert_eq!(found().await?, [run_id.clone()]);
+    assert_eq!(found().await?, std::slice::from_ref(&run_id));
 
     // Without the coordination row every read still answers from Bifrost.
     let removed = sqlx::query("DELETE FROM wyrd.experiment_runs WHERE run_id = $1")
@@ -747,7 +747,7 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
         .get_metric_history(&run_id, "loss", &MetricHistoryQuery::default())
         .await?;
     assert_eq!(history.items.len(), 1);
-    assert_eq!(found().await?, [run_id.clone()]);
+    assert_eq!(found().await?, std::slice::from_ref(&run_id));
     let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
     let rows: Vec<Counted> = reader
         .sql_as(

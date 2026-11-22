@@ -1,11 +1,25 @@
 //! Experiment tracking over plain HTTP: the typed request documents and
 //! stable errors a caller without an SDK depends on.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use arrow::array::{ArrayRef, Float64Array, StringArray};
+use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
+use wyrd_client::WyrdClient;
+use wyrd_client::bifrost::{
+    Bifrost, BifrostGrpcTransport, BifrostIngestSink, BifrostOptions, BifrostTransportConfig,
+    IngestTransport, QueryParam,
+};
+use wyrd_client::config::ClientConfig;
+use wyrd_client::experiments::{Experiments, Metric, RunId, RunStatus, StartRun};
+use wyrd_client::transport::{GrpcConfig, HttpConfig};
+use wyrd_queue::{ClientByteGuard, DurableBatchAck, QueueConfig, SealedBatch, SinkError};
+use wyrd_spec::error::WyrdError;
 use wyrd_testing::WyrdTestServer;
 
 use super::query::ServerJourneyError;
@@ -260,6 +274,285 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["details"]["field"], "cursor");
 
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The real gRPC transport with two deterministic faults at the ingest seam:
+/// the first output batch is committed but its acknowledgement is lost once,
+/// and the third batch is refused.
+struct FaultingTransport {
+    /// The authenticated real gRPC transport under test.
+    inner: BifrostGrpcTransport,
+    /// Batch ids seen at the seam, one entry per attempt.
+    attempts: Mutex<Vec<[u8; 16]>>,
+}
+
+impl FaultingTransport {
+    /// The distinct batch ids seen, in first-attempt order, each with its
+    /// number of attempts.
+    ///
+    /// # Panics
+    /// Panics if the attempt recorder mutex is poisoned.
+    fn batches(&self) -> Vec<([u8; 16], usize)> {
+        let attempts = self.attempts.lock().expect("attempt recorder");
+        let mut batches: Vec<([u8; 16], usize)> = Vec::new();
+        for id in attempts.iter() {
+            match batches.iter_mut().find(|(seen, _)| seen == id) {
+                Some((_, count)) => *count += 1,
+                None => batches.push((*id, 1)),
+            }
+        }
+        batches
+    }
+}
+
+#[async_trait]
+impl IngestTransport<ClientByteGuard> for FaultingTransport {
+    /// Forward the exact batch, losing the first batch's first acknowledgement
+    /// after the server committed it and refusing the third batch.
+    ///
+    /// # Errors
+    /// The injected faults, or the real transport's outcome.
+    ///
+    /// # Panics
+    /// Panics if the attempt recorder mutex is poisoned.
+    async fn insert_batch(
+        &self,
+        batch: &SealedBatch<ClientByteGuard>,
+    ) -> Result<DurableBatchAck, SinkError> {
+        self.attempts
+            .lock()
+            .expect("attempt recorder")
+            .push(batch.batch_id);
+        let batches = self.batches();
+        let position = batches
+            .iter()
+            .position(|(id, _)| *id == batch.batch_id)
+            .expect("the batch was just recorded");
+        if position == 2 {
+            return Err(SinkError::Terminal(WyrdError::internal(
+                "injected ingest failure",
+            )));
+        }
+        let ack = IngestTransport::insert_batch(&self.inner, batch).await?;
+        if position == 0 && batches[0].1 == 1 {
+            return Err(SinkError::Retryable(WyrdError::ServiceUnavailable {
+                message: "injected lost acknowledgement".to_owned(),
+                details: json!({}),
+            }));
+        }
+        Ok(ack)
+    }
+}
+
+/// Output row counts of one Run.
+#[derive(Debug, serde::Deserialize)]
+struct Counted {
+    /// Visible rows.
+    rows: i64,
+    /// Distinct labels among them.
+    labels: i64,
+}
+
+/// `rows` labelled predictions, `row-000000` onward.
+///
+/// # Errors
+/// Returns the batch assembly failure.
+fn predictions(rows: usize) -> Result<RecordBatch, ServerJourneyError> {
+    let labels: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|row| format!("row-{row:06}")),
+    ));
+    let scores: ArrayRef = Arc::new(Float64Array::from_iter_values(
+        (0..rows).map(|row| f64::from(u32::try_from(row).unwrap_or(u32::MAX))),
+    ));
+    Ok(RecordBatch::try_from_iter([
+        ("label", labels),
+        ("score", scores),
+    ])?)
+}
+
+/// A large output is delivered in several transport batches. A replayed
+/// accepted batch counts once, a later refused batch keeps the accepted ones
+/// and stops the Run from finishing, a failed end retains the accepted total,
+/// and calling again is a new append.
+///
+/// # Errors
+/// Returns the server, bootstrap, or request failure.
+///
+/// # Panics
+/// Panics when a batch is counted twice or lost, the failure is hidden, or
+/// the Run finishes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let tenant = server.data_tenant_id();
+    let writer = server
+        .bootstrap_service_in_tenant(tenant, "table-output-writer", &["admin"])
+        .await?;
+    let client = WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().ok_or("a gRPC URL")?,
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: server.base_url().ok_or("an HTTP URL")?.to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(writer.api_key().ok_or("a machine API key")?.clone()),
+        ..ClientConfig::default()
+    })?;
+    let transport = Arc::new(FaultingTransport {
+        inner: BifrostGrpcTransport::connect_with_config(
+            &client,
+            BifrostTransportConfig::with_max_frame_retries(1),
+        )
+        .await?,
+        attempts: Mutex::new(Vec::new()),
+    });
+    let faulted = Bifrost::with_sink(
+        &client,
+        None,
+        Arc::new(BifrostIngestSink::new(transport.clone())),
+        QueueConfig::default(),
+    );
+    let experiments = Experiments::connect_with(&client).await?;
+    let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
+    let counted = async |table: &str, run_id: &RunId| -> Result<Counted, ServerJourneyError> {
+        let rows: Vec<Counted> = reader
+            .sql_as(
+                &format!(
+                    "SELECT count(*) AS rows, count(DISTINCT label) AS labels \
+                       FROM {table} WHERE run_id = $1"
+                ),
+                &[QueryParam::String(run_id.to_string())],
+            )
+            .await?;
+        rows.into_iter().next().ok_or_else(|| "a count row".into())
+    };
+
+    let run = experiments
+        .start_run(StartRun::builder("delivery").run_name("faulted").build()?)
+        .await?
+        .with_bifrost(faulted);
+    let run_id = run.run_id().clone();
+    let total = 200_000;
+    let error = run
+        .log_table("predictions", &predictions(total)?, None)
+        .await
+        .expect_err("the refused batch surfaces");
+    assert!(
+        error.to_string().contains("injected ingest failure"),
+        "{error}"
+    );
+    let batches = transport.batches();
+    assert!(batches.len() >= 3, "the output spans batches: {batches:?}");
+    assert_eq!(
+        batches[0].1, 2,
+        "the lost acknowledgement resent one identity"
+    );
+    assert!(batches[1..].iter().all(|(_, attempts)| *attempts == 1));
+    run.log_metric(Metric::new("loss", 0.1)?)
+        .expect_err("recording stopped with the failure");
+    run.end(RunStatus::Finished)
+        .await
+        .expect_err("a failed delivery cannot finish the Run");
+
+    // Cleanup ends the Run failed; the accepted batches stay and count once.
+    experiments
+        .resume_run(&run_id)
+        .await?
+        .end(RunStatus::Failed)
+        .await?;
+    let deadline = Instant::now() + VISIBLE;
+    let record = loop {
+        let record = experiments.get_run(&run_id).await?;
+        if record
+            .table_outputs
+            .iter()
+            .all(|output| output.expected_rows.is_some())
+            && !record.table_outputs.is_empty()
+        {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Run never closed: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(record.summary.status, RunStatus::Failed);
+    let output = &record.table_outputs[0];
+    let visible = counted(&output.table_name, &run_id).await?;
+    assert_eq!(
+        visible.rows, visible.labels,
+        "no accepted row is duplicated"
+    );
+    assert!(
+        0 < visible.rows && visible.rows < i64::try_from(total)?,
+        "only the accepted batches remain: {visible:?}"
+    );
+    assert_eq!(output.expected_rows, Some(visible.rows));
+
+    // Calling again is a new append, never a replay of the earlier call.
+    let again = experiments
+        .start_run(StartRun::builder("delivery").run_name("repeated").build()?)
+        .await?;
+    let small = predictions(3)?;
+    let first = again.log_table("predictions", &small, None).await?;
+    assert_eq!(again.log_table("predictions", &small, None).await?, first);
+    let registered = again
+        .log_table("registered-only", &predictions(0)?, None)
+        .await?;
+    let again_id = again.run_id().clone();
+    again.end(RunStatus::Finished).await?;
+    let repeated = counted(&first.table_name, &again_id).await?;
+    assert_eq!((repeated.rows, repeated.labels), (6, 3));
+    let closed = experiments.get_run(&again_id).await?;
+
+    // Large rows clustered at the end still fit: an oversized slice is split.
+    let clustered = experiments
+        .start_run(
+            StartRun::builder("delivery")
+                .run_name("clustered")
+                .build()?,
+        )
+        .await?;
+    let labels: ArrayRef = Arc::new(StringArray::from_iter_values((0..1_000).map(|row| {
+        let label = format!("row-{row:06}");
+        if row < 950 {
+            label
+        } else {
+            label + &"x".repeat(400_000)
+        }
+    })));
+    let scores: ArrayRef = Arc::new(Float64Array::from_iter_values((0..1_000).map(f64::from)));
+    let wide = clustered
+        .log_table(
+            "clustered",
+            &RecordBatch::try_from_iter([("label", labels), ("score", scores)])?,
+            None,
+        )
+        .await?;
+    let clustered_id = clustered.run_id().clone();
+    clustered.end(RunStatus::Finished).await?;
+    let delivered = counted(&wide.table_name, &clustered_id).await?;
+    assert_eq!((delivered.rows, delivered.labels), (1_000, 1_000));
+    let expected = |table: &str| {
+        closed
+            .table_outputs
+            .iter()
+            .find(|output| output.table_name == table)
+            .and_then(|output| output.expected_rows)
+    };
+    assert_eq!(expected(&first.table_name), Some(6));
+    assert_eq!(
+        expected(&registered.table_name),
+        Some(0),
+        "registration alone delivers no rows"
+    );
+    assert_eq!(counted(&registered.table_name, &again_id).await?.rows, 0);
     server.shutdown().await?;
     Ok(())
 }

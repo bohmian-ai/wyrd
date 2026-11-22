@@ -398,6 +398,36 @@ invariants need regression proof, not a claim of new RED evidence.
    alone does not assert row delivery. Tier 1 recording/readback with deterministic
    faults at the existing ingest/acknowledgement seam; no whole-call atomicity or
    implicit whole-call replay is promised.
+   - Journey: `crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs::partial_table_output_delivery_keeps_accepted_batches`.
+     It sits beside the scribe `ambiguous_retry` journey in wyrd-testing because the fault seam
+     (`Bifrost::with_sink` + `BifrostIngestSink` over the real `BifrostGrpcTransport`) needs the
+     `internal`/`test-support` features that only wyrd-testing enables. This is a mechanical deviation.
+     Command (S7): S1's wrapper with `cargo nextest run --locked -p wyrd-testing --test server --run-ignored=all -E 'test(=experiment_tracking::partial_table_output_delivery_keeps_accepted_batches)'`.
+   - Faults: `FaultingTransport` loses the first batch's first acknowledgement after the server commits it,
+     and refuses the third batch. The run hands that writer to the client through `ExperimentRun::with_bifrost`
+     (internal feature).
+   - RED (2026-11-22): `[WYRD_CLIENT_413_PAYLOAD_TOO_LARGE] payload too large` at the `injected ingest failure`
+     assertion. A 200,000-row output went out as one frame over the ceiling, so there was no multi-batch delivery.
+   - GREEN: 1 passed. `log_table` slices the stamped batch into transport batches of about 2 MiB
+     (`OUTPUT_BATCH_BYTES`). Each slice goes through the existing `write_batch`, which uses `SealedBatchSender`
+     with one UUIDv7 per batch across resends. Each slice is reported only after it is acknowledged.
+     A failure after the first slice stops recording.
+   - Assertions:
+     - The output spans at least 3 batches. The replayed batch was attempted twice under one identity.
+     - The refusal surfaces, `log_metric` and `end(Finished)` are refused, and cleanup `end(Failed)` succeeds.
+     - Visible rows equal distinct labels, so there are no duplicates, and lie strictly between 0 and the total.
+       `expected_rows` equals the visible rows.
+     - A repeated `log_table` of 3 rows appends 6 rows, and `expected_rows` is 6.
+     - A registration-only output closes with `expected_rows` 0 and 0 rows. This already held at GREEN.
+     - 950 small rows followed by 50 rows of about 400 KB each are all delivered (1,000 rows, 1,000 labels).
+       The encoder refuses an oversized slice before it is sent, and the slice is halved and retried.
+   - Mutation (assertion strength only): with halving disabled the journey fails with `ClientPayloadTooLarge`.
+   - Regression: SDK tracking journeys (Summary [ 44.108s] 15 tests run: 15 passed, 220 skipped); wyrd-testing tracking journeys
+     (Summary [ 7.263s] 2 tests run: 2 passed, 66 skipped); client experiments units (Summary [ 0.059s] 7 tests run: 7 passed, 287 skipped);
+     clippy (-D warnings) clean.
+   - Status: PASS.
+   - TDD: VIOLATED for the clustered-rows halving only. The commit review found the gap, and the production code
+     preceded its assertion. Everything else in S7 was test-first.
 8. **Establish completion entirely from visible Bifrost facts** (REQ-002,
    REQ-005–007, REQ-009). Close a Run containing all four child kinds and native
    output rows, withhold one accepted source, then restore visibility. Its terminal

@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
+use wyrd_queue::WyrdQueueError;
 pub use wyrd_spec::card::common::ParameterValue;
 use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::experiment::{
@@ -47,7 +48,7 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 pub use wyrd_spec::vala::ids::RunId;
 
-use crate::bifrost::{Bifrost, BifrostOptions, TableConfig};
+use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
 
 /// Collection path of the tracking Run resource.
@@ -56,6 +57,9 @@ const RUNS: &str = "/v1/experiments/runs";
 const DELIVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// Most records a Run holds locally before logging is refused.
 const QUEUE_CAPACITY: usize = 10_000;
+/// Target in-memory size of one table-output transport batch: half the
+/// default message ceiling, so the encoded frame stays under it.
+const OUTPUT_BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// Columns every native table output is Bloom-filtered on, whatever layout
 /// it declares.
 const IDENTITY_BLOOMS: [&str; 4] = [
@@ -541,6 +545,16 @@ impl ExperimentRun {
         }
     }
 
+    /// Deliver this Run's table outputs through `bifrost` instead of a writer
+    /// connected on first use, so a harness can observe or fault the exact
+    /// ingest seam every output batch crosses.
+    #[cfg(feature = "internal")]
+    #[must_use]
+    pub fn with_bifrost(mut self, bifrost: Bifrost) -> Self {
+        self.outputs.get_mut().bifrost = Some(bifrost);
+        self
+    }
+
     /// Identity of this Run.
     #[must_use]
     pub const fn run_id(&self) -> &RunId {
@@ -732,30 +746,51 @@ impl ExperimentRun {
             return Ok(output);
         }
         let batch = self.stamped(data, outputs.sequence)?;
-        let bifrost = outputs
-            .bifrost
-            .as_ref()
-            .expect("a bound output has its Bifrost writer");
-        if let Err(error) = bifrost.write_batch(&output.table_name, &batch).await {
-            let error = WyrdError::from(error);
-            if !refused(&error) {
-                self.writer.lock().failed = Some(error.clone());
+        // Each slice is one transport batch: its own identity survives resends,
+        // and its rows are reported only once Bifrost has made them durable.
+        // Slices start at the average row size; one the encoder finds over
+        // the frame ceiling was never sent, so it is halved and sent again.
+        let rows = batch.num_rows();
+        let mut per_slice =
+            (rows * OUTPUT_BATCH_BYTES / batch.get_array_memory_size().max(1)).max(1);
+        let mut offset = 0;
+        while offset < rows {
+            let slice = batch.slice(offset, per_slice.min(rows - offset));
+            let bifrost = outputs
+                .bifrost
+                .as_ref()
+                .expect("a bound output has its Bifrost writer");
+            match bifrost.write_batch(&output.table_name, &slice).await {
+                Ok(()) => {}
+                Err(BifrostClientError::Queue(WyrdQueueError::PayloadTooLarge))
+                    if slice.num_rows() > 1 =>
+                {
+                    per_slice = slice.num_rows() / 2;
+                    continue;
+                }
+                Err(error) => {
+                    let error = WyrdError::from(error);
+                    // An accepted slice before this one stays, so only a refusal
+                    // of the first slice leaves the Run able to continue.
+                    if offset > 0 || !refused(&error) {
+                        self.writer.lock().failed = Some(error.clone());
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
+            offset += slice.num_rows();
+            match self
+                .report(&output, i64::try_from(slice.num_rows()).unwrap_or(i64::MAX))
+                .await
+            {
+                Ok(sequence) => outputs.sequence = sequence,
+                Err(error) => {
+                    self.writer.lock().failed = Some(error.clone());
+                    return Err(error);
+                }
+            }
         }
-        match self
-            .report(&output, i64::try_from(batch.num_rows()).unwrap_or(i64::MAX))
-            .await
-        {
-            Ok(sequence) => {
-                outputs.sequence = sequence;
-                Ok(output)
-            }
-            Err(error) => {
-                self.writer.lock().failed = Some(error.clone());
-                Err(error)
-            }
-        }
+        Ok(output)
     }
 
     /// Register the destination of output `name` from `data`'s schema.

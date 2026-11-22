@@ -11,9 +11,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
-use wyrd_client::experiments::{MetricHistoryQuery, RunArtifactsQuery, RunId, RunQuery};
+use wyrd_client::experiments::{
+    MetricHistoryOrder, MetricHistoryQuery, RunArtifactsQuery, RunId, RunQuery, SortDirection,
+};
 
 use crate::card::print_json;
 use crate::error::WyrdCliError;
@@ -109,6 +112,18 @@ pub struct MetricsArgs {
     /// Metric name, as recorded.
     #[arg(value_name = "NAME")]
     pub name: String,
+    /// Earliest observation read, inclusive, as RFC 3339.
+    #[arg(long, value_name = "TIME")]
+    pub observed_from: Option<DateTime<Utc>>,
+    /// Observation the read observations precede, exclusive, as RFC 3339.
+    #[arg(long, value_name = "TIME")]
+    pub observed_before: Option<DateTime<Utc>>,
+    /// Page order: `recorded` (the default), `step` or `observed_at`.
+    #[arg(long, value_parser = wire::<MetricHistoryOrder>)]
+    pub order: Option<MetricHistoryOrder>,
+    /// Direction of the order: `asc` (the default) or `desc`.
+    #[arg(long, value_parser = wire::<SortDirection>)]
+    pub direction: Option<SortDirection>,
     /// Page size and continuation.
     #[command(flatten)]
     pub page: PageArgs,
@@ -136,6 +151,15 @@ impl RunArgs {
     fn id(&self) -> RunId {
         RunId::from_string(self.run_id.clone())
     }
+}
+
+/// Parse a flag value as the wire name of `T`, so the CLI accepts exactly
+/// the values the HTTP query does.
+///
+/// # Errors
+/// Returns the wire decoding failure for a value `T` does not name.
+fn wire<T: DeserializeOwned>(value: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
 }
 
 /// Read the typed request document at `path`.
@@ -203,9 +227,12 @@ pub async fn dispatch(command: ExperimentCommand) -> Result<ExitCode, WyrdCliErr
         }
         ExperimentCommand::Metrics(args) => {
             let query = MetricHistoryQuery {
+                observed_from: args.observed_from,
+                observed_before: args.observed_before,
+                order: args.order,
+                direction: args.direction,
                 cursor: args.page.cursor,
                 limit: args.page.limit,
-                ..MetricHistoryQuery::default()
             };
             let experiments = crate::client::experiments(args.run.endpoint.server.as_str()).await?;
             print_json(

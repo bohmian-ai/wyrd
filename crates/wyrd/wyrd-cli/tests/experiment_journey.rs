@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use wyrd_client::WyrdClient;
+use wyrd_client::config::ClientConfig;
+use wyrd_client::experiments::{Experiments, RunId};
+use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_testing::WyrdTestServer;
 
 use crate::principal_journey::run_cli_async_with_credential;
@@ -137,6 +141,29 @@ async fn experiment_commands_record_and_read_a_trial() {
         "WYRD_PERMISSION_403_DENIED_RBAC",
     );
 
+    // Later scores and one hardware sample, apart from the user metrics.
+    let later = document(
+        dir.path(),
+        "later.json",
+        &json!({
+            "idempotency_key": "01a1fc00-0000-7000-8000-00000000000e",
+            "metrics": [
+                {"name": "auc", "value": 0.92, "step": 2, "timestamp": "2026-11-20T00:01:00Z"},
+                {"name": "auc", "value": 0.95, "step": 3, "timestamp": "2026-11-20T00:02:00Z"},
+            ],
+            "hardware": {"enabled": true, "measurements": ["cpu_percent"]},
+            "hardware_measurements": [{
+                "producer_id": "cli-host",
+                "name": "cpu_percent",
+                "value": 41.5,
+                "observed_at": "2026-11-20T00:01:00Z",
+                "unit": "percent",
+                "scope": "host",
+            }],
+        }),
+    );
+    printed(&run(command(&["record", &run_id, "--file", &later]), &editor).await);
+
     let end = document(
         dir.path(),
         "end.json",
@@ -178,12 +205,96 @@ async fn experiment_commands_record_and_read_a_trial() {
         .await,
     );
     let points = history["items"].as_array().expect("a page of points");
+    let values: Vec<&Value> = points.iter().map(|point| &point["value"]).collect();
     assert_eq!(
-        points.len(),
-        1,
+        values,
+        [&json!(0.9), &json!(0.92), &json!(0.95)],
         "the retried batch recorded once: {history}"
     );
-    assert_eq!(points[0]["value"], 0.9);
+
+    // A half-open observation window, newest step first.
+    let window = printed(
+        &run(
+            command(&[
+                "metrics",
+                &run_id,
+                "auc",
+                "--observed-from",
+                "2026-11-20T00:01:00Z",
+                "--observed-before",
+                "2026-11-20T00:02:00Z",
+                "--order",
+                "step",
+                "--direction",
+                "desc",
+            ]),
+            &viewer,
+        )
+        .await,
+    );
+    let steps: Vec<&Value> = window["items"]
+        .as_array()
+        .expect("a page of points")
+        .iter()
+        .map(|point| &point["step"])
+        .collect();
+    assert_eq!(steps, [&json!(2)], "{window}");
+    let newest = printed(
+        &run(
+            command(&[
+                "metrics",
+                &run_id,
+                "auc",
+                "--order",
+                "step",
+                "--direction",
+                "desc",
+            ]),
+            &viewer,
+        )
+        .await,
+    );
+    assert_eq!(newest["items"][0]["step"], 3, "{newest}");
+    refused(
+        &run(
+            command(&["metrics", &run_id, "auc", "--order", "sideways"]),
+            &viewer,
+        )
+        .await,
+        "--order",
+    );
+
+    // The CLI prints what the shared Rust client reads.
+    assert_eq!(
+        record["hardware"],
+        json!({"enabled": true, "measurements": ["cpu_percent"]})
+    );
+    assert_eq!(record["table_outputs"], json!([]));
+    let reader = Experiments::connect_with(
+        &WyrdClient::with_config(ClientConfig {
+            grpc: GrpcConfig {
+                endpoint: server.grpc_url().expect("a gRPC URL"),
+                ..GrpcConfig::default()
+            },
+            http: HttpConfig {
+                base_url: base.clone(),
+                ..HttpConfig::default()
+            },
+            credential: Some(viewer.clone().into()),
+            ..ClientConfig::default()
+        })
+        .expect("a client is configured"),
+    )
+    .await
+    .expect("the tracking client connects");
+    let read = reader
+        .get_run(&RunId::from_string(run_id.clone()))
+        .await
+        .expect("the Run reads over the shared client");
+    assert_eq!(
+        serde_json::to_value(&read).expect("a record serializes"),
+        record
+    );
 
     let query = document(
         dir.path(),
@@ -201,6 +312,31 @@ async fn experiment_commands_record_and_read_a_trial() {
     assert_eq!(runs[0]["run_id"], run_id.as_str());
     let everything = printed(&run(command(&["list"]), &viewer).await);
     assert_eq!(everything["items"].as_array().map(Vec::len), Some(1));
+    let ended_at = record["ended_at"].as_str().expect("an end time");
+    for (bounds, expected) in [
+        (json!({"ended_from": ended_at}), 1),
+        (json!({"ended_before": ended_at}), 0),
+        (json!({"started_from": "2999-01-01T00:00:00Z"}), 0),
+        (
+            json!({"metric_observed_before": "2026-11-20T00:01:00Z",
+                "metrics": [{"name": "auc", "op": "lt", "value": 0.91}]}),
+            1,
+        ),
+        (
+            json!({"metrics": [{"name": "auc", "op": "lt", "value": 0.91}]}),
+            0,
+        ),
+    ] {
+        let mut bounded = bounds.clone();
+        bounded["experiment"] = json!("ranking");
+        let query = document(dir.path(), "bounded.json", &bounded);
+        let found = printed(&run(command(&["list", "--file", &query]), &viewer).await);
+        assert_eq!(
+            found["items"].as_array().map(Vec::len),
+            Some(expected),
+            "{bounds}: {found}"
+        );
+    }
 
     let outputs = printed(&run(command(&["artifacts", &run_id]), &viewer).await);
     assert_eq!(outputs["items"], json!([]));

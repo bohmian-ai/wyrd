@@ -10,16 +10,22 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
+use uuid::Uuid;
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::{
     Bifrost, BifrostGrpcTransport, BifrostIngestSink, BifrostOptions, BifrostTransportConfig,
     IngestTransport, QueryParam,
 };
 use wyrd_client::config::ClientConfig;
-use wyrd_client::experiments::{Experiments, Metric, RunId, RunStatus, StartRun};
+use wyrd_client::experiments::{
+    CardAssociation, CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement,
+    HardwareScope, Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId,
+    RunQuery, RunRecord, RunStatus, StartRun,
+};
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_queue::{ClientByteGuard, DurableBatchAck, QueueConfig, SealedBatch, SinkError};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::experiment::TableOutputRows;
 use wyrd_testing::WyrdTestServer;
 
 use super::query::ServerJourneyError;
@@ -346,6 +352,54 @@ impl IngestTransport<ClientByteGuard> for FaultingTransport {
     }
 }
 
+/// An SDK client of a new tenant administrator `name` over HTTP and gRPC.
+///
+/// # Errors
+/// Returns the bootstrap or client configuration failure.
+async fn sdk_client(server: &WyrdTestServer, name: &str) -> Result<WyrdClient, ServerJourneyError> {
+    let writer = server
+        .bootstrap_service_in_tenant(server.data_tenant_id(), name, &["admin"])
+        .await?;
+    Ok(WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().ok_or("a gRPC URL")?,
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: server.base_url().ok_or("an HTTP URL")?.to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(writer.api_key().ok_or("a machine API key")?.clone()),
+        ..ClientConfig::default()
+    })?)
+}
+
+/// Read `run_id` until `ready` accepts the record.
+///
+/// # Errors
+/// Returns the read failure.
+///
+/// # Panics
+/// Panics when no record is accepted within [`VISIBLE`].
+async fn read_until(
+    experiments: &Experiments,
+    run_id: &RunId,
+    ready: impl Fn(&RunRecord) -> bool,
+) -> Result<RunRecord, ServerJourneyError> {
+    let deadline = Instant::now() + VISIBLE;
+    loop {
+        let record = experiments.get_run(run_id).await?;
+        if ready(&record) {
+            return Ok(record);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Run {run_id} never got there: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Output row counts of one Run.
 #[derive(Debug, serde::Deserialize)]
 struct Counted {
@@ -387,22 +441,7 @@ fn predictions(rows: usize) -> Result<RecordBatch, ServerJourneyError> {
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), ServerJourneyError> {
     let server = WyrdTestServer::start_bound().await?;
-    let tenant = server.data_tenant_id();
-    let writer = server
-        .bootstrap_service_in_tenant(tenant, "table-output-writer", &["admin"])
-        .await?;
-    let client = WyrdClient::with_config(ClientConfig {
-        grpc: GrpcConfig {
-            endpoint: server.grpc_url().ok_or("a gRPC URL")?,
-            ..GrpcConfig::default()
-        },
-        http: HttpConfig {
-            base_url: server.base_url().ok_or("an HTTP URL")?.to_owned(),
-            ..HttpConfig::default()
-        },
-        credential: Some(writer.api_key().ok_or("a machine API key")?.clone()),
-        ..ClientConfig::default()
-    })?;
+    let client = sdk_client(&server, "table-output-writer").await?;
     let transport = Arc::new(FaultingTransport {
         inner: BifrostGrpcTransport::connect_with_config(
             &client,
@@ -553,6 +592,177 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
         "registration alone delivers no rows"
     );
     assert_eq!(counted(&registered.table_name, &again_id).await?.rows, 0);
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// A Run that recorded parameters, metrics, hardware, an association and
+/// native table rows is complete once Bifrost shows all of it through its
+/// close. Its terminal snapshot keeps each output's reference and total, an
+/// empty output totalling zero. Ending again with the same status keeps
+/// that snapshot and later records are refused. A Run whose output rows
+/// never arrive stays pending, and a complete-only page leaves it out before
+/// it is cut. Once the PostgreSQL coordination row is gone, the Run, its
+/// history, its search and its output rows still read from Bifrost alone.
+///
+/// # Errors
+/// Returns the server, bootstrap, or request failure.
+///
+/// # Panics
+/// Panics when completeness, the snapshot, the search page, or a read after
+/// the coordination row is removed differs from the story.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let client = sdk_client(&server, "completion-writer").await?;
+    let experiments = Experiments::connect_with(&client).await?;
+    let run = experiments
+        .start_run(StartRun::builder("closing").run_name("complete").build()?)
+        .await?;
+    let run_id = run.run_id().clone();
+    let experiment = run.experiment_ref().clone();
+    run.log_parameter(Parameter::new("seed", 7_i64)?)?;
+    run.log_metric(Metric::new("loss", 0.5)?)?;
+    run.log_card(CardAssociation {
+        card: experiment.clone(),
+        role: CardRole::Input,
+        context: None,
+        path: None,
+    })?;
+    let mut sampled: RecordRunRequest =
+        serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
+    sampled.hardware_measurements = vec![HardwareMeasurement {
+        producer_id: "host-sampler".to_owned(),
+        name: "cpu.utilization".to_owned(),
+        value: 0.5,
+        observed_at: chrono::Utc::now(),
+        unit: "ratio".to_owned(),
+        scope: HardwareScope::Host,
+        resource_key: None,
+        sample_interval_ms: Some(1_000),
+    }];
+    experiments.record(&run_id, &sampled).await?;
+    let scored = run.log_table("predictions", &predictions(3)?, None).await?;
+    let empty = run.log_table("empty", &predictions(0)?, None).await?;
+    run.end(RunStatus::Finished).await?;
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await?;
+    let mut totals: Vec<(&str, &str, Option<i64>)> = record
+        .table_outputs
+        .iter()
+        .map(|output| {
+            (
+                output.name.as_str(),
+                output.table_uid.as_str(),
+                output.expected_rows,
+            )
+        })
+        .collect();
+    totals.sort_unstable();
+    assert_eq!(
+        totals,
+        [
+            ("empty", empty.table_uid.as_str(), Some(0)),
+            ("predictions", scored.table_uid.as_str(), Some(3)),
+        ]
+    );
+
+    // Ending again with the same status keeps the snapshot; nothing more records.
+    experiments
+        .end(
+            &run_id,
+            &EndRunRequest {
+                idempotency_key: Uuid::now_v7(),
+                status: RunStatus::Finished,
+            },
+        )
+        .await?;
+    let mut late: RecordRunRequest =
+        serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
+    late.metrics = vec![Metric::new("loss", 0.1)?];
+    experiments
+        .record(&run_id, &late)
+        .await
+        .expect_err("an ended Run records nothing more");
+    assert_eq!(experiments.get_run(&run_id).await?, record);
+
+    // Output rows that never arrive leave a Run pending, and a complete-only
+    // page leaves it out before it is cut.
+    let pending = experiments
+        .start_run(
+            StartRun::exact(experiment.clone())
+                .run_name("pending")
+                .build()?,
+        )
+        .await?;
+    let pending_id = pending.run_id().clone();
+    let mut claim: RecordRunRequest =
+        serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
+    claim.table_outputs = vec![TableOutputRows {
+        name: "predictions".to_owned(),
+        table_uid: scored.table_uid.clone(),
+        table_name: scored.table_name.clone(),
+        rows: 2,
+    }];
+    experiments.record(&pending_id, &claim).await?;
+    pending.end(RunStatus::Finished).await?;
+    let unseen = read_until(&experiments, &pending_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && record
+                .table_outputs
+                .iter()
+                .any(|output| output.expected_rows == Some(2))
+    })
+    .await?;
+    assert_eq!(unseen.summary.recording, Recording::Pending);
+    let newest = RunQuery {
+        experiment: Some(ExperimentSelector::Exact(experiment)),
+        include_pending: false,
+        limit: Some(1),
+        ..RunQuery::default()
+    };
+    let found = async || -> Result<Vec<RunId>, ServerJourneyError> {
+        Ok(experiments
+            .search_runs(&newest)
+            .await?
+            .items
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect())
+    };
+    assert_eq!(found().await?, [run_id.clone()]);
+
+    // Without the coordination row every read still answers from Bifrost.
+    let removed = sqlx::query("DELETE FROM wyrd.experiment_runs WHERE run_id = $1")
+        .bind(Uuid::parse_str(&run_id.to_string())?)
+        .execute(server.operator_pool().pool())
+        .await?;
+    assert_eq!(removed.rows_affected(), 1);
+    assert_eq!(experiments.get_run(&run_id).await?, record);
+    let history = experiments
+        .get_metric_history(&run_id, "loss", &MetricHistoryQuery::default())
+        .await?;
+    assert_eq!(history.items.len(), 1);
+    assert_eq!(found().await?, [run_id.clone()]);
+    let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
+    let rows: Vec<Counted> = reader
+        .sql_as(
+            &format!(
+                "SELECT count(*) AS rows, count(DISTINCT label) AS labels \
+                   FROM {} WHERE run_id = $1",
+                scored.table_name
+            ),
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await?;
+    assert_eq!(
+        rows.first().map(|count| (count.rows, count.labels)),
+        Some((3, 3))
+    );
     server.shutdown().await?;
     Ok(())
 }

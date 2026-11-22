@@ -467,6 +467,90 @@ fn limitations(limitations: &[HardwareLimitation]) -> Result<ArrayRef, WyrdError
     Ok(Arc::new(list))
 }
 
+/// The output counts `runs` still need, by output table.
+///
+/// Only a Run whose other records are complete waits on its outputs. One
+/// whose output names no dataset table or has no expected total can never
+/// be shown complete, so it is marked pending here.
+fn output_checks(runs: &mut [RecordedRun]) -> BTreeMap<String, Vec<OutputCheck>> {
+    let mut checks: BTreeMap<String, Vec<OutputCheck>> = BTreeMap::new();
+    for run in runs.iter_mut().filter(|run| run.complete) {
+        let Some(completion) = run.revision.completion else {
+            run.complete = false;
+            continue;
+        };
+        for output in &run.revision.table_outputs {
+            let table = TableRef::parse_fqn(&output.table_name)
+                .filter(|table| table.namespace == BifrostNamespace::Datasets);
+            match (table, output.expected_rows) {
+                (Some(table), Some(expected)) => {
+                    checks.entry(table.fqn()).or_default().push(OutputCheck {
+                        run: run.run_id,
+                        experiment_uid: run.experiment_uid.clone(),
+                        closed_sequence: completion.closed_sequence,
+                        expected,
+                    });
+                }
+                _ => run.complete = false,
+            }
+        }
+    }
+    checks
+}
+
+/// The query counting the rows output table `table` holds for each
+/// checked Run's exact Experiment and Run through its closed sequence.
+fn output_sql(table: &str, checks: &[OutputCheck]) -> (String, Binds) {
+    let mut binds = Binds::default();
+    let runs: Vec<String> = checks
+        .iter()
+        .map(|check| {
+            format!(
+                "({RUN_ID} = {} AND {EXPERIMENT_CARD_UID} = {} AND {RUN_SEQUENCE} <= {})",
+                binds.text(&check.run.to_string()),
+                binds.text(&check.experiment_uid),
+                binds.bind(QueryParam::Int(check.closed_sequence))
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT {RUN_ID}, count(*) AS seen FROM {table} WHERE {} GROUP BY {RUN_ID}",
+        runs.join(" OR ")
+    );
+    (sql, binds)
+}
+
+/// Leave complete only the Runs whose rows `answer` counts are exactly
+/// what `checks` expect; `None`, an unreadable table, leaves every
+/// checked Run pending.
+///
+/// # Errors
+/// Returns an internal error when a count row is malformed.
+fn settle_outputs(
+    runs: &mut [RecordedRun],
+    checks: &[OutputCheck],
+    answer: Option<&[RecordBatch]>,
+) -> Result<(), WyrdError> {
+    let mut seen = HashMap::new();
+    for batch in answer.unwrap_or_default() {
+        let counts = column(batch, "seen")?
+            .as_primitive_opt::<Int64Type>()
+            .ok_or_else(|| internal("an output count is not an integer"))?;
+        for row in 0..batch.num_rows() {
+            seen.insert(run(batch, row)?, counts.value(row));
+        }
+    }
+    for check in checks {
+        let counted = answer.and(Some(seen.get(&check.run).copied().unwrap_or(0)));
+        if counted != Some(check.expected)
+            && let Some(run) = runs.iter_mut().find(|run| run.run_id == check.run)
+        {
+            run.complete = false;
+        }
+    }
+    Ok(())
+}
+
 /// One row's `table_outputs` list.
 ///
 /// # Errors
@@ -806,8 +890,27 @@ pub(super) struct Selection<'a> {
     pub limit: usize,
 }
 
+/// One Run whose completeness waits on rows of one native table output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputCheck {
+    /// The Run.
+    run: Uuid,
+    /// The Run's exact Experiment version.
+    experiment_uid: String,
+    /// The sequence the Run closed at; rows stamped later never count.
+    closed_sequence: i64,
+    /// Rows the terminal revision expects.
+    expected: i64,
+}
+
 /// Reads tracking history for one tenant.
 pub(super) struct HistoryReader {
+    /// The server state output reads are authorized through.
+    state: AppState,
+    /// The tenant read.
+    tenant: DataTenantId,
+    /// The tenant's SYSTEM principal.
+    system: Option<PrincipalId>,
     /// Runs each query under the tenant's SYSTEM read authority.
     query: ScheduledQueryCaller,
     /// Longest one query may run.
@@ -840,11 +943,14 @@ impl HistoryReader {
             AssociationsTable::NAME,
         ]
         .map(|name| TableRef::new(BifrostNamespace::Experiments, name));
-        let read =
-            SystemReadAuthority::resolve(state, tenant, system.map(PrincipalId::new), &tables)
-                .await
-                .map_err(|error| unavailable(&error))?;
+        let system = system.map(PrincipalId::new);
+        let read = SystemReadAuthority::resolve(state, tenant, system, &tables)
+            .await
+            .map_err(|error| unavailable(&error))?;
         Ok(Self {
+            state: state.clone(),
+            tenant,
+            system,
             query: ScheduledQueryCaller::new(
                 state.clone(),
                 read.into_context(),
@@ -860,9 +966,22 @@ impl HistoryReader {
     ///
     /// # Errors
     /// Returns the query's own error when it fails.
-    async fn rows(&self, (sql, binds): (String, Binds)) -> Result<Vec<RecordBatch>, WyrdError> {
+    async fn rows(&self, query: (String, Binds)) -> Result<Vec<RecordBatch>, WyrdError> {
+        Ok(self.read(&self.query, query).await?.unwrap_or_default())
+    }
+
+    /// Every batch `sql` returns through `caller` with `binds` bound, or
+    /// `None` when a table it reads is not visible to it.
+    ///
+    /// # Errors
+    /// Returns the query's own error when it fails.
+    async fn read(
+        &self,
+        caller: &ScheduledQueryCaller,
+        (sql, binds): (String, Binds),
+    ) -> Result<Option<Vec<RecordBatch>>, WyrdError> {
         let mut batches = Vec::new();
-        let run = self.query.run_with(
+        let run = caller.run_with(
             BifrostQueryRequest {
                 params: binds.0,
                 sql,
@@ -874,14 +993,14 @@ impl HistoryReader {
             },
         );
         match run.await {
-            Err(error) if error.code() == TABLE_NOT_FOUND => return Ok(Vec::new()),
+            Err(error) if error.code() == TABLE_NOT_FOUND => return Ok(None),
             Err(error) => return Err(error),
             Ok(outcome) if outcome.terminal.outcome == QueryTerminalOutcome::Degraded => {
                 self.degraded.store(true, Ordering::Relaxed);
             }
             Ok(_) => {}
         }
-        Ok(batches)
+        Ok(Some(batches))
     }
 
     /// Whether a query of this reader ran without one of its sources, so
@@ -907,10 +1026,35 @@ impl HistoryReader {
         let mut recorded = Vec::with_capacity(runs.len());
         for batch in &batches {
             for row in 0..batch.num_rows() {
-                let mut run = recorded_run(batch, row)?;
-                run.complete &= !self.degraded();
-                recorded.push(run);
+                recorded.push(recorded_run(batch, row)?);
             }
+        }
+        let checks = output_checks(&mut recorded);
+        if !checks.is_empty() {
+            let tables: Vec<TableRef> = checks
+                .keys()
+                .filter_map(|table| TableRef::parse_fqn(table))
+                .collect();
+            let caller = ScheduledQueryCaller::new(
+                self.state.clone(),
+                SystemReadAuthority::resolve(&self.state, self.tenant, self.system, &tables)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "table outputs cannot be read");
+                        WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+                    })?
+                    .into_context(),
+                CancellationToken::new(),
+            );
+            // One query context runs one query at a time, so the reads are
+            // sequential.
+            for (table, checks) in &checks {
+                let answer = self.read(&caller, output_sql(table, checks)).await?;
+                settle_outputs(&mut recorded, checks, answer.as_deref())?;
+            }
+        }
+        for run in &mut recorded {
+            run.complete &= !self.degraded();
         }
         Ok(recorded)
     }
@@ -924,6 +1068,51 @@ impl HistoryReader {
     /// error when the read fails, and an internal error when a row is
     /// malformed.
     pub(super) async fn select(
+        &self,
+        selection: &Selection<'_>,
+    ) -> Result<Vec<(Uuid, Option<SortKey>)>, WyrdError> {
+        let mut selected = self.page(selection).await?;
+        if !selection.complete_only {
+            return Ok(selected);
+        }
+        // Output rows are counted per output table outside the selecting
+        // query, so the Runs they leave pending are dropped before the page
+        // is cut, and selection continues until the page is full or the
+        // history ends.
+        let mut kept = Vec::with_capacity(selection.limit);
+        let mut next = selection.clone();
+        loop {
+            let exhausted = selected.len() < next.limit;
+            let last = selected.last().map(|(run, key)| (*key, *run));
+            let ids: Vec<Uuid> = selected.iter().map(|(run, _)| *run).collect();
+            let complete: Vec<Uuid> = self
+                .recorded(&ids)
+                .await?
+                .into_iter()
+                .filter_map(|run| run.complete.then_some(run.run_id))
+                .collect();
+            kept.extend(
+                selected
+                    .into_iter()
+                    .filter(|(run, _)| complete.contains(run)),
+            );
+            if self.degraded() {
+                return Err(BifrostError::QueryVisibilityUnavailable.into());
+            }
+            if exhausted || kept.len() >= selection.limit {
+                return Ok(kept);
+            }
+            next.after = last;
+            next.limit = selection.limit - kept.len();
+            selected = self.page(&next).await?;
+        }
+    }
+
+    /// One page of what `selection` selects in the selecting query alone.
+    ///
+    /// # Errors
+    /// As [`Self::select`].
+    async fn page(
         &self,
         selection: &Selection<'_>,
     ) -> Result<Vec<(Uuid, Option<SortKey>)>, WyrdError> {
@@ -1748,6 +1937,8 @@ mod tests {
     struct Warehouse {
         /// Rows by table name.
         tables: BTreeMap<&'static str, Vec<RecordBatch>>,
+        /// Native table output rows by table name in `bifrost.datasets`.
+        datasets: BTreeMap<&'static str, Vec<RecordBatch>>,
     }
 
     impl Warehouse {
@@ -1756,6 +1947,7 @@ mod tests {
             let empty = Warehouse::operation(Uuid::nil(), 0);
             let mut warehouse = Self {
                 tables: BTreeMap::new(),
+                datasets: BTreeMap::new(),
             };
             let none = |_: &str| Ok(None);
             warehouse.hold(
@@ -1805,6 +1997,25 @@ mod tests {
             let batch =
                 RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("a held batch");
             self.tables.entry(table).or_default().push(batch);
+        }
+
+        /// Deliver `rows` rows of output table `table` for `run`, stamped
+        /// with Run sequence `sequence`, as `log_table` stamps them.
+        fn deliver(&mut self, table: &'static str, run: Uuid, sequence: i64, rows: usize) {
+            let text = |value: &str| texts(std::iter::repeat_n(Some(value), rows));
+            let batch = RecordBatch::try_from_iter([
+                ("label", text("row")),
+                ("experiment_card_uid", text(EXPERIMENT)),
+                ("experiment_name", text("experiment")),
+                ("experiment_version", text("1.0.0")),
+                ("run_id", text(&run.to_string())),
+                (
+                    "run_sequence",
+                    Arc::new(Int64Array::from(vec![sequence; rows])) as ArrayRef,
+                ),
+            ])
+            .expect("output rows");
+            self.datasets.entry(table).or_default().push(batch);
         }
 
         /// Operation `sequence` of Run `run`.
@@ -1901,9 +2112,20 @@ mod tests {
                     .register_table((*name).to_owned(), Arc::new(table))
                     .expect("the table registers");
             }
+            let datasets = Arc::new(MemorySchemaProvider::new());
+            for (name, batches) in &self.datasets {
+                let table =
+                    MemTable::try_new(batches[0].schema(), vec![batches.clone()]).expect("a table");
+                datasets
+                    .register_table((*name).to_owned(), Arc::new(table))
+                    .expect("the table registers");
+            }
             let catalog = Arc::new(MemoryCatalogProvider::new());
             catalog
                 .register_schema(MetricsTable::NAMESPACE, experiments)
+                .expect("the schema registers");
+            catalog
+                .register_schema("datasets", datasets)
                 .expect("the schema registers");
             let context = SessionContext::new();
             context.register_catalog("bifrost", catalog);
@@ -1942,9 +2164,34 @@ mod tests {
 
         /// `run` as recorded, `None` when no revision of it is held.
         async fn recorded(&self, run: Uuid) -> Option<RecordedRun> {
-            let answered = self.answer(&HistoryReader::recorded_sql(&[run])).await;
-            let batch = answered.iter().find(|batch| batch.num_rows() > 0)?;
-            Some(recorded_run(batch, 0).expect("a Run decodes"))
+            self.settled(&[run]).await.pop()
+        }
+
+        /// `runs` as recorded, their output rows counted as the reader
+        /// counts them; an output table not held is unreadable.
+        async fn settled(&self, runs: &[Uuid]) -> Vec<RecordedRun> {
+            let mut recorded = Vec::new();
+            if runs.is_empty() {
+                return recorded;
+            }
+            for batch in &self.answer(&HistoryReader::recorded_sql(runs)).await {
+                for row in 0..batch.num_rows() {
+                    recorded.push(recorded_run(batch, row).expect("a Run decodes"));
+                }
+            }
+            for (table, checks) in &output_checks(&mut recorded) {
+                let held = table
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|name| self.datasets.contains_key(name));
+                let answer = if held {
+                    Some(self.answer(&output_sql(table, checks)).await)
+                } else {
+                    None
+                };
+                settle_outputs(&mut recorded, checks, answer.as_deref()).expect("counts decode");
+            }
+            recorded
         }
 
         /// The Runs a search of the fixture Experiment selects, in order;
@@ -1984,6 +2231,15 @@ mod tests {
                 for row in 0..batch.num_rows() {
                     selected.push(run(batch, row).expect("a Run id decodes"));
                 }
+            }
+            if complete_only {
+                let complete: Vec<Uuid> = self
+                    .settled(&selected)
+                    .await
+                    .into_iter()
+                    .filter_map(|run| run.complete.then_some(run.run_id))
+                    .collect();
+                selected.retain(|run| complete.contains(run));
             }
             selected
         }
@@ -2503,6 +2759,71 @@ mod tests {
             by_loss.contains(r#"name IN ([Utf8("auc"), Utf8("loss")])"#)
                 || by_loss.contains(r#"name = Utf8("auc") OR"#),
             "{by_loss}"
+        );
+    }
+
+    /// A Run with native table outputs is complete only once every output's
+    /// rows for that exact Experiment and Run through the closed sequence are
+    /// visible. An empty output counts as zero, not as absent; rows of
+    /// another Run or recorded after the close never stand in; and a withheld
+    /// output table leaves the Run pending until it is visible again.
+    ///
+    /// # Panics
+    /// Panics when a Run with a missing or withheld output row reads as
+    /// complete, or one with every row reads as pending.
+    #[tokio::test]
+    async fn table_outputs_are_complete_only_when_every_output_row_is_visible() {
+        let (run, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let output = |name: &str, rows: i64| RunTableOutput {
+            name: name.to_owned(),
+            table_uid: format!("{name}-uid"),
+            table_name: format!("bifrost.datasets.{name}"),
+            expected_rows: Some(rows),
+        };
+        let mut ended = revision(
+            0,
+            Some(Completion {
+                closed_sequence: 4,
+                parameters: 0,
+                metric_rows: 0,
+                hardware_rows: 0,
+                association_rows: 0,
+            }),
+        );
+        ended.table_outputs = vec![output("predictions", 3), output("empty", 0)];
+        let mut warehouse = Warehouse::new();
+        warehouse.revise(run, 0, &revision(0, None));
+        warehouse.revise(run, 4, &ended);
+        warehouse.deliver("predictions", run, 1, 2);
+        warehouse.deliver("predictions", run, 5, 1);
+        warehouse.deliver("predictions", other, 1, 1);
+        warehouse.deliver("empty", other, 1, 1);
+
+        let state = async |warehouse: &Warehouse| {
+            let recorded = warehouse.recorded(run).await.expect("the Run is recorded");
+            (recorded.complete, warehouse.selected(true).await)
+        };
+        let missing = state(&warehouse).await;
+        warehouse.deliver("predictions", run, 2, 1);
+        let delivered = state(&warehouse).await;
+        let held = warehouse.datasets.remove("predictions").expect("held rows");
+        let withheld = state(&warehouse).await;
+        warehouse.datasets.insert("predictions", held);
+        let restored = state(&warehouse).await;
+
+        assert_eq!(
+            [missing, delivered, withheld, restored],
+            [
+                (false, vec![]),
+                (true, vec![run]),
+                (false, vec![]),
+                (true, vec![run]),
+            ]
+        );
+        assert_eq!(
+            warehouse.recorded(run).await.map(|run| run.revision),
+            Some(ended),
+            "the terminal snapshot keeps its output references and totals"
         );
     }
 }

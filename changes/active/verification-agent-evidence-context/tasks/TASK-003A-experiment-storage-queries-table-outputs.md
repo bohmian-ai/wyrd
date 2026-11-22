@@ -439,6 +439,33 @@ invariants need regression proof, not a claim of new RED evidence.
    PostgreSQL coordination row after recording: Bifrost discovery/get/history/
    outputs remain readable without fallback. Tier 1 real server/Bifrost journeys
    plus owning missing-source/count negative tests.
+   - Owning test: `crates/wyrd/wyrd-server/src/components/experiments/history.rs::tests::table_outputs_are_complete_only_when_every_output_row_is_visible`.
+     Command (U8): `cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::experiments::history::tests::table_outputs_are_complete_only_when_every_output_row_is_visible)'`.
+   - RED (2026-11-22): the Run read as `(true, [run])` in all four states (missing row, delivered, withheld table, restored).
+     Expected `[(false, []), (true, [run]), (false, []), (true, [run])]`. Output rows were not counted.
+   - GREEN: 1 passed. `HistoryReader::recorded` now runs `output_checks`, then `output_sql`, then `settle_outputs`:
+     - It counts rows per output table for the exact Experiment and Run through `closed_sequence`.
+     - It reads under a SYSTEM grant resolved for those tables, with names validated by `TableRef::parse_fqn` and limited to `bifrost.datasets`.
+     - An unregistered, unreadable or degraded table leaves the Run pending.
+     - `select` with complete-only drops output-pending Runs before the page is cut and refills it from the cursor.
+   - Journey: `crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs::completion_is_established_from_bifrost_alone`.
+     Command (S8): the S7 command with `-E 'test(=experiment_tracking::completion_is_established_from_bifrost_alone)'`.
+     Result: 1 passed.
+     - All four child kinds plus a 3-row output and an empty output read Complete.
+     - The totals are 3 and 0, and the uids match.
+     - Ending again with the same status keeps the snapshot, and a later record is refused.
+     - A forged 2-row claim with no rows stays Pending, and a complete-only search with limit 1 returns the complete Run.
+     - After DELETE of the `wyrd.experiment_runs` row: get, metric history, search and the output rows still read.
+   - Mutations (assertion strength only):
+     - With output counting off, the journey fails with `Complete` != `Pending`.
+     - With the page refill off, the search returns the pending Run.
+   - Diagnosis: `missing_or_invalid_completion_evidence_stays_pending` failed with a SQL `ParserError`.
+     - Cause (confirmed by a read-only diagnostician): the test harness `Warehouse::settled(&[])` built `run_id IN ()`. Production `recorded` guards against empty input.
+     - Fix site: the harness guard. No production caller was affected.
+   - Regression before the harness fix: SDK tracking journeys 15 passed, wyrd-testing tracking journeys 3 passed, `check:tenant-isolation` passed.
+     After the harness and clippy fixes: experiments units: ──────────── Summary [ 1.759s] 11 tests run: 11 passed, 695 skipped; clippy: see the note below.
+   - Status: IN PROGRESS. See "Where work stopped".
+   - TDD: PASS for output counting (unit RED first). VIOLATED for the complete-only page refill and the coordination-row removal: the journey came after the code. Mutants show the assertions bite.
 9. **Deliver the revised contract to its consumers** (REQ-003, REQ-006–009).
    Drive the affected existing HTTP, MCP and CLI recording/search/history flows
    against the revised server and compare results with Rust readback. Update
@@ -449,6 +476,36 @@ invariants need regression proof, not a claim of new RED evidence.
    handoffs so they express the same metric, hardware, table-output and time-bound
    contract. Real consumer journeys, generated-contract checks and documentation
    inspection establish this; a disconnected fixture does not substitute.
+
+## Where work stopped (2026-11-22)
+
+Work was paused at the maintainer's request.
+
+**Committed so far:**
+- Scenarios 1–7.
+- Scenario 8 code and tests, committed as work in progress.
+
+**Scenario 8 remaining:**
+- Re-run the S8 journey and both tracking journey sets after the last harness and clippy fixes.
+- Confirm `clippy output: error: unnecessary use of `clone` to create a slice from a reference    --> crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs:737:5     | 737 |     assert_eq!(found().await?, [run_id.clone()]);     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^     |     = help: for further in`.
+- Decide whether `select`'s extra `recorded` read per complete-only page is acceptable. Today it adds one read per page even when no Run has outputs.
+- Mark S8 PASS.
+
+**Scenario 9 not started:**
+- HTTP, MCP and CLI flows.
+- Python and TypeScript projections and codegen.
+- SQL examples.
+- Docs: `mcp-tools.md` and `experiment-commands.md` still mention model/data.
+- TS telemetry test.
+
+**Also pending:**
+- Fix "Revision 8 (draft)" in the spec history.
+- Final gates: fmt, lints, `check:deps`, `check:tenant-isolation`, `codegen:check`, the SQL lane, and Python/TS checks.
+- The final status report.
+
+**Notes for resuming:**
+- Journeys run through `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <nextest>"`.
+- S7 and S8 live in `wyrd-testing --test server`, because they need the `internal`/`test-support` seams and `sqlx`.
 
 ## Owners and verification
 

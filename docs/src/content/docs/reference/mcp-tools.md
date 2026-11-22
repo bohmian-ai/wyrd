@@ -58,13 +58,13 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `experiments.get_run` | `cards:read` | `{run_id}` → RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, and whether its recording is `pending` or `complete` |
-| `experiments.search_runs` | `cards:read` | RunQuery → `{items, next_cursor, recording}` | Find Runs by Experiment, status, labels, parameters, latest metrics, associated Cards, and source; latest finished first unless `sort` says otherwise |
-| `experiments.get_metric_history` | `cards:read` | `{run_id, name, model?, data?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples in recording order |
+| `experiments.get_run` | `cards:read` | `{run_id}` → RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, hardware state, table outputs, and whether its recording is `pending` or `complete` |
+| `experiments.search_runs` | `cards:read` | RunQuery → `{items, next_cursor, recording}` | Find Runs by Experiment, status, labels, parameters, latest metrics, associated Cards, source, and start, end, or metric observation time; latest finished first unless `sort` says otherwise |
+| `experiments.get_metric_history` | `cards:read` | `{run_id, name, observed_from?, observed_before?, order?, direction?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples, in recorded order unless `order` says otherwise |
 | `experiments.list_artifacts` | `cards:read` | `{run_id, path?, history?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page a Run's named outputs |
 | `experiments.start` | `cards:write` | StartRunRequest → RunSummary | Start one Run; a missing named Experiment is declared |
-| `experiments.resume` | `cards:write` | `{run_id}` → ResumedRun | Check that an unfinished Run can be continued; `contexts` lists the Model and Data Cards it has associated |
-| `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, and Card associations |
+| `experiments.resume` | `cards:write` | `{run_id}` → RunSummary | Check that an unfinished Run can be continued |
+| `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, labels, Card associations, and hardware samples |
 | `experiments.end` | `cards:write` | `{run_id}` plus EndRunRequest → RunSummary | End a Run as `finished`, `failed`, or `killed` |
 
 Each write carries an `idempotency_key`. Repeating a request with its key changes nothing; the same key with other content is refused. An accepted write is durable before it is readable: a read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.

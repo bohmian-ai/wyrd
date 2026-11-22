@@ -13,12 +13,12 @@ order: 6
 | Command | Permission | Prints | Purpose |
 | --- | --- | --- | --- |
 | `wyrd experiment start --file <PATH>` | `cards:write` | RunSummary | Start one Run from a StartRunRequest; a missing named Experiment is declared |
-| `wyrd experiment resume <RUN_ID>` | `cards:write` | ResumedRun | Check that an unfinished Run can be continued; the answer lists the Model and Data Cards it has associated |
-| `wyrd experiment record <RUN_ID> --file <PATH>` | `cards:write` | `{run_id}` | Record one batch of parameters, metrics, and Card associations from a RecordRunRequest |
+| `wyrd experiment resume <RUN_ID>` | `cards:write` | RunSummary | Check that an unfinished Run can be continued |
+| `wyrd experiment record <RUN_ID> --file <PATH>` | `cards:write` | `{run_id}` | Record one batch of parameters, metrics, labels, Card associations, and hardware samples from a RecordRunRequest |
 | `wyrd experiment end <RUN_ID> --file <PATH>` | `cards:write` | RunSummary | End a Run as `finished`, `failed`, or `killed` from an EndRunRequest |
-| `wyrd experiment get <RUN_ID>` | `cards:read` | RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, and whether its recording is `pending` or `complete` |
+| `wyrd experiment get <RUN_ID>` | `cards:read` | RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, hardware state, table outputs, and whether its recording is `pending` or `complete` |
 | `wyrd experiment list [--file <PATH>]` | `cards:read` | `{items, next_cursor, recording}` | Search Runs with a RunQuery; every Run the caller may read when `--file` is omitted, latest finished first |
-| `wyrd experiment metrics <RUN_ID> <NAME>` | `cards:read` | `{items, next_cursor, recording}` | Page one metric's samples in recording order |
+| `wyrd experiment metrics <RUN_ID> <NAME>` | `cards:read` | `{items, next_cursor, recording}` | Page one metric's samples, in recorded order unless `--order` says otherwise |
 | `wyrd experiment artifacts <RUN_ID>` | `cards:read` | `{items, next_cursor, recording}` | Page a Run's named outputs |
 
 The request and answer shapes are the ones the [MCP tracking tools](/reference/mcp-tools/#experiment-tracking) and the [HTTP API](/api/openapi/) use.
@@ -31,8 +31,10 @@ The request and answer shapes are the ones the [MCP tracking tools](/reference/m
 | `--file <PATH>` | `start`, `record`, `end`, `list` | The request as a JSON file, or `-` for standard input. Unknown fields are refused |
 | `--limit <N>` | `list`, `metrics`, `artifacts` | Entries per page: 50 by default, at most 200. On `list` it replaces the query document's `limit` |
 | `--cursor <CURSOR>` | `list`, `metrics`, `artifacts` | `next_cursor` of the previous page of the same listing. On `list` it replaces the query document's `cursor` |
-| `--model <REF>` | `metrics` | Only samples of this exact Model context, as `Model/name@version` |
-| `--data <REF>` | `metrics` | Only samples of this exact Data context, as `Data/name@version` |
+| `--observed-from <TIME>` | `metrics` | Only samples observed at or after this RFC 3339 time |
+| `--observed-before <TIME>` | `metrics` | Only samples observed before this RFC 3339 time |
+| `--order <ORDER>` | `metrics` | `recorded` (default), `step`, or `observed_at` |
+| `--direction <DIRECTION>` | `metrics` | `asc` (default) or `desc` |
 | `--path <PREFIX>` | `artifacts` | Only outputs under this logical path prefix |
 | `--history` | `artifacts` | Also list earlier selections of each path |
 

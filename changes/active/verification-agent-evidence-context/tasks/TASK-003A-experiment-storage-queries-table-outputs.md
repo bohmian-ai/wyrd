@@ -477,31 +477,41 @@ invariants need regression proof, not a claim of new RED evidence.
    contract. Real consumer journeys, generated-contract checks and documentation
    inspection establish this; a disconnected fixture does not substitute.
 
-## Where work stopped (2026-11-22)
+   - CLI journey: `crates/wyrd/wyrd-cli/tests/experiment_journey.rs::experiment_commands_record_and_read_a_trial`.
+     Command (C9): `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-cli --test cli -E 'test(=experiment_journey::experiment_commands_record_and_read_a_trial)'"`.
+     - RED (2026-11-22): `error: unexpected argument '--observed-from' found`. The earlier steps passed: later scores, a hardware sample, and a three-point history.
+     - GREEN: 1 passed. `wyrd experiment metrics` gained `--observed-from`, `--observed-before`, `--order` and `--direction`. They map one-to-one onto `MetricHistoryQuery`, the fields that replaced `--model`/`--data`.
+     - What it proves:
+       - The half-open window returns step 2 only, and `--order step --direction desc` puts step 3 first. An unknown order is refused.
+       - `get` shows the hardware state and an empty `table_outputs`, and equals the shared Rust client's `get_run` readback, serialized.
+       - The `list` bounds `ended_from`/`ended_before`/`started_from` select 1/0/0 Runs.
+       - `metric_observed_before` makes the earlier latest (0.9) satisfy `auc < 0.91`, while the lifetime latest (0.95) does not.
+   - MCP journey: `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/experiments.rs::pg_tests::an_agent_records_and_reads_a_trial`.
+     Command (M9): the C9 wrapper with `cargo nextest run --locked -p wyrd-mcp --test mcp --run-ignored=all -E 'test(/experiments::pg_tests::an_agent_records_and_reads_a_trial/)'`. Result: 1 passed.
+     - It checks the same hardware, window/order and search-bound cases as C9, plus Rust readback equality.
+     - It also checks that the removed `model` history argument is refused as an unknown field.
+     - No production change was needed. This is regression proof, not RED.
+     - My first run asserted the wrong refusal code. MCP argument decoding reports `WYRD_SPEC_400_VALIDATION` ("unknown field `model`"), so I corrected the assertion I had just written.
+   - HTTP and native table core: covered by the SDK and server journeys over HTTP and gRPC (scenarios 1–8) and by `a_plain_http_caller_records_and_reads_a_trial`. The S8 regression command shows 3 + 15 passed.
+   - Python/TS projections: none carry experiment tracking types. `rg` finds no tracking types in `card-types.ts`, `index.ts` or the `.pyi` stubs, and TASK-004 owns those wrappers.
+     - `mise run codegen:check` passed with no drift. `ts:test:unit` passed (111, including `telemetry.test.ts`), as did `ts:napi:check` and `ts:typecheck`.
+     - `py:typecheck` passed, and `py:test:unit` gave 700 passed.
+   - Docs (content review): `docs/src/content/docs/reference/experiment-commands.md` and `mcp-tools.md` were updated.
+     - Resume now answers RunSummary. The Model/Data metric context and `ResumedRun` are gone.
+     - The new metric-history options are documented, and `get_run` lists hardware state and table outputs.
+     - `mise run docs:generate` refreshed `llms-full.txt`, and `docs:check` passed.
+   - SQL examples, Python example and handoffs (inspection):
+     - The six SQL examples in `design/experiment-storage.md` use only the revised columns (`run_sequence`, `run_started_at`, `value_type`/`value_int`, `record_ordinal`, half-open `observed_at` bounds), the same shapes `relational_questions_agree_between_search_and_sql` executes.
+     - `design/python-run-example.md` uses `log_table` and hardware with no metric Model/Data context.
+     - TASK-004/005/006 reference the revised table-output and hardware core, and `rg` finds no removed Model/Data metric context, `ResumedRun` or `contexts` in them.
+   - Status: PASS.
+   - TDD: PASS for the CLI flags (RED first). NOT_APPLICABLE for MCP (already correct), and for docs and projections.
 
-Work was paused at the maintainer's request.
+## Closeout (2026-11-22)
 
-**Committed so far:**
-- Scenarios 1–7.
-- Scenario 8 code and tests, committed as work in progress.
-
-**Scenario 8:** done (2026-11-22, resumed session).
-
-**Scenario 9 not started:**
-- HTTP, MCP and CLI flows.
-- Python and TypeScript projections and codegen.
-- SQL examples.
-- Docs: `mcp-tools.md` and `experiment-commands.md` still mention model/data.
-- TS telemetry test.
-
-**Also pending:**
-- Fix "Revision 8 (draft)" in the spec history.
-- Final gates: fmt, lints, `check:deps`, `check:tenant-isolation`, `codegen:check`, the SQL lane, and Python/TS checks.
-- The final status report.
-
-**Notes for resuming:**
-- Journeys run through `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && <nextest>"`.
-- S7 and S8 live in `wyrd-testing --test server`, because they need the `internal`/`test-support` seams and `sqlx`.
+All nine scenarios have evidence. Spec history now reads "Revision 8 (approved 2026-11-21)".
+Final gates: `mise run fmt`, `lints`, `check:deps`, `check:tenant-isolation`, `test:sql`, `docs:check`, `codegen:check`, the TS and Python checks above, and `git diff --check` all passed.
+TDD violations remain recorded under scenarios 7 and 8.
 
 ## Owners and verification
 

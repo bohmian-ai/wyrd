@@ -14,7 +14,7 @@
 //! owners still enforce their own permissions, so a tool grant never implies
 //! data access. A selected `mcp` source adds the registered server's own
 //! tools as [`Remote`]s: the exact Card and its discovered definitions are
-//! pinned on the action's first attempt, and every call first authorizes and
+//! bound as each attempt opens its tools, and every call first authorizes and
 //! audits `tool:invoke` on the exact Card UID and upstream tool, then goes
 //! through [`crate::mcp::external::ExternalMcp`], which still enforces the
 //! registration and its destination. Card and Bifrost descriptions and argument schemas are the
@@ -83,12 +83,6 @@ pub struct HostedTools {
     /// Python time left per Agent action, kept across its attempts so a
     /// retry never restores spent time.
     code_budgets: Mutex<BTreeMap<TaskId, Arc<Mutex<Duration>>>>,
-    /// The registered servers each Agent action bound on its first attempt,
-    /// kept across its attempts so a retry sees the same Cards and tools.
-    // ponytail: held for this process's run of the execution; a run resumed
-    // in another process binds again. Persist it with the action's
-    // checkpoint if a resumed action must keep its first binding.
-    sources: Mutex<BTreeMap<TaskId, Arc<Vec<Pinned>>>>,
     /// The execution state `publish` accepts into; `None` for tools bound
     /// to no execution, which cannot publish.
     execution: Option<Arc<RunState>>,
@@ -117,7 +111,6 @@ impl HostedTools {
             workspaces,
             sandbox,
             code_budgets: Mutex::new(BTreeMap::new()),
-            sources: Mutex::new(BTreeMap::new()),
             execution: None,
             limits,
             envelopes: Envelopes::default(),
@@ -152,29 +145,15 @@ impl HostedTools {
 }
 
 impl HostedTools {
-    /// The servers `sources` select for action `id`: bound on its first
-    /// attempt, the same binding on every later one.
-    ///
-    /// Each source resolves its exact `Mcp` Card in the caller's tenant
+    /// The servers `sources` select, bound as one attempt opens its tools:
+    /// each source resolves its exact `Mcp` Card in the caller's tenant
     /// once, then discovers the server's tools and keeps the selected ones.
+    /// A later attempt, or a resumed run, binds what is registered then.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] when a Card is not registered or
     /// its server cannot be listed, or a selected tool is not offered.
-    async fn pinned(
-        &self,
-        id: &TaskId,
-        sources: &[McpSelection],
-    ) -> Result<Arc<Vec<Pinned>>, BlockError> {
-        let held = |pins: &Mutex<BTreeMap<TaskId, Arc<Vec<Pinned>>>>| {
-            pins.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(id)
-                .cloned()
-        };
-        if let Some(pinned) = held(&self.sources) {
-            return Ok(pinned);
-        }
+    async fn pinned(&self, sources: &[McpSelection]) -> Result<Vec<Pinned>, BlockError> {
         let terminal = |source: &McpSelection, reason: String| BlockError::Terminal {
             reason: format!("mcp source {}: {reason}", source.name),
         };
@@ -203,13 +182,7 @@ impl HostedTools {
             tools.retain(|tool| source.selects(&tool.name));
             pinned.push(Pinned { card, tools });
         }
-        Ok(Arc::clone(
-            self.sources
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(id.clone())
-                .or_insert_with(|| Arc::new(pinned)),
-        ))
+        Ok(pinned)
     }
 }
 
@@ -241,7 +214,7 @@ impl AgentToolset for HostedTools {
         sources: &[McpSelection],
         producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
-        let pinned = self.pinned(id, sources).await?;
+        let pinned = self.pinned(sources).await?;
         if workspace.is_empty()
             && tools.iter().any(|tool| tool.is_filesystem())
             && !tools.iter().any(|tool| tool.writes_scratch())

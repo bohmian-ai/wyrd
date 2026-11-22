@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Float64Array, StringArray};
+use arrow::array::{ArrayRef, Float64Array, NullArray, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
@@ -3337,4 +3337,213 @@ async fn table_outputs_append_to_one_destination_per_experiment_output() {
 #[derive(Debug, serde::Deserialize)]
 struct Closed {
     closed_sequence: Option<i64>,
+}
+
+/// A batch of the named columns.
+///
+/// # Panics
+/// Panics when the columns do not form a batch.
+fn columns(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+    RecordBatch::try_from_iter(columns).expect("the columns form a batch")
+}
+
+/// An output that cannot be stored, collides with a managed column or
+/// conflicts with the registered definition is refused without a new
+/// table or rows, and a refused batch leaves the Run recording.
+///
+/// # Panics
+/// Panics when an incompatible output is accepted, forks a table or
+/// inserts rows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn incompatible_table_outputs_are_refused_without_forks() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: Vec::new(),
+        sort_keys: Vec::new(),
+        bloom_columns: vec!["label".to_owned()],
+    };
+
+    // An identical explicit definition from another Run reuses the table.
+    let first = trial(&experiments, "scoring", "first").await;
+    let output = first
+        .log_table(
+            "predictions",
+            &predictions(&[("a", 0.1)]),
+            Some(layout.clone()),
+        )
+        .await
+        .expect("the output registers");
+    let second = trial(&experiments, "scoring", "second").await;
+    let reused = second
+        .log_table(
+            "predictions",
+            &predictions(&[("b", 0.2)]),
+            Some(layout.clone()),
+        )
+        .await
+        .expect("an identical definition reuses the table");
+    assert_eq!(reused, output);
+
+    // Two Runs registering one new output at once share its table.
+    let (mine, theirs) = (predictions(&[("c", 0.3)]), predictions(&[("d", 0.4)]));
+    let (left, right) = tokio::join!(
+        first.log_table("calibration", &mine, None),
+        second.log_table("calibration", &theirs, None),
+    );
+    let calibration = left.expect("the first registration answers");
+    assert_eq!(right.expect("the second registration answers"), calibration);
+
+    // Unstorable, colliding and conflicting definitions are refused.
+    let third = trial(&experiments, "scoring", "third").await;
+    let label = || -> ArrayRef { Arc::new(StringArray::from(vec!["e"])) };
+    let refused = [
+        (
+            "fresh",
+            columns(vec![
+                ("label", label()),
+                ("count", Arc::new(UInt64Array::from(vec![1_u64]))),
+            ]),
+            None,
+            "WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE",
+        ),
+        (
+            "fresh",
+            columns(vec![
+                ("label", label()),
+                ("note", Arc::new(NullArray::new(1))),
+            ]),
+            None,
+            "WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE",
+        ),
+        (
+            "fresh",
+            columns(vec![("label", label()), ("run_id", label())]),
+            None,
+            "WYRD_VALA_400_BIFROST_RESERVED_COLUMN",
+        ),
+        (
+            "fresh",
+            columns(vec![("label", label()), ("experiment_name", label())]),
+            None,
+            "WYRD_EXPERIMENT_422_INVALID_INPUT",
+        ),
+        (
+            "predictions",
+            columns(vec![("label", label()), ("score", label())]),
+            Some(layout.clone()),
+            "WYRD_VALA_409_BIFROST_FINGERPRINT_MISMATCH",
+        ),
+        (
+            "predictions",
+            predictions(&[("e", 0.5)]),
+            None,
+            "WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH",
+        ),
+    ];
+    for (name, data, layout, code) in refused {
+        let error = third
+            .log_table(name, &data, layout)
+            .await
+            .expect_err("an incompatible output is refused");
+        assert_eq!(error.code(), code, "{name}: {error}");
+    }
+
+    // A bound output checks a layout its caller states again.
+    let error = first
+        .log_table(
+            "predictions",
+            &predictions(&[("g", 0.7)]),
+            Some(PhysicalLayoutWire {
+                bloom_columns: Vec::new(),
+                ..layout.clone()
+            }),
+        )
+        .await
+        .expect_err("another layout for a bound output is refused");
+    assert_eq!(
+        error.code(),
+        "WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH",
+        "{error}"
+    );
+
+    // A refused batch on a bound output inserts nothing and keeps recording.
+    first
+        .log_table(
+            "predictions",
+            &columns(vec![("label", label()), ("score", label())]),
+            None,
+        )
+        .await
+        .expect_err("a batch outside the bound schema is refused");
+    first
+        .log_table("predictions", &predictions(&[("f", 0.6)]), None)
+        .await
+        .expect("the Run still appends");
+    let first_id = first.run_id().clone();
+    first
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run still finishes");
+    second.end(RunStatus::Finished).await.expect("the Run ends");
+    third.end(RunStatus::Finished).await.expect("the Run ends");
+
+    let mut datasets: Vec<String> = bifrost
+        .list_tables()
+        .await
+        .expect("the tables list")
+        .into_iter()
+        .filter(|entry| entry.namespace == "bifrost.datasets")
+        .map(|entry| format!("{}.{}", entry.namespace, entry.name))
+        .collect();
+    datasets.sort();
+    let mut expected = vec![output.table_name.clone(), calibration.table_name.clone()];
+    expected.sort();
+    assert_eq!(datasets, expected, "no forked or partial destination");
+    let labels: Vec<Labelled> = bifrost
+        .sql_as(
+            &format!("SELECT label FROM {} ORDER BY label", output.table_name),
+            &[],
+        )
+        .await
+        .expect("the rows read");
+    assert_eq!(
+        labels
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "f"]
+    );
+    let record = read_until(&experiments, &first_id, |record| {
+        record
+            .table_outputs
+            .iter()
+            .all(|output| output.expected_rows.is_some())
+    })
+    .await;
+    let mut totals: Vec<(String, Option<i64>)> = record
+        .table_outputs
+        .into_iter()
+        .map(|output| (output.name, output.expected_rows))
+        .collect();
+    totals.sort();
+    assert_eq!(
+        totals,
+        [
+            ("calibration".to_owned(), Some(1)),
+            ("predictions".to_owned(), Some(2)),
+        ]
+    );
+    deployment.shutdown().await;
+}
+
+/// One output row's label.
+#[derive(Debug, serde::Deserialize)]
+struct Labelled {
+    label: String,
 }

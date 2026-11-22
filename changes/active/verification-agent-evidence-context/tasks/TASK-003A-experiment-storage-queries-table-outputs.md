@@ -356,6 +356,39 @@ invariants need regression proof, not a claim of new RED evidence.
    identical first registration uses existing catalog idempotence. Tier 1 public
    core journeys plus existing catalog validation/registration integration tests;
    Python dataframe adaptation itself remains TASK-004.
+   - Journey: `experiment_tracking.rs::incompatible_table_outputs_are_refused_without_forks`.
+     Command (S6): S1's wrapper with `-E 'test(=experiment_tracking::incompatible_table_outputs_are_refused_without_forks)'`.
+   - RED (2026-11-22): every refusal already held. The journey failed afterwards, at
+     `the Run still appends: Vala { error: FingerprintMismatch { table: "resolved ingress table" } }`.
+     A batch Bifrost refused outright had stopped the Run's recording.
+   - GREEN (2026-11-22, 1 passed). The test asserts:
+     - An identical explicit schema and layout from another Run reuses the table. Two Runs
+       registering a new output concurrently (`tokio::join!`) get one table, through the
+       existing catalog idempotence.
+     - The refusals carry exact codes. UInt64 and an untyped all-null (`Null`) column:
+       `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE`. A `run_id` column:
+       `WYRD_VALA_400_BIFROST_RESERVED_COLUMN`. An `experiment_name` column:
+       `WYRD_EXPERIMENT_422_INVALID_INPUT`. Another schema: `WYRD_VALA_409_BIFROST_FINGERPRINT_MISMATCH`.
+       Another layout: `WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH`.
+     - Restating a different layout for an already bound output is refused with
+       `WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH`. RED first: the bound branch ignored the layout and
+       appended (`another layout for a bound output is refused: RunTableOutput { … }`). A
+       restated definition now re-registers, and the catalog's idempotent registration checks it.
+     - A batch outside a bound output's schema is refused. The Run then still appends and finishes.
+     - `bifrost.datasets` holds only the two destinations, with no forked or version-named table.
+       The predictions rows are exactly a, b and f. The terminal totals are predictions 2 and
+       calibration 1.
+   - Fix (`wyrd-client` `experiments.rs`): a definitive refusal (`refused`: a 4xx other than
+     429) returns the error and leaves recording open. A write with an unknown outcome, or a
+     written batch whose count report fails, still stops recording.
+   - Owner tests (Postgres wrapper, `cargo nextest run --locked -p vala-bifrost-redux --lib -E
+     'test(/catalog::bifrost_catalog::/)'`): 13 passed. Without the wrapper,
+     `production_pin_tests` refuses to run (`WYRD_TEST_DATABASE_ADMIN_URL` unset). That is an
+     environment prerequisite, not a defect.
+   - Regression (S1 wrapper, `-E 'test(/^experiment_tracking::/)'`): 15 passed. `wyrd-client`
+     experiments units: 7 passed. Clippy clean.
+   - Status: behavioral PASS; TDD PASS for the new refusal-keeps-recording behavior. The other
+     refusals are regression proof of existing catalog and mapper validation.
 7. **Account for retries and partial output delivery** (REQ-002, REQ-004–006,
    REQ-009). Submit multi-batch output through the actual shared delivery path;
    replay an accepted transport batch, fail a later batch, and attempt cleanup.

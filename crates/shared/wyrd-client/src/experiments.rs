@@ -694,9 +694,11 @@ impl ExperimentRun {
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid output name
     /// or a column that collides with a Run identity column, Bifrost's stable
-    /// error for a schema or layout the destination refuses, and the error of
-    /// a failed delivery. A delivery that fails after rows were written also
-    /// stops the Run's recording, so the Run cannot end as if it succeeded.
+    /// error for a schema, layout or batch the destination refuses, and the
+    /// error of a failed delivery. A refused batch inserts nothing and the Run
+    /// keeps recording. A delivery whose outcome is unknown, or whose rows were
+    /// written but not recorded as accepted, stops the Run's recording, so the
+    /// Run cannot end as if it succeeded.
     ///
     /// # Panics
     /// Never: a bound output always has the Bifrost writer that registered it.
@@ -711,8 +713,13 @@ impl ExperimentRun {
         if let Some(error) = self.writer.lock().failed.clone() {
             return Err(error);
         }
-        let output = if let Some(output) = outputs.bound.get(name) {
-            output.clone()
+        let output = if let Some(output) = outputs.bound.get(name).cloned() {
+            if layout.is_some() {
+                // Registration is idempotent, so restating a definition checks it.
+                self.register_output(&mut outputs, name, data, layout)
+                    .await?;
+            }
+            output
         } else {
             let output = self
                 .register_output(&mut outputs, name, data, layout)
@@ -729,14 +736,17 @@ impl ExperimentRun {
             .bifrost
             .as_ref()
             .expect("a bound output has its Bifrost writer");
-        let delivered = match bifrost.write_batch(&output.table_name, &batch).await {
-            Ok(()) => {
-                self.report(&output, i64::try_from(batch.num_rows()).unwrap_or(i64::MAX))
-                    .await
+        if let Err(error) = bifrost.write_batch(&output.table_name, &batch).await {
+            let error = WyrdError::from(error);
+            if !refused(&error) {
+                self.writer.lock().failed = Some(error.clone());
             }
-            Err(error) => Err(error.into()),
-        };
-        match delivered {
+            return Err(error);
+        }
+        match self
+            .report(&output, i64::try_from(batch.num_rows()).unwrap_or(i64::MAX))
+            .await
+        {
             Ok(sequence) => {
                 outputs.sequence = sequence;
                 Ok(output)
@@ -868,7 +878,9 @@ impl ExperimentRun {
             ("run_id", self.run_id.to_string()),
         ] {
             fields.push(Arc::new(Field::new(column, DataType::Utf8, false)));
-            columns.push(Arc::new(StringArray::from(vec![value; rows])));
+            columns.push(Arc::new(StringArray::from_iter_values(
+                std::iter::repeat_n(value.as_str(), rows),
+            )));
         }
         fields.push(Arc::new(Field::new("run_sequence", DataType::Int64, false)));
         columns.push(Arc::new(Int64Array::from(vec![sequence; rows])));
@@ -980,6 +992,12 @@ fn batch_len(batch: &RecordRunRequest) -> usize {
 /// Whether the server deferred a batch that may be sent again unchanged.
 fn retryable(error: &WyrdError) -> bool {
     matches!(error.status(), 429 | 502..=504)
+}
+
+/// Whether the server definitively refused a request, so none of it was
+/// accepted: a client error other than throttling.
+fn refused(error: &WyrdError) -> bool {
+    (400..500).contains(&error.status()) && error.status() != 429
 }
 
 /// The bounded queue of one Run and the signal that starts its final drain.

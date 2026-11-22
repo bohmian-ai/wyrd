@@ -33,8 +33,8 @@ use wyrd_spec::experiment::{
     CardAssociation, CardRole, DescriptionChange, EndRunRequest, ExperimentSelector,
     ExperimentSource, HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest,
     RecordRunRequest, RecordRunResponse, Recording, RunArtifact, RunArtifactsQuery,
-    RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
-    StartRunRequest,
+    RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, RunTableOutput,
+    SortDirection, StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::Labels;
@@ -70,6 +70,19 @@ struct FixedParameter {
     sequence: i64,
 }
 
+/// A native table output a Run bound, as its writer accumulates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BoundOutput {
+    /// Resolved Bifrost table identity.
+    table_uid: String,
+    /// Resolved Bifrost table name.
+    table_name: String,
+    /// Rows the Run's accepted reports acknowledged.
+    rows: i64,
+    /// Sequence of the operation that bound it.
+    sequence: i64,
+}
+
 /// The current state of a Run its coordination row holds: what a revision
 /// is written from and what the single writer validates against. It is
 /// never a copy of recorded history and no read returns it.
@@ -91,6 +104,9 @@ struct RunState {
     hardware: HardwareRecording,
     /// Fixed parameters by name.
     parameters: BTreeMap<String, FixedParameter>,
+    /// Bound native table outputs by logical name.
+    #[serde(default)]
+    table_outputs: BTreeMap<String, BoundOutput>,
 }
 
 /// One registered Run with its state decoded.
@@ -169,7 +185,17 @@ impl Run {
             source_dirty: source.and_then(|source| source.dirty),
             hardware_enabled: self.state.hardware.enabled,
             hardware_limitations: self.state.hardware.limitations.clone(),
-            table_outputs: Vec::new(),
+            table_outputs: self
+                .state
+                .table_outputs
+                .iter()
+                .map(|(name, output)| RunTableOutput {
+                    name: name.clone(),
+                    table_uid: output.table_uid.clone(),
+                    table_name: output.table_name.clone(),
+                    expected_rows: self.row.closed_sequence.map(|_| output.rows),
+                })
+                .collect(),
         }
     }
 
@@ -734,6 +760,7 @@ impl<'a> Tracking<'a> {
             source,
             hardware: HardwareRecording::default(),
             parameters: BTreeMap::new(),
+            table_outputs: BTreeMap::new(),
         };
         let stored = serde_json::to_value(&state)
             .map_err(|error| WyrdError::internal(format!("Run state: {error}")))?;
@@ -886,7 +913,14 @@ impl<'a> Tracking<'a> {
                 operation.hardware(&request.hardware_measurements)?,
             ),
         ];
-        if !request.labels.is_empty()
+        let bound = request.table_outputs.iter().any(|output| {
+            run.state
+                .table_outputs
+                .get(&output.name)
+                .is_some_and(|bound| bound.sequence == sequence)
+        });
+        if bound
+            || !request.labels.is_empty()
             || !request.description.is_keep()
             || request.hardware.is_some()
         {
@@ -895,6 +929,7 @@ impl<'a> Tracking<'a> {
         self.stage(&run, sequence, writes).await?;
         Ok(RecordRunResponse {
             run_id: run.run_id(),
+            sequence,
         })
     }
 
@@ -968,6 +1003,24 @@ impl<'a> Tracking<'a> {
         }
         if let Some(hardware) = &request.hardware {
             state.hardware = hardware.clone();
+        }
+        for output in &request.table_outputs {
+            let bound = state
+                .table_outputs
+                .entry(output.name.clone())
+                .or_insert_with(|| BoundOutput {
+                    table_uid: output.table_uid.clone(),
+                    table_name: output.table_name.clone(),
+                    rows: 0,
+                    sequence,
+                });
+            if bound.table_uid != output.table_uid || bound.table_name != output.table_name {
+                return Err(WyrdError::experiment_invalid_input(
+                    "table_outputs.table_uid",
+                    format!("output {} is bound to another table", output.name),
+                ));
+            }
+            bound.rows = bound.rows.saturating_add(output.rows);
         }
         Ok(state)
     }
@@ -1077,6 +1130,7 @@ impl<'a> Tracking<'a> {
                 measurements,
                 limitations: run.revision.hardware_limitations,
             },
+            table_outputs: run.revision.table_outputs,
         })
     }
 

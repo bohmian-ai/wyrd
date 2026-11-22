@@ -715,6 +715,80 @@ pub struct RecordRunRequest {
     /// Hardware samples of the producer, in observation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardware_measurements: Vec<HardwareMeasurement>,
+    /// Native table outputs this batch binds, each with the rows Bifrost
+    /// acknowledged for it since the last report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_outputs: Vec<TableOutputRows>,
+}
+
+/// Columns every native table output row carries to identify its Run;
+/// caller data cannot supply them. The managed `run_id` correlation is the
+/// fifth.
+pub const TABLE_OUTPUT_IDENTITY_COLUMNS: [&str; 4] = [
+    "experiment_card_uid",
+    "experiment_name",
+    "experiment_version",
+    "run_sequence",
+];
+
+/// One native table output of a Run and the rows Bifrost acknowledged for
+/// it in one delivery.
+///
+/// Reporting an output binds its logical name to its resolved table for
+/// the Run; the reported rows add to the output's accepted total, which the
+/// Run's terminal revision retains. Zero rows binds without adding any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TableOutputRows {
+    /// Logical output name.
+    pub name: String,
+    /// Resolved Bifrost table identity.
+    pub table_uid: String,
+    /// Resolved Bifrost table name, `<namespace>.<name>`.
+    pub table_name: String,
+    /// Rows Bifrost acknowledged since the last report; nonnegative.
+    pub rows: i64,
+}
+
+impl TableOutputRows {
+    /// Check a logical output name: 1 to 63 ASCII letters, digits, `_` or
+    /// `-`.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for any other name.
+    pub fn validate_name(name: &str) -> Result<(), WyrdError> {
+        let valid = (1..=63).contains(&name.len())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if valid {
+            Ok(())
+        } else {
+            Err(WyrdError::experiment_invalid_input(
+                "table_outputs.name",
+                "an output name is 1 to 63 ASCII letters, digits, '_' or '-'",
+            ))
+        }
+    }
+
+    /// Check the report against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid name, an
+    /// empty table identity, or negative rows.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        Self::validate_name(&self.name)?;
+        bounded("table_outputs.table_uid", &self.table_uid, MAX_NAME_CHARS)?;
+        bounded("table_outputs.table_name", &self.table_name, MAX_NAME_CHARS)?;
+        if self.rows < 0 {
+            return Err(WyrdError::experiment_invalid_input(
+                "table_outputs.rows",
+                "acknowledged rows are nonnegative",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl RecordRunRequest {
@@ -730,6 +804,7 @@ impl RecordRunRequest {
             associations: Vec::new(),
             hardware: None,
             hardware_measurements: Vec::new(),
+            table_outputs: Vec::new(),
         }
     }
 
@@ -743,6 +818,7 @@ impl RecordRunRequest {
             && self.associations.is_empty()
             && self.hardware.is_none()
             && self.hardware_measurements.is_empty()
+            && self.table_outputs.is_empty()
     }
 
     /// Check every record of the batch against the published contract.
@@ -764,6 +840,7 @@ impl RecordRunRequest {
             ("parameters", self.parameters.len(), MAX_BATCH_ITEMS),
             ("associations", self.associations.len(), MAX_BATCH_ITEMS),
             ("labels", self.labels.len(), MAX_BATCH_ITEMS),
+            ("table_outputs", self.table_outputs.len(), MAX_BATCH_ITEMS),
         ] {
             if len > max {
                 return Err(WyrdError::experiment_invalid_input(
@@ -801,6 +878,16 @@ impl RecordRunRequest {
         for measurement in &self.hardware_measurements {
             measurement.validate()?;
         }
+        let mut outputs = std::collections::BTreeSet::new();
+        for output in &self.table_outputs {
+            output.validate()?;
+            if !outputs.insert(output.name.as_str()) {
+                return Err(WyrdError::experiment_invalid_input(
+                    "table_outputs.name",
+                    format!("output {} appears twice", output.name),
+                ));
+            }
+        }
         for limitation in self.hardware.iter().flat_map(|state| &state.limitations) {
             bounded(
                 "hardware.limitations.measurement",
@@ -825,6 +912,9 @@ impl RecordRunRequest {
 pub struct RecordRunResponse {
     /// The Run that accepted the batch.
     pub run_id: RunId,
+    /// The Run sequence that accepted it; native table rows delivered after
+    /// it carry this sequence.
+    pub sequence: i64,
 }
 
 /// Request to end a Run with a terminal status.
@@ -958,7 +1048,8 @@ pub struct RunSummary {
     pub recording: Recording,
 }
 
-/// One Run in full: its summary, associated Cards, and hardware state.
+/// One Run in full: its summary, associated Cards, hardware state and table
+/// outputs.
 ///
 /// Metric history and output files are read as separate bounded pages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -973,6 +1064,9 @@ pub struct RunRecord {
     /// Recorded hardware state.
     #[serde(default)]
     pub hardware: HardwareRecording,
+    /// Native table outputs the Run bound.
+    #[serde(default)]
+    pub table_outputs: Vec<RunTableOutput>,
 }
 
 /// One bounded page of a tracking read.
@@ -1440,7 +1534,7 @@ mod tests {
     use super::{
         CardAssociation, CardRole, Comparison, DescriptionChange, EndRunRequest, ExperimentSource,
         HardwareMeasurement, HardwareScope, Metric, Parameter, RecordRunRequest, RunQuery,
-        RunStatus,
+        RunStatus, TableOutputRows,
     };
     use crate::card::common::ParameterValue;
     use crate::reference::CardRef;
@@ -1453,6 +1547,43 @@ mod tests {
         format!("{kind}/churn@1.0.0")
             .parse()
             .expect("a canonical reference parses")
+    }
+
+    /// A table output report names a valid output once, with nonnegative
+    /// rows; anything else is refused before it binds.
+    ///
+    /// # Panics
+    /// Panics when a valid report is refused or an invalid one accepted.
+    #[test]
+    fn table_output_reports_validate_names_and_rows() {
+        let output = |name: &str, rows: i64| TableOutputRows {
+            name: name.to_owned(),
+            table_uid: "0123".to_owned(),
+            table_name: "bifrost.datasets.scores".to_owned(),
+            rows,
+        };
+        let batch = |outputs: Vec<TableOutputRows>| RecordRunRequest {
+            table_outputs: outputs,
+            ..RecordRunRequest::new(Uuid::now_v7())
+        };
+        let valid = batch(vec![output("predictions", 0), output("eval-set_2", 3)]);
+        assert!(valid.validate().is_ok());
+        assert!(!valid.is_empty());
+        for refused in [
+            batch(vec![output("", 1)]),
+            batch(vec![output("has space", 1)]),
+            batch(vec![output(&"a".repeat(64), 1)]),
+            batch(vec![output("predictions", -1)]),
+            batch(vec![output("predictions", 1), output("predictions", 2)]),
+        ] {
+            assert_eq!(
+                refused
+                    .validate()
+                    .expect_err("an invalid report is refused")
+                    .code(),
+                INVALID
+            );
+        }
     }
 
     /// Typed records accept the full signed 64-bit range and refuse

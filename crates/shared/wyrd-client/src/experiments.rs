@@ -8,14 +8,19 @@
 //! the server holds it: delivery failures surface on a later logging call and
 //! on `end`, and a full queue refuses the record instead of dropping it.
 
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use arrow::array::{Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -29,15 +34,20 @@ pub use wyrd_spec::experiment::{
     Recording, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort,
     RunStatus, RunSummary, RunTableOutput, SortDirection, SourceFilter,
 };
-use wyrd_spec::experiment::{DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS};
+use wyrd_spec::experiment::{
+    DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, TABLE_OUTPUT_IDENTITY_COLUMNS,
+    TableOutputRows,
+};
 pub use wyrd_spec::experiment::{
     EndRunRequest, RecordRunRequest, RecordRunResponse, StartRunRequest,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::{LabelKey, LabelValue, Labels};
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::vala::api::PhysicalLayoutWire;
 pub use wyrd_spec::vala::ids::RunId;
 
+use crate::bifrost::{Bifrost, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
 
 /// Collection path of the tracking Run resource.
@@ -46,6 +56,14 @@ const RUNS: &str = "/v1/experiments/runs";
 const DELIVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// Most records a Run holds locally before logging is refused.
 const QUEUE_CAPACITY: usize = 10_000;
+/// Columns every native table output is Bloom-filtered on, whatever layout
+/// it declares.
+const IDENTITY_BLOOMS: [&str; 4] = [
+    "experiment_card_uid",
+    "experiment_name",
+    "experiment_version",
+    "run_id",
+];
 /// Attempts the final drain gives one batch the server keeps deferring.
 const FINAL_ATTEMPTS: u32 = 5;
 
@@ -447,6 +465,30 @@ pub struct ExperimentRun {
     writer: Arc<Writer>,
     /// The delivery task, taken by `end`.
     delivery: Option<JoinHandle<()>>,
+    /// Native table outputs, held across one `log_table` call at a time.
+    outputs: tokio::sync::Mutex<Outputs>,
+}
+
+/// The native table outputs one Run handle bound.
+#[derive(Default)]
+struct Outputs {
+    /// The Bifrost writer, connected by the first output.
+    bifrost: Option<Bifrost>,
+    /// Bound outputs by logical name.
+    bound: BTreeMap<String, RunTableOutput>,
+    /// The last Run sequence that accepted an output report; rows written
+    /// next are stamped with it.
+    sequence: i64,
+}
+
+/// The Bifrost table of output `output` of the Experiment named
+/// `experiment`: both names, readable, then a digest of the pair, so distinct
+/// pairs never share a table and the name stays within 63 characters.
+fn destination(experiment: &str, output: &str) -> String {
+    let digest = hex::encode(Sha256::digest(format!("{experiment}/{output}")));
+    let mut readable = format!("{experiment}_{output}").replace('-', "_");
+    readable.truncate(54);
+    format!("bifrost.datasets.{readable}_{}", &digest[..8])
 }
 
 impl Debug for ExperimentRun {
@@ -495,6 +537,7 @@ impl ExperimentRun {
             client,
             writer,
             delivery: Some(delivery),
+            outputs: tokio::sync::Mutex::default(),
         }
     }
 
@@ -632,6 +675,205 @@ impl ExperimentRun {
             queue.description = description;
             Ok(())
         })
+    }
+
+    /// Append `data` to the Run's native table output `name` and return the
+    /// Bifrost table it lands in.
+    ///
+    /// The first call for `name` registers one table per Experiment name and
+    /// output name, `bifrost.datasets.<experiment>_<name>_<digest>`, from
+    /// `data`'s Arrow schema plus the Run identity columns, and binds it to the
+    /// Run; every Run and version of the Experiment reuses it. `layout` is
+    /// the table's physical layout on first registration; Bloom filters on
+    /// the Experiment and Run identity columns are always added to it. Every
+    /// row is stamped with that identity and the Run sequence. The rows are
+    /// durable in Bifrost when this resolves, and the Run then records them as
+    /// accepted; a typed empty `data` binds the output without rows. Each call
+    /// is a new append.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid output name
+    /// or a column that collides with a Run identity column, Bifrost's stable
+    /// error for a schema or layout the destination refuses, and the error of
+    /// a failed delivery. A delivery that fails after rows were written also
+    /// stops the Run's recording, so the Run cannot end as if it succeeded.
+    ///
+    /// # Panics
+    /// Never: a bound output always has the Bifrost writer that registered it.
+    pub async fn log_table(
+        &self,
+        name: &str,
+        data: &RecordBatch,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError> {
+        TableOutputRows::validate_name(name)?;
+        let mut outputs = self.outputs.lock().await;
+        if let Some(error) = self.writer.lock().failed.clone() {
+            return Err(error);
+        }
+        let output = if let Some(output) = outputs.bound.get(name) {
+            output.clone()
+        } else {
+            let output = self
+                .register_output(&mut outputs, name, data, layout)
+                .await?;
+            outputs.sequence = self.report(&output, 0).await?;
+            outputs.bound.insert(name.to_owned(), output.clone());
+            output
+        };
+        if data.num_rows() == 0 {
+            return Ok(output);
+        }
+        let batch = self.stamped(data, outputs.sequence)?;
+        let bifrost = outputs
+            .bifrost
+            .as_ref()
+            .expect("a bound output has its Bifrost writer");
+        let delivered = match bifrost.write_batch(&output.table_name, &batch).await {
+            Ok(()) => {
+                self.report(&output, i64::try_from(batch.num_rows()).unwrap_or(i64::MAX))
+                    .await
+            }
+            Err(error) => Err(error.into()),
+        };
+        match delivered {
+            Ok(sequence) => {
+                outputs.sequence = sequence;
+                Ok(output)
+            }
+            Err(error) => {
+                self.writer.lock().failed = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Register the destination of output `name` from `data`'s schema.
+    ///
+    /// # Errors
+    /// As [`Self::log_table`], for registration.
+    async fn register_output(
+        &self,
+        outputs: &mut Outputs,
+        name: &str,
+        data: &RecordBatch,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError> {
+        let schema = data.schema();
+        let mut fields = schema.fields().to_vec();
+        for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
+            if schema.field_with_name(column).is_ok() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "data",
+                    format!("column {column} is the Run identity every output row carries"),
+                ));
+            }
+            let kind = if column == "run_sequence" {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            };
+            fields.push(Arc::new(Field::new(column, kind, false)));
+        }
+        let mut layout = layout.unwrap_or(PhysicalLayoutWire {
+            time_column: None,
+            partition_by: Vec::new(),
+            sort_keys: Vec::new(),
+            bloom_columns: Vec::new(),
+        });
+        let mut blooms: Vec<String> = IDENTITY_BLOOMS
+            .iter()
+            .map(|&column| column.to_owned())
+            .collect();
+        blooms.extend(
+            layout
+                .bloom_columns
+                .drain(..)
+                .filter(|column| !IDENTITY_BLOOMS.contains(&column.as_str())),
+        );
+        layout.bloom_columns = blooms;
+        let table_name = destination(self.experiment_ref.name.as_str(), name);
+        let config = TableConfig::from_arrow(&table_name, Arc::new(Schema::new(fields)))?
+            .with_layout(layout);
+        if outputs.bifrost.is_none() {
+            outputs.bifrost =
+                Some(Bifrost::connect_with(&self.client, BifrostOptions::default()).await?);
+        }
+        let bifrost = outputs
+            .bifrost
+            .as_ref()
+            .expect("the Bifrost writer was just connected");
+        bifrost.bind_table(config).await?;
+        bifrost.register().await?;
+        let table_uid = bifrost
+            .table()
+            .and_then(|table| table.resolved().map(|resolved| resolved.table_uid.clone()))
+            .ok_or_else(|| WyrdError::internal("a registered output table has no identity"))?;
+        Ok(RunTableOutput {
+            name: name.to_owned(),
+            table_uid,
+            table_name,
+            expected_rows: None,
+        })
+    }
+
+    /// Record that `rows` more rows of `output` are durable, binding it to
+    /// the Run, and return the sequence the Run accepted it at.
+    ///
+    /// # Errors
+    /// Returns the server's stable refusal of the record.
+    async fn report(&self, output: &RunTableOutput, rows: i64) -> Result<i64, WyrdError> {
+        let mut request = RecordRunRequest::new(Uuid::now_v7());
+        request.table_outputs.push(TableOutputRows {
+            name: output.name.clone(),
+            table_uid: output.table_uid.clone(),
+            table_name: output.table_name.clone(),
+            rows,
+        });
+        let response: RecordRunResponse = self
+            .client
+            .http
+            .request_json(
+                Method::POST,
+                &run_path(&self.run_id, "/records"),
+                Some(&request),
+            )
+            .await?;
+        Ok(response.sequence)
+    }
+
+    /// `data` with the Run identity of every row appended, stamped with the
+    /// Run `sequence`.
+    ///
+    /// # Errors
+    /// Returns an internal error when the Experiment reference has no UID.
+    fn stamped(&self, data: &RecordBatch, sequence: i64) -> Result<RecordBatch, WyrdError> {
+        let rows = data.num_rows();
+        let uid = self
+            .experiment_ref
+            .uid
+            .as_ref()
+            .ok_or_else(|| WyrdError::internal("a started Run names its Experiment UID"))?
+            .to_string();
+        let schema = data.schema();
+        let mut fields = schema.fields().to_vec();
+        let mut columns = data.columns().to_vec();
+        for (column, value) in [
+            ("experiment_card_uid", uid),
+            ("experiment_name", self.experiment_ref.name.to_string()),
+            (
+                "experiment_version",
+                self.experiment_ref.version.to_string(),
+            ),
+            ("run_id", self.run_id.to_string()),
+        ] {
+            fields.push(Arc::new(Field::new(column, DataType::Utf8, false)));
+            columns.push(Arc::new(StringArray::from(vec![value; rows])));
+        }
+        fields.push(Arc::new(Field::new("run_sequence", DataType::Int64, false)));
+        columns.push(Arc::new(Int64Array::from(vec![sequence; rows])));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .map_err(|error| WyrdError::internal(format!("stamped output rows: {error}")))
     }
 
     /// Deliver every queued record, then end the Run with `status`.
@@ -993,7 +1235,7 @@ mod tests {
         let server = MockServer::start().await;
         records(
             &server,
-            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
         )
         .await;
         ends(&server).await;
@@ -1026,7 +1268,7 @@ mod tests {
         let server = MockServer::start().await;
         records(
             &server,
-            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
         )
         .await;
         Mock::given(method("POST"))
@@ -1134,7 +1376,7 @@ mod tests {
             .await;
         records(
             &server,
-            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN })),
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
         )
         .await;
         Mock::given(method("POST"))
@@ -1203,7 +1445,7 @@ mod tests {
         records(
             &server,
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "run_id": RUN }))
+                .set_body_json(json!({ "run_id": RUN, "sequence": 1 }))
                 .set_delay(Duration::from_secs(600)),
         )
         .await;

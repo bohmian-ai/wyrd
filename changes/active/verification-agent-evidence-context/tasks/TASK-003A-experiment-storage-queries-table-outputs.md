@@ -304,6 +304,49 @@ invariants need regression proof, not a claim of new RED evidence.
    with independently filterable Run/version rows. A typed empty output remains
    discoverable with zero rows and a zero expected total at close. No Artifact/Data Card or per-call metadata table
    is created. Tier 1 client → registration/ingest → Oracle/Run readback.
+   - Journey: `experiment_tracking.rs::table_outputs_append_to_one_destination_per_experiment_output`.
+     Command (S5): S1's wrapper with `-E 'test(=experiment_tracking::table_outputs_append_to_one_destination_per_experiment_output)'`.
+   - RED (2026-11-22): the journey compiled against a `log_table` signature whose body only
+     refused, and failed at its first call: `the first rows append: Internal { message:
+     "log_table" }` (experiment_tracking.rs:3125).
+   - GREEN (2026-11-22, 1 passed). The test asserts:
+     - The returned output names `bifrost.datasets.*` without the version. A repeated call and
+       another Run return the same output. So does a Run of a newly published version, whose
+       rows carry the new version (`d` keeps 1.0.0, `e` the new one).
+     - Oracle reads back the inferred `label`/`score` values in order. Each row carries the
+       Experiment UID, name and version and the managed `run_id`. Its `run_sequence` lies in
+       `1..=closed_sequence` of the terminal revision.
+     - `get_run` discovers both outputs, with `expected_rows` 3 for `predictions` and 0 for
+       the typed empty `rejected`.
+     - Both registered definitions Bloom the four identity columns. The user layout's `label`
+       is added, and `run_sequence` is not a Bloom.
+     - `bifrost.datasets` holds exactly the two destinations. No Data or Artifact Card exists.
+     - Another tenant's same-named output is its own table (other uid). Neither tenant's reads
+       return the other's rows.
+   - Reuse: `TableConfig::from_arrow` → `bind_table` → `register` (catalog idempotence),
+     `write_batch` (resolves on durability), the existing `/records` operation for bindings and
+     acknowledged counts, and the already-declared `runs.table_outputs` column. Gap closed:
+     `RecordRunRequest.table_outputs`, `RecordRunResponse.sequence` (row stamp),
+     `RunRecord.table_outputs`, and the coordination-state binding (`BoundOutput`) projected
+     on revisions (`expected_rows` only once closed). The destination is
+     `<experiment>_<output>` plus an 8-hex SHA-256 digest of the pair. The repository had no
+     derivation helper to reuse, so distinct pairs never share a name and the name fits 63
+     characters.
+   - Unit: `cargo nextest run --locked -p wyrd-spec --lib -E
+     'test(=experiment::tests::table_output_reports_validate_names_and_rows)'` passed (bad,
+     long or duplicate names and negative rows refused).
+   - Diagnosis during GREEN:
+     - Symptom: `wyrd-client` `experiments::tests::deferred_batch_is_resent_under_the_same_identity`
+       and `invalid_description_is_refused_before_it_is_queued` failed with `missing field
+       \`sequence\``.
+     - Cause: their wiremock `/records` bodies still had the old `{run_id}` shape.
+     - Fix site: the four fixtures in `experiments.rs` tests. A read-only diagnostician
+       confirmed this and found no other stale fixture.
+     - Result: `cargo nextest run --locked -p wyrd-client --lib -E 'test(/experiments::/)'`, 7 passed.
+   - Regression (S1 wrapper, `-E 'test(/^experiment_tracking::/)'`): 14 passed. Server
+     `components::experiments::` unit tests: 10 passed. Clippy on spec/client/server/SDK: clean.
+   - Status: behavioral PASS; TDD PASS (RED recorded before production behavior; the
+     signature stub only made the journey compile).
 6. **Reject incompatible table definitions without forks** (REQ-004, REQ-006,
    REQ-009). Reuse scenario 5's destination with explicit compatible initial
    schema/layout, unsupported input, reserved-column collisions, ambiguous untyped

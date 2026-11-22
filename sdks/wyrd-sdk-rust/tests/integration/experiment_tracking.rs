@@ -2,17 +2,22 @@
 //! start is one fresh Run, values queue locally and arrive in the
 //! background, and only `end` closes a Run.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::{Float64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+
 use wyrd_ai::Bifrost;
-use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
-use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards};
+use wyrd_ai::bifrost::{BifrostOptions, PhysicalLayoutWire, QueryParam};
+use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards, ListCardsRequest};
 use wyrd_ai::experiments::{
     CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
     ExperimentSource, Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
     MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
     RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus,
-    SortDirection, SourceFilter, StartRun,
+    RunTableOutput, SortDirection, SourceFilter, StartRun,
 };
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
@@ -3041,4 +3046,295 @@ async fn quoted_values_stay_data_and_tenants_stay_apart() {
         );
     }
     deployment.shutdown().await;
+}
+
+/// One row of a native table output, with the identity every row carries.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct OutputRow {
+    label: String,
+    score: f64,
+    run_id: String,
+    run_sequence: i64,
+    experiment_card_uid: String,
+    experiment_name: String,
+    experiment_version: String,
+}
+
+/// Predictions with one label and score per row.
+///
+/// # Panics
+/// Panics when the columns do not form a batch.
+fn predictions(rows: &[(&str, f64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("label", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, false),
+    ]));
+    let labels = StringArray::from_iter_values(rows.iter().map(|(label, _)| *label));
+    let scores = Float64Array::from_iter_values(rows.iter().map(|(_, score)| *score));
+    RecordBatch::try_new(schema, vec![Arc::new(labels), Arc::new(scores)])
+        .expect("the columns form a batch")
+}
+
+/// The rows of `table` a Run appended, by label.
+///
+/// # Panics
+/// Panics when the rows do not read.
+async fn output_rows(bifrost: &Bifrost, table: &str, run_id: &RunId) -> Vec<OutputRow> {
+    bifrost
+        .sql_as(
+            &format!(
+                "SELECT label, score, run_id, run_sequence, experiment_card_uid, \
+                        experiment_name, experiment_version \
+                   FROM {table} WHERE run_id = $1 ORDER BY label"
+            ),
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await
+        .expect("the output rows read")
+}
+
+/// A Run's native table output appends queryable rows to one registered
+/// Bifrost table per Experiment name and output name, reused by every Run
+/// and version, and the Run read discovers each output it bound.
+///
+/// # Panics
+/// Panics when an output is not registered, stamped, reused or discovered
+/// as recorded.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn table_outputs_append_to_one_destination_per_experiment_output() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let cards = deployment.cards().await;
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let identity = [
+        "experiment_card_uid",
+        "experiment_name",
+        "experiment_version",
+        "run_id",
+    ];
+
+    // The first trial appends twice to one output and binds a typed empty one.
+    let first = trial(&experiments, "scoring", "first").await;
+    let experiment = first.experiment_ref().clone();
+    let output = first
+        .log_table("predictions", &predictions(&[("a", 0.1), ("b", 0.2)]), None)
+        .await
+        .expect("the first rows append");
+    assert_eq!(output.name, "predictions");
+    assert!(
+        output.table_name.starts_with("bifrost.datasets."),
+        "{output:?}"
+    );
+    assert!(
+        !output
+            .table_name
+            .contains(experiment.version.to_string().as_str())
+    );
+    let again = first
+        .log_table("predictions", &predictions(&[("c", 0.3)]), None)
+        .await
+        .expect("a second call appends");
+    assert_eq!(again, output, "a repeated call reuses the destination");
+    let layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: Vec::new(),
+        sort_keys: Vec::new(),
+        bloom_columns: vec!["label".to_owned()],
+    };
+    let empty = first
+        .log_table("rejected", &predictions(&[]), Some(layout))
+        .await
+        .expect("a typed empty output registers");
+    assert_ne!(empty.table_name, output.table_name);
+    let first_id = first.run_id().clone();
+    first.end(RunStatus::Finished).await.expect("the Run ends");
+
+    let record = read_until(&experiments, &first_id, |record| {
+        record
+            .table_outputs
+            .iter()
+            .all(|output| output.expected_rows.is_some())
+            && record.table_outputs.len() == 2
+    })
+    .await;
+    let mut discovered = record.table_outputs.clone();
+    discovered.sort_by(|left, right| left.name.cmp(&right.name));
+    assert_eq!(
+        discovered,
+        [
+            RunTableOutput {
+                expected_rows: Some(3),
+                ..output.clone()
+            },
+            RunTableOutput {
+                expected_rows: Some(0),
+                ..empty.clone()
+            },
+        ]
+    );
+
+    // Its rows carry the inferred columns and the accepted Run identity.
+    let rows = output_rows(&bifrost, &output.table_name, &first_id).await;
+    let closed: Vec<Closed> = bifrost
+        .sql_as(
+            "SELECT max(closed_sequence) AS closed_sequence FROM bifrost.experiments.runs \
+              WHERE run_id = $1",
+            &[QueryParam::String(first_id.to_string())],
+        )
+        .await
+        .expect("the terminal revision reads");
+    let closed = closed[0].closed_sequence.expect("the Run closed");
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.label.as_str(), row.score))
+            .collect::<Vec<_>>(),
+        [("a", 0.1), ("b", 0.2), ("c", 0.3)]
+    );
+    for row in &rows {
+        assert_eq!(row.run_id, first_id.to_string());
+        assert_eq!(
+            row.experiment_card_uid,
+            experiment.uid.as_ref().expect("exact").to_string()
+        );
+        assert_eq!(row.experiment_name, experiment.name.to_string());
+        assert_eq!(row.experiment_version, experiment.version.to_string());
+        assert!((1..=closed).contains(&row.run_sequence), "{row:?}");
+    }
+
+    // Another Run and a newly published version append to the same table.
+    let second = trial(&experiments, "scoring", "second").await;
+    let reused = second
+        .log_table("predictions", &predictions(&[("d", 0.4)]), None)
+        .await
+        .expect("another Run appends");
+    assert_eq!(reused, output);
+    let second_id = second.run_id().clone();
+    second.end(RunStatus::Finished).await.expect("the Run ends");
+    let published = cards
+        .declare(Experiment::new("scoring", None).description("Second protocol"))
+        .await
+        .expect("a second version declares")
+        .root;
+    assert_ne!(published.version, experiment.version);
+    let third = trial(&experiments, "scoring", "third").await;
+    assert_eq!(third.experiment_ref(), &published);
+    let versioned = third
+        .log_table("predictions", &predictions(&[("e", 0.5)]), None)
+        .await
+        .expect("the new version appends");
+    assert_eq!(versioned, output, "no version-named destination");
+    let third_id = third.run_id().clone();
+    third.end(RunStatus::Finished).await.expect("the Run ends");
+    let second_rows = output_rows(&bifrost, &output.table_name, &second_id).await;
+    assert_eq!(
+        second_rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.experiment_version.as_str()))
+            .collect::<Vec<_>>(),
+        [("d", experiment.version.to_string().as_str())]
+    );
+    let third_rows = output_rows(&bifrost, &output.table_name, &third_id).await;
+    assert_eq!(
+        third_rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.experiment_version.as_str()))
+            .collect::<Vec<_>>(),
+        [("e", published.version.to_string().as_str())]
+    );
+
+    // Each registered definition keeps the identity Blooms.
+    for (table, extra) in [(&output, None), (&empty, Some("label"))] {
+        let (namespace, name) = table
+            .table_name
+            .rsplit_once('.')
+            .expect("a qualified table name");
+        let described = bifrost
+            .describe_table(namespace, name)
+            .await
+            .expect("the destination describes");
+        assert_eq!(described.entry.table_uid, table.table_uid);
+        let blooms = &described.physical_layout.bloom_columns;
+        for column in identity.iter().copied().chain(extra) {
+            assert!(blooms.iter().any(|bloom| bloom == column), "{blooms:?}");
+        }
+        assert!(
+            !blooms.iter().any(|bloom| bloom == "run_sequence"),
+            "{blooms:?}"
+        );
+    }
+
+    // Another tenant's same-named output is its own table and its own rows.
+    let foreign_client = deployment.client(&deployment.other_tenant_admin("other-lab").await);
+    let foreign = Experiments::connect_with(&foreign_client)
+        .await
+        .expect("handle connects");
+    let theirs = trial(&foreign, "scoring", "theirs").await;
+    let their_output = theirs
+        .log_table("predictions", &predictions(&[("z", 0.9)]), None)
+        .await
+        .expect("the other tenant appends");
+    assert_ne!(their_output.table_uid, output.table_uid);
+    let their_id = theirs.run_id().clone();
+    theirs.end(RunStatus::Finished).await.expect("the Run ends");
+    let foreign_bifrost = Bifrost::connect_with(&foreign_client, BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    for run_id in [&first_id, &second_id, &third_id] {
+        let read = output_rows(&foreign_bifrost, &their_output.table_name, run_id).await;
+        assert!(read.is_empty(), "{read:?}");
+    }
+    let their_rows = output_rows(&foreign_bifrost, &their_output.table_name, &their_id).await;
+    assert_eq!(
+        their_rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["z"]
+    );
+    assert!(
+        output_rows(&bifrost, &output.table_name, &their_id)
+            .await
+            .is_empty()
+    );
+
+    // Outputs are tables, not Cards or per-call metadata.
+    let datasets: Vec<String> = bifrost
+        .list_tables()
+        .await
+        .expect("the tables list")
+        .into_iter()
+        .filter(|entry| entry.namespace == "bifrost.datasets")
+        .map(|entry| format!("{}.{}", entry.namespace, entry.name))
+        .collect();
+    let mut expected = vec![output.table_name.clone(), empty.table_name.clone()];
+    expected.sort();
+    let mut datasets = datasets;
+    datasets.sort();
+    assert_eq!(datasets, expected);
+    for kind in [CardKind::Data, CardKind::Artifact] {
+        let listed = cards
+            .list(ListCardsRequest {
+                kind: Some(kind),
+                name: None,
+                version_range: None,
+                status: None,
+                filter: None,
+                include_prerelease: false,
+                limit: None,
+                cursor: None,
+            })
+            .await
+            .expect("the Cards list");
+        assert!(listed.items.is_empty(), "{:?}", listed.items);
+    }
+    deployment.shutdown().await;
+}
+
+/// The terminal sequence of a Run.
+#[derive(Debug, serde::Deserialize)]
+struct Closed {
+    closed_sequence: Option<i64>,
 }

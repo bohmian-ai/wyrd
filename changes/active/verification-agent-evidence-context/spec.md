@@ -996,7 +996,7 @@ Revision history:
   recording/search journeys and a server-tier coordination-row independence
   scenario verify the boundary. Existing findings and TDD history are preserved.
 
-- Revision 8 (draft): maintainer-agreed TASK-003A replaces tracking schemas and
+- Revision 8 (approved 2026-11-21): maintainer-agreed TASK-003A replaces tracking schemas and
   layouts, separates hardware, removes metric Model/Data context, types parameter
   scalars, adds composable optional time bounds/exact cursors, and publishes native
   table rows with inherited identity Blooms and Bifrost-visible output completeness.

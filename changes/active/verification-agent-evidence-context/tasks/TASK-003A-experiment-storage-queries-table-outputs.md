@@ -476,7 +476,6 @@ invariants need regression proof, not a claim of new RED evidence.
    handoffs so they express the same metric, hardware, table-output and time-bound
    contract. Real consumer journeys, generated-contract checks and documentation
    inspection establish this; a disconnected fixture does not substitute.
-
    - CLI journey: `crates/wyrd/wyrd-cli/tests/experiment_journey.rs::experiment_commands_record_and_read_a_trial`.
      Command (C9): `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-cli --test cli -E 'test(=experiment_journey::experiment_commands_record_and_read_a_trial)'"`.
      - RED (2026-11-22): `error: unexpected argument '--observed-from' found`. The earlier steps passed: later scores, a hardware sample, and a three-point history.

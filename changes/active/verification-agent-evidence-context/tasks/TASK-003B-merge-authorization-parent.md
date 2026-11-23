@@ -217,7 +217,17 @@ exact commands, outcomes and limitations in place; no RED evidence is required.
    `assert_rewrite_draws_on_shared_root`, its only caller being this test: the
    occupied check is now `forge + scribe == governed` and the released check
    expects Forge 0 and governed equal to Scribe's bytes. The other
-   `occupy_root_for_test` users assert neither. PASS.
+   `occupy_root_for_test` users assert neither.
+   Positive SQL-fenced recovery (TASK-003B-R1, FIND-TASK-003B-1, source commit
+   `139229c04`): the embedded restart tests above skip the PostgreSQL fence, so
+   `scribe::shards::tests::group_commit_crash_between_sync_and_fence_restores_nothing`
+   (`crates/vala/vala-bifrost-redux/src/scribe/shards.rs:9210`) now continues
+   past its acknowledged retry. It asserts the retry's three fences are durable
+   under writer epoch 2 (`:9321`), reopens a third-epoch owner with control
+   Postgres on the same WAL, replays, and asserts exactly three rows (`:9332`);
+   the never-accepted first attempt still restores zero (`:9303`). The exact
+   command in TASK-003B-R1 passed 1/1 with repository Postgres. Test-only; no
+   production change. PASS.
 4. **Parent behavior and projections survive.** Run affected auth/KMS/gateway
    regression journeys, including the committed recovery-contact path, and
    affected SDK authoring/verification tests. Migration application/idempotency,

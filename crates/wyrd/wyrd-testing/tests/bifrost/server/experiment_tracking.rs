@@ -21,9 +21,9 @@ use wyrd_client::bifrost::{
 };
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
-    CardAssociation, CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement,
-    HardwareScope, Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId,
-    RunQuery, RunRecord, RunStatus, StartRun,
+    CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement, HardwareScope,
+    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId, RunQuery, RunRecord,
+    RunStatus, StartRun,
 };
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_queue::{ClientByteGuard, DurableBatchAck, QueueConfig, SealedBatch, SinkError};
@@ -640,12 +640,8 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
     let experiment = run.experiment_ref().clone();
     run.log_parameter(Parameter::new("seed", 7_i64)?)?;
     run.log_metric(Metric::new("loss", 0.5)?)?;
-    run.log_card(CardAssociation {
-        card: experiment.clone(),
-        role: CardRole::Input,
-        context: None,
-        path: None,
-    })?;
+    run.log_card(experiment.clone(), CardRole::Input, None)
+        .await?;
     let mut sampled: RecordRunRequest =
         serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
     sampled.hardware_measurements = vec![HardwareMeasurement {

@@ -407,26 +407,48 @@ impl CardAssociation {
             bounded("association.context", context, MAX_NAME_CHARS)?;
         }
         if let Some(path) = &self.path {
-            bounded("association.path", path, MAX_TEXT_CHARS)?;
             if self.card.kind != CardKind::Artifact {
                 return Err(WyrdError::experiment_invalid_input(
                     "association.path",
                     "only an Artifact association has a logical path",
                 ));
             }
-            if path.contains('\\')
-                || path
-                    .split('/')
-                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-            {
-                return Err(WyrdError::experiment_invalid_input(
-                    "association.path",
-                    "a logical path is relative, uses /, and has no empty or traversal segment",
-                ));
-            }
+            validate_logical_path(path)?;
         }
         Ok(())
     }
+}
+
+/// Check an association's purpose context such as `training`: non-empty and
+/// within the name limit.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `association.context`
+/// for any other context.
+pub fn validate_context(context: &str) -> Result<(), WyrdError> {
+    bounded("association.context", context, MAX_NAME_CHARS)
+}
+
+/// Check a Run-relative logical output path such as `plots/roc.png`: at most
+/// the text limit, `/`-separated, with no empty, `.` or `..` segment and no
+/// backslash, so it never names a location outside the Run's outputs.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `association.path` for
+/// any other path.
+pub fn validate_logical_path(path: &str) -> Result<(), WyrdError> {
+    bounded("association.path", path, MAX_TEXT_CHARS)?;
+    if path.contains('\\')
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(WyrdError::experiment_invalid_input(
+            "association.path",
+            "a logical path is relative, uses /, and has no empty or traversal segment",
+        ));
+    }
+    Ok(())
 }
 
 /// One unavailable hardware measurement of a Run's producer.

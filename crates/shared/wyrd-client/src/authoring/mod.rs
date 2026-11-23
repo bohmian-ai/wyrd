@@ -1036,6 +1036,12 @@ pub struct CardDefinition(
 );
 
 impl CardDefinition {
+    /// The kind of this Card.
+    #[must_use]
+    pub fn kind(&self) -> &CardKind {
+        &self.0.kind
+    }
+
     /// The exact reference this Card registers as, when its version is set;
     /// without one, the server selects the version at declaration.
     #[must_use]

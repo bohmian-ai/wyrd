@@ -139,13 +139,9 @@ async fn finished(experiments: &Experiments, weights: CardRef) -> RunRecord {
         )
         .expect("the sample queues");
     }
-    run.log_card(CardAssociation {
-        card: weights,
-        role: CardRole::Output,
-        context: None,
-        path: Some("weights/final".to_owned()),
-    })
-    .expect("the output queues");
+    run.log_artifact(weights, Some("weights/final"))
+        .await
+        .expect("the output queues");
     run.end(RunStatus::Finished).await.expect("the Run ends");
     complete(experiments, &run_id).await
 }

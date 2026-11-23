@@ -32,8 +32,10 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 indicatif = { workspace = true }
+jpeg-decoder = { workspace = true }
 oauth2 = { workspace = true }
 opentelemetry = { workspace = true }
+png = { workspace = true }
 reqwest = { workspace = true }
 schemars = { workspace = true }
 secrecy = { workspace = true }

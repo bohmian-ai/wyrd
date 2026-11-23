@@ -13,8 +13,8 @@ use wyrd_ai::Bifrost;
 use wyrd_ai::bifrost::{BifrostOptions, PhysicalLayoutWire, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards, ListCardsRequest};
 use wyrd_ai::experiments::{
-    CardAssociation, CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector,
-    ExperimentSource, Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
+    CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector, ExperimentSource,
+    Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
     MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
     RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus,
     RunTableOutput, SortDirection, SourceFilter, StartRun,
@@ -539,13 +539,9 @@ async fn stopped_trial_resumes_and_ends_once() {
     assert_eq!(run.status(), RunStatus::Running);
     run.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
         .expect("the parameter queues");
-    run.log_card(CardAssociation {
-        card: weights.clone(),
-        role: CardRole::Output,
-        context: None,
-        path: Some("model/weights".to_owned()),
-    })
-    .expect("the output queues");
+    run.log_artifact(weights.clone(), Some("model/weights"))
+        .await
+        .expect("the output queues");
     run.log_metric(sample("auc", 0.8, 1))
         .expect("the sample queues");
     history_until(&experiments, &run_id, "auc", 1).await;
@@ -712,13 +708,9 @@ async fn refused_records_leave_history_unchanged() {
     ];
     run.log_parameters(&fixed).expect("the parameters queue");
     for (card, context) in [(&model, "candidate"), (&data, "evaluation")] {
-        run.log_card(CardAssociation {
-            card: exact(card),
-            role: CardRole::Input,
-            context: Some(context.to_owned()),
-            path: None,
-        })
-        .expect("the association queues");
+        run.log_card(exact(card), CardRole::Input, Some(context))
+            .await
+            .expect("the association queues");
     }
     run.log_metrics(&[
         sample("auc", 0.7, 1),
@@ -828,12 +820,8 @@ async fn runs_are_found_by_what_they_recorded() {
         .expect("the parameter queues");
     for (card, role) in [(&model, CardRole::Output), (&data, CardRole::Input)] {
         shallow
-            .log_card(CardAssociation {
-                card: exact(card),
-                role,
-                context: None,
-                path: None,
-            })
+            .log_card(exact(card), role, None)
+            .await
             .expect("the association queues");
     }
     for (value, step) in [(0.8, 1), (0.7, 2)] {
@@ -864,13 +852,9 @@ async fn runs_are_found_by_what_they_recorded() {
     let deep_id = deep.run_id().clone();
     deep.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
         .expect("the parameter queues");
-    deep.log_card(CardAssociation {
-        card: exact(&data),
-        role: CardRole::Input,
-        context: None,
-        path: None,
-    })
-    .expect("the association queues");
+    deep.log_card(exact(&data), CardRole::Input, None)
+        .await
+        .expect("the association queues");
     deep.log_metrics(&[sample("auc", 0.9, 1), sample("loss", 0.1, 1)])
         .expect("the metrics queue");
     deep.end(RunStatus::Finished).await.expect("the Run ends");
@@ -1132,13 +1116,9 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
         (&reranker, CardRole::Output),
         (&holdout, CardRole::Input),
     ] {
-        wide.log_card(CardAssociation {
-            card: exact(card),
-            role,
-            context: Some("comparison".to_owned()),
-            path: None,
-        })
-        .expect("the association queues");
+        wide.log_card(exact(card), role, Some("comparison"))
+            .await
+            .expect("the association queues");
     }
     for (name, value) in &parameters {
         wide.log_parameter(Parameter::new(*name, value.clone()).expect("valid"))
@@ -1844,20 +1824,12 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         Parameter::new("nothing", serde_json::Value::Null).expect("valid"),
     ])
     .expect("the parameters queue");
-    run.log_card(CardAssociation {
-        card: model.clone(),
-        role: CardRole::Output,
-        context: Some("candidate".to_owned()),
-        path: None,
-    })
-    .expect("the Model queues");
-    run.log_card(CardAssociation {
-        card: data.clone(),
-        role: CardRole::Input,
-        context: Some("training".to_owned()),
-        path: None,
-    })
-    .expect("the Data queues");
+    run.log_card(model.clone(), CardRole::Output, Some("candidate"))
+        .await
+        .expect("the Model queues");
+    run.log_card(data.clone(), CardRole::Input, Some("training"))
+        .await
+        .expect("the Data queues");
     run.log_metrics(&[
         Metric::new("val_auc", 0.8)
             .and_then(|metric| metric.with_step(1))
@@ -2199,13 +2171,9 @@ async fn relational_questions_agree_between_search_and_sql() {
     let wide = trial(&experiments, "ranking", "wide").await;
     depth(&wide, 4);
     scored(&wide, &[(0.7, 1), (0.9, 2)]);
-    wide.log_card(CardAssociation {
-        card: ranker.clone(),
-        role: CardRole::Output,
-        context: None,
-        path: None,
-    })
-    .expect("the association queues");
+    wide.log_card(ranker.clone(), CardRole::Output, None)
+        .await
+        .expect("the association queues");
     let start = StartRun::builder("ranking")
         .run_name("child")
         .parent(wide.run_id().clone())
@@ -3652,4 +3620,337 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
         assert!(blooms.iter().any(|bloom| bloom == column), "{blooms:?}");
     }
     deployment.shutdown().await;
+}
+
+/// A rendered 2×1 PNG image.
+const PNG: &[u8] = include_bytes!("fixtures/green.png");
+
+/// A rendered 1×1 JPEG image.
+const JPEG: &[u8] = include_bytes!("fixtures/red.jpg");
+
+/// The plot redrawn: another rendered PNG image.
+const REDRAWN: &[u8] = include_bytes!("fixtures/blue.png");
+
+/// A listing of every Artifact Card.
+fn artifacts() -> ListCardsRequest {
+    ListCardsRequest {
+        kind: Some(CardKind::Artifact),
+        name: None,
+        version_range: None,
+        status: None,
+        filter: None,
+        include_prerelease: false,
+        limit: Some(200),
+        cursor: None,
+    }
+}
+
+/// The published versions of the Artifact named like `card`, oldest first.
+///
+/// # Panics
+/// Panics when the registry cannot be listed.
+async fn versions(cards: &Cards, card: &CardRef) -> Vec<String> {
+    let mut versions: Vec<String> = cards
+        .list(artifacts())
+        .await
+        .expect("the registry lists")
+        .items
+        .into_iter()
+        .filter(|listed| listed.name == card.name)
+        .map(|listed| listed.version.to_string())
+        .collect();
+    versions.sort();
+    versions
+}
+
+/// The Run's Artifact inventory, with or without history.
+///
+/// # Panics
+/// Panics when the inventory cannot be read.
+async fn inventory(
+    experiments: &Experiments,
+    run_id: &RunId,
+    history: bool,
+) -> Vec<(String, CardRef, bool)> {
+    let query = RunArtifactsQuery {
+        history,
+        limit: Some(200),
+        ..RunArtifactsQuery::default()
+    };
+    experiments
+        .list_artifacts(run_id, &query)
+        .await
+        .expect("the inventory reads")
+        .items
+        .into_iter()
+        .map(|artifact| (artifact.path, artifact.card, artifact.current))
+        .collect()
+}
+
+/// A scientist publishes what a trial produced and links the Cards it used:
+/// each helper returns the exact Card, an existing Artifact is attached
+/// without another upload, changed content at one path keeps its history,
+/// and an unsafe path or a mislabeled image publishes nothing.
+///
+/// # Panics
+/// Panics when an output does not publish, link or read back as recorded.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_trial_publishes_outputs_and_links_cards() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let cards = deployment.cards().await;
+    let training = data(&cards, "churn-training-data").await;
+    let classifier = model(&cards, "churn-classifier").await;
+    let run = trial(&experiments, "churn_prediction", "published").await;
+    let run_id = run.run_id().clone();
+
+    let linked = run
+        .log_data(training.clone(), CardRole::Input, Some("training"))
+        .await
+        .expect("the Data links");
+    assert_eq!(linked, training);
+    run.log_metric(sample("auc", 0.91, 1))
+        .expect("a metric queues right after the link");
+    let wrong = run
+        .log_data(classifier.clone(), CardRole::Input, None)
+        .await
+        .expect_err("log_data links only a Data Card");
+    assert_eq!(wrong.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    let output = run
+        .log_card(classifier.clone(), CardRole::Output, Some("candidate"))
+        .await
+        .expect("the Model links");
+    assert_eq!(output, classifier);
+
+    let plot = run
+        .log_plot(PNG, "plots/roc.png")
+        .await
+        .expect("the plot publishes");
+    assert_eq!(plot.kind, CardKind::Artifact);
+    let text = run
+        .log_text("auc rose after step 3", "notes/summary.txt")
+        .await
+        .expect("the text publishes");
+    let json = run
+        .log_json(&serde_json::json!({"auc": 0.91}), "metrics/final.json")
+        .await
+        .expect("the JSON publishes");
+    let dir = tempfile::tempdir().expect("a directory is created");
+    let report = dir.path().join("report.csv");
+    std::fs::write(&report, "step,auc\n1,0.91\n").expect("the report is written");
+    let reports = dir.path().join("reports");
+    std::fs::create_dir_all(reports.join("by-step")).expect("the tree is created");
+    std::fs::write(reports.join("a.txt"), "a").expect("a file is written");
+    std::fs::write(reports.join("by-step/b.txt"), "b").expect("a file is written");
+    let file = run
+        .log_artifact(report.as_path(), None)
+        .await
+        .expect("the file publishes");
+    let tree = run
+        .log_artifact(reports.as_path(), Some("outputs/reports"))
+        .await
+        .expect("the directory publishes");
+    let attached = run
+        .log_artifact(file.clone(), Some("attached/report.csv"))
+        .await
+        .expect("the existing Artifact attaches");
+    assert_eq!(attached, file);
+    assert_eq!(
+        versions(&cards, &file).await,
+        vec![file.version.to_string()]
+    );
+    let files = cards
+        .list_artifacts(CardSelector::exact(tree.clone()))
+        .await
+        .expect("the collection lists");
+    let mut paths: Vec<String> = files
+        .artifacts
+        .into_iter()
+        .map(|file| file.relative_path.to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec!["a.txt".to_owned(), "by-step/b.txt".to_owned()]);
+
+    // Changed content at one path is a new snapshot; the same content again
+    // is the snapshot already published.
+    let changed = run
+        .log_plot(JPEG, "plots/roc.jpg")
+        .await
+        .expect("a JPEG publishes");
+    assert_eq!(changed.kind, CardKind::Artifact);
+    let replotted = run
+        .log_plot(REDRAWN, "plots/roc.png")
+        .await
+        .expect("the new snapshot publishes");
+    assert_eq!(replotted.name, plot.name);
+    assert_ne!(replotted.version, plot.version);
+    let again = run
+        .log_plot(REDRAWN, "plots/roc.png")
+        .await
+        .expect("the same snapshot attaches");
+    assert_eq!(again, replotted);
+
+    // Refused outputs publish nothing.
+    let before = cards
+        .list(artifacts())
+        .await
+        .expect("the registry lists")
+        .items
+        .len();
+    for (image, path) in [
+        (PNG, "../escape.png"),
+        (PNG, "plots//roc.png"),
+        (PNG, "/plots/roc.png"),
+        (JPEG, "plots/mislabeled.png"),
+        (&b"not an image"[..], "plots/text.png"),
+        (PNG, "plots/roc.gif"),
+    ] {
+        let refused = run
+            .log_plot(image, path)
+            .await
+            .expect_err("an unsafe path or invalid image is refused");
+        assert_eq!(
+            refused.code(),
+            "WYRD_EXPERIMENT_422_INVALID_INPUT",
+            "{path}"
+        );
+    }
+    let refused = run
+        .log_json(&serde_json::json!([1]), "metrics/final.txt")
+        .await
+        .expect_err("JSON needs a .json path");
+    assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    let refused = run
+        .log_text("x", "a/../b.txt")
+        .await
+        .expect_err("traversal is refused");
+    assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+    let after = cards
+        .list(artifacts())
+        .await
+        .expect("the registry lists")
+        .items
+        .len();
+    assert_eq!(after, before, "a refused output published nothing");
+
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    let linked: Vec<(CardRef, CardRole, Option<String>)> = record
+        .cards
+        .iter()
+        .filter(|association| association.card.kind != CardKind::Artifact)
+        .map(|association| {
+            (
+                association.card.clone(),
+                association.role,
+                association.context.clone(),
+            )
+        })
+        .collect();
+    assert!(linked.contains(&(
+        training.clone(),
+        CardRole::Input,
+        Some("training".to_owned())
+    )));
+    assert!(linked.contains(&(
+        classifier.clone(),
+        CardRole::Output,
+        Some("candidate".to_owned())
+    )));
+
+    let current = inventory(&experiments, &run_id, false).await;
+    let current: Vec<(String, CardRef)> = current
+        .into_iter()
+        .map(|(path, card, is_current)| {
+            assert!(is_current);
+            (path, card)
+        })
+        .collect();
+    for expected in [
+        ("plots/roc.png", &replotted),
+        ("plots/roc.jpg", &changed),
+        ("notes/summary.txt", &text),
+        ("metrics/final.json", &json),
+        ("report.csv", &file),
+        ("outputs/reports", &tree),
+        ("attached/report.csv", &file),
+    ] {
+        assert!(
+            current.contains(&(expected.0.to_owned(), expected.1.clone())),
+            "{} is current: {current:?}",
+            expected.0
+        );
+    }
+    let history = inventory(&experiments, &run_id, true).await;
+    assert!(history.contains(&("plots/roc.png".to_owned(), plot.clone(), false)));
+    assert!(history.contains(&("plots/roc.png".to_owned(), replotted.clone(), true)));
+}
+
+/// A published output whose Run association is refused keeps its exact
+/// reference: the Run stays open, and a resumed handle attaches the same
+/// Artifact without publishing it again.
+///
+/// # Panics
+/// Panics when the published reference is lost or published twice.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_published_output_survives_a_refused_association() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let cards = deployment.cards().await;
+    let run = trial(&experiments, "churn_prediction", "refused-link").await;
+    let run_id = run.run_id().clone();
+
+    // An exact reference the registry does not hold passes local validation;
+    // the server refuses the batch that carries it.
+    let missing = CardRef {
+        name: "never-declared".parse().expect("a valid name"),
+        uid: None,
+        ..data(&cards, "declared-data").await
+    };
+    run.log_card(missing, CardRole::Input, None)
+        .await
+        .expect("the association queues");
+    let summary = run
+        .log_text("written before the refusal", "notes/summary.txt")
+        .await
+        .expect("publication returns its exact reference");
+    let failed = run
+        .end(RunStatus::Finished)
+        .await
+        .expect_err("the refused batch fails the end");
+    assert_eq!(failed.code(), "WYRD_REGISTRY_404_CARD_NOT_FOUND");
+
+    let resumed = experiments
+        .resume_run(&run_id)
+        .await
+        .expect("the Run is still open");
+    let attached = resumed
+        .log_artifact(summary.clone(), Some("notes/summary.txt"))
+        .await
+        .expect("the published Artifact attaches");
+    assert_eq!(attached, summary);
+    resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    assert_eq!(
+        versions(&cards, &summary).await,
+        vec![summary.version.to_string()]
+    );
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    let artifacts: Vec<&CardRef> = record
+        .cards
+        .iter()
+        .filter(|association| association.card.kind == CardKind::Artifact)
+        .map(|association| &association.card)
+        .collect();
+    assert_eq!(artifacts, vec![&summary]);
 }

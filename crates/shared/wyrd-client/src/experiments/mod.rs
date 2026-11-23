@@ -48,6 +48,10 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 pub use wyrd_spec::vala::ids::RunId;
 
+mod publish;
+
+pub use publish::{ArtifactSource, LoggedCard};
+
 use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
 
@@ -475,6 +479,8 @@ pub struct ExperimentRun {
     delivery: Option<JoinHandle<()>>,
     /// Native table outputs, held across one `log_table` call at a time.
     outputs: tokio::sync::Mutex<Outputs>,
+    /// The registry handle outputs publish through, connected on first use.
+    cards: tokio::sync::OnceCell<crate::cards::Cards>,
 }
 
 /// The native table outputs one Run handle bound.
@@ -555,6 +561,7 @@ impl ExperimentRun {
                 restored: !resumed,
                 ..Outputs::default()
             }),
+            cards: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -657,20 +664,6 @@ impl ExperimentRun {
         parameters.iter().try_for_each(Parameter::validate)?;
         self.writer.enqueue(parameters.len(), |queue| {
             queue.parameters.extend_from_slice(parameters);
-            Ok(())
-        })
-    }
-
-    /// Queue the association of one exact Card with the Run.
-    ///
-    /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid context or
-    /// path, `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the
-    /// error that stopped an earlier delivery.
-    pub fn log_card(&self, association: CardAssociation) -> Result<(), WyrdError> {
-        association.validate()?;
-        self.writer.enqueue(1, |queue| {
-            queue.associations.push(association);
             Ok(())
         })
     }
@@ -1026,6 +1019,9 @@ struct Queue {
     /// Records of the batch being delivered, which still count against the
     /// writer's capacity until the server accepts them.
     in_flight: usize,
+    /// Associations held for publications still uploading, counted against
+    /// the capacity so the association of a published Card always queues.
+    reserved: usize,
     /// The error that stopped delivery; every later call returns it.
     failed: Option<WyrdError>,
     /// Whether `end` asked for the final drain.
@@ -1121,7 +1117,16 @@ impl Writer {
         if let Some(error) = &queue.failed {
             return Err(error.clone());
         }
-        let held = queue.waiting() + queue.in_flight;
+        self.admit(&queue, records)?;
+        add(&mut queue)
+    }
+
+    /// Refuse `records` more records when they would exceed the bound.
+    ///
+    /// # Errors
+    /// Returns `WYRD_CLIENT_429_QUEUE_FULL`.
+    fn admit(&self, queue: &Queue, records: usize) -> Result<(), WyrdError> {
+        let held = queue.waiting() + queue.in_flight + queue.reserved;
         if held + records > self.capacity {
             return Err(WyrdError::ClientQueueFull {
                 message: "the Run's local queue is full; no record of this call was queued"
@@ -1129,7 +1134,25 @@ impl Writer {
                 details: serde_json::json!({ "capacity": self.capacity, "queued": held }),
             });
         }
-        add(&mut queue)
+        Ok(())
+    }
+
+    /// Hold room for one association before its Card is published, unless
+    /// delivery failed or the queue is full, so publishing never ends in a
+    /// published Card whose association could not queue.
+    ///
+    /// # Errors
+    /// Returns the error that stopped delivery or `WYRD_CLIENT_429_QUEUE_FULL`.
+    fn reserve(self: &Arc<Self>) -> Result<Reservation, WyrdError> {
+        let mut queue = self.lock();
+        if let Some(error) = &queue.failed {
+            return Err(error.clone());
+        }
+        self.admit(&queue, 1)?;
+        queue.reserved += 1;
+        Ok(Reservation {
+            writer: Some(Arc::clone(self)),
+        })
     }
 
     /// Send the deferred batch again, under its retry identity, so a request
@@ -1228,6 +1251,34 @@ impl Writer {
     }
 }
 
+/// Room for one association, held while its Card publishes. Dropping it
+/// unused, as a failed or abandoned publication does, releases the room.
+struct Reservation {
+    /// The writer the room is held in, until the association is queued.
+    writer: Option<Arc<Writer>>,
+}
+
+impl Reservation {
+    /// Queue `association` in the held room. A delivery that failed while
+    /// the Card published reports that failure on the next call and on `end`.
+    fn queue(mut self, association: CardAssociation) {
+        if let Some(writer) = self.writer.take() {
+            let mut queue = writer.lock();
+            queue.reserved -= 1;
+            queue.associations.push(association);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    /// Release the room when no association was queued in it.
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.lock().reserved -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1238,7 +1289,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_spec::experiment::{
-        CardAssociation, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
+        CardRole, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
     };
 
     use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
@@ -1570,16 +1621,19 @@ mod tests {
         let unnamed: Parameter =
             serde_json::from_value(json!({"name": "", "value": {"type": "int", "value": 1}}))
                 .expect("the shape decodes");
-        let escaping: CardAssociation = serde_json::from_value(json!({
-            "card": {"kind": "Artifact", "name": "weights", "version": "1.0.0"},
-            "role": "output",
-            "path": "../weights",
+        let weights: wyrd_spec::reference::CardRef = serde_json::from_value(json!({
+            "kind": "Artifact", "name": "weights", "version": "1.0.0",
         }))
         .expect("the shape decodes");
         for refused in [
             run.log_metric(step),
             run.log_parameter(unnamed),
-            run.log_card(escaping),
+            run.log_artifact(weights.clone(), Some("../weights"))
+                .await
+                .map(drop),
+            run.log_card(weights, CardRole::Output, Some(""))
+                .await
+                .map(drop),
         ] {
             let refused = refused.expect_err("an invalid record is refused");
             assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");

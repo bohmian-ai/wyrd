@@ -18,12 +18,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use vala_bifrost_redux::forge::ForgeConfig;
 use wyrd_client::bifrost::{Bifrost, BifrostOptions, QueryParam};
 use wyrd_client::experiments::{
-    CardAssociation, CardRole, Comparison, ExperimentRun, ExperimentSelector, Experiments,
-    HardwareMeasurement, HardwareScope, Metric, MetricHistoryQuery, MetricPredicate, Parameter,
-    ParameterValue, RecordRunRequest, Recording, RunId, RunQuery, RunRecord, RunSort, RunStatus,
-    SortDirection, StartRun,
+    CardRole, Comparison, ExperimentRun, ExperimentSelector, Experiments, HardwareMeasurement,
+    HardwareScope, Metric, MetricHistoryQuery, MetricPredicate, Parameter, ParameterValue,
+    RecordRunRequest, Recording, RunId, RunQuery, RunRecord, RunSort, RunStatus, SortDirection,
+    StartRun,
 };
-use wyrd_spec::reference::CardRef;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
@@ -96,16 +95,6 @@ async fn sample(
         .collect();
     experiments.record(run.run_id(), &request).await?;
     Ok(())
-}
-
-/// An input association of `card` for `context`.
-fn input(card: &CardRef, context: &str) -> CardAssociation {
-    CardAssociation {
-        card: card.clone(),
-        role: CardRole::Input,
-        context: Some(context.to_owned()),
-        path: None,
-    }
 }
 
 /// How long a finished Run may take to read back complete.
@@ -337,7 +326,9 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         .collect::<Result<Vec<_>, _>>()?;
     noise.log_metrics(&gradient)?;
     let noise_card = noise.experiment_ref().clone();
-    noise.log_card(input(&noise_card, "noise"))?;
+    noise
+        .log_card(noise_card.clone(), CardRole::Input, Some("noise"))
+        .await?;
     let noisy: Vec<_> = (0..20)
         .map(|minute| ("noise-sampler", "cpu.utilization", None, 0.9, minute))
         .collect();
@@ -352,8 +343,10 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     .await?;
     let empty = best.log_table("rejected", &predictions(&[])?, None).await?;
     let target_card = best.experiment_ref().clone();
-    best.log_card(input(&noise_card, "baseline"))?;
-    best.log_card(input(&target_card, "reference"))?;
+    best.log_card(noise_card.clone(), CardRole::Input, Some("baseline"))
+        .await?;
+    best.log_card(target_card.clone(), CardRole::Input, Some("reference"))
+        .await?;
     // Two producers, a core resource beside the host, a time tie broken by
     // recorded position, and a second measurement no page asks for.
     sample(
@@ -375,7 +368,9 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         .to_string();
     let best = finish(server, best).await?;
     let other = trial(&experiments, "scan-target", (0.4, 0.1, 4), &[("c", 0.3)]).await?;
-    other.log_card(input(&noise_card, "other"))?;
+    other
+        .log_card(noise_card.clone(), CardRole::Input, Some("other"))
+        .await?;
     let others: Vec<_> = (0..10)
         .map(|minute| ("other-sampler", "cpu.utilization", None, 0.3, minute))
         .collect();

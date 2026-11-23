@@ -4,11 +4,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use arrow::array::{ArrayRef, Float64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, Response, StatusCode, header};
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wyrd_client::WyrdClient;
@@ -357,6 +360,19 @@ impl IngestTransport<ClientByteGuard> for FaultingTransport {
 /// # Errors
 /// Returns the bootstrap or client configuration failure.
 async fn sdk_client(server: &WyrdTestServer, name: &str) -> Result<WyrdClient, ServerJourneyError> {
+    sdk_client_over(server, name, server.base_url().ok_or("an HTTP URL")?).await
+}
+
+/// An SDK client of a new tenant administrator `name` whose HTTP requests go
+/// to `base_url` and whose gRPC goes straight to the server.
+///
+/// # Errors
+/// Returns the bootstrap or client configuration failure.
+async fn sdk_client_over(
+    server: &WyrdTestServer,
+    name: &str,
+    base_url: &str,
+) -> Result<WyrdClient, ServerJourneyError> {
     let writer = server
         .bootstrap_service_in_tenant(server.data_tenant_id(), name, &["admin"])
         .await?;
@@ -366,7 +382,7 @@ async fn sdk_client(server: &WyrdTestServer, name: &str) -> Result<WyrdClient, S
             ..GrpcConfig::default()
         },
         http: HttpConfig {
-            base_url: server.base_url().ok_or("an HTTP URL")?.to_owned(),
+            base_url: base_url.to_owned(),
             ..HttpConfig::default()
         },
         credential: Some(writer.api_key().ok_or("a machine API key")?.clone()),
@@ -763,6 +779,213 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
         rows.first().map(|count| (count.rows, count.labels)),
         Some((3, 3))
     );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// A loopback HTTP proxy in front of the server that forwards every request
+/// and loses the response to the first metric recording request the server
+/// accepted, answering it the way the server answers a committed batch whose
+/// acknowledgement timed out.
+struct LostRecordResponse {
+    /// The proxy's base URL.
+    url: String,
+    /// Signalled once the accepted response was lost.
+    lost: Arc<Notify>,
+    /// Retry identity of every metric recording attempt, in order.
+    keys: Arc<Mutex<Vec<String>>>,
+    /// The serving task.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LostRecordResponse {
+    /// Start the proxy in front of `upstream`.
+    ///
+    /// # Errors
+    /// Returns the listener failure.
+    async fn start(upstream: &str) -> Result<Self, ServerJourneyError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let lost = Arc::new(Notify::new());
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let state = (
+            reqwest::Client::new(),
+            upstream.trim_end_matches('/').to_owned(),
+            Arc::clone(&lost),
+            Arc::clone(&keys),
+        );
+        let app = axum::Router::new().fallback(move |request: Request<Body>| {
+            let (forward, upstream, lost, keys) = state.clone();
+            async move { Self::forward(&forward, &upstream, &lost, &keys, request).await }
+        });
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            url,
+            lost,
+            keys,
+            task,
+        })
+    }
+
+    /// Forward `request` to `upstream` and return its response, except the
+    /// first accepted metric recording, whose response is replaced by the
+    /// retryable writer-unavailable answer.
+    ///
+    /// # Panics
+    /// Panics if the identity recorder mutex is poisoned.
+    async fn forward(
+        forward: &reqwest::Client,
+        upstream: &str,
+        lost: &Notify,
+        keys: &Mutex<Vec<String>>,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let mut sent = forward
+            .request(parts.method.clone(), format!("{upstream}{path}"))
+            .body(body.clone());
+        for (name, value) in &parts.headers {
+            if name != header::HOST && name != header::CONTENT_LENGTH {
+                sent = sent.header(name, value);
+            }
+        }
+        let Ok(answered) = sent.send().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let status = answered.status();
+        let headers = answered.headers().clone();
+        let Ok(bytes) = answered.bytes().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let metric_key = parts
+            .uri
+            .path()
+            .ends_with("/records")
+            .then(|| serde_json::from_slice::<Value>(&body).ok())
+            .flatten()
+            .filter(|batch| batch["metrics"].as_array().is_some_and(|m| !m.is_empty()))
+            .and_then(|batch| batch["idempotency_key"].as_str().map(str::to_owned));
+        if let Some(key) = metric_key {
+            let first = {
+                let mut keys = keys.lock().expect("identity recorder");
+                keys.push(key);
+                keys.len() == 1
+            };
+            if first && status.is_success() {
+                lost.notify_one();
+                let problem = json!({
+                    "type": "about:blank",
+                    "title": "Bifrost writer unavailable",
+                    "status": 503,
+                    "code": "WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE",
+                    "detail": "injected lost acknowledgement",
+                });
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CONTENT_TYPE, "application/problem+json")],
+                    problem.to_string(),
+                )
+                    .into_response();
+            }
+        }
+        let mut response = Response::builder().status(status.as_u16());
+        for (name, value) in &headers {
+            if name != header::TRANSFER_ENCODING && name != header::CONNECTION {
+                response = response.header(name, value);
+            }
+        }
+        response
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    }
+}
+
+impl Drop for LostRecordResponse {
+    /// Stop serving.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A metric batch the server accepted but whose answer was lost is retried
+/// once under its identity, even when the same handle publishes a table
+/// output while that retry is pending: the metric is recorded once, the
+/// output rows once, and the Run reads Complete.
+///
+/// # Errors
+/// Returns the server, bootstrap, or request failure.
+///
+/// # Panics
+/// Panics when the metric is recorded twice, the retry changes identity, or
+/// the output rows or totals differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn a_lost_metric_answer_is_retried_once_around_a_table_output()
+-> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let proxy = LostRecordResponse::start(server.base_url().ok_or("an HTTP URL")?).await?;
+    let client = sdk_client_over(&server, "retrying-writer", &proxy.url).await?;
+    let experiments = Experiments::connect_with(&client).await?;
+    let run = experiments
+        .start_run(
+            StartRun::builder("retrying")
+                .run_name("lost-answer")
+                .build()?,
+        )
+        .await?;
+    let run_id = run.run_id().clone();
+    run.log_metric(Metric::new("loss", 0.25)?)?;
+    // Periodic delivery sent the batch, the server accepted it, and the
+    // handle holds it for retry.
+    proxy.lost.notified().await;
+    let output = run.log_table("predictions", &predictions(2)?, None).await?;
+    run.end(RunStatus::Finished).await?;
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await?;
+    let history = experiments
+        .get_metric_history(&run_id, "loss", &MetricHistoryQuery::default())
+        .await?;
+    assert_eq!(
+        history.items.len(),
+        1,
+        "the metric records once: {history:?}"
+    );
+    let keys = proxy.keys.lock().expect("identity recorder").clone();
+    assert!(keys.len() >= 2, "the lost answer was retried: {keys:?}");
+    assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+    assert_eq!(
+        record
+            .table_outputs
+            .iter()
+            .map(|output| (output.table_uid.as_str(), output.expected_rows))
+            .collect::<Vec<_>>(),
+        [(output.table_uid.as_str(), Some(2))]
+    );
+    let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
+    let rows: Vec<Counted> = reader
+        .sql_as(
+            &format!(
+                "SELECT count(*) AS rows, count(DISTINCT label) AS labels \
+                   FROM {} WHERE run_id = $1",
+                output.table_name
+            ),
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await?;
+    assert_eq!(
+        rows.first().map(|count| (count.rows, count.labels)),
+        Some((2, 2))
+    );
+    drop(proxy);
     server.shutdown().await?;
     Ok(())
 }

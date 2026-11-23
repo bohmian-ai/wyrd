@@ -534,6 +534,7 @@ impl ExperimentRun {
     ) -> Self {
         let writer = Arc::new(Writer {
             queue: Mutex::new(Queue::default()),
+            sending: tokio::sync::Mutex::new(None),
             wake: Notify::new(),
             capacity,
         });
@@ -722,7 +723,9 @@ impl ExperimentRun {
     /// or a column that collides with a Run identity column, Bifrost's stable
     /// error for a schema, layout or batch the destination refuses, and the
     /// error of a failed delivery. A refused batch inserts nothing and the Run
-    /// keeps recording. A delivery whose outcome is unknown, or whose rows were
+    /// keeps recording. A recording batch the server deferred is sent again
+    /// first; a retryable error that defers it again returns before anything
+    /// of this call is written, and the Run keeps recording. A delivery whose outcome is unknown, or whose rows were
     /// written but not recorded as accepted, stops the Run's recording, so the
     /// Run cannot end as if it succeeded.
     ///
@@ -739,6 +742,16 @@ impl ExperimentRun {
         if let Some(error) = self.writer.lock().failed.clone() {
             return Err(error);
         }
+        // The output reports below are recording requests of this Run, so a
+        // deferred batch is settled first and periodic delivery waits.
+        let mut sending = self.writer.sending.lock().await;
+        self.writer
+            .settle(
+                &self.client,
+                &run_path(&self.run_id, "/records"),
+                &mut sending,
+            )
+            .await?;
         if !outputs.restored && !outputs.bound.contains_key(name) {
             // A resumed Run continues the outputs an earlier handle bound,
             // under the definition they were registered with.
@@ -900,7 +913,8 @@ impl ExperimentRun {
     }
 
     /// Record that `rows` more rows of `output` are durable, binding it to
-    /// the Run, and return the sequence the Run accepted it at.
+    /// the Run, and return the sequence the Run accepted it at. The caller
+    /// holds the writer's sending slot with no batch deferred.
     ///
     /// # Errors
     /// Returns the server's stable refusal of the record.
@@ -1076,6 +1090,11 @@ fn refused(error: &WyrdError) -> bool {
 struct Writer {
     /// Queued records and delivery state.
     queue: Mutex<Queue>,
+    /// The one recording request in flight or deferred. The server replays
+    /// only a Run's last accepted request, so every request of the Run, the
+    /// periodic batches and the output reports alike, is sent holding this
+    /// and only once no deferred batch is pending.
+    sending: tokio::sync::Mutex<Option<RecordRunRequest>>,
     /// Wakes the delivery task for the final drain.
     wake: Notify,
     /// Most records queued or in flight.
@@ -1113,6 +1132,41 @@ impl Writer {
         add(&mut queue)
     }
 
+    /// Send the deferred batch again, under its retry identity, so a request
+    /// sent after it cannot make it a new operation.
+    ///
+    /// # Errors
+    /// Returns the retryable error that defers it again, which leaves it
+    /// pending, or the refusal that stops delivery.
+    async fn settle(
+        &self,
+        client: &WyrdClient,
+        path: &str,
+        sending: &mut Option<RecordRunRequest>,
+    ) -> Result<(), WyrdError> {
+        let Some(batch) = sending.take() else {
+            return Ok(());
+        };
+        let sent: Result<RecordRunResponse, WyrdError> = client
+            .http
+            .request_json(Method::POST, path, Some(&batch))
+            .await;
+        match sent {
+            Ok(_) => {
+                self.lock().in_flight = 0;
+                Ok(())
+            }
+            Err(error) if retryable(&error) => {
+                *sending = Some(batch);
+                Err(error)
+            }
+            Err(error) => {
+                self.lock().failed = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     /// Deliver queued batches to `path` every `interval` until the final
     /// drain completes or a delivery fails.
     ///
@@ -1123,7 +1177,6 @@ impl Writer {
     async fn deliver(self: Arc<Self>, client: Arc<WyrdClient>, path: String, interval: Duration) {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut deferred: Option<RecordRunRequest> = None;
         let mut attempts = 0;
         loop {
             tokio::select! {
@@ -1132,7 +1185,8 @@ impl Writer {
             }
             let closing = self.lock().closing;
             loop {
-                let Some(batch) = deferred.take().or_else(|| self.lock().take_batch()) else {
+                let mut sending = self.sending.lock().await;
+                let Some(batch) = sending.take().or_else(|| self.lock().take_batch()) else {
                     break;
                 };
                 let sent: Result<RecordRunResponse, WyrdError> = client
@@ -1149,7 +1203,8 @@ impl Writer {
                     {
                         tracing::debug!(code = error.code(), "experiment batch deferred");
                         attempts += 1;
-                        deferred = Some(batch);
+                        *sending = Some(batch);
+                        drop(sending);
                         if !closing {
                             break;
                         }

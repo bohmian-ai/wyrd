@@ -611,18 +611,21 @@ impl ScribeWrite {
     }
 
     /// The status row recording that queued `execution`, run by Verifier
-    /// `verifier` for `attribution`, entered `status` at `occurred_at`.
+    /// `verifier` over `subject` for `attribution`, entered `status` at
+    /// `occurred_at`.
     ///
     /// Its owner stages it only after the transition's transaction commits.
     /// The row has `event = 'status'`, `status` as the status serializes, a
     /// new event id, and `sequence` 0, which orders nothing: a reader takes
-    /// an execution's newest status by `occurred_at`. Every other content and
+    /// an execution's newest status by `occurred_at`. `subject_card_uid` is the
+    /// execution's subject, its trusted read parent; every other content and
     /// correlation column is null. A status row is never a checkpoint, so
     /// state recovery, which reads checkpoint revisions only, never sees it.
     #[must_use]
     pub fn status(
         execution: ExecutionId,
         verifier: &CardUid,
+        subject: &CardUid,
         status: VerificationExecutionStatus,
         attribution: Attribution,
         occurred_at: DateTime<Utc>,
@@ -639,6 +642,7 @@ impl ScribeWrite {
                 "event" => Cell::text(Some("status")),
                 "status" => Cell::text(Some(<&'static str>::from(status))),
                 "verifier_card_uid" => Cell::text(Some(verifier.as_str())),
+                SUBJECT_CARD_UID => Cell::text(Some(subject.as_str())),
                 "value" => Cell::Variant(None),
                 "occurred_at" => Cell::Micros(Some(occurred_at.timestamp_micros())),
                 "item_index" | "iteration_index" | "attempt" | "size_bytes" | "file_count" => {
@@ -1014,7 +1018,6 @@ impl ScribeBatch {
                 PLATFORM_AUDIT_PRINCIPAL,
                 PrincipalKind::User,
                 self.tenant,
-                Vec::new(),
                 PermissionSet::new(),
             ),
             authenticated_tenant: self.tenant,
@@ -1301,12 +1304,21 @@ pub struct ScribeSink {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct EncodingHold {
-    /// Encodings started so far.
-    started: Mutex<usize>,
-    /// Whether parked encodings may finish.
-    released: Mutex<bool>,
-    /// Wakes parked encodings and waiters on `started`.
+    /// Encodings started so far, and whether parked encodings may finish.
+    /// One mutex guards both because `changed` waits on either.
+    state: Mutex<HoldState>,
+    /// Wakes parked encodings and waiters on the started count.
     changed: std::sync::Condvar,
+}
+
+/// The state [`EncodingHold`] guards.
+#[cfg(test)]
+#[derive(Default)]
+struct HoldState {
+    /// Encodings started so far.
+    started: usize,
+    /// Whether parked encodings may finish.
+    released: bool,
 }
 
 #[cfg(test)]
@@ -1318,15 +1330,15 @@ impl EncodingHold {
     ///
     /// # Panics
     ///
-    /// Panics when a lock is poisoned.
+    /// Panics when the lock is poisoned.
     fn park(&self) {
-        *self.started.lock().expect("started") += 1;
+        let mut state = self.state.lock().expect("hold");
+        state.started += 1;
         self.changed.notify_all();
-        let released = self.released.lock().expect("released");
         drop(
             self.changed
-                .wait_timeout_while(released, Duration::from_secs(30), |released| !*released)
-                .expect("released"),
+                .wait_timeout_while(state, Duration::from_secs(30), |state| !state.released)
+                .expect("hold"),
         );
     }
 
@@ -1334,14 +1346,14 @@ impl EncodingHold {
     ///
     /// # Panics
     ///
-    /// Panics when a lock is poisoned.
+    /// Panics when the lock is poisoned.
     pub(crate) fn wait_started(&self, count: usize) {
         drop(
             self.changed
-                .wait_while(self.started.lock().expect("started"), |started| {
-                    *started < count
+                .wait_while(self.state.lock().expect("hold"), |state| {
+                    state.started < count
                 })
-                .expect("started"),
+                .expect("hold"),
         );
     }
 
@@ -1351,7 +1363,7 @@ impl EncodingHold {
     ///
     /// Panics when the lock is poisoned.
     pub(crate) fn started(&self) -> usize {
-        *self.started.lock().expect("started")
+        self.state.lock().expect("hold").started
     }
 
     /// Lets every parked and later encoding finish.
@@ -1360,7 +1372,7 @@ impl EncodingHold {
     ///
     /// Panics when the lock is poisoned.
     pub(crate) fn release(&self) {
-        *self.released.lock().expect("released") = true;
+        self.state.lock().expect("hold").released = true;
         self.changed.notify_all();
     }
 }
@@ -1994,7 +2006,7 @@ pub(crate) fn revision_batch_id(tenant: DataTenantId, key: Uuid) -> Uuid {
 /// The Scribe batch id, and so the batch fence, under which `tenant`'s
 /// [`ScribeWrite::Fenced`] acceptance of `table` staged with batch identity
 /// `key` is written: an acceptance is its own one-row frame and chunk.
-pub(crate) fn fenced_batch_id(tenant: DataTenantId, table: ScribeTable, key: Uuid) -> Uuid {
+pub fn fenced_batch_id(tenant: DataTenantId, table: ScribeTable, key: Uuid) -> Uuid {
     batch_id(tenant, table, (key, 0, 0), 0)
 }
 
@@ -2404,6 +2416,7 @@ pub(crate) fn stage_cancelled(
             ScribeWrite::status(
                 execution.execution_id,
                 &execution.verifier_card_uid,
+                &execution.card_uid,
                 VerificationExecutionStatus::Cancelled,
                 execution.attribution,
                 occurred_at,
@@ -3868,7 +3881,7 @@ mod tests {
             .iter()
             .zip(statuses)
             .map(|(caller, status)| {
-                ScribeWrite::status(ExecutionId::new_v7(), &uid(), status, *caller, at)
+                ScribeWrite::status(ExecutionId::new_v7(), &uid(), &uid(), status, *caller, at)
             })
             .collect();
         let key = uuid::Uuid::now_v7();

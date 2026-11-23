@@ -7,12 +7,21 @@
   here at the same position. The WHERE box is a read-only projection of the
   applied filters.
 -->
+<script lang="ts" module>
+  /** Each address's last settled sections, outliving a mount so Back keeps the page's height. */
+  const remembered = new Map<string, unknown>();
+</script>
+
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { goto, invalidate } from '$app/navigation';
+  import { page } from '$app/state';
   import { Chart, EmptyState, FacetRail, RecordTable, type ActionIntent, type ActionState } from 'wyrd-ai-ui';
   import { NO_VERDICT, validateIntent, type ChartProps, type ComponentName } from 'wyrd-ai-ui/loaders';
   import TimePicker, { type PickedRange, type Zone } from '$lib/TimePicker.svelte';
-  import { PRESETS, appliedRange, moved, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+  import { Streamed } from '$lib/streamed.svelte';
+  import Updating from '$lib/Updating.svelte';
+  import { PRESETS, appliedRange, moved, population, writeState, zoomed, type ObserveState } from '$lib/observe-host';
   import { VERIFY_GROUPS, VERIFY_MOST, VERIFY_PAGE, verifyStep, whereText } from '$lib/verify-host';
   import type { PageProps } from './$types';
 
@@ -27,6 +36,34 @@
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   const current = $derived(data.state);
   const verify = $derived(data.verify);
+  /** Facets, charts and Verifier names: in the first HTML, then read from `verify/support` when their population changes and on each Live refresh. */
+  type Support = NonNullable<Extract<typeof data.verify, { support: unknown }>['support']>;
+  const streamed = new Streamed<Support>(remembered as Map<string, Support>);
+  // The first HTML renders its own support: effects never run on the server. A remount with none shows its address's remembered support.
+  untrack(() => 'problem' in data.verify || (data.verify.support && streamed.follow(data.verify.support, remembering())));
+  onDestroy(() => streamed.stop());
+  /** The population support counts; paging, sorting and grouping keep it. */
+  const populationKey = $derived('problem' in verify ? undefined : writeState(population(current)).toString());
+  /** Where support is remembered: its population, which list choices share, so Back to any of them keeps the page's height. */
+  function remembering() {
+    return `${base}/verify?${writeState(population(data.state))}`;
+  }
+  /** Read support for the current population under the range the list was read in. */
+  const readSupport = () => {
+    if (!data.range || 'problem' in data.verify) return Promise.resolve();
+    const search = writeState({ ...population(data.state), from: data.range.from, to: data.range.to });
+    return streamed.read(`${base}/verify/support?${search}`, remembering());
+  };
+  $effect.pre(() => {
+    void populationKey;
+    untrack(() => {
+      if ('problem' in verify) return streamed.follow(undefined, remembering());
+      if (verify.support) return streamed.follow(verify.support, remembering());
+      void readSupport();
+    });
+  });
+  const support = $derived(streamed.value);
+  const labels = $derived(support?.labels ?? {});
   const where = $derived(whereText(current));
 
   /** The URL of `next`, on its first page when it reads another list. */
@@ -54,10 +91,20 @@
     };
   }
 
+  // Live waits for each refresh, its list and then its support, before timing the next, so slow refreshes never pile up.
+  // Live alone, not the state object each refresh replaces: a refresh must not restart the timer it is timing.
+  const live = $derived(current.live);
   $effect(() => {
-    if (!current.live) return;
-    const timer = setInterval(() => invalidate('wyrd:verify'), LIVE_MS);
-    return () => clearInterval(timer);
+    if (!live) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const refresh = async () => {
+      await invalidate('wyrd:verify');
+      if (!stopped) await readSupport();
+    };
+    const tick = () => (timer = setTimeout(() => void refresh().finally(() => stopped || tick()), LIVE_MS));
+    tick();
+    return () => ((stopped = true), clearTimeout(timer));
   });
 
   /** Zoom the applied range around its centre by `factor`: ½ zooms in, 2 out. */
@@ -74,19 +121,20 @@
   const GROUP_NAMES = { run_id: 'run', subject_name: 'Card', service_name: 'Service', group_id: 'session' } as const;
   /** The exact Verifier definition a Verifier facet value names, when the host could name it. */
   function definition(column: string, value: unknown) {
-    const [name, version] = (column === 'verifier_card_uid' && !('problem' in verify) && verify.labels[String(value)]?.split('@')) || [];
+    const [name, version] = (column === 'verifier_card_uid' && labels[String(value)]?.split('@')) || [];
     if (!name || !version) return undefined;
     return { href: `${base}/cards/detail?${new URLSearchParams({ kind: 'Verifier', name, version })}`, label: `Open Verifier ${name}@${version}` };
   }
   const zoomedIn = $derived(current.from !== undefined);
   /** Executions under the applied filters and range: the status facet counts every one, in fewer values than a facet reads. */
   const total = $derived.by(() => {
-    if ('problem' in verify || !('data' in verify.facets.result)) return undefined;
-    const statuses = verify.facets.result.data.facets.find((facet) => facet.column === 'status');
+    if (!support || !('data' in support.facets.result)) return undefined;
+    const statuses = support.facets.result.data.facets.find((facet) => facet.column === 'status');
     return statuses?.values.rows.reduce((sum, row) => sum + Number(row[1]), 0);
   });
   /** The list's footer: how many of the counted executions it shows, and the next rows when one read can hold them. */
-  const more = $derived(total === undefined ? undefined : { total, next: data.shown < Math.min(total, VERIFY_MOST) ? () => void goto(href(current, data.shown + VERIFY_PAGE), { keepFocus: true, noScroll: true }) : undefined });
+  // The total is the population's support; while a newer population's is read, the list neither counts nor pages against the old one.
+  const more = $derived(total === undefined || streamed.pending ? undefined : { total, next: data.shown < Math.min(total, VERIFY_MOST) ? () => void goto(href(current, data.shown + VERIFY_PAGE), { keepFocus: true, noScroll: true }) : undefined });
   /** The Verifier chart's key: each series in its colour; a fourth series only ever counts the rest. */
   const key = (order: readonly string[]) => Object.fromEntries(order.map((name, index) => [name, SERIES[index]]));
   /** How many executions a chart counts, beside its title. */
@@ -132,10 +180,18 @@
           <button type="button" class="reset" onclick={() => go({ ...current, from: undefined, to: undefined })}>Reset zoom</button>
         {/if}
       </header>
-      <div class="pair">
-        <Chart {...verify.charts.verdicts} compact bars colors={VERDICTS} headline={counted(verify.charts.verdicts)} {actions} onaction={onaction('Chart')} />
-        <Chart {...verify.charts.verifiers} compact bars colors={key(verify.charts.verifierSeries)} headline={counted(verify.charts.verifiers)} {actions} onaction={onaction('Chart')} />
-      </div>
+      {#if support}
+        <Updating pending={streamed.pending}>
+          <div class="pair">
+            <Chart {...support.charts.verdicts} compact bars colors={VERDICTS} headline={counted(support.charts.verdicts)} {actions} onaction={onaction('Chart')} />
+            <Chart {...support.charts.verifiers} compact bars colors={key(support.charts.verifierSeries)} headline={counted(support.charts.verifiers)} {actions} onaction={onaction('Chart')} />
+          </div>
+        </Updating>
+      {:else}
+        <div class="pair">
+          <EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Reading the timelines'} />
+        </div>
+      {/if}
     </section>
     <div class="listbar">
       <span class="by" role="group" aria-label="Group by">
@@ -144,16 +200,22 @@
           <button type="button" class="icon" aria-pressed={current.group === column} onclick={() => go({ ...current, group: column })}>{column ? GROUP_NAMES[column] : 'none'}</button>
         {/each}
       </span>
-      {#if total !== undefined}<span class="total">{total.toLocaleString('en-US')} executions</span>{/if}
+      {#if total !== undefined}<span class="total" aria-busy={streamed.pending ? 'true' : undefined}>{total.toLocaleString('en-US')} executions</span>{/if}
     </div>
     <div class="split">
-      <div data-panel="facets"><FacetRail {...verify.facets} labels={verify.labels} link={definition} {actions} onaction={onaction('FacetRail')} /></div>
-      <div data-panel="list"><RecordTable {...verify.list} labels={verify.labels} {more} {actions} onaction={onaction('RecordTable')} /></div>
+      <div data-panel="facets">
+        {#if support}<Updating pending={streamed.pending}><FacetRail {...support.facets} {labels} link={definition} {actions} onaction={onaction('FacetRail')} /></Updating>{:else}<EmptyState state={streamed.problem ? 'error' : 'loading'} problem={streamed.problem} title={streamed.problem ? undefined : 'Counting the facets'} />{/if}
+      </div>
+      <div data-panel="list"><RecordTable {...verify.list} {labels} {more} {actions} onaction={onaction('RecordTable')} /></div>
     </div>
   {/if}
 </div>
 
 <style>
+  /* The previous population's total while its successor is read. */
+  .total[aria-busy='true'] {
+    opacity: 0.5;
+  }
   .top {
     display: flex;
     flex-wrap: wrap;

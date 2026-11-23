@@ -27,7 +27,7 @@ use sqlx::types::{Json, Uuid};
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
+use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::operator::{DriftCounts, MAX_SUMMARY_CHARS};
 use wyrd_spec::card::verifier::SourceText;
 use wyrd_spec::error::WyrdError;
@@ -390,6 +390,9 @@ const ADVANCE_EXPECTED_CURSOR_SQL: &str = r"
 /// without computing; the queue cannot see Bifrost to decide that itself.
 /// Every claimed row draws its own random lease token, returned as `lease_token`, so each
 /// claim renews and settles independently.
+/// Whether the row held a token before the claim is returned as
+/// `claimed_before`: admission inserts none, and no later transition clears
+/// it, so `false` proves no earlier attempt could have written state.
 ///
 /// Due and lease-expired rows are each read in the order of their own
 /// partial index (`verifier_runs_due`, `verifier_runs_leased`) and merged, so
@@ -410,7 +413,8 @@ const ADVANCE_EXPECTED_CURSOR_SQL: &str = r"
 /// principal are resolved by the caller through `wyrd.verification_target`.
 const CLAIM_SQL: &str = r"
     WITH due AS (
-        SELECT execution_id, next_attempt_at AS due_at, false AS exhausted
+        SELECT execution_id, next_attempt_at AS due_at, false AS exhausted,
+               lease_token IS NOT NULL AS claimed_before
           FROM wyrd.verifier_executions
          WHERE status IN ('pending', 'retrying') AND next_attempt_at <= statement_timestamp()
          ORDER BY next_attempt_at, execution_id
@@ -418,7 +422,8 @@ const CLAIM_SQL: &str = r"
            FOR UPDATE SKIP LOCKED
     ),
     expired AS (
-        SELECT execution_id, lease_expires_at AS due_at, attempts >= max_attempts AS exhausted
+        SELECT execution_id, lease_expires_at AS due_at, attempts >= max_attempts AS exhausted,
+               true AS claimed_before
           FROM wyrd.verifier_executions
          WHERE status = 'running' AND lease_expires_at <= statement_timestamp()
          ORDER BY lease_expires_at, execution_id
@@ -426,9 +431,9 @@ const CLAIM_SQL: &str = r"
            FOR UPDATE SKIP LOCKED
     ),
     candidate AS (
-        SELECT execution_id, due_at, exhausted FROM due
+        SELECT execution_id, due_at, exhausted, claimed_before FROM due
         UNION ALL
-        SELECT execution_id, due_at, exhausted FROM expired
+        SELECT execution_id, due_at, exhausted, claimed_before FROM expired
         ORDER BY due_at, execution_id
         LIMIT $2
     )
@@ -447,7 +452,7 @@ const CLAIM_SQL: &str = r"
               e.sub_principal_id, e.act_principal_id, e.authority, e.attempts,
               e.max_attempts, e.lease_expires_at, e.cause_trace_id,
               e.cause_span_id, e.cause_sampled, e.group_id, e.deployment_environment,
-              e.pull_request, candidate.exhausted,
+              e.pull_request, candidate.exhausted, candidate.claimed_before,
               GREATEST(0, (EXTRACT(EPOCH FROM statement_timestamp() - candidate.due_at)
                            * 1000)::bigint) AS queue_wait_ms,
               GREATEST(0, (EXTRACT(EPOCH FROM statement_timestamp() - e.created_at)
@@ -623,7 +628,7 @@ const CANCEL_PRINCIPAL_SQL: &str = r"
            updated_at = statement_timestamp()
      WHERE (sub_principal_id = $1 OR act_principal_id = $1)
        AND status IN ('pending', 'retrying', 'running')
-    RETURNING execution_id, verifier_card_uid, sub_principal_id, act_principal_id
+    RETURNING execution_id, verifier_card_uid, card_uid, sub_principal_id, act_principal_id
 ";
 
 /// Which of principals `$1` are no longer active, read once every listed
@@ -647,11 +652,20 @@ const INACTIVE_PRINCIPALS_SQL: &str = r"
 
 /// Read one execution's control-plane status.
 const STATUS_SQL: &str = r"
-    SELECT execution_id, status, sub_principal_id, act_principal_id,
-           verifier_card_uid, card_uid, result_id, error,
-           group_id, owner_card_uid, deployment_environment, pull_request
-      FROM wyrd.verifier_executions
-     WHERE execution_id = $1
+    SELECT e.execution_id, e.status, e.sub_principal_id, e.act_principal_id,
+           e.verifier_card_uid, e.card_uid, e.result_id, e.error,
+           e.group_id, e.owner_card_uid, e.deployment_environment, e.pull_request,
+           e.lease_token IS NOT NULL AS claimed,
+           CASE WHEN v.card_uid IS NOT NULL THEN jsonb_build_object('version',
+                jsonb_build_object('kind', v.kind, 'name', v.name, 'uid', v.card_uid))
+           END AS verifier_scope,
+           CASE WHEN s.card_uid IS NOT NULL THEN jsonb_build_object('version',
+                jsonb_build_object('kind', s.kind, 'name', s.name, 'uid', s.card_uid))
+           END AS card_scope
+      FROM wyrd.verifier_executions e
+      LEFT JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
+      LEFT JOIN wyrd.cards s ON s.card_uid = e.card_uid
+     WHERE e.execution_id = $1
 ";
 
 /// Read one execution's dispatches in identity order.
@@ -1003,6 +1017,8 @@ pub struct CancelledExecution {
     pub execution_id: ExecutionId,
     /// The Verifier that would have run it.
     pub verifier_card_uid: CardUid,
+    /// The Card it would have verified, its records' trusted read parent.
+    pub card_uid: CardUid,
     /// Its subject and accepting actor.
     pub attribution: Attribution,
 }
@@ -1014,6 +1030,8 @@ struct CancelledRow {
     execution_id: Uuid,
     /// Frozen Verifier Card UID.
     verifier_card_uid: Uuid,
+    /// Frozen subject Card UID.
+    card_uid: Uuid,
     /// Submitting subject.
     sub_principal_id: Uuid,
     /// Accepting actor.
@@ -1029,6 +1047,7 @@ impl CancelledRow {
         Ok(CancelledExecution {
             execution_id: stored(ExecutionId::new(self.execution_id))?,
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,
+            card_uid: stored(CardUid::from_uuid(self.card_uid))?,
             attribution: Attribution::new(
                 PrincipalId::new(self.sub_principal_id),
                 PrincipalId::new(self.act_principal_id),
@@ -1655,6 +1674,11 @@ pub struct ClaimedExecution {
     /// execution already selected, or settles it as exhausted, and never
     /// computes.
     pub exhausted: bool,
+    /// Whether an earlier claim ever leased this execution. Only a lease
+    /// holder writes execution state, so `false` proves no state revision
+    /// exists and the runner starts fresh without recovering; release,
+    /// retry and expiry never clear it, though they may refund the attempt.
+    pub claimed_before: bool,
     /// Exact Verifier Card UID.
     pub verifier_card_uid: CardUid,
     /// Exact Verifier Card version.
@@ -1760,11 +1784,21 @@ pub struct ExecutionStatus {
     pub verifier_card_uid: CardUid,
     /// Exact Card verified.
     pub card_uid: CardUid,
+    /// The Verifier's exact scope from its registered Card, which authorizes
+    /// running and cancelling; `None` once the Card is gone.
+    pub verifier_scope: Option<CardPermissionScope>,
+    /// The verified Card's exact scope from its registered Card: the trusted
+    /// parent that authorizes reading the execution; `None` once it is gone,
+    /// which hides the execution from ordinary reads.
+    pub card_scope: Option<CardPermissionScope>,
     /// Result pointer of a completed execution.
     pub result_id: Option<VerificationResultId>,
     /// The deployment environment tag the execution was accepted with;
     /// `None` when the invocation carried none.
     pub deployment_environment: Option<String>,
+    /// Whether any claim ever leased the execution; `false` proves it holds
+    /// no execution state.
+    pub claimed: bool,
 }
 
 /// Bounded retry of engine failures: attempts and exponential backoff.
@@ -3380,11 +3414,14 @@ impl VerifierExecutionQueue {
                 ),
                 verifier_card_uid: stored(CardUid::from_uuid(row.verifier_card_uid))?,
                 card_uid: stored(CardUid::from_uuid(row.card_uid))?,
+                verifier_scope: row.verifier_scope.map(|Json(scope)| scope),
+                card_scope: row.card_scope.map(|Json(scope)| scope),
                 result_id: row
                     .result_id
                     .map(|id| stored(VerificationResultId::new(id)))
                     .transpose()?,
                 deployment_environment: row.deployment_environment,
+                claimed: row.claimed,
             }))
         })
         .await
@@ -3698,6 +3735,8 @@ struct ClaimedRow {
     max_attempts: i32,
     /// Whether this claim took an expired final attempt.
     exhausted: bool,
+    /// Whether the row held a lease token before this claim.
+    claimed_before: bool,
     /// Lease expiry.
     lease_expires_at: DateTime<Utc>,
     /// Submitting request's trace id, 16 bytes.
@@ -3795,6 +3834,7 @@ impl ClaimedRow {
             attempt: self.attempts,
             max_attempts: self.max_attempts,
             exhausted: self.exhausted,
+            claimed_before: self.claimed_before,
             verifier_card_uid: stored(CardUid::from_uuid(self.verifier_card_uid))?,
             verifier_version: self.verifier_version,
             card_uid: stored(CardUid::from_uuid(self.card_uid))?,
@@ -3890,6 +3930,12 @@ struct StatusRow {
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
     pull_request: Option<Json<PullRequestActivation>>,
+    /// Whether any claim ever set the lease token.
+    claimed: bool,
+    /// The Verifier's exact registered scope; `None` once its Card is gone.
+    verifier_scope: Option<Json<CardPermissionScope>>,
+    /// The verified Card's exact registered scope; `None` once it is gone.
+    card_scope: Option<Json<CardPermissionScope>>,
 }
 
 /// A dispatch row from [`DISPATCHES_SQL`].

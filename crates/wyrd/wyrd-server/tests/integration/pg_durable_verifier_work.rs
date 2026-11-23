@@ -45,7 +45,7 @@ use wyrd_server::verification::state::{
 };
 use wyrd_server::verification::telemetry::{Envelopes, ExecutionMode};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::Attribution;
+use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::verifier::{Action, VerifierSpec};
 use wyrd_spec::ids::{CardUid, ExecutionId, SlotName};
 use wyrd_spec::verification::execution::{
@@ -59,6 +59,7 @@ use wyrd_spec::verification::{
     VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::card_scopes;
 use wyrd_sql::queries::verifier_executions::{
     ClaimedExecution, ExecutionLease, Settlement, TerminalStatus, VerifierExecutionQueue,
 };
@@ -86,8 +87,8 @@ struct Leased {
     system: PrincipalId,
     /// The first claim's state writer.
     run: Arc<RunState>,
-    /// The claimed execution's Verifier.
-    verifier: CardUid,
+    /// The claimed execution's Verifier, as its exact scope.
+    verifier: CardPermissionScope,
 }
 
 impl Leased {
@@ -131,6 +132,11 @@ impl Leased {
             .expect("SYSTEM reads")
             .map(PrincipalId::new)
             .expect("the tenant has SYSTEM");
+        let verifier = card_scopes(&mut conn, std::slice::from_ref(&claimed.verifier_card_uid))
+            .await
+            .expect("the Verifier scope reads")
+            .remove(&claimed.verifier_card_uid)
+            .expect("the Verifier is registered");
         conn.commit().await.expect("the claim commits");
         let renewal = Arc::new(LeaseRenewal::new(
             server.state().postgres.wyrd().clone(),
@@ -153,7 +159,7 @@ impl Leased {
             held: std::sync::Mutex::new(vec![(Arc::clone(&run), lease)]),
             system,
             run,
-            verifier: claimed.verifier_card_uid,
+            verifier,
         }
     }
 
@@ -243,14 +249,9 @@ impl Leased {
     /// Panics when the state is unreadable.
     async fn revision(&self) -> (i64, ExecutionState) {
         let query = Self::query(&self.server, self.system).await;
-        RunState::accepted(
-            self.server.state(),
-            self.server.data_tenant_id(),
-            self.lease.execution_id,
-            &InputResolver::new(&query, None),
-        )
-        .await
-        .expect("the state reads")
+        RunState::accepted(self.lease.execution_id, &InputResolver::new(&query, None))
+            .await
+            .expect("the state reads")
     }
 
     /// The publication `name` of `producer`, if accepted.
@@ -743,7 +744,12 @@ async fn directory_snapshot_is_complete_or_rejected() {
     put(&workspace, "nfc/caf\u{e9}", b"x");
     put(&workspace, "nfc/cafe\u{301}", b"y");
     put(&workspace, "kinds/a", b"x");
-    std::fs::create_dir_all(workspace.work_dir().join("kinds/A")).expect("directory");
+    // A case-insensitive filesystem already holds `kinds/a` under this name;
+    // the collision case below then has one entry and is not expected.
+    match std::fs::create_dir(workspace.work_dir().join("kinds/A")) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        made => made.expect("directory"),
+    }
     for index in 0..9 {
         put(&workspace, &format!("count/{index}"), b"x");
     }
@@ -2871,13 +2877,8 @@ async fn state_format_changes_preserve_existing_custody() {
         refused.as_ref().err()
     );
     let query = Leased::query(&leased.server, leased.system).await;
-    let kept = RunState::accepted(
-        state,
-        tenant,
-        leased.lease.execution_id,
-        &InputResolver::new(&query, None),
-    )
-    .await;
+    let kept =
+        RunState::accepted(leased.lease.execution_id, &InputResolver::new(&query, None)).await;
     assert!(
         matches!(kept, Err(StateError::Incompatible(_))),
         "the accepted revision is unchanged and still refused: {:?}",
@@ -3290,7 +3291,7 @@ async fn concurrent_settlements_release_their_hosted_dependent() {
     spec.validate().expect("valid Verifier");
     let spec = Arc::new(spec);
     let caller = leased.publisher([]);
-    let verifier = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid");
+    let verifier = leased.verifier.clone();
     let routes = BTreeMap::new();
     let run = async |state: &Arc<RunState>| {
         let recorded = state.snapshot().invocations;

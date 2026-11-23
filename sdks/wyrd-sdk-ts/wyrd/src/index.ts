@@ -4,7 +4,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 
 import * as definitions from "./definitions.js";
-import type { AuthoredCard } from "./definitions.js";
+import type { AuthoredCard, JsonSchemaSource } from "./definitions.js";
+export type { JsonSchemaSource } from "./definitions.js";
 import {
   authoredOf,
   IncompleteQueryStreamError,
@@ -63,6 +64,8 @@ import type {
   GithubConnectResponse,
   GithubConnectionState,
   GithubConnectionView,
+  GithubPullRequestReviewRequest,
+  GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
   HttpAuthScheme,
   HttpConnectionAuth,
@@ -80,7 +83,6 @@ import type {
   PrincipalKindTag as PrincipalKind,
   PrincipalPage,
   PrincipalQuery,
-  PrincipalRoles,
   PrincipalSummary,
   ProviderAdapter,
   ProviderAuth,
@@ -98,9 +100,25 @@ import type {
   RegisteredServiceCard,
   RegisteredVerifierCard,
   DeclarationReceipt,
+  AccessGrant,
+  AccessSummary,
+  BindingSubject,
+  CreateGroupRequest,
+  CreateRoleBindingRequest,
+  GrantSource,
+  GroupList,
+  GroupMember,
+  GroupView,
+  Operation as AccessOperation,
+  PermissionScope,
+  PutRoleRequest,
+  RoleBindingList,
+  RoleBindingQuery,
+  RoleBindingView,
+  RoleList,
+  RoleView,
+  ScopedRoleAssignment,
   RevokePrincipalRequest,
-  RoleAssignment,
-  RoleAssignmentChange,
   RoleSource,
   RunningQueryLifecycleState,
   RunningQuerySummary,
@@ -128,6 +146,7 @@ import type {
 } from "./card-types.js";
 
 import type {
+  NativeAbort,
   NativeBifrostQueryStream,
   NativeLifecycleResult,
   NativeQueryStep,
@@ -232,6 +251,8 @@ export type {
   GithubConnectResponse,
   GithubConnectionState,
   GithubConnectionView,
+  GithubPullRequestReviewRequest,
+  GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
   HttpAuthScheme,
   HttpConnectionAuth,
@@ -248,7 +269,6 @@ export type {
   PrincipalKind,
   PrincipalPage,
   PrincipalQuery,
-  PrincipalRoles,
   PrincipalSummary,
   ProviderAdapter,
   ProviderAuth,
@@ -258,9 +278,25 @@ export type {
   QueryParam,
   QueryTerminal,
   DeclarationReceipt,
+  AccessGrant,
+  AccessSummary,
+  BindingSubject,
+  CreateGroupRequest,
+  CreateRoleBindingRequest,
+  GrantSource,
+  GroupList,
+  GroupMember,
+  GroupView,
+  AccessOperation,
+  PermissionScope,
+  PutRoleRequest,
+  RoleBindingList,
+  RoleBindingQuery,
+  RoleBindingView,
+  RoleList,
+  RoleView,
+  ScopedRoleAssignment,
   RevokePrincipalRequest,
-  RoleAssignment,
-  RoleAssignmentChange,
   RoleSource,
   SortKey,
   TableEntry,
@@ -345,10 +381,37 @@ export type VerificationOutcome<T = VerdictData> = Omit<WireVerificationOutcome,
   readonly requirements: readonly RequirementResult<T>[];
 };
 
+/**
+ * Whether a result's verdict is each of its three values. The SDK sets them
+ * once when it builds the result, as non-enumerable values, so the result's
+ * JSON and spreads keep the wire shape; `outcome.verdict` stays the source.
+ */
+export type VerdictPredicates = {
+  /** Whether the verdict is `passed`: the only verdict that releases what was verified. */
+  readonly passed: boolean;
+  /** Whether the verdict is `failed`: an expectation was violated. */
+  readonly failed: boolean;
+  /** Whether the verdict is `inconclusive`: no judgment could be made, never a pass. */
+  readonly inconclusive: boolean;
+};
+
 /** The attributable result of one Verifier execution, custom `data` typed `T`. */
 export type VerificationResult<T = VerdictData> = Omit<WireVerificationResult, "outcome"> & {
   readonly outcome: VerificationOutcome<T>;
-};
+} & VerdictPredicates;
+
+/** A result as the wire carries it, before the SDK sets its {@link VerdictPredicates}. */
+type WireResult<T = VerdictData> = Omit<VerificationResult<T>, keyof VerdictPredicates>;
+
+/** `result` with its {@link VerdictPredicates} set once from `outcome.verdict`. */
+function withVerdict<T>(result: WireResult<T>): VerificationResult<T> {
+  const { verdict } = result.outcome;
+  return Object.defineProperties(result, {
+    passed: { value: verdict === "passed" },
+    failed: { value: verdict === "failed" },
+    inconclusive: { value: verdict === "inconclusive" },
+  }) as VerificationResult<T>;
+}
 
 /** One requirement's judgment with its authored check and provenance, custom `data` typed `T`. */
 export type RequirementDetails<T = VerdictData> = Omit<WireRequirementDetails, "data"> & { readonly data?: T };
@@ -412,10 +475,10 @@ function typedRequirements<R extends { readonly id: string; readonly data?: Verd
 
 /** {@link typedRequirements} over `result`'s requirements. */
 function typedResult<T>(result: VerificationResult, parser: VerdictDataParser<T>): VerificationResult<T> {
-  return {
+  return withVerdict({
     ...result,
     outcome: { ...result.outcome, requirements: typedRequirements(result.outcome.requirements, parser) },
-  };
+  });
 }
 
 /**
@@ -479,6 +542,32 @@ function nativeHandle<T>(value: T | null | undefined, error: NativeErrorMetadata
     );
   }
   return value;
+}
+
+/**
+ * Run one native call `signal` may stop. Aborted while the call is pending,
+ * the native side drops its request, so the server sees it closed, and this
+ * throws the signal's reason. An answer that arrived first is returned; the
+ * caller owns closing it.
+ */
+async function abortable<T>(
+  signal: AbortSignal | undefined,
+  call: (abort?: NativeAbort) => Promise<T | null | undefined>,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const abort = signal && new nativeBinding.NativeAbort();
+  const stop = () => abort?.abort();
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    const answer = await call(abort);
+    // Native answers nothing only for a call its abort stopped.
+    if (answer === null || answer === undefined) {
+      throw signal?.reason;
+    }
+    return answer;
+  } finally {
+    signal?.removeEventListener("abort", stop);
+  }
 }
 
 function runningQuery(wire: RunningQuerySummary): RunningQuery {
@@ -742,19 +831,6 @@ export interface TableConfigOptions {
   readonly compactionTargetFileSizeBytes?: number;
   /** Forge compaction type; omitted, Forge compacts the table `small-files`. */
   readonly compactionType?: CompactionType;
-}
-
-/**
- * Anything that can describe itself as JSON Schema.
- *
- * Zod 4 schemas satisfy this by construction; the shape is named structurally
- * so {@link TableConfig.fromJsonSchema} accepts one without this SDK depending
- * on Zod, or on any other schema library.
- */
-export interface JsonSchemaSource {
-  toJSONSchema(params?: {
-    override?(context: { zodSchema: unknown; jsonSchema: Record<string, unknown> }): void;
-  }): Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -1395,33 +1471,41 @@ export class Bifrost {
    * @param query - One SELECT statement.
    * @param params - Values bound to `$1..$n`, in order.
    * @param options - `deadlineMs`, the query deadline from 1 to 4294967295
-   * milliseconds; omitted, the server's default deadline applies.
+   * milliseconds; omitted, the server's default deadline applies. `signal`
+   * stops a query still starting by closing its request. Once the stream is
+   * returned, close it with `return()`.
    * @returns The running stream.
    * @throws {@link WyrdError} for an invalid request, a refused or
    * unauthorized query, or a transport failure when the query starts; later
-   * failures throw during iteration.
+   * failures throw during iteration. The signal's reason once it aborts
+   * before the stream starts.
    */
   async stream(
     query: string,
     params?: readonly QueryParam[],
-    options: { readonly deadlineMs?: number } = {},
+    options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<BifrostQueryStream> {
-    const start = await this.#native.query({
-      sql: query,
-      deadlineMs: options.deadlineMs,
-      params: params?.map((value) => {
-        switch (typeof value) {
-          case "boolean":
-            return { kind: "boolean", bool: value };
-          case "number":
-            return { kind: "number", number: value };
-          case "string":
-            return { kind: "string", string: value };
-          default:
-            return { kind: value === null ? "null" : typeof value };
-        }
-      }),
-    });
+    const start = await abortable(options.signal, (abort) =>
+      this.#native.query(
+        {
+          sql: query,
+          deadlineMs: options.deadlineMs,
+          params: params?.map((value) => {
+            switch (typeof value) {
+              case "boolean":
+                return { kind: "boolean", bool: value };
+              case "number":
+                return { kind: "number", number: value };
+              case "string":
+                return { kind: "string", string: value };
+              default:
+                return { kind: value === null ? "null" : typeof value };
+            }
+          }),
+        },
+        abort,
+      ),
+    );
     const error = projectedError(start);
     if (error !== undefined) {
       throw error;
@@ -1924,12 +2008,19 @@ export class Cards {
    * List metadata-only Card summaries.
    *
    * @param request - Optional filters, page size, and cursor.
+   * @param options - `signal` stops the list while its page is still
+   * pending by closing its request.
    * @returns One page of summaries and the next page's cursor.
    * @throws {@link WyrdError} for a malformed filter or a transport or
-   * authorization failure.
+   * authorization failure; the signal's reason once it aborts first.
    */
-  async list(request: ListCardsRequest = {}): Promise<ListCardsResponse> {
-    return lifecycleValue<ListCardsResponse>(await this.#native.list(JSON.stringify(request)));
+  async list(
+    request: ListCardsRequest = {},
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<ListCardsResponse> {
+    return lifecycleValue<ListCardsResponse>(
+      await abortable(options.signal, (abort) => this.#native.list(JSON.stringify(request), abort)),
+    );
   }
 
   /**
@@ -2078,7 +2169,8 @@ export class OperatorConnections {
 /**
  * Tenant GitHub connection client over the shared Rust handle.
  *
- * Connects, reads, and disconnects the deployment's configured GitHub App.
+ * Connects, reads, and disconnects the deployment's configured GitHub App,
+ * and requests fresh reviews of its connected pull requests.
  * The server verifies, associates, authorizes, and audits; every response is
  * the redacted {@link GithubConnectionView} or the transaction receipt, and
  * failures throw a structured {@link WyrdError}.
@@ -2108,7 +2200,7 @@ export class GithubConnection {
   }
 
   /**
-   * Begin a connection transaction; requires `identity_connections:write`.
+   * Begin a connection transaction; requires `github_connections:write`.
    * Open `authorization_url` in a browser signed in to Wyrd as the same
    * principal to complete it.
    *
@@ -2121,7 +2213,7 @@ export class GithubConnection {
   }
 
   /**
-   * Read the tenant's connection; requires `identity_connections:write`.
+   * Read the tenant's connection; requires `github_connections:read`.
    *
    * @returns The redacted connection view, `not_connected` when none.
    * @throws {@link WyrdError} `WYRD_GITHUB_503_NOT_CONFIGURED` when the
@@ -2132,7 +2224,7 @@ export class GithubConnection {
   }
 
   /**
-   * Release the tenant's installation; requires `identity_connections:write`.
+   * Release the tenant's installation; requires `github_connections:write`.
    *
    * @returns The released, `not_connected` view.
    * @throws {@link WyrdError} `WYRD_GITHUB_404_NOT_CONNECTED` when no
@@ -2141,6 +2233,34 @@ export class GithubConnection {
    */
   async disconnect(): Promise<GithubConnectionView> {
     return lifecycleValue<GithubConnectionView>(await this.#native.disconnect());
+  }
+
+  /**
+   * Request a fresh review of one connected pull request by its selected
+   * Repository's whole `pull_request` binding set, even at an unchanged head;
+   * requires `cards:read`, and `verifier:read` and `verifier:run` on every
+   * selected Verifier. Members run under the Repository declaration's
+   * authority.
+   *
+   * @param request - The connection's `host`, GitHub's numeric
+   * `repository_id` and the pull request `number`.
+   * @param idempotencyKey - Names the request: a retry with the same key for
+   * the same pull request returns the same generation and members; a new key
+   * admits a new generation and supersedes the older one.
+   * @returns The accepted generation and every member execution ID in
+   * binding order, refused members included.
+   * @throws {@link WyrdError} `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE`
+   * (`details.reason` `not_found`, `closed`, `draft` or `no_bindings`) accepting
+   * nothing, `WYRD_PERMISSION_403_DENIED_RBAC` without the permissions above,
+   * or `WYRD_GITHUB_503_PROVIDER_UNAVAILABLE`, retryable under the same key.
+   */
+  async reviewPullRequest(
+    request: GithubPullRequestReviewRequest,
+    idempotencyKey: string,
+  ): Promise<GithubPullRequestReviewResponse> {
+    return lifecycleValue<GithubPullRequestReviewResponse>(
+      await this.#native.reviewPullRequest(request.host, request.repository_id, request.number, idempotencyKey),
+    );
   }
 }
 
@@ -2281,40 +2401,140 @@ export class Principals {
   }
 
   /**
-   * A principal's Role assignments; requires `service_accounts:write`.
+   * One account's current access: each binding, its source, and the scoped
+   * permissions it compiles to; requires `service_accounts:write`.
    *
-   * @param principalId - The principal to read.
-   * @returns Its assignments ordered by Role and source.
-   * @throws {@link WyrdError} for a principal that is not assignable, or a transport or authorization failure.
+   * @param principalId - The account to read.
+   * @returns Its grants and their combined permissions.
+   * @throws {@link WyrdError} for an account that is not assignable, or a transport or authorization failure.
    */
-  async roles(principalId: string): Promise<PrincipalRoles> {
-    return lifecycleValue(await this.#native.roles(principalId));
+  async access(principalId: string): Promise<AccessSummary> {
+    return lifecycleValue(await this.#native.access(principalId));
   }
 
   /**
-   * Idempotently grant a direct Role; requires tenant administration.
+   * Every role and the operations it bundles; requires `service_accounts:write`.
    *
-   * @param principalId - The principal to grant to.
-   * @param role - The Role name.
-   * @returns Whether the call changed anything and the resulting assignments.
-   * @throws {@link WyrdError} for an unknown Role, a principal that is not
-   * assignable, or a transport or authorization failure.
+   * @returns The roles ordered by name.
+   * @throws {@link WyrdError} for a transport or authorization failure.
    */
-  async grantRole(principalId: string, role: string): Promise<RoleAssignmentChange> {
-    return lifecycleValue(await this.#native.grantRole(principalId, role));
+  async roles(): Promise<RoleList> {
+    return lifecycleValue(await this.#native.roles());
   }
 
   /**
-   * Idempotently revoke a direct Role; identity-provider assignments stay.
+   * Create or replace a custom role; requires tenant administration. Built-in roles are read-only.
    *
-   * @param principalId - The principal to revoke from.
-   * @param role - The Role name.
-   * @returns Whether the call changed anything and the resulting assignments.
-   * @throws {@link WyrdError} for an unknown Role, a principal that is not
-   * assignable, or a transport or authorization failure.
+   * @param role - The custom role name.
+   * @param request - The operations the role bundles.
+   * @returns The stored role.
+   * @throws {@link WyrdError} for a built-in or empty role, or a transport or authorization failure.
    */
-  async revokeRole(principalId: string, role: string): Promise<RoleAssignmentChange> {
-    return lifecycleValue(await this.#native.revokeRole(principalId, role));
+  async putRole(role: string, request: PutRoleRequest): Promise<RoleView> {
+    return lifecycleValue(await this.#native.putRole(role, JSON.stringify(request)));
+  }
+
+  /**
+   * Delete a custom role no binding uses; requires tenant administration.
+   *
+   * @param role - The custom role name.
+   * @returns The deleted role.
+   * @throws {@link WyrdError} for a built-in, unknown, or still-bound role, or a transport or authorization failure.
+   */
+  async deleteRole(role: string): Promise<RoleView> {
+    return lifecycleValue(await this.#native.deleteRole(role));
+  }
+
+  /**
+   * Bindings, optionally for one account, group, or role; requires `service_accounts:write`.
+   *
+   * @param query - Exact filters.
+   * @returns The matching bindings.
+   * @throws {@link WyrdError} for an invalid filter or a transport or authorization failure.
+   */
+  async bindings(query: RoleBindingQuery = {}): Promise<RoleBindingList> {
+    return lifecycleValue(await this.#native.bindings(JSON.stringify(query)));
+  }
+
+  /**
+   * Idempotently bind a role at an explicit scope to an account or group;
+   * requires tenant administration.
+   *
+   * @param request - The subject, role, and scope.
+   * @returns The binding; granting the same binding again returns it unchanged.
+   * @throws {@link WyrdError} for an unknown role, an inapplicable scope, an
+   * account that is not assignable, or a transport or authorization failure.
+   */
+  async bind(request: CreateRoleBindingRequest): Promise<RoleBindingView> {
+    return lifecycleValue(await this.#native.bind(JSON.stringify(request)));
+  }
+
+  /**
+   * Remove one directly administered binding; requires tenant administration.
+   * Authority another binding still grants remains.
+   *
+   * @param bindingId - The binding to remove.
+   * @returns The removed binding.
+   * @throws {@link WyrdError} for an unknown or provider binding, or a transport or authorization failure.
+   */
+  async unbind(bindingId: string): Promise<RoleBindingView> {
+    return lifecycleValue(await this.#native.unbind(bindingId));
+  }
+
+  /**
+   * Every local group and its members; requires `service_accounts:write`.
+   *
+   * @returns The groups ordered by name.
+   * @throws {@link WyrdError} for a transport or authorization failure.
+   */
+  async groups(): Promise<GroupList> {
+    return lifecycleValue(await this.#native.groups());
+  }
+
+  /**
+   * Create a local group; requires tenant administration.
+   *
+   * @param request - The tenant-unique group name.
+   * @returns The new, empty group.
+   * @throws {@link WyrdError} for a taken name, or a transport or authorization failure.
+   */
+  async createGroup(request: CreateGroupRequest): Promise<GroupView> {
+    return lifecycleValue(await this.#native.createGroup(JSON.stringify(request)));
+  }
+
+  /**
+   * Delete a local group with its memberships and bindings; requires tenant administration.
+   *
+   * @param groupId - The group to delete.
+   * @returns The deleted group.
+   * @throws {@link WyrdError} for an unknown group, or a transport or authorization failure.
+   */
+  async deleteGroup(groupId: string): Promise<GroupView> {
+    return lifecycleValue(await this.#native.deleteGroup(groupId));
+  }
+
+  /**
+   * Add an account to a local group; requires tenant administration.
+   *
+   * @param groupId - The group.
+   * @param principalId - The account to add.
+   * @returns The group with its members.
+   * @throws {@link WyrdError} for an unknown group or account, or a transport or authorization failure.
+   */
+  async addGroupMember(groupId: string, principalId: string): Promise<GroupView> {
+    return lifecycleValue(await this.#native.addGroupMember(groupId, principalId));
+  }
+
+  /**
+   * Remove an account from a local group; requires tenant administration.
+   *
+   * @param groupId - The group.
+   * @param principalId - The account to remove.
+   * @returns The group with its members.
+   * @throws {@link WyrdError} for an unknown group or account, or a transport or authorization failure.
+   */
+  async removeGroupMember(groupId: string, principalId: string): Promise<GroupView> {
+    return lifecycleValue(await this.#native.removeGroupMember(groupId, principalId));
   }
 }
 
@@ -2506,6 +2726,7 @@ export namespace verify {
   export import Service = definitions.Service;
   export import Step = definitions.Step;
   export import Table = definitions.Table;
+  export import Trace = definitions.Trace;
   export import Trigger = definitions.Trigger;
   export import Verifier = definitions.Verifier;
   export type Authorable<T> = definitions.Authorable<T>;
@@ -2691,7 +2912,12 @@ export namespace verify {
      * all, and the authorization or transport failure.
      */
     async status(): Promise<VerificationExecutionState> {
-      return lifecycleValue(await this.#native.status());
+      const state = lifecycleValue<
+        Omit<VerificationExecutionState, "result"> & { readonly result?: WireResult | null }
+      >(await this.#native.status());
+      return state.result == null
+        ? (state as VerificationExecutionState)
+        : { ...state, result: withVerdict(state.result) };
     }
 
     /**
@@ -2704,7 +2930,7 @@ export namespace verify {
      * or a non-transient read failure.
      */
     async wait(options: { readonly timeoutMs: number }): Promise<VerificationResult> {
-      return lifecycleValue(await this.#native.wait(options.timeoutMs));
+      return withVerdict(lifecycleValue<WireResult>(await this.#native.wait(options.timeoutMs)));
     }
 
     /**
@@ -2934,7 +3160,9 @@ export class Observe {
     inputs: VerifierInput | VerifierInputs,
     options?: VerifierInputOptions,
   ): Promise<VerificationResult> {
-    return lifecycleValue(await this.#native.verify(verifier, nativeInputs(inputs, options), options?.group_id));
+    return withVerdict(
+      lifecycleValue<WireResult>(await this.#native.verify(verifier, nativeInputs(inputs, options), options?.group_id)),
+    );
   }
 
   /**
@@ -3042,7 +3270,7 @@ export class Run {
 
   /**
    * Run `fn` inside this view's scope: spans started in it, across awaits,
-   * carry this run and Card once {@link WyrdState.startTelemetry} installed
+   * carry this run and Card once {@link WyrdState.configure} installed
    * telemetry, and requests through the state's {@link WyrdState.httpAuth}
    * carry this run and Card. Without `@opentelemetry/api` spans are untouched.
    *
@@ -3330,7 +3558,7 @@ function suppliedAttributes(supplied: Record<string, unknown>): Record<string, s
   return attributes;
 }
 
-/** The explicit fields {@link WyrdState.configure} fixes; omitted ones default. */
+/** The explicit fields {@link WyrdState.configure} fixes, and whether it installs telemetry; omitted ones default. */
 export type ConfigureOptions = {
   /** The loaded Service's name; must match it. */
   readonly serviceName?: string;
@@ -3338,6 +3566,8 @@ export type ConfigureOptions = {
   readonly serviceVersion?: string;
   /** The deployment environment correlation tag copied onto rows; it never selects or refuses execution. */
   readonly deploymentEnvironment?: string;
+  /** Whether to install Wyrd's managed tracer provider; default `true`. */
+  readonly telemetry?: boolean;
 };
 
 /**
@@ -3349,11 +3579,11 @@ export type ConfigureOptions = {
  */
 export class WyrdState {
   readonly #native: NativeWyrdState;
-  /** The tracer provider {@link WyrdState.startTelemetry} installed. */
+  /** The tracer provider {@link WyrdState.configure} installed. */
   #telemetry: { forceFlush(): Promise<void> } | undefined;
 
   /**
-   * Flush completed spans from the provider {@link WyrdState.startTelemetry}
+   * Flush completed spans from the provider {@link WyrdState.configure}
    * installed, within its configured `forceFlushTimeoutMillis`. Resolves to
    * the payload-free failure, or `undefined` when there is no managed provider
    * or it flushed; never rejects.
@@ -3600,37 +3830,11 @@ export class WyrdState {
     lifecycleValue<null>(await this.#native.useTableByName(table));
   }
 
-  /**
-   * Install the global OpenTelemetry tracer provider exporting spans to this
-   * state's server as the state's client.
-   *
-   * Spans export through the stock OTLP/HTTP exporter `spanExporter` builds, which
-   * asks the client for a fresh access token on every export; spans started
-   * inside {@link Run.scope} carry that run and Card. Node's `AsyncLocalStorage`
-   * context manager is registered unless the application registered one. A
-   * second call is idempotent, and {@link WyrdState.shutdown} flushes only
-   * this provider. The provider's resource names the root Service's name and
-   * version and the configured `deployment.environment.name`, so every span
-   * carries the state's environment. Needs the optional `@opentelemetry/api`,
-   * `@opentelemetry/context-async-hooks`, `@opentelemetry/resources`,
-   * `@opentelemetry/sdk-trace-base`, and `@opentelemetry/exporter-trace-otlp-proto`
-   * peers.
-   *
-   * @throws a {@link WyrdError}: `WYRD_SDK_409_TELEMETRY_PROVIDER_EXISTS` when
-   * a global tracer provider is already registered (add `spanExporter` to it
-   * instead), or the credential error when the state's client cannot resolve.
-   */
-  async startTelemetry(): Promise<void> {
-    if (this.#telemetry !== undefined) {
-      return;
-    }
+  /** Install the managed tracer provider {@link WyrdState.configure} documents. */
+  async #startTelemetry(): Promise<void> {
     const native = this.#native.client();
     const client = WyrdClient.fromNative(nativeHandle(native.client, native.error));
     const { startTelemetry } = await import("./otel.js");
-    // An overlapping call on this state may have installed during the await.
-    if (this.#telemetry !== undefined) {
-      return;
-    }
     const provider = startTelemetry(client, this.rootRef, this.deploymentEnvironment);
     if (provider === undefined) {
       throw projectedError(telemetryProviderExists());
@@ -3655,21 +3859,39 @@ export class WyrdState {
 
   /**
    * Fix this state's Service release and deployment environment before its
-   * first use. Local, with no network IO.
+   * first use, then, unless `telemetry` is `false`, install the global
+   * OpenTelemetry tracer provider exporting spans to Wyrd.
    *
    * Omitted `serviceName` and `serviceVersion` default to the loaded Service;
    * an omitted `deploymentEnvironment` defaults to a non-empty
    * `WYRD_DEPLOYMENT_ENVIRONMENT`, else stays `undefined`. Without a call, the
-   * first Run, client, Bifrost, telemetry, or shutdown use applies the same
-   * defaults. Another loaded state keeps its own configuration.
+   * first Run, client, Bifrost, or shutdown use applies the same defaults and
+   * installs no telemetry. Another loaded state keeps its own configuration.
    *
-   * @param options - The explicit name, version, and environment.
+   * The provider's resource names the root Service's name and version and the
+   * configured `deployment.environment.name`. Spans export through the stock
+   * OTLP/HTTP exporter `spanExporter` builds, which asks the client for a
+   * fresh access token on every export; spans started inside
+   * {@link Run.scope} carry that run and Card. Node's `AsyncLocalStorage`
+   * context manager is registered unless the application registered one, and
+   * {@link WyrdState.shutdown} flushes only this provider. Telemetry needs the
+   * optional `@opentelemetry/api`, `@opentelemetry/context-async-hooks`,
+   * `@opentelemetry/resources`, `@opentelemetry/sdk-trace-base`, and
+   * `@opentelemetry/exporter-trace-otlp-proto` peers. The configuration is
+   * fixed before the provider installs, so a failed install is fixed in code,
+   * not by configuring again.
+   *
+   * @param options - The explicit name, version, and environment, and
+   * `telemetry: false` when the application owns its tracer provider (add
+   * `spanExporter` to it instead).
    * @throws {@link WyrdError} `WYRD_SDK_409_STATE_CONFIG_FROZEN` once
-   * configuration is fixed, even after shutdown, or
+   * configuration is fixed, even after shutdown;
    * `WYRD_CLIENT_400_CONFIG_INVALID` for an empty field or a mismatched name
-   * or version.
+   * or version; `WYRD_SDK_409_TELEMETRY_PROVIDER_EXISTS` when a global tracer
+   * provider is already registered; or the credential error when the state's
+   * client cannot resolve.
    */
-  configure(options: ConfigureOptions = {}): void {
+  async configure(options: ConfigureOptions = {}): Promise<void> {
     lifecycleValue<null>(
       this.#native.configure({
         serviceName: options.serviceName,
@@ -3677,6 +3899,9 @@ export class WyrdState {
         deploymentEnvironment: options.deploymentEnvironment,
       }),
     );
+    if (options.telemetry ?? true) {
+      await this.#startTelemetry();
+    }
   }
 
   /** The configured deployment environment correlation tag, or `undefined`; reading it fixes defaults. */
@@ -3748,7 +3973,7 @@ export class WyrdState {
   }
 
   /**
-   * Export completed spans from the provider {@link WyrdState.startTelemetry}
+   * Export completed spans from the provider {@link WyrdState.configure}
    * installed, then drain every producer of this state's writer without
    * closing it.
    *
@@ -3759,7 +3984,8 @@ export class WyrdState {
    * @throws a {@link WyrdError}: `WYRD_SDK_504_TELEMETRY_FLUSH_TIMEOUT` or
    * `WYRD_SDK_503_TELEMETRY_FLUSH_FAILED` when the managed provider did not
    * flush, with any drain failure's code as `details.native_code`; otherwise
-   * before startup, after shutdown, or for the first producer or sink failure.
+   * after shutdown, or for the first producer or sink failure. A state that
+   * never started Bifrost has no writer to drain.
    */
   async flush(): Promise<void> {
     const telemetry = await this.#flushTelemetry();
@@ -3774,7 +4000,7 @@ export class WyrdState {
    * resolves can lose pending rows. After an ambiguous failure, retry
    * `shutdown()` on the same state rather than replacing the writer; a
    * successfully closed state stays closed. A tracer provider
-   * {@link WyrdState.startTelemetry} installed is flushed first but stays
+   * {@link WyrdState.configure} installed is flushed first but stays
    * installed and usable; the drain is attempted even when that flush fails.
    *
    * @throws a {@link WyrdError}: `WYRD_SDK_504_TELEMETRY_FLUSH_TIMEOUT` or

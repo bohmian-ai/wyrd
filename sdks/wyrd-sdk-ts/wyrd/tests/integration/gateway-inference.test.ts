@@ -287,7 +287,7 @@ test("revoked api key is refused by the token exchange, before the gateway", asy
   const principals = await Principals.connect();
   const { principal_id, credential } = await principals.createServicePrincipal({
     name: "revoked-gateway-caller",
-    roles: [],
+    assignments: [],
   });
   await principals.revokePrincipal(principal_id, { principal_kind: "service", reason: "journey revokes this key" });
   vi.stubEnv("WYRD_API_KEY", credential);
@@ -345,12 +345,12 @@ test("state httpAuth supplies service and agent context", async ({ server, provi
   const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-http-auth-"));
   await cards.pull(root, bundle);
   const issued = await runtimeAccount({ kind: "Service", name: "configured-service" });
-  const configured = (environment: string): WyrdState => {
+  const configured = async (environment: string): Promise<WyrdState> => {
     const state = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: issued.key }) });
-    state.configure({ deploymentEnvironment: environment });
+    await state.configure({ deploymentEnvironment: environment, telemetry: false });
     return state;
   };
-  const [prod, staging] = [configured("prod"), configured("staging")];
+  const [prod, staging] = [await configured("prod"), await configured("staging")];
   const [service, agent] = [prod.rootRef.uid, prod.cardRef("agent").uid];
   const openaiOf = (state: WyrdState): OpenAI =>
     new OpenAI({

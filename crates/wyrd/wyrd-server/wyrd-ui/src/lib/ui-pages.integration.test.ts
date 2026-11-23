@@ -5,15 +5,19 @@
  * evidence exported over stock OTLP. Nothing here mocks the server or the BFF.
  */
 import { execFileSync, spawn } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { closeSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { chromium, type Browser, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Cards, Principals, WyrdClient, WyrdState } from 'wyrd-ai';
+import { Bifrost, Cards, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
@@ -51,6 +55,92 @@ async function startBff(serverUrl: string): Promise<{ url: string; stop: () => v
   return { url, stop: () => child.kill() };
 }
 
+/** One supporting answer the gate holds back: what it reads, and how its answer ended. */
+interface HeldAnswer {
+  /** `sql` for a grouped query, `cards` for a Card list. */
+  readonly kind: 'sql' | 'cards';
+  readonly sql: string;
+  /** `abandoned` when the BFF closed the answer before its end, as it does when it stops the read; `failed` when the gate broke it off. */
+  readonly ended: Promise<'finished' | 'abandoned' | 'failed'>;
+  /** Send the rest of the answer. */
+  release(): void;
+  /** Break the answer off, as a failed upstream read does. */
+  fail(): void;
+}
+
+/** How `answer` has ended so far, `open` while the BFF still waits for it. */
+const outcome = (answer: HeldAnswer) => Promise.race([answer.ended, Promise.resolve('open' as const)]);
+
+/**
+ * A loopback HTTP hop between the BFF and the server that, while holding,
+ * keeps back part of each supporting answer: after the head (`body`, the
+ * BFF's read is streaming) or before it (`head`, the BFF's request is still
+ * waiting for the server). The BFF then either closes the answer (it stopped
+ * the read) or reads it to the end once released (it kept reading).
+ * Supporting answers are the grouped queries (facets, overview, timeline,
+ * discovery) and, held at the head, the Card list; every other request
+ * passes untouched.
+ */
+async function supportGate(target: string) {
+  const held: HeldAnswer[] = [];
+  const supporting: string[] = [];
+  let holding: false | 'head' | 'body' = false;
+  const server = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
+      const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
+      if (grouped) supporting.push(sql);
+      const kind = grouped ? 'sql' : req.method === 'GET' && /^\/v1\/cards(\?|$)/.test(req.url ?? '') ? 'cards' : undefined;
+      const stage = kind === 'sql' || (kind === 'cards' && holding === 'head') ? holding : false;
+      let open = () => {};
+      let broken = false;
+      const gate = stage ? new Promise<void>((resolve) => (open = resolve)) : undefined;
+      if (gate && kind) {
+        const ended = new Promise<'finished' | 'abandoned' | 'failed'>((resolve) => res.once('close', () => resolve(broken ? 'failed' : res.writableFinished ? 'finished' : 'abandoned')));
+        held.push({
+          kind,
+          sql,
+          ended,
+          release: open,
+          fail: () => {
+            broken = true;
+            open();
+          }
+        });
+      }
+      const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, async (answer) => {
+        if (stage === 'head') await gate;
+        if (!res.destroyed && !broken) {
+          res.writeHead(answer.statusCode ?? 502, answer.headers);
+          res.flushHeaders();
+        }
+        if (stage === 'body') await gate;
+        if (res.destroyed) return answer.destroy();
+        if (broken) return res.destroy();
+        answer.pipe(res);
+      });
+      // The BFF closing its answer closes the server's request too.
+      res.once('close', () => upstream.destroy());
+      upstream.on('error', () => res.destroy());
+      upstream.end(body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    held,
+    /** How many supporting queries reached the gate so far. */
+    supporting: () => supporting.length,
+    /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all. */
+    hold: (on: boolean | 'head') => void (holding = on === true ? 'body' : on),
+    stop: () => server.close()
+  };
+}
+
 /** One browser signed in to `tenant` with `apiKey` through the API-key page. */
 async function signIn(browser: Browser, base: string, tenant: string, apiKey: string): Promise<Page> {
   const page = await (await browser.newContext()).newPage();
@@ -69,10 +159,11 @@ async function invitation(serverUrl: string, adminKey: string, role: string): Pr
       'x-wyrd-access-token': `Bearer ${await WyrdClient.connect({ serverUrl, credential: adminKey }).accessToken()}`,
       'content-type': 'application/json'
     },
-    body: JSON.stringify({ roles: [role] })
+    body: JSON.stringify({ recipients: ['person@example.test'], assignments: [{ role, scope: 'all' }] })
   });
   expect(issued.status).toBe(201);
-  return ((await issued.json()) as { invitation_code: string }).invitation_code;
+  const { invitations } = (await issued.json()) as { invitations: { invitation_link: string }[] };
+  return new URL(invitations[0].invitation_link).hash.replace('#invitation=', '');
 }
 
 /** A new browser signed in to `tenantKey` the normal human way: invitation signup, then the username and password form. */
@@ -97,8 +188,18 @@ async function humanSignIn(browser: Browser, base: string, tenantKey: string, co
   return page;
 }
 
-/** Builds the production BFF that `startBff` runs. */
-const buildUi = () => execFileSync('pnpm', ['exec', 'vite', 'build'], { stdio: 'inherit', env: { ...process.env, VITEST: '' } });
+let built = false;
+
+/**
+ * Builds the production BFF that `startBff` runs, once for the file. A build
+ * replaces `build/`, and a host still serving the previous one exits on its
+ * first missing asset, so no journey rebuilds under a running host.
+ */
+const buildUi = () => {
+  if (built) return;
+  execFileSync('pnpm', ['exec', 'vite', 'build'], { stdio: 'inherit', env: { ...process.env, VITEST: '' } });
+  built = true;
+};
 
 /** The built BFF, a browser, and a tenant holding one trace; the default tenant holds another. */
 const test = serverTest().extend<{ ui: { base: string; browser: Browser; tenant: string; adminKey: string; readerKey: string; serverUrl: string } }>({
@@ -552,7 +653,9 @@ test('authenticated metrics investigation', async ({ server, ui }) => {
   // Captions name only the cells that differ; the service is the last of them.
   const services = (await legend.locator('th[scope="row"]').allTextContents()).map((caption) => caption.trim().split(' · ').at(-1));
   expect(services.toSorted()).toEqual(['not set', 'ui-agent', 'ui-worker', '∅']);
-  // The key list offers what the metric's series record; an attribute key splits the sum by route.
+  // The key list offers what the metric's series record, read only once the reader opens the picker; an attribute key splits the sum by route.
+  expect(await chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(0);
+  await keys.getByLabel('Add a group key').fill('attr');
   await expect.poll(() => chart.locator('datalist#group-keys option[value="attributes.route"]').count()).toBe(1);
   await keys.getByRole('button', { name: 'Stop grouping by service_name' }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('by')).toBeNull();
@@ -804,6 +907,254 @@ const strongPassword = () => `correct horse ${crypto.randomUUID()}`;
 /** The profile `key` resolves to, read through the SDK straight from the server. */
 const meWith = async (serverUrl: string, key: string) =>
   (await Principals.connect({ client: WyrdClient.connect({ serverUrl, credential: key }) })).me();
+
+/** The fixed viewport of the lifecycle journeys' screenshots. */
+const LIFECYCLE_VIEWPORT = { width: 1440, height: 900 };
+
+/** Full-page screenshots of `page` in light and dark at its current viewport, as `lifecycle-<name>-<mode>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
+async function captureLifecycle(page: Page, name: string) {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+    if (shots) await page.screenshot({ path: join(shots, `lifecycle-${name}-${mode}.png`), fullPage: true });
+  }
+  await page.evaluate(() => delete (document.querySelector('.app-root') as HTMLElement).dataset.mode);
+}
+
+/**
+ * Live on `board` (`observe` or `verify`) at `search`, in a new page of
+ * `page`'s session on a fake clock. Its support is held through two more tick
+ * opportunities, then failed, then held and released: each refresh starts
+ * only after the previous one's support settled. Pausing, and leaving after
+ * resuming, stop the ticks.
+ */
+async function liveWaitsForSupport(browser: Browser, page: Page, gate: Awaited<ReturnType<typeof supportGate>>, at: string, board: 'observe' | 'verify') {
+  const context = await browser.newContext({ storageState: await page.context().storageState(), viewport: LIFECYCLE_VIEWPORT });
+  const live = await context.newPage();
+  try {
+    await live.clock.install();
+    const refreshes: string[] = [];
+    live.on('request', (request) => new URL(request.url()).pathname.endsWith(`/${board}/__data.json`) && refreshes.push(request.url()));
+    const facets = live.locator(board === 'observe' ? '[data-panel="facets"]' : '[aria-label="Filter executions"]');
+    await live.goto(at);
+    await expect.poll(() => facets.getByRole('button').count(), { timeout: 30_000 }).toBeGreaterThan(0);
+    // The page's own timers run only as the clock does: wait while it advances in steps far shorter than a tick.
+    const running = <T,>(read: () => T | Promise<T>) =>
+      expect.poll(async () => {
+        await live.clock.runFor(50);
+        return read();
+      });
+    gate.held.length = 0;
+    gate.hold(true);
+    // The first tick refreshes the list, then holds on its support across two more tick opportunities.
+    await live.clock.runFor(10_000);
+    await running(() => gate.held.length).toBeGreaterThan(0);
+    const first = gate.held.length;
+    await live.clock.runFor(25_000);
+    expect([refreshes.length, gate.held.length]).toEqual([1, first]);
+    // A reread of the population the board shows marks nothing as updating, so Live never flickers.
+    expect(await live.locator('[aria-busy="true"]').count()).toBe(0);
+    // A failed support read releases the next refresh, and is shown as failed.
+    for (const answer of gate.held) answer.fail();
+    await running(() => live.locator('[data-state="error"]').count()).toBeGreaterThan(0);
+    await live.clock.runFor(10_000);
+    await running(() => gate.held.length).toBe(2 * first);
+    expect(refreshes).toHaveLength(2);
+    // So does a successful one.
+    gate.hold(false);
+    for (const answer of gate.held.slice(first)) answer.release();
+    await running(() => live.locator('[data-state="error"]').count()).toBe(0);
+    await live.clock.runFor(10_000);
+    await running(() => refreshes.length).toBe(3);
+    // Pausing stops the ticks; the pause itself is the one more list read.
+    await live.locator('button.live').click();
+    await expect.poll(() => new URL(live.url()).searchParams.get('live')).toBeNull();
+    const paused = refreshes.length;
+    await live.clock.runFor(60_000);
+    expect(refreshes.length).toBe(paused);
+    // Nothing was stopped: the held refreshes' support ended as the gate ended it.
+    expect(await Promise.all(gate.held.map((answer) => answer.ended))).toEqual([...Array(first).fill('failed'), ...Array(first).fill('finished')]);
+    // Resumed, then left: no tick of the page that went.
+    await live.locator('button.live').click();
+    await expect.poll(() => new URL(live.url()).searchParams.get('live')).toBe('1');
+    await live.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: board === 'observe' ? 'Verify' : 'Observe' }).click();
+    await live.waitForURL((url) => !url.pathname.endsWith(`/${board}`));
+    const left = refreshes.length;
+    await live.clock.runFor(60_000);
+    // Three ticks, the pause and the resume: five list reads, then none.
+    expect([left, refreshes.length]).toEqual([5, 5]);
+    return { refreshes: refreshes.length, held: gate.held.length };
+  } finally {
+    await context.close();
+  }
+}
+
+test('Observe reads support once per population, stops it when superseded or left, and Live waits for it', async ({ server, ui }) => {
+  const slug = 'ui-lifecycle';
+  const tenant = server.seedTenant(slug);
+  const key = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-lifecycle-admin');
+  await seedSignals(server, key, { trace: TRACE, service: 'ui-agent' });
+  // Fifty-two more root spans, so the traces list has an older page.
+  const steps = Array.from({ length: 52 }, (_, n) => String(n).padStart(2, '0'));
+  await exportOtlp(server, key, '/v1/traces', {
+    resourceSpans: [
+      {
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'ui-worker' } }] },
+        scopeSpans: [
+          {
+            scope: { name: 'wyrd-ui-lifecycle' },
+            spans: steps.map((n) => ({
+              traceId: `${'e'.repeat(30)}${n}`,
+              spanId: `${'f'.repeat(14)}${n}`,
+              name: `step-${n}`,
+              kind: 1,
+              startTimeUnixNano: nanos(`2026-10-19T06:${n}:00Z`),
+              endTimeUnixNano: nanos(`2026-10-19T06:${n}:00Z`, 5_000_000n),
+              status: { code: 1 }
+            }))
+          }
+        ]
+      }
+    ]
+  });
+  server.flushBifrost();
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, slug, key);
+    await page.setViewportSize(LIFECYCLE_VIEWPORT);
+    const reads: string[] = [];
+    page.on('request', (request) => new URL(request.url()).pathname.endsWith('/support') && reads.push(new URL(request.url()).pathname));
+    const query = () => Object.fromEntries(new URL(page.url()).searchParams);
+    const list = page.locator('[data-panel="list"]');
+    const rows = list.locator('tbody tr');
+    const facets = page.locator('[data-panel="facets"]');
+    const overview = page.locator('[data-panel="overview"]');
+    const observe = `${bff.url}/t/${slug}/observe?from=${RANGE.from}&to=${RANGE.to}`;
+    const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
+
+    // The first HTML carries every section, read beside the list.
+    await page.goto(observe);
+    await expect.poll(() => facets.textContent(), { timeout: 30_000 }).toContain('ui-worker');
+    expect([await rows.count(), reads]).toEqual([50, []]);
+    // Traces support is three grouped queries per population.
+    const population = gate.supporting();
+    expect(population).toBe(3);
+    const counts = await facets.textContent();
+
+    // Paging, sorting and shown columns read only the list: no support read, and the facets and overview stay as they were.
+    await list.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name: /Older/ }).click();
+    await expect.poll(query).toHaveProperty('after');
+    await expect.poll(() => rows.count()).toBe(3);
+    await list.locator('th button.sort').first().click();
+    await expect.poll(query).toHaveProperty('sort');
+    await page.locator('.listbar summary', { hasText: 'Columns' }).click();
+    await page.locator('.listbar label input:checked').last().uncheck();
+    await expect.poll(query).toHaveProperty('columns');
+    await expect.poll(() => rows.count()).toBe(50);
+    expect([reads, gate.supporting(), await facets.textContent(), await overview.getByRole('region').count()]).toEqual([[], population, counts, 3]);
+
+    // A range change is another population: its list is shown at once and its support is read once, after the list.
+    gate.hold(true);
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect.poll(() => gate.held.length).toBe(population);
+    await expect.poll(() => rows.count()).toBeGreaterThan(0);
+    expect(reads).toHaveLength(1);
+    // Meanwhile the old facets and overview stay, each marked as updating, and the list stays usable.
+    const pending = (section: typeof facets) => section.locator('[aria-busy="true"]', { has: page.getByRole('status', { name: 'Updating' }) });
+    await expect.poll(() => Promise.all([pending(facets).count(), pending(overview).count()])).toEqual([1, 1]);
+    // The list bar's counts are the old population's too, so they are marked as well.
+    expect(await page.locator('.listbar .counts').getAttribute('aria-busy')).toBe('true');
+    await expect.poll(() => list.locator('th button.sort').first().isEnabled()).toBe(true);
+    await captureLifecycle(page, 'observe-updating');
+    // A newer range supersedes it: its upstream queries are closed unread, and the newer ones are read.
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect.poll(() => gate.held.length).toBe(2 * population);
+    expect(await ended(gate.held.slice(0, population))).toEqual(Array(population).fill('abandoned'));
+    expect(reads).toHaveLength(2);
+    const zoomed = page.url();
+    // Leaving while it is read closes its upstream queries too.
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
+    await page.waitForURL(`${bff.url}/t/${slug}/verify`);
+    expect(await ended(gate.held.slice(population, 2 * population))).toEqual(Array(population).fill('abandoned'));
+
+    // Back to that range: nothing settled for it, so its list is shown with its support explicitly loading, until it settles.
+    await page.goBack();
+    await page.waitForURL(zoomed);
+    await expect.poll(() => gate.held.length).toBeGreaterThanOrEqual(3 * population);
+    await expect.poll(() => rows.count()).toBeGreaterThan(0);
+    await expect.poll(() => facets.locator('[data-state="loading"]', { hasText: 'Counting the facets' }).count()).toBe(1);
+    await expect.poll(() => overview.locator('[data-state="loading"]', { hasText: 'Reading the overview' }).count()).toBe(1);
+    await captureLifecycle(page, 'observe-loading');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    await expect.poll(() => facets.getByRole('button').count()).toBeGreaterThan(0);
+    await expect.poll(() => page.locator('[aria-busy="true"]').count()).toBe(0);
+    expect([await facets.textContent(), await overview.getByRole('region').count()]).not.toEqual([counts, 0]);
+    await captureLifecycle(page, 'observe-settled');
+
+    // A failed support read says so beside the list it did not remove, and shows no counts at all rather than zeros.
+    gate.held.length = 0;
+    gate.hold(true);
+    await page.getByRole('button', { name: 'Zoom out' }).click();
+    await expect.poll(() => gate.held.length).toBe(population);
+    for (const answer of gate.held) answer.fail();
+    gate.hold(false);
+    await expect.poll(() => facets.locator('[data-state="error"]').count()).toBe(1);
+    // Each overview chart says its read failed, with no count in its place.
+    expect([await rows.count() > 0, await facets.getByRole('button').count(), await overview.locator('[data-state="error"]').count()]).toEqual([true, 0, 3]);
+    expect(await overview.textContent()).not.toMatch(/\d+ traces?|% of traces|p95 \d/);
+    await captureLifecycle(page, 'observe-support-error');
+
+    // Support still waiting for the server's answer is stopped too: superseded, then left, each request is closed before any head.
+    gate.held.length = 0;
+    gate.hold('head');
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect.poll(() => gate.held.length).toBe(population);
+    await expect.poll(() => rows.count()).toBeGreaterThan(0);
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect.poll(() => gate.held.length).toBe(2 * population);
+    await expect.poll(() => Promise.all(gate.held.slice(0, population).map(outcome))).toEqual(Array(population).fill('abandoned'));
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
+    await page.waitForURL(`${bff.url}/t/${slug}/verify`);
+    await expect.poll(() => Promise.all(gate.held.slice(population, 2 * population).map(outcome))).toEqual(Array(population).fill('abandoned'));
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+
+    // Live waits for its support before its next refresh, and stops when paused or left.
+    await liveWaitsForSupport(ui.browser, page, gate, `${observe}&live=1`, 'observe');
+
+    // Back restores the filter, range, open span and scroll position, at the page's height, while support is read again.
+    await page.goto(observe);
+    await expect.poll(() => facets.getByRole('button').count(), { timeout: 30_000 }).toBeGreaterThan(0);
+    await facets.getByRole('button', { name: /ui-worker/ }).click();
+    await expect.poll(query).toHaveProperty('where');
+    await expect.poll(() => rows.count()).toBe(50);
+    await page.setViewportSize({ width: LIFECYCLE_VIEWPORT.width, height: 600 });
+    await rows.last().scrollIntoViewIfNeeded();
+    const left = { url: page.url(), scroll: await page.evaluate(() => window.scrollY), height: await page.evaluate(() => document.documentElement.scrollHeight) };
+    expect(left.scroll).toBeGreaterThan(0);
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
+    await page.waitForURL(/\/verify/);
+    await expect.poll(() => page.locator('[data-state="loading"]').count()).toBe(0);
+    gate.held.length = 0;
+    gate.hold(true);
+    await page.goBack();
+    await page.waitForURL(left.url);
+    await expect.poll(() => gate.held.length).toBe(population);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(left.scroll);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThanOrEqual(left.height);
+    expect(await facets.getByRole('button', { name: /ui-worker/ }).count()).toBe(1);
+    await captureLifecycle(page, 'observe-back');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+  } finally {
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    bff.stop();
+    gate.stop();
+  }
+});
 
 test('local signup and personal settings', async ({ server, ui }) => {
   const tenantKey = 'ui-local';
@@ -1497,11 +1848,13 @@ judged('session, drift and cited judgments open as pages: members in recorded or
     expect(await agrees.locator('li .mono').allTextContents()).toEqual(['answer']);
     await captureExecution(page, 'judged');
 
-    // A principal that may read executions but not query evidence sees the drift judgment, and its window and history as refused.
-    const narrow = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_page_narrow', ['verifier:read']));
+    // Execution read covers the judgment with its window and history; the Verifier that declares the baseline is a separate Card and stays refused.
+    const narrow = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_page_narrow', ['executions:read']));
     await narrow.goto(at(drifted));
-    await expect.poll(() => narrow.locator('[data-drift] [data-part="Window and history"]').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
-    expect(await narrow.getByRole('region', { name: 'Drift features' }).locator('tbody tr').count()).toBeGreaterThan(0);
+    await expect.poll(() => narrow.getByRole('region', { name: 'Drift features' }).locator('tbody tr').count()).toBeGreaterThan(0);
+    expect(await narrow.locator('[data-drift] [data-part="Window and history"]').count()).toBe(0);
+    expect(await narrow.locator('[data-drift] [data-declared]').count()).toBe(0);
+    expect(await narrow.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
     await captureExecution(narrow, 'drift-refused');
   } finally {
     await browser.close();
@@ -1548,7 +1901,9 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
 
   const tenant = 'test-tenant-1';
   buildUi();
-  const bff = await startBff(server.baseUrl);
+  // Every server read passes through the support gate, which holds supporting queries only when asked.
+  const gate = await supportGate(server.baseUrl);
+  const bff = await startBff(gate.url);
   const browser = await chromium.launch();
   let memory: { release(): void } | undefined;
   try {
@@ -1559,12 +1914,11 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     const rail = page.getByRole('navigation', { name: 'Filter executions' });
     const where = page.getByLabel('WHERE: read-only projection of the active filters');
 
-    // The 57th execution: a runner claims it and holds it while its hosted step waits for memory.
+    // The 57th execution: under contended memory each claim returns it to the queue, so it stays queued or pending with no result.
     memory = server.occupyHostedMemory(64 << 20);
     const claimed = await counter.run('agent').observe.submit('adds-one', { answer: 2 });
     if (claimed.kind !== 'queued') throw new Error('adds-one queues an execution');
-    server.waitForHostedWaiters(1, 60_000);
-    const running = claimed.execution.id;
+    const pending = claimed.execution.id;
     server.flushBifrost();
 
     // Verify is a destination of the tenant shell; it opens on the newest page of every accepted execution.
@@ -1572,19 +1926,21 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.waitForURL(list);
     await expect.poll(() => rows.count()).toBe(50);
     expect(await where.textContent()).toContain('select facet values to filter');
-    for (const title of ['Executions', 'By Verifier']) expect(await page.getByRole('region', { name: title }).locator('svg.plot').count()).toBe(1);
-    // The Verifier is named from its Card; the running execution is counted under its recorded status.
-    expect(await rail.getByRole('button', { name: /answer-check@1\.0\.0/ }).count()).toBe(1);
-    expect(await rail.getByRole('button', { name: /running/ }).textContent()).toContain('1');
+    // The charts stream in after the list.
+    for (const title of ['Executions', 'By Verifier']) await expect.poll(() => page.getByRole('region', { name: title }).locator('svg.plot').count()).toBe(1);
+    // The Verifier is named from its Card; the pending execution is counted under its recorded status.
+    await expect.poll(() => rail.getByRole('button', { name: /turn-check@1\.0\.0/ }).count()).toBe(1);
+    const unfinished = rail.getByRole('button', { name: /^(queued|pending) 1$/ });
+    await expect.poll(() => unfinished.count()).toBe(1);
     await captureExecution(page, 'verify-dashboard');
 
-    // The unfinished execution is found by its recorded status, and its own page agrees.
-    await rail.getByRole('button', { name: /running/ }).click();
+    // The unfinished execution is found by its recorded status, and its own page shows it unfinished.
+    await unfinished.click();
     await expect.poll(() => rows.count()).toBe(1);
-    expect(await rows.first().textContent()).toContain('none');
+    await expect.poll(() => rows.first().textContent()).toContain('none');
     await rows.first().click();
-    await page.waitForURL(`${list}/executions/${running}`);
-    await expect.poll(() => page.locator('[data-execution-status]').getAttribute('data-execution-status')).toBe('running');
+    await page.waitForURL(`${list}/executions/${pending}`);
+    expect(['queued', 'pending']).toContain(await page.locator('[data-execution-status]').getAttribute('data-execution-status'));
     await page.goBack();
     await expect.poll(() => rows.count()).toBe(1);
     await page.getByRole('link', { name: 'Clear' }).click();
@@ -1592,11 +1948,11 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await expect.poll(() => rows.count()).toBe(50);
 
     // Show more keeps the population: the list grows to hold the rest, and the address holds how many it shows.
-    expect(await page.getByText('Showing 50 of 57 · newest first').count()).toBe(1);
+    await expect.poll(() => page.getByText('Showing 50 of 57 · newest first').count()).toBe(1);
     await page.getByRole('button', { name: 'Show 7 more' }).click();
     await expect.poll(query).toMatchObject({ shown: '100' });
     await expect.poll(() => rows.count()).toBe(57);
-    expect(await page.getByRole('button', { name: /Show \d+ more/ }).count()).toBe(0);
+    await expect.poll(() => page.getByRole('button', { name: /Show \d+ more/ }).count()).toBe(0);
 
     // Open a row and come back: the same rows of the same list, at the same scroll position.
     await page.setViewportSize({ width: 1280, height: 420 });
@@ -1609,7 +1965,8 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.goBack();
     await page.waitForURL(before.url);
     await expect.poll(() => rows.count()).toBe(57);
-    expect(await rows.first().textContent()).toBe(before.first);
+    // Card names stream in after the rows.
+    await expect.poll(() => rows.first().textContent()).toBe(before.first);
     await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before.scroll);
     await page.setViewportSize({ width: 1280, height: 720 });
 
@@ -1619,8 +1976,8 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     expect(query()).not.toHaveProperty('shown');
     await rail.getByRole('button', { name: /completed/ }).click();
     await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed' AND status = 'completed'");
-    expect(await rows.count()).toBe(1);
-    expect(await rows.first().textContent()).toContain('answer-check');
+    await expect.poll(() => rows.count()).toBe(1);
+    await expect.poll(() => rows.first().textContent()).toContain('answer-check');
     // The failed execution opens as its exact page; Back restores both filters.
     await rows.first().click();
     await page.waitForURL(`${list}/executions/${refused}`);
@@ -1656,7 +2013,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.getByRole('group', { name: 'Group by' }).getByRole('button', { name: 'session' }).click();
     await expect.poll(query).toMatchObject({ group: 'group_id' });
     await expect.poll(() => page.locator('[aria-label="executions rows"] tr.group').count()).toBeGreaterThan(0);
-    expect(await rows.count()).toBe(50);
+    await expect.poll(() => rows.count()).toBe(50);
 
     // Either chart brushes the range every panel reads; Reset zoom returns to the preset.
     for (const title of ['Executions', 'By Verifier']) {
@@ -1708,7 +2065,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await page.unroute(filtered);
     await expect.poll(() => page.locator('[aria-label="executions rows"] tr.group').first().textContent()).toMatch(/executions? · /);
     expect(query()).toEqual({ group: 'service_name' });
-    expect(await rows.count()).toBe(50);
+    await expect.poll(() => rows.count()).toBe(50);
     expect(await where.textContent()).toContain('select facet values to filter');
 
     // The narrow layout keeps every control and the table reachable.
@@ -1718,15 +2075,136 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     await captureExecution(page, 'verify-dashboard');
     await page.setViewportSize({ width: 1280, height: 720 });
 
+    // Support is read once per population: showing more, sorting and grouping read only the list, and the facets and charts stay as they were.
+    await page.setViewportSize(LIFECYCLE_VIEWPORT);
+    await page.goto(list);
+    await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
+    const reads: string[] = [];
+    page.on('request', (request) => new URL(request.url()).pathname.endsWith('/support') && reads.push(new URL(request.url()).pathname));
+    const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
+    const supported = { queries: gate.supporting(), rail: await rail.textContent(), charts: await page.locator('[data-panel="charts"] svg.plot').count() };
+    await page.getByRole('button', { name: 'Show 7 more' }).click();
+    await expect.poll(() => rows.count()).toBe(57);
+    await page.locator('[aria-label="executions rows"] th button.sort').first().click();
+    await expect.poll(query).toHaveProperty('sort');
+    await page.getByRole('group', { name: 'Group by' }).getByRole('button', { name: 'session' }).click();
+    await expect.poll(query).toMatchObject({ group: 'group_id' });
+    await expect.poll(() => rows.count()).toBeGreaterThan(0);
+    expect([reads, gate.supporting(), await rail.textContent(), await page.locator('[data-panel="charts"] svg.plot').count()]).toEqual([[], supported.queries, supported.rail, supported.charts]);
+
+    // A filter is another population: the list is shown at once and its support is read once, after the list.
+    await page.goto(list);
+    await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
+    reads.length = 0;
+    gate.held.length = 0;
+    gate.hold(true);
+    await rail.getByRole('button', { name: /failed/ }).click();
+    await expect.poll(() => gate.held.length).toBeGreaterThan(0);
+    await expect.poll(() => rows.count()).toBe(1);
+    // Verify support is one discovery query per population.
+    const population = gate.held.length;
+    expect([population, reads.length]).toEqual([1, 1]);
+    // Meanwhile the old facets and charts stay, each marked as updating, and the list stays usable.
+    const updating = (panel: string) => page.locator(`[data-panel="${panel}"] [aria-busy="true"]`, { has: page.getByRole('status', { name: 'Updating' }) });
+    await expect.poll(() => Promise.all([updating('facets').count(), updating('charts').count()])).toEqual([1, 1]);
+    expect(await page.locator('.listbar .total').getAttribute('aria-busy')).toBe('true');
+    // The list never pages or counts against the old total.
+    expect([await page.getByRole('button', { name: /Show \d+ more/ }).count(), await page.locator('[data-panel="list"]').textContent()]).toEqual([0, expect.not.stringMatching(/Showing 1 of \d/)]);
+    await expect.poll(() => rows.first().isVisible()).toBe(true);
+    await captureLifecycle(page, 'verify-updating');
+    // A newer filter supersedes it: its upstream queries are closed unread.
+    await rail.getByRole('button', { name: /completed/ }).click();
+    await expect.poll(() => gate.held.length).toBe(2 * population);
+    expect(await ended(gate.held.slice(0, population))).toEqual(Array(population).fill('abandoned'));
+    const narrowed = page.url();
+    // Leaving while it is read closes its upstream queries too.
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    await page.waitForURL(/\/observe/);
+    expect(await ended(gate.held.slice(population, 2 * population))).toEqual(Array(population).fill('abandoned'));
+    // Back to that filter: nothing settled for it, so its list is shown with its support explicitly loading, until it settles.
+    await page.goBack();
+    await page.waitForURL(narrowed);
+    await expect.poll(() => rows.count()).toBe(1);
+    await expect.poll(() => page.locator('[data-state="loading"]', { hasText: 'Counting the facets' }).count()).toBe(1);
+    await captureLifecycle(page, 'verify-loading');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    await expect.poll(async () => (await where.textContent())?.trim()).toBe("verdict = 'failed' AND status = 'completed'");
+    await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count()).toBe(1);
+    await expect.poll(() => page.locator('[aria-busy="true"]').count()).toBe(0);
+    await captureLifecycle(page, 'verify-settled');
+
+    // A failed support read says so beside the list it did not remove, and shows no counts at all rather than zeros.
+    gate.held.length = 0;
+    gate.hold(true);
+    await page.getByRole('link', { name: 'Clear' }).click();
+    await page.waitForURL(list);
+    await expect.poll(() => gate.held.length).toBe(population);
+    for (const answer of gate.held) answer.fail();
+    gate.hold(false);
+    await expect.poll(() => page.locator('[data-state="error"]').count()).toBeGreaterThan(0);
+    expect([await rows.count(), await rail.getByRole('button').count()]).toEqual([50, 0]);
+    await captureLifecycle(page, 'verify-support-error');
+
+    // Support still waiting for the server's answer is stopped too, the Card-name list included: superseded, then left, each request is closed before any head.
+    const kinds = (answers: readonly HeldAnswer[]) => answers.map((answer) => answer.kind).sort();
+    await page.goto(list);
+    await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
+    gate.held.length = 0;
+    gate.hold('head');
+    await rail.getByRole('button', { name: /failed/ }).click();
+    await expect.poll(() => kinds(gate.held)).toEqual(['cards', 'sql']);
+    await expect.poll(() => rows.count()).toBe(1);
+    await rail.getByRole('button', { name: /completed/ }).click();
+    await expect.poll(() => gate.held.length).toBe(4);
+    expect(kinds(gate.held.slice(2))).toEqual(['cards', 'sql']);
+    await expect.poll(() => Promise.all(gate.held.slice(0, 2).map(outcome))).toEqual(['abandoned', 'abandoned']);
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    await page.waitForURL(/\/observe/);
+    await expect.poll(() => Promise.all(gate.held.slice(2, 4).map(outcome))).toEqual(['abandoned', 'abandoned']);
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+
+    // Live waits for its support before its next refresh, and stops when paused or left.
+    await liveWaitsForSupport(browser, page, gate, `${list}?live=1`, 'verify');
+
+    // Back from an execution restores the shown rows and scroll position, at the page's height, while support is read again.
+    await page.goto(list);
+    await expect.poll(() => rail.getByRole('button', { name: /failed/ }).count(), { timeout: 30_000 }).toBe(1);
+    await page.getByRole('button', { name: 'Show 7 more' }).click();
+    await expect.poll(() => rows.count()).toBe(57);
+    await page.setViewportSize({ width: LIFECYCLE_VIEWPORT.width, height: 600 });
+    await rows.last().scrollIntoViewIfNeeded();
+    const left = { url: page.url(), scroll: await page.evaluate(() => window.scrollY), height: await page.evaluate(() => document.documentElement.scrollHeight) };
+    expect(left.scroll).toBeGreaterThan(0);
+    await rows.last().click();
+    await page.waitForURL(/\/verify\/executions\//);
+    await expect.poll(() => page.locator('[data-execution-status]').getAttribute('data-execution-status')).toBe('completed');
+    gate.held.length = 0;
+    gate.hold(true);
+    await page.goBack();
+    await page.waitForURL(left.url);
+    await expect.poll(() => gate.held.length).toBe(population);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(left.scroll);
+    expect([await rows.count(), await page.evaluate(() => document.documentElement.scrollHeight) >= left.height, await rail.getByRole('button', { name: /failed/ }).count()]).toEqual([57, true, 1]);
+    await captureLifecycle(page, 'verify-back');
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
+    await page.setViewportSize({ width: 1280, height: 720 });
+
     // Results in Verify on the exact Verifier Card page opens the list for that Verifier version only.
     await page.goto(`${bff.url}/t/${tenant}/cards/detail?kind=Verifier&name=answer-check&version=1.0.0`);
     await page.getByRole('link', { name: 'Results in Verify' }).click();
+    await page.waitForURL((url) => url.pathname === `/t/${tenant}/verify` && url.searchParams.has('where'));
     await expect.poll(async () => (await where.textContent())?.trim()).toBe(`verifier_card_uid = '${assistant.answerCheck.uid}'`);
     await expect.poll(() => rows.count()).toBe(1);
-    expect(await rows.first().textContent()).toContain('answer-check');
+    await expect.poll(() => rows.first().textContent()).toContain('answer-check');
   } finally {
+    gate.hold(false);
+    for (const answer of gate.held) answer.release();
     await browser.close();
     bff.stop();
+    gate.stop();
     memory?.release();
     await counter.shutdown();
   }
@@ -1897,6 +2375,8 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
 
 /** A fresh deployment whose GitHub App is the backend test owner's loopback GitHub. */
 const connected = serverTest({ githubApp: true, perTest: true });
+/** The same deployment, which also runs Verifiers. */
+const reviewing = serverTest({ githubApp: true, perTest: true, verificationRuntime: true });
 
 /** Draw a page in both themes at desktop and phone width and, when a capture directory is set, keep a full-page screenshot of each. */
 async function captureRepositories(page: Page, name: string) {
@@ -2062,11 +2542,11 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
     }
     expect(await serverHtml(page, `${base}/repositories/nowhere?version=1.0.0`)).toMatch(/WYRD_[A-Z]+_404_/);
 
-    // A viewer reads the Cards but not the connection: the refusal is shown as such, with no control and no guessed access.
+    // A viewer reads the Cards but not the connection: the refusal is shown as such, with the access request as its only control and no guessed access.
     const viewer = await signIn(browser, bff.url, tenant, server.bootstrapService(['viewer'], 'repositories_ui_viewer'));
     await viewer.goto(`${base}/settings/integrations/github`);
     await expect.poll(() => viewer.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
-    expect(await viewer.locator('main').getByRole('button').count()).toBe(0);
+    expect(await viewer.locator('main').getByRole('button').allTextContents()).toEqual(['Copy access request']);
     expect(await viewer.locator('main').textContent()).not.toContain('acme/');
     await viewer.goto(`${base}/repositories`);
     await expect.poll(() => viewer.locator('main').textContent()).toContain('GitHub connection unavailable');
@@ -2151,6 +2631,931 @@ connected('a tenant connects GitHub from Settings, reads its Repository Cards ap
       { repository: 'web', version: expect.any(String), access: 'Granted', verification: 'Not configured' },
       { repository: 'acme/docs', version: '', access: 'Granted', verification: 'Not declared' }
     ]);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/** Connect installation 101 from Settings as the signed-in administrator on `page`. */
+async function connectGithub(page: Page, base: string) {
+  await page.goto(`${base}/settings/integrations/github`);
+  await page.getByRole('button', { name: 'Connect GitHub' }).click();
+  await page.waitForURL(/\/v1\/integrations\/github\/callback/);
+}
+
+/** Choose `role` at the `kind`/`name` Card family in the grant fields inside `form`. */
+async function chooseFamilyGrant(form: ReturnType<Page['locator']>, role: string, kind: string, name: string) {
+  await form.getByLabel('Role').selectOption(role);
+  await form.getByLabel('Scope', { exact: true }).selectOption('card_family');
+  await form.getByLabel('Card kind').selectOption(kind);
+  await form.getByLabel('Card name').fill(name);
+}
+
+reviewing('Alice is given payments in Settings and sees only payments in her browser, CLI and SDK, then gains and loses ledger without signing in again', async ({ server }) => {
+  const github = server.githubApp;
+  /** The head commits of the payments and ledger pull requests. */
+  const HEAD = 'a1'.repeat(20);
+  const LEDGER_HEAD = 'a2'.repeat(20);
+  github.addInstallation(101, [
+    { id: 1, fullName: 'acme/payments' },
+    { id: 2, fullName: 'acme/ledger' }
+  ]);
+  github.addUser('octo', [101]);
+  github.signIn('octo');
+  github.installTarget(101);
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'access_ui_admin');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    await connectGithub(page, base);
+    await cards.declareFromPath(fixture('cards/verify_in_real_time/answer-check.yaml'));
+    // Each Repository is gated on CI results published after its review starts, so its review retains evidence and produces a result.
+    await cards.declareFromPath(fixture('cards/deferred_evidence/ci-gate.yaml'));
+    const paymentsCard = await declarePolicy(cards, github.host, 'acme/payments', 'gated');
+    const ledger = await declarePolicy(cards, github.host, 'acme/ledger', 'gated');
+    github.setPullRequest(1, 7, 'b1'.repeat(20), HEAD);
+    github.setPullRequest(2, 9, 'b2'.repeat(20), LEDGER_HEAD);
+    expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'opened')).toBe(202);
+    expect(github.deliverPullRequest(server.baseUrl, 101, 2, 9, 'opened')).toBe(202);
+
+    // Settings leads to Access. The administrator invites a user with viewer at the payments family: no IdP, no tenant-wide default.
+    await page.goto(`${base}/settings`);
+    await page.getByRole('link', { name: 'Access', exact: true }).click();
+    await page.waitForURL(`${base}/settings/access`);
+    const invite = page.getByRole('form', { name: 'Invite users' });
+    await invite.getByLabel('Email addresses').fill('alice@example.test\ncarol@example.test');
+    await chooseFamilyGrant(invite, 'viewer', 'Repository', 'payments');
+    await invite.getByRole('button', { name: 'Create invitations' }).click();
+    const links = page.locator('[data-secret]');
+    await expect.poll(() => links.count()).toBe(2);
+    await expect.poll(() => page.getByText('Wyrd does not email invitations until an operator configures a mail relay.').count()).toBe(1);
+    const aliceLink = (await links.first().textContent()) ?? '';
+    expect(aliceLink.startsWith(`${base}/signup#invitation=`)).toBe(true);
+    const pending = page.getByRole('region', { name: 'Pending invitations' });
+    await expect.poll(() => pending.getByRole('row', { name: /carol@example\.test/ }).textContent()).toContain('not emailed');
+
+    // Alice opens her copied link and sets her own password; the server created her account and exactly the invited binding.
+    const password = strongPassword();
+    const alice = await (await browser.newContext()).newPage();
+    await alice.goto(aliceLink);
+    await expect.poll(() => alice.getByLabel('Invitation code').inputValue()).toHaveLength(43);
+    await alice.getByLabel('Username').fill('alice');
+    await alice.getByLabel('Password').fill(password);
+    await alice.getByRole('button', { name: 'Create account' }).click();
+    await alice.waitForURL(base);
+    const account = (await principals.list({ kind: 'user' })).principals.find((principal) => principal.name === 'alice' || principal.email === 'alice');
+    if (!account) throw new Error('the server lists no alice');
+    const payments = { card: { family: { kind: 'Repository', name: 'payments' } } };
+    expect((await principals.bindings({ principal_id: account.principal_id })).bindings).toMatchObject([
+      { subject: { principal: { id: account.principal_id, kind: 'user' } }, role: 'viewer', scope: payments, source: 'direct' }
+    ]);
+
+    // Access shows the same account, role, scope and source the server holds.
+    await page.goto(`${base}/settings/access`);
+    await page.getByRole('link', { name: 'Access for alice' }).click();
+    const grants = page.getByRole('region', { name: 'Access for alice' }).locator('tbody tr');
+    await expect.poll(() => grants.count()).toBe(1);
+    const row = (await grants.first().textContent()) ?? '';
+    for (const text of ['viewer', 'Repository/payments', 'every version, including future ones', 'Direct', 'cards:read', 'executions:read']) expect(row).toContain(text);
+
+    // The tenant's own administrative account is not offered in Access, and a direct request to remove its admin binding is refused.
+    server.tenantAdminKey();
+    const admins = (await principals.bindings({ role: 'admin' })).bindings;
+    const listed = new Set((await principals.list({})).principals.map((principal) => principal.principal_id));
+    const [held] = admins.filter((binding) => 'principal' in binding.subject && !listed.has(binding.subject.principal.id));
+    const refused = await page.request.post(`${base}/settings/access?/unbind`, { form: { bindingId: held.id }, headers: { origin: bff.url } });
+    expect(await refused.json()).toMatchObject({ type: 'failure', status: 400 });
+    expect((await principals.bindings({ role: 'admin' })).bindings.map((binding) => binding.id)).toContain(held.id);
+
+    // Alice signs in with her username and password. Her Repositories index holds payments and nothing of ledger.
+    const her = await (await browser.newContext()).newPage();
+    await her.goto(`${base}/login`);
+    await her.getByLabel('Username').fill('alice');
+    await her.getByLabel('Password').fill(password);
+    await her.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await her.waitForURL(base);
+    await her.goto(`${base}/repositories`);
+    const index = her.getByRole('region', { name: 'Repositories', exact: true });
+    await expect.poll(() => index.locator('tbody tr').count()).toBe(1);
+    expect(await index.textContent()).toContain('payments');
+    expect(await her.locator('main').textContent()).not.toContain('ledger');
+
+    // The ledger Repository she was not granted reads as no such Card, and GitHub setup and Access administration are refused.
+    await her.goto(`${base}/repositories/ledger?version=${ledger.version}`);
+    expect(await her.locator('main').textContent()).toContain('WYRD_REGISTRY_404_CARD_NOT_FOUND');
+    await her.goto(`${base}/settings/integrations/github`);
+    expect(await her.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    await her.goto(`${base}/settings/access`);
+    expect(await her.locator('main').textContent()).toContain("You can't administer access for this tenant");
+    expect(await her.getByRole('form').count()).toBe(0);
+
+    // She starts a CLI login in a terminal and approves its code in the browser she is signed in to: no provider is involved.
+    const config = mkdtempSync(join(tmpdir(), 'wyrd-ui-alice-'));
+    const cliEnv = { ...process.env, WYRD_CONFIG_HOME: config, WYRD_API_KEY: '', WYRD_TENANT: tenant, WYRD_SERVER_URL: server.baseUrl };
+    const login = spawn(join(REPO, 'target/debug/wyrd'), ['auth', 'login', '--server', server.baseUrl, '--tenant', tenant, '--no-browser'], { env: cliEnv });
+    let terminal = '';
+    login.stderr.on('data', (chunk: Buffer) => (terminal += chunk.toString()));
+    const finished = new Promise<number | null>((done) => login.on('close', done));
+    await vi.waitFor(() => expect(terminal).toMatch(/\/auth\/device\?\S*user_code=/), { timeout: 30_000 });
+    const verification = new URL(/https?:\/\/\S+\/auth\/device\?\S+/.exec(terminal)![0]);
+    await her.goto(`${bff.url}${verification.pathname}${verification.search}`);
+    await her.getByRole('button', { name: 'Approve and sign in' }).click();
+    await expect.poll(() => her.getByRole('heading').textContent()).toBe('Login approved');
+    expect(await finished, terminal).toBe(0);
+
+    // The terminal's login and the SDK that reads it carry the same grant: payments only.
+    const terminalList = execFileSync(join(REPO, 'target/debug/wyrd'), ['list', '--kind', 'Repository'], { env: cliEnv }).toString();
+    expect(terminalList).toContain('payments');
+    expect(terminalList).not.toContain('ledger');
+    vi.stubEnv('WYRD_CONFIG_HOME', config);
+    vi.stubEnv('WYRD_API_KEY', undefined);
+    vi.stubEnv('WYRD_TENANT', tenant);
+    const hers = await Cards.connect({ client: WyrdClient.connect() });
+    expect((await hers.list({ kind: 'Repository' })).items.map((card) => card.name)).toEqual(['payments']);
+    await expect(hers.get(ledger)).rejects.toMatchObject({ code: 'WYRD_REGISTRY_404_CARD_NOT_FOUND' });
+
+    // Each pull request left one retained review: one execution, the only member of its review set. The administrator reads both.
+    const REVIEWS = "SELECT execution_id, inputs FROM bifrost.verification.execution_inputs WHERE origin = 'pull_request' ORDER BY execution_id";
+    const MEMBERS = 'SELECT count(*) AS members FROM bifrost.verification.execution_inputs';
+    const Review = z.object({ execution_id: z.string(), inputs: z.object({ number: z.number(), repository_id: z.string(), generation: z.string(), members: z.array(z.string()), head: z.object({ ref: z.string(), sha: z.string() }) }) });
+    const Members = z.object({ members: z.coerce.number() });
+    const everything = await Bifrost.connect({ client: admin });
+    let reviews: z.infer<typeof Review>[] = [];
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          reviews = await everything.sql(REVIEWS, [], Review);
+          return reviews.map((review) => review.inputs.number).sort();
+        },
+        { timeout: 30_000, interval: 500 }
+      )
+      .toEqual([7, 9]);
+    const review = reviews.find((found) => found.inputs.number === 7)!;
+    const hidden = reviews.find((found) => found.inputs.number === 9)!;
+    expect(review.inputs).toMatchObject({ repository_id: '1', members: [review.execution_id], head: { sha: HEAD } });
+    expect(await everything.sql(MEMBERS, [], Members)).toEqual([{ members: 2 }]);
+    /** What a reader of payments alone is answered for one member execution: its review set, or no such execution. */
+    const member = { execution_id: review.execution_id, status: 'pending' as string, pull_request: { number: 7, generation: review.inputs.generation, members: [review.execution_id] } };
+    const absent = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
+
+    // CI publishes each pull request's results; both reviews resume, pass and retain that evidence, their result and its requirement outcomes.
+    const evidence = await verify.Evidence.connect({ client: admin });
+    const published = { payments: await evidence.publish('ci', { status: 'green', for: 'acme/payments' }, { repository: 'acme/payments', commit: HEAD }), ledger: await evidence.publish('ci', { status: 'green', for: 'acme/ledger' }, { repository: 'acme/ledger', commit: LEDGER_HEAD }) };
+    const RESULTS = 'SELECT execution_id, verdict FROM bifrost.verification.results';
+    const EVIDENCE = `SELECT evidence_id, value -> 'value' ->> 'for' AS repository FROM bifrost.verification.evidence`;
+    const OUTCOMES = 'SELECT execution_id, output FROM bifrost.verification.execution_outputs';
+    const Result = z.object({ execution_id: z.string(), verdict: z.string() });
+    const Evidence = z.object({ evidence_id: z.string(), repository: z.string() });
+    const Outcome = z.object({ execution_id: z.string(), output: z.object({ requirements: z.array(z.object({ id: z.string(), outcome: z.string(), actual: z.unknown() })) }) });
+    const produced = ['results', 'evidence', 'execution_outputs'];
+    const counted = (reader: Bifrost) => Promise.all(produced.map(async (table) => (await reader.sql(`SELECT count(*) AS members FROM bifrost.verification.${table}`, [], Members))[0].members));
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          return counted(everything);
+        },
+        { timeout: 30_000, interval: 500 }
+      )
+      .toEqual([2, 2, 2]);
+    expect((await everything.sql(EVIDENCE, [], Evidence)).map((row) => row.repository).sort()).toEqual(['acme/ledger', 'acme/payments']);
+    member.status = 'completed';
+
+    // Her SDK reads the payments review set and its evidence, counts one member, and finds nothing on a later page: ledger adds no row, count or page.
+    const herData = await Bifrost.connect({ client: WyrdClient.connect() });
+    expect(await herData.sql(REVIEWS, [], Review)).toEqual([review]);
+    expect(await herData.sql(MEMBERS, [], Members)).toEqual([{ members: 1 }]);
+    expect(await herData.sql(`${REVIEWS} LIMIT 10 OFFSET 1`, [], Review)).toEqual([]);
+    expect(await herData.sql("SELECT inputs -> 'head' ->> 'sha' AS head FROM bifrost.verification.execution_inputs", [], z.object({ head: z.string() }))).toEqual([{ head: HEAD }]);
+    // The produced review is hers to read too: the payments result, the evidence CI published for it and its requirement outcome. Ledger's are in no row, count or page, nor found by their ids.
+    expect(await herData.sql(RESULTS, [], Result)).toEqual([{ execution_id: review.execution_id, verdict: 'passed' }]);
+    expect(await herData.sql(EVIDENCE, [], Evidence)).toEqual([{ evidence_id: published.payments.evidence_id, repository: 'acme/payments' }]);
+    expect(await herData.sql(OUTCOMES, [], Outcome)).toEqual([{ execution_id: review.execution_id, output: { requirements: [{ id: 'green', outcome: 'passed', actual: 'green' }] } }]);
+    expect(await counted(herData)).toEqual([1, 1, 1]);
+    for (const hiddenRead of [`${RESULTS} LIMIT 10 OFFSET 1`, `${EVIDENCE} LIMIT 10 OFFSET 1`, `${RESULTS} WHERE execution_id = '${hidden.execution_id}'`, `${OUTCOMES} WHERE execution_id = '${hidden.execution_id}'`, `${EVIDENCE} WHERE evidence_id = '${published.ledger.evidence_id}'`]) {
+      expect(await herData.sql(hiddenRead, [], z.unknown()), hiddenRead).toEqual([]);
+    }
+
+    // Her terminal reads the same set, opens its member, and is told ledger's execution does not exist.
+    const terminalRun = (args: string[]) => execFileSync(join(REPO, 'target/debug/wyrd'), args, { env: cliEnv, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+    expect(terminalRun(['query', '--sql', REVIEWS]).trim().split('\n').map((line) => Review.parse(JSON.parse(line)))).toEqual([review]);
+    expect(JSON.parse(terminalRun(['query', '--sql', MEMBERS]))).toEqual({ members: 1 });
+    expect(terminalRun(['query', '--sql', EVIDENCE]).trim().split('\n').map((line) => JSON.parse(line))).toEqual([{ evidence_id: published.payments.evidence_id, repository: 'acme/payments' }]);
+    expect(JSON.parse(terminalRun(['execution', 'status', '--execution-id', review.execution_id]))).toMatchObject(member);
+    expect(() => terminalRun(['execution', 'status', '--execution-id', hidden.execution_id])).toThrow(absent);
+
+    // The Python SDK reading her saved login is answered the same member and count.
+    const python = execFileSync(
+      join(REPO, 'sdks/wyrd-sdk-python/.venv/bin/python'),
+      ['-c', 'import json, sys\nfrom wyrd.bifrost import Bifrost\nreader = Bifrost.connect()\nprint(json.dumps([reader.sql(query).to_arrow().to_pylist() for query in sys.argv[1:]]))', "SELECT execution_id FROM bifrost.verification.execution_inputs WHERE origin = 'pull_request'", MEMBERS, RESULTS],
+      { env: cliEnv }
+    ).toString();
+    expect(JSON.parse(python)).toEqual([[{ execution_id: review.execution_id }], [{ members: 1 }], [{ execution_id: review.execution_id, verdict: 'passed' }]]);
+
+    // An MCP host signed in as her reads the same set and member, and is refused ledger's execution.
+    const mcp = new Client({ name: 'wyrd-ui-journey', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { fetch: WyrdClient.connect().httpAuth }));
+    const tool = async (name: string, args: Record<string, unknown>) => (await mcp.callTool({ name, arguments: args })).structuredContent;
+    expect(await tool('bifrost.query', { sql: REVIEWS })).toMatchObject({ rows: [[review.execution_id, review.inputs]], terminal: { row_count: 1 } });
+    expect(await tool('bifrost.query', { sql: MEMBERS })).toMatchObject({ rows: [[1]] });
+    expect(await tool('bifrost.query', { sql: RESULTS })).toMatchObject({ rows: [[review.execution_id, 'passed']], terminal: { row_count: 1 } });
+    expect(await tool('verification.get_execution', { execution_id: review.execution_id })).toMatchObject(member);
+    await expect(tool('verification.get_execution', { execution_id: hidden.execution_id })).rejects.toThrow(absent);
+    await mcp.close();
+
+    // In her browser the payments Repository lists that one execution, and its row opens the member: completed, owned by payments.
+    await her.goto(`${base}/repositories/payments?version=${paymentsCard.version}`);
+    const activity = her.getByRole('region', { name: 'Verification activity', exact: true }).locator('tbody tr');
+    await expect.poll(() => activity.count(), { timeout: 30_000 }).toBe(1);
+    await activity.first().click();
+    await her.waitForURL(`${base}/verify/executions/${review.execution_id}`);
+    await expect.poll(() => her.locator('[data-execution-status]').getAttribute('data-execution-status')).toBe('completed');
+    // The Verifier that review ran is a Card she was not granted: its definition is refused on the member's page, by its own link and to her SDK, while the administrator reads it.
+    const verifier = { kind: 'Verifier', name: 'ci-gate', version: '1.0.0' } as const;
+    await cards.get(verifier);
+    await expect.poll(() => her.locator('main').textContent()).toContain('Verifier definition: No card matches the supplied identity');
+    await her.goto(`${base}/cards/detail?kind=Verifier&name=ci-gate&version=1.0.0`);
+    await expect.poll(() => her.locator('main').textContent()).toContain('WYRD_REGISTRY_404_CARD_NOT_FOUND');
+    await expect(hers.get(verifier)).rejects.toMatchObject({ code: 'WYRD_REGISTRY_404_CARD_NOT_FOUND' });
+    // Verify lists the payments execution alone, and ledger's execution opened by its link reads exactly as one that never existed.
+    await her.goto(`${base}/verify`);
+    const inVerify = her.getByRole('region', { name: 'executions rows' }).locator('tbody tr');
+    await expect.poll(() => inVerify.count(), { timeout: 30_000 }).toBe(1);
+    expect(await inVerify.first().textContent()).toContain('payments');
+    expect(await her.locator('main').textContent()).not.toContain('ledger');
+    const opened = async (id: string) => {
+      await her.goto(`${base}/verify/executions/${id}`);
+      await expect.poll(() => her.locator('main').textContent()).toContain(absent);
+      return ((await her.locator('main').textContent()) ?? '').replaceAll(id, '');
+    };
+    expect(await opened(hidden.execution_id)).toBe(await opened(`${hidden.execution_id.slice(0, -4)}0000`));
+
+    // Alice follows a link to ledger. The page offers a request to copy: her account, the tenant, the action and the link she opened. Copying sends nothing.
+    await her.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const copied = async (url: string) => {
+      await her.goto(url);
+      const sent: string[] = [];
+      // The page's own static script and style files may still be loading; anything else would be a message leaving the browser.
+      const record = (request: { url(): string }) => request.url().includes('/_app/immutable/') || sent.push(request.url());
+      her.on('request', record);
+      await her.getByRole('button', { name: 'Copy access request' }).click();
+      await expect.poll(() => her.getByRole('button', { name: 'Copied' }).count()).toBe(1);
+      her.off('request', record);
+      expect(sent).toEqual([]);
+      return her.evaluate(() => navigator.clipboard.readText());
+    };
+    const request = (target: string) =>
+      ['Wyrd access request', 'Account: alice', `Tenant: ${tenant}`, 'Requested action: Read this Repository', `Target: ${target}`, 'Please grant this in Settings → Access, or tell me if the target is wrong.'].join('\n');
+    const ledgerUrl = `${base}/repositories/ledger?version=${ledger.version}`;
+    expect(await copied(ledgerUrl)).toBe(request(ledgerUrl));
+    // A Repository that does not exist gets the same problem code and the same request, differing only by the link she typed.
+    const unknownUrl = `${base}/repositories/nosuch?version=${ledger.version}`;
+    expect(await copied(unknownUrl)).toBe(request(unknownUrl));
+    expect(await her.locator('main').textContent()).toContain('WYRD_REGISTRY_404_CARD_NOT_FOUND');
+
+    // The administrator grants ledger over HTTP. Alice's same browser session, CLI login and SDK client gain it without signing in again.
+    await principals.bind({ subject: { principal: { id: account.principal_id, kind: 'user' } }, role: 'viewer', scope: { card: { family: { kind: 'Repository', name: 'ledger' } } } });
+    const ledgerInBrowser = async () => {
+      await her.goto(ledgerUrl);
+      return !((await her.locator('main').textContent()) ?? '').includes('WYRD_REGISTRY_404_CARD_NOT_FOUND');
+    };
+    const ledgerInSdk = () => hers.get(ledger).then(() => true, () => false);
+    const ledgerInCli = () => execFileSync(join(REPO, 'target/debug/wyrd'), ['list', '--kind', 'Repository'], { env: cliEnv }).toString().includes('ledger');
+    await expect.poll(ledgerInBrowser, { timeout: 30_000 }).toBe(true);
+    await expect.poll(ledgerInSdk, { timeout: 30_000 }).toBe(true);
+    await expect.poll(ledgerInCli, { timeout: 30_000 }).toBe(true);
+
+    // The administrator removes that binding in Access. Alice loses ledger everywhere and keeps payments.
+    await page.goto(`${base}/settings/access`);
+    await page.getByRole('link', { name: 'Access for alice' }).click();
+    await page.getByRole('button', { name: 'Remove viewer at Repository/ledger · every version, including future ones from alice' }).click();
+    await expect.poll(() => grants.count()).toBe(1);
+    await expect.poll(ledgerInBrowser, { timeout: 30_000 }).toBe(false);
+    await expect.poll(ledgerInSdk, { timeout: 30_000 }).toBe(false);
+    await expect.poll(ledgerInCli, { timeout: 30_000 }).toBe(false);
+    expect((await hers.list({ kind: 'Repository' })).items.map((card) => card.name)).toEqual(['payments']);
+
+    // Her browser holds no credential a script can read.
+    expect(await her.evaluate(() => `${document.cookie} ${JSON.stringify(localStorage)} ${JSON.stringify(sessionStorage)}`)).not.toMatch(/wyrd_session|eyJ|wyrd_[a-z]+_[A-Za-z0-9]{16}/);
+  } finally {
+    vi.unstubAllEnvs();
+    await browser.close();
+    bff.stop();
+  }
+});
+
+test('an administrator manages direct, group and custom-role grants in Access, and a refused grant saves nothing', async ({ server, ui }) => {
+  const tenantKey = 'ui-access';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-access-admin');
+  const admin = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  const prompt = (await cards.declareFromPath(fixture('cards/gateway_inference/ask-prompt.yaml'))).root;
+  const uid = (await cards.get(prompt)).metadata.uid as string;
+  const base = `${ui.base}/t/${tenantKey}`;
+  const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
+  const context = await ui.browser.newContext();
+  try {
+    /** Post one Access form action directly, as a request that skipped the page's own controls. */
+    const post = async (action: string, form: Record<string, string>) =>
+      ((await (await page.request.post(`${base}/settings/access?/${action}`, { form, headers: { origin: ui.base } })).json()) as { type: string; status: number });
+    await page.goto(`${base}/settings/access`);
+
+    // An invitation that names no scope is refused: nobody is enrolled with a tenant-wide default.
+    expect(await post('invite', { recipients: 'bob@example.test', role: 'viewer' })).toMatchObject({ type: 'failure', status: 400 });
+
+    // Bob is invited as viewer of the ask-prompt family and sets his own password.
+    const invite = page.getByRole('form', { name: 'Invite users' });
+    await invite.getByLabel('Email addresses').fill('bob@example.test');
+    await chooseFamilyGrant(invite, 'viewer', 'Prompt', 'ask-prompt');
+    await invite.getByRole('button', { name: 'Create invitations' }).click();
+    const link = page.locator('[data-secret]');
+    await expect.poll(() => link.count()).toBe(1);
+    const signup = await context.newPage();
+    await signup.goto((await link.textContent()) ?? '');
+    await signup.getByLabel('Username').fill('bob');
+    await signup.getByLabel('Password').fill(strongPassword());
+    await signup.getByRole('button', { name: 'Create account' }).click();
+    await signup.waitForURL(base);
+    const bob = (await principals.list({ kind: 'user', name: 'bob' })).principals[0].principal_id;
+    const saved = async () => (await principals.bindings({ principal_id: bob })).bindings.map((binding) => `${binding.role} ${JSON.stringify(binding.scope)}`);
+    const family = `viewer ${JSON.stringify({ card: { family: { kind: 'Prompt', name: 'ask-prompt' } } })}`;
+    const exact = `viewer ${JSON.stringify({ card: { version: { kind: 'Prompt', name: 'ask-prompt', uid } } })}`;
+    expect(await saved()).toEqual([family]);
+
+    // On Bob's Access page the administrator adds one exact version; the page tells it apart from the family grant.
+    await page.goto(`${base}/settings/access`);
+    await page.getByRole('link', { name: 'Access for bob' }).click();
+    const grant = page.getByRole('form', { name: 'Grant access to bob' });
+    const rows = page.getByRole('region', { name: 'Bindings of bob' }).locator('tbody tr');
+    const refuse = async (role: string, scopeType: string, fill: () => Promise<void>) => {
+      await grant.getByLabel('Role').selectOption(role);
+      await grant.getByLabel('Scope', { exact: true }).selectOption(scopeType);
+      await fill();
+      await grant.getByRole('button', { name: 'Save binding' }).click();
+      await expect.poll(() => page.getByRole('alert').textContent()).toContain('Nothing was changed');
+    };
+    await grant.getByLabel('Role').selectOption('viewer');
+    await grant.getByLabel('Scope', { exact: true }).selectOption('card_version');
+    await grant.getByLabel('Card kind').selectOption('Prompt');
+    await grant.getByLabel('Card name').fill('ask-prompt');
+    await grant.getByLabel('Card UID').fill(uid);
+    await grant.getByRole('button', { name: 'Save binding' }).click();
+    await expect.poll(() => rows.count()).toBe(2);
+    expect(await rows.allTextContents()).toEqual([expect.stringContaining('every version, including future ones'), expect.stringContaining(`exact version ${uid}`)]);
+    expect((await saved()).sort()).toEqual([family, exact].sort());
+
+    // A role that does not apply at the scope, a Card of no such identity, and a malformed name each save nothing.
+    await refuse('admin', 'card_family', async () => {
+      await grant.getByLabel('Card kind').selectOption('Prompt');
+      await grant.getByLabel('Card name').fill('ask-prompt');
+    });
+    await refuse('viewer', 'card_version', async () => {
+      await grant.getByLabel('Card kind').selectOption('Prompt');
+      await grant.getByLabel('Card name').fill('ask-prompt');
+      await grant.getByLabel('Card UID').fill(crypto.randomUUID());
+    });
+    await refuse('viewer', 'card_family', async () => {
+      await grant.getByLabel('Card kind').selectOption('Prompt');
+      await grant.getByLabel('Card name').fill('Not A Name!');
+    });
+    expect((await saved()).sort()).toEqual([family, exact].sort());
+
+    // Built-in roles offer no edit, and a direct request to change one is refused. A custom role is created from operations.
+    await page.getByRole('link', { name: 'Roles', exact: true }).click();
+    await expect.poll(() => page.locator('[data-role="viewer"]').textContent()).toContain('built-in · read-only');
+    expect(await page.getByRole('form', { name: 'Edit role viewer' }).count()).toBe(0);
+    expect(await post('putRole', { role: 'viewer', operation: 'cards:write' })).toMatchObject({ type: 'failure', status: 400 });
+    const create = page.getByRole('form', { name: 'Create a custom role' });
+    await create.getByLabel('Role name').fill('prompt_reader');
+    await create.getByRole('group', { name: 'cards' }).getByLabel('read').check();
+    await create.getByRole('button', { name: 'Create role' }).click();
+    await expect.poll(() => page.locator('[data-role="prompt_reader"]').count()).toBe(1);
+    expect((await principals.roles()).roles.find((role) => role.name === 'prompt_reader')).toMatchObject({ builtin: false, operations: [{ resource: 'cards', action: 'read' }] });
+
+    // A group holds Bob and the custom role at the family; Bob's page names the group as that grant's source.
+    await page.getByRole('link', { name: 'Groups', exact: true }).click();
+    const group = page.getByRole('form', { name: 'Create a group' });
+    await group.getByLabel('Group name').fill('reviewers');
+    await group.getByRole('button', { name: 'Create group' }).click();
+    const member = page.getByRole('form', { name: 'Add a member to reviewers' });
+    await member.getByLabel('Account').selectOption(bob);
+    await member.getByRole('button', { name: 'Add member' }).click();
+    await expect.poll(() => page.locator('[data-group="reviewers"] .members').textContent()).toContain('bob');
+    await page.getByText('Grant access to reviewers', { exact: true }).click();
+    await chooseFamilyGrant(page.getByRole('form', { name: 'Grant access to reviewers' }), 'prompt_reader', 'Prompt', 'ask-prompt');
+    await page.getByRole('form', { name: 'Grant access to reviewers' }).getByRole('button', { name: 'Save binding' }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Bindings of reviewers' }).locator('tbody tr').count()).toBe(1);
+    await page.getByRole('link', { name: 'Users', exact: true }).click();
+    await page.getByRole('link', { name: 'Access for bob' }).click();
+    await expect.poll(() => rows.count()).toBe(3);
+    expect((await rows.allTextContents()).filter((row) => row.includes('Group reviewers'))).toEqual([expect.stringContaining('prompt_reader')]);
+
+    // Removing Bob's direct family grant leaves the group's: the page still shows it, and the server still grants the family read.
+    await page.getByRole('button', { name: 'Remove viewer at Prompt/ask-prompt · every version, including future ones from bob' }).click();
+    await expect.poll(() => rows.count()).toBe(2);
+    expect(await page.locator('[data-combined]').textContent()).toContain('cards:read at Prompt/ask-prompt · every version, including future ones');
+    expect((await principals.access(bob)).grants.map((held) => `${held.role} ${held.source.kind}`).sort()).toEqual(['prompt_reader group', 'viewer direct']);
+  } finally {
+    await context.close();
+    await page.context().close();
+  }
+});
+
+test('an administrator suspends a User and a Service account in Access, and their sessions and keys stop working', async ({ server, ui }) => {
+  const tenantKey = 'ui-suspend';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-suspend-admin');
+  const principals = await Principals.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
+  const base = `${ui.base}/t/${tenantKey}`;
+  // A User signed in with her own password, and a Service account holding one key: both read Cards as viewers.
+  const person = await humanSignIn(ui.browser, ui.base, tenantKey, await invitation(ui.serverUrl, adminKey, 'viewer'));
+  const serviceKey = server.bootstrapServiceInTenant(tenant, ['viewer'], 'ui-suspend-runner');
+  const asService = () => Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: serviceKey }) }).then((cards) => cards.list({ kind: 'Prompt' }));
+  const bystander = await signIn(ui.browser, ui.base, tenantKey, server.bootstrapServiceInTenant(tenant, ['viewer'], 'ui-suspend-bystander'));
+  const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
+  try {
+    const accounts = async () => (await principals.list({})).principals;
+    // The tenant also holds its seeded administrator User; the person is the one who signed up with the invitation.
+    const user = (await accounts()).find((account) => account.kind === 'user' && account.name?.startsWith('person-'))!;
+    const service = (await accounts()).find((account) => account.name === 'ui-suspend-runner')!;
+    const state = async (id: string) => ({
+      status: (await accounts()).find((account) => account.principal_id === id)?.status,
+      bindings: (await principals.bindings({ principal_id: id })).bindings.map((binding) => binding.id)
+    });
+    const before = { user: await state(user.principal_id), service: await state(service.principal_id) };
+    expect([before.user.status, before.service.status]).toEqual(['active', 'active']);
+    await person.goto(`${base}/cards`);
+    expect(new URL(person.url()).pathname).toBe(`/t/${tenantKey}/cards`);
+    await asService();
+
+    // A signed-in viewer posts the action directly: the server refuses it and the account stays active.
+    const direct = await bystander.request.post(`${base}/settings/access?/suspend`, {
+      form: { principalId: service.principal_id, principalKind: 'service', reason: 'not mine to stop' },
+      headers: { origin: ui.base }
+    });
+    const refusal = (await direct.json()) as { type: string; status: number; data: string };
+    expect(refusal).toMatchObject({ type: 'failure', status: 403 });
+    expect(refusal.data).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await state(service.principal_id)).toEqual(before.service);
+
+    // The administrator opens the Service account. A reason the server will not record is refused: the page shows the server's problem and the account stays active.
+    await page.goto(`${base}/settings/access?tab=services`);
+    await page.getByRole('link', { name: 'Access for ui-suspend-runner' }).click();
+    const account = page.getByRole('region', { name: 'Access for ui-suspend-runner' });
+    const suspend = page.getByRole('form', { name: 'Suspend ui-suspend-runner' });
+    await suspend.getByLabel('Reason').fill('password=hunter2 was pasted in chat');
+    await suspend.getByRole('button', { name: 'Suspend account' }).click();
+    await expect.poll(() => page.getByRole('alert').textContent()).toContain('Nothing was changed');
+    expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_400_VALIDATION');
+    expect(await account.textContent()).toContain('✓ active');
+    expect(await state(service.principal_id)).toEqual(before.service);
+
+    // The control fits a phone in dark mode, and the keyboard alone reaches it with a visible focus ring and submits it.
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.evaluate(() => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = 'dark'));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    await suspend.getByLabel('Reason').focus();
+    await page.keyboard.press('Tab');
+    const ring = await page.evaluate(() => {
+      const style = getComputedStyle(document.activeElement as Element);
+      return { text: document.activeElement?.textContent, style: style.outlineStyle, width: parseFloat(style.outlineWidth) };
+    });
+    expect(ring.text).toBe('Suspend account');
+    expect(ring.style).not.toBe('none');
+    expect(ring.width).toBeGreaterThan(0);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.evaluate(() => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = 'light'));
+
+    // Suspended from the keyboard: the page reads the server's state back, the account and its bindings stay, and its key is refused.
+    await suspend.getByLabel('Reason').fill('runner host decommissioned');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => account.textContent()).toContain('⊘ suspended');
+    expect(await page.getByRole('status').textContent()).toContain('Account suspended');
+    expect(await suspend.count()).toBe(0);
+    // A suspended Service account keeps its keys on the page, says they are refused and offers no new one.
+    expect(await account.textContent()).toContain('Its keys are refused');
+    expect(await account.getByRole('region', { name: `Keys of ${service.name}` }).locator('tbody tr').count()).toBe(1);
+    expect(await page.getByRole('button', { name: 'Issue key' }).count()).toBe(0);
+    expect(await state(service.principal_id)).toEqual({ ...before.service, status: 'suspended' });
+    await expect.poll(() => asService().then(() => 'read', (error: { code?: string }) => error.code), { timeout: 30_000 }).toBe('WYRD_AUTH_401_API_KEY_INVALID');
+
+    // The User is suspended the same way: her signed-in browser is sent back to sign in, and her account and binding stay.
+    const name = user.name!;
+    await page.goto(`${base}/settings/access`);
+    await page.getByRole('link', { name: `Access for ${name}` }).click();
+    await page.getByRole('form', { name: `Suspend ${name}` }).getByLabel('Reason').fill('left the team');
+    await page.getByRole('form', { name: `Suspend ${name}` }).getByRole('button', { name: 'Suspend account' }).click();
+    await expect.poll(() => page.getByRole('region', { name: `Access for ${name}` }).textContent()).toContain('⊘ suspended');
+    expect(await state(user.principal_id)).toEqual({ ...before.user, status: 'suspended' });
+    await expect
+      .poll(
+        async () => {
+          await person.goto(`${base}/cards`);
+          return new URL(person.url()).pathname;
+        },
+        { timeout: 30_000 }
+      )
+      .toBe(`/t/${tenantKey}/login`);
+  } finally {
+    for (const opened of [page, bystander, person]) await opened.context().close();
+  }
+});
+
+test('an administrator creates a runtime Service account in Access, and its one key runs two releases of the family', async ({ server, ui }) => {
+  const tenantKey = 'ui-runtime';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-runtime-admin');
+  const admin = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  const reader = await Bifrost.connect({ client: admin });
+  // Two releases of the observed-service family, each with its own pulled bundle.
+  await cards.declareFromPath(fixture('cards/observe_a_run/observed-model.yaml'));
+  const releases = [];
+  for (const file of ['observed-service.yaml', 'observed-service-2.yaml']) {
+    const { root } = await cards.declareFromPath(fixture(`cards/observe_a_run/${file}`));
+    const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-runtime-'));
+    await cards.pull(root, bundle);
+    releases.push(bundle);
+  }
+  // Reading a table's definition is tenant-wide, so the runtime holds it through its own narrow role.
+  await principals.putRole('runtime_tables', { operations: [{ resource: 'bifrost_table', action: 'read' }] });
+  const base = `${ui.base}/t/${tenantKey}`;
+  const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
+  try {
+    // The form asks for the Service family only: no release version or UID, and no operation.
+    await page.goto(`${base}/settings/access?tab=services`);
+    const create = page.getByRole('form', { name: 'Create a Service account' });
+    expect(await create.getByRole('textbox').evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).name))).toEqual(['name', 'description', 'family']);
+    await create.getByLabel('Name').fill('checkout-runtime');
+    await create.getByLabel('Runtime family').fill('observed-service');
+    await create.getByRole('button', { name: 'Create Service account' }).click();
+    const secret = page.locator('[data-secret]');
+    await expect.poll(() => secret.count()).toBe(1);
+    const key = (await secret.textContent()) ?? '';
+
+    // The server holds one account restricted to the family and granting nothing yet.
+    const [account] = (await principals.list({ kind: 'service', name: 'checkout-runtime' })).principals;
+    expect(account.workload_restriction).toEqual({ mode: 'family', kind: 'Service', name: 'observed-service' });
+    expect((await principals.access(account.principal_id)).grants).toEqual([]);
+
+    // Its page shows the family apart from its bindings, says it grants nothing, and never shows the key again.
+    await page.getByRole('link', { name: 'Access for checkout-runtime' }).click();
+    const detail = page.getByRole('region', { name: 'Access for checkout-runtime' });
+    await expect.poll(() => detail.locator('[data-runtime-family]').textContent()).toBe('Service/observed-service · every release');
+    expect(await detail.textContent()).toContain('The runtime family grants no operation and no access to the Service\'s dependencies');
+    expect(await detail.textContent()).toContain('– No access');
+    expect(await serverHtml(page, page.url())).not.toContain(key);
+    await page.reload();
+    expect(await secret.count()).toBe(0);
+
+    // Operations are separate bindings saved through the same grant form: workload at the Service family and at the drift schema it records to, and table definitions tenant-wide.
+    await chooseFamilyGrant(page.getByRole('form', { name: 'Grant access to checkout-runtime' }), 'workload', 'Service', 'observed-service');
+    await page.getByRole('form', { name: 'Grant access to checkout-runtime' }).getByRole('button', { name: 'Save binding' }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(1);
+    const grant = page.getByRole('form', { name: 'Grant access to checkout-runtime' });
+    await grant.getByLabel('Role').selectOption('workload');
+    await grant.getByLabel('Scope', { exact: true }).selectOption('bifrost_schema');
+    await grant.getByLabel('Schema').fill('drift');
+    await grant.getByRole('button', { name: 'Save binding' }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(2);
+    await grant.getByLabel('Role').selectOption('runtime_tables');
+    await grant.getByLabel('Scope', { exact: true }).selectOption('all');
+    await grant.getByRole('button', { name: 'Save binding' }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(3);
+    expect((await principals.access(account.principal_id)).grants.map((held) => [held.role, held.scope, held.source.kind])).toEqual(
+      expect.arrayContaining([
+        ['workload', { card: { family: { kind: 'Service', name: 'observed-service' } } }, 'direct'],
+        ['workload', { bifrost: { schema: { catalog: 'bifrost', schema: 'drift' } } }, 'direct'],
+        ['runtime_tables', 'all', 'direct']
+      ])
+    );
+
+    // The one key runs both releases; each observation retained for the observed-drift Verifier names its own release, the observed Model, the series, and this account as subject and actor.
+    const runtime = WyrdClient.connect({ serverUrl: ui.serverUrl, credential: key });
+    const states = releases.map((bundle) => WyrdState.fromPath(bundle, { client: runtime }));
+    const runs = [];
+    for (const [index, state] of states.entries()) {
+      await state.startBifrost();
+      const run = state.run();
+      expect(await run.forCard('model').observe.submit('observed-drift', { latency: index + 1 })).toEqual({ kind: 'recorded' });
+      await state.shutdown();
+      runs.push(run.runId);
+    }
+    server.flushBifrost();
+    const rows = await reader.sql(
+      'SELECT workload_card_uid, subject_card_uid, series, sub_principal_id, act_principal_id, num_value FROM bifrost.drift.observations WHERE run_id = $1 OR run_id = $2 ORDER BY num_value',
+      runs,
+      z.object({ workload_card_uid: z.string(), subject_card_uid: z.string(), series: z.string(), sub_principal_id: z.string(), act_principal_id: z.string(), num_value: z.number() })
+    );
+    expect(states[0].rootRef.uid).not.toBe(states[1].rootRef.uid);
+    expect(rows).toEqual(
+      states.map((state, index) => ({
+        workload_card_uid: state.rootRef.uid,
+        subject_card_uid: state.cardRef('model').uid,
+        series: 'latency',
+        sub_principal_id: account.principal_id,
+        act_principal_id: account.principal_id,
+        num_value: index + 1
+      }))
+    );
+
+    // The key does nothing it was not granted, and cannot run as a Card outside its family.
+    await expect((await Cards.connect({ client: runtime })).declareFromPath(fixture('cards/gateway_inference/ask-prompt.yaml'))).rejects.toMatchObject({ code: 'WYRD_PERMISSION_403_DENIED_RBAC' });
+    await expect(runtime.forWorkload(states[0].cardRef('agent').uid ?? '').accessToken()).rejects.toMatchObject({ code: 'WYRD_AUTH_401_WORKLOAD_UID_REFUSED' });
+
+    // Rotation: a second key is issued and shown once, the first is revoked by its prefix, and only the second still works.
+    await page.getByRole('button', { name: 'Issue key' }).click();
+    await expect.poll(() => secret.count()).toBe(1);
+    const next = (await secret.textContent()) ?? '';
+    expect(next).not.toBe(key);
+    const [first] = (await principals.listCredentials(account.principal_id)).credentials.filter((credential) => key.startsWith(credential.prefix));
+    await page.getByRole('button', { name: `Revoke key ${first.prefix}` }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Keys of checkout-runtime' }).textContent()).toContain('⊘ revoked');
+    await expect(WyrdClient.connect({ serverUrl: ui.serverUrl, credential: key }).accessToken()).rejects.toMatchObject({ code: 'WYRD_AUTH_401_API_KEY_INVALID' });
+    expect(await WyrdClient.connect({ serverUrl: ui.serverUrl, credential: next }).accessToken()).toBeTruthy();
+
+    // An account created through the SDK reads the same way in Access.
+    await principals.createServicePrincipal({ name: 'spare-runtime', workload_restriction: { mode: 'family', kind: 'Service', name: 'spare-service' } });
+    await page.goto(`${base}/settings/access?tab=services`);
+    const listed = page.getByRole('region', { name: 'Service account list' }).locator('tbody tr');
+    expect((await listed.allTextContents()).find((row) => row.includes('spare-runtime'))).toContain('Service/spare-service');
+  } finally {
+    await reader.shutdown();
+    await page.context().close();
+  }
+});
+
+test('Access tells an unavailable server apart from a refusal', async ({ ui }) => {
+  // A loopback hop to the server whose access reads fail while `down`, as an unreachable dependency does.
+  let down = false;
+  const hop = createHttpServer((req, res) => {
+    if (down && req.url?.startsWith('/v1/access/')) return void res.writeHead(503).end();
+    const upstream = httpRequest(new URL(req.url ?? '/', ui.serverUrl), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => upstream.end(Buffer.concat(chunks)));
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  const bff = await startBff(`http://127.0.0.1:${(hop.address() as { port: number }).port}`);
+  const contexts: Page[] = [];
+  try {
+    const admin = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    contexts.push(admin);
+    const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
+    contexts.push(reader);
+    const access = `${bff.url}/t/${TENANT}/settings/access`;
+    // A person without administration is refused, and offered a request to copy.
+    await reader.goto(access);
+    expect(await reader.locator('main').textContent()).toContain("⊘ You can't administer access for this tenant");
+    expect(await reader.getByRole('button', { name: 'Copy access request' }).count()).toBe(1);
+
+    // The administrator, while the server cannot answer, is told it is unavailable: no refusal, no request to copy, no form.
+    down = true;
+    await admin.goto(access);
+    const unavailable = (await admin.locator('main').textContent()) ?? '';
+    expect(unavailable).toContain('✕ Access administration is unavailable');
+    expect(unavailable).toContain('WYRD_SPEC_502_UPSTREAM_FAILURE');
+    expect(unavailable).not.toContain("You can't administer access");
+    expect(await admin.getByRole('button', { name: 'Copy access request' }).count()).toBe(0);
+    expect(await admin.getByRole('form').count()).toBe(0);
+
+    // Once it answers again the same session administers access.
+    down = false;
+    await admin.reload();
+    expect(await admin.getByRole('form', { name: 'Invite users' }).count()).toBe(1);
+  } finally {
+    for (const page of contexts) await page.context().close();
+    bff.stop();
+    hop.close();
+  }
+});
+
+test('Access works from the keyboard and fits a phone and a desktop in light and dark', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  try {
+    await page.goto(`${ui.base}/t/${TENANT}/settings/access`);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+        // Nothing is pushed off the side of the screen; a wide table scrolls inside its own region.
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+        if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `access-${mode}-${width}.png`), fullPage: true });
+      }
+    }
+
+    // The keyboard alone opens another tab, and the control it lands on next shows a focus ring.
+    await page.getByRole('link', { name: 'Service accounts', exact: true }).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/tab=services/);
+    await page.getByLabel('Name', { exact: true }).focus();
+    await page.keyboard.press('Tab');
+    const ring = await page.evaluate(() => {
+      const style = getComputedStyle(document.activeElement as Element);
+      return { inMain: Boolean(document.activeElement?.closest('main')), style: style.outlineStyle, width: parseFloat(style.outlineWidth) };
+    });
+    expect(ring.inMain).toBe(true);
+    expect(ring.style).not.toBe('none');
+    expect(ring.width).toBeGreaterThan(0);
+  } finally {
+    await page.context().close();
+  }
+});
+
+/** The Google account the fake Google signs in next. */
+type GoogleAccount = { sub: string; email: string };
+
+/**
+ * A loopback stand-in for Google's OpenID provider, as Wyrd's controlled
+ * test endpoints allow: `/authorize` signs `account` in at once and returns to
+ * the caller's redirect URI, and `/token` answers an EdDSA-signed ID token
+ * echoing that request's client and nonce.
+ */
+async function startFakeGoogle(): Promise<{ issuer: string; account: GoogleAccount }> {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pending = new Map<string, { aud: string; nonce: string; account: GoogleAccount }>();
+  const google = { issuer: '', account: { sub: 'google-user', email: 'user@gmail.test' } };
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const server = createHttpServer((request, response) => {
+    const url = new URL(request.url ?? '/', google.issuer);
+    const json = (body: unknown) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/.well-known/openid-configuration') {
+      return json({
+        issuer: google.issuer,
+        authorization_endpoint: `${google.issuer}/authorize`,
+        token_endpoint: `${google.issuer}/token`,
+        jwks_uri: `${google.issuer}/jwks`,
+        response_types_supported: ['code'],
+        subject_types_supported: ['public'],
+        id_token_signing_alg_values_supported: ['EdDSA'],
+        authorization_response_iss_parameter_supported: true
+      });
+    }
+    if (url.pathname === '/jwks') return json({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'fake-google' }] });
+    if (url.pathname === '/authorize') {
+      const code = randomUUID();
+      pending.set(code, { aud: url.searchParams.get('client_id') ?? '', nonce: url.searchParams.get('nonce') ?? '', account: { ...google.account } });
+      const back = new URL(url.searchParams.get('redirect_uri') ?? '');
+      back.searchParams.set('code', code);
+      back.searchParams.set('state', url.searchParams.get('state') ?? '');
+      back.searchParams.set('iss', google.issuer);
+      response.writeHead(302, { location: back.toString() });
+      return response.end();
+    }
+    if (url.pathname === '/token') {
+      let form = '';
+      request.on('data', (chunk: Buffer) => (form += chunk.toString()));
+      request.on('end', () => {
+        const grant = pending.get(new URLSearchParams(form).get('code') ?? '');
+        if (!grant) {
+          response.writeHead(400, { 'content-type': 'application/json' });
+          return response.end(JSON.stringify({ error: 'invalid_grant' }));
+        }
+        const now = Math.floor(Date.now() / 1000);
+        const signed = `${encode({ alg: 'EdDSA', typ: 'JWT', kid: 'fake-google' })}.${encode({
+          iss: google.issuer, aud: grant.aud, sub: grant.account.sub, email: grant.account.email,
+          email_verified: true, nonce: grant.nonce, iat: now, exp: now + 300
+        })}`;
+        json({
+          access_token: randomUUID(), token_type: 'Bearer', expires_in: 300,
+          id_token: `${signed}.${sign(null, Buffer.from(signed), privateKey).toString('base64url')}`
+        });
+      });
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('the fake Google has no port');
+  google.issuer = `http://127.0.0.1:${address.port}`;
+  server.unref();
+  return google;
+}
+
+const google = process.env.WYRD_UI_INTEGRATION ? await startFakeGoogle() : { issuer: 'http://127.0.0.1:9', account: { sub: '', email: '' } };
+/** A deployment whose shared Google sign-in is the fake Google. */
+const withGoogle = serverTest({ googleIssuer: google.issuer, perTest: true });
+
+/** As the platform operator, configure, test and enable Google with the deployment's root credential. */
+async function enableGoogle(serverUrl: string, rootCredential: string): Promise<void> {
+  const exchanged = await fetch(`${serverUrl}/auth/platform/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+      subject_token: rootCredential,
+      subject_token_type: 'urn:wyrd:oauth:token-type:api_key'
+    })
+  });
+  expect(exchanged.status).toBe(200);
+  const { access_token: token } = (await exchanged.json()) as { access_token: string };
+  const call = async (method: string, path: string, body: unknown) => {
+    const response = await fetch(`${serverUrl}${path}`, {
+      method,
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    expect(response.status, `${method} ${path}`).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  };
+  const { revision } = await call('PUT', '/platform/social/providers/google', { client_id: 'wyrd-google', client_secret: 'google-secret' });
+  const { authorization_url: authorize } = await call('POST', '/platform/social/providers/google/test', { expected_revision: revision });
+  const signedIn = await fetch(String(authorize), { redirect: 'manual' });
+  const tested = await fetch(signedIn.headers.get('location') ?? '');
+  expect(tested.status, 'the provider test passes').toBe(200);
+  await call('PUT', '/platform/social/providers/google/enabled', { enabled: true, expected_revision: revision });
+}
+
+/**
+ * An invited person opens their copied link, joins with Google (whose email
+ * differs from the invited address) and lands in the tenant holding exactly
+ * the invited access; after signing out they continue with Google to the
+ * same account; a second link opened with the same Google account is told
+ * to sign in instead; and a Google account with no invitation is told it has
+ * no account.
+ */
+withGoogle('an invited person joins with Google and returns with Google', async ({ server }) => {
+  await enableGoogle(server.baseUrl, server.initializePlatformRoot());
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'google_ui_admin');
+  const principals = await Principals.connect({ client: WyrdClient.connect({ credential: adminKey }) });
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const inviteOne = async (address: string) => {
+      await page.goto(`${base}/settings/access`);
+      const invite = page.getByRole('form', { name: 'Invite users' });
+      await invite.getByLabel('Email addresses').fill(address);
+      await chooseFamilyGrant(invite, 'viewer', 'Prompt', 'payments');
+      await invite.getByRole('button', { name: 'Create invitations' }).click();
+      const links = page.locator('[data-secret]');
+      await expect.poll(() => links.count()).toBe(1);
+      return (await links.first().textContent()) ?? '';
+    };
+
+    // Ana opens her link and joins with a Google account whose email is not the invited one.
+    const link = await inviteOne('ana@example.test');
+    google.account = { sub: 'google-ana', email: 'ana.personal@gmail.test' };
+    const ana = await (await browser.newContext()).newPage();
+    await ana.goto(link);
+    await ana.getByRole('button', { name: 'Join with Google' }).click();
+    await ana.waitForURL(base);
+    const account = (await principals.list({ kind: 'user' })).principals.find((principal) => principal.email === 'ana.personal@gmail.test');
+    if (!account) throw new Error('the server lists no Google-enrolled User');
+    const payments = { card: { family: { kind: 'Prompt', name: 'payments' } } };
+    expect((await principals.bindings({ principal_id: account.principal_id })).bindings).toMatchObject([
+      { role: 'viewer', scope: payments, source: 'direct' }
+    ]);
+
+    // She signs out and continues with Google to the same account.
+    await ana.locator('details.identity summary').click();
+    await ana.getByRole('button', { name: 'Sign out' }).click();
+    await ana.waitForURL(/\/login$/);
+    await ana.getByRole('button', { name: 'Continue with Google' }).click();
+    await ana.waitForURL(base);
+    const users = (await principals.list({ kind: 'user' })).principals;
+    expect(users.filter((principal) => principal.email === 'ana.personal@gmail.test')).toHaveLength(1);
+
+    // A second link opened with the same Google account is told to sign in, and the link stays live.
+    const second = await inviteOne('ana.again@example.test');
+    const again = await (await browser.newContext()).newPage();
+    await again.goto(second);
+    await again.getByRole('button', { name: 'Join with Google' }).click();
+    await again.waitForURL(`${base}/login?login=account_exists`);
+    await expect.poll(() => again.getByText(`That sign-in already has an account in ${tenant}.`, { exact: false }).count()).toBe(1);
+
+    // A Google account nobody invited is told it has no account here.
+    google.account = { sub: 'google-stranger', email: 'stranger@gmail.test' };
+    const stranger = await (await browser.newContext()).newPage();
+    await stranger.goto(`${base}/login`);
+    await stranger.getByRole('button', { name: 'Continue with Google' }).click();
+    await stranger.waitForURL(`${base}/login?login=no_account`);
+    await expect.poll(() => stranger.getByText(`No account in ${tenant} uses that sign-in.`, { exact: false }).count()).toBe(1);
+    expect((await principals.list({ kind: 'user' })).principals).toHaveLength(users.length);
   } finally {
     await browser.close();
     bff.stop();

@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use crate::components::auth::ServerAuth;
 use crate::components::gateway::Gateway;
 use crate::components::health::Health;
-use crate::components::operators::keys::OperatorKeys;
+use crate::components::operators::secrets::OperatorSecrets;
 use crate::config::{DeploymentProfile, GatewayConfig, ServerTarget};
 use crate::mcp::Mcp;
 use crate::postgres::ServerPostgres;
@@ -160,7 +160,7 @@ pub fn shell_owners(
         postgres.wyrd().clone(),
         Arc::clone(bifrost.scribe_outbox()),
         None,
-        OperatorKeys::default(),
+        OperatorSecrets::default(),
         crate::verification::RuntimeLimits::default().execution_timeout,
     );
     AppStateInner {
@@ -171,7 +171,7 @@ pub fn shell_owners(
         },
         external_mcp: crate::mcp::external::ExternalMcp::new(
             Arc::clone(&postgres),
-            Arc::clone(verification.operator_keys()),
+            verification.operator_secrets().clone(),
             wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
             Vec::new(),
         ),
@@ -294,13 +294,51 @@ pub(crate) fn test_caller(
             wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
             wyrd_runtime::PrincipalKind::User,
             tenant,
-            Vec::new(),
             wyrd_runtime::permission::PermissionSet::from_iter(permissions),
         ),
         request_id: wyrd_spec::request_id::RequestId::now_v7(),
         delegation_chain: Vec::new(),
         executed_by: None,
     }
+}
+
+/// Install a current authority for `tenant` in which `users` are live
+/// User accounts and `services` live Service accounts, none holding any
+/// grant, so a token naming them authorizes without a database read.
+pub(crate) fn admit_accounts(
+    state: &AppState,
+    tenant: wyrd_spec::DataTenantId,
+    users: &[wyrd_spec::auth::PrincipalId],
+    services: &[wyrd_spec::auth::PrincipalId],
+) {
+    use sqlx::types::Json;
+    use wyrd_sql::queries::auth::{AuthorityServiceAccount, AuthorityState};
+    let loaded = wyrd_auth::authority::TenantAuthority::compile(AuthorityState {
+        revision: 0,
+        bindings: Json(Vec::new()),
+        memberships: Json(Vec::new()),
+        users: Json(
+            users
+                .iter()
+                .map(wyrd_spec::auth::PrincipalId::as_uuid)
+                .collect(),
+        ),
+        service_accounts: Json(
+            services
+                .iter()
+                .map(|id| AuthorityServiceAccount {
+                    id: id.as_uuid(),
+                    principal_kind: "service".to_owned(),
+                    restriction_kind: None,
+                    restriction_name: None,
+                })
+                .collect(),
+        ),
+        api_keys: Json(Vec::new()),
+    })
+    .expect("an empty authority compiles");
+    let generation = state.auth.authority.generation();
+    state.auth.authority.install(tenant, generation, loaded);
 }
 
 /// The library test binary's allocator: the system allocator plus a count of
@@ -359,4 +397,38 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
         // SAFETY: the caller's `ptr`, `layout` and `new_size` are forwarded unchanged.
         unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
     }
+}
+
+/// A `file` stored-secret facade whose active key `k{active}` and each
+/// retained key `k{seed}` hold the repeated `seed` byte, built through
+/// production [`WyrdKms::new`].
+///
+/// Equal seeds name equal keys, so two facades built with the same seeds
+/// open each other's envelopes the way two replicas sharing `[kms]` do.
+///
+/// # Panics
+/// Panics when the temporary key directory cannot be written or the
+/// configuration does not validate.
+pub(crate) fn seeded_kms(active: u8, retained: &[u8]) -> Arc<wyrd_kms::WyrdKms> {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("key directory");
+    for seed in std::iter::once(&active).chain(retained) {
+        let path = dir.path().join(format!("k{seed}"));
+        std::fs::write(
+            &path,
+            base64::engine::general_purpose::STANDARD.encode([*seed; 32]),
+        )
+        .expect("key file writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("key file is owner-only");
+    }
+    let config = wyrd_kms::KmsConfig {
+        backend: Some(wyrd_kms::KmsBackendKind::File),
+        active_key: Some(format!("k{active}")),
+        retained_keys: retained.iter().map(|seed| format!("k{seed}")).collect(),
+        key_dir: Some(dir.path().to_path_buf()),
+        ..wyrd_kms::KmsConfig::default()
+    };
+    Arc::new(wyrd_kms::WyrdKms::new(&config, false).expect("file facade builds"))
 }

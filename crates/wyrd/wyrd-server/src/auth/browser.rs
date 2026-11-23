@@ -19,11 +19,9 @@
 //! ([`BrowserSessions::recover`]); and a repeated logout is safe
 //! ([`BrowserSessions::logout`]).
 
-use std::net::{IpAddr, SocketAddr};
-
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Extension, Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -32,14 +30,18 @@ use wyrd_auth::browser_sessions::{BROWSER_SESSION_TTL, BrowserSessions, CreatedB
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
     BrowserApiKeyRequest, BrowserLoginRequest, BrowserLoginResponse, BrowserLogoutRequest,
-    BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse, PasswordChangeRequest,
-    PasswordLoginRequest, PasswordResetRequest, PasswordSignupRequest,
+    BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse, ContactRequest,
+    ContactVerifyRequest, PasswordChangeRequest, PasswordLoginRequest, PasswordResetRequest,
+    PasswordSignupRequest, ProofStatus, ProofStatusResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::TenantSlug;
 use wyrd_spec::request_id::RequestId;
 
+use crate::auth::social::available_methods;
+use crate::auth::source::RequestSource;
 use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::components::platform::social::{admit_sign_in, social};
 use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
 
@@ -148,7 +150,11 @@ pub(crate) fn cookie_header(
 }
 
 /// `Set-Cookie` that installs a tenant's new session cookie.
-fn set_session_cookie(origin: &Url, tenant: &TenantSlug, cookie: &SecretString) -> HeaderValue {
+pub(crate) fn set_session_cookie(
+    origin: &Url,
+    tenant: &TenantSlug,
+    cookie: &SecretString,
+) -> HeaderValue {
     cookie_header(
         origin,
         &format!("{SESSION_COOKIE_PREFIX}{tenant}"),
@@ -170,7 +176,7 @@ fn clear_session_cookie(origin: &Url, label: &str) -> HeaderValue {
 }
 
 /// A `no-store` response carrying `cookies` as separate `Set-Cookie` headers.
-fn with_cookies(
+pub(crate) fn with_cookies(
     status: StatusCode,
     cookies: Vec<HeaderValue>,
     body: impl IntoResponse,
@@ -184,21 +190,26 @@ fn with_cookies(
 
 /// The request id string for audit correlation, minting one when the
 /// request-id layer did not run.
-fn request_id(request_id: Option<Extension<RequestId>>) -> RequestId {
+pub(crate) fn request_id(request_id: Option<Extension<RequestId>>) -> RequestId {
     request_id.map_or_else(RequestId::now_v7, |Extension(id)| id)
 }
 
 /// `POST /auth/browser/login` — begin a provider sign-in for one tenant.
 ///
-/// Begins a login transaction ([`BrowserSessions::begin`]) and sets its
-/// random binding in the `wyrd_login` cookie, scoped to `/auth/callback` and
+/// Begins a login transaction through the tenant's company SSO
+/// ([`BrowserSessions::begin`]) or, when the body names one, the shared
+/// social provider ([`BrowserSessions::begin_social`]), and sets its random
+/// binding in the `wyrd_login` cookie, scoped to that flow's callback and
 /// living as long as the login state. The provider callback completes the
 /// sign-in only for the browser presenting that binding. The response
-/// carries the provider authorization URL the browser navigates to.
+/// carries the provider authorization URL the browser navigates to. The
+/// start is first counted in its source's sign-in window, so a refused start
+/// records nothing.
 ///
 /// # Errors
 /// `403 WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact
-/// `Origin`; `401 WYRD_AUTH_401_INVALID_TOKEN` for an unknown tenant or one
+/// `Origin`; `429 WYRD_AUTH_429_SIGN_IN_ATTEMPTS` with `Retry-After` while
+/// the source's window is exhausted; `401 WYRD_AUTH_401_INVALID_TOKEN` for an unknown tenant or one
 /// without an Active connection, indistinguishably; `503
 /// WYRD_AUTH_503_DISCOVERY_UNAVAILABLE` or `WYRD_AUTH_503_VERIFY_UNAVAILABLE`
 /// when the provider or store is unavailable.
@@ -212,11 +223,14 @@ fn request_id(request_id: Option<Extension<RequestId>>) -> RequestId {
           headers(("Set-Cookie" = String, description = "The `wyrd_login` transaction cookie"))),
         (status = 401, description = "SSO sign-in is not available for this tenant \
           (WYRD_AUTH_401_INVALID_TOKEN)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
-        (status = 503, description = "The identity provider or store is unavailable \
-          (WYRD_AUTH_503_DISCOVERY_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)",
-          body = WyrdProblem)
+        (status = 403, description = "Origin absent or foreign, or the method is not offered \
+          (WYRD_AUTH_403_ORIGIN_REFUSED, WYRD_AUTH_403_METHOD_UNAVAILABLE)", body = WyrdProblem),
+        (status = 429, description = "Too many sign-in starts from this source \
+          (WYRD_AUTH_429_SIGN_IN_ATTEMPTS)", body = WyrdProblem,
+          headers(("Retry-After" = u64, description = "Seconds until the window ends"))),
+        (status = 503, description = "The identity provider or store is unavailable, or the \
+          start cannot be admitted (WYRD_AUTH_503_DISCOVERY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
     ),
     security(()),
     tag = "Auth"
@@ -226,20 +240,48 @@ pub async fn login(
     State(state): State<AppState>,
     RequestOrigin(origin): RequestOrigin,
     headers: HeaderMap,
+    RequestSource(source): RequestSource,
     request: Result<Json<BrowserLoginRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
-    let begun = browser_sessions(&state)?
-        .begin(&request.tenant, &origin)
-        .await?;
+    admit_sign_in(&state, source).await?;
+    let sessions = browser_sessions(&state)?;
+    let (begun, path) = match request.provider {
+        None => (
+            sessions.begin(&request.tenant, &origin).await?,
+            LOGIN_COOKIE_PATH,
+        ),
+        Some(provider) => {
+            if !available_methods(&state, Some(&request.tenant))
+                .await?
+                .sign_in
+                .providers
+                .contains(&provider)
+            {
+                return Err(method_unavailable(&format!("{provider} sign-in")));
+            }
+            (
+                sessions
+                    .begin_social(
+                        social(&state)?,
+                        &request.tenant,
+                        provider,
+                        request.invitation_code.as_ref(),
+                        &origin,
+                    )
+                    .await?,
+                SOCIAL_LOGIN_COOKIE_PATH,
+            )
+        }
+    };
     Ok(with_cookies(
         StatusCode::OK,
         vec![cookie_header(
             &origin,
             LOGIN_COOKIE,
             begun.binding.expose_secret(),
-            LOGIN_COOKIE_PATH,
+            path,
             LOGIN_COOKIE_MAX_AGE_SECONDS,
         )],
         Json(BrowserLoginResponse {
@@ -249,13 +291,17 @@ pub async fn login(
 }
 
 /// Name of the cookie holding a browser sign-in's login-transaction binding.
-const LOGIN_COOKIE: &str = "wyrd_login";
+pub(crate) const LOGIN_COOKIE: &str = "wyrd_login";
 
-/// The only path the login-transaction cookie is sent to.
-const LOGIN_COOKIE_PATH: &str = "/auth/callback";
+/// The only path a company sign-in's login-transaction cookie is sent to.
+pub(crate) const LOGIN_COOKIE_PATH: &str = "/auth/callback";
+
+/// The only paths a social sign-in's login-transaction cookie is sent to: the
+/// provider-specific social callbacks.
+pub(crate) const SOCIAL_LOGIN_COOKIE_PATH: &str = "/auth/social";
 
 /// Lifetime of the login-transaction cookie: the five-minute login state.
-const LOGIN_COOKIE_MAX_AGE_SECONDS: u64 = 300;
+pub(crate) const LOGIN_COOKIE_MAX_AGE_SECONDS: u64 = 300;
 
 /// The login-transaction binding a provider callback request presents, when
 /// it presents exactly one `wyrd_login` cookie.
@@ -268,8 +314,9 @@ pub(crate) fn login_binding(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The callback response for a completed browser sign-in: the tenant's
-/// session cookie is set, the login-transaction cookie cleared, and the
-/// browser redirected (`303`) to the tenant home.
+/// session cookie is set, the login-transaction cookie scoped to the
+/// callback `login_path` cleared, and the browser redirected (`303`) to the
+/// tenant home.
 ///
 /// # Errors
 /// Returns the refusals of [`BrowserSessions::view`].
@@ -277,25 +324,29 @@ pub(crate) async fn signed_in(
     state: &AppState,
     origin: &Url,
     created: &CreatedBrowserSession,
+    login_path: &str,
 ) -> Result<Response, WyrdErrorResponse> {
     let view = browser_sessions(state)?.view(&created.session).await?;
     Ok(see_other(
         &format!("/t/{}", view.tenant),
         vec![
             set_session_cookie(origin, &view.tenant, &created.cookie),
-            clear_login_cookie(origin),
+            clear_login_cookie(origin, login_path),
         ],
     ))
 }
 
 /// The callback response for a browser sign-in that failed after its login
-/// state was consumed. The login-transaction cookie is always cleared. A
+/// state was consumed. The login-transaction cookie scoped to the callback
+/// `login_path` is always cleared. A
 /// server-side failure (a `5xx` catalog error such as an unavailable store or
 /// provider) is answered as that error itself, `no-store`, so the browser sees
 /// an outage rather than a credential refusal and can begin a new sign-in. A
 /// refusal redirects (`303`) to the tenant's sign-in page with
-/// `login=failed`. The exchange already audited the failure; it is only
-/// logged here.
+/// `login=failed`, `login=no_account` when a verified provider identity
+/// belongs to no User there, or `login=account_exists` when an invitation
+/// enrollment's identity already has one. The exchange already audited the failure; it is
+/// only logged here.
 ///
 /// # Errors
 /// Returns `error` itself when the tenant has left the directory, and
@@ -305,17 +356,26 @@ pub(crate) async fn login_refused(
     origin: &Url,
     tenant_id: DataTenantId,
     error: WyrdError,
+    login_path: &str,
 ) -> Result<Response, WyrdErrorResponse> {
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if status.is_server_error() {
         tracing::warn!(code = error.code(), "browser sign-in failed on the server");
         return Ok(with_cookies(
             status,
-            vec![clear_login_cookie(origin)],
+            vec![clear_login_cookie(origin, login_path)],
             WyrdErrorResponse::from(error),
         ));
     }
     tracing::info!(code = error.code(), "browser sign-in refused");
+    let reason = match &error {
+        WyrdError::InvalidToken { details, .. } => match details["reason"].as_str() {
+            Some("no_account") => "no_account",
+            Some("account_exists") => "account_exists",
+            _ => "failed",
+        },
+        _ => "failed",
+    };
     let (tenant, _) = state
         .postgres
         .wyrd()
@@ -330,14 +390,15 @@ pub(crate) async fn login_refused(
         })?
         .ok_or(error)?;
     Ok(see_other(
-        &format!("/t/{tenant}/login?login=failed"),
-        vec![clear_login_cookie(origin)],
+        &format!("/t/{tenant}/login?login={reason}"),
+        vec![clear_login_cookie(origin, login_path)],
     ))
 }
 
-/// `Set-Cookie` that removes the login-transaction cookie.
-fn clear_login_cookie(origin: &Url) -> HeaderValue {
-    cookie_header(origin, LOGIN_COOKIE, "", LOGIN_COOKIE_PATH, 0)
+/// `Set-Cookie` that removes the login-transaction cookie scoped to the
+/// callback `login_path`.
+pub(crate) fn clear_login_cookie(origin: &Url, login_path: &str) -> HeaderValue {
+    cookie_header(origin, LOGIN_COOKIE, "", login_path, 0)
 }
 
 /// A `no-store` `303 See Other` to the same-origin `location`, carrying
@@ -345,7 +406,7 @@ fn clear_login_cookie(origin: &Url) -> HeaderValue {
 ///
 /// # Panics
 /// Never: `location` is a path built from a route key, which is header-safe.
-fn see_other(location: &str, cookies: Vec<HeaderValue>) -> Response {
+pub(crate) fn see_other(location: &str, cookies: Vec<HeaderValue>) -> Response {
     let mut response = with_cookies(StatusCode::SEE_OTHER, cookies, ());
     response.headers_mut().insert(
         header::LOCATION,
@@ -539,12 +600,6 @@ pub async fn logout(
     ))
 }
 
-/// The TCP peer the password failure source window is keyed by, when the
-/// listener recorded one.
-fn peer(connect: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
-    connect.map(|Extension(ConnectInfo(addr))| addr.ip())
-}
-
 /// `POST /auth/browser/password/signup` — enroll a local User with a one-use
 /// invitation and sign the browser in.
 ///
@@ -566,8 +621,8 @@ fn peer(connect: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
           is taken (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The invitation is unknown, expired, revoked or used \
           (WYRD_AUTH_401_ONE_TIME_CODE_INVALID)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign, or the method is not offered \
+          (WYRD_AUTH_403_ORIGIN_REFUSED, WYRD_AUTH_403_METHOD_UNAVAILABLE)", body = WyrdProblem),
         (status = 503, description = "The store is unavailable \
           (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
     ),
@@ -584,6 +639,7 @@ pub async fn password_signup(
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
+    require_password(&state, &request.tenant).await?;
     let sessions = browser_sessions(&state)?;
     let created = sessions
         .password_signup(request, request_id(id).as_str())
@@ -609,8 +665,8 @@ pub async fn password_signup(
           headers(("Set-Cookie" = String, description = "The tenant session cookie"))),
         (status = 401, description = "Username or password not accepted \
           (WYRD_AUTH_401_PASSWORD_INVALID)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign, or the method is not offered \
+          (WYRD_AUTH_403_ORIGIN_REFUSED, WYRD_AUTH_403_METHOD_UNAVAILABLE)", body = WyrdProblem),
         (status = 429, description = "Too many failed attempts; retry after the window ends \
           (WYRD_AUTH_429_PASSWORD_ATTEMPTS)", body = WyrdProblem,
           headers(("Retry-After" = u64, description = "Seconds until the window ends"))),
@@ -626,14 +682,15 @@ pub async fn password_login(
     RequestOrigin(origin): RequestOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    RequestSource(source): RequestSource,
     request: Result<Json<PasswordLoginRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
+    require_password(&state, &request.tenant).await?;
     let sessions = browser_sessions(&state)?;
     let created = sessions
-        .password_login(request, peer(connect), request_id(id).as_str())
+        .password_login(request, source, request_id(id).as_str())
         .await?;
     signed_in_view(&sessions, &origin, StatusCode::OK, &created).await
 }
@@ -662,8 +719,8 @@ pub async fn password_login(
         (status = 401, description = "No live password session for the tenant, or the current \
           password is not accepted (WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_PASSWORD_INVALID)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign, or the method is not offered \
+          (WYRD_AUTH_403_ORIGIN_REFUSED, WYRD_AUTH_403_METHOD_UNAVAILABLE)", body = WyrdProblem),
         (status = 429, description = "Too many failed attempts \
           (WYRD_AUTH_429_PASSWORD_ATTEMPTS)", body = WyrdProblem),
         (status = 503, description = "The store is unavailable \
@@ -677,27 +734,205 @@ pub async fn password_change(
     State(state): State<AppState>,
     RequestOrigin(origin): RequestOrigin,
     headers: HeaderMap,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    RequestSource(source): RequestSource,
     request: Result<Json<PasswordChangeRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
+    require_password(&state, &request.tenant).await?;
     let sessions = browser_sessions(&state)?;
     let tenant = request.tenant.clone();
-    let cookie = session_cookies(&headers)
-        .into_iter()
-        .find_map(|(label, value)| (label.as_ref() == Some(&tenant)).then_some(value))
-        .ok_or_else(|| WyrdError::InvalidToken {
-            message: "no live browser session; sign in again".to_owned(),
-            details: serde_json::json!({ "reason": "browser_session_invalid" }),
-        })?;
-    let session = sessions.resolve(&cookie).await?;
-    sessions
-        .password_change(&session, request, peer(connect))
+    let session = sessions
+        .resolve(&tenant_session(&headers, &tenant)?)
         .await?;
+    sessions.password_change(&session, request, source).await?;
     Ok(with_cookies(
         StatusCode::NO_CONTENT,
         vec![clear_session_cookie(&origin, tenant.as_str())],
+        (),
+    ))
+}
+
+/// The value of `tenant`'s session cookie among `headers`.
+///
+/// # Errors
+/// Returns [`WyrdError::InvalidToken`] when the request carries none.
+fn tenant_session(headers: &HeaderMap, tenant: &TenantSlug) -> Result<String, WyrdError> {
+    session_cookies(headers)
+        .into_iter()
+        .find_map(|(label, value)| (label.as_ref() == Some(tenant)).then_some(value))
+        .ok_or_else(|| WyrdError::InvalidToken {
+            message: "no live browser session; sign in again".to_owned(),
+            details: serde_json::json!({ "reason": "browser_session_invalid" }),
+        })
+}
+
+/// Name of the cookie holding a contact verification's sealed flow.
+const CONTACT_COOKIE: &str = "wyrd_contact";
+
+/// Path the contact flow cookie is scoped to.
+const CONTACT_COOKIE_PATH: &str = "/auth/browser/email";
+
+/// Lifetime of the contact flow cookie: the proof's fifteen minutes.
+const CONTACT_COOKIE_MAX_AGE_SECONDS: u64 = 900;
+
+/// The deployment's application mail owner.
+///
+/// # Errors
+/// Returns `503` when application mail is not configured on this server.
+fn application_mail(state: &AppState) -> Result<&wyrd_auth::mail::ApplicationMail, WyrdError> {
+    state
+        .auth
+        .application_mail
+        .as_ref()
+        .ok_or_else(|| WyrdError::AuthVerifyUnavailable {
+            message: "application mail is not configured".to_owned(),
+            details: serde_json::json!({}),
+        })
+}
+
+/// `POST /auth/browser/email/request` — mail a proof of a recovery address
+/// for the signed-in User.
+///
+/// Needs `tenant`'s password or provider session from the last five
+/// minutes and a configured mail relay. Sets the `wyrd_contact` flow cookie
+/// the same browser presents to verify.
+///
+/// # Errors
+/// `401 WYRD_AUTH_401_INVALID_TOKEN` without a live session for `tenant`;
+/// `403 WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` for an older or recovery
+/// session; `403 WYRD_AUTH_403_METHOD_UNAVAILABLE` without a relay;
+/// `400 WYRD_SPEC_400_VALIDATION` for an unparsable address; `503` when
+/// the store, key or relay fails.
+#[utoipa::path(
+    post,
+    path = "/auth/browser/email/request",
+    request_body = ContactRequest,
+    responses(
+        (status = 202, description = "A proof was mailed; the flow cookie is set",
+          body = ProofStatusResponse,
+          headers(("Set-Cookie" = String, description = "The `wyrd_contact` flow cookie"))),
+        (status = 400, description = "Invalid body or address (WYRD_SPEC_400_VALIDATION)",
+          body = WyrdProblem),
+        (status = 401, description = "No live session for the tenant \
+          (WYRD_AUTH_401_INVALID_TOKEN)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign, the sign-in is not recent, or \
+          mail is not configured (WYRD_AUTH_403_ORIGIN_REFUSED, \
+          WYRD_AUTH_403_RECENT_LOGIN_REQUIRED, WYRD_AUTH_403_METHOD_UNAVAILABLE)",
+          body = WyrdProblem),
+        (status = 503, description = "The store, key or relay is unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    security(()),
+    tag = "Auth"
+)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn contact_request(
+    State(state): State<AppState>,
+    RequestOrigin(origin): RequestOrigin,
+    headers: HeaderMap,
+    request: Result<Json<ContactRequest>, JsonRejection>,
+) -> Result<Response, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
+    require_same_origin(&headers, &origin)?;
+    let sessions = browser_sessions(&state)?;
+    let session = sessions
+        .resolve(&tenant_session(&headers, &request.tenant)?)
+        .await?;
+    let flow = social(&state)?
+        .request_contact(
+            &sessions,
+            application_mail(&state)?,
+            &session,
+            &request.tenant,
+            &request.email,
+            &origin,
+        )
+        .await?;
+    Ok(with_cookies(
+        StatusCode::ACCEPTED,
+        vec![cookie_header(
+            &origin,
+            CONTACT_COOKIE,
+            flow.expose_secret(),
+            CONTACT_COOKIE_PATH,
+            CONTACT_COOKIE_MAX_AGE_SECONDS,
+        )],
+        Json(ProofStatusResponse {
+            status: ProofStatus::CheckEmail,
+        }),
+    ))
+}
+
+/// `POST /auth/browser/email/verify` — make the address a contact message
+/// was sent to the signed-in User's verified recovery contact.
+///
+/// The browser presents its `wyrd_contact` flow cookie, `tenant`'s session
+/// for the same User and the proof from the message. The address replaces
+/// any earlier contact, which is told of the change.
+///
+/// # Errors
+/// `401 WYRD_AUTH_401_INVALID_TOKEN` without a live session for `tenant`;
+/// `401 WYRD_AUTH_401_ONE_TIME_CODE_INVALID` for a missing, foreign or
+/// stale flow or a wrong proof; `400` once expired; `503` when the store
+/// or key fails.
+#[utoipa::path(
+    post,
+    path = "/auth/browser/email/verify",
+    request_body = ContactVerifyRequest,
+    responses(
+        (status = 204, description = "The address is the verified contact; the flow cookie is \
+          cleared", headers(("Set-Cookie" = String, description = "The cleared flow cookie"))),
+        (status = 400, description = "Invalid body, or the proof expired \
+          (WYRD_SPEC_400_VALIDATION, WYRD_AUTH_400_INVALID_STATE)", body = WyrdProblem),
+        (status = 401, description = "No live session, or no usable flow or proof \
+          (WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_ONE_TIME_CODE_INVALID)",
+          body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign \
+          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 503, description = "The store or key is unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    security(()),
+    tag = "Auth"
+)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn contact_verify(
+    State(state): State<AppState>,
+    RequestOrigin(origin): RequestOrigin,
+    headers: HeaderMap,
+    request: Result<Json<ContactVerifyRequest>, JsonRejection>,
+) -> Result<Response, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
+    require_same_origin(&headers, &origin)?;
+    let sessions = browser_sessions(&state)?;
+    let session = sessions
+        .resolve(&tenant_session(&headers, &request.tenant)?)
+        .await?;
+    let mut flows = cookie_pairs(&headers).filter(|(name, _)| *name == CONTACT_COOKIE);
+    let flow = match (flows.next(), flows.next()) {
+        (Some((_, value)), None) => Some(value),
+        _ => None,
+    };
+    social(&state)?
+        .verify_contact(
+            &sessions,
+            application_mail(&state)?,
+            &session,
+            &request.tenant,
+            flow,
+            &request.proof,
+        )
+        .await?;
+    Ok(with_cookies(
+        StatusCode::NO_CONTENT,
+        vec![cookie_header(
+            &origin,
+            CONTACT_COOKIE,
+            "",
+            CONTACT_COOKIE_PATH,
+            0,
+        )],
         (),
     ))
 }
@@ -720,8 +955,8 @@ pub async fn password_change(
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The reset code is unknown, expired or used \
           (WYRD_AUTH_401_ONE_TIME_CODE_INVALID)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign, or the method is not offered \
+          (WYRD_AUTH_403_ORIGIN_REFUSED, WYRD_AUTH_403_METHOD_UNAVAILABLE)", body = WyrdProblem),
         (status = 503, description = "The store is unavailable \
           (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
     ),
@@ -737,8 +972,36 @@ pub async fn password_reset(
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
+    require_password(&state, &request.tenant).await?;
     browser_sessions(&state)?.password_reset(request).await?;
     Ok(with_cookies(StatusCode::NO_CONTENT, Vec::new(), ()))
+}
+
+/// Refuse unless `tenant`'s current methods report offers password sign-in.
+///
+/// # Errors
+/// Returns [`WyrdError::MethodUnavailable`] with reason `method_unavailable` when
+/// password is disabled or the tenant requires company SSO, and `503` when the
+/// report cannot be read.
+async fn require_password(state: &AppState, tenant: &TenantSlug) -> Result<(), WyrdErrorResponse> {
+    if available_methods(state, Some(tenant))
+        .await?
+        .sign_in
+        .password
+    {
+        Ok(())
+    } else {
+        Err(method_unavailable("password sign-in"))
+    }
+}
+
+/// The `403` refusal of a sign-in `method` the methods report no longer
+/// offers.
+pub(crate) fn method_unavailable(method: &str) -> WyrdErrorResponse {
+    WyrdErrorResponse::from(WyrdError::MethodUnavailable {
+        message: format!("{method} is not available for this workspace"),
+        details: serde_json::json!({ "reason": "method_unavailable" }),
+    })
 }
 
 /// The response for a session just created: its metadata at `status` with
@@ -873,10 +1136,12 @@ mod pg_tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_auth::connections::HumanConnections;
+    use wyrd_auth::social::{SocialEndpoints, SocialSignIn};
     use wyrd_auth_issue::IssuingKey;
     use wyrd_auth_oidc::ScreenedHttp;
     use wyrd_auth_verify::Kid;
     use wyrd_dev_fixtures::pg::{PgFixture, seed_active_human_connection};
+    use wyrd_kms::{KmsBackendKind, KmsConfig, WyrdKms};
     use wyrd_spec::auth::{BrowserLoginResponse, Sha256Hex};
     use wyrd_spec::error::WyrdError;
     use wyrd_storage::{LocalSigner, StorageHandle};
@@ -954,6 +1219,22 @@ mod pg_tests {
                     ScreenedHttp::allowing_internal(),
                     audit,
                 )),
+                social_sign_in: Some(SocialSignIn::new(
+                    fixture.operator_pool().clone(),
+                    Some(Arc::new(
+                        WyrdKms::new(
+                            &KmsConfig {
+                                backend: Some(KmsBackendKind::Memory),
+                                active_key: Some("dev".to_owned()),
+                                ..KmsConfig::default()
+                            },
+                            false,
+                        )
+                        .expect("memory facade builds"),
+                    )),
+                    ScreenedHttp::allowing_internal(),
+                    SocialEndpoints::default(),
+                )),
                 ..ServerAuth::default()
             }
         })
@@ -971,6 +1252,10 @@ mod pg_tests {
             .with_state(state)
             .oneshot(
                 Request::post("/auth/browser/login")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [198, 51, 100, 7],
+                        443,
+                    ))))
                     .header(header::HOST, "wyrd.example.com")
                     .header("x-forwarded-proto", "https")
                     .header(header::ORIGIN, origin)
@@ -1098,7 +1383,15 @@ mod pg_tests {
         let provider = MockServer::start().await;
         let state = login_state(&fixture, &provider).await;
         let origin = Url::parse("https://wyrd.example.com").expect("origin parses");
-        let refuse = |error| super::login_refused(&state, &origin, fixture.data_tenant_id(), error);
+        let refuse = |error| {
+            super::login_refused(
+                &state,
+                &origin,
+                fixture.data_tenant_id(),
+                error,
+                super::LOGIN_COOKIE_PATH,
+            )
+        };
         let unavailable = [
             WyrdError::AuthVerifyUnavailable {
                 message: "auth backend unavailable".to_owned(),

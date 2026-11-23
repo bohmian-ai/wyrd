@@ -1,8 +1,10 @@
 import { expect, test } from 'vitest';
 import {
-  loadExecutionCharts,
+  loadExecutionDiscovery,
+  NAMED_VERIFIERS,
   loadFacetRail,
   loadMetric,
+  loadMetricKeys,
   loadMetricNames,
   METRIC_GROUP_KEYS,
   METRIC_NAMES,
@@ -59,13 +61,17 @@ test('observe signal planning and interactions', async () => {
   expect(logs.calls).toHaveLength(2);
 
   // Facets and the strip read the same normalized predicate; trace roots find it on any span of the trace.
+  // Panels of one refresh share its context, so the predicate is validated once for all of them.
   const spans = recording(normalizing('http_response_status_code = 404'));
-  await loadFacetRail({ signal: 'traces', facets: ['name', 'service_name'], where_sql: 'http_response_status_code=404' }, { executor: spans.executor, range: RANGE });
-  await loadStatStrip({ stats: ['traces', 'errors'], where_sql: 'http_response_status_code=404' }, { executor: spans.executor, range: RANGE });
-  const roots = await loadRecordTable({ signal: 'traces', where_sql: 'http_response_status_code=404' }, { executor: spans.executor, range: RANGE });
+  const refresh = { executor: spans.executor, range: RANGE };
+  await Promise.all([
+    loadFacetRail({ signal: 'traces', facets: ['name', 'service_name'], where_sql: 'http_response_status_code=404' }, refresh),
+    loadStatStrip({ stats: ['traces', 'errors'], where_sql: 'http_response_status_code=404' }, refresh)
+  ]);
+  const roots = await loadRecordTable({ signal: 'traces', where_sql: 'http_response_status_code=404' }, refresh);
   const queries = spans.calls.filter((call) => call.op === 'bifrost.query');
-  expect(spans.calls.filter((call) => call.op === 'bifrost.validate_predicate')).toHaveLength(3);
-  expect(queries).toHaveLength(2 + 4 + 1);
+  expect(spans.calls.filter((call) => call.op === 'bifrost.validate_predicate')).toHaveLength(1);
+  expect(queries).toHaveLength(1 + 2 + 1);
   for (const call of queries) expect(call.op === 'bifrost.query' && call.sql).toContain('(http_response_status_code = 404)');
   expect(roots.executed?.sql).toContain('parent_span_id IS NULL AND trace_id IN (SELECT trace_id FROM bifrost.traces.spans WHERE');
 
@@ -77,9 +83,10 @@ test('observe signal planning and interactions', async () => {
   );
   expect(timeline.calls[0]).toMatchObject({ op: 'bifrost.validate_predicate', namespace: 'bifrost.logs', name: 'records' });
   const logReads = timeline.calls.filter((call) => call.op === 'bifrost.query');
-  expect(logReads).toHaveLength(4);
+  // Both stats count the same records, so one read answers them; errors are that read's FILTER.
+  expect(logReads).toHaveLength(1);
   for (const call of logReads) expect(call.op === 'bifrost.query' && call.sql).toMatch(/FROM bifrost\.logs\.records WHERE .*severity_text = \$\d.*\(body_text LIKE '%refund%'\)/);
-  expect(logReads.filter((call) => call.op === 'bifrost.query' && call.sql.includes('severity_number >= 17'))).toHaveLength(2);
+  expect(logReads[0].op === 'bifrost.query' && logReads[0].sql).toContain('count(*) AS s0, count(*) FILTER (WHERE severity_number >= 17) AS s1, count(*) FILTER (WHERE severity_number >= 17) AS m1 FROM');
   expect(validatePanel('StatStrip', { stats: ['logs', 'spans'], where: [{ column: 'severity_text', value: 'ERROR' }] })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   expect(validatePanel('StatStrip', { stats: ['logs'], where: [{ column: 'name', value: 'x' }] })).toMatchObject({ detail: expect.stringContaining('name is not a logs column') });
 
@@ -334,10 +341,18 @@ test('the metric rail searches names on the server and reads at most one past it
 test('group keys are offered from at most 100 of the metric series index rows', async () => {
   const sets = { columns: ['attributes', 'resource', 'scope'].map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows: [['{"http.route":"/a","code":200}', '{"host.name":"h"}', null], ['{"http.route":"/b"}', 'not json', '[1]']], terminal: EMPTY.terminal };
   const { executor, calls } = recording((request) => ({ ok: true, value: request.op === 'bifrost.query' && request.sql.includes('LIMIT 100') ? sets : EMPTY }) as never);
-  const loaded = await loadMetric({ metric: 'm' }, { executor, range: RANGE });
-  const sample = calls.find((call) => call.op === 'bifrost.query' && call.sql.includes('LIMIT 100'));
+  const sampled = (call: (typeof calls)[number]) => call.op === 'bifrost.query' && call.sql.includes('LIMIT 100');
+  // Drawing a metric never samples its keys; the picker asks for them when the reader opens it.
+  await loadMetric({ metric: 'm' }, { executor, range: RANGE });
+  expect(calls.filter(sampled)).toEqual([]);
+  const offered = await loadMetricKeys({ metric: 'm' }, { executor, range: RANGE });
+  const [sample] = calls.filter(sampled);
+  expect(calls.filter(sampled)).toHaveLength(1);
   expect(sample?.op === 'bifrost.query' && sample.sql).toContain("FROM bifrost.metrics.series WHERE hour_unix_nano >= date_bin(INTERVAL '1 hour', $1::timestamptz) AND hour_unix_nano < $2::timestamptz AND metric_name = $3");
-  expect(loaded.keys).toEqual([...METRIC_GROUP_KEYS, 'attributes.code', 'attributes.http.route', 'resource.host.name']);
+  expect(offered).toEqual({ state: 'populated', data: [...METRIC_GROUP_KEYS, 'attributes.code', 'attributes.http.route', 'resource.host.name'] });
+  // A failed sample offers the promoted columns alone; any key can still be typed.
+  const failing = recording((request) => (request.op === 'bifrost.query' ? { ok: false, problem: { code: 'WYRD_VALA_500_QUERY_FAILED', title: 'Query failed', status: 500 } } : { ok: true, value: EMPTY }) as never);
+  expect(await loadMetricKeys({ metric: 'm' }, { executor: failing.executor, range: RANGE })).toEqual({ state: 'populated', data: METRIC_GROUP_KEYS });
 });
 
 test('histogram percentiles interpolate inside the bucket holding the rank', () => {
@@ -483,8 +498,8 @@ test('every histogram series apart is labelled from the series index, plotted id
 
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { vi } from 'vitest';
-import { goto, invalidateAll } from '$app/navigation';
-import { EXECUTIONS, fixtureExecutor, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
+import { goto, invalidate, invalidateAll } from '$app/navigation';
+import { EXECUTIONS, fixtureExecutor, PROMPT, SERVICE, stateExecutors, VERIFIER, VERIFIER_UIDS, verifiers } from '$lib/ui-fixtures';
 import { readExecution, writeExecution } from '$lib/verify-host';
 import { load as loadExecutionPage } from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.server';
 import ExecutionPage from '../routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte';
@@ -492,11 +507,30 @@ import { load as loadCardDetail } from '../routes/t/[tenantKey]/cards/detail/+pa
 import CardDetail from '../routes/t/[tenantKey]/cards/detail/+page.svelte';
 import { load as loadVerify } from '../routes/t/[tenantKey]/verify/+page.server';
 import VerifyPage from '../routes/t/[tenantKey]/verify/+page.svelte';
+import { load as loadObserve } from '../routes/t/[tenantKey]/observe/+layout.server';
 
 // The page's reads run through the fixture executor here; the real BFF path is the integration journey's.
 const host = vi.hoisted(() => ({ executor: undefined as Executor | undefined }));
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => host.executor }));
-vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), invalidateAll: vi.fn(async () => {}) }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), invalidate: vi.fn(async () => {}), invalidateAll: vi.fn(async () => {}) }));
+
+test('a Card page reads its Card once and lists its versions once, whichever panels its tab shows', async () => {
+  const requests: WireRequest[] = [];
+  host.executor = { run: (batch, signal) => (requests.push(...batch), fixtureExecutor.run(batch, signal)) };
+  const open = async (ref: { kind: string; name: string; version: string }) => {
+    requests.length = 0;
+    const url = new URL(`http://ui.test/t/acme/cards/detail?${new URLSearchParams(ref)}`);
+    await loadCardDetail({ locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url) } as never);
+    const own = (request: WireRequest) => 'card_ref' in request && request.card_ref.name === ref.name && request.card_ref.version === ref.version;
+    return {
+      cardReads: requests.filter((request) => request.op === 'cards.get_by_ref' && own(request)).length,
+      versionListings: requests.filter((request) => request.op === 'cards.list' && request.name === ref.name).length
+    };
+  };
+  for (const ref of [SERVICE, PROMPT, { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }]) {
+    expect(await open(ref), `${ref.kind} ${ref.name}@${ref.version}`).toEqual({ cardReads: 1, versionListings: 1 });
+  }
+});
 
 test('an exact Verifier Card page shows its definition, versions and where it runs', async () => {
   const requests: WireRequest[] = [];
@@ -724,21 +758,52 @@ test('executions list, facets and charts read one population in bounded shared q
   expect(sql(list.calls[0])).toMatch(/^SELECT .*, execution_id, subject_kind, subject_version, subject_card_uid, result_id, binding_id, workload_card_uid FROM /);
   expect(table.result).toMatchObject({ state: 'empty', reason: 'No execution matches these filters in this window.' });
 
-  // Facets and both charts read that same population and WHERE, each as one bounded aggregate.
-  const rail = context();
-  await loadFacetRail({ signal: 'executions', facets: ['status', 'verdict', 'verifier_card_uid'], where }, rail.context);
-  const charts = context();
-  const drawn = await loadExecutionCharts({ where }, charts.context);
-  expect([...rail.calls, ...charts.calls]).toHaveLength(5);
-  for (const request of [...rail.calls, ...charts.calls]) {
-    expect(request.op).toBe('bifrost.query');
-    expect(sql(request)).toContain(population.replace(/\$3/g, sql(request).includes('date_bin($3') ? '$4' : '$3'));
-  }
-  // No verdict is its own neutral series, never a verdict; the other chart keys each Verifier by its UID.
-  expect(sql(charts.calls[0])).toContain("coalesce(verdict, 'no verdict') AS verdict, count(*) AS executions");
-  expect(sql(charts.calls[1])).toContain('verifier_card_uid AS verifier, count(*) AS executions');
-  expect(drawn.verdicts.input).toMatchObject({ type: 'timeseries', x: 'at', y: ['executions'], series: 'verdict', range: RANGE });
-  expect(drawn.verifiers.input).toMatchObject({ series: 'verifier' });
+  // Facets and both charts read that same population and WHERE in one aggregate; Verifiers are ranked by the server.
+  const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
+  const discovered = recording(() => ({
+    ok: true,
+    value: {
+      columns: [column('facet', 'Int64'), column('f0'), column('f1'), column('f2'), column('at', 'Timestamp(ns, "+00:00")'), column('verdict'), column('verifier'), column('place', 'UInt64'), column('verifiers', 'UInt64'), column('n', 'Int64')],
+      rows: [
+        [0, 'completed', null, null, null, null, null, null, null, 4],
+        [1, null, null, null, null, null, null, null, null, 4],
+        [2, null, null, 'v1', null, null, null, null, null, 3],
+        [3, null, null, null, 'T1', 'no verdict', null, null, null, 4],
+        [4, null, null, null, 'T1', null, 'v1', 1, 5, 3],
+        [4, null, null, null, 'T1', null, 'v2', 2, 5, 1],
+        [4, null, null, null, 'T1', null, 'v3', 3, 5, 1],
+        [4, null, null, null, 'T1', null, null, null, 5, 2]
+      ],
+      terminal: { outcome: 'success', row_count: 8, warnings: [] }
+    } as never
+  }));
+  const drawn = await loadExecutionDiscovery({ signal: 'executions', facets: ['status', 'verdict', 'verifier_card_uid'], where }, { executor: discovered.executor, range: RANGE });
+  expect(discovered.calls).toHaveLength(1);
+  const combined = sql(discovered.calls[0]);
+  expect(combined).toContain(population.replace(/\$3/g, '$4'));
+  expect(combined).toContain('GROUP BY GROUPING SETS ((status), (verdict), (verifier_card_uid), (at, verdict_series), (at, verifier))');
+  // Each stage is a named sibling that reads the one before it, so the read nests no deeper than the population.
+  expect(combined).toMatch(
+    /^WITH population AS \(SELECT .+\), grouped AS \(SELECT .+ FROM population GROUP BY .+\), ranked AS \(SELECT .+ FROM grouped\), placed AS \(SELECT .+ FROM ranked\), counted AS \(SELECT .+ FROM placed\), kept AS \(SELECT .+ FROM counted WHERE .+\) SELECT .+ FROM kept GROUP BY /
+  );
+  // No verdict is its own neutral series, never a verdict; the Verifier chart keys each of its three largest Verifiers by UID and counts the rest together.
+  expect(combined).toContain("coalesce(verdict, 'no verdict') AS verdict_series");
+  expect(combined).toContain('dense_rank() OVER (PARTITION BY facet ORDER BY total DESC, verifier) AS place');
+  expect(combined).toContain(`CASE WHEN facet = 4 AND place <= ${NAMED_VERIFIERS} THEN verifier END AS verifier`);
+  expect((discovered.calls[0] as Extract<WireRequest, { op: 'bifrost.query' }>).params).toEqual([RANGE.from, RANGE.to, '15 minutes', 'completed']);
+  expect(drawn.facets.result).toMatchObject({
+    state: 'populated',
+    data: { facets: [{ column: 'status', values: { rows: [['completed', 4]] } }, { column: 'verdict', values: { rows: [[null, 4]] } }, { column: 'verifier_card_uid', values: { rows: [['v1', 3]] } }] }
+  });
+  expect(drawn.charts.verdicts.input).toMatchObject({ type: 'timeseries', x: 'at', y: ['executions'], series: 'verdict', range: RANGE });
+  expect(drawn.charts.verdicts.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'no verdict', 4]] } });
+  expect(drawn.charts.verifiers.input).toMatchObject({ series: 'verifier' });
+  // Each chart keeps its own portable SQL for a Chart panel or Query; the dashboard records the one read it executed.
+  expect(drawn.charts.verdicts.input.sql).toContain("coalesce(verdict, 'no verdict') AS verdict, count(*) AS executions");
+  expect(drawn.charts.verifiers.input.sql).toContain('verifier_card_uid AS verifier, count(*) AS executions');
+  expect(drawn.charts.verdicts.executed?.sql).toBe(combined);
+  expect(drawn.charts.verifiers.result).toMatchObject({ state: 'populated', data: { rows: [['T1', 'v1', 3], ['T1', 'v2', 1], ['T1', 'v3', 1], ['T1', null, 2]] } });
+  expect(drawn.charts.verifierSeries).toEqual({ top: ['v1', 'v2', 'v3'], more: 2 });
 
   // A page cursor compares the recorded instant as a timestamp; a predicate is refused, because no table validates it.
   expect(listQuery({ signal: 'executions', after: ['2026-10-20T01:00:00Z', 'e1'] }, RANGE).sql).toContain(
@@ -781,7 +846,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   // Bounded shared reads only: every query is one batch read of the executions population, and no row is hydrated.
   expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.list']));
   expect(requests.filter((request) => request.op === 'cards.list')).toEqual([{ op: 'cards.list', kind: 'Verifier', limit: 200 }]);
-  expect(queries()).toHaveLength(10);
+  expect(queries()).toHaveLength(2);
   expect(queries().every((query) => query.sql.includes(') AS executions WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz'))).toBe(true);
   expect(new Set(queries().map((query) => JSON.stringify(query.params?.slice(0, 2)))).size).toBe(1);
 
@@ -818,7 +883,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const filtered = await open(search({ where, from: '2026-10-20T10:00:00.000Z', to: '2026-10-20T12:00:00.000Z', group: 'service_name' }));
   await waitFor(() => expect(filtered.getByRole('region', { name: 'executions rows' })).toBeInTheDocument());
   expect(filtered.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent(`status = 'completed' AND verdict = 'failed'`);
-  expect(queries()).toHaveLength(10);
+  expect(queries()).toHaveLength(2);
   expect(queries().every((query) => query.sql.includes('status = $') && query.sql.includes('verdict = $') && query.params?.includes('completed') && query.params?.includes('failed'))).toBe(true);
   expect(queries().every((query) => query.params?.[0] === '2026-10-20T10:00:00.000Z' && query.params?.[1] === '2026-10-20T12:00:00.000Z')).toBe(true);
   // Reset zoom returns to the preset; Clear drops the filters; both keep the grouping.
@@ -849,7 +914,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   await waitFor(() => expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN'));
   expect(denied.container).not.toHaveTextContent('No execution matches');
   // The refusals end the load: the one batch of independent reads, and nothing after it.
-  expect(requests).toHaveLength(11);
+  expect(requests).toHaveLength(3);
   denied.unmount();
   // A malformed range or an unknown filter column issues no read.
   for (const bad of ['?from=yesterday&to=today', search({ where: [{ column: 'secret', value: 1 }] })]) {
@@ -862,6 +927,8 @@ test('the Verify dashboard reads one population and keeps its investigation in t
 
 import { readIndex, repositoryHref, writeIndex } from '$lib/repositories-host';
 import { load as loadRepositories } from '../routes/t/[tenantKey]/repositories/+page.server';
+import { load as loadAccount } from '../routes/t/[tenantKey]/settings/account/+page.server';
+import type { RepositoryIndexProps } from 'wyrd-ai-ui/loaders';
 import RepositoriesPage from '../routes/t/[tenantKey]/repositories/+page.svelte';
 import { load as loadRepository } from '../routes/t/[tenantKey]/repositories/[name]/+page.server';
 import RepositoryPage from '../routes/t/[tenantKey]/repositories/[name]/+page.svelte';
@@ -870,6 +937,201 @@ import UndeclaredPage from '../routes/t/[tenantKey]/repositories/github/[reposit
 import { load as loadGithub } from '../routes/t/[tenantKey]/settings/integrations/github/+page.server';
 import GithubPage from '../routes/t/[tenantKey]/settings/integrations/github/+page.svelte';
 import { connectionExecutor } from '$lib/ui-fixtures';
+import { EventEmitter } from 'node:events';
+import { GET as getObserveSupport } from '../routes/t/[tenantKey]/observe/support/+server';
+import { GET as getVerifySupport } from '../routes/t/[tenantKey]/verify/support/+server';
+
+/** The supporting reads of Observe and Verify: facets, overview, timeline, discovery charts and Card names. */
+const supporting = (request: WireRequest) => request.op === 'cards.list' || (request.op === 'bifrost.query' && /GROUPING SETS|grouping\(at\)/.test(request.sql));
+/** One request as this tenant's browser session, over `socket` when one is given. */
+const asSession = (path: string, more: Record<string, unknown> = {}) => {
+  const url = new URL(`http://ui.test/t/acme/${path}`);
+  return { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url), depends: () => {}, ...more } as never;
+};
+/** A fixed window, so two reads of one population bind the same bounds. */
+const WINDOW = '&from=2026-10-20T00%3A00%3A00.000Z&to=2026-10-21T00%3A00%3A00.000Z';
+
+test('a client navigation reads only its list, and support reads the population whatever the list shows', async () => {
+  const requests: WireRequest[] = [];
+  host.executor = { run: (batch, signal) => (requests.push(...batch), fixtureExecutor.run(batch, signal)) };
+  // Paging, sorting, grouping and shown columns rerun the list and no supporting read.
+  for (const [load, path, section] of [
+    [loadVerify, `verify?sort=status:asc&shown=100&group=run_id${WINDOW}`, 'verify'],
+    [loadObserve, `observe?sort=name:asc&group=name${WINDOW}`, 'observe']
+  ] as const) {
+    requests.length = 0;
+    const data = (await (load as (event: never) => Promise<unknown>)(asSession(path, { isDataRequest: true }))) as Record<string, { list: { result: { state: string } }; support?: unknown }>;
+    expect(data[section].list.result.state).not.toBe('error');
+    expect(data[section].support).toBeUndefined();
+    expect(requests.filter(supporting)).toEqual([]);
+    expect(requests.length).toBeGreaterThan(0);
+  }
+
+  // The support routes read the population only: list choices change nothing they read or answer.
+  const read = async (handler: (event: never) => Response | Promise<Response>, path: string) => {
+    requests.length = 0;
+    const response = await handler(asSession(path));
+    return { status: response.status, body: await response.json(), requests: [...requests] };
+  };
+  for (const [handler, path, list] of [
+    [getVerifySupport, 'verify/support?', `&sort=status:asc&shown=100&group=run_id&live=1`],
+    [getObserveSupport, 'observe/support?', `&sort=name:asc&columns=${encodeURIComponent('["name"]')}&group=name&live=1&trace=${'a'.repeat(32)}`]
+  ] as const) {
+    const whole = await read(handler, `${path}${WINDOW.slice(1)}`);
+    expect(whole.status).toBe(200);
+    expect(whole.body.facets.result.state).toBe('populated');
+    expect(whole.requests.some(supporting)).toBe(true);
+    expect(whole.requests.some((request) => request.op === 'bifrost.query' && !supporting(request))).toBe(false);
+    expect(await read(handler, `${path}${WINDOW.slice(1)}${list}`)).toEqual(whole);
+    // A refused population is answered with its stable problem and reads nothing.
+    const refused = await read(handler, `${path}where=${encodeURIComponent(JSON.stringify([{ column: 'secret', value: 1 }]))}${WINDOW}`);
+    expect(refused).toMatchObject({ status: 400, body: { code: 'WYRD_SPEC_400_VALIDATION' }, requests: [] });
+  }
+
+  // The first HTML still carries every section.
+  const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: { result: { state: string } } } } };
+  expect(first.verify.support.facets.result.state).toBe('populated');
+});
+
+test('each Observe request validates its custom predicate once before reading, and a refused one reads nothing', async () => {
+  const requests: WireRequest[] = [];
+  let refusal: WireResult | undefined;
+  host.executor = {
+    run: (batch, signal) => {
+      requests.push(...batch);
+      if (!batch.some((request) => request.op === 'bifrost.validate_predicate')) return fixtureExecutor.run(batch, signal);
+      return Promise.resolve(batch.map(() => refusal ?? { ok: true, value: { expression: 'duration_ms > 5' } })) as never;
+    }
+  };
+  const custom = `signal=traces&where_sql=${encodeURIComponent('duration_ms>5')}${WINDOW}`;
+  const ops = () => requests.map((request) => request.op);
+  const refresh = async () => {
+    requests.length = 0;
+    const data = (await loadObserve(asSession(`observe?${custom}`, { isDataRequest: true }))) as unknown as { observe: { list: { result: { state: string } } } };
+    const list = { state: data.observe.list.result.state, ops: ops() };
+    requests.length = 0;
+    const response = await getObserveSupport(asSession(`observe/support?${custom}`));
+    return { list, support: { status: response.status, body: await response.json(), ops: ops() } };
+  };
+
+  // A client refresh is two host requests; each validates the predicate once, first, then reads under it.
+  const valid = await refresh();
+  expect(valid.list.state).not.toBe('error');
+  expect(valid.list.ops[0]).toBe('bifrost.validate_predicate');
+  expect(valid.list.ops.filter((op) => op === 'bifrost.validate_predicate')).toHaveLength(1);
+  expect(valid.support.status).toBe(200);
+  expect(valid.support.ops[0]).toBe('bifrost.validate_predicate');
+  expect(valid.support.ops.filter((op) => op === 'bifrost.validate_predicate')).toHaveLength(1);
+  expect(valid.support.ops.length).toBeGreaterThan(1);
+
+  // A refused or denied predicate stops both requests at the validation, with no dependent read.
+  for (const [code, status, state] of [
+    ['WYRD_VALA_400_QUERY_INVALID_SQL', 400, 'error'],
+    ['WYRD_VALA_403_QUERY_FORBIDDEN', 403, 'denied']
+  ] as const) {
+    refusal = { ok: false, problem: { code, title: code, status } };
+    const refused = await refresh();
+    expect(refused.list).toEqual({ state, ops: ['bifrost.validate_predicate'] });
+    expect(refused.support.ops).toEqual(['bifrost.validate_predicate']);
+    expect(refused.support.body.facets.result).toMatchObject({ state, problem: { code } });
+  }
+});
+
+test('a support read stops its upstream reads when the browser closes the connection, and leaves the connection as it found it', async () => {
+  const signals: AbortSignal[] = [];
+  host.executor = {
+    run: async (batch, signal) => {
+      if (!batch.some(supporting)) return fixtureExecutor.run(batch, signal);
+      if (signal) signals.push(signal);
+      return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+    }
+  };
+  for (const [handler, path] of [
+    [getVerifySupport, 'verify/support'],
+    [getObserveSupport, 'observe/support']
+  ] as const) {
+    signals.length = 0;
+    const socket = new EventEmitter();
+    const read = handler(asSession(path, { platform: { req: { socket } } }));
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+    expect(signals.some((signal) => signal.aborted)).toBe(false);
+    socket.emit('close');
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    await expect(read).rejects.toBeDefined();
+    expect(socket.listenerCount('close')).toBe(0);
+  }
+  // A completed read stops listening, so a kept-alive connection gathers no listeners.
+  host.executor = fixtureExecutor;
+  const socket = new EventEmitter();
+  expect((await getVerifySupport(asSession('verify/support', { platform: { req: { socket } } }))).status).toBe(200);
+  expect(socket.listenerCount('close')).toBe(0);
+});
+
+test('Live starts no refresh until the last refresh has read its support, and stops when the page goes', async () => {
+  host.executor = fixtureExecutor;
+  const data = await loadVerify(asSession('verify?live=1', { isDataRequest: false }));
+  const body = JSON.stringify((data as unknown as { verify: { support: unknown } }).verify.support);
+  const answers: ((response: Response) => void)[] = [];
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>((resolve) => answers.push(resolve)));
+  vi.mocked(invalidate).mockReset().mockResolvedValue(undefined);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  try {
+    const page = render(VerifyPage, { data: { ...data, tenant: { key: 'acme', name: 'Acme' } } } as never);
+    // The list refreshed at once; its support is still being read across three more tick opportunities.
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith('wyrd:verify');
+    expect(fetched).toHaveBeenCalledTimes(1);
+    const [href, init] = fetched.mock.calls[0] as [string, RequestInit];
+    expect(href).toMatch(/^\/t\/acme\/verify\/support\?/);
+    expect(new URL(href, 'http://ui.test').searchParams.get('live')).toBeNull();
+    expect(init.signal?.aborted).toBe(false);
+
+    // A failed support read settles the refresh: the list stays, the failure is said, and the next tick runs.
+    answers[0](new Response(JSON.stringify(wyrdProblem('upstream', 'connection reset')), { status: 502, headers: { 'content-type': 'application/problem+json' } }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.getByRole('region', { name: 'executions rows' })).toBeInTheDocument();
+    expect(page.container).toHaveTextContent('connection reset');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(fetched).toHaveBeenCalledTimes(2);
+
+    // A successful one does too, and shows what it read.
+    answers[1](new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.container).not.toHaveTextContent('connection reset');
+    expect(page.getByRole('region', { name: 'By Verifier' })).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(invalidate).toHaveBeenCalledTimes(3);
+
+    // Leaving cancels the read in flight, and no tick follows.
+    page.unmount();
+    expect((fetched.mock.calls[2][1] as RequestInit).signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invalidate).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+    fetched.mockRestore();
+  }
+});
+
+test('the Repositories index lists its Cards without waiting for the GitHub connection', async () => {
+  let connected = false;
+  const listedBefore: boolean[] = [];
+  host.executor = {
+    run: async (batch, signal) => {
+      if (batch.some((request) => request.op === 'cards.list')) listedBefore.push(!connected);
+      const answers = await fixtureExecutor.run(batch, signal);
+      if (batch.some((request) => request.op === 'github.get_connection')) await new Promise((settle) => setTimeout(settle, 10)).then(() => (connected = true));
+      return answers;
+    }
+  };
+  const url = new URL('http://ui.test/t/acme/repositories');
+  const data = (await loadRepositories({ locals: { browserSession: { client: () => ({}) } }, params: { tenantKey: 'acme' }, url, request: new Request(url) } as never)) as { index: RepositoryIndexProps };
+
+  expect(data.index.result.state).toBe('populated');
+  expect(listedBefore[0]).toBe(true);
+});
 
 test('the Repositories workspace keeps its index state, opens exact versions and leads to the connection', async () => {
   const requests: WireRequest[] = [];
@@ -964,6 +1226,26 @@ test('the Repositories workspace keeps its index state, opens exact versions and
   const foreign = await undeclared('999');
   expect(foreign.container).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
   expect(foreign.container.textContent).not.toMatch(/acme\/\w/);
+});
+
+test('account settings reads the profile and the own key page at once, for the session principal', async () => {
+  const requested: string[] = [];
+  let profiled = false;
+  const browserSession = {
+    principalId: 'p-1',
+    api: async (_method: string, path: string) => {
+      requested.push(`${path} (profile answered: ${profiled})`);
+      if (path !== '/principals/me') return Response.json({ items: [], next_cursor: null });
+      await new Promise((settle) => setTimeout(settle, 10));
+      profiled = true;
+      return Response.json({ principal_id: 'p-1' });
+    }
+  };
+  const url = new URL('http://ui.test/t/acme/settings/account?after=k-9');
+  const data = await loadAccount({ locals: { browserSession }, url } as never);
+
+  expect(data).toMatchObject({ profile: { principal_id: 'p-1' }, keys: { items: [] }, problem: null });
+  expect(requested).toEqual(['/principals/me (profile answered: false)', '/principals/p-1/credentials?limit=50&cursor=k-9 (profile answered: false)']);
 });
 
 test('Settings connects and disconnects GitHub once through the host and reads state back', async () => {

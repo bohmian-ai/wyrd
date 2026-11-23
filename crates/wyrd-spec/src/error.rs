@@ -590,6 +590,22 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The sign-in, enrollment, recovery or signup method requested is not
+    /// offered now: the operator disabled it, the tenant requires company
+    /// SSO, or a prerequisite such as signup or its mail relay is absent.
+    #[error("[WYRD_AUTH_403_METHOD_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_403_METHOD_UNAVAILABLE",
+        status = 403,
+        title = "Method not available",
+        remediation = "Reload the page or read `GET /auth/browser/methods` and use a method it currently offers; retrying the same method does not help until an operator enables it."
+    )]
+    MethodUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// A local username and password did not sign in: an unknown username, a
     /// wrong password, a suspended User, or an account without a local
     /// password, indistinguishably.
@@ -616,6 +632,68 @@ pub enum WyrdError {
         remediation = "Wait `details.retry_after_seconds` until the fixed attempt window ends, then try again."
     )]
     PasswordAttempts {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// Too many workspace creations in the current fixed window, from this
+    /// source or for this provider identity.
+    #[error("[WYRD_AUTH_429_SIGNUP_ATTEMPTS] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_429_SIGNUP_ATTEMPTS",
+        status = 429,
+        title = "Too many workspace signups",
+        remediation = "Wait `details.retry_after_seconds` until the fixed signup window ends, then try again."
+    )]
+    SignupAttempts {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// Too many unauthenticated sign-in starts from this source in the
+    /// current fixed window; the start recorded nothing.
+    #[error("[WYRD_AUTH_429_SIGN_IN_ATTEMPTS] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_429_SIGN_IN_ATTEMPTS",
+        status = 429,
+        title = "Too many sign-in starts",
+        remediation = "Wait `details.retry_after_seconds` until the fixed sign-in window ends, then start the sign-in again."
+    )]
+    SignInAttempts {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// The proven identity already owns the deployment's owned-workspace cap
+    /// of signup-created workspaces that are not retired. Waiting does not
+    /// clear it.
+    #[error("[WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT",
+        status = 403,
+        title = "Workspace limit reached",
+        remediation = "Sign in to a workspace this identity already owns, or ask an operator to retire one; retrying does not help."
+    )]
+    SignupWorkspaceLimit {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// The configured human challenge refused this workspace creation: the
+    /// token is missing, invalid, expired, already used, or was solved on
+    /// another hostname or for another action.
+    #[error("[WYRD_AUTH_403_SIGNUP_CHALLENGE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_403_SIGNUP_CHALLENGE",
+        status = 403,
+        title = "Signup challenge not passed",
+        remediation = "Complete the human check on the signup page again and resubmit; each token is used once."
+    )]
+    SignupChallenge {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -1148,6 +1226,23 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The server holds no usable current authorization state for the
+    /// tenant: none was loaded, a newer committed change is known but not yet
+    /// applied, or database confirmation has failed for longer than the
+    /// freshness bound. Never a missing-permission decision.
+    #[error("[WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE",
+        status = 503,
+        title = "Authorization state unavailable",
+        remediation = "Retry with backoff. The credential is still valid; the server cannot confirm current grants until its database is reachable."
+    )]
+    AuthorizationUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// OIDC discovery document is unreachable or does not match the configured issuer.
     #[error("[WYRD_AUTH_503_DISCOVERY_UNAVAILABLE] {message}")]
     #[wyrd_error(
@@ -1450,7 +1545,7 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
-    /// `start_telemetry` found a process-global tracer, meter, or logger
+    /// Wyrd's managed telemetry setup found a process-global tracer, meter, or logger
     /// provider Wyrd did not install for this state: the application's own,
     /// or one bound to another state's configured Service.
     ///
@@ -1462,7 +1557,7 @@ pub enum WyrdError {
         code = "WYRD_SDK_409_TELEMETRY_PROVIDER_EXISTS",
         status = 409,
         title = "An OpenTelemetry provider is already installed",
-        remediation = "Add each state's Wyrd span, log, and metric exporters to the application's own providers instead of calling start_telemetry."
+        remediation = "Turn off Wyrd's managed telemetry setup and add each state's Wyrd span, log, and metric exporters to the application's own providers."
     )]
     SdkTelemetryProviderExists {
         /// Human-readable error message.
@@ -1520,20 +1615,6 @@ pub enum WyrdError {
         remediation = "Check the OpenTelemetry exporter's logs and the state's credentials, then retry flush or shutdown."
     )]
     SdkTelemetryFlushFailed {
-        /// Human-readable error message.
-        message: String,
-        /// Structured detail payload.
-        details: serde_json::Value,
-    },
-    /// An observation was attempted before `start_bifrost` connected a writer.
-    #[error("[WYRD_SDK_400_BIFROST_NOT_STARTED] {message}")]
-    #[wyrd_error(
-        code = "WYRD_SDK_400_BIFROST_NOT_STARTED",
-        status = 400,
-        title = "WyrdState Bifrost writer is not started",
-        remediation = "Call start_bifrost on the state before opening a run and emitting observations."
-    )]
-    SdkBifrostNotStarted {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -2421,13 +2502,14 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// The tenant already has an Operator connection of this provider and name.
+    /// The tenant already has an Operator connection of this provider and
+    /// name, or an update lost to a concurrent write.
     #[error("[WYRD_OPERATOR_409_CONNECTION_CONFLICT] {message}")]
     #[wyrd_error(
         code = "WYRD_OPERATOR_409_CONNECTION_CONFLICT",
         status = 409,
-        title = "Operator connection name conflict",
-        remediation = "Choose another name, or PATCH the existing connection to rotate its secret."
+        title = "Operator connection conflict",
+        remediation = "For a create, choose another name or PATCH the existing connection to rotate its secret; for a concurrent update, read the connection again and retry."
     )]
     OperatorConnectionConflict {
         /// Human-readable error message.
@@ -2449,13 +2531,14 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// The server has no usable key-encryption key for Operator connection secrets.
+    /// Stored-secret encryption could not seal or open an Operator connection
+    /// secret.
     #[error("[WYRD_OPERATOR_503_KEY_UNAVAILABLE] {message}")]
     #[wyrd_error(
         code = "WYRD_OPERATOR_503_KEY_UNAVAILABLE",
         status = 503,
         title = "Operator connection key unavailable",
-        remediation = "Restore the configured Operator key provider so it can supply the active key, then retry."
+        remediation = "Configure [kms] (WYRD_KMS_*) and restore its wrapping backend so it can serve the active and retained keys, then retry."
     )]
     OperatorKeyUnavailable {
         /// Human-readable error message.
@@ -2654,6 +2737,20 @@ pub enum WyrdError {
         remediation = "Send the documented query parameters or JSON body; details.field names the rejected part."
     )]
     GithubRequestInvalid {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A fresh review was requested for a pull request that cannot be reviewed now.
+    #[error("[WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE",
+        status = 409,
+        title = "Pull request not reviewable",
+        remediation = "Request a review only for an open, ready pull request of a repository whose selected Repository declares pull_request bindings; details.reason is not_found, closed, draft or no_bindings, and no work was accepted."
+    )]
+    GithubPullRequestNotReviewable {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -4211,8 +4308,13 @@ impl WyrdError {
             | Self::UnsupportedGrantType { message, details }
             | Self::InvalidState { message, details }
             | Self::OriginRefused { message, details }
+            | Self::MethodUnavailable { message, details }
             | Self::PasswordInvalid { message, details }
             | Self::PasswordAttempts { message, details }
+            | Self::SignupAttempts { message, details }
+            | Self::SignInAttempts { message, details }
+            | Self::SignupWorkspaceLimit { message, details }
+            | Self::SignupChallenge { message, details }
             | Self::OneTimeCodeInvalid { message, details }
             | Self::RecentLoginRequired { message, details }
             | Self::DeviceAuthorization { message, details }
@@ -4251,6 +4353,7 @@ impl WyrdError {
             | Self::GatewayUpstreamUnavailable { message, details }
             | Self::GatewayDeadlineExceeded { message, details }
             | Self::AuthVerifyUnavailable { message, details }
+            | Self::AuthorizationUnavailable { message, details }
             | Self::DiscoveryUnavailable { message, details }
             | Self::MissingRequiredField { message, details }
             | Self::PermissionUnauthenticated { message, details }
@@ -4335,7 +4438,6 @@ impl WyrdError {
             | Self::SdkStateConfigFrozen { message, details }
             | Self::SdkTelemetryFlushTimeout { message, details }
             | Self::SdkTelemetryFlushFailed { message, details }
-            | Self::SdkBifrostNotStarted { message, details }
             | Self::SdkBifrostClosed { message, details }
             | Self::SdkInvalidObservation { message, details }
             | Self::SdkCardKindMismatch { message, details }
@@ -4414,6 +4516,7 @@ impl WyrdError {
             | Self::GithubRepositoryInaccessible { message, details }
             | Self::GithubWebhookRefused { message, details }
             | Self::GithubRequestInvalid { message, details }
+            | Self::GithubPullRequestNotReviewable { message, details }
             | Self::SpecTriggerActivationMismatch { message, details }
             | Self::SpecInvalidServiceComponentKind { message, details }
             | Self::SpecUnboundVerifierPeer { message, details }
@@ -4653,6 +4756,15 @@ impl WyrdError {
         Self::WorkloadContextRequired {
             message: message.into(),
             details: serde_json::json!({ "reason": "workload_context_required" }),
+        }
+    }
+
+    /// Construct [`WyrdError::AuthorizationUnavailable`] for `reason`.
+    #[must_use]
+    pub fn authorization_unavailable(reason: &'static str) -> Self {
+        Self::AuthorizationUnavailable {
+            message: format!("current authorization state is unavailable: {reason}"),
+            details: serde_json::json!({ "reason": reason }),
         }
     }
 
@@ -5178,6 +5290,10 @@ mod tests {
                 message: "browser request origin refused".to_owned(),
                 details: serde_json::json!({}),
             },
+            WyrdError::MethodUnavailable {
+                message: "password sign-in is not available for this workspace".to_owned(),
+                details: serde_json::json!({ "reason": "method_unavailable" }),
+            },
             WyrdError::PasswordInvalid {
                 message: "username or password not accepted".to_owned(),
                 details: serde_json::json!({}),
@@ -5185,6 +5301,22 @@ mod tests {
             WyrdError::PasswordAttempts {
                 message: "too many password attempts".to_owned(),
                 details: serde_json::json!({ "retry_after_seconds": 900 }),
+            },
+            WyrdError::SignupAttempts {
+                message: "too many workspace signups".to_owned(),
+                details: serde_json::json!({ "retry_after_seconds": 3600 }),
+            },
+            WyrdError::SignInAttempts {
+                message: "too many sign-in starts".to_owned(),
+                details: serde_json::json!({ "retry_after_seconds": 3600 }),
+            },
+            WyrdError::SignupWorkspaceLimit {
+                message: "workspace limit reached".to_owned(),
+                details: serde_json::json!({}),
+            },
+            WyrdError::SignupChallenge {
+                message: "signup challenge not passed".to_owned(),
+                details: serde_json::json!({}),
             },
             WyrdError::OneTimeCodeInvalid {
                 message: "one-time code not accepted".to_owned(),
@@ -5240,6 +5372,10 @@ mod tests {
             },
             WyrdError::AuthVerifyUnavailable {
                 message: "permission resolver unavailable".to_owned(),
+                details: serde_json::json!({}),
+            },
+            WyrdError::AuthorizationUnavailable {
+                message: "authorization state unavailable".to_owned(),
                 details: serde_json::json!({}),
             },
             WyrdError::DiscoveryUnavailable {

@@ -97,7 +97,6 @@ fn actor(tenant: DataTenantId) -> Principal {
         PrincipalId::new(Uuid::now_v7()),
         PrincipalKind::User,
         tenant,
-        Vec::new(),
         PermissionSet::new(),
     )
 }
@@ -414,7 +413,7 @@ async fn execution_count(conn: &mut TenantConn<'_>) -> i64 {
 
 /// The direct accepted authority of `principal`, with no delegation chain.
 fn authority(principal: &Principal) -> AcceptedAuthority {
-    AcceptedAuthority::new(principal, &[])
+    AcceptedAuthority::new(principal, &[]).expect("representable")
 }
 
 /// The accepted authority of the binding owner's family account `principal`.
@@ -426,7 +425,6 @@ fn owner_authority(tenant: DataTenantId, principal: PrincipalId) -> AcceptedAuth
         principal,
         PrincipalKind::Service,
         tenant,
-        Vec::new(),
         PermissionSet::new(),
     ))
 }
@@ -939,6 +937,7 @@ async fn keyed_submissions_replay_conflict_and_scope_to_subject_and_actor() {
 
     let mut pairs = Vec::new();
     for accepted in [through(&alice, &bob), through(&carol, &bob)] {
+        let accepted = accepted.expect("representable");
         let pair = accepted.attribution();
         let keyed = submission(tenant, accepted, original_request.clone(), Some("retry-1"));
         let execution_id = submitted(&queue, &mut conn, &keyed).await;
@@ -1196,6 +1195,7 @@ async fn revocation_and_admission_order_on_the_principal() {
             cancelled: vec![CancelledExecution {
                 execution_id: late.execution_id,
                 verifier_card_uid: custom.clone(),
+                card_uid: first_card.clone(),
                 attribution: late.authority.attribution(),
             }],
         },
@@ -1234,6 +1234,7 @@ async fn revocation_and_admission_order_on_the_principal() {
         [CancelledExecution {
             execution_id: early.execution_id,
             verifier_card_uid: custom,
+            card_uid: second_card,
             attribution: early.authority.attribution(),
         }],
         "the revocation cancels the admitted execution"
@@ -1318,6 +1319,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
         [CancelledExecution {
             execution_id: occurrence.execution_id,
             verifier_card_uid: verifier,
+            card_uid: owner,
             attribution: authority.attribution(),
         }],
         "the admission returns what its fence cancelled"
@@ -2172,6 +2174,50 @@ async fn release_requeues_without_consuming_an_attempt() {
     assert_eq!(again.lease.execution_id, execution);
     assert_eq!(again.attempt, 1);
     assert_eq!(again.input, first.input);
+}
+
+/// Only an execution no claim ever leased reads as unclaimed.
+///
+/// A release refunds the attempt and returns the row to `pending`, so its
+/// status and attempt number look like a fresh execution's; whether it was
+/// claimed must still read `true` in both its status and its next claim,
+/// because the released attempt may have saved state.
+///
+/// # Panics
+/// Panics when a claim or status read fails, or either reports the wrong
+/// claim history.
+#[tokio::test]
+async fn a_released_execution_still_reads_as_claimed() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let actor = actor(fixture.data_tenant_id());
+    let queue = VerifierExecutionQueue::default();
+    let mut conn = fixture
+        .tenant_conn()
+        .await
+        .expect("tenant connection opens");
+    let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
+    let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
+    let binding = bind(&mut conn, &owner, &verifier, Vec::new()).await;
+    let execution = scheduled(&queue, &mut conn, binding).await;
+    assert!(!status(&queue, &mut conn, execution).await.claimed);
+
+    let first = claim(&queue, &mut conn).await;
+    assert!(
+        !first.claimed_before,
+        "the first claim finds no earlier lease"
+    );
+    assert!(status(&queue, &mut conn, execution).await.claimed);
+    queue
+        .release(&mut conn, first.lease, Duration::zero())
+        .await
+        .expect("release answers");
+
+    let released = status(&queue, &mut conn, execution).await;
+    assert_eq!(released.state.status, VerificationExecutionStatus::Pending);
+    assert!(released.claimed, "a released execution was still claimed");
+    let again = claim(&queue, &mut conn).await;
+    assert_eq!(again.attempt, 1);
+    assert!(again.claimed_before, "the reclaim sees the released lease");
 }
 
 /// A claim reports how long its execution waited past its due time and how long
@@ -4329,8 +4375,10 @@ fn pins(head: &str) -> PullRequestActivation {
             sha: head.repeat(40),
         },
         head_repository_id: Some(RepositoryId::new("42").expect("valid repository id")),
-        delivery_id: Uuid::now_v7().to_string(),
+        delivery_id: Some(Uuid::now_v7().to_string()),
+        request_key: None,
         generation: Uuid::now_v7(),
+        members: Vec::new(),
     }
 }
 
@@ -4359,6 +4407,7 @@ async fn stored_cancellations(
         expected.push(CancelledExecution {
             execution_id: *execution,
             verifier_card_uid: stored.verifier_card_uid,
+            card_uid: stored.card_uid,
             attribution: stored.attribution,
         });
     }
@@ -4426,6 +4475,10 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
         .expect("generation reserves")
         .outcome;
     assert_eq!((a.len(), superseded.len()), (2, 0));
+    let first = PullRequestActivation {
+        members: a.clone(),
+        ..first
+    };
     assert!(
         queue
             .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)

@@ -35,6 +35,7 @@ use wyrd_sql::queries::auth::{
     BrowserSessionAuthority, LiveBrowserSession, human_connection_is_active,
     insert_browser_session, live_browser_session, local_username, revoke_browser_session,
 };
+use wyrd_sql::row_types::auth::HumanLoginAnchor;
 
 use crate::audit::{LOGIN_OPERATION, principal_event};
 use crate::callback::audit_authorization_code_failure;
@@ -60,6 +61,10 @@ pub struct BrowserSession {
     /// Whether this is recent human sign-in proof: a password or provider
     /// session created in the last five minutes. A recovery session never is.
     pub recent: bool,
+    /// The human authentication the session was created through: a local
+    /// password revision or a provider connection revision. `None` for a
+    /// recovery session, which is never human sign-in proof.
+    pub anchor: Option<HumanLoginAnchor>,
 }
 
 /// A session just created, with the cookie value returned exactly once.
@@ -381,7 +386,12 @@ impl BrowserSessions {
             username,
             principal_kind: principal.kind.tag(),
             credential: session.credential,
-            permissions: permission_names(&principal.effective_permissions),
+            permissions: permission_names(
+                &principal
+                    .effective_permissions
+                    .flatten()
+                    .unwrap_or_default(),
+            ),
             expires_at: session.expires_at,
         })
     }
@@ -418,6 +428,9 @@ impl BrowserSessions {
             BrowserSessionAuthority::Password(_) => {
                 (TenantGrant::PasswordLogin, BrowserCredential::Password)
             }
+            BrowserSessionAuthority::Social(_) => {
+                (TenantGrant::OidcLogin, BrowserCredential::Social)
+            }
         };
         let verified = self.issuer.verify(conn, live.principal_id, grant).await?;
         Ok(BrowserSession {
@@ -425,6 +438,7 @@ impl BrowserSessions {
             credential,
             expires_at: live.expires_at,
             recent: live.recent && credential != BrowserCredential::ApiKey,
+            anchor: live.authority.human_anchor(),
         })
     }
 
@@ -472,6 +486,7 @@ pub(crate) async fn create_session(
         BrowserSessionAuthority::Connection(_) => BrowserCredential::Sso,
         BrowserSessionAuthority::ApiKey(_) => BrowserCredential::ApiKey,
         BrowserSessionAuthority::Password(_) => BrowserCredential::Password,
+        BrowserSessionAuthority::Social(_) => BrowserCredential::Social,
     };
     Ok(CreatedBrowserSession {
         cookie,
@@ -480,6 +495,7 @@ pub(crate) async fn create_session(
             credential,
             expires_at,
             recent: credential != BrowserCredential::ApiKey,
+            anchor: authority.human_anchor(),
         },
     })
 }

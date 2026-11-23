@@ -4,7 +4,7 @@
  * `@wyrd/testing` over repository Postgres, through the SDK, the MCP endpoint,
  * and the BFF's real browser session. Nothing here mocks the server.
  */
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -12,9 +12,9 @@ import { AppBridge, PostMessageTransport } from '@modelcontextprotocol/ext-apps/
 import type { Cookies } from '@sveltejs/kit';
 import { render } from '@testing-library/svelte';
 import { expect, vi } from 'vitest';
-import { TraceWaterfall, type RepositoryRow } from 'wyrd-ai-ui';
+import { StatStrip, TraceWaterfall, type RepositoryRow } from 'wyrd-ai-ui';
 import { z } from 'zod';
-import { Bifrost, Cards, GithubConnection, Principals, TableConfig, WyrdClient, WyrdState } from 'wyrd-ai';
+import { Bifrost, Cards, Gateway, GithubConnection, Principals, TableConfig, WyrdClient, WyrdState } from 'wyrd-ai';
 import { type NativeWyrdTestServer, signInGithubBrowser } from '@wyrd/testing';
 import {
   CardRefSchema,
@@ -23,7 +23,7 @@ import {
   loadCardHeader,
   loadCardInventory,
   loadExecution,
-  loadExecutionCharts,
+  loadExecutionDiscovery,
   loadGithubIntegration,
   loadPromptMessages,
   loadPromptVariables,
@@ -46,18 +46,24 @@ import {
   type ChartInput,
   type Executor,
   type QueryResult,
-  type WireRequest
+  type WireRequest,
+  bucketFor,
+  executionDiscoveryQuery,
+  facetsQuery,
+  statQueries,
+  traceOverviewReads
 } from 'wyrd-ai-ui/loaders';
 import { mcpExecutor } from 'wyrd-ai-ui/mcp';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { env } from '$env/dynamic/private';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, series, summary, timeseries } from '$lib/ui-fixtures';
-import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
+import { declarePolicy, exportOtlp, nanos, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
 import { POST as loadPanel } from '../routes/t/[tenantKey]/ui/load/+server';
 import { POST as cancelExecution } from '../routes/t/[tenantKey]/verify/executions/[executionId]/cancel/+server';
 import { GET as downloadPublication } from '../routes/t/[tenantKey]/verify/executions/[executionId]/download/+server';
 import { AGREES, assistantTest, judgeReply, toolCall, toolTurn } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
+import { configureGateway } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/local-development';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest, type DeclaredRef } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { load as loadExamplePage } from '../../../../../../examples/ui-app/src/routes/+page.server';
 import { POST as loadExamplePanel } from '../../../../../../examples/ui-app/src/routes/view/load/+server';
@@ -123,6 +129,8 @@ const LATENCY_CHART: ChartInput = {
   series: 'model'
 };
 const DENIED = 'WYRD_PERMISSION_403_DENIED_RBAC';
+/** A Bifrost query over tables the principal's grants do not cover. */
+const QUERY_FORBIDDEN = 'WYRD_VALA_403_QUERY_FORBIDDEN';
 
 /** Register the latency table as `client` and publish three rows inside {@link RANGE}. */
 async function seedLatency(server: { flushBifrost(): void }, client?: WyrdClient) {
@@ -243,7 +251,7 @@ test('TASK-003: Identical authorized reads', async ({ server, seeded }) => {
     const request: WireRequest = { op: 'bifrost.query', sql: LATENCY_CHART.sql, params: [RANGE.from, RANGE.to] };
     const [[direct], [tool]] = await Promise.all([nodeExecutor(reader).run([request]), readerMcp.executor.run([request])]);
     expect(tool).toEqual(direct);
-    expect(direct).toMatchObject({ ok: false, problem: { code: DENIED } });
+    expect(direct).toMatchObject({ ok: false, problem: { code: QUERY_FORBIDDEN } });
   } finally {
     await readerMcp.close();
   }
@@ -287,7 +295,7 @@ test('TASK-003: Actual four-host foundation proof', async ({ server, seeded }) =
   expect(populated.executed).toEqual({ sql: LATENCY_CHART.sql, params: [RANGE.from, RANGE.to] });
   expect((await loadChart(LATENCY_CHART, { ...node, range: BEFORE })).result).toMatchObject({ state: 'empty' });
   const cardReader = { executor: nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('ui_chart_denied', ['cards:read']) })) };
-  expect((await loadChart(LATENCY_CHART, { ...cardReader, range: RANGE })).result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
+  expect((await loadChart(LATENCY_CHART, { ...cardReader, range: RANGE })).result).toMatchObject({ state: 'denied', problem: { code: QUERY_FORBIDDEN } });
   const header = await loadCardHeader({ cardRef: seeded.model }, node);
   expect(header.result).toMatchObject({
     state: 'populated',
@@ -436,7 +444,7 @@ test('TASK-004: Authorized Observe across hosts', async ({ server, seeded }) => 
     loadFacetRail({ signal: 'traces', facets: ['service_name'] }, cardReader),
     loadStatStrip({ stats: ['traces'] }, cardReader)
   ]))
-    expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
+    expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: QUERY_FORBIDDEN } });
 
   // T4: the built HTML renders Observe panels through host tools/call alone.
   const doc = {
@@ -453,6 +461,216 @@ test('TASK-004: Authorized Observe across hosts', async ({ server, seeded }) => 
   expect(app.document.querySelector('[data-panel="list"]')?.textContent).toContain('invoke_agent support');
   expect(app.calls.map((call) => call.name)).toEqual(['bifrost.query', 'bifrost.query', 'bifrost.query']);
   expect(app.calls.find((call) => String(call.arguments.sql).includes("trace_id = decode($1, 'hex')"))?.arguments).toMatchObject({ params: [TRACE], max_rows: 10_000 });
+});
+
+/** One analytical read as the UI issues it. */
+type Read = { readonly sql: string; readonly params: readonly unknown[] };
+
+/** The audited original read `id`, test-only reference SQL, rebound to the fixture's range and `bucket`. */
+function originalRead(id: string, bucket: string, range: { from: string; to: string } = RANGE): Read {
+  const audit = JSON.parse(readFileSync(join(process.cwd(), '../../../../changes/active/verification-workflow-ui/design/query-audit/queries.json'), 'utf8')) as { queries: (Read & { id: string })[] };
+  const found = audit.queries.find((each) => each.id === id);
+  if (!found) throw new Error(`no audited query ${id}`);
+  const rest = found.params.slice(2).map((param, index) => (index === 0 && /^\d+ \w+$/.test(String(param)) ? bucket : param));
+  return { sql: found.sql, params: [range.from, range.to, ...rest] };
+}
+
+/** Run a page's reads together, as the page does, timing the batch from submission to its last terminal. */
+async function readAll(executor: Executor, reads: readonly Read[]): Promise<{ elapsed: number; values: QueryResult[] }> {
+  const started = performance.now();
+  const results = await executor.run(reads.map((read) => ({ op: 'bifrost.query', sql: read.sql, params: [...read.params] }) as WireRequest));
+  const elapsed = performance.now() - started;
+  return {
+    elapsed,
+    values: results.map((result, index) => {
+      if (!result.ok) throw new Error(`${reads[index].sql}: ${JSON.stringify(result.problem)}`);
+      return result.value as QueryResult;
+    })
+  };
+}
+
+/**
+ * The executed work of `reads`, one `EXPLAIN ANALYZE` at a time: scan operators,
+ * the rows they emitted, summed operator `elapsed_compute` and spills. Missing
+ * metrics count nothing; summed compute is not wall time.
+ */
+async function executedWork(executor: Executor, reads: readonly Read[]) {
+  const work = { statements: reads.length, scans: 0, scanned: 0, compute_ms: 0, spills: 0 };
+  const MS: Record<string, number> = { ns: 1e-6, µs: 1e-3, us: 1e-3, ms: 1, s: 1e3 };
+  for (const read of reads) {
+    const { values } = await readAll(executor, [{ sql: `EXPLAIN ANALYZE ${read.sql}`, params: read.params }]);
+    for (const line of values[0].rows.flatMap((row) => String(row[1]).split('\n'))) {
+      const count = (name: string) => Number(line.match(new RegExp(`${name}=([0-9.]+)`))?.[1] ?? 0);
+      const timed = line.match(/elapsed_compute=([0-9.]+)(ns|µs|us|ms|s)/);
+      if (/(DataSource|Scan|Memtable|Parquet)\w*Exec/.test(line)) {
+        work.scans += 1;
+        work.scanned += count('output_rows');
+      }
+      if (timed) work.compute_ms += Number(timed[1]) * MS[timed[2]];
+      work.spills += count('spill_count');
+    }
+  }
+  return { ...work, compute_ms: Math.round(work.compute_ms * 1000) / 1000 };
+}
+
+/** The value and its counts for facet `index` of a grouping-set facet read over `facets` columns. */
+const facetRows = (result: QueryResult, index: number, facets: number, counts = 1) =>
+  result.rows.filter((row) => Number(row[0]) === index).map((row) => [row[1 + index], ...row.slice(1 + facets, 1 + facets + counts)]);
+
+/** Add bundle comparisons to the diagnostic report, kept only where the run names a file. */
+function recordDiagnostics(bundles: Record<string, unknown>) {
+  const path = process.env.WYRD_QUERY_DIAGNOSTICS;
+  if (!path) return;
+  const kept = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>) : {};
+  writeFileSync(path, JSON.stringify({ ...kept, ...bundles }, null, 2));
+}
+
+/** Rows as sorted JSON, compared as a multiset. */
+const multiset = (rows: readonly (readonly unknown[])[]) => rows.map((row) => JSON.stringify(row)).sort();
+
+/** The bucket (`whole` 0) or range (`whole` 1) rows of a grouping-set read, keeping `names`. */
+const wholeRows = (result: QueryResult, whole: number, names: readonly string[]) =>
+  result.rows.filter((row) => Number(row[0]) === whole).map((row) => names.map((name) => row[result.columns.findIndex((column) => column.name === name)]));
+
+test('consolidated Observe bundles return the original results; EXPLAIN ANALYZE compares their work', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-consolidated'), ['admin'], 'ui-consolidated-admin');
+  await seedSignals(server, key, { trace: '4bf92f3577b34da6a3ce929d0e0e4736', service: 'ui-agent' });
+  await seedPopulated(server, key);
+  const run = nodeExecutor(WyrdClient.connect({ credential: key }));
+  const bucket = '15 minutes';
+  const original = (id: string) => originalRead(id, bucket);
+  const report: Record<string, unknown> = {};
+
+  // Traces overview and facets: five plus five reads were one overview pair plus one facet read.
+  const facetColumns = ['service_name', 'name', 'status_code', 'http_response_status_code', 'gen_ai_operation_name'];
+  const traceOriginal = [...['trace-spans', 'trace-errors', 'trace-duration', 'trace-totals', 'trace-durations'].map(original), ...facetColumns.map((column) => original(`trace-facet-${column}`))];
+  const overview = traceOverviewReads({}, RANGE, bucket);
+  const traceNew = [overview.spans, overview.roots, facetsQuery({ signal: 'traces', facets: facetColumns }, RANGE)];
+  const [before, after] = [await readAll(run, traceOriginal), await readAll(run, traceNew)];
+  expect(multiset(wholeRows(after.values[0], 0, ['at', 'spans']))).toEqual(multiset(before.values[0].rows));
+  expect(multiset(wholeRows(after.values[0], 0, ['at', 'errors']))).toEqual(multiset(before.values[1].rows));
+  expect(multiset(wholeRows(after.values[1], 0, ['at', 'p95', 'p50']))).toEqual(multiset(before.values[2].rows));
+  expect([...wholeRows(after.values[0], 1, ['spans', 'traces', 'error_traces', 'span_p95_ms'])[0], ...wholeRows(after.values[1], 1, ['p95', 'p50'])[0]]).toEqual([...before.values[3].rows[0], ...before.values[4].rows[0]]);
+  // Independent fixture facts: seventeen spans of fifteen traces, one span an error.
+  expect(before.values[3].rows[0].slice(0, 3)).toEqual([17, 15, 1]);
+  facetColumns.forEach((_, index) => {
+    expect(multiset(facetRows(after.values[2], index, facetColumns.length)), facetColumns[index]).toEqual(multiset(before.values[5 + index].rows));
+  });
+  // Each facet keeps its own first ten values plus the eleventh, by trace count then value; an empty value ranks by its count.
+  const ten = (prefix: string, from = 0) => Array.from({ length: 10 }, (_, n) => [`${prefix}-${String(n + from).padStart(2, '0')}`, 1]);
+  const [services, names, , statuses, operations] = facetColumns.map((_, index) => facetRows(after.values[2], index, facetColumns.length));
+  expect(services).toEqual([['svc-00', 2], ...ten('svc', 1)]);
+  expect(names).toEqual([['chat ranker', 1], ['execute_tool search', 1], ['invoke_agent support', 1], ...ten('op').slice(0, 8)]);
+  expect(statuses).toEqual([[null, 2], ...Array.from({ length: 10 }, (_, n) => [200 + n, 1])]);
+  expect(operations).toEqual([[null, 3], ...ten('gen')]);
+  report.traces = { original: { ...(await executedWork(run, traceOriginal)), elapsed_ms: Math.round(before.elapsed) }, consolidated: { ...(await executedWork(run, traceNew)), elapsed_ms: Math.round(after.elapsed) } };
+
+  // Logs facets: four reads were one.
+  const logColumns = ['severity_text', 'service_name', 'event_name', 'exception_type'];
+  const logOriginal = logColumns.map((column) => original(`logs-facet-${column}`));
+  const logNew = [facetsQuery({ signal: 'logs', facets: logColumns }, RANGE)];
+  const [logBefore, logAfter] = [await readAll(run, logOriginal), await readAll(run, logNew)];
+  logColumns.forEach((_, index) => {
+    // Severity also carries its number.
+    expect(multiset(facetRows(logAfter.values[0], index, logColumns.length, index === 0 ? 2 : 1)), logColumns[index]).toEqual(multiset(logBefore.values[index].rows));
+  });
+  const [severities, logServices, events, exceptions] = logColumns.map((_, index) => facetRows(logAfter.values[0], index, logColumns.length, index === 0 ? 2 : 1));
+  expect(severities).toEqual([['INFO', 14, 9], ['ERROR', 1, 17]]);
+  expect(logServices).toEqual([['svc-00', 2], ...ten('svc', 1)]);
+  expect(events).toEqual([[null, 2], ...ten('event')]);
+  expect(exceptions).toEqual([[null, 2], ...ten('Err')]);
+  report.logs = { original: { ...(await executedWork(run, logOriginal)), elapsed_ms: Math.round(logBefore.elapsed) }, consolidated: { ...(await executedWork(run, logNew)), elapsed_ms: Math.round(logAfter.elapsed) } };
+
+  // The stat strip: a total and a bucket read per stat were one read per population.
+  const stats = ['traces', 'spans', 'errors', 'duration_p95', 'invocations', 'logs', 'log_errors', 'tokens', 'calls', 'cost'] as const;
+  const statOriginal = stats.flatMap((stat) => [original(`stat-${stat}-total`), original(`stat-${stat}-buckets`)]);
+  const statNew = statQueries({ stats: [...stats] }, RANGE, bucket);
+  const [statBefore, statAfter] = [await readAll(run, statOriginal), await readAll(run, statNew)];
+  stats.forEach((stat, index) => {
+    const at = statNew.findIndex((plan) => plan.stats.includes(index));
+    const currency = stat === 'cost' ? ['currency'] : [];
+    expect(multiset(wholeRows(statAfter.values[at], 1, [`s${index}`, ...currency])), `${stat} total`).toEqual(multiset(statBefore.values[index * 2].rows));
+  });
+  // Every stat's loaded series is its original bucket read: the error stats record one bucket, the counts two.
+  const loaded = await loadStatStrip({ stats: [...stats] }, { executor: run, range: RANGE });
+  expect(loaded.result.state, JSON.stringify(loaded.result)).toBe('populated');
+  const strip = loaded.result.state === 'populated' ? loaded.result.data.stats : [];
+  const loadedOriginal = await readAll(run, stats.map((stat) => originalRead(`stat-${stat}-buckets`, bucketFor(RANGE))));
+  stats.forEach((stat, index) => expect(strip[index].series.rows, `${stat} buckets`).toEqual(loadedOriginal.values[index].rows));
+  expect(strip.map(({ series }) => series.rows.length)).toEqual([2, 2, 1, 2, 1, 2, 1, 0, 0, 0]);
+  // One recorded error bucket draws no trend line; the counts over both buckets draw one.
+  const view = render(StatStrip, loaded);
+  for (const [label, line] of [['Error spans', false], ['Error logs', false], ['Agent invocations', false], ['Spans', true], ['Log records', true]] as const)
+    expect(view.getByRole('img', { name: `${label} per bucket` }).querySelector('polyline') !== null, label).toBe(line);
+  view.unmount();
+  report.statstrip = { original: { ...(await executedWork(run, statOriginal)), elapsed_ms: Math.round(statBefore.elapsed) }, consolidated: { ...(await executedWork(run, statNew)), elapsed_ms: Math.round(statAfter.elapsed) } };
+  // The plan comparison is diagnostic evidence, kept only where the run names a file.
+  recordDiagnostics(report);
+});
+
+/** A gateway whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */
+const metered = serverTest({
+  perTest: true,
+  provider: ({ body }) => {
+    const reply = judgeReply('ok');
+    if (!body.includes('gpt-4o-nano')) return reply;
+    const { usage: _, ...unmetered } = reply.body as Record<string, unknown>;
+    return { ...reply, body: unmetered };
+  }
+});
+
+metered('gateway usage stats count tokens apart from calls and never add currencies', async ({ server }) => {
+  const client = WyrdClient.connect();
+  await configureGateway(client);
+  const gateway = await Gateway.connect({ client });
+  await gateway.putCapturePolicy({ mode: 'metadata', payload_fields: [] });
+  const priced = (model: string, currency: string, input: string, output: string) => ({
+    model: { deployment: 'openai', model },
+    version: `${model}-v1`,
+    currency,
+    effective_at: '2020-01-01T00:00:00Z',
+    active: true,
+    rates: [
+      { dimension: 'input_tokens', unit: '1m_tokens', price: input },
+      { dimension: 'output_tokens', unit: '1m_tokens', price: output }
+    ]
+  });
+  const call = async (model: string) => {
+    const answered = await client.httpAuth(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `openai/${model}`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answered.status, await answered.clone().text()).toBe(200);
+  };
+  // Active pricing has one currency at a time: one EUR call, then, repriced in USD, two USD calls and one unpriced call reporting no tokens.
+  const govern = (pricing: ReturnType<typeof priced>[]) => gateway.putGovernancePolicy({ limits: [], budgets: [], unknown_cost: 'allow_unpriced', pricing });
+  await govern([priced('gpt-4o-mini', 'EUR', '1', '4')]);
+  await call('gpt-4o-mini');
+  await govern([priced('gpt-4o', 'USD', '2', '8')]);
+  for (const model of ['gpt-4o', 'gpt-4o', 'gpt-4o-nano']) await call(model);
+  server.flushBifrost();
+  const hour = 3_600_000;
+  const now = Math.floor(Date.now() / hour) * hour;
+  const range = { from: new Date(now - hour).toISOString(), to: new Date(now + 2 * hour).toISOString() };
+  const run = nodeExecutor(client);
+  const stats = ['tokens', 'calls', 'cost'] as const;
+  const loaded = await loadStatStrip({ stats: [...stats] }, { executor: run, range });
+  expect(loaded.result.state, JSON.stringify(loaded.result)).toBe('populated');
+  const strip = loaded.result.state === 'populated' ? loaded.result.data.stats : [];
+  // Independent facts: eight tokens for each of three metered calls; four calls; 2·5 + 8·3 per million USD twice, 1·5 + 4·3 per million EUR once.
+  expect(strip.map(({ total }) => total.rows.map((row) => row.map(String)))).toEqual([[['24']], [['4']], [['0.000017', 'EUR'], ['0.000068', 'USD']]]);
+  // Totals and buckets equal the original per-stat reads.
+  const original = await readAll(run, stats.flatMap((stat) => [originalRead(`stat-${stat}-total`, bucketFor(range), range), originalRead(`stat-${stat}-buckets`, bucketFor(range), range)]));
+  stats.forEach((stat, index) => {
+    expect(multiset(strip[index].total.rows), `${stat} total`).toEqual(multiset(original.values[index * 2].rows));
+    // The original orders buckets by time alone, so currencies within one bucket compare as a multiset.
+    expect(multiset(strip[index].series.rows), `${stat} buckets`).toEqual(multiset(original.values[index * 2 + 1].rows));
+  });
+  // The strip shows each currency's own amount, never their sum.
+  const view = render(StatStrip, loaded);
+  expect([...view.container.querySelectorAll('.value')].map((each) => each.textContent)).toEqual(['24', '4', '0.000017 EUR', '0.000068 USD']);
+  view.unmount();
 });
 
 test('TASK-004: Metric windows count every recorded value', async ({ server }) => {
@@ -644,16 +862,17 @@ test('card and prompt components use authorized host reads and actions', async (
   // A principal without card permission sees each component denied and no dependent read.
   const runs: WireRequest[][] = [];
   const queryOnly = nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('ui_cards_denied', ['bifrost_query:read']) }));
-  const denied: { executor: Executor } = { executor: { run: ((requests, signal) => (runs.push([...requests]), queryOnly.run(requests, signal))) as Executor['run'] } };
+  // Each loader stands alone here: a page's panels share one context, and with it one read of each Card.
+  const denied = (): { executor: Executor } => ({ executor: { run: ((requests, signal) => (runs.push([...requests]), queryOnly.run(requests, signal))) as Executor['run'] } });
   for (const loaded of await Promise.all([
-    loadCardInventory({}, denied),
-    loadCardFacts({ cardRef: agent }, denied),
-    loadRelationshipList({ cardRef: agent }, denied),
-    loadArtifactTable({ cardRef: seeded.model }, denied),
-    loadPromptMessages({ cardRef: prompt }, denied),
-    loadPromptVariables({ cardRef: prompt }, denied),
-    loadUsedBy({ cardRef: prompt }, denied),
-    loadVersionDiff({ cardRef: prompt }, denied)
+    loadCardInventory({}, denied()),
+    loadCardFacts({ cardRef: agent }, denied()),
+    loadRelationshipList({ cardRef: agent }, denied()),
+    loadArtifactTable({ cardRef: seeded.model }, denied()),
+    loadPromptMessages({ cardRef: prompt }, denied()),
+    loadPromptVariables({ cardRef: prompt }, denied()),
+    loadUsedBy({ cardRef: prompt }, denied()),
+    loadVersionDiff({ cardRef: prompt }, denied())
   ]))
     expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
   expect(runs.every((requests) => requests.length === 1)).toBe(true);
@@ -779,8 +998,8 @@ test('an exact Verifier definition and where it runs load through every authoriz
   // A principal without card permission sees both denied after one read each.
   const runs: WireRequest[][] = [];
   const queryOnly = nodeExecutor(WyrdClient.connect({ credential: server.scopedApiKey('ui_verifier_denied', ['bifrost_query:read']) }));
-  const denied: { executor: Executor } = { executor: { run: ((requests, signal) => (runs.push([...requests]), queryOnly.run(requests, signal))) as Executor['run'] } };
-  for (const loaded of [await loadVerifierDefinition({ cardRef: review }, denied), await loadRunsOn({ cardRef: review }, denied)])
+  const denied = (): { executor: Executor } => ({ executor: { run: ((requests, signal) => (runs.push([...requests]), queryOnly.run(requests, signal))) as Executor['run'] } });
+  for (const loaded of [await loadVerifierDefinition({ cardRef: review }, denied()), await loadRunsOn({ cardRef: review }, denied())])
     expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
   expect(runs.map((requests) => requests.length)).toEqual([1, 1]);
 
@@ -1217,8 +1436,8 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
 
   // Another tenant reads none of them, by ID alone, through either host.
   const outsider = WyrdClient.connect({ credential: server.bootstrapServiceInTenant(server.seedTenant('ui-judged-foreign'), ['admin'], 'ui-judged-admin') });
-  // A principal that may read executions only: the recorded state loads, and the Card and query reads are each denied apart.
-  const limited = WyrdClient.connect({ credential: server.scopedApiKey('ui_judged_narrow', ['verifier:read']) });
+  // A principal that may read executions only: the recorded judgments and the retained inputs load, and the Verifier's definition, a separate Card read, is denied.
+  const limited = WyrdClient.connect({ credential: server.scopedApiKey('ui_judged_narrow', ['executions:read']) });
   const [foreignMcp, narrowMcp] = [await mcpOver(server.baseUrl, outsider), await mcpOver(server.baseUrl, limited)];
   try {
     for (const [surface, foreign, narrow] of [['node', nodeExecutor(outsider), nodeExecutor(limited)], ['mcp', foreignMcp.executor, narrowMcp.executor]] as const) {
@@ -1229,7 +1448,7 @@ judged('a judged execution shows its judgments, accepted inputs, completed detai
       expect(partial.invocations, surface).toBeUndefined();
       expect([partial.definition, partial.inputs], surface).toMatchObject([
         { state: 'denied', problem: { code: DENIED } },
-        { state: 'denied', problem: { code: DENIED } }
+        { state: 'populated', data: { kind: 'json', value: 'no' } }
       ]);
     }
   } finally {
@@ -1314,16 +1533,54 @@ judged('Verify lists executions with and without a recorded result as one author
     return loaded.result.data.facets.map((facet) => facet.values);
   };
 
-  // Unfinished work: a runner claims one execution and holds it while its hosted step waits for memory. The list finds it by its
-  // recorded status, with no verdict, as its own exact read says.
+  // The Verify discovery read runs over the same population: its facets and both charts count every listed execution.
+  const discovered = await loadExecutionDiscovery({ signal: 'executions', facets: ['status', 'verdict', 'verifier_card_uid'] }, { executor: nodeExecutor(client), range });
+  const listed = await all({}, nodeExecutor(client));
+  if (discovered.facets.result.state !== 'populated') throw new Error(JSON.stringify(discovered.facets.result));
+  expect(discovered.facets.result.data.facets.map((facet) => total(facet.values))).toEqual(Array(3).fill(listed.length));
+  expect(discovered.facets.result.data.facets.map((facet) => facet.values.rows)).toEqual((await facets([], nodeExecutor(client))).map((values) => values.rows));
+  for (const chart of [discovered.charts.verdicts, discovered.charts.verifiers]) {
+    if (chart.result.state !== 'populated') throw new Error(JSON.stringify(chart.result));
+    expect(total(chart.result.data)).toBe(listed.length);
+  }
+  const verifierCount = new Set(listed.map((each) => each.verifier_card_uid)).size;
+  expect([discovered.charts.verifierSeries.top.length, discovered.charts.verifierSeries.more]).toEqual([Math.min(3, verifierCount), Math.max(0, verifierCount - 3)]);
+
+  // The discovery read returns what the original seven facet and two chart reads did; EXPLAIN ANALYZE compares their work.
+  const discoveryColumns = ['status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id'];
+  const discovery = executionDiscoveryQuery({ signal: 'executions', facets: discoveryColumns }, range);
+  const discoveryBucket = String(discovery.params.find((param) => /^\d+ \w+$/.test(String(param))));
+  const verifyOriginal = [...discoveryColumns.map((column) => `verify-facet-${column}`), 'verify-chart-verdict', 'verify-chart-verifier'].map((id) => originalRead(id, discoveryBucket, range));
+  const [verifyBefore, verifyAfter] = [await readAll(nodeExecutor(client), verifyOriginal), await readAll(nodeExecutor(client), [discovery])];
+  const of = (facet: number, names: readonly string[]) =>
+    verifyAfter.values[0].rows.filter((row) => Number(row[0]) === facet).map((row) => names.map((name) => row[verifyAfter.values[0].columns.findIndex((column) => column.name === name)]));
+  discoveryColumns.forEach((column, index) => expect(multiset(of(index, [`f${index}`, 'n'])), column).toEqual(multiset(verifyBefore.values[index].rows)));
+  expect(multiset(of(7, ['at', 'verdict', 'n']))).toEqual(multiset(verifyBefore.values[7].rows));
+  // The top three Verifiers keep their rows; the rest fold into one row per bucket.
+  const kept = of(8, ['at', 'verifier', 'n']).filter((row) => row[1] !== null);
+  const folded = new Map(of(8, ['at', 'verifier', 'n']).filter((row) => row[1] === null).map((row) => [String(row[0]), Number(row[2])]));
+  const namedUids = new Set(kept.map((row) => row[1]));
+  expect(multiset(kept)).toEqual(multiset(verifyBefore.values[8].rows.filter((row) => namedUids.has(row[1]))));
+  const others = new Map<string, number>();
+  for (const row of verifyBefore.values[8].rows.filter((each) => !namedUids.has(each[1]))) others.set(String(row[0]), (others.get(String(row[0])) ?? 0) + Number(row[2]));
+  expect(folded).toEqual(others);
+  recordDiagnostics({
+    verify: {
+      original: { ...(await executedWork(nodeExecutor(client), verifyOriginal)), elapsed_ms: Math.round(verifyBefore.elapsed) },
+      consolidated: { ...(await executedWork(nodeExecutor(client), [discovery])), elapsed_ms: Math.round(verifyAfter.elapsed) }
+    }
+  });
+
+  // Unfinished work: under contended memory each claim returns a queued execution to the queue, so it is listed once, unfinished,
+  // with no verdict.
   const memory = server.occupyHostedMemory(64 << 20);
   const claimed = await counter.run('agent').observe.submit('adds-one', { answer: 2 });
   if (claimed.kind !== 'queued') throw new Error('adds-one queues an execution');
-  server.waitForHostedWaiters(1, 60_000);
   const running = claimed.execution.id;
   server.flushBifrost();
-  const held = await nodeExecutor(client).run([{ op: 'verification.get_execution', execution_id: running }]);
-  expect((await page({ where: [{ column: 'status', value: 'running' }] }, nodeExecutor(client))).rows.map((each) => [each.execution_id, each.status, each.verdict])).toEqual([[running, held[0].ok && held[0].value.status, null]]);
+  const unfinished = (await all({}, nodeExecutor(client))).filter((row) => row.execution_id === running);
+  expect(unfinished.map((row) => row.verdict)).toEqual([null]);
+  expect(['queued', 'pending']).toContain(unfinished[0].status);
   // Given memory it finishes, and the list follows its newest recorded status.
   memory.release();
   await claimed.execution.wait({ timeoutMs: 60_000 });
@@ -1364,7 +1621,7 @@ judged('Verify lists executions with and without a recorded result as one author
 
       // Facets and both charts count the same population the pages hold.
       const [statuses, verdicts, verifiers] = await facets([], executor);
-      const charts = await loadExecutionCharts({}, { executor, range });
+      const { charts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status', 'verdict', 'verifier_card_uid'] }, { executor, range });
       if (charts.verdicts.result.state !== 'populated' || charts.verifiers.result.state !== 'populated') throw new Error(`${surface}: ${JSON.stringify(charts)}`);
       expect([total(statuses), total(verdicts), total(verifiers), total(charts.verdicts.result.data), total(charts.verifiers.result.data)], surface).toEqual(Array(5).fill(rows.length));
       const count = (read: QueryResult, value: unknown) => Number(read.rows.find((each) => each[0] === value)?.[1] ?? 0);
@@ -1398,7 +1655,7 @@ judged('Verify lists executions with and without a recorded result as one author
   const outsider = { executor: nodeExecutor(WyrdClient.connect({ credential: foreignKey })), range };
   expect((await loadRecordTable({ signal: 'executions' }, outsider)).result.state).toBe('empty');
   expect((await loadFacetRail({ signal: 'executions', facets: ['status', 'verdict'] }, outsider)).result.state).toBe('empty');
-  const foreignCharts = await loadExecutionCharts({}, outsider);
+  const { charts: foreignCharts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status'] }, outsider);
   expect([foreignCharts.verdicts.result.state, foreignCharts.verifiers.result.state]).toEqual(['empty', 'empty']);
   // `verifier:read` alone opens exact executions but grants no discovery read: every panel is denied whole.
   const narrowKey = server.scopedApiKey('ui_verify_narrow', ['verifier:read']);
@@ -1411,7 +1668,7 @@ judged('Verify lists executions with and without a recorded result as one author
     }
   };
   const narrow = { executor: countingExecutor, range };
-  const refusedCharts = await loadExecutionCharts({}, narrow);
+  const { charts: refusedCharts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status'] }, narrow);
   for (const loaded of [await loadRecordTable({ signal: 'executions' }, narrow), await loadFacetRail({ signal: 'executions', facets: ['status'] }, narrow), refusedCharts.verdicts, refusedCharts.verifiers])
     expect(loaded.result).toMatchObject({ state: 'denied', problem: { code: DENIED } });
   // The list, the facets and the two charts together sent one batch each, and nothing was read after a refusal.
@@ -1439,7 +1696,7 @@ judged('Verify lists executions with and without a recorded result as one author
   expect(idsOf(answered)).toEqual(failedIds);
 
   // Each chart is a plain Chart panel over the same population: the BFF and the custom app count every execution the pages hold.
-  const charts = await loadExecutionCharts({}, { executor: nodeExecutor(client), range });
+  const { charts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status'] }, { executor: nodeExecutor(client), range });
   const everything = (await all({}, nodeExecutor(client))).length;
   for (const chart of [charts.verdicts, charts.verifiers]) {
     const chartBody = JSON.stringify({ component: 'Chart', input: chart.input, range });
@@ -1456,7 +1713,7 @@ judged('Verify lists executions with and without a recorded result as one author
     expect(await loadRecordTable({ signal: 'executions' }, { executor: narrowMcp.executor, range })).toMatchObject(refusal);
     expect((await loadRecordTable({ signal: 'executions' }, { executor: foreignMcp.executor, range })).result.state).toBe('empty');
     expect((await loadFacetRail({ signal: 'executions', facets: ['status', 'verdict'] }, { executor: foreignMcp.executor, range })).result.state).toBe('empty');
-    const foreignMcpCharts = await loadExecutionCharts({}, { executor: foreignMcp.executor, range });
+    const { charts: foreignMcpCharts } = await loadExecutionDiscovery({ signal: 'executions', facets: ['status'] }, { executor: foreignMcp.executor, range });
     expect([foreignMcpCharts.verdicts.result.state, foreignMcpCharts.verifiers.result.state]).toEqual(['empty', 'empty']);
   } finally {
     await narrowMcp.close();
@@ -1729,7 +1986,7 @@ traced('a session judgment cites an exact trace: the citation leads to its pinne
   const { principalId, key } = await runtimeAccount({ kind: 'Service', name: coding.root.name });
   // The judge reads spans as the Service, which needs the tool and query grants.
   server.scopedApiKey('ui_live_reader', ['tool:invoke', 'bifrost_query:read']);
-  await (await Principals.connect()).grantRole(principalId, 'ui_live_reader');
+  await (await Principals.connect()).bind({ subject: { principal: { id: principalId, kind: 'service' } }, role: 'ui_live_reader', scope: 'all' });
   const token = await WyrdClient.connect().accessToken();
   /** The binding of `owner` that judges a session when it ends. */
   const sessionBinding = async (owner: Exact) => {
@@ -1811,15 +2068,15 @@ traced('a session judgment cites an exact trace: the citation leads to its pinne
     }
 
     // A principal that may read executions but not traces still sees the citation; the trace itself is refused to it, and the refusal is drawn.
-    const narrowClient = WyrdClient.connect({ credential: server.scopedApiKey('ui_traced_narrow', ['verifier:read']) });
+    const narrowClient = WyrdClient.connect({ credential: server.scopedApiKey('ui_traced_narrow', ['executions:read']) });
     const narrowMcp = await mcpOver(server.baseUrl, narrowClient);
     try {
       for (const [surface, narrow] of [['node', nodeExecutor(narrowClient)], ['mcp', narrowMcp.executor]] as const) {
         expect((await recorded(narrow, surface)).requirements, surface).toEqual(before.requirements);
         const refused = await loadTraceWaterfall({ traceId: SESSION_TRACE }, { executor: narrow });
-        expect(refused.result, surface).toMatchObject({ state: 'denied', problem: { code: DENIED } });
+        expect(refused.result, surface).toMatchObject({ state: 'denied', problem: { code: QUERY_FORBIDDEN } });
         const drawn = render(TraceWaterfall, refused);
-        expect(drawn.container.textContent, surface).toContain(DENIED);
+        expect(drawn.container.textContent, surface).toContain(QUERY_FORBIDDEN);
         expect(drawn.container.textContent, surface).not.toContain('edit-file');
         drawn.unmount();
       }

@@ -47,7 +47,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_verify::blocks::{Checkpoints, Decisions, DriftChecks, EngineError, HostWork};
 use wyrd_runtime::AcceptedAuthority;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Attribution, PrincipalId};
+use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId};
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::card::operator::DriftCounts;
 use wyrd_spec::card::verifier::VerifierSpec;
@@ -56,7 +56,9 @@ use wyrd_spec::ids::{ApprovalId, CardUid, ExecutionId, SlotName, VerificationRes
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_spec::verification::execution::{ExecutedOutcome, InputDeclaration};
-use wyrd_spec::verification::state::{ExecutionIdentity, RecordedApproval, TerminalSelection};
+use wyrd_spec::verification::state::{
+    ExecutionIdentity, ExecutionState, RecordedApproval, TerminalSelection,
+};
 use wyrd_spec::verification::{DriftWindow, VerificationError, VerificationVerdict};
 use wyrd_spec::verification::{TaskId, VerificationExecutionStatus, VerifierReadiness};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
@@ -522,7 +524,7 @@ impl VerifierRunner {
                 return self
                     .record(
                         tenant,
-                        frozen,
+                        run,
                         &custody,
                         (TerminalStatus::Errored, error),
                         deadline,
@@ -556,7 +558,7 @@ impl VerifierRunner {
             let outcome = if deadline <= tokio::time::Instant::now() {
                 timed_out()
             } else {
-                self.compute(tenant, run, &verifier.spec, system, &state, telemetry)
+                self.compute(tenant, run, &verifier, system, &state, telemetry)
                     .await
             };
             match outcome {
@@ -631,33 +633,21 @@ impl VerifierRunner {
     async fn record(
         &self,
         tenant: DataTenantId,
-        frozen: Frozen<'_>,
+        run: &ClaimedExecution,
         custody: &Custody,
         (status, error): (TerminalStatus, VerificationError),
         deadline: tokio::time::Instant,
         lease: &HeldLease,
     ) -> Transition {
+        let frozen = Frozen::attempt(run);
         let execution_id = frozen.run.execution_id;
         let Some(system) = system_principal(custody.system) else {
             tracing::warn!(%execution_id, "the tenant has no SYSTEM principal; the failure is not recorded in the execution state");
             return Transition::Terminate(status, error);
         };
-        let recovered = async {
-            let query = self
-                .reader(tenant, system, None)
-                .await
-                .map_err(|error| StateError::Unavailable(error.to_string()))?;
-            RunState::accepted(
-                &self.state,
-                tenant,
-                execution_id,
-                &InputResolver::new(&query, None),
-            )
-            .await
-        };
-        let (revision, accepted) = match recovered.await {
+        let (revision, accepted) = match self.accepted(tenant, run, system, None).await {
             Ok(recovered) => recovered,
-            Err(unavailable) => return state_failure(execution_id, &unavailable),
+            Err(transition) => return transition,
         };
         let identity = accepted
             .identity
@@ -702,15 +692,11 @@ impl VerifierRunner {
         deadline: tokio::time::Instant,
         lease: &HeldLease,
     ) -> Result<RunState, Transition> {
-        let execution_id = run.lease.execution_id;
-        let query = self
-            .reader(tenant, system, Some(&run.authority))
-            .await
-            .map_err(|error| {
-                state_failure(execution_id, &StateError::Unavailable(error.to_string()))
-            })?;
-        RunState::recover(
-            &self.state,
+        let (revision, accepted) = self
+            .accepted(tenant, run, system, Some(&run.authority))
+            .await?;
+        Ok(RunState::at(
+            self.state.resources.workloads().clone(),
             Arc::clone(&self.outbox),
             tenant,
             frozen.row(
@@ -719,10 +705,58 @@ impl VerifierRunner {
             ),
             deadline,
             lease.lost().clone(),
-            &InputResolver::new(&query, None),
+            accepted,
+            revision,
+        ))
+    }
+
+    /// The accepted revision and state of claimed `run`, read as `system`
+    /// serving `served`.
+    ///
+    /// An execution no earlier claim leased starts fresh at revision 0 with
+    /// no read, since only a lease holder writes its state. Otherwise the
+    /// recovery reads are new Verification work: pressure admits them now or
+    /// the attempt defers, exactly as the engine's own reads do, so a paused
+    /// process never queues queries for work it would not run.
+    ///
+    /// # Errors
+    /// Returns the [`Transition`] the attempt ends in when pressure refuses
+    /// it or the state cannot be used.
+    async fn accepted(
+        &self,
+        tenant: DataTenantId,
+        run: &ClaimedExecution,
+        system: PrincipalId,
+        served: Option<&AcceptedAuthority>,
+    ) -> Result<(i64, ExecutionState), Transition> {
+        let execution_id = run.lease.execution_id;
+        if !run.claimed_before {
+            return Ok((0, ExecutionState::fresh()));
+        }
+        let recovered = crate::verification::hosted::blocks::as_one_operation(
+            &self.state,
+            tenant,
+            Some(tokio::time::Instant::now()),
+            async {
+                let recovered = async {
+                    let query = self
+                        .reader(tenant, system, served)
+                        .await
+                        .map_err(|error| StateError::Unavailable(error.to_string()))?;
+                    RunState::accepted(execution_id, &InputResolver::new(&query, None)).await
+                };
+                Ok(recovered.await)
+            },
         )
-        .await
-        .map_err(|error| state_failure(execution_id, &error))
+        .await;
+        match recovered {
+            Ok(Ok(recovered)) => Ok(recovered),
+            Ok(Err(error)) => Err(state_failure(execution_id, &error)),
+            Err(_) => Err(Transition::Defer(failure(
+                RUNTIME_BUSY,
+                "process memory pressure pauses new executions",
+            ))),
+        }
     }
 
     /// Prepare the claimed execution's frozen input, then run the engine
@@ -736,7 +770,7 @@ impl VerifierRunner {
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
-        spec: &Arc<VerifierSpec>,
+        verifier: &Target,
         system: PrincipalId,
         state: &Arc<RunState>,
         telemetry: &ExecutionTelemetry,
@@ -749,17 +783,22 @@ impl VerifierRunner {
             {
                 return outcome;
             }
-            let prepared = match self.prepare(tenant, run, spec, system, telemetry).await {
+            let prepared = match self
+                .prepare(tenant, run, &verifier.spec, system, telemetry)
+                .await
+            {
                 Ok(mut prepared) => self
-                    .deferred(tenant, run, spec, system, state, &mut prepared.1)
+                    .deferred(tenant, run, &verifier.spec, system, state, &mut prepared.1)
                     .await
                     .map(|()| prepared),
                 Err(outcome) => Err(outcome),
             };
             match prepared {
                 Ok(prepared) => {
-                    self.dispatch(tenant, run, spec, system, state, telemetry, &work, prepared)
-                        .await
+                    self.dispatch(
+                        tenant, run, verifier, system, state, telemetry, &work, prepared,
+                    )
+                    .await
                 }
                 Err(outcome) => outcome,
             }
@@ -917,7 +956,7 @@ impl VerifierRunner {
         Ok(())
     }
 
-    /// Run `spec` over the claimed execution's `prepared` input.
+    /// Run `verifier` over the claimed execution's `prepared` input.
     ///
     /// The engine executes as the authority accepted with the execution,
     /// executed by `system`, with model calls attributed to the verified Card
@@ -936,7 +975,7 @@ impl VerifierRunner {
         &self,
         tenant: DataTenantId,
         run: &ClaimedExecution,
-        spec: &Arc<VerifierSpec>,
+        verifier: &Target,
         system: PrincipalId,
         state: &Arc<RunState>,
         telemetry: &ExecutionTelemetry,
@@ -944,12 +983,17 @@ impl VerifierRunner {
         (drift, evidence, routes, run_id): Prepared,
     ) -> EngineOutcome {
         let caller = Caller::accepted(&run.authority, system);
+        let verifier_scope = CardPermissionScope::version(
+            verifier.verifier.kind.clone(),
+            verifier.verifier.name.clone(),
+            run.verifier_card_uid.clone(),
+        );
         let engine = telemetry.time(Phase::Setup, || {
             self.blocks.engine(
                 &self.state,
                 Execution {
                     caller: &caller,
-                    verifier: &run.verifier_card_uid,
+                    verifier: &verifier_scope,
                     routes: &routes,
                     subject: GatewayCallContext {
                         workload_card_uid: run
@@ -988,7 +1032,7 @@ impl VerifierRunner {
             .with_approvals(decisions)
             .with_host_work(work.clone());
         match engine
-            .run(Arc::clone(spec), evidence, state.deadline())
+            .run(Arc::clone(&verifier.spec), evidence, state.deadline())
             .await
         {
             Ok(outcome) => EngineOutcome::Completed(outcome),
@@ -1211,6 +1255,7 @@ impl VerifierRunner {
                 ScribeWrite::status(
                     run.lease.execution_id,
                     &run.verifier_card_uid,
+                    &run.card_uid,
                     status,
                     run.attribution,
                     occurred_at,
@@ -1494,7 +1539,7 @@ impl LeasedWork for VerifierRunner {
             "task_start_delay_us",
             u64::try_from(spawned_at.elapsed().as_micros()).unwrap_or(u64::MAX),
         );
-        self.attempt(tenant, &run, verifier, loaded, &stop, &abandon)
+        Box::pin(self.attempt(tenant, &run, verifier, loaded, &stop, &abandon))
             .instrument(span)
             .await
     }
@@ -1529,6 +1574,7 @@ impl VerifierRunner {
             ScribeWrite::status(
                 run.lease.execution_id,
                 &run.verifier_card_uid,
+                &run.card_uid,
                 VerificationExecutionStatus::Running,
                 run.attribution,
                 claim.claimed_at,

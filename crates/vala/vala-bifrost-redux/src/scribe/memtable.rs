@@ -18,11 +18,12 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::Accumulator as _;
+use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
 use crate::contracts::ScribeError;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::wal::ScribeAppendMeta;
+use crate::scribe::wal::{ContentDigest, ScribeAppendMeta};
 use crate::tables::fields::PARQUET_FIELD_ID;
 
 /// Estimated Arrow bytes at which the active generation rotates.
@@ -541,7 +542,13 @@ impl Memtable {
                 }
             })?;
             let rows_accepted = batch.num_rows();
-            let (data_digest, data_len) = crate::scribe::preprocess::logical_data_identity(&batch)?;
+            let (data_digest, data_len) = if crate::scribe::preprocess::is_content_derived(
+                Uuid::from_bytes(replayed_meta.batch_id),
+            ) {
+                (ContentDigest::default(), 0)
+            } else {
+                crate::scribe::preprocess::logical_data_identity(&batch)?
+            };
             statistics.push(batch_statistics(&batch));
             batches.push(batch);
             metas.push(ScribeAppendMeta {
@@ -2213,6 +2220,97 @@ impl AppendTail {
     }
 }
 
+/// A capture's recorded batch bounds, read through one projection.
+///
+/// A pruning predicate planned over the projected fields asks for a projected
+/// column; it is answered from the source column the projection reads
+/// unchanged (`kept`), and a cast or null-filled column is unknown, exactly as
+/// the projected bounds [`ReadableSource::prepare`] builds would answer.
+struct RecordedBounds<'a> {
+    /// Every captured batch's recorded bounds under the source schema.
+    recorded: datafusion::common::pruning::PrunableStatistics,
+    /// The schema the predicate was planned over.
+    projected: &'a Schema,
+    /// The schema the bounds were recorded under.
+    source: &'a Schema,
+    /// Per projected column, the source column it reads unchanged.
+    kept: &'a [Option<usize>],
+}
+
+impl RecordedBounds<'_> {
+    /// Returns the source column answering projected `column`, if any.
+    fn source(&self, column: &datafusion::common::Column) -> Option<datafusion::common::Column> {
+        let at = self.projected.index_of(column.name()).ok()?;
+        let source = (*self.kept.get(at)?)?;
+        Some(datafusion::common::Column::new_unqualified(
+            self.source.field(source).name(),
+        ))
+    }
+}
+
+impl datafusion::common::pruning::PruningStatistics for RecordedBounds<'_> {
+    fn min_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.recorded.min_values(&self.source(column)?)
+    }
+
+    fn max_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.recorded.max_values(&self.source(column)?)
+    }
+
+    fn min_values_for_path(
+        &self,
+        column: &datafusion::common::Column,
+        field_path: &[String],
+    ) -> Option<arrow::array::ArrayRef> {
+        self.recorded
+            .min_values_for_path(&self.source(column)?, field_path)
+    }
+
+    fn max_values_for_path(
+        &self,
+        column: &datafusion::common::Column,
+        field_path: &[String],
+    ) -> Option<arrow::array::ArrayRef> {
+        self.recorded
+            .max_values_for_path(&self.source(column)?, field_path)
+    }
+
+    fn null_counts_for_path(
+        &self,
+        column: &datafusion::common::Column,
+        field_path: &[String],
+    ) -> Option<arrow::array::ArrayRef> {
+        self.recorded
+            .null_counts_for_path(&self.source(column)?, field_path)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.recorded.num_containers()
+    }
+
+    fn null_counts(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.recorded.null_counts(&self.source(column)?)
+    }
+
+    fn row_counts(&self) -> Option<arrow::array::ArrayRef> {
+        self.recorded.row_counts()
+    }
+
+    fn contained(
+        &self,
+        column: &datafusion::common::Column,
+        values: &std::collections::HashSet<ScalarValue>,
+    ) -> Option<arrow::array::BooleanArray> {
+        self.recorded.contained(&self.source(column)?, values)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Projected batch bounds `ReadableSource::prepare` built on this thread.
+    static PROJECTED_BOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One bucket's or generation's batches, captured under the memtable read
 /// locks and projected only after they are released.
 ///
@@ -2327,31 +2425,68 @@ impl ReadableSource {
                 .iter()
                 .enumerate()
                 .all(|(at, column)| *column == Some(at));
+        let batches = self.batch_count();
+        // Prune first on each batch's recorded bounds, read through the
+        // projection, so only a batch the predicate may match pays for its
+        // projected bounds below.
+        let recorded = pruning.map(|pruning| {
+            let unknown = Arc::new(Statistics::new_unknown(&self.schema));
+            let recorded = self
+                .runs
+                .iter()
+                .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
+                .map(|bounds| Arc::clone(bounds.unwrap_or(&unknown)))
+                .collect();
+            pruning.keep_with(&RecordedBounds {
+                recorded: datafusion::common::pruning::PrunableStatistics::new(
+                    recorded,
+                    Arc::clone(&self.schema),
+                ),
+                projected: &schema,
+                source: &self.schema,
+                kept: &kept,
+            })
+        });
+        let pruned = Arc::new(Statistics::new_unknown(&schema));
         let mut statistics: Vec<Arc<Statistics>> = self
             .runs
             .iter()
             .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
-            .map(|recorded| match recorded {
-                Some(bounds) if whole => Arc::clone(bounds),
-                Some(bounds) => Arc::new(Statistics {
-                    num_rows: bounds.num_rows,
-                    total_byte_size: Precision::Absent,
-                    column_statistics: kept
-                        .iter()
-                        .map(|column| {
-                            column.map_or_else(ColumnStatistics::new_unknown, |column| {
-                                bounds.column_statistics[column].clone()
-                            })
+            .enumerate()
+            .map(|(index, bounds)| {
+                if recorded.as_ref().is_some_and(|keep| !keep[index]) {
+                    return Arc::clone(&pruned);
+                }
+                match bounds {
+                    Some(bounds) if whole => Arc::clone(bounds),
+                    Some(bounds) => {
+                        #[cfg(test)]
+                        PROJECTED_BOUNDS.with(|built| built.set(built.get() + 1));
+                        Arc::new(Statistics {
+                            num_rows: bounds.num_rows,
+                            total_byte_size: Precision::Absent,
+                            column_statistics: kept
+                                .iter()
+                                .map(|column| {
+                                    column.map_or_else(ColumnStatistics::new_unknown, |column| {
+                                        bounds.column_statistics[column].clone()
+                                    })
+                                })
+                                .collect(),
                         })
-                        .collect(),
-                }),
-                None => Arc::new(Statistics::new_unknown(&schema)),
+                    }
+                    None => Arc::new(Statistics::new_unknown(&schema)),
+                }
             })
             .collect();
-        let keep = pruning.map(|pruning| {
-            let keep = pruning.keep(&statistics, statistics.len());
+        let keep = pruning.zip(recorded).map(|(pruning, keep)| {
             if self.bound_identities(pruning, &schema, &kept, &keep, &mut statistics) {
-                pruning.keep(&statistics, statistics.len())
+                pruning
+                    .keep(&statistics, batches)
+                    .into_iter()
+                    .zip(&keep)
+                    .map(|(identity, recorded)| identity && *recorded)
+                    .collect()
             } else {
                 keep
             }
@@ -2904,52 +3039,95 @@ impl PreparedSource {
     /// [`AdaptedRequirements::evaluate`]). A predicate that does not evaluate
     /// filters nothing here; the query's own filter still runs.
     ///
+    /// The batches at `ats` of `run` evaluate together: their physical
+    /// projections are concatenated into one batch first, so each step below
+    /// runs once for all of them. Every one of them stores its columns in
+    /// [`Self::physical`]'s layout (see [`LiveBatch::joins`]).
+    ///
     /// The output grows the query's reservation by the allocations it does
-    /// not share with its captured batch. While the batch is filtered or
-    /// reconstructed, a workspace reservation beside it holds the batches it
-    /// copies; it is released before the output is reserved, so an
-    /// allocation the output keeps from it is charged once.
+    /// not share with its captured batches. While the batches are joined,
+    /// filtered, or reconstructed, workspace reservations beside them hold
+    /// the batches evaluation copies; they are released before the output is
+    /// reserved, so an allocation the output keeps from them is charged once.
     ///
     /// # Errors
     ///
-    /// Returns an internal error when Variant reconstruction, Arrow cast,
-    /// requirement evaluation, or batch assembly fails, or the query's pool
-    /// refuses the workspace or the output.
+    /// Returns an internal error when concatenation, Variant reconstruction,
+    /// Arrow cast, requirement evaluation, or batch assembly fails, or the
+    /// query's pool refuses a workspace or the output.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `ats` is empty or names a batch `run` does not hold.
     fn evaluate(
         &self,
         run: usize,
-        at: usize,
+        ats: &[usize],
         mut statistics: Arc<Statistics>,
     ) -> Result<Option<(RecordBatch, Arc<Statistics>)>, ScribeError> {
         let source = &self.source;
-        let batch = &source.runs[run].batches[at];
-        count_examined(
-            batch,
-            source.runs[run].statistics.get(at).map(AsRef::as_ref),
-            &self.projection,
-        );
+        let appends = &source.runs[run];
+        for &at in ats {
+            count_examined(
+                &appends.batches[at],
+                appends.statistics.get(at).map(AsRef::as_ref),
+                &self.projection,
+            );
+        }
+        let batch = &appends.batches[ats[0]];
         let refused = |error: datafusion::error::DataFusionError| ScribeError::Internal {
             detail: format!("live-tail query memory refused: {error}"),
         };
+        // Every batch the output keeps derives from the source columns the
+        // projection reads, so only their allocations can be shared with it;
+        // they are collected once for every charge against these batches.
+        let captured = crate::scribe::memory::allocations(ats.iter().flat_map(|&at| {
+            self.projection.iter().filter_map(move |(_, source)| {
+                source.map(|column| appends.batches[at].column(column))
+            })
+        }));
+        let projected = |at: usize| {
+            physical_projection(
+                &appends.batches[at],
+                &self.schema,
+                &self.projection,
+                Some(&self.physical),
+            )
+        };
+        let joined = self.query.new_empty();
+        let (mut physical, held) = if let [at] = ats {
+            (projected(*at), captured.clone())
+        } else {
+            let parts: Vec<RecordBatch> = ats.iter().map(|&at| projected(at)).collect();
+            let physical =
+                arrow::compute::concat_batches(&self.physical, &parts).map_err(|error| {
+                    ScribeError::Internal {
+                        detail: format!("live-tail batch concatenation failed: {error}"),
+                    }
+                })?;
+            joined
+                .try_resize(crate::scribe::memory::unshared_beyond(
+                    std::slice::from_ref(&physical),
+                    captured.clone(),
+                ))
+                .map_err(refused)?;
+            // `joined` charges the concatenation, so a batch held below
+            // shares its allocations as it shares the captured ones.
+            let mut held = captured.clone();
+            held.extend(crate::scribe::memory::allocations(physical.columns()));
+            held.sort_unstable();
+            held.dedup();
+            (physical, held)
+        };
         let workspace = self.query.new_empty();
-        // Every batch held below derives from the source columns the
-        // projection reads, so only their allocations can be shared; they
-        // are collected once for every charge against this batch.
-        let captured = crate::scribe::memory::allocations(
-            self.projection
-                .iter()
-                .filter_map(|(_, source)| source.map(|column| batch.column(column))),
-        );
-        let hold = |held: &[RecordBatch]| {
+        let hold = |batches: &[RecordBatch]| {
             workspace
                 .try_resize(crate::scribe::memory::unshared_beyond(
-                    held,
-                    captured.clone(),
+                    batches,
+                    held.clone(),
                 ))
                 .map_err(refused)
         };
-        let mut physical =
-            physical_projection(batch, &self.schema, &self.projection, Some(&self.physical));
         let batch = if let Some((requirements, adapted)) = &self.requirements {
             let Some((batch, evaluated)) = adapted.evaluate(
                 requirements,
@@ -2984,9 +3162,10 @@ impl PreparedSource {
             }
             source.logical_batch(&self.schema, &self.projection, &physical)?
         };
-        // The workspace is gone once the output exists, so the query takes
-        // over whatever allocations the output kept from it.
+        // The workspaces are gone once the output exists, so the query takes
+        // over whatever allocations the output kept from them.
         drop(workspace);
+        drop(joined);
         self.query
             .try_grow(crate::scribe::memory::unshared_beyond(
                 std::slice::from_ref(&batch),
@@ -3024,6 +3203,55 @@ impl LiveBatch {
         &self.statistics
     }
 
+    /// Returns the rows the captured batch holds before evaluation.
+    pub(crate) fn rows(&self) -> usize {
+        self.source.source.runs[self.run].batches[self.at].num_rows()
+    }
+
+    /// Whether [`Self::evaluate_joined`] can evaluate `other` together with
+    /// this batch: both are batches of one prepared read and append run, and
+    /// both store the read's columns in its physical layout, so their
+    /// physical projections concatenate.
+    pub(crate) fn joins(&self, other: &Self) -> bool {
+        let stores_like = |batch: &Self| {
+            stores_like(
+                &self.source.source.runs[batch.run].batches[batch.at],
+                &self.source.projection,
+                &self.source.physical,
+            )
+        };
+        Arc::ptr_eq(&self.source, &other.source)
+            && self.run == other.run
+            && stores_like(self)
+            && stores_like(other)
+    }
+
+    /// Evaluates `batches`, each joining the first (see [`Self::joins`]), as
+    /// one: their rows, in order, filtered, projected, and reconstructed in
+    /// one pass, or `None` when no row is kept or `batches` is empty. A lone
+    /// batch evaluates in whatever layout it stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when one of several batches does not join
+    /// the first, or
+    /// [`Self::evaluate`]'s error.
+    pub(crate) fn evaluate_joined(batches: &[Self]) -> Result<Option<RecordBatch>, ScribeError> {
+        let Some(first) = batches.first() else {
+            return Ok(None);
+        };
+        if batches.len() > 1 && !batches.iter().all(|batch| first.joins(batch)) {
+            return Err(ScribeError::Internal {
+                detail: "live-tail batches evaluated together do not join".to_owned(),
+            });
+        }
+        let ats: Vec<usize> = batches.iter().map(|batch| batch.at).collect();
+        Ok(first
+            .source
+            .evaluate(first.run, &ats, Arc::clone(&first.bounds))?
+            .map(|(batch, _)| batch))
+    }
+
     /// Filters, projects, and reconstructs the batch now, returning its rows
     /// in the read's output columns, or `None` when no row is kept.
     ///
@@ -3031,10 +3259,11 @@ impl LiveBatch {
     ///
     /// Returns an internal error when evaluation fails or the query's pool
     /// refuses what it allocates (see [`PreparedSource::evaluate`]).
+    #[cfg(test)]
     pub(crate) fn evaluate(&self) -> Result<Option<RecordBatch>, ScribeError> {
         Ok(self
             .source
-            .evaluate(self.run, self.at, Arc::clone(&self.bounds))?
+            .evaluate(self.run, &[self.at], Arc::clone(&self.bounds))?
             .map(|(batch, _)| batch))
     }
 
@@ -3049,7 +3278,7 @@ impl LiveBatch {
         let source = &self.source.source;
         Ok(self
             .source
-            .evaluate(self.run, self.at, Arc::clone(&self.bounds))?
+            .evaluate(self.run, &[self.at], Arc::clone(&self.bounds))?
             .map(|(batch, statistics)| ReadableBatch {
                 partition_day: source.seal_key.partition.time(),
                 wal_lsn_max: source.runs[self.run].wal_lsns[self.at],
@@ -3116,19 +3345,7 @@ fn physical_projection(
         })
         .collect();
     let physical = cached
-        .filter(|cached| {
-            projection
-                .iter()
-                .zip(cached.fields())
-                .all(|((_, source), field)| {
-                    source.is_none_or(|column| {
-                        let stored = stored.field(column);
-                        stored.data_type() == field.data_type()
-                            && stored.is_nullable() == field.is_nullable()
-                            && stored.metadata() == field.metadata()
-                    })
-                })
-        })
+        .filter(|cached| stores_like(batch, projection, cached))
         .map_or_else(
             || {
                 Arc::new(Schema::new(
@@ -3152,6 +3369,28 @@ fn physical_projection(
         &arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
     .expect("columns taken from one batch share its row count and their own fields")
+}
+
+/// Whether `batch` stores every column `projection` reads in a field of the
+/// type, nullability, and metadata of `physical`'s field for it, so its
+/// [`physical_projection`] is in `physical`'s layout.
+fn stores_like(
+    batch: &RecordBatch,
+    projection: &[(FieldRef, Option<usize>)],
+    physical: &Schema,
+) -> bool {
+    let stored = batch.schema_ref();
+    projection
+        .iter()
+        .zip(physical.fields())
+        .all(|((_, source), field)| {
+            source.is_none_or(|column| {
+                let stored = stored.field(column);
+                stored.data_type() == field.data_type()
+                    && stored.is_nullable() == field.is_nullable()
+                    && stored.metadata() == field.metadata()
+            })
+        })
 }
 
 /// Computes one append batch's exact row count, every column's byte size,
@@ -3707,6 +3946,71 @@ pub(crate) mod tests {
         assert_eq!(lsns(None), vec![1, 2]);
     }
 
+    /// A capture read prunes on each batch's recorded bounds before building
+    /// projected bounds, so only the batch the predicate may match pays for
+    /// its projected statistics, and the read returns exactly that batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the capture cannot be taken or read, the wrong batches are
+    /// returned, or projected bounds are built for a pruned batch.
+    #[test]
+    fn capture_read_projects_bounds_only_for_batches_recorded_bounds_keep() {
+        let memtable = Memtable::new();
+        let key = make_test_seal_key();
+        let written = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        for (lsn, id) in [(1, 10_i64), (2, 50), (3, 90)] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&written),
+                vec![
+                    Arc::new(Int64Array::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![id])),
+                ],
+            )
+            .expect("batch");
+            memtable
+                .insert(&key, make_test_meta(lsn), batch)
+                .expect("insert");
+        }
+        let required = Arc::new(Schema::new(vec![written.field(0).clone()]));
+        let pruning = crate::scan_sizing::BatchPruning::try_new(
+            &required,
+            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                datafusion::physical_expr::expressions::col("id", &required).expect("id column"),
+                datafusion::logical_expr::Operator::Eq,
+                datafusion::physical_expr::expressions::lit(50_i64),
+            )),
+        )
+        .expect("pruning plans");
+        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
+            .expect("locks")
+            .expect("no registry to wait on");
+        let partitions = key.partition.time()..=key.partition.time();
+        PROJECTED_BOUNDS.with(|built| built.set(0));
+
+        let batches = capture
+            .read(
+                &partitions,
+                required.fields(),
+                Some(&pruning),
+                None,
+                &unbounded_pool(),
+            )
+            .expect("capture read")
+            .evaluated()
+            .expect("batches evaluate");
+
+        let lsns: Vec<u64> = batches
+            .iter()
+            .map(|batch| batch.wal_lsn_max.as_u64())
+            .collect();
+        assert_eq!(lsns, vec![2]);
+        assert_eq!(PROJECTED_BOUNDS.with(std::cell::Cell::get), 1);
+    }
+
     /// A batch storing its projected columns as the first batch did reuses
     /// that batch's physical schema; one storing a column in another type
     /// gets a schema of its own.
@@ -3740,6 +4044,76 @@ pub(crate) mod tests {
         assert!(!Arc::ptr_eq(&other.schema(), &cached));
         assert_eq!(other.schema().field(0).name(), "id");
         assert_eq!(other.schema().field(0).data_type(), &DataType::Utf8);
+    }
+
+    /// Appends of one source and run join, and evaluate together as one
+    /// batch holding every row in the order given, examining each row once;
+    /// an append of another generation joins none of them, evaluates alone,
+    /// and is refused in a group with them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the joins differ, the joined rows differ from the appends'
+    /// rows, a row is examined other than once, the lone batch does not
+    /// evaluate, or the mixed group evaluates.
+    #[test]
+    fn appends_of_one_run_evaluate_joined_as_one_batch() {
+        use arrow::array::AsArray as _;
+
+        let memtable = Memtable::new();
+        let key = make_test_seal_key();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let insert = |lsn: u64, ids: Vec<i64>| {
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                    .expect("batch");
+            memtable
+                .insert(&key, make_test_meta(lsn), batch)
+                .expect("insert");
+        };
+        insert(1, vec![0]);
+        memtable.freeze(&key).expect("older generation");
+        insert(2, vec![1, 2]);
+        insert(3, vec![3]);
+        insert(4, vec![4, 5]);
+        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
+            .expect("locks")
+            .expect("no registry to wait on");
+        let partitions = key.partition.time()..=key.partition.time();
+        let read = capture
+            .read(&partitions, schema.fields(), None, None, &unbounded_pool())
+            .expect("capture read");
+        let lsn = |batch: &LiveBatch| {
+            batch
+                .readable()
+                .expect("evaluates")
+                .expect("rows")
+                .wal_lsn_max
+                .as_u64()
+        };
+        let (older, current): (Vec<&LiveBatch>, Vec<&LiveBatch>) =
+            read.batches.iter().partition(|batch| lsn(batch) == 1);
+        let current: Vec<LiveBatch> = current.into_iter().cloned().collect();
+
+        assert!(current.iter().all(|batch| current[0].joins(batch)));
+        assert!(!current.iter().any(|batch| older[0].joins(batch)));
+        let before = live_scan_for_test().0;
+        let joined = LiveBatch::evaluate_joined(&current)
+            .expect("evaluates")
+            .expect("rows");
+        assert_eq!(live_scan_for_test().0 - before, 5);
+        assert_eq!(
+            joined
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values(),
+            &[1, 2, 3, 4, 5]
+        );
+        let alone = LiveBatch::evaluate_joined(&[older[0].clone()])
+            .expect("a lone batch evaluates")
+            .expect("rows");
+        assert_eq!(alone.num_rows(), 1);
+        assert!(LiveBatch::evaluate_joined(&[current[0].clone(), older[0].clone()]).is_err());
     }
 
     /// Identity bounds are each column's byte-ordered extremes, skipping
@@ -4599,9 +4973,9 @@ pub(crate) mod tests {
         ScribeAppendMeta {
             batch_id: [0u8; 16],
             schema_fingerprint: [0; 32],
-            data_digest: [0; 32],
+            data_digest: [0; 16],
             data_len: 0,
-            payload_digest: [0; 32],
+            payload_digest: [0; 16],
             payload_len: 0,
             slice_index: 0,
             slice_count: 1,
@@ -4840,7 +5214,7 @@ pub(crate) mod tests {
                     crate::scribe::wal::ScribeAppendPayloadIdentity {
                         batch_id: [8u8; 16],
                         schema_fingerprint: [0; 32],
-                        data_digest: [0; 32],
+                        data_digest: [0; 16],
                         data_len: 0,
                         slice_index: 0,
                         slice_count: 1,

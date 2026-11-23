@@ -13,17 +13,22 @@ use axum::extract::{Extension, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
+use wyrd_auth::browser_sessions::BrowserSession;
 use wyrd_auth::cli_logins::{CliLogins, DEVICE_VERIFICATION_PATH};
 use wyrd_spec::auth::{
-    DeviceAuthorization, DeviceAuthorizationRequest, OAuthClientId, OAuthErrorResponse,
-    TokenRevocationRequest,
+    DeviceAuthorization, DeviceAuthorizationRequest, OAuthClientId, OAuthErrorCode,
+    OAuthErrorResponse, TokenRevocationRequest,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::TenantSlug;
 use wyrd_spec::request_id::RequestId;
+use wyrd_sql::row_types::auth::HumanLoginAnchor;
 
+use crate::auth::browser::{browser_sessions, session_cookies};
 use crate::auth::oauth::{ClientForm, OAuthError, OAuthForm, no_store};
+use crate::auth::source::RequestSource;
 use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::components::platform::social::admit_sign_in;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
@@ -48,12 +53,17 @@ pub(crate) fn cli_logins(state: &AppState) -> Result<CliLogins, WyrdError> {
 ///
 /// The public client `wyrd-cli` identifies itself with `client_id`; another
 /// client is `unauthorized_client`. Like `POST /auth/browser/login` it
-/// appends no audit event: it evaluates no principal permission.
+/// appends no audit event: it evaluates no principal permission, and it is
+/// first counted in its source's sign-in window, so a refused start records
+/// no device authorization.
 ///
 /// # Errors
 /// Answers the RFC 6749 §5.2 body for a malformed request, an unidentified
 /// or other client, and every refusal of [`CliLogins::authorize`]: an
-/// unknown tenant or one without SSO is `invalid_request`.
+/// unknown tenant or one without SSO is `invalid_request`. An exhausted
+/// sign-in window answers `429` `temporarily_unavailable` with
+/// `Retry-After`; a start that cannot be admitted is `503`
+/// `temporarily_unavailable`.
 #[utoipa::path(
     post,
     path = "/auth/device_authorization",
@@ -67,6 +77,9 @@ pub(crate) fn cli_logins(state: &AppState) -> Result<CliLogins, WyrdError> {
           a tenant without SSO, or `unauthorized_client`",
           body = OAuthErrorResponse),
         (status = 401, description = "`invalid_client`", body = OAuthErrorResponse),
+        (status = 429, description = "`temporarily_unavailable`: too many sign-in starts \
+          from this source", body = OAuthErrorResponse,
+          headers(("Retry-After" = u64, description = "Seconds until the window ends"))),
         (status = 500, description = "`server_error`", body = OAuthErrorResponse),
         (status = 503, description = "`temporarily_unavailable`", body = OAuthErrorResponse)
     ),
@@ -80,15 +93,45 @@ pub async fn device_authorization(
     State(state): State<AppState>,
     RequestOrigin(origin): RequestOrigin,
     headers: HeaderMap,
+    RequestSource(source): RequestSource,
     form: OAuthForm,
 ) -> Result<Response, OAuthError> {
     let OAuthClientId::WyrdCli = crate::auth::oauth::require_client(&headers, &form)?;
     let request: DeviceAuthorizationRequest = form.decode()?;
+    match admit_sign_in(&state, source).await {
+        Ok(()) => {}
+        Err(error @ WyrdError::SignInAttempts { .. }) => return Ok(slow_start(&error)),
+        Err(error) => return Err(OAuthError::request(error)),
+    }
     let device = cli_logins(&state)?
         .authorize(&request.tenant, &origin)
         .await
         .map_err(OAuthError::request)?;
     Ok(no_store(StatusCode::OK, Json(device)))
+}
+
+/// The `429` RFC 6749 §5.2 refusal of a device start whose source's
+/// sign-in window is exhausted (`error`): `temporarily_unavailable` with its
+/// Wyrd code and `Retry-After` set to the whole seconds until the window
+/// ends.
+fn slow_start(error: &WyrdError) -> Response {
+    tracing::info!(wyrd_code = error.code(), %error, "device start refused");
+    let mut response = no_store(
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(OAuthErrorResponse {
+            error: OAuthErrorCode::TemporarilyUnavailable,
+            error_description: None,
+            code: Some(error.code().to_owned()),
+        }),
+    );
+    if let WyrdError::SignInAttempts { details, .. } = error
+        && let Some(seconds) = details["retry_after_seconds"].as_u64()
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 /// Query of the verification page: the tenant, and the user code when the
@@ -167,8 +210,10 @@ pub async fn device_page(Query(query): Query<DeviceQuery>) -> Response {
 ///
 /// Only a form posted from the origin the request arrived at is accepted, so
 /// another site cannot approve its own code in the person's browser. Approve
-/// redirects (`303`) to the tenant's provider sign-in, bound to the code's
-/// device authorization; Deny ends the CLI's login.
+/// with a recent password or provider session for the tenant records that
+/// session's human anchor and answers `200`; without one it redirects
+/// (`303`) to the tenant's provider sign-in, bound to the code's device
+/// authorization. Deny ends the CLI's login.
 ///
 /// # Errors
 /// Answers a plain `400` page for an unknown, expired, or denied code, a
@@ -179,8 +224,8 @@ pub async fn device_page(Query(query): Query<DeviceQuery>) -> Response {
     path = "/auth/device",
     request_body(content = DeviceForm, content_type = "application/x-www-form-urlencoded"),
     responses(
-        (status = 200, description = "The code was denied", content_type = "text/html",
-          body = String),
+        (status = 200, description = "The code was approved with the recent session, or denied",
+          content_type = "text/html", body = String),
         (status = 303, description = "Approved; sign in at the tenant's provider",
           headers(("Location" = String, description = "Provider authorization URL"))),
         (status = 400, description = "The code is unknown, expired, or denied",
@@ -215,10 +260,28 @@ pub async fn device_decision(
         ));
     }
     let result = match form.decision {
-        DeviceDecision::Approve => logins
-            .approve(&form.tenant, &form.user_code, &origin)
-            .await
-            .map(|url| Redirect::to(url.as_str()).into_response()),
+        DeviceDecision::Approve => match signed_in(&state, &headers, &form.tenant).await? {
+            Some((session, anchor)) => logins
+                .approve_signed_in(
+                    &form.tenant,
+                    &form.user_code,
+                    session.verified.principal.tenant_id,
+                    session.verified.principal.id,
+                    anchor,
+                )
+                .await
+                .map(|()| {
+                    page(
+                        StatusCode::OK,
+                        "<h1>Login approved</h1><p>Return to your terminal. You can close this \
+                         page.</p>",
+                    )
+                }),
+            None => logins
+                .approve(&form.tenant, &form.user_code, &origin)
+                .await
+                .map(|url| Redirect::to(url.as_str()).into_response()),
+        },
         DeviceDecision::Deny => logins.deny(&form.tenant, &form.user_code).await.map(|()| {
             page(
                 StatusCode::OK,
@@ -235,6 +298,38 @@ pub async fn device_decision(
         )),
         other => other.map_err(WyrdErrorResponse::from),
     }
+}
+
+/// The recent human browser session the request presents for
+/// `tenant_route_key`, with the human anchor it was created through, which is
+/// fresh proof to approve a device login.
+///
+/// Only a password or provider session created in the last five minutes
+/// counts; a recovery session, an older session, a cookie for another tenant
+/// and a cookie that no longer resolves all yield `None`, so the approval
+/// falls back to the provider sign-in.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_500_INTERNAL` when no browser-session owner is
+/// configured.
+async fn signed_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    tenant_route_key: &TenantSlug,
+) -> Result<Option<(BrowserSession, HumanLoginAnchor)>, WyrdErrorResponse> {
+    let Some(cookie) = session_cookies(headers)
+        .into_iter()
+        .find_map(|(label, value)| (label.as_ref() == Some(tenant_route_key)).then_some(value))
+    else {
+        return Ok(None);
+    };
+    let sessions = browser_sessions(state)?;
+    Ok(sessions
+        .resolve(&cookie)
+        .await
+        .ok()
+        .filter(|session| session.recent)
+        .and_then(|session| session.anchor.map(|anchor| (session, anchor))))
 }
 
 /// A plain HTML page with `body`, which may not be framed.

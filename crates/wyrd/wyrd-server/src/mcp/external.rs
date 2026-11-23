@@ -46,7 +46,7 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_spec::reference::CardRef;
 
-use crate::components::operators::keys::OperatorKeys;
+use crate::components::operators::secrets::OperatorSecrets;
 use crate::postgres::ServerPostgres;
 use crate::state::registry_db_error;
 
@@ -185,7 +185,7 @@ pub struct ExternalMcp {
     /// Tenant-scoped registry reads.
     postgres: Arc<ServerPostgres>,
     /// Opens the tenant's sealed Operator connection secrets.
-    keys: Arc<OperatorKeys>,
+    secrets: OperatorSecrets,
     /// Where a connection and its authorization requests may go.
     destinations: Arc<Destinations>,
     /// Live connections by tenant and exact Card.
@@ -195,17 +195,17 @@ pub struct ExternalMcp {
 impl ExternalMcp {
     /// Own external connections over `postgres` under the destination policy
     /// `http`, plus the operator's allowlisted `private_origins`, opening
-    /// tenant client identities with `keys`.
+    /// tenant client identities with `secrets`.
     #[must_use]
     pub fn new(
         postgres: Arc<ServerPostgres>,
-        keys: Arc<OperatorKeys>,
+        secrets: OperatorSecrets,
         http: ScreenedHttp,
         private_origins: Vec<HttpsOrigin>,
     ) -> Self {
         Self {
             postgres,
-            keys,
+            secrets,
             destinations: Arc::new(Destinations {
                 http: http.with_timeout(REQUEST_TIMEOUT),
                 private_origins,
@@ -570,7 +570,7 @@ impl ExternalMcp {
             )
         };
         let plaintext = self
-            .keys
+            .secrets
             .open(tenant, &stored)
             .await
             .map_err(|_| unusable())?;

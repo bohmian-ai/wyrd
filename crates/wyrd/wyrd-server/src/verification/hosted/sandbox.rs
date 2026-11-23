@@ -179,6 +179,11 @@ impl Sandbox {
     /// returned hold drops, raising the pressure the process samples and
     /// refusing retained inputs that do not fit in `leave`.
     ///
+    /// The held bytes are verification work, as a memory-heavy run's would
+    /// be, so contended pressure holds new Python operations in their
+    /// admission wait until enough of the hold is released. Pressure is
+    /// sampled once at once, so the next operation already sees the hold.
+    ///
     /// Memory other owners release while the hold lives is absorbed into it
     /// soon after, so the free bytes return to `leave`.
     ///
@@ -188,9 +193,13 @@ impl Sandbox {
     #[must_use]
     pub fn occupy_for_test(&self, leave: u64) -> OccupiedForTest {
         let memory = self.memory.clone();
-        let charge = Arc::new(std::sync::Mutex::new(Some(
-            memory.charge_infallible(memory.available().saturating_sub(leave)),
-        )));
+        let operation = self.workloads.begin(Workload::Verification, None, None);
+        let mut held = memory.charge_infallible(memory.available().saturating_sub(leave));
+        held.attribute(&operation);
+        // Sample now so work arriving before the next periodic sample already
+        // sees the hold; that sample restores the parent's real commitment.
+        self.workloads.sample(0);
+        let charge = Arc::new(std::sync::Mutex::new(Some(held)));
         let held = Arc::clone(&charge);
         let pin = tokio::spawn(async move {
             loop {
@@ -211,7 +220,11 @@ impl Sandbox {
                 changed.await;
             }
         });
-        OccupiedForTest { charge, pin }
+        OccupiedForTest {
+            charge,
+            pin,
+            _operation: operation,
+        }
     }
 
     /// Hold every Python operation inside its admission wait, counted by
@@ -368,9 +381,9 @@ impl Sandbox {
     /// only paths the code can reach; every other OS call, host function, or
     /// undefined name is refused inside the sandbox.
     ///
-    /// The operation is admitted as `tenant`'s verification work, waiting while
-    /// process pressure pauses it, then charges the code and globals it
-    /// retains. No new session starts while any worker's telemetry is stale.
+    /// The operation first charges the code and globals it retains, so inputs
+    /// that cannot fit are refused at once, then is admitted as `tenant`'s
+    /// verification work, waiting while process pressure pauses it. No new session starts while any worker's telemetry is stale.
     /// The worker's observed bytes are attributed to the operation while it
     /// holds the worker. Python holds one CPU lane only while a turn runs; a
     /// program suspended on host calls or a `/work` writer holds none. Under
@@ -452,6 +465,15 @@ impl Sandbox {
         let retained = u64::try_from(retained).unwrap_or(u64::MAX);
         let victim = CancellationToken::new();
         let waited = Instant::now();
+        // The inputs are materialized now: ones that cannot fit are Busy at
+        // once, never a wait the deadline ends.
+        let mut held = self.memory.try_charge(retained).map_err(|_| {
+            refused(
+                "memory",
+                waited,
+                "process memory cannot hold the Python operation now",
+            )
+        })?;
         let operation = envelopes
             .time(Envelope::Capacity, async {
                 self.waiting.fetch_add(1, Ordering::Relaxed);
@@ -486,13 +508,6 @@ impl Sandbox {
             .await?;
         metrics::histogram!(VERIFICATION_HOSTED_WAIT_SECONDS, "outcome" => "granted")
             .record(waited.elapsed().as_secs_f64());
-        let mut held = self.memory.try_charge(retained).map_err(|_| {
-            refused(
-                "memory",
-                waited,
-                "process memory cannot hold the Python operation now",
-            )
-        })?;
         held.attribute(&operation);
         let context = operation.context();
         let _active = (
@@ -1050,6 +1065,8 @@ pub struct OccupiedForTest {
     charge: Arc<std::sync::Mutex<Option<ByteCharge>>>,
     /// The task absorbing released memory into the charge.
     pin: tokio::task::JoinHandle<()>,
+    /// The verification operation the held bytes are attributed to.
+    _operation: Operation,
 }
 
 #[cfg(feature = "test-support")]

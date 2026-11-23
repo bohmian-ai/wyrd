@@ -11,16 +11,28 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::DataTenantId;
-use crate::auth::{AbsoluteUrl, PrincipalId, PrincipalKindTag, SecretBearer};
+use crate::auth::{AbsoluteUrl, PrincipalId, PrincipalKindTag, SecretBearer, SocialProvider};
 use crate::ids::TenantSlug;
 
-/// Body of `POST /auth/browser/login`: begin tenant SSO in this browser.
+/// Body of `POST /auth/browser/login`: begin a tenant provider sign-in in
+/// this browser, through the tenant's company SSO or, when `provider` names
+/// one, the deployment's shared social provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BrowserLoginRequest {
     /// The tenant's route key; pre-login routing context only.
     pub tenant: TenantSlug,
+    /// The enabled shared social provider to sign in with; absent for
+    /// company SSO.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SocialProvider>,
+    /// The code of the invitation link being redeemed: the provider identity
+    /// becomes a new User holding exactly the invitation's assignments.
+    /// Absent for a returning sign-in; requires `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub invitation_code: Option<SecretBearer>,
 }
 
 /// Response of `POST /auth/browser/login`.
@@ -33,6 +45,126 @@ pub struct BrowserLoginRequest {
 pub struct BrowserLoginResponse {
     /// The tenant provider's authorization URL to send the browser to.
     pub authorization_url: AbsoluteUrl,
+}
+
+/// Body of `POST /auth/signup`: begin creating a workspace by proving, in
+/// this browser, a mailbox through Wyrd email or a shared social provider
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SignupBeginRequest {
+    /// Prove the mailbox `email` with a Wyrd email link; the creator then
+    /// chooses a tenant-local username and password.
+    Email {
+        /// The address to prove, as typed.
+        email: String,
+    },
+    /// Prove an identity at an enabled shared provider; the creator signs in
+    /// with it and holds no password.
+    Social {
+        /// The enabled shared social provider.
+        provider: SocialProvider,
+    },
+}
+
+/// Body of `POST /auth/signup/complete`: create the workspace the proven
+/// identity will administer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SignupCompleteRequest {
+    /// The new workspace's route key, unique across the deployment.
+    pub slug: TenantSlug,
+    /// The new workspace's human-readable name.
+    pub display_name: String,
+    /// The tenant-local administrator an email proof creates. Required for
+    /// an email proof and refused for a social one, whose creator signs in
+    /// with the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credentials: Option<LocalCredentials>,
+    /// The Turnstile token the signup page's widget produced; required when
+    /// the deployment configures a challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_token: Option<String>,
+}
+
+/// The username and password of a workspace's first local administrator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LocalCredentials {
+    /// The tenant-local username.
+    pub username: String,
+    /// The password, 15–128 characters after NFC normalization.
+    pub password: SecretBearer,
+}
+
+/// Response of `POST /auth/signup/complete`: the created workspace, whose
+/// session cookie the response sets for its creator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SignupCompleteResponse {
+    /// The created workspace's route key.
+    pub tenant: TenantSlug,
+}
+
+/// Where an email proof stands, as `POST /auth/signup` and
+/// `POST /auth/signup/verify` report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProofStatus {
+    /// A message was sent; open its link, or paste its proof, in this
+    /// browser.
+    CheckEmail,
+    /// The mailbox is proven; this browser holds the completion cookie.
+    Proven,
+}
+
+/// Response of an email proof step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProofStatusResponse {
+    /// Where the proof stands.
+    pub status: ProofStatus,
+}
+
+/// Body of `POST /auth/signup/verify`: the proof an email signup message
+/// carried, presented by the browser that began it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SignupVerifyRequest {
+    /// The proof from the message's link fragment, or pasted.
+    pub proof: SecretBearer,
+}
+
+/// Body of `POST /auth/browser/email/request`: send a proof to the
+/// recovery address the signed-in User wants verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ContactRequest {
+    /// The tenant's route key whose session asks.
+    pub tenant: TenantSlug,
+    /// The address to verify, as typed.
+    pub email: String,
+}
+
+/// Body of `POST /auth/browser/email/verify`: the proof a contact message
+/// carried, presented by the session and browser that asked for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ContactVerifyRequest {
+    /// The tenant's route key whose session verifies.
+    pub tenant: TenantSlug,
+    /// The proof from the message's link fragment, or pasted.
+    #[schemars(with = "String")]
+    pub proof: SecretBearer,
 }
 
 /// Body of `POST /auth/browser/api-key`: recover tenant access with an API
@@ -151,6 +283,8 @@ pub enum BrowserCredential {
     ApiKey,
     /// A Wyrd-owned local username and password signed the person in.
     Password,
+    /// A shared social provider, such as Google, signed the person in.
+    Social,
 }
 
 /// Safe metadata of one live tenant browser session.

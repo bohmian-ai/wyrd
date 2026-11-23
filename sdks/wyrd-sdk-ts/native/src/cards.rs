@@ -36,7 +36,7 @@ const SDK_VERIFY: &str = "sdk.verify";
 use crate::authoring::NativeAuthored;
 use crate::client::{NativeWyrdClient, NativeWyrdClientResult};
 use crate::verification::{NativeSubmission, NativeVerifierInput};
-use crate::{NativeLifecycleResult, NativeTableConfig, NativeWyrdError};
+use crate::{NativeAbort, NativeLifecycleResult, NativeTableConfig, NativeWyrdError};
 
 /// Tenant-scoped Card registry handle over the shared `wyrd_client` Cards.
 #[napi]
@@ -378,6 +378,9 @@ impl NativeCards {
 
     /// Lists metadata-only Card summaries for one serialized list request.
     ///
+    /// Aborting `abort` before the page arrives drops the pending request, so
+    /// the server sees it closed, and resolves `null`.
+    ///
     /// # Errors
     ///
     /// Returns a napi error only when the page cannot be serialized; a
@@ -387,17 +390,25 @@ impl NativeCards {
         &self,
         env: &'env Env,
         request_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        abort: Option<&NativeAbort>,
+    ) -> napi::Result<PromiseRaw<'env, Option<NativeLifecycleResult>>> {
         let cards = self.cards.clone();
+        let aborted = NativeAbort::watch(abort);
         crate::trace::spawn(env, async move {
-            let result = match serde_json::from_str::<ListCardsRequest>(&request_json) {
-                Ok(request) => cards.list(request).await,
-                Err(error) => Err(WyrdError::Validation {
-                    message: error.to_string(),
-                    details: serde_json::json!({ "field": "request" }),
-                }),
+            let list = async move {
+                match serde_json::from_str::<ListCardsRequest>(&request_json) {
+                    Ok(request) => cards.list(request).await,
+                    Err(error) => Err(WyrdError::Validation {
+                        message: error.to_string(),
+                        details: serde_json::json!({ "field": "request" }),
+                    }),
+                }
             };
-            NativeLifecycleResult::outcome(result)
+            aborted
+                .or_run(list)
+                .await
+                .map(NativeLifecycleResult::outcome)
+                .transpose()
         })
     }
 
@@ -518,7 +529,7 @@ pub fn open_wyrd_state(path: String) -> NativeWyrdState {
     }
 }
 
-/// The catalog refusal `WyrdState.startTelemetry` throws when a global tracer
+/// The catalog refusal `WyrdState.configure` throws when a global tracer
 /// provider is already registered, so its title and remediation come from the
 /// one Rust catalog.
 #[napi]
@@ -530,7 +541,7 @@ pub fn telemetry_provider_exists() -> NativeWyrdError {
 }
 
 /// The catalog error `WyrdState.flush` and `WyrdState.shutdown` throw when the
-/// tracer provider `startTelemetry` installed did not flush, built by the
+/// tracer provider `configure` installed did not flush, built by the
 /// shared [`TelemetryFlushFailure`] so Python and TypeScript report the same
 /// code and details. `cause` is payload-free; `native_code` is the stable code
 /// of a native drain that also failed.
@@ -1080,8 +1091,9 @@ impl NativeRun {
     }
 
     /// Submits slot values: Window samples are recorded now on the
-    /// JavaScript thread, so each queued sample write records its
-    /// `bifrost.enqueue` PRODUCER span in Node's tracer; Run evidence is
+    /// JavaScript thread when the state's writer is running, and otherwise
+    /// after the first sample starts it; either way each sample's
+    /// `bifrost.enqueue` PRODUCER span is opened now, in Node's tracer. Run evidence is
     /// queued for one execution carrying the caller's optional `group_id`.
     ///
     /// # Errors
@@ -1104,9 +1116,7 @@ impl NativeRun {
         crate::trace::spawn(env, async move {
             let result = match staged {
                 Ok(None) => Ok(Submission::Recorded),
-                Ok(Some(staged)) => Box::pin(run.observe().enqueue_staged(staged))
-                    .await
-                    .map(Submission::Queued),
+                Ok(Some(staged)) => Box::pin(run.observe().enqueue_staged(staged)).await,
                 Err(error) => Err(error),
             };
             Ok(NativeSubmission::outcome(result))

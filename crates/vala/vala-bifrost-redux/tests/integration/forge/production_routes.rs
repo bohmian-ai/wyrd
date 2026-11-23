@@ -1788,8 +1788,9 @@ async fn assert_rewrite_draws_on_shared_root(
         refused.handoffs
     );
     assert_eq!(
-        occupied.forge_memory_used_bytes, occupied.governed_memory_used_bytes,
-        "the occupant is the only holder once the refused rewrite returned"
+        occupied.forge_memory_used_bytes + occupied.scribe_memory_used_bytes,
+        occupied.governed_memory_used_bytes,
+        "beside the idle Scribe's retained encoder, the occupant is the only holder once the refused rewrite returned"
     );
     drop(refused);
     let run = promoted
@@ -1811,8 +1812,8 @@ async fn assert_rewrite_draws_on_shared_root(
             released.forge_memory_used_bytes,
             released.governed_memory_used_bytes
         ),
-        (0, 0),
-        "a finished rewrite returns every Forge byte"
+        (0, released.scribe_memory_used_bytes),
+        "a finished rewrite returns every Forge byte, leaving only the idle Scribe's retained encoder"
     );
     assert_eq!(
         std::fs::read_dir(&promoted.fixture.forge_spill)

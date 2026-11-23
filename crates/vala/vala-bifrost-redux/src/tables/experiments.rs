@@ -101,8 +101,6 @@ impl DomainTable for RunsTable {
     const NAMESPACE: &'static str = "experiments";
     /// Table segment of the fixed `bifrost.experiments.runs` FQN.
     const NAME: &'static str = "runs";
-    /// A revision exists only once its batch fence commits.
-    const FENCED_ONLY: bool = true;
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
@@ -178,8 +176,6 @@ impl DomainTable for ParametersTable {
     const NAMESPACE: &'static str = "experiments";
     /// Table segment of the fixed `bifrost.experiments.parameters` FQN.
     const NAME: &'static str = "parameters";
-    /// A parameter exists only once its batch fence commits.
-    const FENCED_ONLY: bool = true;
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
@@ -224,8 +220,6 @@ impl DomainTable for MetricsTable {
     const NAMESPACE: &'static str = "experiments";
     /// Table segment of the fixed `bifrost.experiments.metrics` FQN.
     const NAME: &'static str = "metrics";
-    /// An observation exists only once its batch fence commits.
-    const FENCED_ONLY: bool = true;
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
@@ -269,8 +263,6 @@ impl DomainTable for HardwareTable {
     const NAMESPACE: &'static str = "experiments";
     /// Table segment of the fixed `bifrost.experiments.hardware` FQN.
     const NAME: &'static str = "hardware";
-    /// A measurement exists only once its batch fence commits.
-    const FENCED_ONLY: bool = true;
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
@@ -326,8 +318,6 @@ impl DomainTable for AssociationsTable {
     const NAMESPACE: &'static str = "experiments";
     /// Table segment of the fixed `bifrost.experiments.associations` FQN.
     const NAME: &'static str = "associations";
-    /// An association exists only once its batch fence commits.
-    const FENCED_ONLY: bool = true;
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
@@ -436,8 +426,7 @@ mod tests {
             T::NAME
         );
         assert!(!names.contains("tenant_id") && !names.contains("data_tenant_id"));
-        let registered = builtin_table(T::NAMESPACE, T::NAME).expect("the table is a built-in");
-        assert!(registered.fenced_only, "{} is fenced", T::NAME);
+        builtin_table(T::NAMESPACE, T::NAME).expect("the table is a built-in");
     }
 
     /// Spell `T`'s layout as `time | sort keys | blooms`.

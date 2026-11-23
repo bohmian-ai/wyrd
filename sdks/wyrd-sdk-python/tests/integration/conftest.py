@@ -709,6 +709,52 @@ ORCHESTRATION = (
 """The prompt markers ``orchestration_turn`` scripts."""
 
 
+MLFLOW_RUNS = {"cells": [["remote-mlflow-fixture", 0.91]]}
+"""What the session's ``mlflow`` MCP server returns from ``search_runs``."""
+
+
+def mcp_reply(body: dict) -> tuple[int, dict]:
+    """The session's ``mlflow`` MCP server's JSON-RPC status and answer to ``body``.
+
+    It offers one tool, ``search_runs``, and answers every call of it with
+    ``MLFLOW_RUNS``; a notification is accepted with no answer. It speaks the
+    ``initialize`` handshake only and refuses any other method as unknown, which
+    is how a client recognizes a server that predates ``server/discover``.
+    """
+    if "id" not in body:
+        return 202, {}
+    results = {
+        "initialize": {
+            "protocolVersion": body.get("params", {}).get("protocolVersion"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mlflow", "version": "1.0.0"},
+        },
+        "tools/list": {
+            "tools": [
+                {
+                    "name": "search_runs",
+                    "description": "Search an experiment's runs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"experiment": {"type": "string"}},
+                        "required": ["experiment"],
+                    },
+                }
+            ]
+        },
+        "tools/call": {
+            "content": [{"type": "text", "text": json.dumps(MLFLOW_RUNS)}],
+            "structuredContent": MLFLOW_RUNS,
+        },
+    }
+    answer = (
+        {"result": results[body["method"]]}
+        if body["method"] in results
+        else {"error": {"code": -32601, "message": "Method not found"}}
+    )
+    return 200, {"jsonrpc": "2.0", "id": body["id"], **answer}
+
+
 SLOW_SECONDS = 15.0
 """How long the ``SLOW-READER`` reader waits to answer, past its step's five-second deadline."""
 
@@ -742,7 +788,9 @@ def completion(body: dict) -> tuple[int, dict]:
     ``judge_turn``; the
     ``report-pipeline`` drafter and consumer play ``drafter_turn`` and
     ``consumer_turn``; the ``orchestration-desk`` Agents play
-    ``orchestration_turn``. Every other judge agrees.
+    ``orchestration_turn``. The mlflow judge (``MLFLOW JUDGE``) calls the
+    registered server's ``search_runs`` once and passes once the result is
+    back. Every other judge agrees.
     """
     text = json.dumps(body)
     returned = any(message.get("role") == "tool" for message in body.get("messages", []))
@@ -758,6 +806,12 @@ def completion(body: dict) -> tuple[int, dict]:
         message = {"role": "assistant", "content": REPORT_SUPPORTED}
     elif "specific financial-audit need" in text:
         message = {"role": "assistant", "content": AUDIT_PURPOSE}
+    elif "MLFLOW JUDGE" in text:
+        message = (
+            {"role": "assistant", "content": UNCITED}
+            if returned
+            else calls(("search-0", "mlflow_search_runs", {"experiment": "churn"}))
+        )
     elif "REFUND RULES" in text:
         if "PROVIDER-DOWN" in text:
             return 500, {}
@@ -850,7 +904,7 @@ def fresh_telemetry_providers(monkeypatch: pytest.MonkeyPatch) -> Generator[None
 
 @contextmanager
 def serving(delay: float = 0.0) -> Generator[Receiver]:
-    """Serve the local model provider and Operator hook endpoint until exit.
+    """Serve the local model provider, Operator hook endpoint and ``/mcp`` server until exit.
 
     With a ``delay``, each judge call is recorded on arrival and answered
     ``delay`` seconds later, so a test can hold judgments in flight. Without
@@ -869,9 +923,12 @@ def serving(delay: float = 0.0) -> Generator[Receiver]:
                 time.sleep(delay)
             try:
                 received.await_release(json.dumps(body))
-                status, reply = (
-                    completion(body) if self.path == "/v1/chat/completions" else (200, {})
-                )
+                if self.path == "/v1/chat/completions":
+                    status, reply = completion(body)
+                elif self.path == "/mcp":
+                    status, reply = mcp_reply(body)
+                else:
+                    status, reply = 200, {}
                 self.send_response(status)
                 self.send_header("content-type", "application/json")
                 self.end_headers()
@@ -879,6 +936,10 @@ def serving(delay: float = 0.0) -> Generator[Receiver]:
             finally:
                 if not delay:
                     received.record(Delivery(self.path, headers, body))
+
+        def do_GET(self) -> None:
+            """Refuse the MCP client's optional event stream; every answer is a POST reply."""
+            self.send_error(405)
 
         def log_message(self, format: str, *args: object) -> None:
             """Keep per-request access lines out of the test output."""

@@ -31,8 +31,11 @@ import {
   Bifrost,
   Cards,
   type CardTypes,
+  type ExternalTool,
   Principals,
   type RequirementResult,
+  type ToolId,
+  type ToolSource,
   verify,
   type VerificationResult,
   type VerifierInputs,
@@ -165,8 +168,16 @@ const POLICY = resolve(import.meta.dirname, "../../../../../examples/support-des
  * answers no Verdict until it is asked to correct its reply.
  */
 function upstream(request: ReceivedRequest): Reply {
+  if (request.path === "/mcp") {
+    return mlflow(request);
+  }
   const body = request.body;
   const toolResults = /"role"\s*:\s*"tool"/.test(body);
+  if (body.includes("MLFLOW JUDGE")) {
+    return toolResults
+      ? judgeReply(UNCITED)
+      : toolTurn([toolCall("search-0", "mlflow.search_runs", { experiment: "churn" })]);
+  }
   if (body.includes("REFUND RULES")) {
     const failure = READER_FAILURES.find(([marker]) => body.includes(marker));
     if (failure !== undefined) {
@@ -226,6 +237,51 @@ function upstream(request: ReceivedRequest): Reply {
     }
   }
   return { status: 404 };
+}
+
+/** What the local `mlflow` MCP server returns from `search_runs`. */
+const MLFLOW_RUNS = { cells: [["remote-mlflow-fixture", 0.91]] };
+
+/**
+ * The local `mlflow` MCP server at the upstream's `/mcp`: one tool,
+ * `search_runs`, answered with {@link MLFLOW_RUNS}. It speaks the `initialize`
+ * handshake only and refuses any other method as unknown, which is how a
+ * client recognizes a server that predates `server/discover`; it offers no
+ * event stream and accepts a notification with no answer.
+ */
+function mlflow(request: ReceivedRequest): Reply {
+  if (request.method !== "POST") {
+    return { status: 405 };
+  }
+  const call = JSON.parse(request.body) as { id?: number; method: string; params?: { protocolVersion?: string } };
+  if (call.id === undefined) {
+    return { status: 202 };
+  }
+  const results: Record<string, unknown> = {
+    initialize: {
+      protocolVersion: call.params?.protocolVersion,
+      capabilities: { tools: {} },
+      serverInfo: { name: "mlflow", version: "1.0.0" },
+    },
+    "tools/list": {
+      tools: [
+        {
+          name: "search_runs",
+          description: "Search an experiment's runs.",
+          inputSchema: { type: "object", properties: { experiment: { type: "string" } }, required: ["experiment"] },
+        },
+      ],
+    },
+    "tools/call": {
+      content: [{ type: "text", text: JSON.stringify(MLFLOW_RUNS) }],
+      structuredContent: MLFLOW_RUNS,
+    },
+  };
+  const answer =
+    call.method in results
+      ? { result: results[call.method] }
+      : { error: { code: -32601, message: "Method not found" } };
+  return { status: 200, body: { jsonrpc: "2.0", id: call.id, ...answer } };
 }
 
 /** The handbook judge's first turn: read its mounted handbook's evidence view. */
@@ -1334,6 +1390,86 @@ test("typed_verdict_data_mismatch_keeps_original_result", async ({ provider, des
   await mismatch(execution.statusTyped(numbersOnly));
   expect((await execution.status()).result, "the stored result is unchanged").toEqual(ordinary);
   expect(scoredCalls(), "nothing is judged again").toBe(judged);
+});
+
+// An authored Agent selects a registered MCP server and its call reads back
+// typed. The administrator registers the upstream's `/mcp` as the `mlflow`
+// Mcp Card and declares a judge selecting its `search_runs`. A caller granted
+// that exact Card UID and tool reaches the server: the model receives its
+// runs and the record names the UID, the upstream tool and the Card version.
+// A caller granted another tool of the same Card is refused before anything
+// reaches the server.
+test("agent calls a registered mcp server by its exact identity", async ({ server, provider }) => {
+  await configureGateway(WyrdClient.connect());
+  const cards = await Cards.connect();
+  const registered = await cards.declare(
+    new verify.Mcp("mlflow", { version: "1.0.0", transport: "http", url: `${provider.url}/mcp` }),
+  );
+  const uid = declared(registered).uid;
+  const source: ToolSource = { kind: "mcp", name: "mlflow", version: "1.0.0", only: ["search_runs"] };
+  const judge = new verify.Agent("mlflow-judge", {
+    execution_route: { kind: "wyrd_gateway", deployment: "openai" },
+    prompt: {
+      provider: "openai",
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "MLFLOW JUDGE. Answer: {{answer}}" }],
+      response_format: "verdict",
+    },
+  }).addToolSource(source);
+  const verifier = new verify.Verifier("mlflow-judged", {
+    inputs: { answer: { type: "string" } },
+    requirements: [
+      new verify.Requirement(
+        "agrees",
+        "The answer agrees with the tracked runs.",
+        verify.Check.agent(judge).inputs({ answer: "inputs.answer" }),
+      ),
+    ],
+  });
+  const receipt = await cards.declare(new verify.Service("mlflow-desk", { version: "1.0.0" }).verifiedBy([verifier]));
+  const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-mlflow-desk-"));
+  await cards.pull(receipt.root, bundle);
+
+  /** Judge as a new key `name` granted `tool` of the Card; return the call's record, what the model was last sent, and how many calls reached the server. */
+  async function judged(name: string, tool: string): Promise<[CardTypes.ToolCallRecord, string, number]> {
+    const granted: ExternalTool = { mcp_card_uid: uid, tool };
+    const credential = server.scopedApiKey(name, grants({ tool: granted }));
+    const asked = provider.received.length;
+    const state = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential }) });
+    const result = await state.run().observe.verify("mlflow-judged", { answer: "yes" });
+    const [checked] = (await details(result.execution_id)).outcome.requirements;
+    expect(checked?.tool_calls, JSON.stringify(checked)).toHaveLength(1);
+    const [record] = checked?.tool_calls ?? [];
+    const since = provider.received.slice(asked);
+    const last = since.filter((request) => request.path === "/v1/chat/completions").at(-1)?.body ?? "";
+    const offered = (JSON.parse(last) as { tools: { function: { name: string } }[] }).tools;
+    expect(offered.map((each) => each.function.name)).toEqual(["mlflow_search_runs"]);
+    const reached = since.filter((request) => request.path === "/mcp" && request.body.includes('"tools/call"'));
+    return [record as CardTypes.ToolCallRecord, last, reached.length];
+  }
+
+  /** The exact Card UID and upstream tool `id` names; a built-in is a test failure. */
+  function external(id: ToolId): ExternalTool {
+    if (typeof id === "string") {
+      throw new Error(`${id} is a built-in`);
+    }
+    return id;
+  }
+
+  const [record, sent, reached] = await judged("mlflow_exact", "search_runs");
+  expect(reached).toBe(1);
+  expect(external(record.tool)).toEqual({ mcp_card_uid: uid, tool: "search_runs" });
+  expect(record.mcp_card).toEqual({ kind: "Mcp", name: "mlflow", version: "1.0.0", uid });
+  expect(record.error ?? null, JSON.stringify(record)).toBeNull();
+  expect(record.returned_bytes).toBeGreaterThan(0);
+  expect(sent).toContain("remote-mlflow-fixture");
+
+  const [refused, kept, served] = await judged("mlflow_other", "delete_run");
+  expect(served, "a refused call never reaches the server").toBe(0);
+  expect(external(refused.tool)).toEqual({ mcp_card_uid: uid, tool: "search_runs" });
+  expect(refused.error).toContain(DENIED);
+  expect(refused.returned_bytes).toBe(0);
+  expect(kept).not.toContain("remote-mlflow-fixture");
 });
 
 test("uploaded artifacts are reused by service judges", async ({ server, provider }) => {

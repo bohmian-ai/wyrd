@@ -58,7 +58,7 @@ from wyrd.testing import WyrdTestServer, cli
 
 from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
 from ..upstream import Receiver
-from .conftest import LINE_ONE, LINE_TWO, OVER
+from .conftest import LINE_ONE, LINE_TWO, MLFLOW_RUNS, OVER
 from .support import (
     FIXTURES,
     client_of,
@@ -631,6 +631,93 @@ def cited(answer: str, **check: Any) -> RequirementResult:
     state = WyrdState.declare(verify.Service(name).verified_by([verifier]), WyrdClient())
     [judged] = state.run().observe.verify("citing", answer=answer).requirements
     return judged
+
+
+@pytest.mark.usefixtures("policy_desk_bundle")
+def test_agent_calls_a_registered_mcp_server_by_its_exact_identity(
+    wyrd_server: WyrdTestServer,
+    receiver: Receiver,
+    cards: Cards,
+    tmp_path: Path,
+) -> None:
+    """An authored Agent selects a registered MCP server and its call reads back typed.
+
+    The administrator registers the session's ``/mcp`` server as the
+    ``mlflow`` Mcp Card and declares a judge that selects its
+    ``search_runs``. A caller granted that exact Card UID and tool reaches
+    the server: the model receives its runs and the record names the UID,
+    the upstream tool and the Card version. A caller granted another tool of
+    the same Card is refused before anything reaches the server.
+    """
+    registered = cards.declare(
+        verify.Mcp("mlflow", "1.0.0", transport="http", url=f"{receiver.url}/mcp")
+    ).root
+    uid = str(registered.uid)
+    judge = verify.Agent(
+        "mlflow-judge",
+        prompt=Prompt.openai_chat(
+            "gpt-test", messages="MLFLOW JUDGE. Answer: ${answer}", response_format="verdict"
+        ),
+        execution_route=verify.ExecutionRoute.wyrd_gateway(deployment="openai"),
+        tool_sources=[verify.ToolSource.mcp("mlflow", version="1.0.0", only=["search_runs"])],
+    )
+    verifier = verify.Verifier(
+        "mlflow-judged",
+        inputs={"answer": str},
+        requirements=[
+            verify.Requirement(
+                "agrees",
+                "The answer agrees with the tracked runs.",
+                verify.Check.agent(judge, inputs={"answer": "inputs.answer"}),
+            )
+        ],
+    )
+    cards.declare(verify.Service("mlflow-desk", "1.0.0").verified_by([verifier]))
+    bundle = pull(cards, "mlflow-desk", tmp_path)
+
+    def judged(name: str, tool: str) -> tuple[ToolCallRecord, list[dict[str, Any]], int]:
+        """Judge as a new key ``name`` granted ``tool`` of the Card.
+
+        Returns the call's record, the model's last messages, and how many
+        calls reached the server.
+        """
+        key = wyrd_server.scoped_api_key(
+            name, grants({"tool": {"mcp_card_uid": uid, "tool": tool}})
+        )
+        asked = len(receiver.to("/v1/chat/completions"))
+        served = len(receiver.to("/mcp"))
+        state = WyrdState.from_path(bundle, WyrdClient(credential=key))
+        result = state.run().observe.verify("mlflow-judged", answer="yes")
+        [checked] = details(result.execution_id)["outcome"]["requirements"]
+        records = checked.get("tool_calls", [])
+        assert len(records) == 1, (checked, receiver.to("/mcp")[served:])
+        [record] = records
+        last = receiver.to("/v1/chat/completions")[asked:][-1].body
+        assert [each["function"]["name"] for each in last["tools"]] == ["mlflow_search_runs"]
+        reached = [
+            each for each in receiver.to("/mcp")[served:] if each.body.get("method") == "tools/call"
+        ]
+        return record, last["messages"], len(reached)
+
+    record, messages, reached = judged("mlflow_exact", "search_runs")
+    assert reached == 1
+    assert record["tool"] == {"mcp_card_uid": uid, "tool": "search_runs"}, record
+    assert record.get("mcp_card") == {
+        "kind": "Mcp",
+        "name": "mlflow",
+        "version": "1.0.0",
+        "uid": uid,
+    }, record
+    assert "error" not in record, record
+    assert record["returned_bytes"] > 0, record
+    assert MLFLOW_RUNS["cells"][0][0] in json.dumps(messages), messages
+
+    refused, messages, reached = judged("mlflow_other", "delete_run")
+    assert reached == 0, "a refused call never reaches the server"
+    assert refused["tool"] == {"mcp_card_uid": uid, "tool": "search_runs"}, refused
+    assert DENIED in refused.get("error", ""), refused
+    assert refused["returned_bytes"] == 0, refused
+    assert MLFLOW_RUNS["cells"][0][0] not in json.dumps(messages), messages
 
 
 @pytest.mark.usefixtures("policy_desk_bundle")

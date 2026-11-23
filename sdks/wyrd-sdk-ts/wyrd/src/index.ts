@@ -16,6 +16,37 @@ import {
   WyrdError,
 } from "./native.js";
 import type {
+  CardRole,
+  ExperimentSource,
+  MetricHistoryQuery,
+  MetricPoint as MetricPointWire,
+  ParameterValue as ParameterValueWire,
+  Recording,
+  RunArtifact,
+  RunArtifactsQuery,
+  RunId,
+  RunQuery,
+  RunRecord as RunRecordWire,
+  RunStatus,
+  RunSummary as RunSummaryWire,
+  RunTableOutput,
+} from "./card-types.js";
+export type {
+  CardRole,
+  ExperimentSource,
+  HardwareLimitation,
+  HardwareRecording,
+  MetricHistoryQuery,
+  Recording,
+  RunArtifact,
+  RunArtifactsQuery,
+  RunCardAssociation,
+  RunId,
+  RunQuery,
+  RunStatus,
+  RunTableOutput,
+} from "./card-types.js";
+import type {
   AlterTableRequest as AlterTableRequestWire,
   ArtifactInventoryResponse,
   ApprovalDecision,
@@ -177,6 +208,8 @@ type NativeEvidence = import("../index.cjs").NativeEvidence;
 type NativeGithubConnection = import("../index.cjs").NativeGithubConnection;
 type NativePrincipals = import("../index.cjs").NativePrincipals;
 type NativeGateway = import("../index.cjs").NativeGateway;
+type NativeExperiments = import("../index.cjs").NativeExperiments;
+type NativeExperimentRun = import("../index.cjs").NativeExperimentRun;
 type NativeWyrdClient = import("../index.cjs").NativeWyrdClient;
 type NativeWyrdState = import("../index.cjs").NativeWyrdState;
 type NativeRun = import("../index.cjs").NativeRun;
@@ -1873,6 +1906,11 @@ export class WyrdClient {
   async onBehalfOf(subjectToken: string, options: { readonly audience?: TokenAudience } = {}): Promise<WyrdClient> {
     const result = await this.#native.onBehalfOf(subjectToken, options.audience ?? "bifrost");
     return new WyrdClient(nativeHandle(result.client, result.error));
+  }
+
+  /** Experiment tracking as this client; nothing is sent until the first tracking call. */
+  get experiments(): Experiments {
+    return new Experiments(this.#native.experiments(), this);
   }
 }
 
@@ -4198,5 +4236,552 @@ export class Gateway {
    */
   async capturePolicy(): Promise<GatewayCapturePolicy> {
     return lifecycleValue(await this.#native.capturePolicy());
+  }
+}
+
+/** The raw JSON text of one already-serialized JSON value. */
+const rawJson = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON;
+
+/** JSON text of `value` with every `bigint` written as its exact integer. */
+function losslessJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => (typeof item === "bigint" ? rawJson(item.toString()) : item));
+}
+
+/** A tracking read's value, with each integer outside the safe range read as a `bigint`. */
+function trackingValue<T>(result: NativeLifecycleResult): T {
+  const error = projectedError(result);
+  if (error !== undefined) {
+    throw error;
+  }
+  return JSON.parse(result.valueJson ?? "null", (_key, value: unknown, context?: { readonly source?: string }) =>
+    typeof value === "number" && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? "")
+      ? BigInt(context?.source ?? "")
+      : value,
+  ) as T;
+}
+
+/**
+ * A parameter value as written: a boolean, a safe-integer `number` or a
+ * `bigint` (int), any other `number` (float), a string, or another JSON
+ * value. A `number` outside the safe range is a float; pass a `bigint` for
+ * an exact 64-bit integer.
+ */
+export type ParameterInputValue = JsonValue | bigint;
+
+/** A parameter value as read back; an int outside the safe range is a `bigint`. */
+export type ParameterValue =
+  | Exclude<ParameterValueWire, { readonly type: "int" }>
+  | { readonly type: "int"; readonly value: number | bigint };
+
+/** One metric sample as read back; a step outside the safe range is a `bigint`. */
+export type MetricPoint = Omit<MetricPointWire, "step"> & { readonly step: number | bigint };
+
+/** A Run's summary as read back. */
+export type RunSummary = Omit<RunSummaryWire, "parameters" | "metrics"> & {
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  readonly metrics: readonly MetricPoint[];
+};
+
+/** A Run read in full. */
+export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics"> & {
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  readonly metrics: readonly MetricPoint[];
+};
+
+/** One page of a tracking read. */
+export type Page<T> = {
+  readonly items: readonly T[];
+  readonly next_cursor?: string;
+  readonly recording: Recording;
+};
+
+/** Metric sample fields as written; `step` defaults to 0 and `timestamp` (RFC 3339) to the logging instant. */
+export type MetricInput = {
+  readonly name: string;
+  readonly value: number;
+  readonly step?: number | bigint;
+  readonly timestamp?: string;
+};
+
+/** Parameter fields as written. */
+export type ParameterInput = { readonly name: string; readonly value: ParameterInputValue };
+
+/** One immutable metric sample; validated by the shared Rust client when logged. */
+export class Metric implements MetricInput {
+  readonly name: string;
+  readonly value: number;
+  readonly step: number | bigint;
+  readonly timestamp?: string;
+
+  /**
+   * @param name - The metric name.
+   * @param value - The finite sample value.
+   * @param options - `step`, nonnegative, 0 by default; `timestamp`, an
+   * RFC 3339 instant with an offset, the logging instant by default.
+   */
+  constructor(
+    name: string,
+    value: number,
+    options: { readonly step?: number | bigint; readonly timestamp?: string } = {},
+  ) {
+    this.name = name;
+    this.value = value;
+    this.step = options.step ?? 0;
+    if (options.timestamp !== undefined) {
+      this.timestamp = options.timestamp;
+    }
+  }
+}
+
+/** One immutable Run parameter; validated by the shared Rust client when logged. */
+export class Parameter implements ParameterInput {
+  readonly name: string;
+  readonly value: ParameterInputValue;
+
+  /**
+   * @param name - The parameter name.
+   * @param value - Its value; see {@link ParameterInputValue}.
+   */
+  constructor(name: string, value: ParameterInputValue) {
+    this.name = name;
+    this.value = value;
+  }
+}
+
+/** One parameter in its tagged wire shape, keeping any other field for the shared validation to refuse. */
+function parameterWire(parameter: ParameterInput): object {
+  const { value } = parameter;
+  const tagged = (): unknown => {
+    switch (typeof value) {
+      case "undefined":
+        return undefined;
+      case "boolean":
+        return { type: "bool", value };
+      case "bigint":
+        return { type: "int", value };
+      case "string":
+        return { type: "str", value };
+      case "number":
+        return { type: Number.isSafeInteger(value) ? "int" : "float", value };
+      default:
+        return { type: "json", value: jsonSnapshot(`parameters.${parameter.name}`, value).value };
+    }
+  };
+  return { ...parameter, value: tagged() };
+}
+
+/** Options naming the Run `startRun` starts. */
+export type StartRunOptions = {
+  /** Name of the Experiment, declared when missing, or its exact reference. */
+  readonly experiment: string | CardRef;
+  readonly runName?: string;
+  readonly description?: string;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly parentRunId?: RunId;
+  readonly source?: ExperimentSource;
+  /** Sample the producing host's hardware while the Run records; false by default. */
+  readonly recordHardware?: boolean;
+};
+
+/** How a linked Card relates to the Run. */
+export type CardLinkOptions = {
+  /** `output` by default. */
+  readonly role?: CardRole;
+  /** Optional purpose, such as `training`. */
+  readonly context?: string;
+};
+
+/**
+ * Experiment tracking for one client: start or resume Runs and read what they
+ * recorded. Obtained from {@link WyrdClient.experiments}.
+ */
+export class Experiments {
+  readonly #native: NativeExperiments;
+  readonly #client: WyrdClient;
+
+  /** @internal */
+  constructor(native: NativeExperiments, client: WyrdClient) {
+    this.#native = native;
+    this.#client = client;
+  }
+
+  /**
+   * Start one Run.
+   *
+   * @param options - The Experiment and the Run's optional fields.
+   * @returns The Run's recording handle; end it, or use {@link Experiments.withRun}.
+   * @throws {@link WyrdError} for invalid options or the server's refusal.
+   */
+  async startRun(options: StartRunOptions): Promise<ExperimentRun> {
+    const start = {
+      experiment: options.experiment,
+      run_name: options.runName,
+      description: options.description,
+      labels: options.labels,
+      parent_run_id: options.parentRunId,
+      source: options.source,
+    };
+    const opened = await this.#native.startRun(JSON.stringify(start), options.recordHardware ?? false);
+    return new ExperimentRun(nativeHandle(opened.handle, opened.error), this.#client);
+  }
+
+  /**
+   * Open a new recording handle for one unfinished Run whose previous writer
+   * has stopped. Its accepted history is kept; records the previous writer
+   * never delivered are not.
+   *
+   * @param runId - The Run.
+   * @param options - `recordHardware`, false by default.
+   * @returns The recording handle.
+   * @throws {@link WyrdError} for an unknown or ended Run.
+   */
+  async resumeRun(runId: RunId, options: { readonly recordHardware?: boolean } = {}): Promise<ExperimentRun> {
+    const opened = await this.#native.resumeRun(runId, options.recordHardware ?? false);
+    return new ExperimentRun(nativeHandle(opened.handle, opened.error), this.#client);
+  }
+
+  /**
+   * Start one Run, call `callback` with it, and end it: `finished` when the
+   * callback returns, `killed` when it throws an `AbortError`, `failed`
+   * for any other error. Ending delivers every queued record first. When
+   * the callback fails and ending fails too, both surface as one
+   * `AggregateError`, the callback's error first. A Run whose final delivery
+   * failed stays `running` and resumable.
+   *
+   * @param options - As {@link Experiments.startRun}.
+   * @param callback - The training work.
+   * @returns The callback's value.
+   * @throws The callback's error, the cleanup's {@link WyrdError}, or both
+   * as an `AggregateError`.
+   */
+  async withRun<T>(options: StartRunOptions, callback: (run: ExperimentRun) => T | Promise<T>): Promise<T> {
+    const run = await this.startRun(options);
+    let value: T;
+    try {
+      value = await callback(run);
+    } catch (error) {
+      if (runEnded(run)) {
+        throw error;
+      }
+      const status = error instanceof Error && error.name === "AbortError" ? "killed" : "failed";
+      const cleanup = await run.end(status).then(
+        () => undefined,
+        (cleanupError: unknown) => cleanupError,
+      );
+      throw cleanup === undefined
+        ? error
+        : new AggregateError([error, cleanup], "the Run's callback and its cleanup both failed");
+    }
+    if (!runEnded(run)) {
+      await run.end();
+    }
+    return value;
+  }
+
+  /**
+   * Read one Run in full.
+   *
+   * @param runId - The Run.
+   * @returns The Run; `recording` tells a complete cut from pending history.
+   * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown Run.
+   */
+  async getRun(runId: RunId): Promise<RunRecord> {
+    return trackingValue(await this.#native.getRun(runId));
+  }
+
+  /**
+   * Search the Runs the caller may read.
+   *
+   * @param query - Filters, sort and paging.
+   * @returns One page of summaries.
+   * @throws {@link WyrdError} for an invalid query.
+   */
+  async searchRuns(query: RunQuery = {}): Promise<Page<RunSummary>> {
+    return trackingValue(await this.#native.searchRuns(losslessJson(query)));
+  }
+
+  /**
+   * Read one page of a metric's samples.
+   *
+   * @param runId - The Run.
+   * @param name - The metric name.
+   * @param query - Order, time bounds and paging.
+   * @returns One page of samples.
+   * @throws {@link WyrdError} for an unknown Run or invalid query.
+   */
+  async getMetricHistory(runId: RunId, name: string, query: MetricHistoryQuery = {}): Promise<Page<MetricPoint>> {
+    return trackingValue(await this.#native.getMetricHistory(runId, name, JSON.stringify(query)));
+  }
+
+  /**
+   * Read one page of a Run's Artifact outputs, current ones by default.
+   *
+   * @param runId - The Run.
+   * @param query - `path`, `history` and paging.
+   * @returns One page of outputs.
+   * @throws {@link WyrdError} for an unknown Run or invalid query.
+   */
+  async listArtifacts(runId: RunId, query: RunArtifactsQuery = {}): Promise<Page<RunArtifact>> {
+    return trackingValue(await this.#native.listArtifacts(runId, JSON.stringify(query)));
+  }
+}
+
+/** Whether `end` has been called on `run`, which closes its handle whatever the outcome. */
+let runEnded: (run: ExperimentRun) => boolean;
+
+/** Throw the catalog error a synchronous native call returned, if any. */
+function queued(error: NativeErrorMetadata | null): void {
+  const projected = error === null ? undefined : projectedError(error);
+  if (projected !== undefined) {
+    throw projected;
+  }
+}
+
+/**
+ * The recording handle of one Run.
+ *
+ * Metric, parameter, label and description calls validate and queue
+ * synchronously; success means local acceptance, and delivery runs in the
+ * background. Publication, links and {@link ExperimentRun.end} return
+ * Promises. After `end` every call is refused with
+ * `WYRD_EXPERIMENT_409_RUN_CLOSED`.
+ */
+export class ExperimentRun {
+  readonly #native: NativeExperimentRun;
+  readonly #client: WyrdClient;
+  readonly #experimentRef: CardRef;
+  #status: RunStatus = "running";
+  #ended = false;
+
+  static {
+    runEnded = (run) => run.#ended;
+  }
+
+  /** @internal */
+  constructor(native: NativeExperimentRun, client: WyrdClient) {
+    this.#native = native;
+    this.#client = client;
+    this.#experimentRef = JSON.parse(native.experimentRefJson) as CardRef;
+  }
+
+  /** The Run's identity. */
+  get runId(): RunId {
+    return this.#native.runId;
+  }
+
+  /** The exact Experiment the Run belongs to. */
+  get experimentRef(): CardRef {
+    return this.#experimentRef;
+  }
+
+  /** The name the Run was started with. */
+  get runName(): string | undefined {
+    return this.#native.runName ?? undefined;
+  }
+
+  /** `running` until this handle ends the Run. */
+  get status(): RunStatus {
+    return this.#status;
+  }
+
+  /**
+   * Queue one metric sample.
+   *
+   * @param metric - A {@link Metric} or its fields.
+   * @throws {@link WyrdError} for an invalid sample, a full queue, or an ended handle.
+   */
+  logMetric(metric: MetricInput): void {
+    this.logMetrics([metric]);
+  }
+
+  /**
+   * Queue metric samples, all or none: records, or a name-to-value mapping
+   * sharing `options`.
+   *
+   * @param metrics - Records, or a name-to-value mapping.
+   * @param options - `step` and `timestamp` of every mapped sample; refused with records.
+   * @throws {@link WyrdError} as {@link ExperimentRun.logMetric}.
+   */
+  logMetrics(
+    metrics: readonly MetricInput[] | Readonly<Record<string, number>>,
+    options?: { readonly step?: number | bigint; readonly timestamp?: string },
+  ): void {
+    queued(this.#native.logMetrics(losslessJson(metrics), options === undefined ? null : losslessJson(options)));
+  }
+
+  /**
+   * Queue one parameter; a different value for a recorded name conflicts.
+   *
+   * @param parameter - A {@link Parameter} or its fields.
+   * @throws {@link WyrdError} for an invalid value, a full queue, or an ended handle.
+   */
+  logParameter(parameter: ParameterInput): void {
+    this.logParameters([parameter]);
+  }
+
+  /**
+   * Queue parameters, all or none.
+   *
+   * @param parameters - Records, or a name-to-value mapping.
+   * @throws {@link WyrdError} as {@link ExperimentRun.logParameter}.
+   */
+  logParameters(parameters: readonly ParameterInput[] | Readonly<Record<string, ParameterInputValue>>): void {
+    const records = Array.isArray(parameters)
+      ? (parameters as readonly ParameterInput[])
+      : Object.entries(parameters).map(([name, value]) => ({ name, value }));
+    queued(this.#native.logParameters(losslessJson(records.map(parameterWire))));
+  }
+
+  /**
+   * Queue one label; a repeated key replaces its value.
+   *
+   * @param key - The label key.
+   * @param value - The label value.
+   * @throws {@link WyrdError} for a reserved key, a full queue, or an ended handle.
+   */
+  setLabel(key: string, value: string): void {
+    this.setLabels({ [key]: value });
+  }
+
+  /**
+   * Queue labels, all or none.
+   *
+   * @param labels - Key to value.
+   * @throws {@link WyrdError} as {@link ExperimentRun.setLabel}.
+   */
+  setLabels(labels: Readonly<Record<string, string>>): void {
+    queued(this.#native.setLabels(JSON.stringify(labels)));
+  }
+
+  /**
+   * Queue a new description; `null` clears it.
+   *
+   * @param description - The description.
+   * @throws {@link WyrdError} for an invalid description, a full queue, or an ended handle.
+   */
+  setDescription(description: string | null): void {
+    queued(this.#native.setDescription(description));
+  }
+
+  /**
+   * Attach a local file or directory, published as an Artifact, or an exact
+   * registered Artifact, which is not uploaded again.
+   *
+   * @param source - A local path, or an exact Artifact reference.
+   * @param options - `path`, the Run-relative logical path; the file or
+   * directory name by default.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for an unsafe path or a refused publication or association.
+   */
+  async logArtifact(source: string | CardRef, options: { readonly path?: string } = {}): Promise<CardRef> {
+    const [local, card] = typeof source === "string" ? [source, null] : [null, JSON.stringify(source)];
+    return lifecycleValue(await this.#native.logArtifact(local, card, options.path));
+  }
+
+  /**
+   * Publish rendered PNG or JPEG bytes.
+   *
+   * @param image - The encoded image.
+   * @param options - `path`, ending `.png` or `.jpg`/`.jpeg` to match the bytes.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for bytes that are not that image or an unsafe path.
+   */
+  async logPlot(image: Uint8Array, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(await this.#native.logPlot(Buffer.from(image), options.path));
+  }
+
+  /**
+   * Publish text.
+   *
+   * @param text - The text.
+   * @param options - `path`, the Run-relative logical path.
+   * @returns The exact Artifact reference; unchanged text at the same path returns the same one.
+   * @throws {@link WyrdError} for an unsafe path.
+   */
+  async logText(text: string, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(await this.#native.logText(text, options.path));
+  }
+
+  /**
+   * Publish one JSON document.
+   *
+   * @param value - The JSON value.
+   * @param options - `path`, ending `.json`.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for an unsafe path or one not ending `.json`.
+   */
+  async logJson(value: JsonValue, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(await this.#native.logJson(strictJson("value", value), options.path));
+  }
+
+  /**
+   * Append rows to the Run's native table output `name`; the first call
+   * registers its Bifrost table from the rows' Arrow schema.
+   *
+   * @param data - An Arrow `RecordBatch` or `Table`.
+   * @param options - `name`, the logical output name; `layout`, the table's physical layout on first registration.
+   * @returns The resolved Bifrost table the rows land in.
+   * @throws {@link WyrdError} for a schema that differs from the registered one.
+   */
+  async logTable(
+    data: RecordBatch | Table,
+    options: { readonly name: string; readonly layout?: PhysicalLayout },
+  ): Promise<RunTableOutput> {
+    const table = data instanceof Table ? data : new Table(data);
+    const ipc = Buffer.from(tableToIPC(table, "stream"));
+    const layout = options.layout === undefined ? null : JSON.stringify(options.layout);
+    return lifecycleValue(await this.#native.logTable(options.name, ipc, layout));
+  }
+
+  /**
+   * Link a Data Card: an authored one is declared first, an exact reference as is.
+   *
+   * @param card - A `verify.Data` Card or an exact Data reference.
+   * @param options - Role and context.
+   * @returns The exact Data reference.
+   * @throws {@link WyrdError} for a Card that is not Data or a refused declaration.
+   */
+  async logData(card: definitions.Data | CardRef, options: CardLinkOptions = {}): Promise<CardRef> {
+    return this.#link(card, options, true);
+  }
+
+  /**
+   * Link a Card, such as an exact Model, as a Run input or output: an
+   * authored one is declared first, an exact reference as is.
+   *
+   * @param card - An authored Card or an exact reference.
+   * @param options - Role and context.
+   * @returns The exact reference.
+   * @throws {@link WyrdError} for a refused declaration or association.
+   */
+  async logCard(card: AuthoredCard | CardRef, options: CardLinkOptions = {}): Promise<CardRef> {
+    return this.#link(card, options, false);
+  }
+
+  /** Declare `card` when authored, then link its exact reference. */
+  async #link(card: AuthoredCard | CardRef, options: CardLinkOptions, dataOnly: boolean): Promise<CardRef> {
+    const ref =
+      card instanceof definitions.AuthoredCard
+        ? (await (await Cards.connect({ client: this.#client })).declare(card)).root
+        : card;
+    return lifecycleValue(
+      await this.#native.logCard(JSON.stringify(ref), options.role ?? "output", options.context, dataOnly),
+    );
+  }
+
+  /**
+   * Deliver every queued record, stop hardware sampling, and end the Run.
+   * The handle is closed afterwards either way; a Run whose final delivery
+   * failed stays `running` and resumable.
+   *
+   * @param status - `finished` by default, `failed` or `killed`.
+   * @returns The ended Run's summary.
+   * @throws {@link WyrdError} for a refused delivery or end.
+   */
+  async end(status: Exclude<RunStatus, "running"> = "finished"): Promise<RunSummary> {
+    this.#ended = true;
+    const summary = trackingValue<RunSummary>(await this.#native.end(status));
+    this.#status = summary.status;
+    return summary;
   }
 }

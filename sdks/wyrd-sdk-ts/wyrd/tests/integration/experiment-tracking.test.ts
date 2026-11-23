@@ -1,0 +1,345 @@
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+
+import { Float64, Int64, type RecordBatch, Table, vectorFromArray } from "apache-arrow";
+import { expect, vi } from "vitest";
+import { z } from "zod";
+import { Bifrost, type ExperimentRun, Metric, Parameter, type RunRecord, verify, WyrdClient } from "wyrd-ai";
+
+import { serverTest } from "../support/server.js";
+
+vi.setConfig({ testTimeout: 120_000 });
+
+const test = serverTest();
+
+const INVALID = "WYRD_EXPERIMENT_422_INVALID_INPUT";
+
+/** A one-pixel PNG. */
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+/** Read the Run until `ready` holds, failing after a minute. */
+async function readUntil(runId: string, ready: (record: RunRecord) => boolean): Promise<RunRecord> {
+  const experiments = WyrdClient.connect().experiments;
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const record = await experiments.getRun(runId).catch((error: { code?: string }) => {
+      if (error.code === "WYRD_EXPERIMENT_404_RUN_NOT_FOUND") {
+        return undefined;
+      }
+      throw error;
+    });
+    if (record !== undefined && ready(record)) {
+      return record;
+    }
+    expect(Date.now(), `Run ${runId} never reached the expected state`).toBeLessThan(deadline);
+    await sleep(250);
+  }
+}
+
+/** Whether the read Run's recording is a complete terminal cut. */
+const complete = (record: RunRecord) => record.recording === "complete";
+
+test("a managed trial records typed and object values", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  let handle: ExperimentRun | undefined;
+  const runId = await experiments.withRun(
+    { experiment: "ts-churn", runName: "typed", labels: { team: "growth" } },
+    (run) => {
+      handle = run;
+      run.logParameter(new Parameter("seed", 42));
+      run.logParameter({ name: "learning_rate", value: 0.05 });
+      run.logParameters({ max_depth: 3, large: 2n ** 62n, huge: 2 ** 60, options: { layers: [64, 32] } });
+      run.logParameters([new Parameter("optimizer", "adam"), { name: "shuffle", value: true }]);
+      run.logParameter(new Parameter("seed", 42));
+      run.logMetric(new Metric("loss", 0.5, { step: 1 }));
+      run.logMetric({ name: "loss", value: 0.4, step: 2n });
+      run.logMetrics({ auc: 0.8, f1: 0.7 }, { step: 2 });
+      run.logMetrics([new Metric("auc", 0.9, { step: 3 }), { name: "loss", value: 0.3, step: 3 }]);
+      run.setLabel("stage", "tuning");
+      run.setLabels({ owner: "ml" });
+      run.setDescription("depth 3, seed 42");
+
+      for (const refused of [
+        () => run.logMetrics([new Metric("auc", 0.1)], { step: 1 }),
+        () => run.logMetric({ name: "loss", value: 0.2, model: "m" } as never),
+        () => run.logMetric({ name: "loss" } as never),
+        () => run.logParameter({ name: "seed", value: 1, unit: "x" } as never),
+        () => run.logMetric(new Metric("loss", Number.NaN)),
+        () => run.logMetric(new Metric("loss", 0.1, { step: -1 })),
+        () => run.logMetric(new Metric("loss", 0.1, { timestamp: "2026-01-01T00:00:00" })),
+        () => run.logParameter(new Parameter("too_large", 2n ** 63n)),
+      ]) {
+        expect(refused).toThrow(expect.objectContaining({ code: INVALID }));
+      }
+      return run.runId;
+    },
+  );
+
+  expect(handle?.status).toBe("finished");
+  const record = await readUntil(runId, complete);
+  expect(record).toMatchObject({
+    status: "finished",
+    run_name: "typed",
+    experiment_ref: { name: "ts-churn" },
+    labels: { team: "growth", stage: "tuning", owner: "ml" },
+    description: "depth 3, seed 42",
+  });
+  expect(record.parameters).toEqual({
+    seed: { type: "int", value: 42 },
+    learning_rate: { type: "float", value: 0.05 },
+    max_depth: { type: "int", value: 3 },
+    large: { type: "int", value: 2n ** 62n },
+    huge: { type: "float", value: 2 ** 60 },
+    options: { type: "json", value: { layers: [64, 32] } },
+    optimizer: { type: "str", value: "adam" },
+    shuffle: { type: "bool", value: true },
+  });
+  const latest = Object.fromEntries(record.metrics.map((metric) => [metric.name, [metric.value, metric.step]]));
+  expect(latest).toEqual({ loss: [0.3, 3], auc: [0.9, 3], f1: [0.7, 2] });
+  const found = await experiments.searchRuns({ experiment: "ts-churn", run_ids: [runId] });
+  expect(found.items.map((summary) => summary.run_id)).toEqual([runId]);
+  const history = await experiments.getMetricHistory(runId, "loss");
+  expect(history.items.map((point) => [point.step, point.value])).toEqual([
+    [1, 0.5],
+    [2, 0.4],
+    [3, 0.3],
+  ]);
+  expect(() => handle?.logMetric(new Metric("loss", 0.1))).toThrow(
+    expect.objectContaining({ code: "WYRD_EXPERIMENT_409_RUN_CLOSED" }),
+  );
+});
+
+test("a trial publishes outputs and links Cards", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  const directory = mkdtempSync(join(tmpdir(), "wyrd-experiment-"));
+  const report = join(directory, "report.csv");
+  writeFileSync(report, "step,auc\n1,0.9\n");
+  const outputs = join(directory, "outputs");
+  mkdirSync(join(outputs, "by-step"), { recursive: true });
+  writeFileSync(join(outputs, "a.txt"), "a");
+  writeFileSync(join(outputs, "by-step", "b.txt"), "b");
+  const training = new verify.Data("ts-training", {
+    interface: { kind: "Parquet", meta: { compression: "Snappy" } },
+    schema: { columns: [{ name: "x", dtype: "float64" }] },
+    stats: {
+      row_count: 1,
+      col_count: 1,
+      byte_count: 1,
+      sha256: "c4f7700b380aff2662e88d034154d1890c33d3c12c8dda1a0ca9481f43bb9906",
+    },
+  });
+  const predictions = (actual: (bigint | null)[], probability: (number | null)[]) =>
+    new Table({
+      actual: vectorFromArray(actual, new Int64()),
+      probability: vectorFromArray(probability, new Float64()),
+    });
+
+  const published = await experiments.withRun({ experiment: "ts-churn", runName: "published" }, async (run) => {
+    const trainingRef = await run.logData(training, { role: "input", context: "training" });
+    expect(trainingRef).toMatchObject({ kind: "Data", name: "ts-training", uid: expect.any(String) });
+    run.logMetric(new Metric("auc", 0.9, { step: 1 }));
+    expect(await run.logCard(trainingRef, { role: "input", context: "evaluation" })).toEqual(trainingRef);
+
+    const plot = await run.logPlot(PNG, { path: "plots/loss.png" });
+    const text = await run.logText("first", { path: "notes/summary.txt" });
+    const json = await run.logJson({ auc: 0.9, classes: [0, 1] }, { path: "metrics/final.json" });
+    const file = await run.logArtifact(report);
+    const tree = await run.logArtifact(outputs, { path: "outputs" });
+    expect(await run.logArtifact(file, { path: "reports/again.csv" })).toEqual(file);
+    const changed = await run.logText("second", { path: "notes/summary.txt" });
+    expect(changed).not.toEqual(text);
+    expect(await run.logText("second", { path: "notes/summary.txt" })).toEqual(changed);
+    await expect(run.logData(file)).rejects.toMatchObject({ code: INVALID });
+
+    for (const refused of [
+      () => run.logText("x", { path: "../escape.txt" }),
+      () => run.logPlot(Buffer.from("not an image"), { path: "plots/bad.png" }),
+      () => run.logPlot(PNG, { path: "plots/bad.jpg" }),
+      () => run.logJson({ a: 1 }, { path: "metrics/final.txt" }),
+    ]) {
+      await expect(refused()).rejects.toMatchObject({ code: INVALID });
+    }
+
+    const table = await run.logTable(predictions([1n, 0n, null], [0.9, 0.2, 0.4]), { name: "predictions" });
+    const batch = predictions([1n], [null]).batches[0] as RecordBatch;
+    expect(await run.logTable(batch, { name: "predictions" })).toEqual(table);
+    return { runId: run.runId, trainingRef, plot, json, file, tree, text, changed, table };
+  });
+
+  for (const ref of [published.plot, published.json, published.file, published.tree]) {
+    expect(ref).toMatchObject({ kind: "Artifact", uid: expect.any(String) });
+  }
+  const record = await readUntil(published.runId, complete);
+  expect(record.status).toBe("finished");
+  expect(record.cards).toEqual(
+    expect.arrayContaining([
+      { card: published.trainingRef, role: "input", context: "training" },
+      { card: published.trainingRef, role: "input", context: "evaluation" },
+    ]),
+  );
+  expect(record.table_outputs.map((output) => output.name)).toEqual(["predictions"]);
+  const current = Object.fromEntries(
+    (await experiments.listArtifacts(published.runId)).items.map((item) => [item.path, item.card.uid]),
+  );
+  expect(current).toMatchObject({
+    "plots/loss.png": published.plot.uid,
+    "notes/summary.txt": published.changed.uid,
+    "report.csv": published.file.uid,
+    "reports/again.csv": published.file.uid,
+    outputs: published.tree.uid,
+  });
+  const history = await experiments.listArtifacts(published.runId, { path: "notes/summary.txt", history: true });
+  expect(new Set(history.items.map((item) => item.card.uid))).toEqual(
+    new Set([published.text.uid, published.changed.uid]),
+  );
+
+  const rows = await (await Bifrost.connect()).sql(
+    `SELECT actual, probability FROM ${published.table.table_name} WHERE run_id = $1 ORDER BY probability NULLS FIRST`,
+    [published.runId],
+    z.object({ actual: z.bigint().nullable(), probability: z.number().nullable() }),
+  );
+  expect(rows).toEqual([
+    { actual: 1n, probability: null },
+    { actual: 0n, probability: 0.2 },
+    { actual: null, probability: 0.4 },
+    { actual: 1n, probability: 0.9 },
+  ]);
+});
+
+test("a callback error ends the Run failed and keeps the error", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  let runId = "";
+  await expect(
+    experiments.withRun({ experiment: "ts-churn", runName: "diverged" }, (run) => {
+      runId = run.runId;
+      run.logMetric(new Metric("loss", 9, { step: 1 }));
+      throw new Error("diverged");
+    }),
+  ).rejects.toThrow("diverged");
+  const failed = await readUntil(runId, complete);
+  expect(failed.status).toBe("failed");
+  expect(failed.metrics.map((metric) => metric.name)).toEqual(["loss"]);
+
+  const abort = new AbortController();
+  await expect(
+    experiments.withRun({ experiment: "ts-churn", runName: "cancelled" }, (run) => {
+      runId = run.runId;
+      abort.abort();
+      abort.signal.throwIfAborted();
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect((await readUntil(runId, complete)).status).toBe("killed");
+
+  await experiments.withRun({ experiment: "ts-churn", runName: "ended-early" }, async (run) => {
+    runId = run.runId;
+    await run.end("killed");
+  });
+  expect((await readUntil(runId, complete)).status).toBe("killed");
+});
+
+test("a failed drain keeps the Run open and resume continues it", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  const seeded = (record: RunRecord) => record.parameters.seed?.value === 1;
+  let runId = "";
+  const both = await experiments
+    .withRun({ experiment: "ts-churn", runName: "conflicting" }, async (run) => {
+      runId = run.runId;
+      run.logParameter(new Parameter("seed", 1));
+      await readUntil(runId, seeded);
+      run.logParameter(new Parameter("seed", 2));
+      throw new Error("training failed");
+    })
+    .catch((error: unknown) => error);
+  expect(both).toBeInstanceOf(AggregateError);
+  const [training, cleanup] = (both as AggregateError).errors;
+  expect(training).toMatchObject({ message: "training failed" });
+  expect(cleanup).toMatchObject({ code: "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" });
+  const open = await experiments.getRun(runId);
+  expect(open.status).toBe("running");
+
+  const resumed = await experiments.resumeRun(runId, { recordHardware: true });
+  expect([resumed.runId, resumed.experimentRef]).toEqual([runId, open.experiment_ref]);
+  resumed.logParameter(new Parameter("seed", 1));
+  resumed.logMetric(new Metric("loss", 0.2, { step: 1 }));
+  expect(await resumed.end()).toMatchObject({ run_id: runId, status: "finished" });
+  const record = await readUntil(runId, complete);
+  expect(record.status).toBe("finished");
+  expect(record.parameters).toEqual({ seed: { type: "int", value: 1 } });
+  expect(record.hardware.enabled).toBe(true);
+  expect(record.hardware.measurements).toContain("memory.total_memory");
+
+  await expect(
+    experiments.withRun({ experiment: "ts-churn", runName: "conflict-at-exit" }, async (run) => {
+      runId = run.runId;
+      run.logParameter(new Parameter("seed", 1));
+      await readUntil(runId, seeded);
+      run.logParameter(new Parameter("seed", 2));
+    }),
+  ).rejects.toMatchObject({ code: "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" });
+  expect((await experiments.getRun(runId)).status).toBe("running");
+});
+
+/** A Node program that starts a sampling Run and exits without ending it. */
+const ABANDONED = `
+import { Metric, WyrdClient } from "wyrd-ai";
+const run = await WyrdClient.connect().experiments.startRun({ experiment: "ts-churn", runName: "abandoned", recordHardware: true });
+run.logMetric(new Metric("loss", 1, { step: 1 }));
+console.log(run.runId);
+`;
+
+test("an unended sampling handle lets Node exit", async () => {
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", ABANDONED], {
+    cwd: import.meta.dirname,
+    env: process.env,
+    timeout: 60_000,
+  });
+  const runId = stdout.trim();
+
+  await readUntil(runId, (record) => record.status === "running");
+  const resumed = await WyrdClient.connect().experiments.resumeRun(runId);
+  resumed.logMetric(new Metric("loss", 0.5, { step: 2 }));
+  await resumed.end();
+  expect((await readUntil(runId, complete)).status).toBe("finished");
+});
+
+test("a trial samples its hardware", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  const runId = await experiments.withRun(
+    { experiment: "ts-churn", runName: "sampled", recordHardware: true },
+    async (run) => {
+      await sleep(500);
+      run.logMetric(new Metric("loss", 0.5, { step: 1 }));
+      return run.runId;
+    },
+  );
+  const record = await readUntil(runId, complete);
+  expect(record.hardware.enabled).toBe(true);
+  expect(record.hardware.measurements).toEqual(
+    expect.arrayContaining(["cpu.cpu_percent_utilization", "memory.total_memory", "process.resident_memory"]),
+  );
+  const rows = await (await Bifrost.connect()).sql(
+    "SELECT DISTINCT name, unit, scope FROM bifrost.experiments.hardware " +
+      "WHERE run_id = $1 AND scope <> 'core' AND scope <> 'interface' ORDER BY name",
+    [runId],
+    z.object({ name: z.string(), unit: z.string(), scope: z.string() }),
+  );
+  expect(rows).toEqual(
+    expect.arrayContaining([
+      { name: "process.resident_memory", unit: "bytes", scope: "process" },
+      { name: "memory.total_memory", unit: "bytes", scope: "host" },
+    ]),
+  );
+
+  const plain = await experiments.withRun({ experiment: "ts-churn", runName: "unsampled" }, (run) => {
+    run.logMetric(new Metric("loss", 0.5, { step: 1 }));
+    return run.runId;
+  });
+  expect((await readUntil(plain, complete)).hardware).toEqual({ enabled: false });
+});

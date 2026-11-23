@@ -897,6 +897,142 @@ export declare class NativeExecution {
 }
 
 /**
+ * The recording handle of one Run.
+ *
+ * Recording methods validate and queue synchronously on the JavaScript
+ * thread; publication, links and `end` resolve as promises. `end` takes the
+ * shared client's handle, after which every call is refused with
+ * `WYRD_EXPERIMENT_409_RUN_CLOSED`. Collecting the handle without ending
+ * it stops its delivery and sampler.
+ */
+export declare class NativeExperimentRun {
+  /** Identity of the Run. */
+  get runId(): string
+  /**
+   * Exact Experiment the Run belongs to, as JSON.
+   *
+   * # Errors
+   * Returns a napi error when the reference cannot be serialized.
+   */
+  get experimentRefJson(): string
+  /** Name the Run was started with. */
+  get runName(): string | null
+  /**
+   * Queue a JSON array of metric samples, or a JSON name-to-value
+   * mapping sharing `options_json`'s `step` and `timestamp`; all or none.
+   */
+  logMetrics(metricsJson: string, optionsJson?: string | undefined | null): NativeWyrdError | null
+  /** Queue a JSON array of parameters, all or none. */
+  logParameters(parametersJson: string): NativeWyrdError | null
+  /** Queue a JSON object of labels, all or none. */
+  setLabels(labelsJson: string): NativeWyrdError | null
+  /** Queue a new description; `null` clears it. */
+  setDescription(description?: string | undefined | null): NativeWyrdError | null
+  /**
+   * Attach a local file or directory, or an exact Artifact given as JSON.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logArtifact(localPath?: string | undefined | null, cardJson?: string | undefined | null, path?: string | undefined | null): Promise<NativeLifecycleResult>
+  /**
+   * Publish rendered PNG or JPEG bytes at `path`.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logPlot(image: Buffer, path: string): Promise<NativeLifecycleResult>
+  /**
+   * Publish `text` at `path`.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logText(text: string, path: string): Promise<NativeLifecycleResult>
+  /**
+   * Publish a JSON document at a `.json` `path`.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logJson(valueJson: string, path: string): Promise<NativeLifecycleResult>
+  /**
+   * Append one single-batch Arrow IPC stream to the table output `name`.
+   *
+   * # Errors
+   * Returns a napi error when the bytes are not one single-batch Arrow IPC
+   * stream or the output cannot be serialized.
+   */
+  logTable(name: string, batchIpc: Buffer, layoutJson?: string | undefined | null): Promise<NativeLifecycleResult>
+  /**
+   * Link an exact Card, given as JSON, as an `input` or `output`; with
+   * `data_only` it must be a Data Card.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logCard(cardJson: string, role: string, context: string | undefined | null, dataOnly: boolean): Promise<NativeLifecycleResult>
+  /**
+   * Deliver every queued record, then end the Run with `status`.
+   *
+   * The handle is closed afterwards whether or not the end succeeded; a
+   * Run whose final delivery failed stays running and resumable. A status
+   * that is not terminal is refused before the handle closes.
+   *
+   * # Errors
+   * Returns a napi error only when the ended Run cannot be serialized.
+   */
+  end(status: string): Promise<NativeLifecycleResult>
+}
+
+/** Tenant-scoped Experiment tracking handle over the shared client. */
+export declare class NativeExperiments {
+  /**
+   * Start one fresh Run from its JSON start options.
+   *
+   * # Errors
+   * Never returns a napi error; failures are carried in the result.
+   */
+  startRun(optionsJson: string, recordHardware: boolean): Promise<NativeExperimentRunResult>
+  /**
+   * Open a new recording handle for one unfinished Run.
+   *
+   * # Errors
+   * Never returns a napi error; failures are carried in the result.
+   */
+  resumeRun(runId: string, recordHardware: boolean): Promise<NativeExperimentRunResult>
+  /**
+   * Read one Run in full.
+   *
+   * # Errors
+   * Returns a napi error only when the Run cannot be serialized.
+   */
+  getRun(runId: string): Promise<NativeLifecycleResult>
+  /**
+   * Search the Runs the caller may read with a JSON `RunQuery`.
+   *
+   * # Errors
+   * Returns a napi error only when the page cannot be serialized.
+   */
+  searchRuns(queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Read one page of a metric's samples with a JSON `MetricHistoryQuery`.
+   *
+   * # Errors
+   * Returns a napi error only when the page cannot be serialized.
+   */
+  getMetricHistory(runId: string, name: string, queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Read one page of a Run's Artifact outputs with a JSON
+   * `RunArtifactsQuery`.
+   *
+   * # Errors
+   * Returns a napi error only when the page cannot be serialized.
+   */
+  listArtifacts(runId: string, queryJson: string): Promise<NativeLifecycleResult>
+}
+
+/**
  * Tenant gateway administration handle over the shared `wyrd_client` Gateway.
  *
  * Provider credential mutation is absent by construction: submitting,
@@ -1584,6 +1720,11 @@ export declare class NativeWyrdClient {
    */
   describeTableConfig(table: string): Promise<NativeTableConfigResult>
   /**
+   * The tracking handle of this client's principal; nothing is sent until
+   * the first tracking request.
+   */
+  experiments(): NativeExperiments
+  /**
    * Connects one gateway administration handle that calls the server as this client.
    *
    * Completes any credential exchange this client requires before
@@ -1931,6 +2072,17 @@ export interface NativeConfigureOptions {
 export interface NativeEvidenceConnection {
   /** Connected handle when the connection succeeded. */
   handle?: NativeEvidence
+  /** Catalog failure otherwise. */
+  error?: NativeWyrdError
+}
+
+/**
+ * Closed result of starting or resuming one Run: its handle or a catalog
+ * error.
+ */
+export interface NativeExperimentRunResult {
+  /** Recording handle when the Run started or resumed. */
+  handle?: NativeExperimentRun
   /** Catalog failure otherwise. */
   error?: NativeWyrdError
 }

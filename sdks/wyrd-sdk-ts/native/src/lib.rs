@@ -11,6 +11,7 @@ pub mod benchmark;
 pub mod cards;
 pub mod cli;
 pub mod client;
+pub mod experiments;
 pub mod gateway;
 /// napi projection of the tenant GitHub connection handle.
 pub mod github;

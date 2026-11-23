@@ -112,6 +112,16 @@ WIRE_ROOTS = [
     "PublishEvidenceResponse",
     "ApprovalDecision",
     "ApprovalReceipt",
+    # Experiment tracking.
+    "ExperimentSource",
+    "MetricHistoryQuery",
+    "MetricPoint",
+    "RunArtifact",
+    "RunArtifactsQuery",
+    "RunQuery",
+    "RunRecord",
+    "RunSummary",
+    "RunTableOutput",
 ]
 
 # Wire roots the SDK sends. Every definition reachable from one of these or
@@ -127,10 +137,13 @@ REQUEST_ROOTS = {
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
     "ListCardsRequest",
+    "MetricHistoryQuery",
     "PrincipalQuery",
     "ProviderDeployment",
     "PublicationSelector",
     "RevokePrincipalRequest",
+    "RunArtifactsQuery",
+    "RunQuery",
     "UpdateOperatorConnectionRequest",
 }
 

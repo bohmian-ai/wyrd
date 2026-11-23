@@ -53,6 +53,10 @@ use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::experiment::{
+    ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunQuery,
+    RunRecord, RunSummary, RunTableOutput,
+};
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
@@ -349,6 +353,15 @@ fn contracts() -> Value {
         GithubPullRequestReviewRequest,
         GithubPullRequestReviewResponse,
         SpanRecord,
+        ExperimentSource,
+        RunSummary,
+        RunRecord,
+        RunTableOutput,
+        RunArtifact,
+        MetricPoint,
+        RunQuery,
+        MetricHistoryQuery,
+        RunArtifactsQuery,
     )
     .into_iter()
     .collect();

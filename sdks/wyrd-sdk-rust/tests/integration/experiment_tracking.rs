@@ -3575,7 +3575,11 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
     let first = trial(&experiments, "resumed-scoring", "interrupted").await;
     let run_id = first.run_id().clone();
     let output = first
-        .log_table("predictions", &predictions(&[("a", 0.1)]), Some(layout.clone()))
+        .log_table(
+            "predictions",
+            &predictions(&[("a", 0.1)]),
+            Some(layout.clone()),
+        )
         .await
         .expect("the output registers with its layout");
     drop(first);
@@ -3605,7 +3609,10 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
         "WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH",
         "{error}"
     );
-    resumed.end(RunStatus::Finished).await.expect("the Run ends");
+    resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
 
     let record = read_until(&experiments, &run_id, |record| {
         record.summary.recording == Recording::Complete
@@ -3620,7 +3627,9 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
     );
     let rows = output_rows(&bifrost, &output.table_name, &run_id).await;
     assert_eq!(
-        rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
         ["a", "b"]
     );
     let (namespace, name) = output

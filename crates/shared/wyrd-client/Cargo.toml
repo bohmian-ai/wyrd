@@ -46,6 +46,7 @@ serde_urlencoded = { workspace = true }
 serde_yaml = { workspace = true }
 skald-prompt = { workspace = true }
 skald-spec = { workspace = true }
+sysinfo = { workspace = true, features = ["network"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

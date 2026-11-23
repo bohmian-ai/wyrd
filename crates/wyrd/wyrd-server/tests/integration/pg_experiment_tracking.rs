@@ -18,9 +18,8 @@ use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::{CardRef, Cards};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
-    CardAssociation, CardRole, ExperimentRun, ExperimentSelector, Experiments, Metric,
-    MetricHistoryQuery, Parameter, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord,
-    RunStatus, StartRun,
+    ExperimentRun, ExperimentSelector, Experiments, Metric, MetricHistoryQuery, Parameter,
+    Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunStatus, StartRun,
 };
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;

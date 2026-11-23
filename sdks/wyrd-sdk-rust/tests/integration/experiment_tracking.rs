@@ -16,8 +16,8 @@ use wyrd_ai::experiments::{
     CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector, ExperimentSource,
     Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
     MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
-    RecordRunRequest, Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus,
-    RunTableOutput, SortDirection, SourceFilter, StartRun,
+    RecordRunRequest, Recording, ResumeRun, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
+    RunStatus, RunTableOutput, SortDirection, SourceFilter, StartRun,
 };
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
@@ -240,7 +240,7 @@ async fn trials_are_independent_and_parents_are_explicit() {
         .expect_err("no such Run");
     assert_eq!(missing.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
     let resumed = experiments
-        .resume_run(&unknown)
+        .resume_run(&unknown, ResumeRun::default())
         .await
         .expect_err("no such Run");
     assert_eq!(resumed.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
@@ -553,7 +553,7 @@ async fn stopped_trial_resumes_and_ends_once() {
     assert_eq!(stopped.summary.ended_at, None);
 
     let resumed = experiments
-        .resume_run(&run_id)
+        .resume_run(&run_id, ResumeRun::default())
         .await
         .expect("the Run resumes");
     assert_eq!(resumed.run_id(), &run_id);
@@ -593,9 +593,18 @@ async fn stopped_trial_resumes_and_ends_once() {
 
     // Handles for the transitions that follow the first end. Only one of
     // them records at a time.
-    let again = experiments.resume_run(&run_id).await.expect("resumes");
-    let other = experiments.resume_run(&run_id).await.expect("resumes");
-    let late = experiments.resume_run(&run_id).await.expect("resumes");
+    let again = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("resumes");
+    let other = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("resumes");
+    let late = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("resumes");
 
     resumed
         .log_metric(sample("auc", 0.9, 2))
@@ -623,12 +632,12 @@ async fn stopped_trial_resumes_and_ends_once() {
         .expect_err("a record after the end is refused");
     assert_eq!(closed.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
     let refused = experiments
-        .resume_run(&run_id)
+        .resume_run(&run_id, ResumeRun::default())
         .await
         .expect_err("an ended Run does not resume");
     assert_eq!(refused.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
     let missing = experiments
-        .resume_run(&RunId::new())
+        .resume_run(&RunId::new(), ResumeRun::default())
         .await
         .expect_err("an unknown Run does not resume");
     assert_eq!(missing.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
@@ -743,7 +752,10 @@ async fn refused_records_leave_history_unchanged() {
     assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
 
     // A resumed handle keeps the fixed value the Run already recorded.
-    let resumed = experiments.resume_run(&run_id).await.expect("resumes");
+    let resumed = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("resumes");
     resumed
         .log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
         .expect("the same value queues");
@@ -3553,7 +3565,7 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
     drop(first);
 
     let resumed = experiments
-        .resume_run(&run_id)
+        .resume_run(&run_id, ResumeRun::default())
         .await
         .expect("the unfinished Run resumes");
     let appended = resumed
@@ -3926,7 +3938,7 @@ async fn a_published_output_survives_a_refused_association() {
     assert_eq!(failed.code(), "WYRD_REGISTRY_404_CARD_NOT_FOUND");
 
     let resumed = experiments
-        .resume_run(&run_id)
+        .resume_run(&run_id, ResumeRun::default())
         .await
         .expect("the Run is still open");
     let attached = resumed
@@ -3953,4 +3965,205 @@ async fn a_published_output_survives_a_refused_association() {
         .map(|association| &association.card)
         .collect();
     assert_eq!(artifacts, vec![&summary]);
+}
+
+/// One hardware sample row the producing client recorded, as the shared
+/// Bifrost query API reads it back.
+#[derive(Debug, serde::Deserialize)]
+struct HardwareRow {
+    /// The `producer_id` column.
+    producer_id: String,
+    /// The `name` column.
+    name: String,
+    /// The `value` column.
+    value: f64,
+    /// The `unit` column.
+    unit: String,
+    /// The `scope` column.
+    scope: String,
+    /// The `resource_key` column.
+    resource_key: Option<String>,
+    /// The `sample_interval_ms` column.
+    sample_interval_ms: Option<i64>,
+}
+
+/// A trial that records hardware samples its own host and process while it
+/// trains: host CPU per core, host memory, interval network bytes, and the
+/// process's resident memory and interval disk bytes all read back with
+/// their producer, unit, scope, resource and interval, apart from the
+/// trial's own metrics. A trial without hardware recording samples nothing,
+/// and resuming without it keeps what was recorded.
+///
+/// # Panics
+/// Panics when a sample is missing, mislabeled or invented.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_trial_samples_its_hardware() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let start = StartRun::builder("churn_prediction")
+        .run_name("sampled")
+        .record_hardware(true)
+        .build()
+        .expect("the start is valid");
+    let run = experiments.start_run(start).await.expect("the Run starts");
+    let run_id = run.run_id().clone();
+    for step in 1..=3 {
+        // One training step's worth of time, so CPU usage has an interval.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        run.log_metric(sample("loss", 1.0 / f64::from(step), i64::from(step)))
+            .expect("the metric queues");
+    }
+    let sampled = read_until(&experiments, &run_id, |record| {
+        !record.hardware.measurements.is_empty()
+    })
+    .await;
+    assert!(sampled.hardware.enabled);
+    // The handle is gone without ending: a resumed handle that does not
+    // sample keeps the Run's hardware as recorded.
+    drop(run);
+    let resumed = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("the Run resumes");
+    resumed
+        .log_metric(sample("loss", 0.2, 4))
+        .expect("the metric queues");
+    resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert!(record.hardware.enabled, "{:?}", record.hardware);
+    for name in [
+        "cpu.cpu_percent_utilization",
+        "cpu.cpu_percent_per_core",
+        "memory.total_memory",
+        "memory.used_percent_memory",
+        "network.bytes_recv",
+        "network.bytes_sent",
+        "process.resident_memory",
+        "process.disk_read_bytes",
+        "process.disk_written_bytes",
+    ] {
+        assert!(
+            record
+                .hardware
+                .measurements
+                .iter()
+                .any(|recorded| recorded == name),
+            "{name} in {:?}",
+            record.hardware
+        );
+    }
+
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let rows: Vec<HardwareRow> = bifrost
+        .sql_as(
+            "SELECT producer_id, name, value, unit, scope, resource_key, sample_interval_ms \
+               FROM bifrost.experiments.hardware WHERE run_id = $1 \
+              ORDER BY observed_at, record_ordinal",
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await
+        .expect("the hardware samples read");
+    let producer = &rows.first().expect("samples were recorded").producer_id;
+    assert!(rows.iter().all(|row| &row.producer_id == producer));
+    let named =
+        |name: &str| -> Vec<&HardwareRow> { rows.iter().filter(|row| row.name == name).collect() };
+    let host = |name: &str, unit: &str, interval: bool| {
+        let first = named(name)
+            .into_iter()
+            .find(|row| row.scope == "host")
+            .unwrap_or_else(|| panic!("{name} is sampled for the host"));
+        assert_eq!(
+            (first.unit.as_str(), first.resource_key.is_some()),
+            (unit, false),
+            "{name}"
+        );
+        assert_eq!(
+            first.sample_interval_ms.is_some_and(|ms| ms > 0),
+            interval,
+            "{name}"
+        );
+        first.value
+    };
+    assert!((0.0..=100.0).contains(&host("cpu.cpu_percent_utilization", "percent", true)));
+    assert!(host("memory.total_memory", "bytes", false) > 0.0);
+    host("memory.used_memory", "bytes", false);
+    host("memory.free_memory", "bytes", false);
+    host("memory.available_memory", "bytes", false);
+    assert!((0.0..=100.0).contains(&host("memory.used_percent_memory", "percent", false)));
+    assert!(host("network.bytes_recv", "bytes", true) >= 0.0);
+    assert!(host("network.bytes_sent", "bytes", true) >= 0.0);
+    for row in named("network.bytes_recv")
+        .into_iter()
+        .chain(named("network.bytes_sent"))
+        .filter(|row| row.scope != "host")
+    {
+        assert_eq!(row.scope, "interface");
+        assert!(row.resource_key.is_some() && row.sample_interval_ms.is_some_and(|ms| ms > 0));
+    }
+    let cores = named("cpu.cpu_percent_per_core");
+    assert!(!cores.is_empty());
+    assert!(cores.iter().all(|core| core.scope == "core"
+        && core.unit == "percent"
+        && core.resource_key.is_some()
+        && core.sample_interval_ms.is_some_and(|ms| ms > 0)));
+    let process = |name: &str, interval: bool| {
+        let first = named(name)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{name} is sampled"));
+        assert_eq!(
+            (
+                first.unit.as_str(),
+                first.scope.as_str(),
+                first.sample_interval_ms.is_some()
+            ),
+            ("bytes", "process", interval),
+            "{name}"
+        );
+        first.value
+    };
+    assert!(process("process.resident_memory", false) > 0.0);
+    assert!(process("process.disk_read_bytes", true) >= 0.0);
+    assert!(process("process.disk_written_bytes", true) >= 0.0);
+    let metrics: Vec<RecordedMetricName> = bifrost
+        .sql_as(
+            "SELECT DISTINCT name FROM bifrost.experiments.metrics WHERE run_id = $1",
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await
+        .expect("the metrics read");
+    assert_eq!(
+        metrics,
+        [RecordedMetricName {
+            name: "loss".to_owned()
+        }]
+    );
+
+    let plain = trial(&experiments, "churn_prediction", "unsampled").await;
+    let plain_id = plain.run_id().clone();
+    plain.end(RunStatus::Finished).await.expect("the Run ends");
+    let plain = read_until(&experiments, &plain_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert!(!plain.hardware.enabled);
+    assert!(plain.hardware.measurements.is_empty());
+    assert!(plain.hardware.limitations.is_empty());
+    deployment.shutdown().await;
+}
+
+/// One distinct user metric name of a Run.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct RecordedMetricName {
+    /// The `name` column.
+    name: String,
 }

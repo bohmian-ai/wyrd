@@ -22,7 +22,7 @@ use wyrd_client::bifrost::{
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
     CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement, HardwareScope,
-    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId, RunQuery, RunRecord,
+    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId, ResumeRun, RunQuery, RunRecord,
     RunStatus, StartRun,
 };
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
@@ -516,7 +516,7 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
 
     // Cleanup ends the Run failed; the accepted batches stay and count once.
     experiments
-        .resume_run(&run_id)
+        .resume_run(&run_id, ResumeRun::default())
         .await?
         .end(RunStatus::Failed)
         .await?;

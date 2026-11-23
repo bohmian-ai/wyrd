@@ -24,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_queue::WyrdQueueError;
 pub use wyrd_spec::card::common::ParameterValue;
@@ -48,6 +49,7 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 pub use wyrd_spec::vala::ids::RunId;
 
+mod hardware;
 mod publish;
 
 pub use publish::{ArtifactSource, LoggedCard};
@@ -140,7 +142,8 @@ impl Experiments {
     /// is closed.
     pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
         let summary = self.start(&start.request).await?;
-        Ok(self.recording(&summary, false))
+        let hardware = start.record_hardware.then(HardwareRecording::default);
+        Ok(self.recording(&summary, false, hardware))
     }
 
     /// Send one start request and return the started Run, without opening a
@@ -204,17 +207,29 @@ impl Experiments {
 
     /// Resume one unfinished Run and return a new recording handle for it.
     ///
-    /// Records an earlier handle accepted locally but never delivered are
-    /// not recovered. The table outputs the Run already bound are read back
+    /// `options` configure only this handle: with hardware recording, the
+    /// handle samples its own producer and keeps every limitation the Run
+    /// already recorded; without it, nothing the Run recorded about hardware
+    /// changes. Records an earlier handle accepted locally but never delivered
+    /// are not recovered. The table outputs the Run already bound are read back
     /// on the handle's first unbound output, so an append continues the bound
     /// table without restating its schema or layout.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
     /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
-    pub async fn resume_run(&self, run_id: &RunId) -> Result<ExperimentRun, WyrdError> {
+    pub async fn resume_run(
+        &self,
+        run_id: &RunId,
+        options: ResumeRun,
+    ) -> Result<ExperimentRun, WyrdError> {
         let resumed = self.resume(run_id).await?;
-        Ok(self.recording(&resumed, true))
+        let hardware = if options.record_hardware {
+            Some(self.get_run(run_id).await?.hardware)
+        } else {
+            None
+        };
+        Ok(self.recording(&resumed, true, hardware))
     }
 
     /// Read one Run in full. A started Run becomes readable shortly after
@@ -270,14 +285,21 @@ impl Experiments {
     }
 
     /// The recording handle of the Run `summary` describes; `resumed` when
-    /// an earlier handle may have bound table outputs.
-    fn recording(&self, summary: &RunSummary, resumed: bool) -> ExperimentRun {
+    /// an earlier handle may have bound table outputs, and `hardware` the
+    /// Run's recorded hardware state when this handle samples hardware.
+    fn recording(
+        &self,
+        summary: &RunSummary,
+        resumed: bool,
+        hardware: Option<HardwareRecording>,
+    ) -> ExperimentRun {
         ExperimentRun::open(
             Arc::clone(&self.client),
             summary,
             DELIVERY_INTERVAL,
             QUEUE_CAPACITY,
             resumed,
+            hardware,
         )
     }
 
@@ -324,6 +346,8 @@ fn with_query<Q: Serialize>(path: &str, query: &Q) -> String {
 pub struct StartRun {
     /// The request sent to the server, carrying this start's retry identity.
     request: StartRunRequest,
+    /// Whether the started handle samples its producer's hardware.
+    record_hardware: bool,
 }
 
 impl StartRun {
@@ -365,6 +389,8 @@ pub struct StartRunBuilder {
     parent_run_id: Option<RunId>,
     /// Producing source provenance.
     source: Option<ExperimentSource>,
+    /// Whether the started handle samples its producer's hardware.
+    record_hardware: bool,
 }
 
 impl StartRunBuilder {
@@ -377,6 +403,7 @@ impl StartRunBuilder {
             labels: Vec::new(),
             parent_run_id: None,
             source: None,
+            record_hardware: false,
         }
     }
 
@@ -411,6 +438,16 @@ impl StartRunBuilder {
         self
     }
 
+    /// Sample the producing host's and process's hardware while the Run
+    /// records, off by default. The sampler runs beside the handle; ending
+    /// the handle takes a final sample before the drain, and dropping it
+    /// stops the sampler at once, losing queued samples as it loses every
+    /// queued record.
+    pub const fn record_hardware(mut self, record: bool) -> Self {
+        self.record_hardware = record;
+        self
+    }
+
     /// Validate the start and mint its retry identity.
     ///
     /// # Errors
@@ -440,7 +477,28 @@ impl StartRunBuilder {
             source: self.source,
         };
         request.validate()?;
-        Ok(StartRun { request })
+        Ok(StartRun {
+            request,
+            record_hardware: self.record_hardware,
+        })
+    }
+}
+
+/// Options of one resumed recording handle; they configure the handle, not
+/// the Run.
+#[derive(Debug, Clone, Copy, Default)]
+#[must_use]
+pub struct ResumeRun {
+    /// Whether the resumed handle samples its producer's hardware.
+    record_hardware: bool,
+}
+
+impl ResumeRun {
+    /// Sample this handle's producer hardware, off by default, as
+    /// [`StartRunBuilder::record_hardware`] does.
+    pub const fn record_hardware(mut self, record: bool) -> Self {
+        self.record_hardware = record;
+        self
     }
 }
 
@@ -481,6 +539,9 @@ pub struct ExperimentRun {
     outputs: tokio::sync::Mutex<Outputs>,
     /// The registry handle outputs publish through, connected on first use.
     cards: tokio::sync::OnceCell<crate::cards::Cards>,
+    /// The hardware sampler task and its stop signal, when this handle
+    /// samples hardware; taken by `end`.
+    sampler: Option<(JoinHandle<()>, CancellationToken)>,
 }
 
 /// The native table outputs one Run handle bound.
@@ -519,10 +580,14 @@ impl Debug for ExperimentRun {
 }
 
 impl Drop for ExperimentRun {
-    /// Stop periodic delivery without waiting for it.
+    /// Stop periodic delivery and hardware sampling without waiting for
+    /// either.
     fn drop(&mut self) {
         if let Some(delivery) = &self.delivery {
             delivery.abort();
+        }
+        if let Some((sampler, _)) = &self.sampler {
+            sampler.abort();
         }
     }
 }
@@ -530,13 +595,16 @@ impl Drop for ExperimentRun {
 impl ExperimentRun {
     /// Open the handle of the Run `summary` describes and spawn its delivery
     /// task on the current Tokio runtime; `resumed` when an earlier handle
-    /// may have bound table outputs.
+    /// may have bound table outputs. With `hardware`, the Run's recorded
+    /// hardware state, a sampler task also starts, keeping that state's
+    /// limitations.
     fn open(
         client: Arc<WyrdClient>,
         summary: &RunSummary,
         interval: Duration,
         capacity: usize,
         resumed: bool,
+        hardware: Option<HardwareRecording>,
     ) -> Self {
         let writer = Arc::new(Writer {
             queue: Mutex::new(Queue::default()),
@@ -549,6 +617,18 @@ impl ExperimentRun {
             run_path(&summary.run_id, "/records"),
             interval,
         ));
+        let sampler = hardware.map(|recorded| {
+            let stop = CancellationToken::new();
+            let writer = Arc::clone(&writer);
+            let signal = stop.clone();
+            let task = tokio::spawn(async move {
+                match tokio::task::spawn_blocking(|| hardware::Sampler::new(recorded)).await {
+                    Ok(sampler) => sampler.run(writer, signal).await,
+                    Err(error) => tracing::warn!(%error, "the hardware sampler did not start"),
+                }
+            });
+            (task, stop)
+        });
         Self {
             run_id: summary.run_id.clone(),
             experiment_ref: summary.experiment_ref.clone(),
@@ -562,6 +642,7 @@ impl ExperimentRun {
                 ..Outputs::default()
             }),
             cards: tokio::sync::OnceCell::new(),
+            sampler,
         }
     }
 
@@ -981,6 +1062,12 @@ impl ExperimentRun {
             status,
         };
         request.validate()?;
+        if let Some((sampler, stop)) = self.sampler.take() {
+            stop.cancel();
+            if let Err(error) = sampler.await {
+                tracing::warn!(%error, "the hardware sampler stopped before its final sample");
+            }
+        }
         self.writer.lock().closing = true;
         self.writer.wake.notify_one();
         if let Some(delivery) = self.delivery.take() {
@@ -1016,6 +1103,10 @@ struct Queue {
     description: DescriptionChange,
     /// Queued Card associations.
     associations: Vec<CardAssociation>,
+    /// Queued hardware samples, in observation order.
+    hardware: Vec<HardwareMeasurement>,
+    /// Queued hardware state, replacing the Run's when delivered.
+    hardware_state: Option<HardwareRecording>,
     /// Records of the batch being delivered, which still count against the
     /// writer's capacity until the server accepts them.
     in_flight: usize,
@@ -1036,6 +1127,8 @@ impl Queue {
             + self.associations.len()
             + self.labels.len()
             + usize::from(!self.description.is_keep())
+            + self.hardware.len()
+            + usize::from(self.hardware_state.is_some())
     }
 
     /// Take the next batch within the server's batch bounds under a fresh
@@ -1051,6 +1144,8 @@ impl Queue {
             batch.labels.insert(key, value);
         }
         batch.metrics = drain_front(&mut self.metrics, MAX_BATCH_METRICS);
+        batch.hardware = self.hardware_state.take();
+        batch.hardware_measurements = drain_front(&mut self.hardware, MAX_BATCH_METRICS);
         self.in_flight = batch_len(&batch);
         (!batch.is_empty()).then_some(batch)
     }
@@ -1069,6 +1164,8 @@ fn batch_len(batch: &RecordRunRequest) -> usize {
         + batch.associations.len()
         + batch.labels.len()
         + usize::from(!batch.description.is_keep())
+        + batch.hardware_measurements.len()
+        + usize::from(batch.hardware.is_some())
 }
 
 /// Whether the server deferred a batch that may be sent again unchanged.
@@ -1135,6 +1232,34 @@ impl Writer {
             });
         }
         Ok(())
+    }
+
+    /// Queue hardware `measurements` and, when it changed, the hardware
+    /// `state`. A sample the queue refuses is dropped and logged: hardware
+    /// never fails the Run's own recording.
+    fn queue_hardware(
+        &self,
+        measurements: Vec<HardwareMeasurement>,
+        state: Option<HardwareRecording>,
+    ) {
+        let records = measurements.len() + usize::from(state.is_some());
+        if records == 0 {
+            return;
+        }
+        let queued = self.enqueue(records, |queue| {
+            queue.hardware.extend(measurements);
+            if state.is_some() {
+                queue.hardware_state = state;
+            }
+            Ok(())
+        });
+        if let Err(error) = queued {
+            tracing::warn!(
+                code = error.code(),
+                records,
+                "hardware samples were dropped"
+            );
+        }
     }
 
     /// Hold room for one association before its Card is published, unless
@@ -1289,7 +1414,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_spec::experiment::{
-        CardRole, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
+        CardRole, HardwareRecording, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
     };
 
     use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
@@ -1327,6 +1452,7 @@ mod tests {
             interval,
             capacity,
             false,
+            None,
         )
     }
 
@@ -1669,5 +1795,108 @@ mod tests {
 
         finished(&delivery).await;
         assert!(received(&server, "/end").await.is_empty());
+    }
+
+    /// A handle that samples hardware, against `server`.
+    ///
+    /// # Panics
+    /// Panics when the static configuration cannot build a client.
+    fn sampled(server: &MockServer) -> ExperimentRun {
+        ExperimentRun::open(
+            Arc::new(client(server)),
+            &summary("running"),
+            NEVER,
+            1_000,
+            false,
+            Some(HardwareRecording::default()),
+        )
+    }
+
+    /// Ending a sampling handle takes a final sample, delivers it with the
+    /// enabled hardware state before the end, and leaves no sampler running.
+    #[tokio::test]
+    async fn end_takes_a_final_hardware_sample_before_the_drain() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        ends(&server).await;
+        let run = sampled(&server);
+        let sampler = run
+            .sampler
+            .as_ref()
+            .expect("the handle samples hardware")
+            .0
+            .abort_handle();
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+
+        assert!(sampler.is_finished());
+        let batches = received(&server, "/records").await;
+        assert!(
+            batches
+                .iter()
+                .any(|batch| batch["hardware"]["enabled"] == json!(true))
+        );
+        let names: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["hardware_measurements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|sample| sample["name"].as_str())
+            .collect();
+        assert!(names.contains(&"memory.total_memory"), "{names:?}");
+        assert!(names.contains(&"process.resident_memory"), "{names:?}");
+        assert_eq!(received(&server, "/end").await.len(), 1);
+    }
+
+    /// Dropping a sampling handle stops its sampler without waiting.
+    #[tokio::test]
+    async fn drop_leaves_no_sampler_running() {
+        let server = MockServer::start().await;
+        let run = sampled(&server);
+        let sampler = run
+            .sampler
+            .as_ref()
+            .expect("the handle samples hardware")
+            .0
+            .abort_handle();
+
+        drop(run);
+
+        finished(&sampler).await;
+    }
+
+    /// A handle without hardware recording starts no sampler and sends no
+    /// hardware state.
+    #[tokio::test]
+    async fn a_handle_without_hardware_recording_samples_nothing() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        ends(&server).await;
+        let run = recording(&server, NEVER, 16);
+        assert!(run.sampler.is_none());
+        run.log_metric(loss(1)).expect("the sample queues");
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+
+        for batch in received(&server, "/records").await {
+            assert!(batch.get("hardware").is_none_or(Value::is_null), "{batch}");
+            assert!(
+                batch
+                    .get("hardware_measurements")
+                    .is_none_or(|samples| samples.as_array().is_none_or(Vec::is_empty)),
+                "{batch}"
+            );
+        }
     }
 }

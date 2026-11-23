@@ -3,7 +3,7 @@ id: TASK-002
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 9
 requirements: [REQ-010, REQ-013]
 depends_on: [TASK-001]
 ---
@@ -99,15 +99,15 @@ Append assertion locations, exact commands, RED/GREEN and limitations here.
      public MCP read in C2; workspace isolation is owed under scenario 4. No
      Python or TypeScript hosted journey was added: the hosted path is
      language-independent and those SDKs prove authoring only.
-   - Mechanical deviation: this file names `spec_revision: 6`; the external
+   - Mechanical deviation: this file named `spec_revision: 6` when implemented; the external
      scenarios (2, 3, 4) are implemented against approved revisions 7 and 8: 7
      settles the external `tool:invoke` target and call-record identity; 8
      says a source resolves per attempt and is not kept across recovery.
 2. **Select and pin external tools** (REQ-010, REQ-013). Use TASK-001's runtime
    registration in the same real journey; select by name with no version, then
-   activate another version/add an upstream tool during the invocation. Existing
-   calls/recovery retain the first exact identity and definitions; a new invocation
-   sees the eligible update. Explicit version stays exact. Exercise optional exact
+   activate another version/add an upstream tool during the attempt. That attempt's
+   calls retain the first exact identity and definitions; a later attempt, a
+   recovered run or a new invocation resolves again and sees the eligible update. Explicit version stays exact. Exercise optional exact
    name narrowing and union with tool_names: duplicates collapse, qualified name
    collisions fail. Tier 1 SDK/hosted/MCP and round-trip authoring tests; no copied
    remote schema fixture may replace registered discovery.

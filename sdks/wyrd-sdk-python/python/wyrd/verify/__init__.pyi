@@ -4060,7 +4060,7 @@ class ToolSource:
         Args:
             name: The Mcp Card name.
             version: The exact Card version; ``None`` takes the latest Active
-                version when an invocation starts.
+                version as each attempt starts.
             only: The server's tool names to select instead of all of them.
 
         Raises:

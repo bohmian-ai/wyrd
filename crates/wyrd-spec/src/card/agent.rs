@@ -282,7 +282,7 @@ impl<F: PromptForm> AgentSpec<F> {
     /// A whole `wyrd` source selects every built-in except `publish`, which
     /// retains content for a step's successors and is selected only by name.
     /// A name under a selected `mcp` source's `<name>.` prefix is that
-    /// server's tool, bound when the invocation starts, and is skipped here.
+    /// server's tool, bound as each attempt starts, and is skipped here.
     /// Pure: no IO.
     ///
     /// # Errors
@@ -298,7 +298,7 @@ impl<F: PromptForm> AgentSpec<F> {
     /// `tool_names` entries under its `<name>.` prefix. Sources naming the
     /// same exact version are one selection: the union of their `only`
     /// names, or the whole catalog when either selects it. Pure: no IO; the
-    /// host resolves each against the registered server when an invocation
+    /// host resolves each against the registered server as each attempt
     /// starts.
     ///
     /// # Errors
@@ -410,7 +410,9 @@ pub enum ToolSource {
         #[cfg_attr(feature = "server", schema(value_type = String))]
         name: CardName,
         /// The exact version; omitted, the tenant's latest Active version is
-        /// resolved once when an invocation starts and kept for all of it.
+        /// resolved once as each attempt starts and kept for all its calls.
+        /// A later attempt, a recovered run or a new invocation resolves
+        /// again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
         version: Option<VersionBlock>,

@@ -7821,7 +7821,9 @@ export interface ToolSourceMcp {
   readonly only?: readonly string[] | null;
   /**
    * The exact version; omitted, the tenant's latest Active version is
-   * resolved once when an invocation starts and kept for all of it.
+   * resolved once as each attempt starts and kept for all its calls.
+   * A later attempt, a recovered run or a new invocation resolves
+   * again.
    */
   readonly version?: VersionBlock | null;
 }

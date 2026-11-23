@@ -673,8 +673,9 @@ spec:
 ```
 Tool sources and explicit tool names form a deduplicated union; qualified-name
 collisions fail. Exact-name narrowing is optional. Name-only MCP selection resolves
-the tenant's latest Active version once at invocation start; explicit versions do
-not retarget. Retain the exact source and discovered definitions through recovery.
+the tenant's latest Active version once as each attempt starts; explicit versions do
+not retarget. An attempt keeps the exact source and discovered definitions for all
+its calls; a later attempt, a recovered run or a new invocation resolves again.
 Catalog selection never replaces source authorization. Hosted Wyrd tools bind the
 same domain handlers as public MCP directly under accepted invocation context,
 without self-HTTP, MCP framing or another login. Workspace tools remain scoped to

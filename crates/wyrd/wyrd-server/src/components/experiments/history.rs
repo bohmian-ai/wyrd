@@ -1332,48 +1332,84 @@ impl HistoryReader {
         )
     }
 
-    /// The `series` projection: the latest observation of every metric
-    /// series of the Runs in `scope`.
-    ///
-    /// A series is one Run's metric name. Its latest observation is, of
-    /// those observed inside `observed`, the one with the largest step, then
-    /// the latest observation time, then the last recorded position. When
-    /// `names` is given only those series are ranked, so a search reads the
-    /// series it compares or sorts and never the rest of the history.
-    fn series_cte(
+    /// The order whose first observation of a series is its latest: the
+    /// largest step, then the latest observation time, then the last
+    /// recorded position.
+    const LATEST_FIRST: &'static str = "observation.step DESC, observation.observed_at DESC, \
+         observation.run_sequence DESC, observation.record_ordinal DESC";
+
+    /// The predicates selecting the observations of the Runs in `scope`
+    /// observed inside `observed`, of `names` when given.
+    fn observations_in(
         scope: &BoundScope,
         observed: Interval,
         names: Option<&[&str]>,
         binds: &mut Binds,
-    ) -> String {
+    ) -> Vec<String> {
         let mut filters = vec![scope.on("observation")];
         filters.extend(observed.on("observation.observed_at", binds));
         if let Some(names) = names {
             let names: Vec<String> = names.iter().map(|name| binds.text(name)).collect();
             filters.push(format!("observation.name IN ({})", names.join(", ")));
         }
+        filters
+    }
+
+    /// The `series` projection of a search: the latest value of each of the
+    /// metric series `names` of the Runs in `scope`, observed inside
+    /// `observed`.
+    ///
+    /// A series is one Run's metric name, aggregated to the value of its
+    /// [latest](Self::LATEST_FIRST) observation, so a search reads the series
+    /// it compares or sorts and never the rest of the history. The Run-start
+    /// interval `started` also bounds the observations read: each carries its
+    /// Run's start, so the bound selects exactly the Runs the search can
+    /// match. Selected Run ids need no copy here: the optimizer carries the
+    /// search's Run predicate into this scan through the join on the Run.
+    fn series_cte(
+        scope: &BoundScope,
+        (observed, started): (Interval, Interval),
+        names: &[&str],
+        binds: &mut Binds,
+    ) -> String {
+        let mut filters = Self::observations_in(scope, observed, Some(names), binds);
+        filters.extend(started.on(&format!("observation.{RUN_STARTED_AT}"), binds));
         format!(
-            "series AS (SELECT {} FROM (SELECT {}, row_number() OVER (\
-                 PARTITION BY {RUN_ID}, name \
-                 ORDER BY step DESC, observed_at DESC, {RUN_SEQUENCE} DESC, \
-                          {RECORD_ORDINAL} DESC) AS series_position \
-               FROM bifrost.experiments.metrics AS observation WHERE {}) AS ranked \
-             WHERE series_position = 1)",
-            Self::METRIC_COLUMNS,
-            Self::METRIC_COLUMNS,
+            "series AS (SELECT observation.{RUN_ID} AS {RUN_ID}, observation.name AS name, \
+                    first_value(observation.value ORDER BY {}) AS value \
+               FROM bifrost.experiments.metrics AS observation WHERE {} \
+               GROUP BY observation.{RUN_ID}, observation.name)",
+            Self::LATEST_FIRST,
             filters.join(" AND ")
         )
     }
 
     /// The query for the latest observation inside `observed` of every
-    /// metric series of the Runs in `scope`.
+    /// metric series of the Runs in `scope`: each series aggregated to the
+    /// one [latest](Self::LATEST_FIRST) observation, every field of which is
+    /// that observation's.
     fn latest_sql(scope: Scope<'_>, observed: Interval) -> (String, Binds) {
         let mut binds = Binds::default();
         let scope = scope.bind(&mut binds);
+        let filters = Self::observations_in(&scope, observed, None, &mut binds);
         let sql = format!(
-            "WITH {} SELECT {} FROM series",
-            Self::series_cte(&scope, observed, None, &mut binds),
-            Self::METRIC_COLUMNS
+            "SELECT {RUN_ID}, name, latest['value'] AS value, latest['step'] AS step, \
+                    latest['observed_at'] AS observed_at, \
+                    latest['{WYRD_INGESTED_AT}'] AS {WYRD_INGESTED_AT}, \
+                    latest['{RUN_SEQUENCE}'] AS {RUN_SEQUENCE}, \
+                    latest['{RECORD_ORDINAL}'] AS {RECORD_ORDINAL} \
+               FROM (SELECT observation.{RUN_ID} AS {RUN_ID}, observation.name AS name, \
+                            first_value(named_struct('value', observation.value, \
+                                'step', observation.step, \
+                                'observed_at', observation.observed_at, \
+                                '{WYRD_INGESTED_AT}', observation.{WYRD_INGESTED_AT}, \
+                                '{RUN_SEQUENCE}', observation.{RUN_SEQUENCE}, \
+                                '{RECORD_ORDINAL}', observation.{RECORD_ORDINAL}) \
+                                ORDER BY {}) AS latest \
+                       FROM bifrost.experiments.metrics AS observation WHERE {} \
+                      GROUP BY observation.{RUN_ID}, observation.name) AS series",
+            Self::LATEST_FIRST,
+            filters.join(" AND ")
         );
         (sql, binds)
     }
@@ -1426,8 +1462,8 @@ impl HistoryReader {
             series.dedup();
             projections.push(Self::series_cte(
                 &scope,
-                selection.observed,
-                Some(&series),
+                (selection.observed, selection.started),
+                &series,
                 &mut binds,
             ));
         }
@@ -2572,18 +2608,34 @@ mod tests {
         warehouse.observe(run, 3, &[("auc", 0.8, 2, 15)]);
         warehouse.observe(other, 9, &[("auc", 1.0, 99, 99)]);
 
-        let mut latest: Vec<(String, f64)> = warehouse
+        let mut latest: Vec<(String, f64, i64, DateTime<Utc>, i64, i64)> = warehouse
             .observations(&HistoryReader::latest_sql(
                 Scope::Runs(&[run]),
                 Interval::default(),
             ))
             .await
             .into_iter()
-            .map(|metric| (metric.name, metric.value))
+            .map(|metric| {
+                (
+                    metric.name,
+                    metric.value,
+                    metric.step,
+                    metric.observed_at,
+                    metric.sequence,
+                    metric.ordinal,
+                )
+            })
             .collect();
         latest.sort_by(|left, right| left.0.cmp(&right.0));
 
-        assert_eq!(latest, [("auc".to_owned(), 0.9), ("loss".to_owned(), 0.1)]);
+        // Every field of a latest observation is that one observation's.
+        assert_eq!(
+            latest,
+            [
+                ("auc".to_owned(), 0.9, 2, at(20), 2, 0),
+                ("loss".to_owned(), 0.1, 5, at(12), 2, 3),
+            ]
+        );
     }
 
     /// A metric's history is every sample in recording order, repeated
@@ -2716,9 +2768,12 @@ mod tests {
     }
 
     /// A search reads only what it asks about: without a metric predicate
-    /// or metric order it scans no metric, a metric search ranks only the
-    /// series it names, and no search projects the revision columns only a
-    /// Run read decodes.
+    /// or metric order it scans no metric, a metric search aggregates only
+    /// the series it names, of the Runs it selects and the start cohort it
+    /// bounds, to their latest value by an ordered aggregation rather than a
+    /// ranking window, and no search projects the revision columns only a
+    /// Run read decodes. A Run read's latest values are the same ordered
+    /// aggregation.
     ///
     /// # Panics
     /// Panics when the optimized plan of a search reads a table or column
@@ -2782,6 +2837,53 @@ mod tests {
                 || by_loss.contains(r#"name = Utf8("auc") OR"#),
             "{by_loss}"
         );
+        // The revision ranking is the only window; the series are aggregated.
+        assert_eq!(
+            by_loss.matches("row_number").count(),
+            by_start.matches("row_number").count(),
+            "{by_loss}"
+        );
+        assert!(
+            by_loss.contains("first_value(observation.value) ORDER BY [observation.step DESC"),
+            "{by_loss}"
+        );
+        // The metric scan is the filter naming the series; it carries the
+        // start cohort.
+        let series_scan = |plan: &str, needle: &str| {
+            plan.lines().any(|line| {
+                line.contains("FilterExec") && line.contains("name@") && line.contains(needle)
+            })
+        };
+        assert!(series_scan(&by_loss, "run_started_at@"), "{by_loss}");
+
+        let runs = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let chosen = Selection {
+            run_ids: &runs,
+            ..selection(
+                vec![SeriesPredicate {
+                    name: "auc",
+                    op: Comparison::Gt,
+                    value: 0.5,
+                }],
+                OrderBy::Started,
+            )
+        };
+        let by_chosen = plan(&chosen).await;
+        assert!(series_scan(&by_chosen, &runs[0].to_string()), "{by_chosen}");
+
+        let (sql, binds) = HistoryReader::latest_sql(Scope::Runs(&runs), Interval::default());
+        let hydrated = warehouse
+            .answer(&(format!("EXPLAIN {sql}"), binds))
+            .await
+            .iter()
+            .map(|batch| {
+                arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))
+                    .expect("a plan prints")
+                    .to_string()
+            })
+            .collect::<String>();
+        assert!(!hydrated.contains("row_number"), "{hydrated}");
+        assert!(hydrated.contains("first_value(named_struct("), "{hydrated}");
     }
 
     /// A Run with native table outputs is complete only once every output's

@@ -2,7 +2,16 @@
 import { expectTypeOf } from "vitest";
 import { z } from "zod";
 
-import type { CardTypes, Observe, VerdictData, VerificationResult, verify } from "wyrd-ai";
+import type {
+  CardTypes,
+  ExternalTool,
+  Observe,
+  ToolId,
+  ToolSource,
+  VerdictData,
+  VerificationResult,
+  verify,
+} from "wyrd-ai";
 import { verdictFormat } from "wyrd-ai";
 
 const Judge = z.object({ score: z.number(), category: z.string() });
@@ -41,4 +50,10 @@ expectTypeOf(execution.detailsTyped(Judge))
   .toEqualTypeOf<readonly CardTypes.ToolCallRecord[] | undefined>();
 expectTypeOf<CardTypes.StepResult["tool_calls"]>().toEqualTypeOf<readonly CardTypes.ToolCallRecord[] | undefined>();
 expectTypeOf<CardTypes.ToolCallRecord["recipient"]>().toEqualTypeOf<"model" | "code">();
+// The package root names a record's tool identity and an Agent's source: an
+// external tool is its exact Mcp Card UID and upstream name, never a string.
+expectTypeOf<CardTypes.ToolCallRecord["tool"]>().toEqualTypeOf<ToolId>();
+expectTypeOf<Extract<ToolId, object>>().toEqualTypeOf<ExternalTool>();
+expectTypeOf<ExternalTool>().toHaveProperty("mcp_card_uid");
+expectTypeOf<{ kind: "mcp"; name: string; version: string; only: string[] }>().toExtend<ToolSource>();
 expectTypeOf<Omit<CardTypes.RequirementDetails, "tool_calls">>().toExtend<CardTypes.RequirementDetails>();

@@ -186,6 +186,11 @@ pub use wyrd_spec::ExecutionRoute;
 /// permission.
 pub use wyrd_spec::ToolSource;
 
+/// The identity a [`ToolCallRecord`] names its tool by: a built-in by its
+/// wire name, or an external tool by its exact `Mcp` Card UID and upstream
+/// name. A `tool:invoke` grant is scoped to the same identity.
+pub use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, ToolId};
+
 /// The compact result `observe().verify` and `Execution::wait` return: the
 /// decided verdict and one judgment per requirement. `Execution::details`
 /// returns [`VerificationDetails`]: the same judgments with each exact
@@ -274,6 +279,42 @@ mod tests {
         let _ =
             |bytes: Vec<u8>| super::verify::File::bytes(bytes).with_format(super::MediaFormat::Pdf);
         let _ = super::WyrdError::code;
+    }
+
+    /// A Rust SDK user selects an external catalog and reads the call it
+    /// produced through `wyrd_ai` alone: the record names the exact `Mcp`
+    /// Card UID and upstream tool, and a built-in stays its wire name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a record does not decode or names another identity.
+    #[test]
+    fn sdk_root_names_tool_sources_and_external_tool_identity() {
+        use super::{BuiltinTool, ExternalTool, ToolCallRecord, ToolId, ToolSource};
+
+        let source: ToolSource = serde_json::from_value(serde_json::json!({
+            "kind": "mcp", "name": "mlflow", "version": "1.0.0", "only": ["search_runs"],
+        }))
+        .expect("an mcp source decodes");
+        assert!(matches!(source, ToolSource::Mcp { .. }));
+
+        let uid = "01890a5d-ac96-774b-bcce-b302099a8057";
+        let record = |tool: serde_json::Value| -> ToolCallRecord {
+            serde_json::from_value(serde_json::json!({
+                "tool": tool, "arguments": {}, "duration_ms": 1, "returned_bytes": 0,
+            }))
+            .expect("a tool-call record decodes")
+        };
+        match record(serde_json::json!({ "mcp_card_uid": uid, "tool": "search_runs" })).tool {
+            ToolId::External(ExternalTool { mcp_card_uid, tool }) => {
+                assert_eq!((mcp_card_uid.to_string().as_str(), tool.as_str()), (uid, "search_runs"));
+            }
+            ToolId::Builtin(tool) => panic!("an external call is not built-in {tool:?}"),
+        }
+        assert_eq!(
+            record(serde_json::json!("cards.get")).tool,
+            ToolId::Builtin(BuiltinTool::CardsGet)
+        );
     }
 
     /// A Rust SDK user names every compaction type and declares it on a

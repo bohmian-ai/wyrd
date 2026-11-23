@@ -2186,6 +2186,37 @@ There is no `WarehouseCard`, `wyrd.warehouse` compatibility surface,
 asynchronous query-job API, result polling/redirect protocol, or client-selected
 physical tenant scope.
 
+### Experiment tracking history
+
+Exactly four tenant-local built-in tables hold tracking history:
+`bifrost.experiments.runs`, `bifrost.experiments.parameters`,
+`bifrost.experiments.metrics` and `bifrost.experiments.associations`.
+They inherit canonical managed columns and dimensions once, without a tenant_id
+column or per-Run table. Scribe owns accepted append-only history and Oracle owns
+read projections; PostgreSQL retains ordinary registration/lifecycle metadata,
+not a second analytical-history copy or separate experiment registry.
+
+Each row names its exact Experiment and Run. Nonnegative Int64 Run sequences
+order accepted revisions; highest sequence projects current lifecycle/metadata.
+Parameters retain typed Variant values; metric rows retain finite Float64 values,
+nonnegative Int64 steps, observation time and exact Model/Data context. Hardware
+shares metrics, retaining producer/scope/resource/unit and applicable positive
+elapsed intervals so unrelated measurements never collapse. Associations retain
+exact Cards, role/context and logical output paths; bytes remain in object storage.
+
+The supported writer is one handle per Run with sequential unfinished-Run resume.
+Tracking finalization drains buffered records before successful terminal completion;
+it does not wait for analytical visibility or change other asynchronous recording
+boundaries. Internal closed-sequence completeness metadata supports pending/complete
+read projections: terminal status alone cannot certify visible complete history.
+No public writer-coordination receipt/end protocol or separate admission ledger is
+required. Existing registration, retry and lifecycle owners enforce immutable
+parameters, ordinary replay integrity and post-end refusal.
+
+`bifrost.storage.objects` remains the completed-object inventory. Card hydration,
+listing and download continue using declared PostgreSQL manifests; the tracking
+change does not replace object authority or make Card serving query this inventory.
+
 ## Explicit non-goals
 
 Bifrost does not provide:

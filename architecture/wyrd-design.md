@@ -103,13 +103,18 @@ services.
 7. **Status is server-managed.** Authors never write `status:`.
 8. **Every cross-card pointer is a `CardRef`.** No string-typed parents or
     path-typed lookups in the protocol. Co-location is expressed by the
-    deployment directory, not by a path field on any card.
+    deployment directory, not by a path field on any card. The narrow exception
+    is `Agent.tool_sources` MCP selection: a typed name/optional-version selector
+    resolves once at invocation start and retains its exact Card identity; it is
+    not an incomplete CardRef and does not weaken other reference slots.
 9. **Sub-agency is a relationship, not a noun.** An Agent invoking another
     Agent is the sub-agent call. The callee is an `AgentCard`. The caller's
     prompt / runtime expresses the invocation. No `SubAgent` kind.
 10. **Tools are runtime names, not cards.** `AgentSpec.tool_names: Vec<String>`
     resolves through the runtime tool registry. MCP servers auto-register
-    their tools by name; host tools register themselves. No `Tool` kind.
+    their tools by name; host tools register themselves. `AgentSpec.tool_sources`
+    selects whole trusted Wyrd or registered external MCP catalogs alongside
+    optional `tool_names`. Selection grants no permission. No `Tool` kind.
 11. **No event vocabulary on the wire.** Evidence comes from typed Verifier input slots;
     "activation" comes from the closed `TriggerSpec` activation. Free-form
     event-name strings are doctrine drift.
@@ -266,7 +271,8 @@ services.
     forms and rewrites them to the target's full registered `Ref(CardRef)`,
     selected version and UID, before hashing, relationship derivation, blob
     persistence, or any read response. `Sibling` is not a
-    durable reference form, and there is no separate selector reference enum.
+    durable reference form. The Agent MCP tool-source selector is the narrow
+    invocation-time selection exception described in doctrine 8.
     The server, registry, and evaluator reject unresolved paths at their
     boundaries.
 
@@ -513,12 +519,38 @@ spec:
   experiment_type?: string
   target_refs: [CardRef]
   default_parameters: { string: ParameterValue }
-  run_refs: [RunRef]
-  summary_metrics: [MetricEntry]
-  best_run_ref?: RunRef
   card_refs: [CardRef]
   details: { string: NonSecretValue }
 ```
+
+An Experiment is a versioned comparison group; a tracking Run is one explicit
+trial under its exact identity. Membership, metric summaries and best-Run queries
+are derived from tracking history, never authored in the Experiment definition.
+Changing parameters, Model or Data does not choose another group automatically.
+The tracking client starts a fresh Run or explicitly resumes an unfinished one;
+there is one active recording handle per Run and no ambient active-Run stack.
+Sequential resume preserves identity, parameters, source and outputs. Run states
+are running, finished, failed and killed; status is not a writer lease or liveness
+claim. Terminal Runs refuse writes and resume. Abrupt client loss may leave running.
+
+The shared Rust client owns bounded buffering, periodic delivery, portable
+hardware sampling and transport. Python and TypeScript wrap it. Managed clean
+exit stops sampling, drains recording and ends finished; application failure
+attempts cleanup and ends failed while preserving the original error. Failed
+final delivery cannot report successful completion. Rust completion is explicitly
+awaited, never performed by blocking Drop. No public tracking flush is needed.
+Local acceptance, server acceptance and analytical visibility remain distinct;
+terminal status alone does not establish recording completeness. Parameters are
+immutable, same-value replay succeeds, and normal delivery retries do not duplicate
+observations. This does not introduce multi-writer admission or lease machinery.
+
+Model/Data/Artifact helpers reuse existing Card declaration and byte publication;
+log_table publishes an Artifact, not an analytical table. Tracking retains exact
+associations and producing Repository/commit independently of the reviewing PR.
+The four tracking-history tables and completeness projection belong to Bifrost.
+Optional producer hardware uses portable shared-client sampling, with unavailable
+measurements reported as limitations rather than zero. Sampler failure is nonfatal
+to training; recording-delivery failure remains explicit.
 
 ### Prompt
 A Prompt is authored once, in exactly one of two forms, and is stored,
@@ -597,9 +629,41 @@ spec:
   prompt: InlineableRef<Prompt>  # Ref (→ Prompt), authored Path, or inline Prompt
   execution_route: ExecutionRoute # required: {kind: native} | {kind: wyrd_gateway, deployment: <name>}
   tool_names: [string]
-  run_config: AgentRunConfigSpec # max_iterations, tool_concurrency_cap, session_recent_limit, timeout_ms
+  tool_sources: [ToolSource] # {kind: wyrd, only?} | {kind: mcp, name, version?, only?}
+  run_config: AgentRunConfigSpec # iteration, concurrency, session, timeout and context policy
   verified_by: [VerificationBinding]
 ```
+Tool sources and explicit tool names form a deduplicated union; qualified-name
+collisions fail. Exact-name narrowing is optional. Name-only MCP selection resolves
+the tenant's latest Active version once at invocation start; explicit versions do
+not retarget. Retain the exact source and discovered definitions through recovery.
+Catalog selection never replaces source authorization. Hosted Wyrd tools bind the
+same domain handlers as public MCP directly under accepted invocation context,
+without self-HTTP, MCP framing or another login. Workspace tools remain scoped to
+the invocation. External clients use Wyrd's authenticated public MCP; external
+sources use the official MCP client with reused connection resources.
+
+Agent context policy defaults to max_context_tokens=300000,
+context_overflow=compact and compact_at_percent=90; authors may override the budget,
+trigger or select stop. This is a policy cap, not provider-limit discovery. One
+Skald accounting owner holds ContextUsage {input_tokens, reserved_output_tokens,
+accounting_method: exact|conservative}, compares totals, reserves headroom and
+recounts rebuilt requests. Adapters supply only model-specific input calculations
+for the complete actual outgoing request, including tools, media and rendered
+instructions. Invocation state and existing journal/observability owners retain
+accounting; provider-reported usage remains actual consumption.
+
+Prefer native compaction; otherwise make a bounded same-model summary call with
+tools disabled. Preserve authoritative instructions, task, recent complete
+exchanges, exact references and completed actions. Commit only validated fitting
+continuation; do not split call/result groups, silently truncate or loop without
+progress. At most one successful compaction serves a pending normal call, with
+existing bounded transient retries. Stop/unsupported accounting/impossible input
+fails explicitly. Compaction consumes existing allowances and deadlines, emits
+before/after accounting and preserves pinned rereads without replaying completed
+effects. Native state remains provider-bound; no separate compaction model or
+per-provider accounting storage is introduced.
+
 Every declared Agent persists `prompt` as an exact Prompt Card reference:
 Path and Sibling forms resolve to the authored Prompt Card, and an inline body
 declares as `<agent-name>-prompt` (doctrine 17). Hydrated state therefore
@@ -633,16 +697,27 @@ repaired: it ends the run at once with the same code and a fixed diagnostic. The
 under the run's sensitive capture policy, not error or log content.
 
 ### Mcp
-MCP server registration. The server enumerates its own tools at runtime; we do
-not shadow them as cards.
+External MCP connection registration; the remote server owns its tool schemas.
 ```yaml
 spec:
   description?: string
-  server_name: string
-  transport?: string             # stdio | http | sse
+  transport: http
+  url: string
   scopes: [string]
   details: { string: NonSecretValue }
 ```
+Card metadata owns name/version; no redundant server_name or per-tool Cards.
+Operator server.toml registrations and runtime Mcp Card declarations feed the
+same connection resolver. Runtime registration needs no restart. Identical exact
+identity/content is a no-op; changed content conflicts under ordinary registry
+rules. Use the official MCP SDK for Streamable HTTP, discovery, calls, pagination,
+typed results and standard HTTP authorization, including discovery, client
+identification/registration, token acquisition and refresh as applicable.
+Unauthenticated servers work. No custom bearer/header protocol, credential-binding
+schema or raw HTTP-operation mapping replaces MCP. Secrets remain in existing
+secure tenant-bound owners, outside Cards and model arguments; never forward Wyrd
+caller credentials. Outbound authorization and network policy belong to the
+security posture. This registration does not spawn local stdio processes.
 
 ### Service
 Runtime composition for deployment. **Components are runtime-aliased only.**
@@ -2267,6 +2342,14 @@ Prompt. SDKs expose it only as `Execution.details` and its typed sibling; no
 other read requests it.
 Provenance records code hash and runtime, extraction version, Agent and Prompt
 versions, effective routes, drift baselines and windows, and input digests.
+Tool-call records use the same typed tool identity as permission scope: a built-in
+or an external tool's exact tenant-local Mcp Card UID and upstream tool name.
+External records also retain the pinned exact Mcp Card reference, including
+version and UID; a displayed qualified name alone is insufficient. Existing
+arguments, recipient, delivered-output digest and byte count, and error semantics
+apply to both, including refused calls delivering no source content. The existing
+recording owner retains these records; external calls add no per-tool Cards or
+separate recording pipeline. Rust, Python and TypeScript project this contract.
 `bifrost.verification.results` is the canonical payload-free result summary,
 `bifrost.verification.execution_outputs` holds each result's `requirements`
 and `steps`, and `bifrost.verification.execution_inputs` holds each
@@ -2383,8 +2466,25 @@ never a publication. An Agent that selects `fs.write`, `code.run`, or
 Invoker resolves them before the first model call through the existing
 `ToolResolver`/`ToolRegistry`; an unknown or repeated name fails, the
 reading `fs.*` tools need a workspace or a scratch writer (`fs.write`,
-`code.run`), and a workspace needs a tool that uses it. There is no fetch
+`code.run`), and a workspace needs a tool that uses it. There is no arbitrary URL fetch
 tool.
+The catalog also exposes entity-owned tracking reads and Artifact inspection:
+experiments.search_runs/get_run/get_metric_history/list_artifacts and
+artifacts.list_files/download/open. Definition discovery stays with cards.list/get.
+Artifact inventory is bounded and does not acquire originals. Download verifies a
+selected original into safe invocation /work staging and returns the resulting
+path plus exact source/digest; it never means visual inspection. Open consumes an
+exact Artifact/file, admitted workspace path or invocation/tenant-bound external
+file handle, returning bounded actual pixels, cells or text with source locations,
+selection, continuation and limitations. It is not an arbitrary URL fetch tool.
+Mounted, deferred-CI and discovered files share readers and custody. Modified
+workspace bytes invalidate their original-source mapping. Preserve typed media
+through provider conversion and journal/session continuation; JSON metadata or a
+URL alone does not establish model-visible pixels. Permissions/resource budgets
+apply at each source. Retain selected identities for rereads; unsupported formats,
+vision and retention limits remain explicit. UI HTML preview is isolated and does
+not imply Agent browser execution.
+
 Every call first needs `{"resource":"tool","action":"invoke"}` with scope
 `all` or `{ "tool": <exact name> }`, then the called capability's own
 permission (for `bifrost.query`, read on every table it touches). Neither
@@ -3488,8 +3588,8 @@ foreign-card content pinning are not supported workflows.
 |---------|--------------------------------------|--------------------------------|
 | Data    | `card_refs`, `splits`                 | Verifier drift check `signal.baseline_ref`, `Experiment.target_refs` |
 | Model   | `card_refs`                           | `Service.components.ref`, `Experiment.target_refs` |
-| Agent   | `prompt`, `tool_names`, `verified_by` | `Service.components.ref`, Agent prompts (sub-agent calls), Verifier `agent` actions and checks |
-| Mcp     | `server_name`, `transport`, `scopes` | `Service.components.ref` |
+| Agent   | `prompt`, `tool_names`, `tool_sources`, `verified_by` | `Service.components.ref`, Agent prompts (sub-agent calls), Verifier `agent` actions and checks |
+| Mcp     | `url`, `transport`, `scopes` | `Service.components.ref` |
 | Verifier| `agent` actions and checks, `code` Artifact sources, drift `signal.baseline_ref` | `*.verified_by[].verifier` |
 | Audit   | `subject_refs`, `query` (roots), `lineage` (nodes), `investigator` (Agent variant) | — |
 | Service | `components[].ref`, `components[].verified_by`, `verified_by` | — |

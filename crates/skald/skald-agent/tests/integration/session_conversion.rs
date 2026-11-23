@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use skald_agent::{
     AgentContext, AgentError, AgentRun, CallbackOutcome, Conversation, ConversationTurn, Journal,
-    JournalError, JournalEvent, NoSession, NoopJournal, Role, SessionError, SessionId,
-    SessionMemory, SessionTurn,
+    JournalError, JournalEvent, NoSession, NoopJournal, Role, SessionError, SessionExchange,
+    SessionId, SessionMemory, SessionTurn,
 };
 use skald_spec::{
     MessageNum, OpenAiChatMessage, ProviderName, ProviderRequest, ProviderResponse,
@@ -138,30 +138,61 @@ fn session_turn_round_trip_all_roles() {
             content: "system".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         },
         SessionTurn {
             role: Role::User,
             content: "user".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         },
         SessionTurn {
             role: Role::Assistant,
             content: "assistant".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: Some("call_1".to_owned()),
             media: Vec::new(),
+            exchange: None,
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
+        },
+        SessionTurn {
+            role: Role::Assistant,
+            content: String::new(),
+            call_id: None,
+            media: Vec::new(),
+            exchange: Some(SessionExchange {
+                message: MessageNum::OpenAi(Box::new(
+                    serde_json::from_value(json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "chart", "arguments": "{}"},
+                        }],
+                    }))
+                    .expect("a tool-calling message decodes"),
+                )),
+                results: vec![SessionTurn {
+                    role: Role::Tool,
+                    content: "{}".to_owned(),
+                    call_id: Some("call_1".to_owned()),
+                    media: Vec::new(),
+                    exchange: None,
+                }],
+            }),
         },
     ];
 
@@ -190,6 +221,7 @@ async fn no_session_append_returns_ok() {
         content: "hi".to_owned(),
         call_id: None,
         media: Vec::new(),
+        exchange: None,
     };
 
     assert!(NoSession.append(&SessionId::new("x"), turn).await.is_ok());
@@ -264,6 +296,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         content: "hi".to_owned(),
         call_id: None,
         media: Vec::new(),
+        exchange: None,
     });
     assert_eq!(
         user,
@@ -277,6 +310,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         content: "system".to_owned(),
         call_id: None,
         media: Vec::new(),
+        exchange: None,
     });
     assert_eq!(
         system,
@@ -290,6 +324,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         content: "tool".to_owned(),
         call_id: Some("abc".to_owned()),
         media: Vec::new(),
+        exchange: None,
     });
     assert_eq!(
         tool,
@@ -306,6 +341,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         content: "assistant".to_owned(),
         call_id: None,
         media: Vec::new(),
+        exchange: None,
     });
     assert!(matches!(assistant, ConversationTurn::Assistant { .. }));
 }
@@ -356,6 +392,7 @@ fn session_turn_tool_role_none_call_id_produces_empty_string() {
         content: "result".to_owned(),
         call_id: None,
         media: Vec::new(),
+        exchange: None,
     });
     match turn {
         ConversationTurn::ToolResult { call_id, .. } => {

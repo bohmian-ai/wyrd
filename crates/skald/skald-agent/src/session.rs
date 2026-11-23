@@ -42,7 +42,8 @@ pub enum Role {
     Tool,
 }
 
-/// Persistable session turn: text, and for a tool turn any media it returned.
+/// Persistable session turn: text, for a tool turn any media it returned,
+/// and for an assistant turn that calls tools the whole exchange.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionTurn {
     /// Role for this turn.
@@ -54,6 +55,23 @@ pub struct SessionTurn {
     /// Media a `Role::Tool` turn returned, replayed to the model with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<skald_spec::MediaRef>,
+    /// The tool calls of a `Role::Assistant` turn with their results, kept
+    /// in this one turn so a single append stores the exchange whole.
+    /// `None` for a text-only turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<SessionExchange>,
+}
+
+/// One assistant turn's tool calls and the result of each.
+///
+/// A provider accepts a call only with its result and a result only with
+/// its call, so the two are stored and replayed together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionExchange {
+    /// The provider-native assistant message that made the calls.
+    pub message: MessageNum,
+    /// One `Role::Tool` turn per call, in call order, failed calls included.
+    pub results: Vec<SessionTurn>,
 }
 
 /// Session memory backend contract for agent runs.
@@ -106,6 +124,8 @@ pub enum SessionError {
 /// Convert a session turn to a conversation turn in the native dialect of the
 /// agent's `request` for `Role::Assistant`: an OpenAI Responses request gets
 /// a Responses output message, other requests their provider's message shape.
+/// A turn's [`SessionExchange`] is not converted here: the caller replays
+/// its message and results as separate conversation turns.
 ///
 /// Use this in preference to the `From` impl inside `seed_session_recent`.
 /// The `From` impl falls back to the OpenAI Chat wire format for

@@ -23,7 +23,9 @@ use crate::request_builder::{
     assistant_message, extract_messages, request_from_conversation, validate_prompt_loop_request,
 };
 use crate::run::{AgentRun, FinishReason};
-use crate::session::{Role, SessionId, SessionTurn, session_turn_to_conversation_turn};
+use crate::session::{
+    Role, SessionExchange, SessionId, SessionTurn, session_turn_to_conversation_turn,
+};
 use crate::structured::{StructuredOutput, bounded_correction};
 
 /// A final answer: its text, its provider response, and its parsed
@@ -116,6 +118,7 @@ impl Agent {
                         content: input.to_owned(),
                         call_id: None,
                         media: Vec::new(),
+                        exchange: None,
                     },
                 )
                 .await?;
@@ -511,24 +514,21 @@ impl Agent {
                 ChainResult::Replaced(replacement) => replacement,
             };
             let assistant = assistant_message(&self.id, &response)?;
-            conversation.append_assistant(assistant);
-            self.append_session_turn(
-                session_id,
-                SessionTurn {
-                    role: Role::Assistant,
-                    content: response
-                        .adapter()
-                        .text()
-                        .map(std::borrow::Cow::into_owned)
-                        .unwrap_or_default(),
-                    call_id: None,
-                    media: Vec::new(),
-                },
-            )
-            .await?;
-
             let tool_calls = tool_calls_from_response(&response)?;
+            let mut assistant_turn = SessionTurn {
+                role: Role::Assistant,
+                content: response
+                    .adapter()
+                    .text()
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default(),
+                call_id: None,
+                media: Vec::new(),
+                exchange: None,
+            };
             if tool_calls.is_empty() {
+                conversation.append_assistant(assistant);
+                self.append_session_turn(session_id, assistant_turn).await?;
                 let output = response
                     .adapter()
                     .text()
@@ -581,6 +581,7 @@ impl Agent {
                                 content: correction,
                                 call_id: None,
                                 media: Vec::new(),
+                                exchange: None,
                             },
                         )
                         .await?;
@@ -589,13 +590,12 @@ impl Agent {
                 };
             }
 
+            conversation.append_assistant(assistant.clone());
             self.validate_tools_attached(&tool_calls)?;
             let tools_snapshot = self.tools.clone();
             let before_tool = self.callbacks.before_tool.clone();
             let after_tool = self.callbacks.after_tool.clone();
             let journal = Arc::clone(&self.journal);
-            let session = Arc::clone(&self.session);
-            let session_id_owned = session_id.cloned();
             let indexed_calls = tool_calls.into_iter().enumerate();
             let mut results: Vec<(usize, ConversationTurn)> = stream::iter(indexed_calls)
                 .map(|(idx, call)| {
@@ -604,8 +604,6 @@ impl Agent {
                     let after_tool = after_tool.clone();
                     let ctx = ctx.clone();
                     let journal = Arc::clone(&journal);
-                    let session = Arc::clone(&session);
-                    let session_id = session_id_owned.clone();
                     let span = info_span!(
                         "execute_tool",
                         gen_ai.operation.name = "execute_tool",
@@ -712,23 +710,6 @@ impl Agent {
                             })
                             .await
                             .map_err(|source| AgentError::JournalAppendFailed { source })?;
-                        if ok && let Some(session_id) = session_id.as_ref() {
-                            session
-                                .append(
-                                    session_id,
-                                    SessionTurn {
-                                        role: Role::Tool,
-                                        content: content.to_string(),
-                                        call_id: Some(call.id.clone()),
-                                        media: media.clone(),
-                                    },
-                                )
-                                .await
-                                .map_err(|source| AgentError::SessionAppendFailed {
-                                    session_id: session_id.as_str().to_owned(),
-                                    source,
-                                })?;
-                        }
                         Ok((
                             idx,
                             ConversationTurn::ToolResult {
@@ -748,9 +729,33 @@ impl Agent {
                 .collect::<AgentResult<Vec<_>>>()?;
 
             results.sort_by_key(|(idx, _)| *idx);
+            // The calls join the session in one turn with every result, so
+            // a continued session never holds a call without its result or
+            // a result without its call, whichever append fails.
+            let mut exchange = SessionExchange {
+                message: assistant,
+                results: Vec::with_capacity(results.len()),
+            };
             for (_, turn) in results {
+                if let ConversationTurn::ToolResult {
+                    call_id,
+                    content,
+                    media,
+                    ..
+                } = &turn
+                {
+                    exchange.results.push(SessionTurn {
+                        role: Role::Tool,
+                        content: content.to_string(),
+                        call_id: Some(call_id.clone()),
+                        media: media.clone(),
+                        exchange: None,
+                    });
+                }
                 conversation.push(turn);
             }
+            assistant_turn.exchange = Some(exchange);
+            self.append_session_turn(session_id, assistant_turn).await?;
         }
 
         // A reviewed answer whose correction spent the rest of the budget on
@@ -826,8 +831,18 @@ impl Agent {
                 source,
             })?;
         let request = &self.prompt.native().request;
-        for turn in recent {
-            conversation.push(session_turn_to_conversation_turn(turn, request));
+        for mut turn in recent {
+            // ponytail: an exchange replays as stored; a session continued
+            // under another provider fails the dialect check instead of
+            // translating its calls.
+            let Some(exchange) = turn.exchange.take() else {
+                conversation.push(session_turn_to_conversation_turn(turn, request));
+                continue;
+            };
+            conversation.append_assistant(exchange.message);
+            for result in exchange.results {
+                conversation.push(session_turn_to_conversation_turn(result, request));
+            }
         }
         Ok(())
     }

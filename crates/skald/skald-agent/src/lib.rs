@@ -50,4 +50,6 @@ pub use gateway::{
 pub use journal::{Journal, JournalError, JournalEvent, NoopJournal};
 pub use registry::system_messages;
 pub use run::{AgentRun, FinishReason, RunConfig, RunError};
-pub use session::{NoSession, Role, SessionError, SessionId, SessionMemory, SessionTurn};
+pub use session::{
+    NoSession, Role, SessionError, SessionExchange, SessionId, SessionMemory, SessionTurn,
+};

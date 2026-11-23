@@ -192,6 +192,7 @@ impl SessionMemory for PriorTurnSession {
             content: "earlier".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         }])
     }
 

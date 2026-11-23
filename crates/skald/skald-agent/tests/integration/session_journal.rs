@@ -109,12 +109,14 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             content: "first question".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         },
         SessionTurn {
             role: Role::Assistant,
             content: "first answer".to_owned(),
             call_id: None,
             media: Vec::new(),
+            exchange: None,
         },
     ]));
     let providers = registry(RecordingProvider::new(vec![openai_text_response(
@@ -193,8 +195,16 @@ async fn assistant_turn_appends_after_each_successful_provider_response() {
     assert_eq!(assistant_turns[1].content, "done");
 }
 
+/// A tool-calling turn joins the session as one turn holding the assistant
+/// message and the result of every call in call order, the failed call
+/// included: a provider refuses a call left without its result, and one
+/// append cannot store half of the exchange.
+///
+/// # Panics
+/// Panics when the run fails, the exchange is split across appends, or a
+/// call is stored without its result.
 #[tokio::test]
-async fn tool_turn_appends_only_after_successful_tool_invocation() {
+async fn a_tool_exchange_appends_as_one_turn_with_every_result() {
     let session = Arc::new(RecordingSession::new());
     let provider = RecordingProvider::new(vec![
         openai_tool_call_response(vec![
@@ -220,13 +230,31 @@ async fn tool_turn_appends_only_after_successful_tool_invocation() {
         .await
         .expect("run ok");
 
-    let tool_turns: Vec<_> = session
-        .appends()
-        .into_iter()
-        .filter(|turn| turn.role == Role::Tool)
+    let appends = session.appends();
+    assert!(
+        appends.iter().all(|turn| turn.role != Role::Tool),
+        "no result is appended apart from its call: {appends:?}"
+    );
+    let exchanges: Vec<_> = appends
+        .iter()
+        .filter_map(|turn| turn.exchange.as_ref().map(|exchange| (turn.role, exchange)))
         .collect();
-    assert_eq!(tool_turns.len(), 1);
-    assert_eq!(tool_turns[0].call_id.as_deref(), Some("c1"));
+    assert_eq!(exchanges.len(), 1, "{appends:?}");
+    let (role, exchange) = exchanges[0];
+    assert_eq!(role, Role::Assistant);
+    let answered: Vec<_> = exchange
+        .results
+        .iter()
+        .map(|turn| (turn.role, turn.call_id.as_deref()))
+        .collect();
+    assert_eq!(
+        answered,
+        [(Role::Tool, Some("c1")), (Role::Tool, Some("c2"))]
+    );
+    assert!(
+        exchange.results[1].content.contains("test failure"),
+        "the failed call keeps its error: {exchange:?}"
+    );
 }
 
 #[tokio::test]
@@ -519,10 +547,14 @@ impl AgentTool for ChartTool {
 
 /// A tool's image stays typed media in the conversation, the journal and
 /// the session, and a later run of the same session replays it with its
-/// call.
+/// call: the continued provider request holds the assistant message that
+/// made the calls, then one result for each call, the failed one included,
+/// then the image as image content naming its call.
 ///
 /// # Panics
-/// Panics when a run fails or the image is missing or altered anywhere.
+/// Panics when a run fails, the image is missing or altered anywhere, or the
+/// continued request holds a result without its call or a call without its
+/// result.
 #[tokio::test]
 async fn tool_media_survives_conversation_journal_and_session_continuation() {
     let image = vec![skald_spec::MediaRef::image_base64(
@@ -533,10 +565,13 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
     let session = Arc::new(RecordingSession::new());
     let session_id = SessionId::new("media");
     let agent = |responses| {
+        let provider = RecordingProvider::new(responses);
         (
-            registry(RecordingProvider::new(responses)),
+            provider.clone(),
+            registry(provider),
             Agent::from_resolved("test", test_prompt())
                 .add_tool(Arc::new(ChartTool))
+                .add_tool(Arc::new(FailingTool))
                 .with_journal(journal.clone())
                 .with_session(session.clone()),
         )
@@ -553,8 +588,11 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
             .collect()
     };
 
-    let (providers, first) = agent(vec![
-        openai_tool_call_response(vec![tool_call("c1", "chart", json!({}))]),
+    let (_, providers, first) = agent(vec![
+        openai_tool_call_response(vec![
+            tool_call("c1", "chart", json!({})),
+            tool_call("c2", "tool_fail", json!({})),
+        ]),
         openai_text_response("done"),
     ]);
     let run = first
@@ -563,7 +601,7 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
         .expect("run ok");
     assert_eq!(
         media_of(run.conversation.turns()),
-        [("c1".to_owned(), image.clone())]
+        [("c1".to_owned(), image.clone()), ("c2".to_owned(), Vec::new())]
     );
     assert!(
         journal.events().iter().any(|event| matches!(
@@ -575,15 +613,46 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
         journal.events()
     );
 
-    let (providers, second) = agent(vec![openai_text_response("again")]);
+    let (provider, providers, second) = agent(vec![openai_text_response("again")]);
     let run = second
         .run_with(&providers, Some(session_id), "and now?")
         .await
         .expect("run ok");
     assert_eq!(
         media_of(run.conversation.turns()),
-        [("c1".to_owned(), image)],
+        [("c1".to_owned(), image), ("c2".to_owned(), Vec::new())],
         "the continuation replays the image with its call"
+    );
+    let messages = provider.last_messages();
+    let calls = messages
+        .iter()
+        .position(|message| message["tool_calls"].is_array())
+        .unwrap_or_else(|| panic!("the continued request keeps the assistant's calls: {messages:?}"));
+    assert_eq!(messages[calls]["role"], "assistant");
+    assert_eq!(
+        (
+            &messages[calls]["tool_calls"][0]["id"],
+            &messages[calls]["tool_calls"][1]["id"]
+        ),
+        (&json!("c1"), &json!("c2"))
+    );
+    let chart = &messages[calls + 1];
+    assert_eq!((&chart["role"], &chart["tool_call_id"]), (&json!("tool"), &json!("c1")));
+    assert!(chart["content"].to_string().contains("cells"), "{chart}");
+    let failed = &messages[calls + 2];
+    assert_eq!((&failed["role"], &failed["tool_call_id"]), (&json!("tool"), &json!("c2")));
+    assert!(failed["content"].to_string().contains("test failure"), "{failed}");
+    let media = &messages[calls + 3];
+    assert_eq!(media["role"], "user");
+    assert!(
+        media["content"].to_string().contains("c1")
+            && media["content"].to_string().contains("data:image/png;base64,iVBORw0KGgo="),
+        "the image follows the results as image content naming its call: {media}"
+    );
+    assert_eq!(
+        messages.iter().filter(|message| message["role"] == "tool").count(),
+        2,
+        "no result is replayed without its call: {messages:?}"
     );
 }
 
@@ -768,12 +837,28 @@ impl Journal for RecordingJournal {
 #[derive(Clone)]
 struct RecordingProvider {
     responses: Arc<Mutex<VecDeque<ProviderResponse>>>,
+    /// Every request sent, in order.
+    requests: Arc<Mutex<Vec<ProviderRequest>>>,
 }
 
 impl RecordingProvider {
     fn new(responses: Vec<ProviderResponse>) -> Self {
         Self {
             responses: Arc::new(Mutex::new(responses.into())),
+            requests: Arc::default(),
+        }
+    }
+
+    /// The messages of the last request sent, as the provider's own JSON.
+    fn last_messages(&self) -> Vec<Value> {
+        let requests = self.requests.lock().expect("requests");
+        match requests.last() {
+            Some(ProviderRequest::OpenAiChatCompletion(request)) => request
+                .messages
+                .iter()
+                .map(|message| serde_json::to_value(message).expect("message serializes"))
+                .collect(),
+            other => panic!("no OpenAI Chat request was sent: {other:?}"),
         }
     }
 
@@ -787,7 +872,8 @@ impl RecordingProvider {
 
 #[async_trait]
 impl Provider for RecordingProvider {
-    async fn send(&self, _request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
+    async fn send(&self, request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
+        self.requests.lock().expect("requests").push(request.clone());
         self.responses()
             .pop_front()
             .ok_or_else(|| ProviderError::bad_request("recording", "response queue is empty"))

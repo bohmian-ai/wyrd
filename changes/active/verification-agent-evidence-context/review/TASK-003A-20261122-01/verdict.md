@@ -75,8 +75,11 @@ TDD remains **VIOLATED** for scenario 7 oversized clustered-batch re-splitting a
 
 ## Maintainer-approved remediation verification expansion (2026-11-22)
 
-After this verdict, the maintainer explicitly approved requiring optimization verification for every distinct TASK-003A query shape. The remediation task now requires query-family coverage of the six relational journeys, search/ranking, readback/hydration, metric/hardware paging, completeness and native-output reads, with correctness/plan regression assertions, real Oracle scan/pruning evidence and controlled comparative measurements. Equivalent shapes may share proof; meaningful variants must remain covered.
+After this verdict, the maintainer explicitly approved requiring optimization verification for every distinct TASK-003A query shape. The remediation task now requires query-family coverage of the six relational journeys, search/ranking, readback/hydration, metric/hardware paging, completeness and native-output reads, with correctness/plan regression assertions and real Oracle scan/pruning tests. Equivalent shapes may share proof; meaningful variants must remain covered.
 
 This is an explicit maintainer scope addition, not a newly discovered finding. FIND-TASK-003A-1 through -5, their original validation and the immutable reviewed subject are unchanged. The addition introduces no fixed latency/capacity/speedup target and does not alter approved query semantics or claims about unbounded history. The added evidence is required for remediation acceptance and remains outstanding. Historical review reports describe the scope at the time of review.
 
 A bounded independent comprehension pass on the revised packet found no material ambiguity or contradiction. It checked the approved scope, correction boundaries, proof, limits and remaining decisions; it did not inspect implementation or rerun verification.
+
+
+Scenario 6 clarification: the maintainer confirmed that the requested proof consists of tests showing the approved queries work as intended. The remediation now requires correctness/plan and real-Oracle scan/pruning tests across the six query families. The earlier controlled-comparison/benchmark-owner instructions are removed. No benchmark, comparison against the reviewed commit, latency/memory/spill measurement or additional planning decision is required. Existing implementation evidence remains intact; outstanding scenario 6 tests still require execution evidence.

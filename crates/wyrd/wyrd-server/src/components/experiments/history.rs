@@ -3360,4 +3360,93 @@ mod tests {
             "{output}"
         );
     }
+    /// A hardware sample page, the bounded chart query over
+    /// `bifrost.experiments.hardware`, filters its exact Experiment, Run,
+    /// measurement, lower bound and keyset at the source, projects only the
+    /// sample, its producer and resource and its continuation, and stops at
+    /// the page in time, sequence and ordinal order.
+    #[tokio::test]
+    async fn a_hardware_sample_page_filters_and_stops_at_its_source() {
+        let warehouse = Warehouse::new();
+        let mut binds = Binds::default();
+        let sql = format!(
+            "EXPLAIN SELECT CAST(observed_at AS BIGINT) AS observed_micros, value, producer_id, \
+                    resource_key, run_sequence, record_ordinal \
+               FROM bifrost.experiments.hardware \
+              WHERE experiment_card_uid = {} AND run_id = {} AND name = {} \
+                AND CAST(observed_at AS BIGINT) >= {} \
+                AND (CAST(observed_at AS BIGINT) > {after} \
+                     OR (CAST(observed_at AS BIGINT) = {after} AND (run_sequence > {sequence} \
+                         OR (run_sequence = {sequence} AND record_ordinal > {ordinal})))) \
+              ORDER BY observed_at, run_sequence, record_ordinal LIMIT 2",
+            binds.text(EXPERIMENT),
+            binds.text(&Uuid::from_u128(1).to_string()),
+            binds.text("cpu.utilization"),
+            binds.bind(QueryParam::Int(1_800_000_000_000_000)),
+            after = binds.bind(QueryParam::Int(1_800_000_060_000_000)),
+            sequence = binds.bind(QueryParam::Int(2)),
+            ordinal = binds.bind(QueryParam::Int(1)),
+        );
+        let plan = warehouse
+            .answer(&(sql, binds))
+            .await
+            .iter()
+            .map(|batch| {
+                arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))
+                    .expect("a plan prints")
+                    .to_string()
+            })
+            .collect::<String>();
+        let plan = plan.split_once("physical_plan").expect("a physical plan").1;
+        let has = |needles: &[&str]| {
+            plan.lines()
+                .any(|line| needles.iter().all(|needle| line.contains(needle)))
+        };
+        assert!(
+            has(&[
+                "FilterExec",
+                "experiment_card_uid@",
+                "= experiment-uid",
+                &Uuid::from_u128(1).to_string(),
+                "= cpu.utilization",
+                ">= 1800000000000000",
+                "> 1800000060000000",
+                "run_sequence@",
+                "record_ordinal@",
+            ]),
+            "{plan}"
+        );
+        assert!(
+            has(&[
+                "TopK(fetch=2)",
+                "observed_at@",
+                "run_sequence@",
+                "record_ordinal@"
+            ]),
+            "{plan}"
+        );
+        // The source filter keeps exactly the six columns the page needs.
+        let kept: Vec<&str> = plan
+            .lines()
+            .find(|line| line.contains("FilterExec") && line.contains("= cpu.utilization"))
+            .and_then(|line| line.split_once("projection=["))
+            .and_then(|(_, kept)| kept.split_once(']'))
+            .expect("the filter projects")
+            .0
+            .split(", ")
+            .map(|column| column.split('@').next().unwrap_or(column))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "observed_at",
+                "value",
+                "producer_id",
+                "resource_key",
+                "run_sequence",
+                "record_ordinal"
+            ],
+            "{plan}"
+        );
+    }
 }

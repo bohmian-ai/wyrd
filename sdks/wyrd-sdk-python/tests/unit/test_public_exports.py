@@ -15,6 +15,7 @@ PUBLIC_MODULES = [
     "wyrd.client",
     "wyrd.config",
     "wyrd.data",
+    "wyrd.experiment",
     "wyrd.gateway_admin",
     "wyrd.model",
     "wyrd.observe",

@@ -1119,7 +1119,7 @@ fn decode_schema_ipc(bytes: &[u8]) -> WyrdPyResult<SchemaRef> {
 ///
 /// Returns the stable Wyrd validation error when the bytes are not one Arrow
 /// IPC stream carrying exactly one batch, which is what one logical write is.
-fn decode_batch_ipc(bytes: &[u8]) -> WyrdPyResult<RecordBatch> {
+pub(crate) fn decode_batch_ipc(bytes: &[u8]) -> WyrdPyResult<RecordBatch> {
     let mut reader = StreamReader::try_new(Cursor::new(bytes), None)
         .map_err(|error| invalid_argument("batch_ipc", error))?;
     let batch = reader

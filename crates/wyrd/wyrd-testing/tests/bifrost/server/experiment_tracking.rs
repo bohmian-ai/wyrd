@@ -22,8 +22,8 @@ use wyrd_client::bifrost::{
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
     CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement, HardwareScope,
-    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, RunId, ResumeRun, RunQuery, RunRecord,
-    RunStatus, StartRun,
+    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, ResumeRun, RunId, RunQuery,
+    RunRecord, RunStatus, StartRun,
 };
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_queue::{ClientByteGuard, DurableBatchAck, QueueConfig, SealedBatch, SinkError};

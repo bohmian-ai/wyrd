@@ -763,6 +763,25 @@ impl ExperimentRun {
         })
     }
 
+    /// Queue several labels; all are queued or none. A repeated key
+    /// replaces its current value.
+    ///
+    /// # Errors
+    /// As [`Self::set_label`].
+    pub fn set_labels<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        labels: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<(), WyrdError> {
+        let labels = labels
+            .into_iter()
+            .map(|(key, value)| label(key.as_ref(), value.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.writer.enqueue(labels.len(), |queue| {
+            queue.labels.extend(labels);
+            Ok(())
+        })
+    }
+
     /// Queue a new description; `None` clears it.
     ///
     /// # Errors

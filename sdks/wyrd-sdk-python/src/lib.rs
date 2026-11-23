@@ -13,6 +13,8 @@ mod cli;
 #[cfg(feature = "python")]
 mod client;
 #[cfg(feature = "python")]
+mod experiment;
+#[cfg(feature = "python")]
 mod gateway_admin;
 /// `PyO3` boundary for the tenant GitHub connection handle.
 #[cfg(feature = "python")]
@@ -116,6 +118,11 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     bifrost::register_bifrost(&bifrost)?;
     m.add_submodule(&bifrost)?;
     register_submodule(py, "wyrd._wyrd.bifrost", &bifrost)?;
+
+    let experiment = PyModule::new(py, "experiment")?;
+    experiment::register_experiment(&experiment)?;
+    m.add_submodule(&experiment)?;
+    register_submodule(py, "wyrd._wyrd.experiment", &experiment)?;
 
     let gateway_admin = PyModule::new(py, "gateway_admin")?;
     gateway_admin::register_gateway_admin(&gateway_admin)?;

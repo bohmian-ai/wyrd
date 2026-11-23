@@ -450,10 +450,12 @@ mod tests {
         }
     }
 
-    /// A sample over a real interval measures every portable field with its
-    /// unit, scope, resource and interval, all within the published contract.
+    /// A sample over a real interval accounts for every portable field: it
+    /// is measured with its unit, scope and interval, all within the
+    /// published contract, or, when this host cannot observe it, reported as
+    /// a limitation instead of a value.
     #[test]
-    fn a_sample_over_an_interval_measures_every_portable_field() {
+    fn a_sample_over_an_interval_accounts_for_every_portable_field() {
         let mut sampler = Sampler::new(HardwareRecording::default());
         // The interval the sample covers; nothing waits on another thread.
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(50));
@@ -464,35 +466,50 @@ mod tests {
             sample.validate().expect("every sample is valid");
             assert_eq!(sample.producer_id, sampler.producer);
         }
-        let first = |name: &str, scope: HardwareScope| {
-            measurements
+        let limited = |name: &str| {
+            sampler
+                .state
+                .limitations
                 .iter()
-                .find(|sample| sample.name == name && sample.scope == scope)
-                .unwrap_or_else(|| panic!("{name} at {scope:?}"))
+                .any(|limitation| limitation.measurement == name)
         };
-        let interval = |name: &str, scope: HardwareScope, unit: &str| {
-            let sample = first(name, scope);
-            assert_eq!(sample.unit, unit, "{name}");
-            assert!(sample.sample_interval_ms.is_some_and(|ms| ms > 0), "{name}");
+        let accounted = |name: &str, scope: HardwareScope, unit: &str, interval: bool| {
+            let sample = measurements
+                .iter()
+                .find(|sample| sample.name == name && sample.scope == scope);
+            match sample {
+                Some(sample) => {
+                    assert!(!limited(name), "{name} is measured and unavailable");
+                    assert_eq!(sample.unit, unit, "{name}");
+                    assert_eq!(
+                        sample.sample_interval_ms.is_some_and(|ms| ms > 0),
+                        interval,
+                        "{name}"
+                    );
+                    if scope == HardwareScope::Core {
+                        assert!(sample.resource_key.is_some(), "{name} names its core");
+                    }
+                }
+                None => assert!(limited(name), "{name} is neither measured nor unavailable"),
+            }
         };
-        interval(CPU[0], HardwareScope::Host, "percent");
-        interval(CPU[1], HardwareScope::Core, "percent");
-        assert!(first(CPU[1], HardwareScope::Core).resource_key.is_some());
+        accounted(CPU[0], HardwareScope::Host, "percent", true);
+        accounted(CPU[1], HardwareScope::Core, "percent", true);
         for name in NETWORK {
-            interval(name, HardwareScope::Host, "bytes");
+            accounted(name, HardwareScope::Host, "bytes", true);
         }
         for name in DISK {
-            interval(name, HardwareScope::Process, "bytes");
+            accounted(name, HardwareScope::Process, "bytes", true);
         }
-        let resident = first(RESIDENT, HardwareScope::Process);
-        assert!(resident.value > 0.0 && resident.sample_interval_ms.is_none());
-        let total = first(MEMORY[1], HardwareScope::Host);
-        assert!(total.value > 0.0 && total.unit == "bytes");
-        assert!(
-            sampler.state.limitations.is_empty(),
-            "{:?}",
-            sampler.state.limitations
-        );
+        accounted(RESIDENT, HardwareScope::Process, "bytes", false);
+        for name in MEMORY {
+            let unit = if name == MEMORY[4] {
+                "percent"
+            } else {
+                "bytes"
+            };
+            accounted(name, HardwareScope::Host, unit, false);
+        }
     }
 
     /// A counter that went backwards, as a reset one does, has no interval

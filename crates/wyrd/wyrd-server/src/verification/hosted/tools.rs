@@ -516,32 +516,7 @@ impl Invocation {
             )
             .await
             .map_err(|error| tool_error(&error))?;
-        let mut text = String::new();
-        let mut media = Vec::new();
-        for block in result.content {
-            match block {
-                rmcp::model::ContentBlock::Text(part) => text.push_str(&part.text),
-                rmcp::model::ContentBlock::Image(image) => media.push(MediaRef {
-                    kind: MediaKind::Image,
-                    source: MediaSource::Base64 {
-                        mime_type: image.mime_type,
-                        data: image.data,
-                    },
-                }),
-                _ => {
-                    return Err(invocation(
-                        "the server returned content that is neither text nor an image".to_owned(),
-                    ));
-                }
-            }
-        }
-        if result.is_error == Some(true) {
-            return Err(invocation(text));
-        }
-        Ok(ToolOutput {
-            value: result.structured_content.unwrap_or(Value::String(text)),
-            media,
-        })
+        remote_output(result)
     }
 
     /// Retain `args`' source under its name for this step attempt, keyed by
@@ -1099,6 +1074,55 @@ pub(super) fn host_stop(error: BlockError) -> ToolError {
     }
 }
 
+/// The shared tool output of one remote MCP `result`: its text, its
+/// structured content and its images, all kept.
+///
+/// Structured content alone is the value, as is text alone. A result with
+/// both is `{"text", "structured"}`, unless a text block is only the
+/// serialized copy of the structured content the protocol recommends for
+/// older clients, which adds nothing and is not repeated.
+///
+/// # Errors
+/// Returns the server's own text when it reports a tool failure, and a
+/// refusal of content that is neither text nor an image.
+fn remote_output(result: rmcp::model::CallToolResult) -> Result<ToolOutput, ToolError> {
+    let mut text = String::new();
+    let mut media = Vec::new();
+    for block in result.content {
+        match block {
+            rmcp::model::ContentBlock::Text(part) => {
+                let copy = result.structured_content.as_ref().is_some_and(|structured| {
+                    serde_json::from_str::<Value>(&part.text).is_ok_and(|value| value == *structured)
+                });
+                if !copy || result.is_error == Some(true) {
+                    text.push_str(&part.text);
+                }
+            }
+            rmcp::model::ContentBlock::Image(image) => media.push(MediaRef {
+                kind: MediaKind::Image,
+                source: MediaSource::Base64 {
+                    mime_type: image.mime_type,
+                    data: image.data,
+                },
+            }),
+            _ => {
+                return Err(invocation(
+                    "the server returned content that is neither text nor an image".to_owned(),
+                ));
+            }
+        }
+    }
+    if result.is_error == Some(true) {
+        return Err(invocation(text));
+    }
+    let value = match result.structured_content {
+        Some(structured) if text.is_empty() => structured,
+        Some(structured) => json!({"text": text, "structured": structured}),
+        None => Value::String(text),
+    };
+    Ok(ToolOutput { value, media })
+}
+
 /// A plain tool failure with `detail`.
 pub(super) fn invocation(detail: String) -> ToolError {
     ToolError::Invocation {
@@ -1135,6 +1159,49 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(*budget.lock().expect("budget"), Duration::from_millis(500));
+    }
+
+    /// A remote result keeps everything it carries: text beside structured
+    /// content stays with it, the protocol's serialized copy of the
+    /// structured content is not repeated, images stay typed media, and a
+    /// reported failure returns only the server's text.
+    ///
+    /// # Panics
+    /// Panics when a supported part is dropped, duplicated or altered.
+    #[test]
+    fn remote_results_keep_text_beside_structured_content_and_images() {
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        let cells = json!({"cells": [[1, 2]]});
+        let mut mixed = CallToolResult::structured(cells.clone());
+        mixed.content.push(ContentBlock::text("run 7 is provisional"));
+        mixed.content.push(ContentBlock::image("iVBORw0KGgo=", "image/png"));
+        let output = remote_output(mixed).expect("a mixed result converts");
+        assert_eq!(
+            output.value,
+            json!({"text": "run 7 is provisional", "structured": cells})
+        );
+        assert_eq!(
+            output.media,
+            [MediaRef {
+                kind: MediaKind::Image,
+                source: MediaSource::Base64 {
+                    mime_type: "image/png".to_owned(),
+                    data: "iVBORw0KGgo=".to_owned(),
+                },
+            }]
+        );
+
+        let plain = remote_output(CallToolResult::structured(cells.clone())).expect("converts");
+        assert_eq!(plain.value, cells, "the serialized copy adds nothing");
+        let text = remote_output(CallToolResult::success(vec![ContentBlock::text("42")]))
+            .expect("converts");
+        assert_eq!(text.value, json!("42"), "text alone stays a string");
+        let failed = remote_output(CallToolResult::error(vec![ContentBlock::text("no such run")]));
+        assert!(
+            matches!(&failed, Err(ToolError::Invocation { detail, .. }) if detail == "no such run"),
+            "{failed:?}"
+        );
     }
 
     /// Reprs keep Python's quoting and stop at the limit on a character

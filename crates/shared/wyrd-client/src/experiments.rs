@@ -136,7 +136,7 @@ impl Experiments {
     /// is closed.
     pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
         let summary = self.start(&start.request).await?;
-        Ok(self.recording(&summary))
+        Ok(self.recording(&summary, false))
     }
 
     /// Send one start request and return the started Run, without opening a
@@ -201,14 +201,16 @@ impl Experiments {
     /// Resume one unfinished Run and return a new recording handle for it.
     ///
     /// Records an earlier handle accepted locally but never delivered are
-    /// not recovered.
+    /// not recovered. The table outputs the Run already bound are read back
+    /// on the handle's first unbound output, so an append continues the bound
+    /// table without restating its schema or layout.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
     /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
     pub async fn resume_run(&self, run_id: &RunId) -> Result<ExperimentRun, WyrdError> {
         let resumed = self.resume(run_id).await?;
-        Ok(self.recording(&resumed))
+        Ok(self.recording(&resumed, true))
     }
 
     /// Read one Run in full. A started Run becomes readable shortly after
@@ -263,13 +265,15 @@ impl Experiments {
             .await
     }
 
-    /// The recording handle of the Run `summary` describes.
-    fn recording(&self, summary: &RunSummary) -> ExperimentRun {
+    /// The recording handle of the Run `summary` describes; `resumed` when
+    /// an earlier handle may have bound table outputs.
+    fn recording(&self, summary: &RunSummary, resumed: bool) -> ExperimentRun {
         ExperimentRun::open(
             Arc::clone(&self.client),
             summary,
             DELIVERY_INTERVAL,
             QUEUE_CAPACITY,
+            resumed,
         )
     }
 
@@ -483,6 +487,9 @@ struct Outputs {
     /// The last Run sequence that accepted an output report; rows written
     /// next are stamped with it.
     sequence: i64,
+    /// Whether `bound` holds every output the Run bound: false for a
+    /// resumed handle until it reads the Run's bindings back.
+    restored: bool,
 }
 
 /// The Bifrost table of output `output` of the Experiment named
@@ -516,12 +523,14 @@ impl Drop for ExperimentRun {
 
 impl ExperimentRun {
     /// Open the handle of the Run `summary` describes and spawn its delivery
-    /// task on the current Tokio runtime.
+    /// task on the current Tokio runtime; `resumed` when an earlier handle
+    /// may have bound table outputs.
     fn open(
         client: Arc<WyrdClient>,
         summary: &RunSummary,
         interval: Duration,
         capacity: usize,
+        resumed: bool,
     ) -> Self {
         let writer = Arc::new(Writer {
             queue: Mutex::new(Queue::default()),
@@ -541,7 +550,10 @@ impl ExperimentRun {
             client,
             writer,
             delivery: Some(delivery),
-            outputs: tokio::sync::Mutex::default(),
+            outputs: tokio::sync::Mutex::new(Outputs {
+                restored: !resumed,
+                ..Outputs::default()
+            }),
         }
     }
 
@@ -727,6 +739,23 @@ impl ExperimentRun {
         if let Some(error) = self.writer.lock().failed.clone() {
             return Err(error);
         }
+        if !outputs.restored && !outputs.bound.contains_key(name) {
+            // A resumed Run continues the outputs an earlier handle bound,
+            // under the definition they were registered with.
+            let record: RunRecord = self
+                .client
+                .http
+                .request_json(Method::GET, &run_path(&self.run_id, ""), None::<&()>)
+                .await?;
+            outputs.bound.extend(
+                record
+                    .table_outputs
+                    .into_iter()
+                    .map(|output| (output.name.clone(), output)),
+            );
+            outputs.restored = true;
+            self.connected(&mut outputs).await?;
+        }
         let output = if let Some(output) = outputs.bound.get(name).cloned() {
             if layout.is_some() {
                 // Registration is idempotent, so restating a definition checks it.
@@ -840,14 +869,7 @@ impl ExperimentRun {
         let table_name = destination(self.experiment_ref.name.as_str(), name);
         let config = TableConfig::from_arrow(&table_name, Arc::new(Schema::new(fields)))?
             .with_layout(layout);
-        if outputs.bifrost.is_none() {
-            outputs.bifrost =
-                Some(Bifrost::connect_with(&self.client, BifrostOptions::default()).await?);
-        }
-        let bifrost = outputs
-            .bifrost
-            .as_ref()
-            .expect("the Bifrost writer was just connected");
+        let bifrost = self.connected(outputs).await?;
         bifrost.bind_table(config).await?;
         bifrost.register().await?;
         let table_uid = bifrost
@@ -860,6 +882,21 @@ impl ExperimentRun {
             table_name,
             expected_rows: None,
         })
+    }
+
+    /// The Bifrost writer of `outputs`, connected on first use.
+    ///
+    /// # Errors
+    /// Returns the connection failure.
+    async fn connected<'o>(&self, outputs: &'o mut Outputs) -> Result<&'o Bifrost, WyrdError> {
+        if outputs.bifrost.is_none() {
+            outputs.bifrost =
+                Some(Bifrost::connect_with(&self.client, BifrostOptions::default()).await?);
+        }
+        Ok(outputs
+            .bifrost
+            .as_ref()
+            .expect("the Bifrost writer was just connected"))
     }
 
     /// Record that `rows` more rows of `output` are durable, binding it to
@@ -1178,6 +1215,7 @@ mod tests {
             &summary("running"),
             interval,
             capacity,
+            false,
         )
     }
 

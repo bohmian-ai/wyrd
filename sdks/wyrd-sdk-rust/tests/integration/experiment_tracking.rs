@@ -3547,3 +3547,100 @@ async fn incompatible_table_outputs_are_refused_without_forks() {
 struct Labelled {
     label: String,
 }
+
+/// A Run that bound an output with its own layout, stopped unfinished and
+/// was resumed appends to that output without restating the layout: the same
+/// table keeps its layout, both appends land once, and the Run closes with
+/// the exact total and a complete recording. A layout that conflicts with the
+/// bound one is still refused after resume.
+///
+/// # Panics
+/// Panics when the resumed append is refused, forks or loses the layout, a
+/// row is lost or duplicated, or the conflicting layout is accepted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_resumed_run_appends_to_its_custom_layout_output() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: Vec::new(),
+        sort_keys: Vec::new(),
+        bloom_columns: vec!["label".to_owned()],
+    };
+
+    let first = trial(&experiments, "resumed-scoring", "interrupted").await;
+    let run_id = first.run_id().clone();
+    let output = first
+        .log_table("predictions", &predictions(&[("a", 0.1)]), Some(layout.clone()))
+        .await
+        .expect("the output registers with its layout");
+    drop(first);
+
+    let resumed = experiments
+        .resume_run(&run_id)
+        .await
+        .expect("the unfinished Run resumes");
+    let appended = resumed
+        .log_table("predictions", &predictions(&[("b", 0.2)]), None)
+        .await
+        .expect("the resumed Run appends to its bound output");
+    assert_eq!(appended, output, "the same destination");
+    let error = resumed
+        .log_table(
+            "predictions",
+            &predictions(&[("c", 0.3)]),
+            Some(PhysicalLayoutWire {
+                bloom_columns: Vec::new(),
+                ..layout.clone()
+            }),
+        )
+        .await
+        .expect_err("a conflicting layout is still refused");
+    assert_eq!(
+        error.code(),
+        "WYRD_VALA_409_BIFROST_LAYOUT_MISMATCH",
+        "{error}"
+    );
+    resumed.end(RunStatus::Finished).await.expect("the Run ends");
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert_eq!(
+        record.table_outputs,
+        [RunTableOutput {
+            expected_rows: Some(2),
+            ..output.clone()
+        }]
+    );
+    let rows = output_rows(&bifrost, &output.table_name, &run_id).await;
+    assert_eq!(
+        rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let (namespace, name) = output
+        .table_name
+        .rsplit_once('.')
+        .expect("a qualified table name");
+    let described = bifrost
+        .describe_table(namespace, name)
+        .await
+        .expect("the destination describes");
+    assert_eq!(described.entry.table_uid, output.table_uid);
+    let blooms = &described.physical_layout.bloom_columns;
+    for column in [
+        "experiment_card_uid",
+        "experiment_name",
+        "experiment_version",
+        "run_id",
+        "label",
+    ] {
+        assert!(blooms.iter().any(|bloom| bloom == column), "{blooms:?}");
+    }
+    deployment.shutdown().await;
+}

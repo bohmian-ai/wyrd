@@ -1177,14 +1177,7 @@ impl HistoryReader {
         let scope = Scope::Runs(runs);
         // One query context runs one query at a time, so the reads are
         // sequential.
-        let mut binds = Binds::default();
-        let sql = format!(
-            "SELECT {RUN_ID}, name, value_type, value_int, value_float, value_string, \
-                    value_bool, value_json \
-               FROM bifrost.experiments.parameters AS history WHERE {}",
-            scope.bind(&mut binds).on("history")
-        );
-        let parameters = self.rows((sql, binds)).await?;
+        let parameters = self.rows(Self::parameters_sql(scope)).await?;
         let latest = self.rows(Self::latest_sql(scope, observed)).await?;
         for batch in &parameters {
             for row in 0..batch.num_rows() {
@@ -1218,13 +1211,7 @@ impl HistoryReader {
     /// Returns the query error when the read fails and an internal error
     /// when a row is malformed.
     pub(super) async fn hardware_measurements(&self, run: Uuid) -> Result<Vec<String>, WyrdError> {
-        let mut binds = Binds::default();
-        let sql = format!(
-            "SELECT DISTINCT name FROM bifrost.experiments.hardware AS history \
-             WHERE {} ORDER BY name",
-            Scope::Runs(&[run]).bind(&mut binds).on("history")
-        );
-        let batches = self.rows((sql, binds)).await?;
+        let batches = self.rows(Self::hardware_sql(run)).await?;
         let mut names = Vec::new();
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -1243,14 +1230,7 @@ impl HistoryReader {
         &self,
         run: Uuid,
     ) -> Result<Vec<RecordedAssociation>, WyrdError> {
-        let mut binds = Binds::default();
-        let sql = format!(
-            "SELECT card_uid, card_kind, card_name, card_version, role, context, \
-                    logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
-             FROM bifrost.experiments.associations AS history WHERE {}",
-            Scope::Runs(&[run]).bind(&mut binds).on("history")
-        );
-        let batches = self.rows((sql, binds)).await?;
+        let batches = self.rows(Self::associations_sql(run)).await?;
         let mut associations = Vec::new();
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -1273,6 +1253,44 @@ impl HistoryReader {
         }
         associations.sort_by_key(|association| (association.sequence, association.ordinal));
         Ok(associations)
+    }
+
+    /// The query for every parameter the Runs in `scope` fixed, with its
+    /// typed value.
+    fn parameters_sql(scope: Scope<'_>) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT {RUN_ID}, name, value_type, value_int, value_float, value_string, \
+                    value_bool, value_json \
+               FROM bifrost.experiments.parameters AS history WHERE {}",
+            scope.bind(&mut binds).on("history")
+        );
+        (sql, binds)
+    }
+
+    /// The query for the distinct names of the hardware measurements `run`
+    /// recorded, in name order.
+    fn hardware_sql(run: Uuid) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT DISTINCT name FROM bifrost.experiments.hardware AS history \
+             WHERE {} ORDER BY name",
+            Scope::Runs(&[run]).bind(&mut binds).on("history")
+        );
+        (sql, binds)
+    }
+
+    /// The query for every Card association `run` recorded, with its
+    /// recorded position and time.
+    fn associations_sql(run: Uuid) -> (String, Binds) {
+        let mut binds = Binds::default();
+        let sql = format!(
+            "SELECT card_uid, card_kind, card_name, card_version, role, context, \
+                    logical_path, {RUN_SEQUENCE}, {RECORD_ORDINAL}, {WYRD_INGESTED_AT} \
+             FROM bifrost.experiments.associations AS history WHERE {}",
+            Scope::Runs(&[run]).bind(&mut binds).on("history")
+        );
+        (sql, binds)
     }
 
     /// The `latest` projection: the highest-sequence revision of each Run
@@ -2997,5 +3015,349 @@ mod tests {
             .map(|run| (run.run_id, run.complete))
             .collect();
         assert_eq!(complete, [(matching, true), (mismatched, false)]);
+    }
+    /// Every read the history serves filters, bounds and projects at its
+    /// source: the exact Experiment or the supplied Runs narrow the revision
+    /// scan, current-state predicates wait for the latest revision, child
+    /// filters are semijoins, completeness counts ignore chart bounds, and
+    /// each hydration, history page and output count reads only its Runs.
+    #[tokio::test]
+    async fn every_read_shape_filters_and_projects_at_its_source() {
+        let mut warehouse = Warehouse::new();
+        warehouse.deliver("predictions", Uuid::from_u128(1), 1, 1);
+        let labels: Labels = [(
+            "team".parse().expect("a key"),
+            "core".parse().expect("a value"),
+        )]
+        .into_iter()
+        .collect();
+        let mut parameters = BTreeMap::new();
+        parameters.insert("max_depth".to_owned(), ParameterValue::Int(8));
+        let runs = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let statuses = [RunStatus::Finished];
+        let exact = Selection {
+            experiment_uid: Some(EXPERIMENT),
+            statuses: &statuses,
+            parent: None,
+            run_ids: &[],
+            started: Interval {
+                from: Some(at(0)),
+                before: Some(at(100)),
+            },
+            ended: Interval {
+                from: Some(at(0)),
+                before: None,
+            },
+            observed: Interval {
+                from: Some(at(0)),
+                before: Some(at(50)),
+            },
+            labels: &labels,
+            source: None,
+            parameters: &parameters,
+            associations: vec![AssociationFilter {
+                card_uid: "card",
+                role: None,
+                context: None,
+            }],
+            metrics: vec![SeriesPredicate {
+                name: "auc",
+                op: Comparison::Gt,
+                value: 0.5,
+            }],
+            order_by: OrderBy::Metric("loss"),
+            direction: SortDirection::Asc,
+            complete_only: true,
+            after: None,
+            limit: 11,
+        };
+        let discovery = Selection {
+            experiment_uid: None,
+            run_ids: &runs,
+            ..exact.clone()
+        };
+        let explain = async |(sql, binds): (String, Binds)| {
+            let printed = warehouse
+                .answer(&(format!("EXPLAIN {sql}"), binds))
+                .await
+                .iter()
+                .map(|batch| {
+                    arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))
+                        .expect("a plan prints")
+                        .to_string()
+                })
+                .collect::<String>();
+            printed
+                .split_once("physical_plan")
+                .expect("a physical plan")
+                .1
+                .to_owned()
+        };
+        // Some operator line carries every needle.
+        let has = |plan: &str, needles: &[&str]| {
+            plan.lines()
+                .any(|line| needles.iter().all(|needle| line.contains(needle)))
+        };
+        let count = |plan: &str, needles: &[&str]| {
+            plan.lines()
+                .filter(|line| needles.iter().all(|needle| line.contains(needle)))
+                .count()
+        };
+
+        // Discovery and Run selection: one Experiment narrows every source,
+        // supplied Runs narrow a cross-Experiment read, and the current-state
+        // predicates apply only to the latest revision.
+        let selected = explain(HistoryReader::select_sql(&exact)).await;
+        let across = explain(HistoryReader::select_sql(&discovery)).await;
+        for plan in [&selected, &across] {
+            assert!(
+                has(
+                    plan,
+                    &[
+                        "FilterExec",
+                        "row_number()",
+                        "= 1",
+                        "status@",
+                        "= finished",
+                        "started_at@",
+                        "ended_at@",
+                        "= core"
+                    ]
+                ),
+                "{plan}"
+            );
+            assert_eq!(count(plan, &["FilterExec", "= finished"]), 1, "{plan}");
+            // Parameter, association, metric-predicate and completeness
+            // filters are semijoins, so no Run is repeated.
+            assert_eq!(
+                count(plan, &["join_type=LeftSemi, on=[(run_id@0, run_id@0)]"]),
+                4,
+                "{plan}"
+            );
+            // The only inner joins are the completeness counts, one row per
+            // child row through the closed sequence.
+            assert_eq!(
+                count(plan, &["join_type=Inner"]),
+                count(
+                    plan,
+                    &[
+                        "join_type=Inner",
+                        "filter=closed_sequence@1 >= run_sequence@0"
+                    ]
+                ),
+                "{plan}"
+            );
+            assert!(
+                has(plan, &["TopK(fetch=11)", "sort_value@", "run_id@"]),
+                "{plan}"
+            );
+            assert!(
+                has(
+                    plan,
+                    &[
+                        "FilterExec",
+                        "= max_depth",
+                        "value_type@",
+                        "= int",
+                        "value_int@",
+                        "= 8"
+                    ]
+                ),
+                "{plan}"
+            );
+            assert!(has(plan, &["FilterExec", "card_uid@", "= card"]), "{plan}");
+            // The metric predicate tests the ordered latest value.
+            assert!(
+                has(
+                    plan,
+                    &[
+                        "FilterExec: first_value(observation.value) ORDER BY",
+                        "> 0.5"
+                    ]
+                ),
+                "{plan}"
+            );
+            // Only the two series read the chart bounds; the completeness
+            // counts see every row through the closed sequence.
+            assert_eq!(
+                count(plan, &["FilterExec", "observed_at@", ">= 1800000000000000"]),
+                2,
+                "{plan}"
+            );
+            assert!(
+                has(
+                    plan,
+                    &["join_type=LeftSemi", "closed_sequence@", ">= run_sequence@"]
+                ),
+                "{plan}"
+            );
+        }
+        assert!(
+            has(
+                &selected,
+                &[
+                    "FilterExec: experiment_card_uid@0 = experiment-uid",
+                    "run_sequence@"
+                ]
+            ),
+            "{selected}"
+        );
+        assert!(!across.contains("experiment-uid"), "{across}");
+        assert!(
+            has(
+                &across,
+                &[
+                    "FilterExec: run_id@",
+                    &runs[0].to_string(),
+                    &runs[1].to_string()
+                ]
+            ),
+            "{across}"
+        );
+
+        // Readback and completeness: hydration reads the returned Runs,
+        // counts four child kinds through the closed sequence without any
+        // chart bound, and projects no column the page does not show.
+        let recorded = explain(HistoryReader::recorded_sql(&runs)).await;
+        assert!(!recorded.contains("observed_at"), "{recorded}");
+        assert!(
+            has(
+                &recorded,
+                &[
+                    "FilterExec: run_id@",
+                    &runs[0].to_string(),
+                    &runs[1].to_string()
+                ]
+            ),
+            "{recorded}"
+        );
+        assert_eq!(
+            count(&recorded, &["CASE WHEN seen@", "IS NOT NULL"]),
+            4,
+            "{recorded}"
+        );
+        let latest = explain(HistoryReader::latest_sql(
+            Scope::Runs(&runs),
+            Interval {
+                from: Some(at(0)),
+                before: Some(at(9)),
+            },
+        ))
+        .await;
+        assert!(!latest.contains("row_number"), "{latest}");
+        assert!(
+            has(
+                &latest,
+                &[
+                    "FilterExec",
+                    &runs[0].to_string(),
+                    "observed_at@",
+                    ">= 1800000000000000",
+                    "< 1800000009000000"
+                ]
+            ),
+            "{latest}"
+        );
+        let fixed = explain(HistoryReader::parameters_sql(Scope::Runs(&runs))).await;
+        assert!(
+            has(
+                &fixed,
+                &["FilterExec: run_id@", "projection=[run_id@", "value_json@"]
+            ),
+            "{fixed}"
+        );
+        assert!(!fixed.contains("wyrd_ingested_at"), "{fixed}");
+        let hardware = explain(HistoryReader::hardware_sql(runs[0])).await;
+        assert!(
+            has(&hardware, &["FilterExec: run_id@", "projection=[name@0]"]),
+            "{hardware}"
+        );
+        assert!(
+            has(
+                &hardware,
+                &["AggregateExec", "gby=[name@0 as name], aggr=[]"]
+            ),
+            "{hardware}"
+        );
+        let associated = explain(HistoryReader::associations_sql(runs[0])).await;
+        assert!(
+            has(
+                &associated,
+                &["FilterExec: run_id@", "projection=[card_uid@"]
+            ),
+            "{associated}"
+        );
+        assert!(!associated.contains("experiment_card_uid"), "{associated}");
+
+        // A history page filters its Run, series, bound and keyset at the
+        // source and stops at the page.
+        let page = explain(HistoryReader::metric_history_sql(
+            runs[0],
+            "auc",
+            Interval {
+                from: Some(at(0)),
+                before: None,
+            },
+            HistoryOrder {
+                keys: MetricHistoryOrder::default(),
+                direction: SortDirection::Asc,
+            },
+            Some(&[1, 2, 3, 4]),
+            3,
+        ))
+        .await;
+        assert!(
+            has(
+                &page,
+                &[
+                    "FilterExec: run_id@",
+                    "name@",
+                    "= auc",
+                    "observed_at@",
+                    "run_sequence@0 > 1 OR"
+                ]
+            ),
+            "{page}"
+        );
+        assert!(
+            has(
+                &page,
+                &[
+                    "TopK(fetch=3)",
+                    "run_sequence@0 ASC",
+                    "record_ordinal@1 ASC"
+                ]
+            ),
+            "{page}"
+        );
+
+        // An output count reads one table for the checked Run's exact
+        // Experiment through its closed sequence.
+        let check = OutputCheck {
+            run: runs[0],
+            table_uid: String::new(),
+            experiment_uid: EXPERIMENT.to_owned(),
+            closed_sequence: 4,
+            expected: 1,
+        };
+        let output = explain(output_sql("bifrost.datasets.predictions", &[check])).await;
+        assert!(
+            has(
+                &output,
+                &[
+                    "FilterExec: run_id@",
+                    "experiment_card_uid@",
+                    "= experiment-uid",
+                    "run_sequence@",
+                    "<= 4",
+                    "projection=[run_id@"
+                ]
+            ),
+            "{output}"
+        );
+        assert!(
+            has(&output, &["AggregateExec", "count(Int64(1))"]),
+            "{output}"
+        );
     }
 }

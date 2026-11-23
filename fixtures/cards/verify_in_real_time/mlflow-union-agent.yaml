@@ -1,0 +1,22 @@
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: mlflow-union-agent
+  version: 1.0.0
+spec:
+  prompt: ./judge-prompt.yaml
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_sources:
+    - kind: mcp
+      name: mlflow
+      version: 1.0.0
+      only: [search_runs]
+    - kind: mcp
+      name: mlflow
+      version: 1.0.0
+      only: [get_run]
+    - kind: mcp
+      name: mlflow
+      version: 1.0.0
+      only: [get_run, search_runs]
+  run_config: {max_iterations: 3}

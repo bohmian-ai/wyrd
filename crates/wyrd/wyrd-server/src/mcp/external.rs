@@ -373,6 +373,11 @@ impl ExternalMcp {
 
     /// Read the exact active `Mcp` Card `card` under `tenant`'s isolation.
     ///
+    /// A `card` carrying a UID is that Card only: when its name and version
+    /// now belong to another registration, declared after the first was
+    /// deleted, it is not found, so no connection or request is made for it.
+    /// A `card` without a UID is whatever holds the name and version.
+    ///
     /// # Errors
     /// Returns `WYRD_SPEC_400_VALIDATION` when `card` names another kind, and
     /// the registry's not-found or unavailable errors.
@@ -400,6 +405,11 @@ impl ExternalMcp {
         )
         .await?;
         conn.commit().await.map_err(registry_db_error)?;
+        if card.uid.as_ref().is_some_and(|uid| *uid != row.card_uid) {
+            return Err(WyrdError::registry_card_not_found(
+                "the bound Mcp Card was replaced by another registration",
+            ));
+        }
         match row.spec {
             Spec::Mcp(spec) if row.card_blob_uri.is_some() => Ok((row.card_uid, spec)),
             _ => Err(WyrdError::registry_card_not_found(

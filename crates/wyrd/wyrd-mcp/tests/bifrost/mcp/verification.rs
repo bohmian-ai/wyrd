@@ -2999,8 +2999,9 @@ mod pg_tests {
     /// A judge Agent authored with `tool_sources: [{kind: mcp, name: mlflow}]`
     /// is offered the registered server's own tool. With an exact grant on
     /// the Card UID and upstream tool, or with `tool:invoke` on everything,
-    /// the call reaches the server: the model receives its cells and its
-    /// image as image content, and the record names the tool by that UID
+    /// the call reaches the server: the model receives its cells, the text
+    /// it returns beside them and its image as image content, and the
+    /// record names the tool by that UID
     /// with the pinned Card version. Without a grant, or with a grant on
     /// another upstream tool, the call is refused, nothing reaches the
     /// server and nothing of it is returned. After a new version of the Card
@@ -3020,7 +3021,7 @@ mod pg_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires the Postgres-backed Bifrost journey lane"]
     async fn an_mcp_tool_source_calls_the_registered_server() -> Result<(), McpJourneyError> {
-        use crate::external::{REMOTE_IMAGE, REMOTE_TOOL, RemoteMcp, card_at};
+        use crate::external::{REMOTE_IMAGE, REMOTE_NOTE, REMOTE_TOOL, RemoteMcp, card_at};
         use wyrd_spec::card::agent::ExternalTool;
 
         let judge = searching_judge(1).await;
@@ -3100,8 +3101,9 @@ mod pg_tests {
             assert_eq!(remote.calls(), served + 1, "{role}: the server answered");
             assert!(
                 messages.contains("remote-mlflow-fixture")
+                    && messages.contains(REMOTE_NOTE)
                     && messages.contains(&format!("data:image/png;base64,{REMOTE_IMAGE}")),
-                "{role}: the model receives the cells and the image as image content: {messages}"
+                "{role}: the model receives the cells, the server's separate text and the image as image content: {messages}"
             );
             assert_eq!(
                 record["tool"],
@@ -3121,6 +3123,7 @@ mod pg_tests {
                 assert!(
                     messages.contains("WYRD_PERMISSION_403_DENIED_RBAC")
                         && !messages.contains("remote-mlflow-fixture")
+                        && !messages.contains(REMOTE_NOTE)
                         && !messages.contains(REMOTE_IMAGE),
                     "{name}: the refusal returns nothing of the server: {messages}"
                 );
@@ -3363,6 +3366,250 @@ mod pg_tests {
             last.matches("remote-mlflow-fixture").count(),
             1,
             "only the served call returned the server's content: {last}"
+        );
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// Sources naming the same exact `mlflow` version are one selection of
+    /// that registration: three entries narrowing it to disjoint and then
+    /// overlapping tools offer each selected tool once, from that version.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a selected tool is missing or offered twice, or a call
+    /// is recorded against another Card.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_unions_one_exact_registration() -> Result<(), McpJourneyError> {
+        use crate::external::{RemoteMcp, card_at};
+
+        let judge = searching_judge(1).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-union-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        remote.grow();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let first = Box::pin(cards.declare_from_path(&card_at(dir.path(), &url)?))
+            .await?
+            .root;
+        let first_uid = first.uid.ok_or("a registered Card has a UID")?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-union-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role("mcp_union_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let reader = connect(&server, &admin).await?;
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-union",
+            &["editor", "mcp_judge_invoker", "mcp_union_tools"],
+        )
+        .await?;
+        for turn in &turns {
+            assert_eq!(
+                offered(turn),
+                ["mlflow_search_runs", "mlflow_get_run"],
+                "each selected tool once"
+            );
+        }
+        assert_eq!(remote.calls(), 1, "the call reached the one registration");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0]["tool"]["mcp_card_uid"],
+            first_uid.to_string(),
+            "{records:?}"
+        );
+        assert!(records[0].get("error").is_none(), "{records:?}");
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// A bound `mcp` source is the exact Card it bound, not whatever later
+    /// holds its name and version. A judge holding an exact grant on the
+    /// first registration calls it twice; between the calls that Card is
+    /// deleted and the same name and version is declared again at another
+    /// endpoint. The second call is refused: nothing is sent to the
+    /// replacement, nothing of it is returned, and the refusal is recorded
+    /// against the first Card. A later invocation binds the replacement,
+    /// which the grant on the first Card does not cover; a caller allowed
+    /// every tool reaches it.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the replacement serves a call bound to the first Card, a
+    /// record names the wrong Card, or the first Card's grant reaches the
+    /// replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_refuses_a_replaced_registration() -> Result<(), McpJourneyError> {
+        use crate::external::{REMOTE_TOOL, RemoteMcp, card_at};
+        use wyrd_client::cards::CardSelector;
+        use wyrd_spec::card::agent::ExternalTool;
+
+        let judge = searching_judge(2).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-replaced-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let (remote, replacement) = (RemoteMcp::default(), RemoteMcp::default());
+        let (dir, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let first = Box::pin(cards.declare_from_path(&card_at(dir.path(), &remote.serve().await?)?))
+            .await?
+            .root;
+        let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
+        let replaced = card_at(other.path(), &replacement.serve().await?)?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-pinned-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role(
+                "mcp_replaced_exact",
+                &[Permission::tool_invoke(ExternalTool {
+                    mcp_card_uid: first_uid.clone(),
+                    tool: REMOTE_TOOL.to_owned(),
+                })],
+            )
+            .await?;
+        server
+            .seed_role("mcp_replaced_any", &[Permission::tool_invoke_any()])
+            .await?;
+        let exact = ["editor", "mcp_judge_invoker", "mcp_replaced_exact"];
+        let reader = connect(&server, &admin).await?;
+        let bound_to = |records: &[JsonValue]| -> Vec<String> {
+            records
+                .iter()
+                .map(|record| record["tool"]["mcp_card_uid"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+
+        // Between the two calls of one invocation the bound Card is deleted
+        // and its name and version declared again at another endpoint.
+        let (registry, deleted) = (cards.clone(), first.clone());
+        let (declared, announced) = tokio::sync::oneshot::channel();
+        remote
+            .after_next_call(async move {
+                let second = match registry.delete(CardSelector::Exact(deleted)).await {
+                    Ok(()) => Box::pin(registry.declare_from_path(&replaced))
+                        .await
+                        .map(|receipt| receipt.root),
+                    Err(error) => Err(error),
+                };
+                let _ = declared.send(second);
+            })
+            .await;
+        let (turns, records) =
+            judge_as(&server, &judge, &reader, &request, "mcp-replaced-bound", &exact).await?;
+        let second_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        assert_ne!(second_uid, first_uid, "the replacement is another Card");
+        assert_eq!(
+            (remote.calls(), replacement.calls()),
+            (1, 0),
+            "the replacement receives no call bound to the first Card"
+        );
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records[0].get("error").is_none(), "{records:?}");
+        assert!(
+            records[1]["error"].is_string() && records[1]["returned_bytes"] == 0,
+            "the call after the replacement is refused: {records:?}"
+        );
+        assert_eq!(
+            bound_to(&records),
+            [first_uid.to_string(), first_uid.to_string()],
+            "the refusal is recorded against the first Card"
+        );
+        let last = turns.last().ok_or("the judge was asked")?["messages"].to_string();
+        assert_eq!(
+            last.matches("remote-mlflow-fixture").count(),
+            1,
+            "only the first Card's served call returned content: {last}"
+        );
+
+        // A later invocation binds the replacement; the grant on the first
+        // Card does not cover it.
+        let (turns, records) =
+            judge_as(&server, &judge, &reader, &request, "mcp-replaced-next", &exact).await?;
+        assert_eq!(replacement.calls(), 0, "the first Card's grant reaches nothing");
+        assert_eq!(
+            bound_to(&records),
+            [second_uid.to_string(), second_uid.to_string()],
+            "{records:?}"
+        );
+        assert!(
+            records.iter().all(|record| record["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("WYRD_PERMISSION_403_DENIED_RBAC"))),
+            "{records:?}"
+        );
+        let last = turns.last().ok_or("the judge was asked")?["messages"].to_string();
+        assert!(!last.contains("remote-mlflow-fixture"), "{last}");
+
+        // A caller allowed every tool reaches the replacement.
+        let (_, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-any",
+            &["editor", "mcp_judge_invoker", "mcp_replaced_any"],
+        )
+        .await?;
+        assert_eq!((remote.calls(), replacement.calls()), (1, 2));
+        assert_eq!(
+            bound_to(&records),
+            [second_uid.to_string(), second_uid.to_string()],
+            "{records:?}"
         );
         server.shutdown().await?;
         Ok(())

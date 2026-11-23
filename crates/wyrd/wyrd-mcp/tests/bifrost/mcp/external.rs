@@ -31,6 +31,9 @@ pub(crate) const REMOTE_TOOL: &str = "search_runs";
 /// The base64 PNG every [`REMOTE_TOOL`] result carries beside its cells.
 pub(crate) const REMOTE_IMAGE: &str = "iVBORw0KGgo=";
 
+/// Text every [`REMOTE_TOOL`] result carries that its cells do not repeat.
+pub(crate) const REMOTE_NOTE: &str = "runs are provisional until the nightly backfill";
+
 /// A tool the remote server offers only once its catalog has grown.
 pub(crate) const ADDED_TOOL: &str = "get_run";
 
@@ -158,7 +161,8 @@ impl RemoteMcp {
         ListToolsResult::with_all_items(tools)
     }
 
-    /// Answer [`REMOTE_TOOL`] with the experiment it was asked about.
+    /// Answer [`REMOTE_TOOL`] with the experiment it was asked about as
+    /// structured cells, [`REMOTE_NOTE`] as separate text, and an image.
     ///
     /// # Errors
     ///
@@ -178,6 +182,9 @@ impl RemoteMcp {
             "served_by": "remote-mlflow-fixture",
             "served": served,
         }));
+        result
+            .content
+            .push(rmcp::model::ContentBlock::text(REMOTE_NOTE));
         result
             .content
             .push(rmcp::model::ContentBlock::image(REMOTE_IMAGE, "image/png"));

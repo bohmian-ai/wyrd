@@ -397,3 +397,32 @@ def test_a_trial_samples_its_hardware(wyrd_server: WyrdTestServer, bifrost: Bifr
         plain.log_metric(Metric("loss", 0.5, step=1))
     unsampled = read_until(plain.run_id, complete)["hardware"]
     assert unsampled == {"enabled": False}
+
+
+def test_the_guide_program_records_a_run(wyrd_server: WyrdTestServer, tmp_path: Path) -> None:
+    """The Track an experiment guide's program prints its finished Run, which reads back."""
+    program = Path(__file__).resolve().parents[4] / "examples/track-an-experiment/train.py"
+    ran = subprocess.run(
+        [sys.executable, str(program)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    status, run_id = ran.stdout.strip().split(": Run ")
+    assert status == "finished"
+
+    record = read_until(run_id, complete)
+    assert record["experiment_ref"]["name"] == "churn-training"
+    assert record["parameters"] == {
+        "learning_rate": {"type": "float", "value": 0.05},
+        "max_depth": {"type": "int", "value": 3},
+    }
+    history = get_metric_history(run_id, "loss")
+    assert [(point["step"], point["value"]) for point in history["items"]] == [
+        (1, 0.52),
+        (2, 0.41),
+        (3, 0.33),
+    ]
+    assert [item["path"] for item in list_artifacts(run_id)["items"]] == ["notes/summary.txt"]

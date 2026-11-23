@@ -343,3 +343,25 @@ test("a trial samples its hardware", async () => {
   });
   expect((await readUntil(plain, complete)).hardware).toEqual({ enabled: false });
 });
+
+test("the guide program records a Run", async () => {
+  const program = join(import.meta.dirname, "../../../../../examples/track-an-experiment/train.ts");
+  const { stdout } = await promisify(execFile)(process.execPath, [program], { env: process.env, timeout: 60_000 });
+  const [status, runId = ""] = stdout.trim().split(": Run ");
+  expect(status).toBe("finished");
+
+  const record = await readUntil(runId, complete);
+  expect(record.experiment_ref.name).toBe("churn-training");
+  expect(record.parameters).toEqual({
+    learning_rate: { type: "float", value: 0.05 },
+    max_depth: { type: "int", value: 3 },
+  });
+  const experiments = WyrdClient.connect().experiments;
+  const history = await experiments.getMetricHistory(runId, "loss");
+  expect(history.items.map((point) => [point.step, point.value])).toEqual([
+    [1, 0.52],
+    [2, 0.41],
+    [3, 0.33],
+  ]);
+  expect((await experiments.listArtifacts(runId)).items.map((item) => item.path)).toEqual(["notes/summary.txt"]);
+});

@@ -2629,6 +2629,143 @@ Conclude that a step was skipped only when the capture path records every execut
 
 [Verify an agent's workflow](/wyrd/build-and-verify/verify/verify-an-agent-workflow/) requires a positive record of each step from a trace. [Act on verdicts in production](/wyrd/build-and-verify/verify/act-on-verdicts-in-production/) covers what your application does with each outcome.
 
+# Track an experiment
+
+Page: /wyrd/build-and-verify/observe/track-an-experiment/
+
+> Record a training Run's parameters, metrics, and outputs from Python, Rust, or TypeScript, then read the Run back.
+
+Record each training attempt as a Run of an Experiment: the settings it used, the metrics it produced at each step, and the files it wrote. You can then read any Run back and compare it with the others.
+
+You need a running server from [Set up Wyrd](/wyrd/get-started/setup/).
+
+## 1. Record a Run
+
+Save the program and run it:
+
+**Python**
+
+```python title="train.py"
+"""Record one training Run of the churn-training Experiment."""
+
+from wyrd.experiment import Metric, start_run
+
+# Starting a Run declares the churn-training Experiment the first time.
+with start_run("churn-training", run_name="baseline") as run:
+    run.log_parameters({"learning_rate": 0.05, "max_depth": 3})
+    for epoch, loss in enumerate([0.52, 0.41, 0.33], start=1):
+        # Queued locally and delivered in the background.
+        run.log_metric(Metric("loss", loss, step=epoch))
+    run.log_text("loss fell from 0.52 to 0.33", path="notes/summary.txt")
+# Leaving the block delivers what is queued and ends the Run.
+
+print(f"{run.status}: Run {run.run_id}")
+
+```
+
+```bash
+uv run train.py
+```
+
+**Rust**
+
+```rust title="src/main.rs"
+//! Record one training Run of the churn-training Experiment.
+
+use wyrd_ai::experiments::{Metric, Parameter, RunStatus, StartRun};
+use wyrd_ai::{Experiments, WyrdError};
+
+/// Records two parameters, three loss samples and a note, then ends the Run.
+///
+/// # Errors
+///
+/// Returns the [`WyrdError`] of an invalid value or a refused request.
+#[tokio::main]
+async fn main() -> Result<(), WyrdError> {
+    let experiments = Experiments::connect().await?;
+    // Starting a Run declares the churn-training Experiment the first time.
+    let start = StartRun::builder("churn-training")
+        .run_name("baseline")
+        .build()?;
+    let run = experiments.start_run(start).await?;
+    run.log_parameters(&[
+        Parameter::new("learning_rate", 0.05)?,
+        Parameter::new("max_depth", 3)?,
+    ])?;
+    for (epoch, loss) in (1..).zip([0.52, 0.41, 0.33]) {
+        // Queued locally and delivered in the background.
+        run.log_metrics(&[Metric::new("loss", loss)?.with_step(epoch)?])?;
+    }
+    run.log_text("loss fell from 0.52 to 0.33", "notes/summary.txt")
+        .await?;
+    // Delivers what is queued and ends the Run.
+    let summary = run.end(RunStatus::Finished).await?;
+
+    println!("{}: Run {}", summary.status.as_str(), summary.run_id);
+    Ok(())
+}
+
+```
+
+```bash
+cargo run
+```
+
+**TypeScript**
+
+```typescript title="train.ts"
+// Record one training Run of the churn-training Experiment.
+import { Metric, WyrdClient } from "wyrd-ai";
+
+const experiments = WyrdClient.connect().experiments;
+// Starting a Run declares the churn-training Experiment the first time.
+const run = await experiments.withRun({ experiment: "churn-training", runName: "baseline" }, async (run) => {
+  run.logParameters({ learning_rate: 0.05, max_depth: 3 });
+  for (const [epoch, loss] of [0.52, 0.41, 0.33].entries()) {
+    // Queued locally and delivered in the background.
+    run.logMetric(new Metric("loss", loss, { step: epoch + 1 }));
+  }
+  await run.logText("loss fell from 0.52 to 0.33", { path: "notes/summary.txt" });
+  return run;
+});
+// withRun delivered what was queued and ended the Run.
+
+console.log(`${run.status}: Run ${run.runId}`);
+
+```
+
+```bash
+node train.ts
+```
+
+The program prints the Run it finished:
+
+```text
+finished: Run <run-id>
+```
+
+If your training code raises an error inside the block (or the `withRun` callback), the Run ends `failed`, and your error still reaches your code.
+
+## 2. Read the Run back
+
+```bash
+wyrd experiment get <run-id>
+```
+
+The answer lists the Run's `parameters`, the latest `loss` under `metrics`, and `"recording": "complete"` once every recorded value has arrived. To see each loss sample in step order, run `wyrd experiment metrics <run-id> loss`.
+
+## If it fails
+
+| You see | Fix |
+| --- | --- |
+| `WYRD_CLIENT_401_NO_CREDENTIALS` | Run the program in the terminal where you set up Wyrd, or run `wyrd auth login` |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter name already has a different value in this Run; use a new name or start a new Run |
+| `"recording": "pending"` | Some values are still arriving; read the Run again |
+
+## Next
+
+Every command and its options are in [Experiment commands](/wyrd/reference/experiment-commands/).
+
 # Write a Verifier
 
 Page: /wyrd/build-and-verify/verify/author-a-verifier/

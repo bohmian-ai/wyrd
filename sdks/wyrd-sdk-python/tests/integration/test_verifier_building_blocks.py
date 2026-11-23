@@ -58,7 +58,7 @@ from wyrd.testing import WyrdTestServer, cli
 
 from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
 from ..upstream import Receiver
-from .conftest import LINE_ONE, LINE_TWO, MLFLOW_RUNS, OVER
+from .conftest import LINE_ONE, LINE_TWO, MLFLOW_RUN, OVER
 from .support import (
     FIXTURES,
     client_of,
@@ -710,14 +710,14 @@ def test_agent_calls_a_registered_mcp_server_by_its_exact_identity(
     }, record
     assert "error" not in record, record
     assert record["returned_bytes"] > 0, record
-    assert MLFLOW_RUNS["cells"][0][0] in json.dumps(messages), messages
+    assert MLFLOW_RUN in json.dumps(messages), messages
 
     refused, messages, reached = judged("mlflow_other", "delete_run")
     assert reached == 0, "a refused call never reaches the server"
     assert refused["tool"] == {"mcp_card_uid": uid, "tool": "search_runs"}, refused
     assert DENIED in refused.get("error", ""), refused
     assert refused["returned_bytes"] == 0, refused
-    assert MLFLOW_RUNS["cells"][0][0] not in json.dumps(messages), messages
+    assert MLFLOW_RUN not in json.dumps(messages), messages
 
 
 @pytest.mark.usefixtures("policy_desk_bundle")

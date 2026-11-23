@@ -709,7 +709,8 @@ ORCHESTRATION = (
 """The prompt markers ``orchestration_turn`` scripts."""
 
 
-MLFLOW_RUNS = {"cells": [["remote-mlflow-fixture", 0.91]]}
+MLFLOW_RUN = "remote-mlflow-fixture"
+MLFLOW_RUNS = {"cells": [[MLFLOW_RUN, 0.91]]}
 """What the session's ``mlflow`` MCP server returns from ``search_runs``."""
 
 

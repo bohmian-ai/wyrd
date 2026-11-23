@@ -486,6 +486,7 @@ fn output_checks(runs: &mut [RecordedRun]) -> BTreeMap<String, Vec<OutputCheck>>
                 (Some(table), Some(expected)) => {
                     checks.entry(table.fqn()).or_default().push(OutputCheck {
                         run: run.run_id,
+                        table_uid: output.table_uid.clone(),
                         experiment_uid: run.experiment_uid.clone(),
                         closed_sequence: completion.closed_sequence,
                         expected,
@@ -521,14 +522,16 @@ fn output_sql(table: &str, checks: &[OutputCheck]) -> (String, Binds) {
 }
 
 /// Leave complete only the Runs whose rows `answer` counts are exactly
-/// what `checks` expect; `None`, an unreadable table, leaves every
-/// checked Run pending.
+/// what `checks` expect from the table `registered` under the checked
+/// name; `None`, an unreadable table, leaves every checked Run pending, and
+/// so does a binding that names another identity than `registered`.
 ///
 /// # Errors
 /// Returns an internal error when a count row is malformed.
 fn settle_outputs(
     runs: &mut [RecordedRun],
     checks: &[OutputCheck],
+    registered: Option<Uuid>,
     answer: Option<&[RecordBatch]>,
 ) -> Result<(), WyrdError> {
     let mut seen = HashMap::new();
@@ -542,7 +545,8 @@ fn settle_outputs(
     }
     for check in checks {
         let counted = answer.and(Some(seen.get(&check.run).copied().unwrap_or(0)));
-        if counted != Some(check.expected)
+        let bound = Uuid::parse_str(&check.table_uid).ok();
+        if (counted != Some(check.expected) || bound.is_none() || bound != registered)
             && let Some(run) = runs.iter_mut().find(|run| run.run_id == check.run)
         {
             run.complete = false;
@@ -895,6 +899,8 @@ pub(super) struct Selection<'a> {
 struct OutputCheck {
     /// The Run.
     run: Uuid,
+    /// The table identity the Run bound.
+    table_uid: String,
     /// The Run's exact Experiment version.
     experiment_uid: String,
     /// The sequence the Run closed at; rows stamped later never count.
@@ -1049,8 +1055,17 @@ impl HistoryReader {
             // One query context runs one query at a time, so the reads are
             // sequential.
             for (table, checks) in &checks {
+                let registered = match TableRef::parse_fqn(table) {
+                    Some(table) => SystemReadAuthority::table_uid(&self.state, self.tenant, &table)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(%error, "table outputs cannot be read");
+                            WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+                        })?,
+                    None => None,
+                };
                 let answer = self.read(&caller, output_sql(table, checks)).await?;
-                settle_outputs(&mut recorded, checks, answer.as_deref())?;
+                settle_outputs(&mut recorded, checks, registered, answer.as_deref())?;
             }
         }
         for run in &mut recorded {
@@ -1931,6 +1946,11 @@ mod tests {
     /// The Experiment every fixture Run belongs to.
     const EXPERIMENT: &str = "experiment-uid";
 
+    /// The identity the fixture catalog registered output table `name` under.
+    fn registered(name: &str) -> Uuid {
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
+    }
+
     /// The five tracking tables as Bifrost holds them: every row is staged by
     /// the production writer and gains the ingest time the catalog adds, and
     /// every read runs a production query through the production decoder.
@@ -2189,7 +2209,9 @@ mod tests {
                 } else {
                     None
                 };
-                settle_outputs(&mut recorded, checks, answer.as_deref()).expect("counts decode");
+                let registered = table.rsplit('.').next().map(registered);
+                settle_outputs(&mut recorded, checks, registered, answer.as_deref())
+                    .expect("counts decode");
             }
             recorded
         }
@@ -2776,7 +2798,7 @@ mod tests {
         let (run, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let output = |name: &str, rows: i64| RunTableOutput {
             name: name.to_owned(),
-            table_uid: format!("{name}-uid"),
+            table_uid: registered(name).simple().to_string(),
             table_name: format!("bifrost.datasets.{name}"),
             expected_rows: Some(rows),
         };
@@ -2825,5 +2847,53 @@ mod tests {
             Some(ended),
             "the terminal snapshot keeps its output references and totals"
         );
+    }
+
+    /// A Run whose output binding names another identity than the table
+    /// registered under that name is never complete, however many rows the
+    /// named table holds for it; with the registered identity it is.
+    ///
+    /// # Panics
+    /// Panics when the mismatched binding reads complete or the matching one
+    /// pending.
+    #[tokio::test]
+    async fn an_output_bound_to_another_identity_is_never_complete() {
+        let (matching, mismatched) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ended = |table_uid: String| {
+            let mut ended = revision(
+                0,
+                Some(Completion {
+                    closed_sequence: 4,
+                    parameters: 0,
+                    metric_rows: 0,
+                    hardware_rows: 0,
+                    association_rows: 0,
+                }),
+            );
+            ended.table_outputs = vec![RunTableOutput {
+                name: "predictions".to_owned(),
+                table_uid,
+                table_name: "bifrost.datasets.predictions".to_owned(),
+                expected_rows: Some(1),
+            }];
+            ended
+        };
+        let mut warehouse = Warehouse::new();
+        warehouse.revise(
+            matching,
+            4,
+            &ended(registered("predictions").simple().to_string()),
+        );
+        warehouse.revise(mismatched, 4, &ended(Uuid::now_v7().simple().to_string()));
+        warehouse.deliver("predictions", matching, 1, 1);
+        warehouse.deliver("predictions", mismatched, 1, 1);
+
+        let complete: Vec<(Uuid, bool)> = warehouse
+            .settled(&[matching, mismatched])
+            .await
+            .into_iter()
+            .map(|run| (run.run_id, run.complete))
+            .collect();
+        assert_eq!(complete, [(matching, true), (mismatched, false)]);
     }
 }

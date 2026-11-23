@@ -1133,7 +1133,8 @@ impl Writer {
     }
 
     /// Send the deferred batch again, under its retry identity, so a request
-    /// sent after it cannot make it a new operation.
+    /// sent after it cannot make it a new operation. Cancel-safe: the batch
+    /// leaves the slot only once the server settled it.
     ///
     /// # Errors
     /// Returns the retryable error that defers it again, which leaves it
@@ -1144,23 +1145,24 @@ impl Writer {
         path: &str,
         sending: &mut Option<RecordRunRequest>,
     ) -> Result<(), WyrdError> {
-        let Some(batch) = sending.take() else {
+        // The batch stays in the slot until it settles, so a caller that
+        // abandons this future leaves it deferred for the next send.
+        let Some(batch) = sending.as_ref() else {
             return Ok(());
         };
         let sent: Result<RecordRunResponse, WyrdError> = client
             .http
-            .request_json(Method::POST, path, Some(&batch))
+            .request_json(Method::POST, path, Some(batch))
             .await;
         match sent {
             Ok(_) => {
+                *sending = None;
                 self.lock().in_flight = 0;
                 Ok(())
             }
-            Err(error) if retryable(&error) => {
-                *sending = Some(batch);
-                Err(error)
-            }
+            Err(error) if retryable(&error) => Err(error),
             Err(error) => {
+                *sending = None;
                 self.lock().failed = Some(error.clone());
                 Err(error)
             }
@@ -1186,15 +1188,19 @@ impl Writer {
             let closing = self.lock().closing;
             loop {
                 let mut sending = self.sending.lock().await;
-                let Some(batch) = sending.take().or_else(|| self.lock().take_batch()) else {
+                if sending.is_none() {
+                    *sending = self.lock().take_batch();
+                }
+                let Some(batch) = sending.as_ref() else {
                     break;
                 };
                 let sent: Result<RecordRunResponse, WyrdError> = client
                     .http
-                    .request_json(Method::POST, &path, Some(&batch))
+                    .request_json(Method::POST, &path, Some(batch))
                     .await;
                 match sent {
                     Ok(_) => {
+                        *sending = None;
                         self.lock().in_flight = 0;
                         attempts = 0;
                     }
@@ -1203,7 +1209,6 @@ impl Writer {
                     {
                         tracing::debug!(code = error.code(), "experiment batch deferred");
                         attempts += 1;
-                        *sending = Some(batch);
                         drop(sending);
                         if !closing {
                             break;

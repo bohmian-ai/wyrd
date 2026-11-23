@@ -989,3 +989,120 @@ async fn a_lost_metric_answer_is_retried_once_around_a_table_output()
     server.shutdown().await?;
     Ok(())
 }
+
+/// A plain HTTP caller can bind a Run output only to the table the tenant
+/// catalog registered under that name: a binding naming another table's
+/// identity, an unregistered identity or an unregistered table is refused
+/// before anything is recorded, even claiming no rows, while a correct
+/// zero-row binding still closes Complete.
+///
+/// # Errors
+/// Returns the server, bootstrap, or request failure.
+///
+/// # Panics
+/// Panics when a mismatched binding is accepted or recorded, or the valid
+/// empty output does not close Complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_output_binding_must_name_the_registered_table() -> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let client = sdk_client(&server, "output-owner").await?;
+    let experiments = Experiments::connect_with(&client).await?;
+    let owner = experiments
+        .start_run(
+            StartRun::builder("http-outputs")
+                .run_name("owner")
+                .build()?,
+        )
+        .await?;
+    let predictions_table = owner
+        .log_table("predictions", &predictions(1)?, None)
+        .await?;
+    let calibration_table = owner
+        .log_table("calibration", &predictions(1)?, None)
+        .await?;
+    owner.end(RunStatus::Finished).await?;
+    let editor = server
+        .bootstrap_user("http-output-editor", &["editor"])
+        .await?;
+    let editor = editor.jwt().ok_or("a user carries a token")?;
+
+    let start = json!({"idempotency_key": Uuid::now_v7(), "experiment": "http-outputs"});
+    let (status, started) = call(&server, Some(editor), "", Some(&start)).await?;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let run_id = started["run_id"].as_str().ok_or("a Run id")?.to_owned();
+    let records = format!("/{run_id}/records");
+    let binding = |table_uid: &str, table_name: &str| {
+        json!({
+            "idempotency_key": Uuid::now_v7(),
+            "table_outputs": [{
+                "name": "predictions",
+                "table_uid": table_uid,
+                "table_name": table_name,
+                "rows": 0,
+            }],
+        })
+    };
+    let unregistered = Uuid::now_v7().to_string();
+    for (table_uid, table_name) in [
+        (
+            calibration_table.table_uid.as_str(),
+            predictions_table.table_name.as_str(),
+        ),
+        (unregistered.as_str(), predictions_table.table_name.as_str()),
+        (
+            predictions_table.table_uid.as_str(),
+            "bifrost.datasets.never_registered",
+        ),
+    ] {
+        let (status, problem) = call(
+            &server,
+            Some(editor),
+            &records,
+            Some(&binding(table_uid, table_name)),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{table_uid} {table_name}: {problem}"
+        );
+        assert_eq!(problem["code"], "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        assert_eq!(problem["details"]["field"], "table_outputs.table_uid");
+    }
+
+    // The correct empty binding is accepted and closes Complete with zero rows.
+    let (status, accepted) = call(
+        &server,
+        Some(editor),
+        &records,
+        Some(&binding(
+            &predictions_table.table_uid,
+            &predictions_table.table_name,
+        )),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let end = json!({"idempotency_key": Uuid::now_v7(), "status": "finished"});
+    let (status, ended) =
+        call(&server, Some(editor), &format!("/{run_id}/end"), Some(&end)).await?;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    let record = read_until(&experiments, &RunId::from_string(run_id), |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await?;
+    assert_eq!(
+        record
+            .table_outputs
+            .iter()
+            .map(|output| (
+                output.name.as_str(),
+                output.table_uid.as_str(),
+                output.expected_rows
+            ))
+            .collect::<Vec<_>>(),
+        [("predictions", predictions_table.table_uid.as_str(), Some(0))]
+    );
+    server.shutdown().await?;
+    Ok(())
+}

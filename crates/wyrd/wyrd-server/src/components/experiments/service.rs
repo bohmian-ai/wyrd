@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use vala_bifrost_redux::catalog::TableRef;
+use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_runtime::Permission;
 use wyrd_semver::VersionRange;
 use wyrd_spec::envelope::CardKind;
@@ -34,7 +36,7 @@ use wyrd_spec::experiment::{
     ExperimentSource, HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest,
     RecordRunRequest, RecordRunResponse, Recording, RunArtifact, RunArtifactsQuery,
     RunCardAssociation, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, RunTableOutput,
-    SortDirection, StartRunRequest,
+    SortDirection, StartRunRequest, TableOutputRows,
 };
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::Labels;
@@ -60,6 +62,7 @@ use crate::components::auth::Caller;
 use crate::components::cards::service as cards;
 use crate::scribe_outbox::{ScribeTable, ScribeWrite};
 use crate::state::{AppState, registry_db_error};
+use crate::verification::authority::SystemReadAuthority;
 
 /// A parameter a Run fixed, as its writer validates later values against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -847,6 +850,13 @@ impl<'a> Tracking<'a> {
             return Err(closed(&run));
         }
         let associations = self.associations(&mut conn, &request.associations).await?;
+        if !replay {
+            for output in &request.table_outputs {
+                if !run.state.table_outputs.contains_key(&output.name) {
+                    self.registered_output(output).await?;
+                }
+            }
+        }
         let run = if replay {
             run
         } else {
@@ -931,6 +941,42 @@ impl<'a> Tracking<'a> {
             run_id: run.run_id(),
             sequence,
         })
+    }
+
+    /// Check that `output` names a table the tenant registered under that
+    /// identity, before a Run binds it.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a name outside
+    /// `bifrost.datasets`, an unregistered table, or another table's
+    /// identity, and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the
+    /// catalog cannot be read, so the caller retries.
+    async fn registered_output(&self, output: &TableOutputRows) -> Result<(), WyrdError> {
+        let refused = || {
+            WyrdError::experiment_invalid_input(
+                "table_outputs.table_uid",
+                format!(
+                    "output {} names no table the tenant registered as {} with that identity",
+                    output.name, output.table_name
+                ),
+            )
+        };
+        let table = TableRef::parse_fqn(&output.table_name)
+            .filter(|table| table.namespace == BifrostNamespace::Datasets)
+            .ok_or_else(refused)?;
+        let registered =
+            SystemReadAuthority::table_uid(self.state, self.caller.data_tenant_id, &table)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "an output binding cannot be checked");
+                    WyrdError::from(BifrostError::WriterUnavailable {
+                        table: output.table_name.clone(),
+                    })
+                })?;
+        match registered {
+            Some(uid) if Uuid::parse_str(&output.table_uid).ok() == Some(uid) => Ok(()),
+            _ => Err(refused()),
+        }
     }
 
     /// The exact Cards `associations` link, each read-authorized.

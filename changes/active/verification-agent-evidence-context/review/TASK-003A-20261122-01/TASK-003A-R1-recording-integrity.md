@@ -96,6 +96,10 @@ Do not add endpoints, registries, projection workers, durable replay ledgers, SD
 
 
 6. **Verify every distinct task query shape** (maintainer-approved verification expansion; REQ-007/009; original scenarios 2–5/8–9). Complete the query-family coverage and evidence below before remediation acceptance. Group equivalent builders/operators and identify their callers; cover meaningful variants without enumerating every filter combination. Existing result tests may be reused when their assertions, dependency boundary and execution remain valid, but they do not substitute for plan or real-provider evidence.
+   - Status (2026-11-22): FAIL, open.
+     - Layer 1: only the latest-metric family has new plan evidence (scenario 1, U1).
+     - Layer 2: no real-Oracle scanned-work test exists yet for any tracking family. The reusable owners are `WyrdTestCluster::telemetry().checkpoint()/delta_since` and `ScanEvidence` in `crates/wyrd/wyrd-testing/tests/bifrost/oracle/distributed.rs`.
+     - Layer 3 needs a task correction. The rule "Reuse existing benchmark/measurement owners … Follow `benchmarks/README.md`" conflicts with the non-goal "Do not add … benchmark targets". No existing `capacity` experiment loads experiment-tracking data or issues HistoryReader queries: `ui-sql` replays a frozen OTLP UI catalog whose SHA-256 is a declared control. So a candidate-versus-`036d5cef7` comparison of tracking queries needs either a new experiment or a test-tier measurement outside the benchmark owner. Choosing between them is a planning decision for `$wyrd-plan`.
 
 ## Required query optimization verification
 

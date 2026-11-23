@@ -601,7 +601,10 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
         .expect("run ok");
     assert_eq!(
         media_of(run.conversation.turns()),
-        [("c1".to_owned(), image.clone()), ("c2".to_owned(), Vec::new())]
+        [
+            ("c1".to_owned(), image.clone()),
+            ("c2".to_owned(), Vec::new())
+        ]
     );
     assert!(
         journal.events().iter().any(|event| matches!(
@@ -627,7 +630,9 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
     let calls = messages
         .iter()
         .position(|message| message["tool_calls"].is_array())
-        .unwrap_or_else(|| panic!("the continued request keeps the assistant's calls: {messages:?}"));
+        .unwrap_or_else(|| {
+            panic!("the continued request keeps the assistant's calls: {messages:?}")
+        });
     assert_eq!(messages[calls]["role"], "assistant");
     assert_eq!(
         (
@@ -637,20 +642,34 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
         (&json!("c1"), &json!("c2"))
     );
     let chart = &messages[calls + 1];
-    assert_eq!((&chart["role"], &chart["tool_call_id"]), (&json!("tool"), &json!("c1")));
+    assert_eq!(
+        (&chart["role"], &chart["tool_call_id"]),
+        (&json!("tool"), &json!("c1"))
+    );
     assert!(chart["content"].to_string().contains("cells"), "{chart}");
     let failed = &messages[calls + 2];
-    assert_eq!((&failed["role"], &failed["tool_call_id"]), (&json!("tool"), &json!("c2")));
-    assert!(failed["content"].to_string().contains("test failure"), "{failed}");
+    assert_eq!(
+        (&failed["role"], &failed["tool_call_id"]),
+        (&json!("tool"), &json!("c2"))
+    );
+    assert!(
+        failed["content"].to_string().contains("test failure"),
+        "{failed}"
+    );
     let media = &messages[calls + 3];
     assert_eq!(media["role"], "user");
     assert!(
         media["content"].to_string().contains("c1")
-            && media["content"].to_string().contains("data:image/png;base64,iVBORw0KGgo="),
+            && media["content"]
+                .to_string()
+                .contains("data:image/png;base64,iVBORw0KGgo="),
         "the image follows the results as image content naming its call: {media}"
     );
     assert_eq!(
-        messages.iter().filter(|message| message["role"] == "tool").count(),
+        messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count(),
         2,
         "no result is replayed without its call: {messages:?}"
     );
@@ -873,7 +892,10 @@ impl RecordingProvider {
 #[async_trait]
 impl Provider for RecordingProvider {
     async fn send(&self, request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
-        self.requests.lock().expect("requests").push(request.clone());
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
         self.responses()
             .pop_front()
             .ok_or_else(|| ProviderError::bad_request("recording", "response queue is empty"))

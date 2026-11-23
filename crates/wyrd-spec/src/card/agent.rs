@@ -979,8 +979,11 @@ mod agent_spec_tests {
         };
         let exact = |only: Value| json!({"kind": "mcp", "name": "mlflow", "version": "1.0.0", "only": only});
 
-        let disjoint = selections(json!([exact(json!(["search_runs"])), exact(json!(["get_run"]))]))
-            .expect("disjoint narrowing of one exact source is a union");
+        let disjoint = selections(json!([
+            exact(json!(["search_runs"])),
+            exact(json!(["get_run"]))
+        ]))
+        .expect("disjoint narrowing of one exact source is a union");
         assert_eq!(disjoint.len(), 1, "one registration, one selection");
         assert_eq!(disjoint[0].required(), ["search_runs", "get_run"]);
         assert!(!disjoint[0].selects("delete_run"));

@@ -1091,9 +1091,13 @@ fn remote_output(result: rmcp::model::CallToolResult) -> Result<ToolOutput, Tool
     for block in result.content {
         match block {
             rmcp::model::ContentBlock::Text(part) => {
-                let copy = result.structured_content.as_ref().is_some_and(|structured| {
-                    serde_json::from_str::<Value>(&part.text).is_ok_and(|value| value == *structured)
-                });
+                let copy = result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|structured| {
+                        serde_json::from_str::<Value>(&part.text)
+                            .is_ok_and(|value| value == *structured)
+                    });
                 if !copy || result.is_error == Some(true) {
                     text.push_str(&part.text);
                 }
@@ -1174,8 +1178,12 @@ mod tests {
 
         let cells = json!({"cells": [[1, 2]]});
         let mut mixed = CallToolResult::structured(cells.clone());
-        mixed.content.push(ContentBlock::text("run 7 is provisional"));
-        mixed.content.push(ContentBlock::image("iVBORw0KGgo=", "image/png"));
+        mixed
+            .content
+            .push(ContentBlock::text("run 7 is provisional"));
+        mixed
+            .content
+            .push(ContentBlock::image("iVBORw0KGgo=", "image/png"));
         let output = remote_output(mixed).expect("a mixed result converts");
         assert_eq!(
             output.value,
@@ -1197,7 +1205,9 @@ mod tests {
         let text = remote_output(CallToolResult::success(vec![ContentBlock::text("42")]))
             .expect("converts");
         assert_eq!(text.value, json!("42"), "text alone stays a string");
-        let failed = remote_output(CallToolResult::error(vec![ContentBlock::text("no such run")]));
+        let failed = remote_output(CallToolResult::error(vec![ContentBlock::text(
+            "no such run",
+        )]));
         assert!(
             matches!(&failed, Err(ToolError::Invocation { detail, .. }) if detail == "no such run"),
             "{failed:?}"

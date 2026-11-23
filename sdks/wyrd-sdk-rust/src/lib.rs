@@ -307,7 +307,10 @@ mod tests {
         };
         match record(serde_json::json!({ "mcp_card_uid": uid, "tool": "search_runs" })).tool {
             ToolId::External(ExternalTool { mcp_card_uid, tool }) => {
-                assert_eq!((mcp_card_uid.to_string().as_str(), tool.as_str()), (uid, "search_runs"));
+                assert_eq!(
+                    (mcp_card_uid.to_string().as_str(), tool.as_str()),
+                    (uid, "search_runs")
+                );
             }
             ToolId::Builtin(tool) => panic!("an external call is not built-in {tool:?}"),
         }

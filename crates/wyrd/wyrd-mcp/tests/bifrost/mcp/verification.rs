@@ -3495,9 +3495,10 @@ mod pg_tests {
         let fixture = register_fixture(&cards).await?;
         let (remote, replacement) = (RemoteMcp::default(), RemoteMcp::default());
         let (dir, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        let first = Box::pin(cards.declare_from_path(&card_at(dir.path(), &remote.serve().await?)?))
-            .await?
-            .root;
+        let first =
+            Box::pin(cards.declare_from_path(&card_at(dir.path(), &remote.serve().await?)?))
+                .await?
+                .root;
         let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
         let replaced = card_at(other.path(), &replacement.serve().await?)?;
         let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
@@ -3530,7 +3531,12 @@ mod pg_tests {
         let bound_to = |records: &[JsonValue]| -> Vec<String> {
             records
                 .iter()
-                .map(|record| record["tool"]["mcp_card_uid"].as_str().unwrap_or_default().to_owned())
+                .map(|record| {
+                    record["tool"]["mcp_card_uid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
                 .collect()
         };
 
@@ -3549,8 +3555,15 @@ mod pg_tests {
                 let _ = declared.send(second);
             })
             .await;
-        let (turns, records) =
-            judge_as(&server, &judge, &reader, &request, "mcp-replaced-bound", &exact).await?;
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-bound",
+            &exact,
+        )
+        .await?;
         let second_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
         assert_ne!(second_uid, first_uid, "the replacement is another Card");
         assert_eq!(
@@ -3578,9 +3591,20 @@ mod pg_tests {
 
         // A later invocation binds the replacement; the grant on the first
         // Card does not cover it.
-        let (turns, records) =
-            judge_as(&server, &judge, &reader, &request, "mcp-replaced-next", &exact).await?;
-        assert_eq!(replacement.calls(), 0, "the first Card's grant reaches nothing");
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-next",
+            &exact,
+        )
+        .await?;
+        assert_eq!(
+            replacement.calls(),
+            0,
+            "the first Card's grant reaches nothing"
+        );
         assert_eq!(
             bound_to(&records),
             [second_uid.to_string(), second_uid.to_string()],
@@ -3611,6 +3635,245 @@ mod pg_tests {
             [second_uid.to_string(), second_uid.to_string()],
             "{records:?}"
         );
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// An unversioned `mlflow` source is resolved again by each attempt of one
+    /// execution, and never inside an attempt. The first attempt of a
+    /// retryable step binds version `1.0.0`; while its call is served a new
+    /// version is registered and the server adds a tool, and the attempt
+    /// still offers the first catalog before an undecodable model reply ends
+    /// it. The same execution's retry binds the new version and its grown
+    /// catalog. A queued execution whose worker stops inside its first
+    /// attempt, after another version is registered, is taken over by a
+    /// replica whose attempt binds that newest version. Each record names
+    /// the Card its own attempt bound; the stopped attempt settled no record.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an attempt count, an offered tool, or a record's Card
+    /// differs from the expectation, or the stalled attempt never reaches
+    /// the judge.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_rebinds_on_a_later_attempt() -> Result<(), McpJourneyError> {
+        use crate::external::{RemoteMcp, card_at};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wyrd_testing::verification::VerificationFixture;
+
+        // Each search names how many the judge asked for before it, so a
+        // request is recognised by the search it answers: the reply after
+        // search-0 is undecodable, every other one agrees.
+        let judge = wiremock::MockServer::start().await;
+        let asked = AtomicUsize::new(0);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let message = if !body.contains(r#""role":"tool""#) {
+                    let search = asked.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{
+                            "id": "search", "type": "function",
+                            "function": {
+                                "name": "mlflow_search_runs",
+                                "arguments": format!(r#"{{"experiment":"search-{search}"}}"#),
+                            },
+                        }],
+                    })
+                } else if body.contains("search-0") {
+                    return wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "garbled": true }));
+                } else {
+                    serde_json::json!({"role": "assistant", "content": AGREES})
+                };
+                let finish = if message["content"].is_null() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        let held = HeldUpstream::start(&judge).await?;
+        let builder = || {
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(held.uri().parse().expect("a local URL"))
+        };
+        let server = Box::pin(builder().start_bound()).await?;
+        let admin = server
+            .bootstrap_service("mcp-rebind-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &remote.serve().await?)?;
+        let first = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let first_uid = first.uid.ok_or("a registered Card has a UID")?;
+        let version = |next: &str| -> Result<std::path::PathBuf, McpJourneyError> {
+            let path = dir.path().join(format!("{next}.yaml"));
+            std::fs::write(
+                &path,
+                std::fs::read_to_string(&card)?
+                    .replace(r#"version: "1.0.0""#, &format!(r#"version: "{next}""#)),
+            )?;
+            Ok(path)
+        };
+        let retried = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-retried.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": retried.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role("mcp_rebind_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let principal = server
+            .bootstrap_service(
+                "mcp-rebind-caller",
+                &["editor", "mcp_judge_invoker", "mcp_rebind_tools"],
+            )
+            .await?;
+        let caller = connect(&server, &principal).await?;
+        let reader = connect(&server, &admin).await?;
+        let turns = |from: usize| {
+            let judge = &judge;
+            async move {
+                judge.received_requests().await.unwrap_or_default()[from..]
+                    .iter()
+                    .map(|turn| serde_json::from_slice(&turn.body))
+                    .collect::<Result<Vec<JsonValue>, _>>()
+            }
+        };
+        let bound = |step: &JsonValue| -> Vec<String> {
+            step["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|record| {
+                    format!(
+                        "{}@{}",
+                        record["tool"]["mcp_card_uid"].as_str().unwrap_or_default(),
+                        record["mcp_card"]["version"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        // While the next call is served, register `next` and report its Card.
+        let register_during_call = |next: std::path::PathBuf, grow: bool| {
+            let (registry, grown) = (cards.clone(), remote.clone());
+            let (declared, announced) = tokio::sync::oneshot::channel();
+            let interlude = async move {
+                if grow {
+                    grown.grow();
+                }
+                let receipt = Box::pin(registry.declare_from_path(&next)).await;
+                let _ = declared.send(receipt.map(|receipt| receipt.root));
+            };
+            (interlude, announced)
+        };
+
+        // A retry: the first attempt keeps version 1.0.0 after 1.1.0 is
+        // registered; the same execution's second attempt binds 1.1.0.
+        let (interlude, announced) = register_during_call(version("1.1.0")?, true);
+        remote.after_next_call(interlude).await;
+        let executed = structured(caller.call_tool(call(EXECUTE, request.clone())?).await?)?;
+        let second_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        let id = text(&executed, "/execution_id")?;
+        settle(&reader, id).await?;
+        let described = details(&reader, id).await?;
+        let step = by_id(&described["outcome"]["steps"], "search")?;
+        assert_eq!(
+            (&step["status"], &step["attempts"]),
+            (&"succeeded".into(), &2.into()),
+            "{step}"
+        );
+        let asked = turns(0).await?;
+        assert_eq!(asked.len(), 4, "two turns in each attempt");
+        for turn in &asked[..2] {
+            assert_eq!(
+                offered(turn),
+                ["mlflow_search_runs"],
+                "the first attempt's catalog"
+            );
+        }
+        for turn in &asked[2..] {
+            assert_eq!(
+                offered(turn),
+                ["mlflow_search_runs", "mlflow_get_run"],
+                "the retry's catalog"
+            );
+        }
+        assert_eq!(
+            bound(step),
+            [format!("{first_uid}@1.0.0"), format!("{second_uid}@1.1.0")],
+            "each attempt's call names the Card that attempt bound: {step}"
+        );
+
+        // A takeover: the worker stops inside the first attempt of a queued
+        // execution, after 1.2.0 is registered; the replica's attempt binds
+        // 1.2.0.
+        held.hold(&["search-2"]);
+        let (interlude, announced) = register_during_call(version("1.2.0")?, false);
+        remote.after_next_call(interlude).await;
+        let queued = structured(caller.call_tool(call(ENQUEUE, request)?).await?)?;
+        let id = text(&queued, "/execution_id")?.to_owned();
+        let third_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while turns(4).await?.len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first attempt never returned to the judge"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.cancel_bound_workers();
+        server.flush_bifrost().await?;
+        VerificationFixture::provision(server.state(), server.data_tenant_id())
+            .await?
+            .expire_lease(id.parse()?)
+            .await?;
+        let replica = Box::pin(server.start_bound_replica(builder())).await?;
+        let reader = connect(&replica, &admin).await?;
+        let state = settle(&reader, &id).await?;
+        assert_eq!(state["status"], "completed", "{state}");
+        let described = details(&reader, &id).await?;
+        let step = by_id(&described["outcome"]["steps"], "search")?;
+        assert_eq!(
+            (&step["status"], &step["attempts"]),
+            (&"succeeded".into(), &2.into()),
+            "{step}"
+        );
+        let asked = turns(4).await?;
+        assert_eq!(asked.len(), 4, "two turns in each attempt");
+        assert_eq!(
+            bound(step),
+            [format!("{third_uid}@1.2.0")],
+            "the recovered attempt's call names the newest Card: {step}"
+        );
+        replica.shutdown().await?;
         server.shutdown().await?;
         Ok(())
     }

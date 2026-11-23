@@ -28,7 +28,10 @@ pub use peer_service::{OraclePeerGrpc, ScribeFragmentExecutor};
 pub use peer_service::{ScribeFragmentFault, arm_scribe_fragment_fault_for_test};
 pub use tail_discovery::RegistryTailStreamDiscovery;
 #[cfg(feature = "test-support")]
-pub use tail_discovery::{arm_tail_listing_stale_for_test, arm_tail_listing_stall_for_test};
+pub use tail_discovery::{
+    arm_tail_listing_stale_for_test, arm_tail_listing_stall_for_test,
+    set_tail_listing_unavailable_for_table_for_test,
+};
 
 /// Oracle-owned private peer service retained by the Oracle runtime.
 #[derive(Clone)]

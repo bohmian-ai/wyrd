@@ -1139,7 +1139,8 @@ impl<'a> Tracking<'a> {
     }
 
     /// Read the Run `run_id` with its associated Cards and hardware state,
-    /// as Bifrost shows them.
+    /// as Bifrost shows them; pending when any query of the read ran without
+    /// one of its sources.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, also for a Run whose
@@ -1155,6 +1156,10 @@ impl<'a> Tracking<'a> {
             .unwrap_or_default();
         let associations = reader.associations(run.run_id).await?;
         let measurements = reader.hardware_measurements(run.run_id).await?;
+        // A hydrating query that ran without one of its sources leaves the
+        // recording it shows unproven, whatever the completeness query read.
+        let mut run = run;
+        run.complete &= !reader.degraded();
         let summary = Self::summarize(&run, &history)?;
         let mut cards = Vec::with_capacity(associations.len());
         for association in associations {
@@ -1239,9 +1244,14 @@ impl<'a> Tracking<'a> {
     /// page selected, after the sorted value and Run its page ended at, in
     /// whatever the Runs currently record.
     ///
+    /// A Run any query of the search read without one of its sources is
+    /// pending, and a search for complete recordings only is then refused.
+    ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid query or a
-    /// cursor of another query, the permission denial, and read errors.
+    /// cursor of another query, `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE`
+    /// when a complete-only search ran a query without one of its sources,
+    /// the permission denial, and read errors.
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.search"))]
     pub async fn search(&self, query: &RunQuery) -> Result<Page<RunSummary>, WyrdError> {
         query.validate()?;
@@ -1408,13 +1418,20 @@ impl<'a> Tracking<'a> {
             .map(|run| (run.run_id, run))
             .collect();
         let mut histories = reader.histories(&ids, observed).await?;
+        // A hydrating query that ran without one of its sources proves no
+        // selected recording complete.
+        let degraded = reader.degraded();
+        if degraded && selection.complete_only {
+            return Err(BifrostError::QueryVisibilityUnavailable.into());
+        }
         let mut items = Vec::with_capacity(ids.len());
         for id in &ids {
             // A selected Run always has a revision; one read again is never
             // older than the one that selected it.
-            let Some(run) = recorded.remove(id) else {
+            let Some(mut run) = recorded.remove(id) else {
                 continue;
             };
+            run.complete &= !degraded;
             let history = histories.remove(id).unwrap_or_default();
             items.push(Self::summarize(&run, &history)?);
         }
@@ -1501,7 +1518,7 @@ impl<'a> Tracking<'a> {
         Ok(Page {
             items: points.iter().map(point).collect(),
             next_cursor,
-            recording: recording(run.complete),
+            recording: recording(run.complete && !reader.degraded()),
         })
     }
 
@@ -1575,7 +1592,7 @@ impl<'a> Tracking<'a> {
         Ok(Page {
             items,
             next_cursor,
-            recording: recording(run.complete),
+            recording: recording(run.complete && !reader.degraded()),
         })
     }
 }

@@ -25,6 +25,7 @@ use wyrd_client::experiments::{
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
 use wyrd_client::transport::credential::ResolvedCredential;
+use wyrd_server::oracle::set_tail_listing_unavailable_for_table_for_test;
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 
 /// How long a read may take to show records the server accepted.
@@ -334,6 +335,99 @@ async fn a_failed_or_degraded_query_answers_nothing_complete() {
         .search_runs(&complete_only())
         .await
         .expect("the search reads");
+    assert_eq!(found.items.len(), 1);
+}
+
+/// A read whose completeness query ran with every source, but one of whose
+/// later queries ran without its live source, answers no complete recording:
+/// the Run, its metric history and its named outputs read pending, a search
+/// for complete recordings is refused, and a search that includes pending
+/// Runs answers them pending. Each read answers complete again once its
+/// queries run with every source.
+///
+/// # Panics
+/// Panics when a response certifies a recording complete although one of its
+/// queries was degraded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_degraded_read_answers_nothing_complete() {
+    let (server, client) = connected(WyrdTestServer::builder()).await;
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("handle connects");
+    let record = finished(&experiments, weights(&client).await).await;
+    let run_id = record.summary.run_id.clone();
+    server.flush_bifrost().await.expect("Bifrost flushes");
+    let with_pending = RunQuery {
+        include_pending: true,
+        ..complete_only()
+    };
+
+    // Each read's completeness query lists every tracking table, so the
+    // outage starts once the queries before hydration listed the table: the
+    // one completeness query of a Run read, its history or its outputs, and of
+    // a search including pending Runs; a complete-only search's selecting
+    // page also counts complete recordings and then confirms them, so three.
+    let degraded = |table: &'static str, listed: usize| {
+        set_tail_listing_unavailable_for_table_for_test(Some((table, listed)));
+    };
+    degraded("metrics", 1);
+    let read = experiments.get_run(&run_id).await;
+    degraded("metrics", 3);
+    let refused = experiments.search_runs(&complete_only()).await;
+    degraded("metrics", 1);
+    let pending = experiments.search_runs(&with_pending).await;
+    degraded("metrics", 1);
+    let history = experiments
+        .get_metric_history(&run_id, "auc", &MetricHistoryQuery::default())
+        .await;
+    degraded("associations", 1);
+    let outputs = experiments
+        .list_artifacts(&run_id, &RunArtifactsQuery::default())
+        .await;
+    set_tail_listing_unavailable_for_table_for_test(None);
+
+    assert_eq!(
+        read.expect("a degraded read answers").summary.recording,
+        Recording::Pending
+    );
+    assert_eq!(
+        refused
+            .expect_err("a degraded query certifies no complete recording")
+            .code(),
+        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
+    );
+    let pending = pending.expect("a search including pending Runs answers");
+    assert_eq!(
+        (
+            pending.recording,
+            pending
+                .items
+                .iter()
+                .map(|item| item.recording)
+                .collect::<Vec<_>>()
+        ),
+        (Recording::Pending, vec![Recording::Pending])
+    );
+    let history = history.expect("a degraded history answers");
+    assert_eq!(
+        (history.recording, history.items.len()),
+        (Recording::Pending, 2)
+    );
+    let outputs = outputs.expect("degraded outputs answer");
+    assert_eq!(
+        (outputs.recording, outputs.items.len()),
+        (Recording::Pending, 1)
+    );
+
+    assert_eq!(
+        experiments.get_run(&run_id).await.expect("the Run reads"),
+        record
+    );
+    let found = experiments
+        .search_runs(&complete_only())
+        .await
+        .expect("the search reads");
+    assert_eq!(found.recording, Recording::Complete);
     assert_eq!(found.items.len(), 1);
 }
 

@@ -8,9 +8,12 @@ use skald_agent::{
     Agent, AgentError, CallbackOutcome, ConversationTurn, FinishReason, Journal, JournalError,
     JournalEvent, Role, RunConfig, SessionError, SessionId, SessionMemory, SessionTurn,
 };
-use skald_prompt::Prompt;
+use skald_prompt::{AnthropicOptions, Prompt, anthropic};
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{Provider, ProviderRegistry};
+use skald_spec::wire::anthropic_messages::{
+    AnthropicContentBlock, AnthropicMessagesResponse, AnthropicStopReason, AnthropicUsage,
+};
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatRequest, OpenAiChatResponse, OpenAiChatSettings,
     OpenAiMessageContent, OpenAiToolCall, OpenAiToolFunctionCall,
@@ -109,6 +112,7 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             content: "first question".to_owned(),
             call_id: None,
             media: Vec::new(),
+            failed: false,
             exchange: None,
         },
         SessionTurn {
@@ -116,6 +120,7 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             content: "first answer".to_owned(),
             call_id: None,
             media: Vec::new(),
+            failed: false,
             exchange: None,
         },
     ]));
@@ -675,6 +680,141 @@ async fn tool_media_survives_conversation_journal_and_session_continuation() {
     );
 }
 
+/// A continued Anthropic session replays a turn's tool results as they
+/// ended.
+///
+/// One turn calls a tool that returns cells with an image and a tool that
+/// fails. The stored exchange keeps which result failed, and the request
+/// the continuation sends keeps both calls in one assistant message, each
+/// result under its call id with `is_error` false for the success and true
+/// for the failure, the success's cells and image, and the failure's error
+/// text.
+///
+/// # Panics
+/// Panics when the Anthropic prompt does not build, when either run fails,
+/// when the continuation sends no Anthropic request, or when an assertion
+/// above does not hold.
+#[tokio::test]
+async fn a_failed_tool_result_stays_failed_in_a_continued_anthropic_request() {
+    let session = Arc::new(RecordingSession::new());
+    let session_id = SessionId::new("failed");
+    let agent = |responses| {
+        let provider = RecordingProvider::new(responses).named(ProviderName::Anthropic);
+        let prompt = anthropic(
+            "claude-test",
+            AnthropicOptions {
+                messages: vec!["Chart it.".into()],
+                ..AnthropicOptions::default()
+            },
+        )
+        .expect("anthropic prompt builds");
+        (
+            provider.clone(),
+            registry(provider),
+            Agent::from_resolved("test", Arc::new(prompt))
+                .add_tool(Arc::new(ChartTool))
+                .add_tool(Arc::new(FailingTool))
+                .with_journal(Arc::new(RecordingJournal::new()))
+                .with_session(session.clone()),
+        )
+    };
+    let outcomes = |turns: &[ConversationTurn]| -> Vec<_> {
+        turns
+            .iter()
+            .filter_map(|turn| match turn {
+                ConversationTurn::ToolResult { call_id, ok, .. } => Some((call_id.clone(), *ok)),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = [("c1".to_owned(), true), ("c2".to_owned(), false)];
+
+    let (_, providers, first) = agent(vec![
+        anthropic_response(vec![tool_use("c1", "chart"), tool_use("c2", "tool_fail")]),
+        anthropic_response(vec![text_block("done")]),
+    ]);
+    let run = first
+        .run_with(&providers, Some(session_id.clone()), "hello")
+        .await
+        .expect("run ok");
+    assert_eq!(outcomes(run.conversation.turns()), expected);
+    let stored: Vec<_> = session
+        .appends()
+        .iter()
+        .filter_map(|turn| turn.exchange.as_ref())
+        .flat_map(|exchange| &exchange.results)
+        .map(|result| (result.call_id.clone(), result.failed))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (Some("c1".to_owned()), false),
+            (Some("c2".to_owned()), true)
+        ],
+        "one stored exchange keeps whether each result failed"
+    );
+
+    let (provider, providers, second) = agent(vec![anthropic_response(vec![text_block("again")])]);
+    let run = second
+        .run_with(&providers, Some(session_id), "and now?")
+        .await
+        .expect("run ok");
+    let messages = provider.last_messages();
+    let blocks = |kind: &str| -> Vec<(usize, Value)> {
+        messages
+            .iter()
+            .enumerate()
+            .flat_map(|(at, message)| {
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == kind)
+                    .map(move |block| (at, block.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let calls = blocks("tool_use");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(at, call)| (*at, call["id"].as_str()))
+            .collect::<Vec<_>>(),
+        [(calls[0].0, Some("c1")), (calls[0].0, Some("c2"))],
+        "one assistant message keeps both calls: {messages:?}"
+    );
+    assert_eq!(messages[calls[0].0]["role"], "assistant");
+    let results = blocks("tool_result");
+    assert_eq!(
+        results
+            .iter()
+            .map(|(_, result)| (result["tool_use_id"].as_str(), result["is_error"].as_bool()))
+            .collect::<Vec<_>>(),
+        [(Some("c1"), Some(false)), (Some("c2"), Some(true))],
+        "each result keeps its call and whether it failed: {messages:?}"
+    );
+    assert!(
+        results.iter().all(|(at, _)| *at > calls[0].0),
+        "the results follow their calls: {messages:?}"
+    );
+    let chart = results[0].1["content"].to_string();
+    assert!(
+        chart.contains("cells") && chart.contains("iVBORw0KGgo="),
+        "the successful result keeps its content and image: {chart}"
+    );
+    assert!(
+        results[1].1["content"].to_string().contains("test failure"),
+        "the failed result keeps its error: {}",
+        results[1].1
+    );
+    assert_eq!(
+        outcomes(run.conversation.turns()),
+        expected,
+        "the continuation replays each result as it ended"
+    );
+}
+
 #[tokio::test]
 async fn same_session_id_round_trips_history_across_runs() {
     let session = Arc::new(RecordingSession::new());
@@ -858,17 +998,33 @@ struct RecordingProvider {
     responses: Arc<Mutex<VecDeque<ProviderResponse>>>,
     /// Every request sent, in order.
     requests: Arc<Mutex<Vec<ProviderRequest>>>,
+    /// The provider this one answers as.
+    name: ProviderName,
 }
 
 impl RecordingProvider {
+    /// A provider that answers as OpenAI with `responses` in order, one per
+    /// request, and has recorded no request yet.
     fn new(responses: Vec<ProviderResponse>) -> Self {
         Self {
             responses: Arc::new(Mutex::new(responses.into())),
             requests: Arc::default(),
+            name: ProviderName::OpenAi,
         }
     }
 
+    /// This provider answering as `name` instead of OpenAI.
+    fn named(mut self, name: ProviderName) -> Self {
+        self.name = name;
+        self
+    }
+
     /// The messages of the last request sent, as the provider's own JSON.
+    ///
+    /// # Panics
+    /// Panics when no request was sent, when the last one is neither an
+    /// OpenAI Chat nor an Anthropic request, when a message does not
+    /// serialize, or when the request lock is poisoned.
     fn last_messages(&self) -> Vec<Value> {
         let requests = self.requests.lock().expect("requests");
         match requests.last() {
@@ -877,7 +1033,12 @@ impl RecordingProvider {
                 .iter()
                 .map(|message| serde_json::to_value(message).expect("message serializes"))
                 .collect(),
-            other => panic!("no OpenAI Chat request was sent: {other:?}"),
+            Some(ProviderRequest::AnthropicMessage(request)) => request
+                .messages
+                .iter()
+                .map(|message| serde_json::to_value(message).expect("message serializes"))
+                .collect(),
+            other => panic!("no OpenAI Chat or Anthropic request was sent: {other:?}"),
         }
     }
 
@@ -891,6 +1052,14 @@ impl RecordingProvider {
 
 #[async_trait]
 impl Provider for RecordingProvider {
+    /// Records `request`, then answers with the next queued response.
+    ///
+    /// # Errors
+    /// Returns a bad-request [`ProviderError`] when every queued response
+    /// has been used; the request is recorded all the same.
+    ///
+    /// # Panics
+    /// Panics when the request lock is poisoned.
     async fn send(&self, request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
         self.requests
             .lock()
@@ -908,8 +1077,10 @@ impl Provider for RecordingProvider {
         ))
     }
 
+    /// The provider this fixture answers as: OpenAI unless
+    /// [`RecordingProvider::named`] chose another.
     fn name(&self) -> ProviderName {
-        ProviderName::OpenAi
+        self.name.clone()
     }
 }
 
@@ -1144,6 +1315,46 @@ fn openai_tool_call_response(calls: Vec<OpenAiToolCall>) -> ProviderResponse {
         system_fingerprint: None,
         service_tier: None,
     })
+}
+
+/// An Anthropic answer made of `content`: a tool-use stop when it calls a
+/// tool, otherwise the end of the turn.
+fn anthropic_response(content: Vec<AnthropicContentBlock>) -> ProviderResponse {
+    let calls = content
+        .iter()
+        .any(|block| matches!(block, AnthropicContentBlock::ToolUse { .. }));
+    ProviderResponse::AnthropicMessage(AnthropicMessagesResponse {
+        id: "msg".to_owned(),
+        r#type: "message".to_owned(),
+        role: "assistant".to_owned(),
+        model: "claude-test".to_owned(),
+        content,
+        stop_reason: Some(if calls {
+            AnthropicStopReason::ToolUse
+        } else {
+            AnthropicStopReason::EndTurn
+        }),
+        stop_sequence: None,
+        usage: AnthropicUsage::default(),
+    })
+}
+
+/// An Anthropic call `id` of tool `name` with no arguments.
+fn tool_use(id: &str, name: &str) -> AnthropicContentBlock {
+    AnthropicContentBlock::ToolUse {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        input: json!({}),
+    }
+}
+
+/// An Anthropic text block.
+fn text_block(text: &str) -> AnthropicContentBlock {
+    AnthropicContentBlock::Text {
+        text: text.to_owned(),
+        cache_control: None,
+        citations: None,
+    }
 }
 
 fn tool_call(id: impl Into<String>, name: impl Into<String>, args: Value) -> OpenAiToolCall {

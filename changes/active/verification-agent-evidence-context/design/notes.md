@@ -1,13 +1,12 @@
 # Experiment tracking, Artifact inspection and bounded Agent context
 
-Status: finalized for TASK-003A by the maintainer's agreement and request to create
-the task. Other finalized
-design decisions remain intact. The maintainer approved spec revision 6 for
-decomposition on 2026-11-20 and subsequently approved revision 7. [The spec](../spec.md)
-now contains draft revision 8; revision 7 remains the last approved contract. The existing [storage design](experiment-storage.md),
+Status: finalized. The maintainer approved spec revision 6 for decomposition on
+2026-11-20. Two lines then revised [the spec](../spec.md) independently, each
+numbering its revisions 7 and 8: the TASK-002 line and the TASK-003 line. All four
+are approved, and revision 9 (approved 2026-11-23) integrates them without adding
+behavior. The existing [storage design](experiment-storage.md),
 [public interface](experiment-public-interface.md) and [Python example](python-run-example.md)
-now carry the revised tracking direction. Draft schema/API amendments still require
-specification approval; defaults identified as recommendations are not user approvals.
+carry the TASK-003A tracking direction.
 
 Locked log_table decisions: the maintainer explicitly agreed and requested these
 be locked. log_table appends queryable Bifrost rows, automatically registers its
@@ -19,10 +18,9 @@ Existing batch identities handle transport retries. The
 [public-interface owner](experiment-public-interface.md#warehouse-native-log_table-locked-decisions)
 records the full flow. The maintainer also agreed Run metadata table_outputs,
 terminal accepted row totals per output and existing sequence/close fencing for
-table-write completeness. The proposed [TASK-003A](../tasks/TASK-003A-experiment-storage-queries-table-outputs.md)
-captures the connected change. Draft spec revision 8 and owning architecture now
+table-write completeness. The [TASK-003A](../tasks/TASK-003A-experiment-storage-queries-table-outputs.md)
+captures the connected change. Spec revision 8 (TASK-003 line) and owning architecture
 record it, including inherited native identity Blooms and shared hardware queries.
-Implementation still requires explicit approval of the amended spec.
 
 The maintainer also agreed the TASK-002 external-tool authorization and recording
 clarification on 2026-11-21; it is recorded below.
@@ -38,7 +36,7 @@ continue safely after compaction. The UI lets a scientist inspect the same resul
 ## Implementation flow
 
 Unchanged steps retain their prior approval. The tracking schema/read changes in
-step 3 are agreed design direction recorded in draft spec revision 8.
+step 3 are agreed design direction recorded in spec revision 8 (TASK-003 line).
 
 1. A scientist starts a fresh tracking Run under a named/versioned Experiment,
    records parameters and step metrics, publishes ordinary Artifact snapshots and
@@ -133,8 +131,7 @@ and standard external MCP/private-origin policy in
 architecture/wyrd-security-posture.md. The original handoff settled this packet;
 the TASK-003 schema/read-contract scope is now revised in the existing storage/interface/example owners
 linked above. Unaffected finalized decisions remain intact. Its proposed schema,
-metric identity and query changes are recorded in draft spec revision 8 pending
-explicit approval; ordinary private coding choices remain implementation-owned.
+metric identity and query changes are recorded in approved spec revision 8 (TASK-003 line); ordinary private coding choices remain implementation-owned.
 No production code or provider calls were performed during this design handoff.
 
 ## TASK-002: agreed external-tool authorization and recording clarification

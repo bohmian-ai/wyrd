@@ -42,8 +42,9 @@ pub enum Role {
     Tool,
 }
 
-/// Persistable session turn: text, for a tool turn any media it returned,
-/// and for an assistant turn that calls tools the whole exchange.
+/// Persistable session turn: text, for a tool turn any media it returned
+/// and whether its call failed, and for an assistant turn that calls tools
+/// the whole exchange.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionTurn {
     /// Role for this turn.
@@ -55,6 +56,10 @@ pub struct SessionTurn {
     /// Media a `Role::Tool` turn returned, replayed to the model with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<skald_spec::MediaRef>,
+    /// Whether a `Role::Tool` turn's call failed, replayed to the model as
+    /// the result's error status. Absent in a stored turn means it succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     /// The tool calls of a `Role::Assistant` turn with their results, kept
     /// in this one turn so a single append stores the exchange whole.
     /// `None` for a text-only turn.
@@ -178,7 +183,7 @@ pub(crate) fn session_turn_to_conversation_turn(
         }
         Role::Tool => ConversationTurn::ToolResult {
             call_id: turn.call_id.unwrap_or_default(),
-            ok: true,
+            ok: !turn.failed,
             content: serde_json::Value::String(turn.content),
             media: turn.media,
         },
@@ -208,7 +213,7 @@ impl From<SessionTurn> for ConversationTurn {
             },
             Role::Tool => Self::ToolResult {
                 call_id: turn.call_id.unwrap_or_default(),
-                ok: true,
+                ok: !turn.failed,
                 content: serde_json::Value::String(turn.content),
                 media: Vec::new(),
             },

@@ -5,7 +5,7 @@ status: proposed
 spec: SPEC-verification-agent-evidence-context
 spec_revision: 8
 requirements: [REQ-007, REQ-013, REQ-014, REQ-015, REQ-016]
-depends_on: [TASK-002, TASK-003A]
+depends_on: [TASK-002, TASK-003A, TASK-003B]
 ---
 
 # Discover, download and open bounded Artifact content

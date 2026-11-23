@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-agent-evidence-context
-revision: 8
+revision: 9
 status: approved
 ---
 
@@ -14,7 +14,15 @@ instead of enumerating every tool, including external MCP servers. Long reviews
 can compact their active conversation while retaining references to the original
 material for rereading.
 
-Revision 7 records the external-tool authorization and recording decision and was
+Revision 9 integrates two lines of this contract that were revised independently
+and each numbered their revisions 7 and 8: the TASK-002 line (external-tool
+authorization, per-attempt MCP version resolution) and the TASK-003 line (tracking
+read ownership, TASK-003A schemas and table outputs). The two lines change
+disjoint requirements and both apply. Revision 9 adds no behavior and was approved
+by the maintainer on 2026-11-23. Earlier task and review records keep the revision
+number of the line they were written against; later work cites revision 9.
+
+Revision 7 (TASK-002 line) records the external-tool authorization and recording decision and was
 explicitly approved by the maintainer on 2026-11-21. Revision 6 was approved
 for task decomposition on 2026-11-20. The owning authority is aligned with revision
 7; affected TASK-002 scenarios must be updated before implementation resumes. The eight
@@ -29,14 +37,14 @@ one remote tool and a reader can identify which registered version was called.
 Exact grants must be issued for each tool/version; existing broad `tool:invoke`
 grants intentionally cover external tools as well.
 
-Revision 7 is approved by the maintainer's TASK-003 remediation instruction on
+Revision 7 (TASK-003 line) is approved by the maintainer's TASK-003 remediation instruction on
 2026-11-21. It retains `wyrd.experiment_runs` for write coordination, assigns all
 recorded-result reads and search to Bifrost, and adds terminal expected counts to
 the existing Run history table. It supersedes only those portions of revision 6;
 unaffected task assignments and requirements carry forward. This approval is a
 contract revision, not evidence that the candidate implements it.
 
-Revision 8 records the maintainer-agreed TASK-003A replacement and subsequent
+Revision 8 (TASK-003 line) records the maintainer-agreed TASK-003A replacement and subsequent
 instruction to inherit identity Blooms on native outputs, clarify hardware reads,
 and update the spec/architecture. It replaces the affected tracking schemas,
 metric context, query inputs and log_table contract below. Unaffected obligations
@@ -963,7 +971,7 @@ Applicable owners are [Wyrd Cards, recording and workspaces](../../../architectu
 [Bifrost history and completed objects](../../../architecture/bifrost-design.md),
 and [outbound credentials/network policy](../../../architecture/wyrd-security-posture.md#outbound-credentials-and-ssrf-defense).
 The owning architecture documents record the previously approved changes and
-the maintainer-directed draft revision-8 amendment:
+the approved TASK-003 line revision-8 amendment:
 
 - Update Experiment's authored membership/summary fields to agree with derived
   tracking projections; add tracking and dynamic Artifact inspection contracts.
@@ -1034,16 +1042,16 @@ Revision history:
   or new accounting table. Shared policy and adapter calculations have distinct
   verification observations.
 
-- Revision 7 (approved 2026-11-21): retain `tool:invoke`, extend typed tool identity to an exact
+- Revision 7, TASK-002 line (approved 2026-11-21): retain `tool:invoke`, extend typed tool identity to an exact
   Mcp Card UID/upstream tool pair, specify exact and broad grant coverage and
   per-call refusal, and retain external identity/exact Card provenance through
   existing call records. No change to source selection or accepted-authority
   lifetime, and no additional logging pipeline.
-- Revision 8 (approved 2026-11-22): an omitted MCP version resolves as each
+- Revision 8, TASK-002 line (approved 2026-11-22): an omitted MCP version resolves as each
   attempt starts and holds for that attempt only; a retry or recovered run
   resolves again, since the earlier version may no longer exist.
 
-- Revision 7: maintainer-approved TASK-003 remediation retains the PostgreSQL
+- Revision 7, TASK-003 line (approved 2026-11-21): maintainer-approved TASK-003 remediation retains the PostgreSQL
   Run table solely for write coordination. Bifrost owns recorded-result reads,
   discovery, filtering, completeness, ranking and pagination; terminal Run
   revisions retain the three expected counts needed to prove completeness there.
@@ -1051,12 +1059,18 @@ Revision history:
   recording/search journeys and a server-tier coordination-row independence
   scenario verify the boundary. Existing findings and TDD history are preserved.
 
-- Revision 8 (approved 2026-11-21): maintainer-agreed TASK-003A replaces tracking schemas and
+- Revision 8, TASK-003 line (approved 2026-11-21): maintainer-agreed TASK-003A replaces tracking schemas and
   layouts, separates hardware, removes metric Model/Data context, types parameter
   scalars, adds composable optional time bounds/exact cursors, and publishes native
   table rows with inherited identity Blooms and Bifrost-visible output completeness.
   Hardware charts use the shared bounded Bifrost query path. Unaffected obligations
   and historical implementation/review evidence remain intact.
+
+- Revision 9 (approved 2026-11-23): integrates the TASK-002 and TASK-003 lines,
+  which were revised independently and each used revision numbers 7 and 8. All
+  four entries above apply; none is renumbered, so existing task and review
+  records stay accurate against their own line. No requirement is added,
+  removed or changed.
 
 Approval records the agreed contract, not implementation evidence. The task packet
 contains the proposed execution scenarios; no production change, migration or

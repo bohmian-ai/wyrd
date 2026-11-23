@@ -1,0 +1,202 @@
+---
+id: TASK-003B
+kind: integration
+status: proposed
+depends_on: [TASK-002, TASK-003A]
+---
+
+# Merge the authorization parent before continuing experiment tracking
+
+## Outcome and authority
+
+Integrate the committed authorization parent into `change/verdict-response-mapping`
+so subsequent experiment SDK work builds on the current permissions, KMS and
+Bifrost lifecycle instead of resolving those changes during feature development.
+Preserve the behavior already delivered on both branches, including the current
+session-result remediation and TASK-003A's Bifrost tracking history.
+
+Authority is the maintainer's direct instruction on 2026-11-23 to create one
+integration task without a spec or TDD. No spec, spec approval, RED phase or
+test-first sequence is required. Use existing regression proof; add or repair a
+test only where integration exposes a real coverage gap. This is integration,
+not a new feature or a reopening of either branch's completed feature review.
+
+Follow root and affected directory `AGENTS.md`, the relevant Experiment/Mcp,
+security and Bifrost architecture sections, and
+[bounded implementation execution](../../../implementation-execution.md).
+The packet's [benchmark waiver](README.md) applies: no benchmark or new
+performance instrumentation is required.
+
+## Inputs, output and sequence
+
+- Destination at planning: `change/verdict-response-mapping`, committed
+  `571d0e4c242d90896fa9c7c475152a149627cd34`, plus its uncommitted session/runtime,
+  tests, planning and review work. TASK-002 supplies external tool bindings and
+  session-result behavior; TASK-003A supplies the tracking core to preserve.
+- Source: `task/authorization-model/TASK-002` in `~/Documents/GitHub/wyrd`, pinned
+  to `05fc05138a0a72d59a2fd9b96fae5e6e4ad6f285`. This includes the recovery-contact
+  commit and the subsequent UI planning alignment. Merge the whole committed
+  revision, not selected feature commits or a moving branch tip.
+- Output: one integrated, verified baseline consumed by TASK-004, TASK-005 and later
+  experimentation work. No further tracking feature implementation belongs here.
+
+Before merging, inventory and preserve all tracked and untracked destination
+work, including R2/R3 and task/review status. Handle the known documentation-only
+[R3 correction](../review/task-002-r2-wt-571d0e4c2-20261123/TASK-002-R3-session-test-docs.md)
+before checkpointing: verify its two rustdoc edits, complete either only if still
+missing, run its formatting/content checks and record its implementation status.
+The R3 file already records passing evidence; confirm the current content rather
+than repeating completed work. Preserve historical review verdicts and carry
+forward unchanged behavioral evidence. No new task-review round is a prerequisite
+to this checkpoint, and this task does not initiate one.
+
+Execution of TASK-003B includes creating the local destination checkpoint commit
+and, after conflict resolution and successful verification, the local merge
+commit. The executing agent performs both; do not ask the caller to choose who
+commits or hand off with `MERGE_HEAD` set. Explicitly stage the inspected
+session/runtime, tests, packet and review files, including TASK-003B and its
+dependency updates; do not commit unrelated files or use a blanket `git add -A`.
+Record the checkpoint's full SHA. Do not discard work, silently stash it, push or
+change Git identity. The source worktree's uncommitted changes are excluded and
+need not be committed or stashed to merge the pinned source. Leave it untouched.
+
+Re-simulate against the destination checkpoint, then use `git merge --no-commit
+--no-ff 05fc05138a0a72d59a2fd9b96fae5e6e4ad6f285` and resolve conflicts at existing
+owners. Verify the resolved tree before creating the merge commit. After that
+commit, run `git merge-base --is-ancestor` separately for the checkpoint and the
+pinned source against HEAD, and record both successes and the merge SHA. At
+planning, `git merge-tree --write-tree
+--name-only HEAD 05fc05138` reported 24 conflicting paths; compile-time seams
+also exist in files that merge cleanly. If the caller selects a newer parent,
+refresh the source delta and conflict inventory before merging it.
+
+## Required integration work
+
+1. **Permissions.** Adopt the parent's pure contracts in
+   `crates/wyrd-spec/src/auth/permission.rs`, its runtime checker/re-exports and
+   general Card scopes. Port this branch's `PermissionScope::Tool(ToolId)`,
+   `tool_invoke` handling and exact external-tool scope tests to the relocated
+   owner. Do not restore the old runtime-owned contract or Verifier-only scope.
+   Update callers, including Cards service, hosted blocks, startup SYSTEM
+   authority and tests, for the new Permission/Card-scope and Principal shapes.
+   Preserve current experiment access for tenant-wide editor/admin grants;
+   per-Experiment authorization is a separate follow-up.
+2. **External MCP and boot.** Replace `OperatorKeys` with the existing cheap-clone
+   `OperatorSecrets` and its `open(tenant, &stored)` KMS path in
+   `wyrd-server/src/mcp/external.rs`, updating construction and callers. Keep the
+   tenant read committed before awaiting secret opening. Preserve registration,
+   `[mcp]` configuration and egress policy alongside `[kms]` and the parent's
+   startup refusal. Keep `WyrdTestServer::with_mcp_registrations`; adopt its KMS
+   setup and drop obsolete `sealing_keyring` usage. Credential-open failure
+   refuses the affected invocation, without forwarding Wyrd caller credentials
+   or stopping unrelated server capabilities.
+3. **Bifrost tracking.** The parent removes `DomainTable::FENCED_ONLY` and
+   `BuiltinTableDefinition.fenced_only`; remove the five `FENCED_ONLY` constant
+   declarations from the experiment table implementations and adapt their assertion
+   to the parent's shared acceptance and replay model. Preserve accepted-only
+   recovery, deterministic batch identities,
+   idempotent retry and partial-delivery/completeness behavior. Do not restore a
+   per-table lifecycle flag. The five history tables—runs, parameters, metrics,
+   hardware and associations—remain in Bifrost. PostgreSQL remains responsible
+   for existing running-state coordination and Card registry data.
+4. **Migration collision.** Both branches use version `20261121000000`. For the
+   branch-only `experiment_hardware_rows.sql`, establish whether it has been
+   applied to a database that must be retained. If it is unpublished and used
+   only by disposable fixtures, give it a unique version greater than the pinned
+   parent's maximum (`20261123000000` at planning) and use fresh repository test
+   databases. Preserve its SQL behavior. Never rename an applied migration in a
+   retained database, reset that database or patch SQLx history automatically;
+   report the required migration-history decision before proceeding on that path.
+5. **Consumers and generated outputs.** Reconcile the conflicting Rust, Python
+   and TypeScript tests/fixtures, including Python `verify/__init__.py` and its
+   authored `.pyi` exports. Preserve registration, imports and `__all__` parity.
+   Keep the external-tool security section within the parent's new permission
+   model, and reconcile the two verification guides. Correct the server manifest
+   comment that says it is never an MCP client. Regenerate workspace-hack with
+   the existing Hakari commands under mise; validate the auto-merged Cargo.lock.
+   Run `codegen:regen`, `docs:generate` and any affected native declaration build
+   from their owners. Do not hand-merge generated files or generate Python stubs.
+
+Paths locate work, not an allowlist. Follow compiler and regression failures to
+all consumers needed for this integration. Add no compatibility alias, credential
+owner, tracking store, new feature or permission widening. Preserve existing
+security, tenancy, resource bounds and recording acknowledgement boundaries.
+Report a material contract or retained-data decision rather than inventing one.
+
+## Acceptance and execution evidence
+
+Use these entries as the implementation record. Add actual assertion locations,
+exact commands, outcomes and limitations in place; no RED evidence is required.
+
+1. **Both inputs survive.** Record source, destination checkpoint and integrated
+   revisions. Verify both fixed inputs are ancestors of the completed merge,
+   inspect resolutions against both parents, and confirm the destination's
+   checkpointed session/runtime and task-status changes remain. No unresolved
+   conflicts or source-worktree mutations remain. Evidence: pending.
+2. **Existing Agent and MCP journeys still work.** Exercise session tool results
+   through response construction and journal replay; failed results and media
+   retain their meaning. Through the booted server and independent remote
+   fixture, runtime/startup registrations resolve the same exact Mcp identity;
+   protected calls use that tenant's integration credential. Other-tenant,
+   destination, revoked-source and exact-tool refusals still prevent upstream
+   calls. Prove the new permission owner and KMS wiring through the existing
+   contract, runtime and public MCP tests. Evidence: pending.
+3. **Tracking still uses Bifrost correctly.** Run existing real-server/SDK,
+   HTTP/MCP and CLI journeys against repository Postgres and Bifrost. Parameters,
+   metrics, hardware, associations and Run history remain readable; partial
+   delivery retains accepted batches, retry does not duplicate observations, and
+   terminal status does not falsely establish completeness. Run parent replay
+   owner coverage and establish that accepted history survives restart while
+   rejected rows remain rejected. Reuse existing coverage; add a focused case
+   only if that cross-branch behavior is otherwise unproved. Evidence: pending.
+4. **Parent behavior and projections survive.** Run affected auth/KMS/gateway
+   regression journeys, including the committed recovery-contact path, and
+   affected SDK authoring/verification tests. Migration application/idempotency,
+   generated-output checks, authored Python exports/stubs and native TypeScript
+   declarations pass. Record the disposable/retained migration determination;
+   fresh database success is not retained-database upgrade proof. Evidence: pending.
+
+Run Cargo work sequentially. Existing focused starting commands, from repo root:
+
+```bash
+mise exec -- cargo nextest run --locked -p wyrd-skald-agent --test integration -E 'test(/^(loop_responses|session_conversion|session_journal)::/)'
+mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(/auth::permission/)'
+mise exec -- cargo nextest run --locked -p wyrd-runtime --lib -E 'test(/permission::/)'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(/^external::pg_tests::/) | test(/experiments::pg_tests::an_agent_records_and_reads_a_trial/)'"
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E 'test(/^experiment_tracking::/)'"
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^experiment_tracking::/) | test(/^authoring::/)'"
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo test --locked -p wyrd-cli --test cli experiment_journey -- --test-threads=1"
+mise run test:bifrost:integration:redux
+mise run test:sql
+mise run test:identity:journey
+mise run test:gateway:journey
+```
+
+Confirm the tests selected with nextest list and revalidate against the merged
+`mise.toml`; record equivalent commands if an owner moved. Also select the actual
+Agent tool-source, parent auth/contact, KMS and startup regression tests from
+their owners; record their focused invocations rather than inventing test names.
+Use existing `py:setup`, `ts:build` and `ts:build:testing` setup and the
+Postgres-owning Python/TypeScript integration runners to execute the touched
+authoring and verification journeys. Unit tests alone do not replace journeys.
+
+Finish with `mise run fmt`, `lints`, `check:workspace-hack`, `check:deps`,
+`check:tenant-isolation`, `codegen:check` and `docs:check`, plus affected Python
+format/lint/type checks and TypeScript format/lint/type/native-declaration checks.
+Run `git diff --check`. Preserve test assertions and required dependencies; do not
+weaken a gate to make the merge pass. Do not run the aggregate `gate` or repeat
+equivalent broad lanes without a concrete need.
+
+Completion means the fixed parent and destination checkpoint are integrated,
+the local merge commit exists, both ancestry checks pass, all required regression
+proof is recorded, and TASK-004/TASK-005 have a verified baseline. Include final
+task status and verification evidence in the local completion commit; a separate
+evidence-only commit after the merge is permitted when needed to record the merge
+SHA and ancestry results. Do not leave an unresolved merge or report an
+uncommitted merge as complete. If verification fails, repair in-scope failures
+before finalization; a material blocker is reported as incomplete, not success.
+
+This edit prepares the task; merge execution starts when the caller directs
+execution of TASK-003B. That execution includes the local commits described
+above, without another commit-ownership question. It does not include a push,
+database reset or further feature implementation.

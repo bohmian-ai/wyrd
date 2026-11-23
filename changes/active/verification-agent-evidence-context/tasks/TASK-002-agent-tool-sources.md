@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-agent-evidence-context
 spec_revision: 9
 requirements: [REQ-010, REQ-013]
@@ -238,11 +238,12 @@ Append assertion locations, exact commands, RED/GREEN and limitations here.
    - Limitation: external calls use the Mcp Card's registered connection;
      no assertion inspects the upstream request for absent Wyrd caller
      credentials.
-5. **Measure local overhead** (REQ-013). Use existing verification profiling with
-   deterministic model fixtures to compare representative bound internal reads to
-   the existing local path. Report CPU/allocations/latency and backend waits; traces
-   establish no self-HTTP, per-call connection/runtime or discovery. This is a
-   measurement, not a numerical performance gate or a new benchmark framework.
+5. **Historical local-overhead measurements (not an acceptance requirement).**
+   The maintainer removed required benchmark work on 2026-11-23. The following
+   results are retained as historical diagnostic evidence; no additional runs,
+   allocations/backend-wait measurements or comparisons are owed. Existing
+   functional no-self-HTTP and resource-reuse assertions remain under scenarios
+   1 and 2.
 
    - **Evidence: measured at smoke scale only (diagnostic, not a
      qualification).** `mise run bench:l2:verification -- --smoke --allow-dirty`
@@ -278,7 +279,6 @@ Agent authoring/lifetime tests. Runners: `mise run test:skald`,
 `mise run test:wyrd`, `mise run test:bifrost:journey:mcp`,
 `mise run test:rust-sdk:journey`, `mise run py:test:integration`,
 `mise run ts:test:integration`. Record actual new test selectors before RED.
-Use `mise run bench:l2:verification` only for the scoped performance measurement,
-not a CI assertion. Run Rust format/lints, check:deps, codegen:check and changed
+No benchmark is required. Run Rust format/lints, check:deps, codegen:check and changed
 Python/TypeScript export/type/N-API checks. No standalone Tool Card or dispatch
 queue is in scope.

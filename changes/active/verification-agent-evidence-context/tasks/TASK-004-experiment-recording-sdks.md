@@ -5,7 +5,7 @@ status: proposed
 spec: SPEC-verification-agent-evidence-context
 spec_revision: 8
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009]
-depends_on: [TASK-003A]
+depends_on: [TASK-003A, TASK-003B]
 ---
 
 # Publish experiment results and sample hardware from all SDKs
@@ -18,6 +18,8 @@ training errors and optional hardware observation works through the shared clien
 
 This handoff consumes TASK-003A and draft spec revision 8. Owning architecture is
 updated; explicit approval of revision 8 remains prerequisite to implementation.
+TASK-003B supplies the verified authorization-parent integration baseline before
+this recording work resumes; it adds no tracking behavior or spec prerequisite.
 
 Follow [the tracking interface](../spec.md#public-tracking-interface-appendix),
 [publication design](../design/experiment-public-interface.md#artifacts-plots-and-tables)

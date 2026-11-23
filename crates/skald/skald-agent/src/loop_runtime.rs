@@ -118,6 +118,7 @@ impl Agent {
                         content: input.to_owned(),
                         call_id: None,
                         media: Vec::new(),
+                        failed: false,
                         exchange: None,
                     },
                 )
@@ -524,6 +525,7 @@ impl Agent {
                     .unwrap_or_default(),
                 call_id: None,
                 media: Vec::new(),
+                failed: false,
                 exchange: None,
             };
             if tool_calls.is_empty() {
@@ -581,6 +583,7 @@ impl Agent {
                                 content: correction,
                                 call_id: None,
                                 media: Vec::new(),
+                                failed: false,
                                 exchange: None,
                             },
                         )
@@ -739,9 +742,9 @@ impl Agent {
             for (_, turn) in results {
                 if let ConversationTurn::ToolResult {
                     call_id,
+                    ok,
                     content,
                     media,
-                    ..
                 } = &turn
                 {
                     exchange.results.push(SessionTurn {
@@ -749,6 +752,7 @@ impl Agent {
                         content: content.to_string(),
                         call_id: Some(call_id.clone()),
                         media: media.clone(),
+                        failed: !ok,
                         exchange: None,
                     });
                 }

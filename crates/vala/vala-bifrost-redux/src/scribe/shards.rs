@@ -9194,13 +9194,18 @@ mod tests {
     /// and, because the group's fences commit together, none is durable. A
     /// next-epoch owner replays the same WAL against `PostgreSQL` and restores
     /// none of the never-accepted attempts; a retry of the same IDs
-    /// acknowledges every batch and holds each row once.
+    /// acknowledges every batch and holds each row once. A third-epoch owner
+    /// then replays both attempts' WAL against the same `PostgreSQL` fences
+    /// and restores each accepted batch once: the retry's records are the
+    /// fenced ones, and the first attempt's still restore nothing.
     ///
     /// # Panics
     ///
     /// Panics if the fixture cannot start, the group does not block on the last
-    /// fence, any ACK precedes the crash, replay fails, replay restores a row,
-    /// or the retry does not hold each row once.
+    /// fence, any ACK precedes the crash, replay fails, the first replay
+    /// restores a row, the retry does not hold each row once, the retry leaves
+    /// a batch unfenced, or the second replay does not restore each accepted
+    /// batch exactly once.
     #[tokio::test]
     async fn group_commit_crash_between_sync_and_fence_restores_nothing() {
         let database = wyrd_dev_fixtures::pg::PgFixture::start()
@@ -9303,6 +9308,29 @@ mod tests {
             ack.await.expect("retry ACK").expect("retry succeeds");
         }
         assert_eq!(rows(&owner), batch_ids.len());
+
+        drop(owner);
+        let accepted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM vala.scribe_batch_commits WHERE data_tenant_id = $1 \
+             AND batch_id = ANY($2) AND wal_writer_epoch = 2",
+        )
+        .bind(key.tenant.as_uuid())
+        .bind(batch_ids.as_slice())
+        .fetch_one(&superuser)
+        .await
+        .expect("accepted fence rows");
+        assert_eq!(
+            usize::try_from(accepted).expect("fence count fits usize"),
+            batch_ids.len(),
+            "the acknowledged retry holds every batch's fence"
+        );
+        let (mut owner, budget, command_tx, wal, stream) = open_owner(3);
+        replay_into_owner(&mut owner, &wal, stream, command_tx, &budget).await;
+        assert_eq!(
+            rows(&owner),
+            batch_ids.len(),
+            "each accepted batch restores once beside its never-accepted attempt"
+        );
     }
 
     /// A batch a fence accepted under another table version holds its tenant

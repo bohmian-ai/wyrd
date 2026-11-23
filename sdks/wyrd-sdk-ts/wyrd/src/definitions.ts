@@ -658,7 +658,7 @@ export class Agent extends AuthoredCard {
   }
 
   /**
-   * Append one entry to `tool_sources`; a repeated Mcp source is refused at validation.
+   * Append one entry to `tool_sources`; Mcp sources naming the same exact version are combined, any other repeated Mcp name is refused at validation.
    *
    * @param item - The entry.
    * @returns This value.

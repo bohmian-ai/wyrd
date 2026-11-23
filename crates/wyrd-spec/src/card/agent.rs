@@ -129,18 +129,25 @@ pub enum ToolId {
 }
 
 impl From<BuiltinTool> for ToolId {
+    /// The identity of built-in `tool`: its wire name, unchanged. Never an
+    /// external identity, whatever the name.
     fn from(tool: BuiltinTool) -> Self {
         Self::Builtin(tool)
     }
 }
 
 impl From<ExternalTool> for ToolId {
+    /// The identity of external `tool`: its exact `Mcp` Card UID and
+    /// upstream name, both unchanged, so it never equals a built-in.
     fn from(tool: ExternalTool) -> Self {
         Self::External(tool)
     }
 }
 
 impl PartialEq<BuiltinTool> for ToolId {
+    /// Whether this identity is exactly the built-in `other`. An external
+    /// tool equals no built-in, even one whose upstream name is spelled the
+    /// same.
     fn eq(&self, other: &BuiltinTool) -> bool {
         matches!(self, Self::Builtin(tool) if tool == other)
     }
@@ -280,14 +287,17 @@ impl<F: PromptForm> AgentSpec<F> {
     ///
     /// # Errors
     /// Returns the refusal text when a name is no built-in, `tool_names`
-    /// repeats one, or two `mcp` sources select the same Card name, whose
-    /// qualified tool names would collide.
+    /// repeats one, or two `mcp` sources select the same Card name without
+    /// both naming the same exact version, so their qualified tool names
+    /// could collide.
     pub fn builtin_tools(&self) -> Result<Vec<BuiltinTool>, String> {
         self.selected().map(|(tools, _)| tools)
     }
 
     /// What each `mcp` source selects, in source order, with the
-    /// `tool_names` entries under its `<name>.` prefix. Pure: no IO; the
+    /// `tool_names` entries under its `<name>.` prefix. Sources naming the
+    /// same exact version are one selection: the union of their `only`
+    /// names, or the whole catalog when either selects it. Pure: no IO; the
     /// host resolves each against the registered server when an invocation
     /// starts.
     ///
@@ -307,7 +317,7 @@ impl<F: PromptForm> AgentSpec<F> {
             BuiltinTool::from_name(name).ok_or_else(|| format!("{name} is not a built-in tool"))
         };
         let mut tools = Vec::with_capacity(self.tool_names.len());
-        let mut sources = Vec::new();
+        let mut sources: Vec<McpSelection> = Vec::new();
         for name in &self.tool_names {
             if self.tool_sources.iter().any(|source| source.owns(name)) {
                 continue;
@@ -318,7 +328,7 @@ impl<F: PromptForm> AgentSpec<F> {
             }
             tools.push(tool);
         }
-        for (index, source) in self.tool_sources.iter().enumerate() {
+        for source in &self.tool_sources {
             let only = match source {
                 ToolSource::Wyrd { only } => only,
                 ToolSource::Mcp {
@@ -326,11 +336,21 @@ impl<F: PromptForm> AgentSpec<F> {
                     version,
                     only,
                 } => {
-                    let repeated = self.tool_sources[..index].iter().any(
-                        |earlier| matches!(earlier, ToolSource::Mcp { name: other, .. } if other == name),
-                    );
-                    if repeated {
-                        return Err(format!("mcp source {name} is selected more than once"));
+                    if let Some(earlier) = sources.iter_mut().find(|s| s.name == *name) {
+                        // Only the same explicit version is certainly the
+                        // same registration; anything else could bind two
+                        // Cards under one qualified name.
+                        if version.is_none() || earlier.version != *version {
+                            return Err(format!("mcp source {name} is selected more than once"));
+                        }
+                        earlier.only = match (earlier.only.take(), only) {
+                            (Some(mut names), Some(more)) => {
+                                names.extend(more.iter().cloned());
+                                Some(names)
+                            }
+                            _ => None,
+                        };
+                        continue;
                     }
                     let prefix = format!("{name}.");
                     sources.push(McpSelection {
@@ -932,6 +952,69 @@ mod agent_spec_tests {
                 agent(json!([]), sources.clone()).is_err(),
                 "{sources} is refused"
             );
+        }
+    }
+
+    /// Two `mcp` sources naming the same explicit exact version are one
+    /// selection of that registration: disjoint and overlapping `only` lists
+    /// select each tool once, and a whole-catalog entry keeps the whole
+    /// catalog. Sources that could bind different Cards under one name are
+    /// still refused.
+    ///
+    /// # Panics
+    /// Panics when a compatible repeat is refused or selects a tool twice,
+    /// or a competing identity is admitted.
+    #[test]
+    fn same_exact_mcp_source_selections_form_a_union() {
+        use serde_json::{Value, json};
+
+        let selections = |sources: Value| {
+            serde_json::from_value::<AgentSpec>(json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+                "tool_sources": sources,
+            }))
+            .expect("sources decode")
+            .mcp_selections()
+        };
+        let exact = |only: Value| json!({"kind": "mcp", "name": "mlflow", "version": "1.0.0", "only": only});
+
+        let disjoint = selections(json!([exact(json!(["search_runs"])), exact(json!(["get_run"]))]))
+            .expect("disjoint narrowing of one exact source is a union");
+        assert_eq!(disjoint.len(), 1, "one registration, one selection");
+        assert_eq!(disjoint[0].required(), ["search_runs", "get_run"]);
+        assert!(!disjoint[0].selects("delete_run"));
+
+        let overlapping = selections(json!([
+            exact(json!(["search_runs", "get_run"])),
+            exact(json!(["get_run", "delete_run"])),
+        ]))
+        .expect("overlapping narrowing of one exact source is a union");
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(
+            overlapping[0].required(),
+            ["search_runs", "get_run", "delete_run"],
+            "each selected tool once"
+        );
+
+        let whole = selections(json!([
+            exact(json!(["search_runs"])),
+            {"kind": "mcp", "name": "mlflow", "version": "1.0.0"},
+        ]))
+        .expect("a whole-catalog repeat is a union");
+        assert!(whole.len() == 1 && whole[0].selects("delete_run"));
+
+        for (sources, why) in [
+            (
+                json!([exact(json!(["search_runs"])), {"kind": "mcp", "name": "mlflow", "version": "2.0.0"}]),
+                "two versions under one name",
+            ),
+            (
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow"}]),
+                "a repeated unversioned source",
+            ),
+        ] {
+            assert!(selections(sources).is_err(), "{why} is refused");
         }
     }
 

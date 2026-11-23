@@ -3,9 +3,9 @@ id: TASK-004
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 8
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009]
-depends_on: [TASK-003]
+depends_on: [TASK-003A]
 ---
 
 # Publish experiment results and sample hardware from all SDKs
@@ -16,10 +16,15 @@ training errors and optional hardware observation works through the shared clien
 
 ## Flow and owners
 
+This handoff consumes TASK-003A and draft spec revision 8. Owning architecture is
+updated; explicit approval of revision 8 remains prerequisite to implementation.
+
 Follow [the tracking interface](../spec.md#public-tracking-interface-appendix),
 [publication design](../design/experiment-public-interface.md#artifacts-plots-and-tables)
 and [hardware baseline](../spec.md#hardware-fields-and-sampling-reuse).
-TASK-003 supplies exact Run handles, writer/lifecycle and query/server contracts.
+TASK-003A supplies revised Run handles, writer/lifecycle, query/server contracts
+and the native log_table registration/Arrow-ingest core. Project that core through
+Python/TypeScript here; do not reimplement registration or completeness.
 Extend wyrd-client with publication helpers using existing Cards declaration,
 serialization, upload/download and storage activation. Add portable sampling here,
 not in each wrapper. OpsML's inspected HardwareMetricLogger and HardwareQueue are
@@ -34,17 +39,18 @@ owned durable state or ad hoc Tokio runtimes. Include SDK examples/docs and affe
 fixture/schema projections. Python-only framework conversion stays at that edge;
 Rust/TS have no log_model. Their log_card links exact Models.
 
-Inputs are TASK-003's writer, ordinary Cards/exact references and local files,
-rendered image bytes or portable TableData. Outputs are ordinary exact Artifact/
-Model/Data references and queued Run associations, queryable tracking/hardware
-history consumed by TASK-005/006/008. No public flush, raw model auto-construction,
-new analytical table for log_table or GPU collector.
+Inputs are TASK-003A's writer/table-output core, ordinary Cards/exact references
+and local files, rendered image bytes or supported typed tabular inputs. Outputs
+are ordinary exact Artifact/Model/Data references, native resolved Bifrost table
+references, queued Run associations and queryable tracking/hardware history
+consumed by TASK-005/006/008. No public flush, raw model auto-construction,
+per-Run result table or GPU collector.
 
 ## Acceptance scenarios, in implementation order
 
 Append actual assertion locations, exact commands, RED/GREEN and limitations.
 
-1. **Managed typed recording reads back** (REQ-001–005). Using TASK-003's real
+1. **Managed typed recording reads back** (REQ-001–005). Using TASK-003A's real
    server/core, open a Python context and TS withRun, log typed Parameter/Metric
    values, then return normally and read the finished Run. Enter creates no second
    Run; read-only results open no writer. Run the equivalent explicit awaited Rust
@@ -54,14 +60,15 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    checks. Missing wrappers should be the first RED, not a fake Rust emulation of
    Python/Node lifetime.
 2. **Publish and immediately use an association** (REQ-003, REQ-006–007).
-   On a live handle, log a Data Card/exact reference then immediately pass its
-   returned reference into a Metric before analytical visibility. Log a plot,
-   portable table, text, JSON, a file/directory and an existing Artifact; link exact
+   On a live handle, log a Data Card/exact reference and immediately record a
+   Run-scoped Metric before analytical visibility. Log a plot,
+   native table, text, JSON, a file/directory and an existing Artifact; link exact
    input/output Cards/context. Existing attachment does not upload again; helpers
-   return ordinary exact references readable through Cards and TASK-003 queries.
+   return ordinary exact Card references or the native table's resolved Bifrost
+   reference, readable through TASK-003A's recorded-result queries and Oracle.
    Python log_model uses existing Card serialization; other SDKs link via log_card.
    Tier 1 three-SDK scientist journeys, including supported dataframe/Matplotlib
-   conversions in Python only. Table cells/nulls retain ordered scalar structure;
+   conversions in Python only. Table values/nulls preserve their typed schema;
    unsupported framework/object values require explicit conversion.
 3. **Snapshots and publication failure remain usable** (REQ-004, REQ-006).
    Reuse a logical path with changed content: current output changes, exact prior
@@ -87,7 +94,10 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    before drain and cannot leave a sampler alive. Tier 2 sampler/counter tests plus
    real Tier 1 SDK readback on macOS arm64/Linux x86_64/Linux arm64; no synthetic
    host load. Capture actual platform coverage rather than assuming source reuse
-   proves it. Hardware points share the metrics table; no fifth history table.
+   proves it. Hardware points use TASK-003A's separate hardware table and total.
+   Read samples through the shared bounded Bifrost query API, preserving exact
+   Run/Experiment, time bounds, producer/resource series and observed_at/sequence/
+   ordinal continuation. HardwareRecording remains enabled/limitation metadata.
 
 ## Verification owners and runners
 

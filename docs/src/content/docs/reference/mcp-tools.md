@@ -54,6 +54,21 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 
 `cards.list.filter` is a query string, such as `labels.env = "prod" and labels.deprecated not exists`, over `labels.<key>`, `annotations.<key>`, and `attributes.<key>`, with `=`, `in`, `not exists`, `and`, `or`, and `not`; at most 64 predicates. A caller passes `next_cursor` back unchanged with the same filters. Missing and foreign-tenant Cards look the same. `verification.execute` refuses a scheduled drift Verifier.
 
+## Experiment tracking
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `experiments.get_run` | `cards:read` | `{run_id}` → RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, hardware state, table outputs, and whether its recording is `pending` or `complete` |
+| `experiments.search_runs` | `cards:read` | RunQuery → `{items, next_cursor, recording}` | Find Runs by Experiment, status, labels, parameters, latest metrics, associated Cards, source, and start, end, or metric observation time; latest finished first unless `sort` says otherwise |
+| `experiments.get_metric_history` | `cards:read` | `{run_id, name, observed_from?, observed_before?, order?, direction?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples, in recorded order unless `order` says otherwise |
+| `experiments.list_artifacts` | `cards:read` | `{run_id, path?, history?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page a Run's named outputs |
+| `experiments.start` | `cards:write` | StartRunRequest → RunSummary | Start one Run; a missing named Experiment is declared |
+| `experiments.resume` | `cards:write` | `{run_id}` → RunSummary | Check that an unfinished Run can be continued |
+| `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, labels, Card associations, and hardware samples |
+| `experiments.end` | `cards:write` | `{run_id}` plus EndRunRequest → RunSummary | End a Run as `finished`, `failed`, or `killed` |
+
+Each write carries an `idempotency_key`. Repeating a request with its key changes nothing; the same key with other content is refused. An accepted write is durable before it is readable: a read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
+
 ## Bifrost
 
 | Tool | Permission | Input → output | Purpose |
@@ -142,4 +157,10 @@ A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem wit
 | Code | Cause |
 | --- | --- |
 | `WYRD_QUERY_400_INVALID_SYNTAX` | Malformed `cards.list` filter |
+| `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | The Run does not exist or the caller cannot read it |
+| `WYRD_EXPERIMENT_409_RUN_CLOSED` | A record or resume named a Run that already ended |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter was recorded again with another value |
+| `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` | An `idempotency_key` was reused with other content |
+| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | A Run was ended again with another status; ending again with the status it has succeeds |
+| `WYRD_EXPERIMENT_422_INVALID_INPUT` | A tracking request, page size, or cursor is invalid |
 | `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE` | The query result is too large to return |

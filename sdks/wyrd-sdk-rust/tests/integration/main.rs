@@ -14,6 +14,8 @@ mod declare_and_pull;
 mod deferred_evidence;
 /// Queued work, acknowledged only once durably admitted.
 mod durable_verifier_work;
+/// Experiment trials recorded and read back through the tracking handle.
+mod experiment_tracking;
 mod gateway_admin;
 /// Google Gemini Decisions through the Gateway, as checks and natively.
 mod gateway_decisions;

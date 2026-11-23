@@ -3,7 +3,7 @@ id: TASK-008
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 8
 requirements: [REQ-021]
 depends_on: [TASK-004, TASK-005, TASK-007]
 ---
@@ -17,6 +17,9 @@ gpt-6-luna and reports measured usage.
 
 ## Flow and owners
 
+This handoff targets draft spec revision 8; implementation requires its explicit
+approval. The connected Artifact download/open outcome remains unchanged.
+
 Use [smoke contract](../spec.md#connected-smoke-publish-submit-wait-inspect) and
 [approved executable smoke design](../design/observable-scenarios.md#maintainer-required-executable-review-smoke).
 Extend sdks/wyrd-sdk-python/tests/smoke and its conftest, existing WyrdTestServer,
@@ -26,6 +29,10 @@ observe.verify and sweeps providers; that cannot substitute for this new submit/
 wait + tracking-discovery journey. Keep its existing behavior intact.
 
 TASK-004 supplies public recording/publication and true read-visible Run outputs;
+its TASK-003A core uses native log_table. Publish the smoke's downloadable table
+as an actual CSV/JSON Artifact through ordinary file publication, rather than
+assuming log_table creates a file. This preserves the existing download/open
+proof without adding a native table reader to Artifact inspection.
 TASK-005 supplies discover/list/download/workspace-open with actual pixels/cells;
 TASK-007 supplies the connected small-budget compaction/recovery proof. Use these
 real outputs through the same public paths, not a fake tracking backend, prebound

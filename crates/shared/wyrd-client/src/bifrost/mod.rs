@@ -72,6 +72,9 @@ pub use wyrd_queue::QueueConfig;
 /// The physical compaction type a [`TableConfig`] declares, re-exported so SDK
 /// users name it through this public Bifrost surface.
 pub use wyrd_spec::vala::api::CompactionTypeWire;
+/// The physical layout a [`TableConfig`] declares, re-exported so SDK users
+/// name it through this public Bifrost surface.
+pub use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// One typed positional bind value for [`Bifrost::sql`] and its siblings.
 pub use wyrd_spec::vala::api::QueryParam;
 

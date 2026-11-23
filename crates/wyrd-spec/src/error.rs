@@ -2533,6 +2533,90 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
+    /// No Run matches the identity, or the caller may not read it.
+    #[error("[WYRD_EXPERIMENT_404_RUN_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_404_RUN_NOT_FOUND",
+        status = 404,
+        title = "No Run matches the supplied identity",
+        remediation = "Check the Run id and that the caller may read its Experiment in the current tenant."
+    )]
+    ExperimentRunNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A tracking value, path, query, or source violates the published contract.
+    #[error("[WYRD_EXPERIMENT_422_INVALID_INPUT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_422_INVALID_INPUT",
+        status = 422,
+        title = "Experiment tracking input is invalid",
+        remediation = "Correct the field details.field names as details.reason describes, then send the request again."
+    )]
+    ExperimentInvalidInput {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A parameter already has a different value in this Run.
+    #[error("[WYRD_EXPERIMENT_409_PARAMETER_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT",
+        status = 409,
+        title = "Parameter already has a different value",
+        remediation = "A parameter's first value is fixed for its Run: record changed hyperparameters in another Run."
+    )]
+    ExperimentParameterConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A write or resume targets a terminal Run, or a child names a parent that is not running.
+    #[error("[WYRD_EXPERIMENT_409_RUN_CLOSED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_409_RUN_CLOSED",
+        status = 409,
+        title = "Run is closed",
+        remediation = "A finished, failed, or killed Run accepts no records, resume, or child Runs: start another Run."
+    )]
+    ExperimentRunClosed {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// An end names a terminal status other than the one recorded.
+    #[error("[WYRD_EXPERIMENT_409_STATUS_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_409_STATUS_CONFLICT",
+        status = 409,
+        title = "Run already ended with another status",
+        remediation = "Read the Run to see its recorded terminal status; ending again with that status succeeds."
+    )]
+    ExperimentStatusConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A request idempotency key was reused with changed content.
+    #[error("[WYRD_EXPERIMENT_409_REQUEST_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_EXPERIMENT_409_REQUEST_CONFLICT",
+        status = 409,
+        title = "Idempotency key was reused with changed content",
+        remediation = "Retry the original request unchanged, or send the new content under a new idempotency key."
+    )]
+    ExperimentRequestConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
     /// The repository is not both selected by the tenant and currently accessible to its installation.
     #[error("[WYRD_GITHUB_403_REPOSITORY_INACCESSIBLE] {message}")]
     #[wyrd_error(
@@ -4321,6 +4405,12 @@ impl WyrdError {
             | Self::GithubNotConnected { message, details }
             | Self::GithubConnectionRefused { message, details }
             | Self::GithubConnectionConflict { message, details }
+            | Self::ExperimentRunNotFound { message, details }
+            | Self::ExperimentInvalidInput { message, details }
+            | Self::ExperimentParameterConflict { message, details }
+            | Self::ExperimentRunClosed { message, details }
+            | Self::ExperimentStatusConflict { message, details }
+            | Self::ExperimentRequestConflict { message, details }
             | Self::GithubRepositoryInaccessible { message, details }
             | Self::GithubWebhookRefused { message, details }
             | Self::GithubRequestInvalid { message, details }
@@ -4484,6 +4574,26 @@ impl WyrdError {
         Self::QueryTooComplex {
             message: message.into(),
             details: serde_json::json!({ "cap": cap, "actual": actual, "limit": limit }),
+        }
+    }
+
+    /// Construct [`WyrdError::ExperimentInvalidInput`] naming the refused
+    /// `field` and why it was refused.
+    #[must_use]
+    pub fn experiment_invalid_input(field: impl Into<String>, reason: impl Into<String>) -> Self {
+        let (field, reason) = (field.into(), reason.into());
+        Self::ExperimentInvalidInput {
+            message: format!("{field}: {reason}"),
+            details: serde_json::json!({ "field": field, "reason": reason }),
+        }
+    }
+
+    /// Construct [`WyrdError::ExperimentRunNotFound`] for `run_id`.
+    #[must_use]
+    pub fn experiment_run_not_found(run_id: &str) -> Self {
+        Self::ExperimentRunNotFound {
+            message: "no such Run is visible to this caller".to_owned(),
+            details: serde_json::json!({ "run_id": run_id }),
         }
     }
 

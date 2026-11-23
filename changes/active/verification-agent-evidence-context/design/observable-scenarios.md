@@ -7,6 +7,7 @@ Status: journeys/scenarios approved by the maintainer; not a specification, task
 | Scenario | User journey and observable outcome |
 |---|---|
 | Record and compare trials | A scientist opens two Runs in one Experiment through the first-class SDKs, records typed/dictionary parameters and step metrics, associates exact input/output Cards and publishes plots/tables. While a Run is active, reads and the approved UI show advancing steps without flush or end. Finishing records a terminal state and complete data becomes queryable. Both trials remain separately retrievable/comparable with the same producing provenance. |
+| Search and compare through optional filters | The scientist supplies or omits independent Run-date and metric-observation bounds, filters native parameters/Run associations, compares selected Runs by named metrics and requests top results with an explicit direction. Equivalent API and direct-SQL requests select the same population; UI date presets are explicit inputs. Missing metric values remain missing, obsolete observations do not satisfy latest-value filters, and chart windows never truncate completeness counts. These revised cases require the next spec amendment before task acceptance is changed. |
 | Inspect mounted Artifacts | An Agent is given an existing exact Artifact mount. It lists files, opens a plot and reads selected prediction columns/rows. Its outgoing model request actually contains the selected image pixels and table values, and its result can cite those exact source locations. Reading metadata or receiving a path alone does not establish visual inspection. |
 | Discover and download independently of a PR | A later PR references a Model whose experiments were produced earlier. The Agent finds a related completed Run, lists its Artifact files, downloads a selected file into /work and opens it. The downloaded digest matches the selected file; the judgment retains both the reviewed PR identity and the earlier producing Run/commit. No matching experiment or insufficient provenance is reported honestly rather than fabricated as candidate-code validation. |
 | Consume newly published CI output | Review starts before its declared deferred plot/table input is available. Existing independent work can proceed; the waiting consumer resumes when the matching CI publication arrives and inspects that exact version. Another tenant, commit or input publication cannot replace it; timeout/conflict remain observable failures under existing rules. |
@@ -38,7 +39,10 @@ Use real SDK → WyrdTestServer/repository Postgres → shared server/Bifrost/st
 
 The single-writer Run lifecycle, standard external MCP startup/runtime registration,
 source selection, resource bounds and common Skald accounting are settled in spec
-revision 6. These scenarios guide the eight task acceptance lists; private reader,
+revision 7. Draft revision 8 and the owning architecture now record the agreed
+tracking replacement, inherited identity Blooms and shared hardware sample reads;
+affected task implementation awaits explicit approval of that amended spec.
+These scenarios guide the eight task acceptance lists; private reader,
 provider calculation and physical tuning decisions belong to implementation.
 No runtime evidence is claimed by this design document.
 

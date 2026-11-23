@@ -131,10 +131,13 @@ impl SystemReadAuthority {
 
     /// The registered UID of `table` in `tenant`, or `None` when unregistered.
     ///
+    /// Also the identity an experiment output binding is checked against when
+    /// it is admitted and when its rows are counted.
+    ///
     /// # Errors
     /// Returns [`SystemReadAuthorityError::Unavailable`] when the catalog read
     /// fails or the stored UID is malformed.
-    async fn table_uid(
+    pub(crate) async fn table_uid(
         state: &AppState,
         tenant: DataTenantId,
         table: &TableRef,

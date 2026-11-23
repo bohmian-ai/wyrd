@@ -21,8 +21,8 @@ pub mod verifier;
 
 pub use crate::ids::{ColumnName, FeatureName, QueryName, SplitName};
 pub use common::{
-    AgentInterface, CredentialRef, Governance, MetricEntry, NonSecretValue, ObservationHooks,
-    ParameterValue, ProtocolProfile,
+    AgentInterface, CredentialRef, Governance, NonSecretValue, ObservationHooks, ParameterValue,
+    ProtocolProfile,
 };
 pub use data::{ColValue, Inequality};
 pub use field::{Dim, FieldSpec};

@@ -5,7 +5,8 @@
 //! isolation and fairness, spill accounting, peer security, Scribe tail
 //! fencing, cancellation and terminal recovery, read-audit staging, the public gRPC
 //! frame-parity and resource-release journeys, the typed Vala route cut, and the
-//! Oracle production-telemetry contract.
+//! Oracle production-telemetry contract, plus the scanned work of experiment
+//! tracking reads over published tracking data.
 //!
 //! Setup: Postgres plus a booted server; the peer journey stands up a
 //! three-server follower cluster.
@@ -35,3 +36,4 @@ mod peer_cluster;
 mod peer_network;
 mod published;
 mod support;
+mod tracking;

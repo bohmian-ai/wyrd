@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 mod audit_retention;
+mod experiment_tracking;
 mod observe_ingest;
 mod owner_inspection;
 mod query;

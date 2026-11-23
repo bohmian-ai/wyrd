@@ -18,6 +18,8 @@ pub mod config;
 pub(crate) mod credentials_file;
 pub mod environment;
 pub mod error;
+/// Experiment tracking: Run lifecycle, bounded recording, and reads.
+pub mod experiments;
 pub mod gateway_admin;
 pub mod gateway_credential;
 /// Tenant GitHub connection: connect, read and disconnect the deployment's App.
@@ -35,6 +37,7 @@ pub mod verify;
 
 pub use bifrost::{Bifrost, QueueConfig};
 pub use client::WyrdClient;
+pub use experiments::Experiments;
 pub use gateway_admin::Gateway;
 pub use github::GithubConnection;
 pub use global_config::GlobalConfig;

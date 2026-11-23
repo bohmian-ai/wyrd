@@ -2450,13 +2450,13 @@ export interface ExecutionRouteWyrdGateway {
 }
 
 /**
- * Grouping and comparison context for related runs.
+ * Grouping and comparison context for related Runs.
+ *
+ * An Experiment declares what its Runs are about. Which Runs belong to it,
+ * their metrics, and the best of them are read from recorded Runs, never
+ * authored here.
  */
 export interface ExperimentSpec {
-  /**
-   * Best run reference.
-   */
-  readonly best_run_ref?: RunRef | null;
   /**
    * Artifact references.
    */
@@ -2477,14 +2477,6 @@ export interface ExperimentSpec {
    * Experiment type.
    */
   readonly experiment_type?: string | null;
-  /**
-   * Associated runs.
-   */
-  readonly run_refs?: readonly RunRef[];
-  /**
-   * Summary metrics for comparison.
-   */
-  readonly summary_metrics?: readonly MetricEntry[];
   /**
    * Primary target Cards.
    */
@@ -4060,36 +4052,6 @@ export interface Metadata {
    * post-register.
    */
   readonly version?: VersionSpec | null;
-}
-
-/**
- * Metric summary entry.
- */
-export interface MetricEntry {
-  /**
-   * Metric creation timestamp.
-   */
-  readonly created_at?: string | null;
-  /**
-   * Whether this metric came from evaluation.
-   */
-  readonly is_evaluation?: boolean;
-  /**
-   * Metric name.
-   */
-  readonly name: string;
-  /**
-   * Optional step.
-   */
-  readonly step?: number | null;
-  /**
-   * Metric event timestamp.
-   */
-  readonly timestamp?: string | null;
-  /**
-   * Numeric metric value.
-   */
-  readonly value: number;
 }
 
 /**
@@ -6878,86 +6840,6 @@ export type RoleSource = "idp" | "direct";
  * before the server first sees the run.
  */
 export type RunId = string;
-
-/**
- * Execution kind recorded as a Run.
- */
-export type RunKind = RunKindTraining | RunKindInference | RunKindOfflineEvaluation | RunKindDriftCheck | RunKindImport | RunKindWorkflow | RunKindRemediation | RunKindExternal;
-
-/**
- * Drift check execution.
- */
-export interface RunKindDriftCheck {
-  readonly type: "drift_check";
-}
-
-/**
- * Externally defined execution kind.
- */
-export interface RunKindExternal {
-  readonly type: "external";
-  readonly value: string;
-}
-
-/**
- * Import execution.
- */
-export interface RunKindImport {
-  readonly type: "import";
-}
-
-/**
- * Inference execution.
- */
-export interface RunKindInference {
-  readonly type: "inference";
-}
-
-/**
- * Offline or batch evaluation execution.
- */
-export interface RunKindOfflineEvaluation {
-  readonly type: "offline_evaluation";
-}
-
-/**
- * Autonomous remediation execution.
- */
-export interface RunKindRemediation {
-  readonly type: "remediation";
-}
-
-/**
- * Training execution.
- */
-export interface RunKindTraining {
-  readonly type: "training";
-}
-
-/**
- * Workflow execution.
- */
-export interface RunKindWorkflow {
-  readonly type: "workflow";
-}
-
-/**
- * Reference to a Run.
- */
-export interface RunRef {
-  /**
-   * Run kind.
-   */
-  readonly kind: RunKind;
-  /**
-   * Query/display labels.
-   */
-  readonly labels?: Readonly<Record<string, LabelValue>>;
-  /**
-   * Run UID. Promoted to `RunUid` in the Runs phase.
-   */
-  readonly uid: string;
-}
 
 /**
  * The current non-terminal lifecycle state of an admitted Oracle query.

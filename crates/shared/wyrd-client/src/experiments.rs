@@ -1,0 +1,1619 @@
+//! Experiment tracking: start or resume a Run, record into it, and read Runs.
+//!
+//! [`Experiments`] is the tenant-scoped handle. Starting or resuming returns an
+//! [`ExperimentRun`] whose logging calls validate and enqueue synchronously;
+//! a background task delivers the queue to the server in periodic batches,
+//! and [`ExperimentRun::end`] is the one awaited completion. A successful
+//! logging call means the bounded local queue accepted the record, not that
+//! the server holds it: delivery failures surface on a later logging call and
+//! on `end`, and a full queue refuses the record instead of dropping it.
+
+use std::collections::BTreeMap;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use arrow::array::{Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use chrono::Utc;
+use reqwest::Method;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
+use wyrd_queue::WyrdQueueError;
+pub use wyrd_spec::card::common::ParameterValue;
+use wyrd_spec::error::WyrdError;
+pub use wyrd_spec::experiment::{
+    CardAssociation, CardFilter, CardRole, Comparison, ExperimentSelector, ExperimentSource,
+    HardwareLimitation, HardwareMeasurement, HardwareRecording, HardwareScope, Metric,
+    MetricHistoryOrder, MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter,
+    Recording, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort,
+    RunStatus, RunSummary, RunTableOutput, SortDirection, SourceFilter,
+};
+use wyrd_spec::experiment::{
+    DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, TABLE_OUTPUT_IDENTITY_COLUMNS,
+    TableOutputRows,
+};
+pub use wyrd_spec::experiment::{
+    EndRunRequest, RecordRunRequest, RecordRunResponse, StartRunRequest,
+};
+use wyrd_spec::ids::CardName;
+use wyrd_spec::metadata::{LabelKey, LabelValue, Labels};
+use wyrd_spec::reference::CardRef;
+use wyrd_spec::vala::api::PhysicalLayoutWire;
+pub use wyrd_spec::vala::ids::RunId;
+
+use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
+use crate::client::WyrdClient;
+
+/// Collection path of the tracking Run resource.
+const RUNS: &str = "/v1/experiments/runs";
+/// How often a Run's queued records are delivered.
+const DELIVERY_INTERVAL: Duration = Duration::from_secs(1);
+/// Most records a Run holds locally before logging is refused.
+const QUEUE_CAPACITY: usize = 10_000;
+/// Target in-memory size of one table-output transport batch: half the
+/// default message ceiling, so the encoded frame stays under it.
+const OUTPUT_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Columns every native table output is Bloom-filtered on, whatever layout
+/// it declares.
+const IDENTITY_BLOOMS: [&str; 4] = [
+    "experiment_card_uid",
+    "experiment_name",
+    "experiment_version",
+    "run_id",
+];
+/// Attempts the final drain gives one batch the server keeps deferring.
+const FINAL_ATTEMPTS: u32 = 5;
+
+/// Cheap-to-clone, tenant-scoped Experiment tracking handle.
+///
+/// Shaped like [`Cards`](crate::cards::Cards): one `Arc`-shared authenticated
+/// client and no state of its own. Reads never start a writer.
+#[derive(Clone)]
+pub struct Experiments {
+    /// Shared authenticated client owning transport and credentials.
+    client: Arc<WyrdClient>,
+}
+
+impl Debug for Experiments {
+    /// Prints the handle without its client, which holds credential material.
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("Experiments").finish_non_exhaustive()
+    }
+}
+
+impl WyrdClient {
+    /// Experiment tracking as this client's principal. Nothing is sent: the
+    /// first tracking request completes any credential exchange the client
+    /// still requires.
+    #[must_use]
+    pub fn experiments(&self) -> Experiments {
+        Experiments {
+            client: Arc::new(self.clone()),
+        }
+    }
+}
+
+impl Experiments {
+    /// Connect the handle through the ambient client, as
+    /// [`WyrdClient::from_global`] resolves it.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the global config cannot be read, no
+    /// credential resolves, or a required exchange is refused or unreachable.
+    pub async fn connect() -> Result<Self, WyrdError> {
+        Ok(Self {
+            client: Arc::new(WyrdClient::connect_ambient().await?),
+        })
+    }
+
+    /// Connect the handle as `client`'s principal, used as given.
+    ///
+    /// # Errors
+    /// Returns the server's stable error when the client's required exchange
+    /// is refused or unreachable.
+    pub async fn connect_with(client: &WyrdClient) -> Result<Self, WyrdError> {
+        Ok(Self {
+            client: Arc::new(client.connected().await?),
+        })
+    }
+
+    /// Start one fresh Run and return its recording handle.
+    ///
+    /// A name selects the latest Active Experiment, declaring a minimal one
+    /// when none exists; an exact reference is used as given. Must be called
+    /// inside a Tokio runtime, which runs the Run's periodic delivery.
+    ///
+    /// # Errors
+    /// Returns the server's stable error when the caller may not write the
+    /// Experiment, the Experiment or parent Run does not exist, or the parent
+    /// is closed.
+    pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
+        let summary = self.start(&start.request).await?;
+        Ok(self.recording(&summary, false))
+    }
+
+    /// Send one start request and return the started Run, without opening a
+    /// recording handle: for a tool that holds the typed request document.
+    /// Repeating the request returns the Run it started.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid request,
+    /// and the server's stable error as [`Self::start_run`] does.
+    pub async fn start(&self, request: &StartRunRequest) -> Result<RunSummary, WyrdError> {
+        request.validate()?;
+        self.post(RUNS, request).await
+    }
+
+    /// Check that one unfinished Run can be continued and return it, without
+    /// opening a recording handle.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
+    pub async fn resume(&self, run_id: &RunId) -> Result<RunSummary, WyrdError> {
+        self.client
+            .http
+            .request_json(Method::POST, &run_path(run_id, "/resume"), None::<&()>)
+            .await
+    }
+
+    /// Send one recording batch for a running Run and wait for the server to
+    /// accept it. Repeating the batch records nothing twice.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid batch,
+    /// `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal Run,
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` for another value of a fixed
+    /// parameter, and `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` when the retry
+    /// identity was used with other content.
+    pub async fn record(
+        &self,
+        run_id: &RunId,
+        request: &RecordRunRequest,
+    ) -> Result<RecordRunResponse, WyrdError> {
+        request.validate()?;
+        self.post(&run_path(run_id, "/records"), request).await
+    }
+
+    /// Send one end request for a Run and return the ended Run. Ending again
+    /// with the status a Run already has succeeds.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a status that is not
+    /// terminal and `WYRD_EXPERIMENT_409_STATUS_CONFLICT` when the Run ended
+    /// with another status.
+    pub async fn end(
+        &self,
+        run_id: &RunId,
+        request: &EndRunRequest,
+    ) -> Result<RunSummary, WyrdError> {
+        request.validate()?;
+        self.post(&run_path(run_id, "/end"), request).await
+    }
+
+    /// Resume one unfinished Run and return a new recording handle for it.
+    ///
+    /// Records an earlier handle accepted locally but never delivered are
+    /// not recovered. The table outputs the Run already bound are read back
+    /// on the handle's first unbound output, so an append continues the bound
+    /// table without restating its schema or layout.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
+    pub async fn resume_run(&self, run_id: &RunId) -> Result<ExperimentRun, WyrdError> {
+        let resumed = self.resume(run_id).await?;
+        Ok(self.recording(&resumed, true))
+    }
+
+    /// Read one Run in full. A started Run becomes readable shortly after
+    /// its start is accepted.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run, or one whose start is not yet readable.
+    pub async fn get_run(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
+        self.get(&run_path(run_id, "")).await
+    }
+
+    /// Search the Runs the caller may read; every filter given must hold.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a query or cursor the
+    /// contract refuses.
+    pub async fn search_runs(&self, query: &RunQuery) -> Result<Page<RunSummary>, WyrdError> {
+        query.validate()?;
+        self.post(&format!("{RUNS}/search"), query).await
+    }
+
+    /// Read one page of a metric's recorded samples, oldest step first.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid
+    /// context, cursor, or page size.
+    pub async fn get_metric_history(
+        &self,
+        run_id: &RunId,
+        name: &str,
+        query: &MetricHistoryQuery,
+    ) -> Result<Page<MetricPoint>, WyrdError> {
+        let metric = format!("/metrics/{}", urlencoding::encode(name));
+        self.get(&with_query(&run_path(run_id, &metric), query))
+            .await
+    }
+
+    /// Read one page of a Run's named Artifact outputs.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid
+    /// path, cursor, or page size.
+    pub async fn list_artifacts(
+        &self,
+        run_id: &RunId,
+        query: &RunArtifactsQuery,
+    ) -> Result<Page<RunArtifact>, WyrdError> {
+        self.get(&with_query(&run_path(run_id, "/artifacts"), query))
+            .await
+    }
+
+    /// The recording handle of the Run `summary` describes; `resumed` when
+    /// an earlier handle may have bound table outputs.
+    fn recording(&self, summary: &RunSummary, resumed: bool) -> ExperimentRun {
+        ExperimentRun::open(
+            Arc::clone(&self.client),
+            summary,
+            DELIVERY_INTERVAL,
+            QUEUE_CAPACITY,
+            resumed,
+        )
+    }
+
+    /// POST `body` to `path` and decode the response.
+    async fn post<S, D>(&self, path: &str, body: &S) -> Result<D, WyrdError>
+    where
+        S: Serialize + Sync,
+        D: DeserializeOwned,
+    {
+        self.client
+            .http
+            .request_json(Method::POST, path, Some(body))
+            .await
+    }
+
+    /// GET `path` and decode the response.
+    async fn get<D: DeserializeOwned>(&self, path: &str) -> Result<D, WyrdError> {
+        self.client
+            .http
+            .request_json(Method::GET, path, None::<&()>)
+            .await
+    }
+}
+
+/// Path of `run_id`'s resource followed by `suffix`.
+fn run_path(run_id: &RunId, suffix: &str) -> String {
+    format!("{RUNS}/{}{suffix}", urlencoding::encode(run_id.as_str()))
+}
+
+/// `path` with `query` appended as a URL query string.
+fn with_query<Q: Serialize>(path: &str, query: &Q) -> String {
+    let query =
+        serde_urlencoded::to_string(query).expect("a query of optional scalars always URL-encodes");
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+/// A validated request to start one fresh Run, built with
+/// [`StartRun::builder`] or [`StartRun::exact`].
+#[derive(Debug, Clone)]
+pub struct StartRun {
+    /// The request sent to the server, carrying this start's retry identity.
+    request: StartRunRequest,
+}
+
+impl StartRun {
+    /// Begin a start in the latest Active Experiment named `experiment`; a
+    /// minimal Experiment is declared when none exists.
+    pub fn builder(experiment: impl Into<String>) -> StartRunBuilder {
+        StartRunBuilder::new(Target::Name(experiment.into()))
+    }
+
+    /// Begin a start in exactly `experiment`, which is never created or
+    /// retargeted.
+    pub fn exact(experiment: CardRef) -> StartRunBuilder {
+        StartRunBuilder::new(Target::Exact(experiment))
+    }
+}
+
+/// The Experiment a builder was opened for, validated at build.
+#[derive(Debug, Clone)]
+enum Target {
+    /// An Experiment name not yet checked.
+    Name(String),
+    /// One exact Experiment reference.
+    Exact(CardRef),
+}
+
+/// Consuming builder of a [`StartRun`].
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct StartRunBuilder {
+    /// The Experiment the Run starts in.
+    target: Target,
+    /// Display and search name of the Run.
+    run_name: Option<String>,
+    /// Run description.
+    description: Option<String>,
+    /// Run labels as authored, validated at build.
+    labels: Vec<(String, String)>,
+    /// Active parent Run.
+    parent_run_id: Option<RunId>,
+    /// Producing source provenance.
+    source: Option<ExperimentSource>,
+}
+
+impl StartRunBuilder {
+    /// A builder for `target` with nothing else set.
+    const fn new(target: Target) -> Self {
+        Self {
+            target,
+            run_name: None,
+            description: None,
+            labels: Vec::new(),
+            parent_run_id: None,
+            source: None,
+        }
+    }
+
+    /// Name the Run for display and search; the name is not its identity.
+    pub fn run_name(mut self, run_name: impl Into<String>) -> Self {
+        self.run_name = Some(run_name.into());
+        self
+    }
+
+    /// Describe the Run.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Label the Run.
+    pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.labels.push((key.into(), value.into()));
+        self
+    }
+
+    /// Start the Run as a child of the running Run `parent` in the same
+    /// exact Experiment.
+    pub fn parent(mut self, parent: RunId) -> Self {
+        self.parent_run_id = Some(parent);
+        self
+    }
+
+    /// Record where the producing code came from.
+    pub fn source(mut self, source: ExperimentSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Validate the start and mint its retry identity.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the Experiment name,
+    /// Run name, description, a label, or the source violates the contract.
+    pub fn build(self) -> Result<StartRun, WyrdError> {
+        let experiment = match self.target {
+            Target::Name(name) => {
+                ExperimentSelector::Name(CardName::new(&name).map_err(|error| {
+                    WyrdError::experiment_invalid_input("experiment", error.to_string())
+                })?)
+            }
+            Target::Exact(card) => ExperimentSelector::Exact(card),
+        };
+        let mut labels = Labels::new();
+        for (key, value) in &self.labels {
+            let (key, value) = label(key, value)?;
+            labels.insert(key, value);
+        }
+        let request = StartRunRequest {
+            idempotency_key: Uuid::now_v7(),
+            experiment,
+            run_name: self.run_name,
+            description: self.description,
+            labels,
+            parent_run_id: self.parent_run_id,
+            source: self.source,
+        };
+        request.validate()?;
+        Ok(StartRun { request })
+    }
+}
+
+/// Validate one user-authored label.
+fn label(key: &str, value: &str) -> Result<(LabelKey, LabelValue), WyrdError> {
+    let invalid = |error: &dyn std::fmt::Display| {
+        WyrdError::experiment_invalid_input(format!("labels.{key}"), error.to_string())
+    };
+    Ok((
+        LabelKey::new_user(key).map_err(|error| invalid(&error))?,
+        LabelValue::new_user(value).map_err(|error| invalid(&error))?,
+    ))
+}
+
+/// The recording handle of one running Run.
+///
+/// Logging calls are synchronous and fallible: each validates its records
+/// and adds them to a bounded local queue that a background task delivers
+/// every interval. Only [`Self::end`] awaits delivery. Dropping the handle
+/// stops delivery without blocking and without ending the Run: queued
+/// records are lost and the Run stays resumable.
+pub struct ExperimentRun {
+    /// Identity of the Run being recorded.
+    run_id: RunId,
+    /// Exact Experiment the Run belongs to.
+    experiment_ref: CardRef,
+    /// Name the Run was started with.
+    run_name: Option<String>,
+    /// Status the server reported when this handle was opened.
+    status: RunStatus,
+    /// Client the final end is sent through.
+    client: Arc<WyrdClient>,
+    /// Queue shared with the delivery task.
+    writer: Arc<Writer>,
+    /// The delivery task, taken by `end`.
+    delivery: Option<JoinHandle<()>>,
+    /// Native table outputs, held across one `log_table` call at a time.
+    outputs: tokio::sync::Mutex<Outputs>,
+}
+
+/// The native table outputs one Run handle bound.
+#[derive(Default)]
+struct Outputs {
+    /// The Bifrost writer, connected by the first output.
+    bifrost: Option<Bifrost>,
+    /// Bound outputs by logical name.
+    bound: BTreeMap<String, RunTableOutput>,
+    /// The last Run sequence that accepted an output report; rows written
+    /// next are stamped with it.
+    sequence: i64,
+    /// Whether `bound` holds every output the Run bound: false for a
+    /// resumed handle until it reads the Run's bindings back.
+    restored: bool,
+}
+
+/// The Bifrost table of output `output` of the Experiment named
+/// `experiment`: both names, readable, then a digest of the pair, so distinct
+/// pairs never share a table and the name stays within 63 characters.
+fn destination(experiment: &str, output: &str) -> String {
+    let digest = hex::encode(Sha256::digest(format!("{experiment}/{output}")));
+    let mut readable = format!("{experiment}_{output}").replace('-', "_");
+    readable.truncate(54);
+    format!("bifrost.datasets.{readable}_{}", &digest[..8])
+}
+
+impl Debug for ExperimentRun {
+    /// Prints the Run's identity without its client.
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("ExperimentRun")
+            .field("run_id", &self.run_id)
+            .field("experiment_ref", &self.experiment_ref)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ExperimentRun {
+    /// Stop periodic delivery without waiting for it.
+    fn drop(&mut self) {
+        if let Some(delivery) = &self.delivery {
+            delivery.abort();
+        }
+    }
+}
+
+impl ExperimentRun {
+    /// Open the handle of the Run `summary` describes and spawn its delivery
+    /// task on the current Tokio runtime; `resumed` when an earlier handle
+    /// may have bound table outputs.
+    fn open(
+        client: Arc<WyrdClient>,
+        summary: &RunSummary,
+        interval: Duration,
+        capacity: usize,
+        resumed: bool,
+    ) -> Self {
+        let writer = Arc::new(Writer {
+            queue: Mutex::new(Queue::default()),
+            sending: tokio::sync::Mutex::new(None),
+            wake: Notify::new(),
+            capacity,
+        });
+        let delivery = tokio::spawn(Arc::clone(&writer).deliver(
+            Arc::clone(&client),
+            run_path(&summary.run_id, "/records"),
+            interval,
+        ));
+        Self {
+            run_id: summary.run_id.clone(),
+            experiment_ref: summary.experiment_ref.clone(),
+            run_name: summary.run_name.clone(),
+            status: summary.status,
+            client,
+            writer,
+            delivery: Some(delivery),
+            outputs: tokio::sync::Mutex::new(Outputs {
+                restored: !resumed,
+                ..Outputs::default()
+            }),
+        }
+    }
+
+    /// Deliver this Run's table outputs through `bifrost` instead of a writer
+    /// connected on first use, so a harness can observe or fault the exact
+    /// ingest seam every output batch crosses.
+    #[cfg(feature = "internal")]
+    #[must_use]
+    pub fn with_bifrost(mut self, bifrost: Bifrost) -> Self {
+        self.outputs.get_mut().bifrost = Some(bifrost);
+        self
+    }
+
+    /// Identity of this Run.
+    #[must_use]
+    pub const fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
+    /// Exact Experiment this Run belongs to.
+    #[must_use]
+    pub const fn experiment_ref(&self) -> &CardRef {
+        &self.experiment_ref
+    }
+
+    /// Name the Run was started with, `None` when it has none.
+    #[must_use]
+    pub fn run_name(&self) -> Option<&str> {
+        self.run_name.as_deref()
+    }
+
+    /// Status of the Run when this handle was opened. A handle records only
+    /// a running Run, and [`Self::end`] consumes it.
+    #[must_use]
+    pub const fn status(&self) -> RunStatus {
+        self.status
+    }
+
+    /// Queue one metric sample, stamping the current time when it carries
+    /// no observation timestamp.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid sample,
+    /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
+    /// stopped an earlier delivery.
+    pub fn log_metric(&self, metric: Metric) -> Result<(), WyrdError> {
+        metric.validate()?;
+        self.queue_metrics(vec![metric])
+    }
+
+    /// Queue metric samples in order; all are queued or none. The caller
+    /// keeps its batch: it is copied once every sample has passed validation.
+    ///
+    /// # Errors
+    /// As [`Self::log_metric`].
+    pub fn log_metrics(&self, metrics: &[Metric]) -> Result<(), WyrdError> {
+        metrics.iter().try_for_each(Metric::validate)?;
+        self.queue_metrics(metrics.to_vec())
+    }
+
+    /// Queue the validated samples `metrics`, stamping the current time on
+    /// each that carries no observation timestamp.
+    ///
+    /// # Errors
+    /// Returns the queue's own refusals.
+    fn queue_metrics(&self, metrics: Vec<Metric>) -> Result<(), WyrdError> {
+        let now = Utc::now();
+        let metrics: Vec<Metric> = metrics
+            .into_iter()
+            .map(|metric| match metric.timestamp() {
+                Some(_) => metric,
+                None => metric.with_timestamp(now),
+            })
+            .collect();
+        self.writer.enqueue(metrics.len(), |queue| {
+            queue.metrics.extend(metrics);
+            Ok(())
+        })
+    }
+
+    /// Queue one parameter. Its first value is fixed for the Run.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid parameter,
+    /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
+    /// stopped an earlier delivery.
+    pub fn log_parameter(&self, parameter: Parameter) -> Result<(), WyrdError> {
+        parameter.validate()?;
+        self.writer.enqueue(1, |queue| {
+            queue.parameters.push(parameter);
+            Ok(())
+        })
+    }
+
+    /// Queue parameters; all are queued or none. The caller keeps its batch.
+    ///
+    /// # Errors
+    /// As [`Self::log_parameter`].
+    pub fn log_parameters(&self, parameters: &[Parameter]) -> Result<(), WyrdError> {
+        parameters.iter().try_for_each(Parameter::validate)?;
+        self.writer.enqueue(parameters.len(), |queue| {
+            queue.parameters.extend_from_slice(parameters);
+            Ok(())
+        })
+    }
+
+    /// Queue the association of one exact Card with the Run.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid context or
+    /// path, `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the
+    /// error that stopped an earlier delivery.
+    pub fn log_card(&self, association: CardAssociation) -> Result<(), WyrdError> {
+        association.validate()?;
+        self.writer.enqueue(1, |queue| {
+            queue.associations.push(association);
+            Ok(())
+        })
+    }
+
+    /// Queue one label; a repeated key replaces its current value.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a reserved key or a
+    /// refused value, `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or
+    /// the error that stopped an earlier delivery.
+    pub fn set_label(&self, key: &str, value: &str) -> Result<(), WyrdError> {
+        let (key, value) = label(key, value)?;
+        self.writer.enqueue(1, |queue| {
+            queue.labels.insert(key, value);
+            Ok(())
+        })
+    }
+
+    /// Queue a new description; `None` clears it.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an empty or oversized
+    /// description, `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or
+    /// the error that stopped an earlier delivery.
+    pub fn set_description(&self, description: Option<String>) -> Result<(), WyrdError> {
+        let description = DescriptionChange::from(description);
+        description.validate()?;
+        self.writer.enqueue(1, |queue| {
+            queue.description = description;
+            Ok(())
+        })
+    }
+
+    /// Append `data` to the Run's native table output `name` and return the
+    /// Bifrost table it lands in.
+    ///
+    /// The first call for `name` registers one table per Experiment name and
+    /// output name, `bifrost.datasets.<experiment>_<name>_<digest>`, from
+    /// `data`'s Arrow schema plus the Run identity columns, and binds it to the
+    /// Run; every Run and version of the Experiment reuses it. `layout` is
+    /// the table's physical layout on first registration; Bloom filters on
+    /// the Experiment and Run identity columns are always added to it. Every
+    /// row is stamped with that identity and the Run sequence. The rows are
+    /// durable in Bifrost when this resolves, and the Run then records them as
+    /// accepted; a typed empty `data` binds the output without rows. Each call
+    /// is a new append.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid output name
+    /// or a column that collides with a Run identity column, Bifrost's stable
+    /// error for a schema, layout or batch the destination refuses, and the
+    /// error of a failed delivery. A refused batch inserts nothing and the Run
+    /// keeps recording. A recording batch the server deferred is sent again
+    /// first; a retryable error that defers it again returns before anything
+    /// of this call is written, and the Run keeps recording. A delivery whose outcome is unknown, or whose rows were
+    /// written but not recorded as accepted, stops the Run's recording, so the
+    /// Run cannot end as if it succeeded.
+    ///
+    /// # Panics
+    /// Never: a bound output always has the Bifrost writer that registered it.
+    pub async fn log_table(
+        &self,
+        name: &str,
+        data: &RecordBatch,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError> {
+        TableOutputRows::validate_name(name)?;
+        let mut outputs = self.outputs.lock().await;
+        if let Some(error) = self.writer.lock().failed.clone() {
+            return Err(error);
+        }
+        // The output reports below are recording requests of this Run, so a
+        // deferred batch is settled first and periodic delivery waits.
+        let mut sending = self.writer.sending.lock().await;
+        self.writer
+            .settle(
+                &self.client,
+                &run_path(&self.run_id, "/records"),
+                &mut sending,
+            )
+            .await?;
+        if !outputs.restored && !outputs.bound.contains_key(name) {
+            // A resumed Run continues the outputs an earlier handle bound,
+            // under the definition they were registered with.
+            let record: RunRecord = self
+                .client
+                .http
+                .request_json(Method::GET, &run_path(&self.run_id, ""), None::<&()>)
+                .await?;
+            outputs.bound.extend(
+                record
+                    .table_outputs
+                    .into_iter()
+                    .map(|output| (output.name.clone(), output)),
+            );
+            outputs.restored = true;
+            self.connected(&mut outputs).await?;
+        }
+        let output = if let Some(output) = outputs.bound.get(name).cloned() {
+            if layout.is_some() {
+                // Registration is idempotent, so restating a definition checks it.
+                self.register_output(&mut outputs, name, data, layout)
+                    .await?;
+            }
+            output
+        } else {
+            let output = self
+                .register_output(&mut outputs, name, data, layout)
+                .await?;
+            outputs.sequence = self.report(&output, 0).await?;
+            outputs.bound.insert(name.to_owned(), output.clone());
+            output
+        };
+        if data.num_rows() == 0 {
+            return Ok(output);
+        }
+        let batch = self.stamped(data, outputs.sequence)?;
+        // Each slice is one transport batch: its own identity survives resends,
+        // and its rows are reported only once Bifrost has made them durable.
+        // Slices start at the average row size; one the encoder finds over
+        // the frame ceiling was never sent, so it is halved and sent again.
+        let rows = batch.num_rows();
+        let mut per_slice =
+            (rows * OUTPUT_BATCH_BYTES / batch.get_array_memory_size().max(1)).max(1);
+        let mut offset = 0;
+        while offset < rows {
+            let slice = batch.slice(offset, per_slice.min(rows - offset));
+            let bifrost = outputs
+                .bifrost
+                .as_ref()
+                .expect("a bound output has its Bifrost writer");
+            match bifrost.write_batch(&output.table_name, &slice).await {
+                Ok(()) => {}
+                Err(BifrostClientError::Queue(WyrdQueueError::PayloadTooLarge))
+                    if slice.num_rows() > 1 =>
+                {
+                    per_slice = slice.num_rows() / 2;
+                    continue;
+                }
+                Err(error) => {
+                    let error = WyrdError::from(error);
+                    // An accepted slice before this one stays, so only a refusal
+                    // of the first slice leaves the Run able to continue.
+                    if offset > 0 || !refused(&error) {
+                        self.writer.lock().failed = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+            offset += slice.num_rows();
+            match self
+                .report(&output, i64::try_from(slice.num_rows()).unwrap_or(i64::MAX))
+                .await
+            {
+                Ok(sequence) => outputs.sequence = sequence,
+                Err(error) => {
+                    self.writer.lock().failed = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    /// Register the destination of output `name` from `data`'s schema.
+    ///
+    /// # Errors
+    /// As [`Self::log_table`], for registration.
+    async fn register_output(
+        &self,
+        outputs: &mut Outputs,
+        name: &str,
+        data: &RecordBatch,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError> {
+        let schema = data.schema();
+        let mut fields = schema.fields().to_vec();
+        for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
+            if schema.field_with_name(column).is_ok() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "data",
+                    format!("column {column} is the Run identity every output row carries"),
+                ));
+            }
+            let kind = if column == "run_sequence" {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            };
+            fields.push(Arc::new(Field::new(column, kind, false)));
+        }
+        let mut layout = layout.unwrap_or(PhysicalLayoutWire {
+            time_column: None,
+            partition_by: Vec::new(),
+            sort_keys: Vec::new(),
+            bloom_columns: Vec::new(),
+        });
+        let mut blooms: Vec<String> = IDENTITY_BLOOMS
+            .iter()
+            .map(|&column| column.to_owned())
+            .collect();
+        blooms.extend(
+            layout
+                .bloom_columns
+                .drain(..)
+                .filter(|column| !IDENTITY_BLOOMS.contains(&column.as_str())),
+        );
+        layout.bloom_columns = blooms;
+        let table_name = destination(self.experiment_ref.name.as_str(), name);
+        let config = TableConfig::from_arrow(&table_name, Arc::new(Schema::new(fields)))?
+            .with_layout(layout);
+        let bifrost = self.connected(outputs).await?;
+        bifrost.bind_table(config).await?;
+        bifrost.register().await?;
+        let table_uid = bifrost
+            .table()
+            .and_then(|table| table.resolved().map(|resolved| resolved.table_uid.clone()))
+            .ok_or_else(|| WyrdError::internal("a registered output table has no identity"))?;
+        Ok(RunTableOutput {
+            name: name.to_owned(),
+            table_uid,
+            table_name,
+            expected_rows: None,
+        })
+    }
+
+    /// The Bifrost writer of `outputs`, connected on first use.
+    ///
+    /// # Errors
+    /// Returns the connection failure.
+    async fn connected<'o>(&self, outputs: &'o mut Outputs) -> Result<&'o Bifrost, WyrdError> {
+        if outputs.bifrost.is_none() {
+            outputs.bifrost =
+                Some(Bifrost::connect_with(&self.client, BifrostOptions::default()).await?);
+        }
+        Ok(outputs
+            .bifrost
+            .as_ref()
+            .expect("the Bifrost writer was just connected"))
+    }
+
+    /// Record that `rows` more rows of `output` are durable, binding it to
+    /// the Run, and return the sequence the Run accepted it at. The caller
+    /// holds the writer's sending slot with no batch deferred.
+    ///
+    /// # Errors
+    /// Returns the server's stable refusal of the record.
+    async fn report(&self, output: &RunTableOutput, rows: i64) -> Result<i64, WyrdError> {
+        let mut request = RecordRunRequest::new(Uuid::now_v7());
+        request.table_outputs.push(TableOutputRows {
+            name: output.name.clone(),
+            table_uid: output.table_uid.clone(),
+            table_name: output.table_name.clone(),
+            rows,
+        });
+        let response: RecordRunResponse = self
+            .client
+            .http
+            .request_json(
+                Method::POST,
+                &run_path(&self.run_id, "/records"),
+                Some(&request),
+            )
+            .await?;
+        Ok(response.sequence)
+    }
+
+    /// `data` with the Run identity of every row appended, stamped with the
+    /// Run `sequence`.
+    ///
+    /// # Errors
+    /// Returns an internal error when the Experiment reference has no UID.
+    fn stamped(&self, data: &RecordBatch, sequence: i64) -> Result<RecordBatch, WyrdError> {
+        let rows = data.num_rows();
+        let uid = self
+            .experiment_ref
+            .uid
+            .as_ref()
+            .ok_or_else(|| WyrdError::internal("a started Run names its Experiment UID"))?
+            .to_string();
+        let schema = data.schema();
+        let mut fields = schema.fields().to_vec();
+        let mut columns = data.columns().to_vec();
+        for (column, value) in [
+            ("experiment_card_uid", uid),
+            ("experiment_name", self.experiment_ref.name.to_string()),
+            (
+                "experiment_version",
+                self.experiment_ref.version.to_string(),
+            ),
+            ("run_id", self.run_id.to_string()),
+        ] {
+            fields.push(Arc::new(Field::new(column, DataType::Utf8, false)));
+            columns.push(Arc::new(StringArray::from_iter_values(
+                std::iter::repeat_n(value.as_str(), rows),
+            )));
+        }
+        fields.push(Arc::new(Field::new("run_sequence", DataType::Int64, false)));
+        columns.push(Arc::new(Int64Array::from(vec![sequence; rows])));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .map_err(|error| WyrdError::internal(format!("stamped output rows: {error}")))
+    }
+
+    /// Deliver every queued record, then end the Run with `status`.
+    ///
+    /// Ending again with the status a Run already has succeeds.
+    ///
+    /// # Errors
+    /// Returns the error of a failed delivery, in which case the Run is not
+    /// ended and stays resumable, or the server's stable error when the end
+    /// itself is refused.
+    pub async fn end(mut self, status: RunStatus) -> Result<RunSummary, WyrdError> {
+        let request = EndRunRequest {
+            idempotency_key: Uuid::now_v7(),
+            status,
+        };
+        request.validate()?;
+        self.writer.lock().closing = true;
+        self.writer.wake.notify_one();
+        if let Some(delivery) = self.delivery.take() {
+            delivery.await.map_err(|error| WyrdError::Internal {
+                message: format!("experiment delivery task stopped: {error}"),
+                details: serde_json::json!({}),
+            })?;
+        }
+        if let Some(error) = self.writer.lock().failed.clone() {
+            return Err(error);
+        }
+        self.client
+            .http
+            .request_json(
+                Method::POST,
+                &run_path(&self.run_id, "/end"),
+                Some(&request),
+            )
+            .await
+    }
+}
+
+/// Records accepted locally and not yet acknowledged by the server.
+#[derive(Default)]
+struct Queue {
+    /// Queued metric samples, in logging order.
+    metrics: Vec<Metric>,
+    /// Queued parameters.
+    parameters: Vec<Parameter>,
+    /// Queued label changes.
+    labels: Labels,
+    /// Queued description change.
+    description: DescriptionChange,
+    /// Queued Card associations.
+    associations: Vec<CardAssociation>,
+    /// Records of the batch being delivered, which still count against the
+    /// writer's capacity until the server accepts them.
+    in_flight: usize,
+    /// The error that stopped delivery; every later call returns it.
+    failed: Option<WyrdError>,
+    /// Whether `end` asked for the final drain.
+    closing: bool,
+}
+
+impl Queue {
+    /// Records waiting to be taken into a batch.
+    fn waiting(&self) -> usize {
+        self.metrics.len()
+            + self.parameters.len()
+            + self.associations.len()
+            + self.labels.len()
+            + usize::from(!self.description.is_keep())
+    }
+
+    /// Take the next batch within the server's batch bounds under a fresh
+    /// retry identity, or `None` when nothing is queued.
+    fn take_batch(&mut self) -> Option<RecordRunRequest> {
+        let mut batch = RecordRunRequest::new(Uuid::now_v7());
+        batch.associations = drain_front(&mut self.associations, MAX_BATCH_ITEMS);
+        batch.parameters = drain_front(&mut self.parameters, MAX_BATCH_ITEMS);
+        batch.description = std::mem::take(&mut self.description);
+        while batch.labels.len() < MAX_BATCH_ITEMS
+            && let Some((key, value)) = self.labels.pop_first()
+        {
+            batch.labels.insert(key, value);
+        }
+        batch.metrics = drain_front(&mut self.metrics, MAX_BATCH_METRICS);
+        self.in_flight = batch_len(&batch);
+        (!batch.is_empty()).then_some(batch)
+    }
+}
+
+/// Remove and return at most `max` leading items of `items`.
+fn drain_front<T>(items: &mut Vec<T>, max: usize) -> Vec<T> {
+    let take = items.len().min(max);
+    items.drain(..take).collect()
+}
+
+/// Records one batch counts against the queue bound.
+fn batch_len(batch: &RecordRunRequest) -> usize {
+    batch.metrics.len()
+        + batch.parameters.len()
+        + batch.associations.len()
+        + batch.labels.len()
+        + usize::from(!batch.description.is_keep())
+}
+
+/// Whether the server deferred a batch that may be sent again unchanged.
+fn retryable(error: &WyrdError) -> bool {
+    matches!(error.status(), 429 | 502..=504)
+}
+
+/// Whether the server definitively refused a request, so none of it was
+/// accepted: a client error other than throttling.
+fn refused(error: &WyrdError) -> bool {
+    (400..500).contains(&error.status()) && error.status() != 429
+}
+
+/// The bounded queue of one Run and the signal that starts its final drain.
+struct Writer {
+    /// Queued records and delivery state.
+    queue: Mutex<Queue>,
+    /// The one recording request in flight or deferred. The server replays
+    /// only a Run's last accepted request, so every request of the Run, the
+    /// periodic batches and the output reports alike, is sent holding this
+    /// and only once no deferred batch is pending.
+    sending: tokio::sync::Mutex<Option<RecordRunRequest>>,
+    /// Wakes the delivery task for the final drain.
+    wake: Notify,
+    /// Most records queued or in flight.
+    capacity: usize,
+}
+
+impl Writer {
+    /// Lock the queue. A panic while it was held cannot leave it torn: every
+    /// mutation is a single push, insert, or assignment.
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Add `records` records with `add` unless delivery failed, they would
+    /// exceed the bound, or `add` refuses them against what the queue
+    /// holds, which it must do before it changes the queue. A replaced label
+    /// or description counts as new, so the bound is never exceeded.
+    fn enqueue(
+        &self,
+        records: usize,
+        add: impl FnOnce(&mut Queue) -> Result<(), WyrdError>,
+    ) -> Result<(), WyrdError> {
+        let mut queue = self.lock();
+        if let Some(error) = &queue.failed {
+            return Err(error.clone());
+        }
+        let held = queue.waiting() + queue.in_flight;
+        if held + records > self.capacity {
+            return Err(WyrdError::ClientQueueFull {
+                message: "the Run's local queue is full; no record of this call was queued"
+                    .to_owned(),
+                details: serde_json::json!({ "capacity": self.capacity, "queued": held }),
+            });
+        }
+        add(&mut queue)
+    }
+
+    /// Send the deferred batch again, under its retry identity, so a request
+    /// sent after it cannot make it a new operation. Cancel-safe: the batch
+    /// leaves the slot only once the server settled it.
+    ///
+    /// # Errors
+    /// Returns the retryable error that defers it again, which leaves it
+    /// pending, or the refusal that stops delivery.
+    async fn settle(
+        &self,
+        client: &WyrdClient,
+        path: &str,
+        sending: &mut Option<RecordRunRequest>,
+    ) -> Result<(), WyrdError> {
+        // The batch stays in the slot until it settles, so a caller that
+        // abandons this future leaves it deferred for the next send.
+        let Some(batch) = sending.as_ref() else {
+            return Ok(());
+        };
+        let sent: Result<RecordRunResponse, WyrdError> = client
+            .http
+            .request_json(Method::POST, path, Some(batch))
+            .await;
+        match sent {
+            Ok(_) => {
+                *sending = None;
+                self.lock().in_flight = 0;
+                Ok(())
+            }
+            Err(error) if retryable(&error) => Err(error),
+            Err(error) => {
+                *sending = None;
+                self.lock().failed = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Deliver queued batches to `path` every `interval` until the final
+    /// drain completes or a delivery fails.
+    ///
+    /// A deferred batch is kept and sent again unchanged, under the same
+    /// retry identity, at the next interval; the final drain gives it
+    /// [`FINAL_ATTEMPTS`]. Any other refusal stops delivery and is recorded
+    /// for the next logging call and `end`.
+    async fn deliver(self: Arc<Self>, client: Arc<WyrdClient>, path: String, interval: Duration) {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut attempts = 0;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = self.wake.notified() => {}
+            }
+            let closing = self.lock().closing;
+            loop {
+                let mut sending = self.sending.lock().await;
+                if sending.is_none() {
+                    *sending = self.lock().take_batch();
+                }
+                let Some(batch) = sending.as_ref() else {
+                    break;
+                };
+                let sent: Result<RecordRunResponse, WyrdError> = client
+                    .http
+                    .request_json(Method::POST, &path, Some(batch))
+                    .await;
+                match sent {
+                    Ok(_) => {
+                        *sending = None;
+                        self.lock().in_flight = 0;
+                        attempts = 0;
+                    }
+                    Err(error)
+                        if retryable(&error) && (!closing || attempts + 1 < FINAL_ATTEMPTS) =>
+                    {
+                        tracing::debug!(code = error.code(), "experiment batch deferred");
+                        attempts += 1;
+                        drop(sending);
+                        if !closing {
+                            break;
+                        }
+                        ticker.tick().await;
+                    }
+                    Err(error) => {
+                        self.lock().failed = Some(error);
+                        return;
+                    }
+                }
+            }
+            if closing {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wyrd_spec::experiment::{
+        CardAssociation, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
+    };
+
+    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
+
+    /// Run id every test records into.
+    const RUN: &str = "01a1fbca-1a7f-7903-b019-f43880cc4523";
+    /// A delivery interval long enough that only `end` delivers.
+    const NEVER: Duration = Duration::from_secs(3600);
+    /// A delivery interval short enough that a logged record is sent at once.
+    const SOON: Duration = Duration::from_millis(5);
+
+    /// The summary the server would return for the running Run.
+    ///
+    /// # Panics
+    /// Panics when the fixture is not a Run summary.
+    fn summary(status: &str) -> RunSummary {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "experiment_ref": { "kind": "Experiment", "name": "churn", "version": "1.0.0" },
+            "status": status,
+            "started_at": "2026-01-01T00:00:00Z",
+            "recording": "pending",
+        }))
+        .expect("the fixture is a Run summary")
+    }
+
+    /// A recording handle for the Run against `server`.
+    ///
+    /// # Panics
+    /// Panics when the static configuration cannot build a client.
+    fn recording(server: &MockServer, interval: Duration, capacity: usize) -> ExperimentRun {
+        ExperimentRun::open(
+            Arc::new(client(server)),
+            &summary("running"),
+            interval,
+            capacity,
+            false,
+        )
+    }
+
+    /// A client of `server`.
+    ///
+    /// # Panics
+    /// Panics when the static configuration cannot build a client.
+    fn client(server: &MockServer) -> crate::WyrdClient {
+        crate::WyrdClient::with_config(crate::config::ClientConfig {
+            credential: Some(SecretString::from("test-api-key")),
+            http: crate::transport::HttpConfig {
+                base_url: server.uri(),
+                ..crate::transport::HttpConfig::default()
+            },
+            ..crate::config::ClientConfig::default()
+        })
+        .expect("static config builds a client")
+    }
+
+    /// One metric sample at `step`.
+    ///
+    /// # Panics
+    /// Panics when the sample is invalid.
+    fn loss(step: i64) -> Metric {
+        Metric::new("loss", 0.5)
+            .and_then(|metric| metric.with_step(step))
+            .expect("the sample is valid")
+    }
+
+    /// Answer every record batch of the Run with `response`.
+    async fn records(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/records")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A stable problem answer with `status` and `code`.
+    fn problem(status: u16, code: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(json!({
+            "type": "about:blank",
+            "title": "refused",
+            "status": status,
+            "code": code,
+            "detail": "refused by the test server",
+        }))
+    }
+
+    /// Bodies of the requests `server` received at a path ending in `suffix`.
+    ///
+    /// # Panics
+    /// Panics when a received body is not JSON.
+    async fn received(server: &MockServer, suffix: &str) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with(suffix))
+            .map(|request| request.body_json().expect("the body is JSON"))
+            .collect()
+    }
+
+    /// A handle on `run`'s delivery task that outlives the Run handle.
+    ///
+    /// # Panics
+    /// Panics when the handle has no delivery task.
+    fn delivery(run: &ExperimentRun) -> tokio::task::AbortHandle {
+        run.delivery
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .expect("a handle has a delivery task")
+    }
+
+    /// Wait until the delivery task behind `delivery` has stopped.
+    ///
+    /// # Panics
+    /// Panics when it is still running after thirty seconds.
+    async fn finished(delivery: &tokio::task::AbortHandle) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !delivery.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the delivery task stops");
+    }
+
+    /// Wait until `run`'s delivery task has stopped on a refusal.
+    async fn stopped(run: &ExperimentRun) {
+        finished(&delivery(run)).await;
+    }
+
+    /// Answer the Run's end with the finished Run.
+    async fn ends(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(server)
+            .await;
+    }
+
+    /// An empty or oversized description is refused by the call that sets
+    /// it and never queued; a valid one and a cleared one are delivered.
+    #[tokio::test]
+    async fn invalid_description_is_refused_before_it_is_queued() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        ends(&server).await;
+        let run = recording(&server, NEVER, 16);
+        run.set_description(Some("first pass".to_owned()))
+            .expect("a description queues");
+
+        for invalid in [String::new(), "x".repeat(MAX_TEXT_CHARS + 1)] {
+            let refused = run
+                .set_description(Some(invalid))
+                .expect_err("the description is refused when set");
+            assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        }
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        let batches = received(&server, "/records").await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0]["description"], "first pass");
+
+        let run = recording(&server, NEVER, 16);
+        run.set_description(None).expect("clearing queues");
+        run.set_description(Some("x".repeat(MAX_TEXT_CHARS)))
+            .expect("the longest description queues");
+    }
+
+    /// A full queue refuses a whole call and queues none of it, and what it
+    /// already held is still delivered by `end`.
+    #[tokio::test]
+    async fn full_queue_refuses_the_call_and_keeps_what_it_held() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, NEVER, 3);
+
+        run.log_metrics(&[loss(1), loss(2)])
+            .expect("two records fit");
+        let refused = run
+            .log_metrics(&[loss(3), loss(4)])
+            .expect_err("two more records exceed the bound");
+        assert_eq!(refused.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("one record still fits");
+        let full = run
+            .set_label("team", "growth")
+            .expect_err("the queue is full");
+        assert_eq!(full.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        let batches = received(&server, "/records").await;
+        let steps: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| batch["metrics"].as_array().cloned().unwrap_or_default())
+            .filter_map(|metric| metric["step"].as_i64())
+            .collect();
+        assert_eq!(steps, [1, 2], "only the accepted samples were delivered");
+        assert_eq!(received(&server, "/end").await.len(), 1);
+    }
+
+    /// A batch the server refuses stops delivery: the next logging call and
+    /// `end` both return the refusal, and the Run is not ended.
+    #[tokio::test]
+    async fn refused_delivery_fails_the_next_call_and_the_end() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            problem(409, "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("the queue accepts the parameter before any delivery");
+        stopped(&run).await;
+        let surfaced = run
+            .log_metric(loss(1))
+            .expect_err("the next logging call returns the refusal");
+        assert_eq!(surfaced.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+
+        let ended = run
+            .end(RunStatus::Finished)
+            .await
+            .expect_err("a Run with undelivered records does not end");
+        assert_eq!(ended.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+        assert!(received(&server, "/end").await.is_empty());
+    }
+
+    /// The final drain sends a deferred batch again unchanged, under the same
+    /// retry identity, a bounded number of times, then fails `end` without
+    /// ending the Run.
+    #[tokio::test]
+    async fn final_drain_failure_is_reported_and_the_run_stays_open() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            problem(503, "WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE"),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+
+        let ended = run
+            .end(RunStatus::Finished)
+            .await
+            .expect_err("the drain fails");
+        assert!(
+            super::retryable(&ended),
+            "the deferral the server kept answering is what end returns: {ended:?}"
+        );
+        let batches = received(&server, "/records").await;
+        let attempts = usize::try_from(FINAL_ATTEMPTS).expect("fits");
+        assert!(batches.len() >= attempts, "{} attempts", batches.len());
+        let last = &batches[batches.len() - attempts..];
+        assert!(
+            last.iter().all(|batch| batch == &last[0]),
+            "a deferred batch is resent unchanged, key included"
+        );
+        assert!(received(&server, "/end").await.is_empty());
+    }
+
+    /// A batch the server defers once is delivered again under the same
+    /// retry identity, and the Run then ends.
+    #[tokio::test]
+    async fn deferred_batch_is_resent_under_the_same_identity() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/records")))
+            .respond_with(problem(503, "WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+
+        let ended = run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert_eq!(ended.status, RunStatus::Finished);
+        let batches = received(&server, "/records").await;
+        assert_eq!(batches.len(), 2, "one deferral, one acceptance");
+        assert_eq!(batches[0], batches[1]);
+        assert!(batches[0]["idempotency_key"].is_string());
+    }
+
+    /// An invalid record is refused before it is queued, so nothing of it is
+    /// ever sent.
+    #[tokio::test]
+    async fn invalid_record_is_never_queued() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/end")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("finished")))
+            .mount(&server)
+            .await;
+        let run = recording(&server, NEVER, 100);
+
+        let reserved = run
+            .set_label("wyrd.io/owner", "me")
+            .expect_err("a reserved label key is refused");
+        assert_eq!(reserved.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        // A decoded record skips its constructor's checks; the call applies
+        // them before it queues anything.
+        let step: Metric =
+            serde_json::from_value(json!({"name": "loss", "value": 0.5, "step": -1}))
+                .expect("the shape decodes");
+        let unnamed: Parameter =
+            serde_json::from_value(json!({"name": "", "value": {"type": "int", "value": 1}}))
+                .expect("the shape decodes");
+        let escaping: CardAssociation = serde_json::from_value(json!({
+            "card": {"kind": "Artifact", "name": "weights", "version": "1.0.0"},
+            "role": "output",
+            "path": "../weights",
+        }))
+        .expect("the shape decodes");
+        for refused in [
+            run.log_metric(step),
+            run.log_parameter(unnamed),
+            run.log_card(escaping),
+        ] {
+            let refused = refused.expect_err("an invalid record is refused");
+            assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        }
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert!(received(&server, "/records").await.is_empty());
+    }
+
+    /// Dropping the handle returns without waiting for a delivery in flight
+    /// and never ends the Run.
+    #[tokio::test]
+    async fn drop_neither_waits_nor_ends_the_run() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "run_id": RUN, "sequence": 1 }))
+                .set_delay(Duration::from_secs(600)),
+        )
+        .await;
+        let run = recording(&server, SOON, 100);
+        run.log_metric(loss(1)).expect("the sample queues");
+        let delivery = delivery(&run);
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while received(&server, "/records").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the batch is in flight");
+        drop(run);
+
+        finished(&delivery).await;
+        assert!(received(&server, "/end").await.is_empty());
+    }
+}

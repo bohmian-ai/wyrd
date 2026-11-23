@@ -86,7 +86,7 @@ fn is_json(path: &Path) -> bool {
 /// # Errors
 /// Returns [`WyrdCliError::Io`] when it cannot be read and
 /// [`WyrdCliError::InvalidArgument`] when it is not JSON.
-fn read_json(path: &Path) -> Result<Value, WyrdCliError> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, WyrdCliError> {
     let text = if path.as_os_str() == "-" {
         let mut text = String::new();
         std::io::stdin()

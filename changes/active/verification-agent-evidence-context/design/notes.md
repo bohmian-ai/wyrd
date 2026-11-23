@@ -1,10 +1,31 @@
 # Experiment tracking, Artifact inspection and bounded Agent context
 
-Status: finalized. The maintainer agreed the TASK-002 external-tool authorization
-and recording clarification and approved spec revision 7 on 2026-11-21.
-The maintainer approved spec revision 6 for decomposition into
-the eight previously identified tasks on 2026-11-20. [The spec](../spec.md) is the
-behavioral contract; supplements explain the selected approach, not extra scope.
+Status: finalized for TASK-003A by the maintainer's agreement and request to create
+the task. Other finalized
+design decisions remain intact. The maintainer approved spec revision 6 for
+decomposition on 2026-11-20 and subsequently approved revision 7. [The spec](../spec.md)
+now contains draft revision 8; revision 7 remains the last approved contract. The existing [storage design](experiment-storage.md),
+[public interface](experiment-public-interface.md) and [Python example](python-run-example.md)
+now carry the revised tracking direction. Draft schema/API amendments still require
+specification approval; defaults identified as recommendations are not user approvals.
+
+Locked log_table decisions: the maintainer explicitly agreed and requested these
+be locked. log_table appends queryable Bifrost rows, automatically registers its
+initial inferred/explicit schema/table, and stamps Experiment UID/name/version
+plus managed Run ID. One table per Experiment name/output is reused across all
+versions/Runs; schema/layout arguments are optional. No Data Card, table routing
+override, publication_id, per-call snapshot or publication metadata table.
+Existing batch identities handle transport retries. The
+[public-interface owner](experiment-public-interface.md#warehouse-native-log_table-locked-decisions)
+records the full flow. The maintainer also agreed Run metadata table_outputs,
+terminal accepted row totals per output and existing sequence/close fencing for
+table-write completeness. The proposed [TASK-003A](../tasks/TASK-003A-experiment-storage-queries-table-outputs.md)
+captures the connected change. Draft spec revision 8 and owning architecture now
+record it, including inherited native identity Blooms and shared hardware queries.
+Implementation still requires explicit approval of the amended spec.
+
+The maintainer also agreed the TASK-002 external-tool authorization and recording
+clarification on 2026-11-21; it is recorded below.
 
 ## Problem and outcome
 
@@ -14,7 +35,10 @@ trial, list its files, download an original and consume actual plot pixels/table
 cells with exact references. A long review must bound active model context and
 continue safely after compaction. The UI lets a scientist inspect the same results.
 
-## Locked implementation flow
+## Implementation flow
+
+Unchanged steps retain their prior approval. The tracking schema/read changes in
+step 3 are agreed design direction recorded in draft spec revision 8.
 
 1. A scientist starts a fresh tracking Run under a named/versioned Experiment,
    records parameters and step metrics, publishes ordinary Artifact snapshots and
@@ -26,12 +50,14 @@ continue safely after compaction. The UI lets a scientist inspect the same resul
    wrap Rust. Managed exit drains before terminal completion, without public flush.
    Local acceptance, server acceptance and visibility are distinct. Sampling
    limitations are nonfatal; delivery failure cannot become successful completion.
-3. Four tenant-local Bifrost tables retain tracking history: runs, parameters,
-   metrics and associations. PostgreSQL retains existing registration/lifecycle
-   metadata, not analytical-history copies. Existing storage.objects and declared
-   manifest/object-storage authorities stay intact. Sequences are internal
-   nonnegative Int64 metadata, not a public coordination protocol. No admission
-   ledger, writer leases, heartbeats or takeover subsystem is approved.
+3. The revised storage design uses five tenant-local Bifrost tables: runs,
+   parameters, user metrics, hardware and associations. Metrics belong to Run/name;
+   exact Model/Data remain Run associations. Native parameter columns, readable
+   identities, optional time filters and composable bound SQL serve scientist,
+   UI and direct Query UI reads. PostgreSQL tracking state remains write
+   coordination only. Existing storage.objects and declared manifest/object-storage
+   authorities stay intact. No summary framework, admission ledger, writer lease,
+   heartbeat or takeover subsystem is introduced.
 4. Operators register independently deployed Streamable HTTP MCPs through
    server.toml or users declare Mcp Cards at runtime. Use the official SDK and
    standard MCP authorization, including protected and unprotected servers. No
@@ -63,8 +89,8 @@ continue safely after compaction. The UI lets a scientist inspect the same resul
 [Public interface](experiment-public-interface.md) explains typed Metric/Parameter
 objects plus dictionary convenience, explicit handles, the Rust start builder and
 language projections. Python-only log_model accepts Cards/exact references; Rust
-and TypeScript use log_card. log_table produces an Artifact. [Storage](experiment-storage.md)
-retains exact field schemas. [Tool flow](agent-evidence-tools.md) and
+and TypeScript use log_card. log_table publishes queryable Bifrost data and appends Run-correlated rows; actual files use log_artifact. [Storage](experiment-storage.md)
+owns field schemas, physical layouts, SQL relationships and data flow. [Tool flow](agent-evidence-tools.md) and
 [remaining mechanics](remaining-mechanics.md) explain shared direct/remote dispatch,
 source selection and standard MCP. [Preview mechanics](artifact-preview-mechanics.md)
 and the [Svelte mock](mock/README.md) establish the approved UI.
@@ -104,11 +130,12 @@ supported-platform measurement has been established by the UI mock or planning.
 The approved Experiment/Agent/Mcp/workspace changes are recorded in
 architecture/wyrd-design.md, tracking ownership in architecture/bifrost-design.md,
 and standard external MCP/private-origin policy in
-architecture/wyrd-security-posture.md. No product decisions remain open for this
-packet at the original handoff; the TASK-002 clarification below is now settled.
-Private layout, sampling cadence, adapter calculations and resource tuning
-belong to implementation and verification. No production code or provider calls
-were performed during this handoff.
+architecture/wyrd-security-posture.md. The original handoff settled this packet;
+the TASK-003 schema/read-contract scope is now revised in the existing storage/interface/example owners
+linked above. Unaffected finalized decisions remain intact. Its proposed schema,
+metric identity and query changes are recorded in draft spec revision 8 pending
+explicit approval; ordinary private coding choices remain implementation-owned.
+No production code or provider calls were performed during this design handoff.
 
 ## TASK-002: agreed external-tool authorization and recording clarification
 

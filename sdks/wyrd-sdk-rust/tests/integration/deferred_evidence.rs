@@ -14,13 +14,12 @@ mod pg_tests {
     use wyrd_ai::MediaFormat;
     use wyrd_ai::WyrdClient;
     use wyrd_ai::cards::CardSelector;
-    use wyrd_ai::github::GithubConnection;
     use wyrd_ai::verify::{
         ApprovalDecision, ApprovalStatus, Evidence, EvidenceStatus, Execution, File,
     };
     use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
     use wyrd_testing::WyrdTestServer;
-    use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
+    use wyrd_testing::github::{GithubAppMock, PullRequest};
 
     use crate::support::{Deployment, fixture};
 
@@ -73,24 +72,7 @@ mod pg_tests {
             .await;
             let key = deployment.key("evidence_admin", &["admin"]).await;
             let client = deployment.client(&key);
-            let receipt = GithubConnection::connect_with(&client)
-                .await
-                .expect("handle connects")
-                .begin()
-                .await
-                .expect("connection begins");
-            let mut browser = GithubBrowser::sign_in(
-                deployment.server().base_url().expect("bound"),
-                deployment.server().pg_fixture().tenant_slug(),
-                &key,
-            )
-            .await
-            .expect("browser signs in");
-            let answer = browser
-                .open(receipt.authorization_url.as_str())
-                .await
-                .expect("browser navigates");
-            assert_eq!(answer.status, 200, "{:?}", answer.body);
+            deployment.connect_github(&key).await;
 
             let cards = deployment.cards().await;
             let root = cards

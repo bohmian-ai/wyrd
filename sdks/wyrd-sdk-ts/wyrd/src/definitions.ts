@@ -885,7 +885,7 @@ export class Data extends AuthoredCard {
   }
 }
 
-/** An Experiment Card: the targets and parameters of a set of runs, with their summary metrics and best run. */
+/** An Experiment Card: the targets and parameters of a set of Runs. */
 export class Experiment extends AuthoredCard {
   /**
    * An empty Experiment Card named `name`, at `options.version` when given, else
@@ -923,16 +923,6 @@ export class Experiment extends AuthoredCard {
   }
 
   /**
-   * Set `best_run_ref`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `best_run_ref`.
-   * @returns This value.
-   */
-  bestRunRef(value: Value<ExperimentFields, "best_run_ref">): this {
-    return set(this, "best_run_ref", value);
-  }
-
-  /**
    * Set the whole `target_refs` list, replacing every earlier entry and whatever it referenced.
    *
    * @param items - The new entries.
@@ -950,46 +940,6 @@ export class Experiment extends AuthoredCard {
    */
   addTargetRef(item: Item<ExperimentFields, "target_refs">): this {
     return add(this, "target_refs", item);
-  }
-
-  /**
-   * Set the whole `run_refs` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  runRefs(items: Value<ExperimentFields, "run_refs">): this {
-    return set(this, "run_refs", items);
-  }
-
-  /**
-   * Append one entry to `run_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addRunRef(item: Item<ExperimentFields, "run_refs">): this {
-    return add(this, "run_refs", item);
-  }
-
-  /**
-   * Set the whole `summary_metrics` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  summaryMetrics(items: Value<ExperimentFields, "summary_metrics">): this {
-    return set(this, "summary_metrics", items);
-  }
-
-  /**
-   * Append one entry to `summary_metrics`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addSummaryMetric(item: Item<ExperimentFields, "summary_metrics">): this {
-    return add(this, "summary_metrics", item);
   }
 
   /**

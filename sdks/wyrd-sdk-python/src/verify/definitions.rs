@@ -880,13 +880,11 @@ card_class! {
 }
 
 card_class! {
-    /// An Experiment Card: the targets and parameters of a set of runs, with
-    /// their summary metrics and best run.
+    /// An Experiment Card: the targets and parameters of a set of Runs.
     PyExperiment(Experiment) = "Experiment" {
-        one { experiment_type: json, description: json, best_run_ref: json }
+        one { experiment_type: json, description: json }
         list {
-            target_refs, add_target_ref: field, run_refs, add_run_ref: json,
-            summary_metrics, add_summary_metric: json, card_refs, add_card_ref: field,
+            target_refs, add_target_ref: field, card_refs, add_card_ref: field,
         }
         map { default_parameters, add_default_parameter: json, details, add_detail: json }
     }

@@ -23,26 +23,61 @@ pub enum ParameterValue {
     Json(serde_json::Value),
 }
 
-/// Metric summary entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct MetricEntry {
-    /// Metric name.
-    pub name: String,
-    /// Numeric metric value.
-    pub value: f64,
-    /// Optional step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<i64>,
-    /// Metric event timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
-    /// Metric creation timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Whether this metric came from evaluation.
-    #[serde(default)]
-    pub is_evaluation: bool,
+impl ParameterValue {
+    /// The value's wire discriminator: `int`, `float`, `str`, `bool` or
+    /// `json`.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "int",
+            Self::Float(_) => "float",
+            Self::Str(_) => "str",
+            Self::Bool(_) => "bool",
+            Self::Json(_) => "json",
+        }
+    }
+}
+
+impl From<i64> for ParameterValue {
+    /// An integer parameter value.
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<f64> for ParameterValue {
+    /// A floating-point parameter value.
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<bool> for ParameterValue {
+    /// A boolean parameter value.
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<&str> for ParameterValue {
+    /// A string parameter value.
+    fn from(value: &str) -> Self {
+        Self::Str(value.to_owned())
+    }
+}
+
+impl From<String> for ParameterValue {
+    /// A string parameter value.
+    fn from(value: String) -> Self {
+        Self::Str(value)
+    }
+}
+
+impl From<serde_json::Value> for ParameterValue {
+    /// A structured JSON parameter value, `null` included.
+    fn from(value: serde_json::Value) -> Self {
+        Self::Json(value)
+    }
 }
 
 /// Protocol-specific public metadata for an agent or service interface.

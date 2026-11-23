@@ -19,6 +19,10 @@ mod pg_dev_repository_review;
 /// The durable publication backend of queued Verifier work.
 #[cfg(feature = "test-support")]
 mod pg_durable_verifier_work;
+// Arms one-shot query faults, which exist only under `test-support`.
+/// Experiment tracking reads and recording over real Postgres and Bifrost.
+#[cfg(feature = "test-support")]
+mod pg_experiment_tracking;
 // Inspects recovered WAL state through `replay_wal_directory`, which exists only
 // under `vala-bifrost-redux/test-support`; this crate's `test-support` feature
 // forwards it.

@@ -158,6 +158,17 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH` | 400 | Drift signal/method mismatch | Use a signal variant supported by the chosen DriftMethod (see DriftSpec docs). |
 | `WYRD_DRIFT_400_VALIDATION` | 400 | Drift Verifier validation failed | Fix the drift implementation profile, condition, or signal fields. |
 
+## WYRD_EXPERIMENT
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | 404 | No Run matches the supplied identity | Check the Run id and that the caller may read its Experiment in the current tenant. |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | 409 | Parameter already has a different value | A parameter's first value is fixed for its Run: record changed hyperparameters in another Run. |
+| `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` | 409 | Idempotency key was reused with changed content | Retry the original request unchanged, or send the new content under a new idempotency key. |
+| `WYRD_EXPERIMENT_409_RUN_CLOSED` | 409 | Run is closed | A finished, failed, or killed Run accepts no records, resume, or child Runs: start another Run. |
+| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | 409 | Run already ended with another status | Read the Run to see its recorded terminal status; ending again with that status succeeds. |
+| `WYRD_EXPERIMENT_422_INVALID_INPUT` | 422 | Experiment tracking input is invalid | Correct the field details.field names as details.reason describes, then send the request again. |
+
 ## WYRD_GATEWAY
 
 | Code | Status | Title | Fix |

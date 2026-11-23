@@ -22,6 +22,7 @@ use wyrd_ai::auth::{
 };
 use wyrd_ai::cards::{BundleMode, CardRef, CardSelector, Cards, DeclarationReceipt};
 use wyrd_ai::config::ClientConfig;
+use wyrd_ai::github::GithubConnection;
 use wyrd_ai::operator_connections::{
     ConnectionName, CreateOperatorConnectionRequest, HttpConnectionAuth, HttpsOrigin,
     OperatorConnections, SecretBearer,
@@ -35,6 +36,7 @@ use wyrd_spec::ids::BindingId;
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::VerificationExecutionState;
 use wyrd_testing::Bootstrap;
+use wyrd_testing::github::GithubBrowser;
 use wyrd_testing::server::{WyrdTestServer, WyrdTestServerBuilder};
 
 /// Path of a checked-in file under the repository-root `fixtures/` tree.
@@ -155,6 +157,32 @@ impl Deployment {
         Cards::connect_with(&self.admin())
             .await
             .expect("handle connects")
+    }
+
+    /// Connect the fixture tenant to the GitHub App as principal `key`: begin
+    /// the connection through the SDK and approve it in a signed-in browser.
+    /// The deployment must be configured with a GitHub App.
+    ///
+    /// # Panics
+    /// Panics when the handle cannot connect or the callback does not
+    /// associate the installation.
+    pub async fn connect_github(&self, key: &str) -> GithubConnection {
+        let connection = GithubConnection::connect_with(&self.client(key))
+            .await
+            .expect("handle connects");
+        let receipt = connection.begin().await.expect("connection begins");
+        let answer = GithubBrowser::sign_in(
+            self.server.base_url().expect("bound"),
+            self.server.pg_fixture().tenant_slug(),
+            key,
+        )
+        .await
+        .expect("browser signs in")
+        .open(receipt.authorization_url.as_str())
+        .await
+        .expect("browser navigates");
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        connection
     }
 
     /// Bootstrap a Service principal `name` holding built-in `roles` and

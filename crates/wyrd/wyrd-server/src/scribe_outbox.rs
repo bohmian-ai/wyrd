@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray};
+use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
@@ -85,6 +85,9 @@ use vala_bifrost_redux::gate::attribution::{CardRegistry, batch_card_uids, nativ
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
+use vala_bifrost_redux::tables::experiments::{
+    AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable,
+};
 use vala_bifrost_redux::tables::gateway::CallsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::ObjectsTable;
@@ -101,7 +104,8 @@ use wyrd_spec::ids::{CardUid, ExecutionId, GroupId};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{AuditEvent, NodeId};
 use wyrd_spec::vala::{
-    ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_REQUEST_ID,
+    ACT_PRINCIPAL_ID, RUN_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID,
+    WYRD_REQUEST_ID,
 };
 use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_sql::WyrdPostgres;
@@ -352,6 +356,28 @@ pub enum ScribeWrite {
         /// sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
+    /// The rows one accepted Experiment Run operation records in one
+    /// `bifrost.experiments` table.
+    ///
+    /// Like [`Self::Fenced`] the rows are their own frame and Scribe batch,
+    /// identified by `batch`, which the operation and table derive, so a
+    /// retried operation offers the same identity and Scribe's batch-id
+    /// dedup keeps its rows once.
+    FencedRows {
+        /// The destination, one of the four tracking tables.
+        table: ScribeTable,
+        /// The batch identity of the operation's rows of `table`.
+        batch: Uuid,
+        /// The rows, in the table's staged schema.
+        rows: RecordBatch,
+        /// The recording caller, which Scribe stamps on every row.
+        attribution: Attribution,
+        /// Fired once Scribe has acknowledged every stream the rows were
+        /// submitted as, and only then; a write any of whose streams was
+        /// refused for good, or that is unprojectable or dropped, drops the
+        /// sender instead.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
 }
 
 /// One queued execution whose input record Scribe acknowledged. Only the
@@ -566,6 +592,16 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Row(row.clone()),
             }]),
+            Self::FencedRows {
+                table,
+                rows,
+                attribution,
+                ..
+            } => Ok(vec![Rows {
+                table: *table,
+                attribution: *attribution,
+                part: Part::Batch(rows.clone()),
+            }]),
             Self::Status { row, attribution } => Ok(vec![Rows {
                 table: ScribeTable::ExecutionEvents,
                 attribution: *attribution,
@@ -644,6 +680,7 @@ impl ScribeWrite {
             | Self::Object { .. }
             | Self::ExecutionState { .. }
             | Self::Fenced { .. }
+            | Self::FencedRows { .. }
             | Self::Status { .. } => {
                 return None;
             }
@@ -688,11 +725,21 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.experiments.runs`, one row per Run revision.
+    ExperimentRuns,
+    /// `bifrost.experiments.parameters`, one row per fixed parameter.
+    ExperimentParameters,
+    /// `bifrost.experiments.metrics`, one row per metric observation.
+    ExperimentMetrics,
+    /// `bifrost.experiments.hardware`, one row per hardware measurement.
+    ExperimentHardware,
+    /// `bifrost.experiments.associations`, one row per associated Card.
+    ExperimentAssociations,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 15] = [
         Self::AuditLog,
         Self::Calls,
         Self::Spans,
@@ -703,6 +750,11 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::ExperimentRuns,
+        Self::ExperimentParameters,
+        Self::ExperimentMetrics,
+        Self::ExperimentHardware,
+        Self::ExperimentAssociations,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -719,6 +771,11 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::ExperimentRuns => "bifrost.experiments.runs",
+            Self::ExperimentParameters => "bifrost.experiments.parameters",
+            Self::ExperimentMetrics => "bifrost.experiments.metrics",
+            Self::ExperimentHardware => "bifrost.experiments.hardware",
+            Self::ExperimentAssociations => "bifrost.experiments.associations",
         }
     }
 
@@ -752,6 +809,19 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::ExperimentRuns => TableRef::new(BifrostNamespace::Experiments, RunsTable::NAME),
+            Self::ExperimentParameters => {
+                TableRef::new(BifrostNamespace::Experiments, ParametersTable::NAME)
+            }
+            Self::ExperimentMetrics => {
+                TableRef::new(BifrostNamespace::Experiments, MetricsTable::NAME)
+            }
+            Self::ExperimentHardware => {
+                TableRef::new(BifrostNamespace::Experiments, HardwareTable::NAME)
+            }
+            Self::ExperimentAssociations => {
+                TableRef::new(BifrostNamespace::Experiments, AssociationsTable::NAME)
+            }
         }
     }
 }
@@ -1568,7 +1638,9 @@ impl ScribeSink {
                 {
                     Some(payload.result_id().as_uuid())
                 }
-                ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                ScribeWrite::Fenced { batch, .. } | ScribeWrite::FencedRows { batch, .. } => {
+                    Some(*batch)
+                }
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -1938,7 +2010,9 @@ impl ScribeSink {
     /// [`FRAMES_IN_FLIGHT`] chunks' streams are held at once. Writes whose
     /// rows cannot be encoded, or whose stream Scribe rejects terminally,
     /// are added to `lost`. Each storage object write and execution state
-    /// revision of `items` is notified as its own frame is acknowledged.
+    /// revision of `items` is notified as its own frame is acknowledged; a
+    /// Run recording is notified once every chunk has finished, and only
+    /// when Scribe acknowledged every one of its streams.
     /// After a retryable refusal no further chunk is started; those in
     /// flight still finish.
     ///
@@ -1965,6 +2039,7 @@ impl ScribeSink {
         let budget = self.frame_budget;
         let mut in_flight = FuturesUnordered::new();
         let mut refused = None;
+        let mut recorded = BTreeSet::new();
         let chunks = frames.iter().enumerate().flat_map(|(index, frame)| {
             let (key, place) = frame.key.map_or((slice, first + index), |key| (key, 0));
             Self::chunks(frame, budget)
@@ -1976,7 +2051,7 @@ impl ScribeSink {
             if in_flight.len() == FRAMES_IN_FLIGHT
                 && let Some(done) = in_flight.next().await
             {
-                Self::tally(tenant, items, done, lost, &mut refused);
+                Self::tally(tenant, items, done, lost, &mut refused, &mut recorded);
             }
             if refused.is_some() {
                 break;
@@ -1984,9 +2059,31 @@ impl ScribeSink {
             in_flight.push(self.deliver(route, tenant, origin, chunk, attempt));
         }
         while let Some(done) = in_flight.next().await {
-            Self::tally(tenant, items, done, lost, &mut refused);
+            Self::tally(tenant, items, done, lost, &mut refused, &mut recorded);
         }
-        refused.map_or(Ok(()), Err)
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
+        // Every stream was answered: a recording none of whose streams was
+        // rejected is written whole.
+        for position in recorded.difference(lost) {
+            if let Some(ScribeWrite::FencedRows { acked, .. }) = items.get(*position) {
+                Self::notify(acked);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tell the waiter of `acked` its write is acknowledged, once.
+    fn notify(acked: &Mutex<Option<oneshot::Sender<()>>>) {
+        if let Some(sender) = acked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            // The waiter may have given up; nothing else is owed.
+            let _ = sender.send(());
+        }
     }
 
     /// Takes one of the process's delivery permits, encodes `chunk` on the
@@ -2079,31 +2176,33 @@ impl ScribeSink {
     /// whose stream was rejected terminally are added to `lost`, the first
     /// retryable refusal is kept in `refused` unless an earlier one already
     /// is, and each storage object write and execution state revision of
-    /// `items` in an acknowledged stream is notified.
+    /// `items` in an acknowledged stream is notified. A Run recording's
+    /// rows may span several streams, so an acknowledged stream only adds
+    /// its position to `recorded`; [`Self::submit`] notifies it once every
+    /// stream is answered.
     fn tally(
         tenant: DataTenantId,
         items: &[ScribeWrite],
         (submitted, unencodable): (Vec<Submitted>, Vec<usize>),
         lost: &mut BTreeSet<usize>,
         refused: &mut Option<ScribeRefusal>,
+        recorded: &mut BTreeSet<usize>,
     ) {
         lost.extend(unencodable);
         for (result, batch, owners) in submitted {
             match result {
                 Ok(()) => {
                     for position in owners {
-                        if let Some(
-                            ScribeWrite::Object { acked, .. }
-                            | ScribeWrite::ExecutionState { acked, .. }
-                            | ScribeWrite::Fenced { acked, .. },
-                        ) = items.get(position)
-                            && let Some(sender) = acked
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take()
-                        {
-                            // The waiter may have given up; nothing else is owed.
-                            let _ = sender.send(());
+                        match items.get(position) {
+                            Some(
+                                ScribeWrite::Object { acked, .. }
+                                | ScribeWrite::ExecutionState { acked, .. }
+                                | ScribeWrite::Fenced { acked, .. },
+                            ) => Self::notify(acked),
+                            Some(ScribeWrite::FencedRows { .. }) => {
+                                recorded.insert(position);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2166,6 +2265,12 @@ impl OutboxSink for ScribeSink {
                 ScribeTable::Evidence => row.text("commit"),
                 _ => row.text("execution_id"),
             },
+            // One Run's operations keep their order.
+            ScribeWrite::FencedRows { rows, .. } => rows
+                .column_by_name(RUN_ID)
+                .and_then(|column| column.as_string_opt::<i32>())
+                .filter(|runs| !runs.is_empty())
+                .map(|runs| runs.value(0)),
             ScribeWrite::ExecutionState { checkpoint, .. } => {
                 execution = checkpoint.execution_id().to_string();
                 Some(execution.as_str())
@@ -2197,6 +2302,9 @@ impl OutboxSink for ScribeSink {
             }
             ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
+            ScribeWrite::FencedRows { rows, .. } => {
+                wyrd_queue::retained_bytes(rows).unwrap_or_else(|| rows.get_array_memory_size())
+            }
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
         }
@@ -3367,6 +3475,127 @@ mod tests {
             acked: Mutex::new(Some(sender)),
         };
         (write, acked)
+    }
+
+    /// One accepted Run operation's metric rows, each too large to share a
+    /// stream under [`SMALL_REQUEST_BYTES`], and the receiver their
+    /// acknowledgement fires.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the rows do not form a batch.
+    fn split_rows() -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
+        let names = arrow::array::StringArray::from_iter_values(
+            (0..SPLIT_STREAMS).map(|row| format!("{row}").repeat(SMALL_REQUEST_BYTES / 3)),
+        );
+        let rows = arrow::array::RecordBatch::try_from_iter([(
+            "name",
+            Arc::new(names) as arrow::array::ArrayRef,
+        )])
+        .expect("the rows form a batch");
+        let (sender, acked) = tokio::sync::oneshot::channel();
+        let write = ScribeWrite::FencedRows {
+            table: ScribeTable::ExperimentMetrics,
+            batch: uuid::Uuid::now_v7(),
+            rows,
+            attribution: background(),
+            acked: Mutex::new(Some(sender)),
+        };
+        (write, acked)
+    }
+
+    /// Streams [`split_rows`] is submitted as: one per row.
+    const SPLIT_STREAMS: usize = 4;
+
+    /// Proves a multirow recording whose first stream Scribe acknowledged
+    /// and whose second it rejected for good is never reported written: the
+    /// slice completes, the remaining streams are still submitted, and the
+    /// waiter's sender is dropped, an unknown outcome, never success.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the waiter is told the rows were written.
+    #[tokio::test]
+    async fn a_split_recording_is_not_acknowledged_after_a_later_stream_is_rejected() {
+        let scribe = Arc::new(RecordingScribe::default());
+        scribe.accept_next();
+        scribe.refuse_next(ScribeError::PayloadTooLarge {
+            bytes: SMALL_REQUEST_BYTES + 1,
+            limit: SMALL_REQUEST_BYTES,
+        });
+        let outbox = route_outbox(
+            ScribeRoute::Local(Arc::clone(&scribe) as _, None),
+            SMALL_REQUEST_BYTES,
+        );
+        let (write, acked) = split_rows();
+        let slice = vec![write];
+
+        outbox
+            .sink()
+            .write(DataTenantId::new_v7(), uuid::Uuid::now_v7(), &slice)
+            .await
+            .expect("a terminal rejection completes the slice");
+        drop(slice);
+
+        assert_eq!(
+            scribe.attempts(),
+            SPLIT_STREAMS,
+            "every stream is submitted"
+        );
+        assert_eq!(scribe.rows(), SPLIT_STREAMS - 1);
+        acked
+            .await
+            .expect_err("a recording missing a rejected stream is not written");
+    }
+
+    /// Proves a multirow recording whose first stream Scribe acknowledged
+    /// and whose second it deferred is not acknowledged early: the slice
+    /// fails for retry with the waiter still pending, and the retried slice
+    /// resubmits the same identities, acknowledges the waiter once every
+    /// stream is taken, and leaves each row once under its stream's identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the waiter is notified before the retry, the retry does
+    /// not notify it, or a stream changes identity.
+    #[tokio::test]
+    async fn a_split_recording_is_acknowledged_only_once_every_stream_is() {
+        let scribe = Arc::new(RecordingScribe::default());
+        scribe.accept_next();
+        scribe.refuse_next(ScribeError::IngestBusy {
+            table: ScribeTable::ExperimentMetrics.fqn().to_owned(),
+        });
+        let outbox = route_outbox(
+            ScribeRoute::Local(Arc::clone(&scribe) as _, None),
+            SMALL_REQUEST_BYTES,
+        );
+        let (write, mut acked) = split_rows();
+        let slice = vec![write];
+        let (tenant, key) = (DataTenantId::new_v7(), uuid::Uuid::now_v7());
+
+        let refused = outbox.sink().write(tenant, key, &slice).await;
+        assert_eq!(refused, Err(ScribeRefusal::Saturated));
+        assert!(
+            pending(&mut acked),
+            "one acknowledged stream of several is not the recording"
+        );
+        let first = scribe.submitted();
+        assert_eq!(first.len(), 2, "no stream follows a deferred one");
+
+        outbox
+            .sink()
+            .write(tenant, key, &slice)
+            .await
+            .expect("the retried slice is written");
+        acked.await.expect("every stream was acknowledged");
+        let retried = scribe.submitted();
+        assert_eq!(retried[2..4], first[..], "a retry keeps each identity");
+        let kept = retained(scribe.received());
+        assert_eq!(kept.len(), SPLIT_STREAMS);
+        assert_eq!(
+            kept.iter().map(|frame| frame.rows).sum::<usize>(),
+            SPLIT_STREAMS
+        );
     }
 
     /// Whether `acked` has not fired yet.

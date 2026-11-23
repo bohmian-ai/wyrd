@@ -23,6 +23,7 @@ use crate::components::admin::{admin_router, identity_router};
 use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::auth_router;
 use crate::components::cards::cards_router;
+use crate::components::experiments::experiments_router;
 use crate::components::gateway::{gateway_ingress_router, gateway_router};
 use crate::components::github::{github_router, github_webhook_router};
 use crate::components::health::health_router;
@@ -79,6 +80,7 @@ pub fn build_router(state: AppState) -> Router {
     let tenant_group = OpenApiRouter::new()
         .merge(storage_router(&state))
         .merge(cards_router())
+        .merge(experiments_router())
         .merge(principals_router())
         .merge(verification_router())
         .merge(operator_connections_router())

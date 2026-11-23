@@ -396,7 +396,7 @@ run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integrati
 [tasks."test:bifrost:integration:server:inner"]
 hide = true
 description = "Run explicit wyrd-server integration targets that exercise Bifrost serving seams."
-run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
+run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_experiment_tracking|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
 
 [tasks."test:operators:integration"]
 description = "Run the Operator connection and delivery Postgres suites: redacted encrypted connections, fanout, retries, deadlines, and pool fairness against local provider fixtures."

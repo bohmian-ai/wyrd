@@ -13,6 +13,8 @@ pub mod cards;
 /// Code-review pipeline cache metadata: snapshot pointers, snapshot records and contexts.
 pub mod code_review_cache;
 pub mod drift_baselines;
+/// Experiment tracking Run registration in `wyrd.experiment_runs`.
+pub mod experiment_runs;
 pub mod gateway;
 pub mod gateway_admission;
 /// Tenant GitHub App installation associations in `wyrd.github_installations`.

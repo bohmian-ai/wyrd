@@ -3,9 +3,9 @@ id: TASK-005
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 6
+spec_revision: 8
 requirements: [REQ-007, REQ-013, REQ-014, REQ-015, REQ-016]
-depends_on: [TASK-002, TASK-003]
+depends_on: [TASK-002, TASK-003A]
 ---
 
 # Discover, download and open bounded Artifact content
@@ -18,7 +18,10 @@ or table cells. The same readers serve mounted, delayed-CI and external content.
 
 Use [Artifact tool design](../design/agent-evidence-tools.md) and
 [inspection requirements](../spec.md#inspect-published-material).
-TASK-003 provides real Run search/outputs; TASK-002 supplies catalog bindings,
+TASK-003A provides revised Run search/outputs; explicit approval of draft spec
+revision 8 remains prerequisite to this changed handoff. Actual table files remain ordinary Artifacts for these
+readers; native log_table rows use Oracle and are not downloadable JSON files.
+TASK-002 supplies catalog bindings,
 registered external calls and typed model-visible results. Existing Card inventory,
 manifest/download/storage planning, HostedTools, Workspace, fs.extract readers and
 hosted evidence/custody owners supply the acquisition and invocation boundary.
@@ -52,7 +55,7 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    plus reader Tier 2 tests. Current missing open/media behavior should fail first;
    a descriptor/path-only fixture cannot pass.
 2. **Discover and consume a downloaded original** (REQ-007, REQ-014–016).
-   Produce two Runs using TASK-003 and existing Artifact declaration, then invoke a
+   Produce two Runs using TASK-003A and existing Artifact declaration, then invoke a
    reviewer without prebound outputs. It searches finished/recording-complete,
    resolves exact outputs, lists files, downloads one original and opens the returned
    /work path. Verify transferred digest, pixel/cell content and original Run/Card/

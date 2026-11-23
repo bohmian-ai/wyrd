@@ -662,10 +662,9 @@ fields! {
         map { splits, add_split: field, labels, add_label: string, annotations, add_annotation: string }
     }
     Experiment {
-        one { experiment_type: json, description: json, best_run_ref: json }
+        one { experiment_type: json, description: json }
         list {
-            target_refs, add_target_ref: field, run_refs, add_run_ref: json,
-            summary_metrics, add_summary_metric: json, card_refs, add_card_ref: field,
+            target_refs, add_target_ref: field, card_refs, add_card_ref: field,
         }
         map {
             default_parameters, add_default_parameter: json, details, add_detail: json,

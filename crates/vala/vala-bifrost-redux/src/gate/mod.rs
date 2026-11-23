@@ -628,6 +628,7 @@ impl<A: GateAudit + 'static> Gate<A> {
         if is_verification_result_table(table)
             || (table.namespace == BifrostNamespace::Gateway && table.name == CallsTable::NAME)
             || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
+            || table.namespace == BifrostNamespace::Experiments
             || (table.namespace == BifrostNamespace::Metrics && table.name == SeriesTable::NAME)
         {
             return Ok(Err(IngestError::ReservedBuiltinWriteDenied {

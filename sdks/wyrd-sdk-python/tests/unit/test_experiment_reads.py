@@ -80,10 +80,12 @@ class _RunServer(BaseHTTPRequestHandler):
 def run_server() -> Iterator[str]:
     """Serve ``_RunServer`` on a free port."""
     _RunServer.requests = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _RunServer)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _RunServer) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
 
 
 def test_a_run_read_returns_native_hardware_limitations(run_server: str) -> None:

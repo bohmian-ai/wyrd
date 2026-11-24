@@ -13,6 +13,7 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import assert_type
@@ -467,12 +468,15 @@ def test_a_trial_publishes_outputs_and_links_cards(
     # An explicit schema converts exact values and refuses one it would alter,
     # before anything of that call lands; after an accepted chunk the refusal
     # leaves the Run unable to finish.
-    # Numeric leaves inside lists and structs follow the same rule.
+    # Numeric leaves inside lists and structs, decimals and dictionary-encoded
+    # floats follow the same rule, and each outcome matches PyArrow's safe cast.
     integer = pa.schema([("value", pa.int64())])
     listed = pa.schema([("value", pa.list_(pa.int64()))])
     nested = pa.schema([("value", pa.struct([("x", pa.int64())]))])
     float_list = pa.list_(pa.float64())
     float_struct = pa.struct([("x", pa.float64())])
+    cents = pa.decimal128(5, 2)
+    encoded = pa.dictionary(pa.int8(), pa.float64())
 
     def column(values: list, source: pa.DataType) -> pa.Table:
         return pa.table({"value": pa.array(values, source)})
@@ -483,31 +487,37 @@ def test_a_trial_publishes_outputs_and_links_cards(
             ("values", column([1.5], pa.float64()), integer),
             ("lists", column([[1.5]], float_list), listed),
             ("structs", column([{"x": 1.5}], float_struct), nested),
+            ("decimals", column([Decimal("1.50")], cents), integer),
+            ("encoded", column([1.5], encoded), integer),
         ):
+            with pytest.raises(pa.ArrowInvalid):
+                lossy_table.cast(schema)
             with pytest.raises(WyrdError) as lossy:
                 cast.log_table(lossy_table, name=name, schema=schema)
             assert lossy.value.code == INVALID, name
-        values = cast.log_table(
-            column([2.0, None, -0.0], pa.float64()), name="values", schema=integer
-        )
-        lists = cast.log_table(column([[2.0, -0.0], None], float_list), name="lists", schema=listed)
-        structs = cast.log_table(
-            column([{"x": 4.0}, {"x": None}], float_struct), name="structs", schema=nested
-        )
-    landed = bifrost.sql(
-        f"SELECT value FROM {values.table_name} WHERE run_id = $1 ORDER BY value NULLS FIRST",
-        [cast_id],
-    ).to_arrow()
-    assert landed.schema.field("value").type == pa.int64()
-    assert landed.column("value").to_pylist() == [None, 0, 2]
-    for output, expected in ((lists, [[2, 0], None]), (structs, [{"x": 4}, {"x": None}])):
+        exact = {
+            "values": (column([2.0, None, -0.0], pa.float64()), integer),
+            "lists": (column([[2.0, -0.0], None], float_list), listed),
+            "structs": (column([{"x": 4.0}, {"x": None}], float_struct), nested),
+            "decimals": (column([Decimal("2.00"), None], cents), integer),
+            "encoded": (column([2.0, None, -0.0], encoded), integer),
+        }
+        cast_outputs = {
+            name: cast.log_table(table, name=name, schema=schema)
+            for name, (table, schema) in exact.items()
+        }
+    for name, (table, schema) in exact.items():
         landed = bifrost.sql(
-            f"SELECT value FROM {output.table_name} WHERE run_id = $1", [cast_id]
+            f"SELECT value FROM {cast_outputs[name].table_name} WHERE run_id = $1", [cast_id]
         ).to_arrow()
-        assert sorted(landed.column("value").to_pylist(), key=str) == sorted(expected, key=str)
+        assert landed.schema.field("value").type == schema.field("value").type, name
+        reference = table.cast(schema).column("value").to_pylist()
+        assert sorted(landed.column("value").to_pylist(), key=str) == sorted(reference, key=str)
+    values, lists = cast_outputs["values"], cast_outputs["lists"]
     for output, schema, source, accepted, refused, prefix in (
         (values, integer, pa.float64(), [3.0], [3.5], [3]),
         (lists, listed, float_list, [[3.0]], [[3.5]], [[3]]),
+        (cast_outputs["encoded"], integer, encoded, [3.0], [3.5], [3]),
     ):
         partial = start_run("py-churn", run_name="cast-partial")
         with pytest.raises(WyrdError) as lossy:

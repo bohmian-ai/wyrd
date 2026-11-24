@@ -44,6 +44,8 @@ const NETWORK: [&str; 2] = ["network.bytes_recv", "network.bytes_sent"];
 const DISK: [&str; 2] = ["process.disk_read_bytes", "process.disk_written_bytes"];
 /// Process resident memory, by name.
 const RESIDENT: &str = "process.resident_memory";
+/// Why a sample's measurements are missing when the queue refused them.
+const QUEUE_FULL: &str = "the Run's local queue was full, so this sample was not recorded";
 
 /// The hardware sampler of one recording handle: the counters it last read
 /// and the Run's hardware state as this producer reports it.
@@ -263,15 +265,8 @@ impl Sampler {
         } = sample;
         let mut changed = false;
         for limitation in limitations {
-            // One limitation per producer and measurement: a recurring one
-            // is already recorded.
-            if !self.state.limitations.iter().any(|recorded| {
-                recorded.producer_id == limitation.producer_id
-                    && recorded.measurement == limitation.measurement
-            }) {
-                self.state.limitations.push(limitation);
-                changed = true;
-            }
+            // A recurring limitation is already recorded.
+            changed |= self.note(limitation);
         }
         (measurements, changed)
     }
@@ -305,11 +300,54 @@ impl Sampler {
         Some((usage.total_read_bytes, usage.total_written_bytes))
     }
 
+    /// Queue one sample's `measurements` in `writer`, and the state when
+    /// `changed`. Measurements a full queue refuses are recorded as
+    /// limitations on the state, which is always queued, so a dropped sample
+    /// is inspectable on the Run; hardware never fails the Run's recording.
+    pub(super) fn record(
+        &mut self,
+        writer: &Writer,
+        mut measurements: Vec<HardwareMeasurement>,
+        mut changed: bool,
+    ) {
+        if let Err(error) = writer.queue_measurements(&mut measurements) {
+            tracing::warn!(
+                code = error.code(),
+                records = measurements.len(),
+                "hardware samples were not queued"
+            );
+            for sample in measurements {
+                changed |= self.note(HardwareLimitation {
+                    producer_id: Some(sample.producer_id),
+                    measurement: sample.name,
+                    reason: QUEUE_FULL.to_owned(),
+                    observed_at: sample.observed_at,
+                });
+            }
+        }
+        if changed {
+            writer.queue_hardware_state(self.state.clone());
+        }
+    }
+
+    /// Record `limitation` unless this producer already recorded it for the
+    /// same measurement and reason, returning whether the state changed.
+    fn note(&mut self, limitation: HardwareLimitation) -> bool {
+        let recorded = self.state.limitations.iter().any(|recorded| {
+            recorded.producer_id == limitation.producer_id
+                && recorded.measurement == limitation.measurement
+                && recorded.reason == limitation.reason
+        });
+        if !recorded {
+            self.state.limitations.push(limitation);
+        }
+        !recorded
+    }
+
     /// Sample until `stop` is cancelled, then take a final sample, queueing
-    /// every sample and state change in `writer`. A sample the queue refuses
-    /// is dropped: hardware never fails the Run's own recording.
+    /// every sample and state change in `writer` through [`Self::record`].
     pub(super) async fn run(mut self, writer: Arc<Writer>, stop: CancellationToken) {
-        writer.queue_hardware(Vec::new(), Some(self.state.clone()));
+        writer.queue_hardware_state(self.state.clone());
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + FIRST_SAMPLE, SAMPLE_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -331,7 +369,7 @@ impl Sampler {
                     return;
                 }
             };
-            writer.queue_hardware(measurements, changed.then(|| self.state.clone()));
+            self.record(&writer, measurements, changed);
             if last {
                 return;
             }
@@ -406,6 +444,50 @@ mod tests {
     use wyrd_spec::experiment::{HardwareLimitation, HardwareRecording, HardwareScope};
 
     use super::{CPU, DISK, MEMORY, NETWORK, RESIDENT, Sampler, delta};
+    use crate::experiments::{Metric, Writer};
+
+    /// A sample the full queue refuses is not dropped silently: every
+    /// measurement it held is recorded as a limitation on the hardware state,
+    /// which is queued, while the accepted metric that filled the queue stays.
+    #[test]
+    fn a_sample_a_full_queue_refuses_is_recorded_as_a_limitation() {
+        let writer = Writer::new(1);
+        writer
+            .enqueue(1, |queue| {
+                queue
+                    .metrics
+                    .push(Metric::new("loss", 1.0).expect("a valid metric"));
+                Ok(())
+            })
+            .expect("the queue has room for one metric");
+        let mut sampler = Sampler::new(HardwareRecording::default());
+        let (measurements, changed) = sampler.sample();
+        let names: Vec<String> = measurements
+            .iter()
+            .map(|sample| sample.name.clone())
+            .collect();
+        assert!(!names.is_empty());
+
+        sampler.record(&writer, measurements, changed);
+
+        let queue = writer.lock();
+        assert_eq!(queue.metrics.len(), 1);
+        assert!(queue.hardware.is_empty());
+        let state = queue
+            .hardware_state
+            .as_ref()
+            .expect("the hardware state is queued");
+        for name in names {
+            assert!(
+                state.limitations.iter().any(|limitation| {
+                    limitation.measurement == name
+                        && limitation.producer_id.as_deref() == Some(sampler.producer.as_str())
+                        && limitation.reason.contains("queue was full")
+                }),
+                "{name} is recorded as not delivered"
+            );
+        }
+    }
 
     /// A sample taken before CPU usage has an interval reports CPU
     /// unavailable instead of zero, still measures memory, and records a

@@ -627,12 +627,7 @@ impl ExperimentRun {
         resumed: bool,
         hardware: Option<HardwareRecording>,
     ) -> Self {
-        let writer = Arc::new(Writer {
-            queue: Mutex::new(Queue::default()),
-            sending: tokio::sync::Mutex::new(None),
-            wake: Notify::new(),
-            capacity,
-        });
+        let writer = Arc::new(Writer::new(capacity));
         let delivery = tokio::spawn(Arc::clone(&writer).deliver(
             Arc::clone(&client),
             run_path(&summary.run_id, "/records"),
@@ -1245,6 +1240,16 @@ struct Writer {
 }
 
 impl Writer {
+    /// An empty writer holding at most `capacity` records.
+    fn new(capacity: usize) -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            sending: tokio::sync::Mutex::new(None),
+            wake: Notify::new(),
+            capacity,
+        }
+    }
+
     /// Lock the queue. A panic while it was held cannot leave it torn: every
     /// mutation is a single push, insert, or assignment.
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -1284,31 +1289,32 @@ impl Writer {
         Ok(())
     }
 
-    /// Queue hardware `measurements` and, when it changed, the hardware
-    /// `state`. A sample the queue refuses is dropped and logged: hardware
-    /// never fails the Run's own recording.
-    fn queue_hardware(
+    /// Queue hardware `measurements`, all or none, under the bound. Refused
+    /// measurements stay in `measurements` for the sampler to account for.
+    ///
+    /// # Errors
+    /// Returns the error that stopped delivery or `WYRD_CLIENT_429_QUEUE_FULL`.
+    fn queue_measurements(
         &self,
-        measurements: Vec<HardwareMeasurement>,
-        state: Option<HardwareRecording>,
-    ) {
-        let records = measurements.len() + usize::from(state.is_some());
-        if records == 0 {
-            return;
+        measurements: &mut Vec<HardwareMeasurement>,
+    ) -> Result<(), WyrdError> {
+        if measurements.is_empty() {
+            return Ok(());
         }
-        let queued = self.enqueue(records, |queue| {
-            queue.hardware.extend(measurements);
-            if state.is_some() {
-                queue.hardware_state = state;
-            }
+        self.enqueue(measurements.len(), |queue| {
+            queue.hardware.append(measurements);
             Ok(())
-        });
-        if let Err(error) = queued {
-            tracing::warn!(
-                code = error.code(),
-                records,
-                "hardware samples were dropped"
-            );
+        })
+    }
+
+    /// Queue the Run's hardware `state`, replacing any queued one. The state
+    /// is one replaced record, so it is queued past a full bound, by at most
+    /// that one record, and a limitation it carries is never lost to a burst
+    /// of accepted metrics; after a failed delivery nothing is queued.
+    fn queue_hardware_state(&self, state: HardwareRecording) {
+        let mut queue = self.lock();
+        if queue.failed.is_none() {
+            queue.hardware_state = Some(state);
         }
     }
 

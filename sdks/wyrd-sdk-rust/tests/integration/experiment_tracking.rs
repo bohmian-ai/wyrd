@@ -4161,6 +4161,80 @@ async fn a_trial_samples_its_hardware() {
     deployment.shutdown().await;
 }
 
+/// Ending right after a burst that fills the Run's local queue keeps every
+/// accepted metric, and the final hardware sample the full queue refused is
+/// recorded as a limitation of this producer rather than silently lost.
+///
+/// # Panics
+/// Panics when an accepted metric is missing or the final sample leaves no
+/// trace.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_full_queue_at_end_records_the_final_sample_as_a_limitation() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let start = StartRun::builder("churn_prediction")
+        .run_name("saturated")
+        .record_hardware(true)
+        .build()
+        .expect("the start is valid");
+    let run = experiments.start_run(start).await.expect("the Run starts");
+    let run_id = run.run_id().clone();
+    // The queue holds 10,000 records, the sampler's own state among them;
+    // this burst fills it well within delivery's one-second interval.
+    let burst: Vec<Metric> = (0..9_000).map(|step| sample("loss", 1.0, step)).collect();
+    run.log_metrics(&burst).expect("the burst queues");
+    let mut accepted = 9_000;
+    let refused = loop {
+        match run.log_metric(sample("loss", 1.0, accepted)) {
+            Ok(()) => accepted += 1,
+            Err(refused) => break refused,
+        }
+    };
+    assert_eq!(refused.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    assert!(record.hardware.enabled, "{:?}", record.hardware);
+    let limited: Vec<&str> = record
+        .hardware
+        .limitations
+        .iter()
+        .filter(|limitation| limitation.reason.contains("queue was full"))
+        .map(|limitation| limitation.measurement.as_str())
+        .collect();
+    assert!(
+        limited.contains(&"memory.total_memory") && limited.contains(&"process.resident_memory"),
+        "the refused final sample is a recorded limitation: {:?}",
+        record.hardware
+    );
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let [count]: [MetricCount; 1] = bifrost
+        .sql_as(
+            "SELECT COUNT(*) AS rows FROM bifrost.experiments.metrics WHERE run_id = $1",
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await
+        .expect("the metrics read")
+        .try_into()
+        .expect("one count");
+    assert_eq!(count.rows, accepted, "every accepted metric is recorded");
+    deployment.shutdown().await;
+}
+
+/// The number of recorded metric rows of a Run.
+#[derive(Debug, serde::Deserialize)]
+struct MetricCount {
+    /// The `rows` column.
+    rows: i64,
+}
+
 /// One distinct user metric name of a Run.
 #[derive(Debug, PartialEq, serde::Deserialize)]
 struct RecordedMetricName {

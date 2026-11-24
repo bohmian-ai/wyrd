@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use arrow::array::{Array as _, RecordBatch};
+use arrow::array::{Array as _, ArrayData, OffsetSizeTrait, RecordBatch};
+use arrow::datatypes::DataType;
 
 /// Publicly observable facts needed to bound one Arrow normalization and IPC operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,6 +286,83 @@ pub fn retained_bytes(batch: &RecordBatch) -> Option<usize> {
             .ok()
             .and_then(|bytes| total.checked_add(bytes))
     })
+}
+
+/// Sums the IPC body material the writer reads for `batch`'s logical rows,
+/// before any alignment padding, metadata or framing.
+///
+/// This is the candidate bound frame preparation checks before encoding.
+/// Unlike [`retained_bytes`], a list, large list or map counts only the
+/// child range its selected offsets reach, and every non-null column counts
+/// the validity bitmap the writer synthesizes when the source has none. A
+/// small nested row backed by a large child allocation is therefore small.
+/// Types without a dedicated rule fall back to their slice memory, or
+/// `usize::MAX` when Arrow cannot size them. The sum saturates.
+#[must_use]
+pub(crate) fn body_bytes(batch: &RecordBatch) -> usize {
+    batch.columns().iter().fold(0_usize, |total, column| {
+        total.saturating_add(data_body_bytes(&column.to_data()))
+    })
+}
+
+/// One array's IPC body material; see [`body_bytes`].
+fn data_body_bytes(data: &ArrayData) -> usize {
+    let len = data.len();
+    let validity = len.div_ceil(8);
+    let own = match data.data_type() {
+        DataType::Null => return 0,
+        DataType::Boolean => len.div_ceil(8),
+        DataType::Utf8 | DataType::Binary => offsets_and_values::<i32>(data),
+        DataType::LargeUtf8 | DataType::LargeBinary => offsets_and_values::<i64>(data),
+        DataType::List(_) | DataType::Map(_, _) => offsets_and_child::<i32>(data),
+        DataType::LargeList(_) => offsets_and_child::<i64>(data),
+        DataType::FixedSizeList(_, size) => {
+            let size = usize::try_from(*size).unwrap_or(usize::MAX);
+            data.child_data().first().map_or(0, |child| {
+                data_body_bytes(&child.slice(data.offset() * size, len * size))
+            })
+        }
+        DataType::Struct(_) => data.child_data().iter().fold(0_usize, |total, child| {
+            total.saturating_add(data_body_bytes(&child.slice(data.offset(), len)))
+        }),
+        DataType::FixedSizeBinary(width) => {
+            len.saturating_mul(usize::try_from(*width).unwrap_or(usize::MAX))
+        }
+        other => match other.primitive_width() {
+            Some(width) => len.saturating_mul(width),
+            None => return data.get_slice_memory_size().unwrap_or(usize::MAX),
+        },
+    };
+    validity.saturating_add(own)
+}
+
+/// The selected `[start, end)` range of `data`'s first offsets buffer.
+fn selected_range<O: OffsetSizeTrait>(data: &ArrayData) -> (usize, usize) {
+    if data.is_empty() {
+        return (0, 0);
+    }
+    let offsets = &data.buffers()[0].typed_data::<O>()[data.offset()..=data.offset() + data.len()];
+    (offsets[0].as_usize(), offsets[data.len()].as_usize())
+}
+
+/// Rebased offsets plus the selected value bytes of a variable-width array.
+fn offsets_and_values<O: OffsetSizeTrait>(data: &ArrayData) -> usize {
+    let (start, end) = selected_range::<O>(data);
+    (data.len() + 1)
+        .saturating_mul(size_of::<O>())
+        .saturating_add(end - start)
+}
+
+/// Rebased offsets plus the selected child range of a list or map.
+fn offsets_and_child<O: OffsetSizeTrait>(data: &ArrayData) -> usize {
+    let (start, end) = selected_range::<O>(data);
+    let child = data
+        .child_data()
+        .first()
+        .map_or(0, |child| data_body_bytes(&child.slice(start, end - start)));
+    (data.len() + 1)
+        .saturating_mul(size_of::<O>())
+        .saturating_add(child)
 }
 
 #[cfg(test)]

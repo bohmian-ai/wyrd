@@ -16,10 +16,11 @@ use arrow::record_batch::RecordBatch;
 use uuid::Uuid;
 use wyrd_spec::vala::ids::TableVersion;
 
+use crate::bounded_arrow::body_bytes;
 use crate::config::QueueConfig;
 use crate::error::WyrdQueueError;
 use crate::producer::{ClientByteBudget, ClientByteGuard};
-use crate::queue::frame_leading;
+use crate::queue::prepare_frame;
 use crate::sink::{BatchSink, DurableBatchAck, OwnedIpcBytes, SealedBatch, SinkError};
 
 /// Attempts one identical sealed batch is sent before its ambiguity is fatal.
@@ -69,9 +70,11 @@ impl SealedBatchSender {
     /// Seals `batch` for `table` at `table_version` and settles it under one
     /// stable identity.
     ///
-    /// The batch is encoded exactly once, charged against the handle budget
-    /// once, and given one UUIDv7 that survives every resend, so an ambiguous
-    /// settlement resolves to the same durable batch rather than a second one.
+    /// The batch is prepared whole, never subdivided, by the shared frame
+    /// preparation on the blocking pool: its frame is charged against the
+    /// handle budget before encoding, encoded once, and given one UUIDv7 that
+    /// survives every resend, so an ambiguous settlement resolves to the same
+    /// durable batch rather than a second one.
     /// The schema is the caller's: this owner never adds, drops or reorders a
     /// column, because the destination table's contract is the server's to
     /// enforce and a client that pre-judged it would be a second implementation
@@ -79,9 +82,10 @@ impl SealedBatchSender {
     ///
     /// # Errors
     ///
-    /// Returns [`WyrdQueueError::PayloadTooLarge`] when the encoded frame
-    /// exceeds the accepted message ceiling, [`WyrdQueueError::Backpressure`]
-    /// when the handle's byte or live-batch envelope cannot cover it,
+    /// Returns [`WyrdQueueError::Backpressure`], before encoding, when the
+    /// handle's byte budget cannot cover one frame,
+    /// [`WyrdQueueError::PayloadTooLarge`] when the batch exceeds the accepted
+    /// message ceiling,
     /// [`WyrdQueueError::SchemaParse`] when the batch cannot be encoded, and
     /// [`WyrdQueueError::Sink`] carrying the server's stable refusal — or the
     /// last ambiguity after [`SEND_ATTEMPTS`] identical resends.
@@ -91,9 +95,8 @@ impl SealedBatchSender {
         table_version: TableVersion,
         batch: &RecordBatch,
     ) -> Result<DurableBatchAck, WyrdQueueError> {
-        let frame = encode_ipc(batch, self.config.max_message_bytes)?;
-        self.seal(table, table_version, frame, batch.num_rows())
-            .await
+        let (rows, frame) = self.prepare(batch, false).await?;
+        self.seal(table, table_version, frame, rows).await
     }
 
     /// Seals and settles the longest leading slice of `batch` that fits one
@@ -102,9 +105,9 @@ impl SealedBatchSender {
     ///
     /// This is the bounded counterpart of [`Self::send`] for a batch that may
     /// exceed the frame ceiling. Only unsent material is divided: the slice
-    /// shares `batch`'s buffers, is found by the same halving every sealed
-    /// representation uses, and, once sealed, keeps its one identity and
-    /// bytes through every resend. A caller sends the rest by calling again
+    /// shares `batch`'s buffers, is selected by the shared frame preparation
+    /// before anything of it is encoded, and, once sealed, keeps its one
+    /// identity and bytes through every resend. A caller sends the rest by calling again
     /// with the remaining slice, so each acknowledgement can be accounted
     /// before the next frame is sent.
     ///
@@ -118,33 +121,73 @@ impl SealedBatchSender {
         table_version: TableVersion,
         batch: &RecordBatch,
     ) -> Result<DurableBatchAck, WyrdQueueError> {
-        let limit = self.config.max_message_bytes;
-        let (rows, frame) = frame_leading(batch.num_rows(), |rows| {
-            encode_ipc(&batch.slice(0, rows), limit)
-        })?;
+        let (rows, frame) = self.prepare(batch, true).await?;
         self.seal(table, table_version, frame, rows).await
     }
 
-    /// Charges `frame`, holding `rows` rows, to the handle budget and
-    /// settles it under one fresh, stable identity.
+    /// Prepares the leading frame of `batch` through [`prepare_frame`] on
+    /// the runtime's blocking pool, so measuring and encoding never occupy
+    /// an async worker.
+    ///
+    /// The blocking task owns a buffer-sharing clone of `batch`. When the
+    /// caller is dropped first, the task's frame and charge drop with its
+    /// unread result.
     ///
     /// # Errors
     ///
-    /// As [`Self::send`], after encoding.
+    /// As [`prepare_frame`]; [`WyrdQueueError::SchemaParse`] when the
+    /// blocking task cannot run to completion.
+    ///
+    /// # Panics
+    ///
+    /// Resumes a panic raised while preparing.
+    async fn prepare(
+        &self,
+        batch: &RecordBatch,
+        subdivide: bool,
+    ) -> Result<(usize, OwnedIpcBytes<ClientByteGuard>), WyrdQueueError> {
+        let budget = self.budget.clone();
+        let limit = self.config.max_message_bytes;
+        let batch = batch.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_frame(
+                &budget,
+                limit,
+                batch.num_rows(),
+                subdivide,
+                |rows| body_bytes(&batch.slice(0, rows)),
+                |rows| Ok(batch.slice(0, rows)),
+            )
+        })
+        .await;
+        match prepared {
+            Ok(prepared) => prepared,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(WyrdQueueError::SchemaParse(format!(
+                "frame preparation did not complete: {error}"
+            ))),
+        }
+    }
+
+    /// Settles the prepared `frame`, holding `rows` rows, under one fresh,
+    /// stable identity.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`], after preparation.
     async fn seal(
         &self,
         table: &str,
         table_version: TableVersion,
-        frame: Vec<u8>,
+        frame: OwnedIpcBytes<ClientByteGuard>,
         rows: usize,
     ) -> Result<DurableBatchAck, WyrdQueueError> {
-        let guard = self.budget.reserve_sealed(frame.len())?;
         let rows = rows as u64;
         let sealed = SealedBatch {
             table: table.to_owned(),
             table_version,
             batch_id: Uuid::now_v7().into_bytes(),
-            frame: OwnedIpcBytes::new(frame, guard),
+            frame,
             rows,
             request_id: None,
             producer_traces: Vec::new(),
@@ -182,9 +225,9 @@ impl SealedBatchSender {
 
 /// Encodes one Arrow batch as a single-batch IPC stream of at most `limit` bytes.
 ///
-/// The output buffer grows exactly and never past `limit`, so a caller that
-/// reserved `limit` bytes before encoding has covered every byte the encoder
-/// can allocate.
+/// The output buffer's capacity never grows past `limit`, so a caller that
+/// charged `limit` bytes before encoding has covered the frame the encoder
+/// can retain; the writer's transient scratch is bounded by `batch`.
 ///
 /// # Errors
 ///

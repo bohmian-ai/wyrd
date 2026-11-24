@@ -36,10 +36,18 @@ const DROPPED_DRAIN_PAUSE: Duration = Duration::from_millis(10);
 
 /// One shared handle-wide byte budget.
 ///
-/// The budget is the only bound on buffered client memory: every producer of
-/// one handle charges its rows, sealed frames, and retained batches here.
-/// Nothing is preallocated, so an idle producer holds zero bytes and the
-/// number of producers is unbounded.
+/// The budget bounds the material a handle retains: every producer of one
+/// handle charges its admitted rows, queued Arrow batches, sealed frames (by
+/// their retained capacity), and retained retries here. Nothing is
+/// preallocated, so an idle producer holds zero bytes and the number of
+/// producers is unbounded.
+///
+/// Frame preparation takes its one-frame charge before it concatenates or
+/// encodes anything. Its temporary scratch (a concatenated candidate and the
+/// Arrow writer's normalization and metadata) is bounded by the candidate it
+/// selected rather than charged, and is dropped before the frame enters
+/// transport. Caller-owned input is not charged either, so the budget is a
+/// bound on retained queued material, not on process memory.
 #[derive(Debug, Clone)]
 pub struct ClientByteBudget {
     state: Arc<ClientBudgetState>,
@@ -264,26 +272,6 @@ impl ClientByteGuard {
             self.bytes = bytes;
         }
         self
-    }
-
-    /// Sets this reservation to exactly `bytes`, reserving any growth from
-    /// the sealing headroom before it is owned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WyrdQueueError::Backpressure`] when growth does not fit the
-    /// handle-wide budget; the original reservation is then released with
-    /// this guard.
-    pub(crate) fn fit(mut self, bytes: usize) -> Result<Self, WyrdQueueError> {
-        if bytes <= self.bytes {
-            return Ok(self.resize(bytes));
-        }
-        let mut growth = self.budget.reserve_sealing(bytes - self.bytes)?;
-        // The growth bytes transfer into `self`, so the temporary guard must
-        // not return them when it drops.
-        growth.bytes = 0;
-        self.bytes = bytes;
-        Ok(self)
     }
 
     /// Counts this byte owner as one live sealed batch until it drops.

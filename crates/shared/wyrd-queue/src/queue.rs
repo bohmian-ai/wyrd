@@ -17,6 +17,7 @@ use wyrd_spec::request_id::RequestId;
 use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::ids::TableVersion;
 
+use crate::bounded_arrow::body_bytes;
 use crate::config::QueueConfig;
 use crate::error::WyrdQueueError;
 use crate::producer::{ClientByteBudget, ClientByteGuard, Counters, RetryPermit};
@@ -368,46 +369,42 @@ impl RecordQueue {
         }
     }
 
-    /// Seals one Arrow batch as its own frame onto the back of the outbox.
+    /// Seals one Arrow batch whole as its own frame onto the back of the
+    /// outbox, through [`prepare_frame`] without subdivision.
     ///
-    /// Before encoding, the array reservation grows to cover the arrays plus a
-    /// frame of up to the message ceiling, since both are live while the
-    /// encoder runs and the encoder cannot grow past that ceiling. The arrays
-    /// are released as soon as the frame exists, and the reservation shrinks
-    /// to the frame. The UUIDv7 minted here survives every retained retry.
+    /// The batch keeps its admitted array charge until its frame exists; the
+    /// frame takes its own charge before encoding. The UUIDv7 minted here
+    /// survives every retained retry.
     ///
     /// # Errors
     ///
-    /// Returns [`WyrdQueueError::Backpressure`] before encoding when the
-    /// overlap does not fit, [`WyrdQueueError::PayloadTooLarge`] once the
-    /// frame would exceed the message ceiling, and
-    /// [`WyrdQueueError::SchemaParse`] when encoding fails; those rows are
-    /// settled as lost.
+    /// As [`prepare_frame`]; those rows are settled as lost.
     fn seal_batch(&self, owned: OwnedBatch) -> Result<(), WyrdQueueError> {
         let OwnedBatch {
             batch,
             guard,
             request_id,
         } = owned;
-        let rows = batch.num_rows() as u64;
-        let limit = self.config.max_message_bytes;
-        let sealed = guard
-            .fit(batch.get_array_memory_size().saturating_add(limit))
-            .and_then(|guard| {
-                let frame = encode_ipc(&batch, limit);
-                drop(batch);
-                let frame = frame?;
-                let guard = guard.fit(frame.len())?.attach_batch();
-                Ok(SealedBatch {
-                    table: self.table.clone(),
-                    table_version: self.table_version,
-                    batch_id: Uuid::now_v7().into_bytes(),
-                    frame: OwnedIpcBytes::new(frame, guard),
-                    rows,
-                    request_id,
-                    producer_traces: Vec::new(),
-                })
-            });
+        let rows = batch.num_rows();
+        let prepared = prepare_frame(
+            &self.budget,
+            self.config.max_message_bytes,
+            rows,
+            false,
+            |_| body_bytes(&batch),
+            |_| Ok(&batch),
+        );
+        drop((batch, guard));
+        let rows = rows as u64;
+        let sealed = prepared.map(|(_, frame)| SealedBatch {
+            table: self.table.clone(),
+            table_version: self.table_version,
+            batch_id: Uuid::now_v7().into_bytes(),
+            frame,
+            rows,
+            request_id,
+            producer_traces: Vec::new(),
+        });
         match sealed {
             Ok(sealed) => {
                 self.outbox().push_back(sealed);
@@ -441,24 +438,19 @@ impl RecordQueue {
         }
     }
 
-    /// Builds one IPC frame from prepared rows while a frame reservation of
-    /// the message ceiling is live.
+    /// Concatenates one selected frame candidate of prepared rows.
     ///
-    /// The rows were fully converted before admission, so this only
-    /// concatenates them; the encoder is capped at the ceiling, so it never
-    /// allocates past the reservation that pays for it.
+    /// The rows were fully converted before admission, so this only copies
+    /// them into one batch, which lives only until its frame is encoded.
     ///
     /// # Errors
     ///
-    /// Returns [`WyrdQueueError::PayloadTooLarge`] once the frame would exceed
-    /// `max_message_bytes`, and [`WyrdQueueError::SchemaParse`] if the rows
-    /// do not share the producer's output schema.
-    fn build_frame(&self, rows: &[Row]) -> Result<Vec<u8>, WyrdQueueError> {
-        let batch =
-            concat_batches(&self.schema, rows.iter().map(|row| &row.batch)).map_err(|e| {
-                WyrdQueueError::SchemaParse(format!("staged rows do not concatenate: {e}"))
-            })?;
-        encode_ipc(&batch, self.config.max_message_bytes)
+    /// Returns [`WyrdQueueError::SchemaParse`] if the rows do not share the
+    /// producer's output schema.
+    fn concat(&self, rows: &[Row]) -> Result<RecordBatch, WyrdQueueError> {
+        concat_batches(&self.schema, rows.iter().map(|row| &row.batch)).map_err(|e| {
+            WyrdQueueError::SchemaParse(format!("staged rows do not concatenate: {e}"))
+        })
     }
 
     /// Retains one ambiguous attempt until its backoff elapses.
@@ -574,16 +566,15 @@ impl RecordQueue {
 
     /// Seals all staged rows onto the back of the outbox without awaiting the sink.
     ///
-    /// Rows are chunked so each chunk's JSON stays within the message
-    /// ceiling. Each chunk reserves a frame of the message ceiling from the
-    /// sealing headroom before encoding, then shrinks it to the encoded size.
-    /// The batch shares its selected producer contexts with their rows, so
-    /// their admitted charge moves to the batch instead of being reserved
-    /// again.
-    /// A chunk that cannot be framed seals its longest framable leading half
-    /// ([`frame_leading`]) and retries the rest, so every encodable row still
-    /// seals; a single row that cannot be framed is settled as lost. Rows
-    /// already sealed stay in the outbox even when a later chunk fails.
+    /// Rows are chunked so each chunk's admitted weight stays within the
+    /// message ceiling, and each chunk is framed through [`prepare_frame`],
+    /// which takes the frame charge before concatenating anything. The batch
+    /// shares its selected producer contexts with their rows, so their
+    /// admitted charge moves to the batch instead of being reserved again.
+    /// A chunk that cannot be framed seals its longest framable leading part
+    /// and retries the rest, so every encodable row still seals; a single row
+    /// that cannot be framed is settled as lost. Rows already sealed stay in
+    /// the outbox even when a later chunk fails.
     ///
     /// # Errors
     ///
@@ -606,40 +597,48 @@ impl RecordQueue {
             chunks.push_back(chunk);
         }
         while let Some(mut chunk) = chunks.pop_front() {
-            let frame_guard = match self.budget.reserve_sealing(self.config.max_message_bytes) {
-                Ok(guard) => guard,
-                Err(error) => {
+            let mut prefix = Vec::with_capacity(chunk.len() + 1);
+            prefix.push(0_usize);
+            for row in &chunk {
+                let total = prefix.last().copied().unwrap_or(0);
+                prefix.push(total.saturating_add(body_bytes(&row.batch)));
+            }
+            let prepared = prepare_frame(
+                &self.budget,
+                self.config.max_message_bytes,
+                chunk.len(),
+                true,
+                |rows| prefix[rows],
+                |rows| self.concat(&chunk[..rows]),
+            );
+            let (framed, frame) = match prepared {
+                Ok(framed) => framed,
+                Err(WyrdQueueError::Backpressure) => {
                     chunk.extend(chunks.into_iter().flatten());
                     self.restore_unsealed(chunk);
+                    return Err(WyrdQueueError::Backpressure);
+                }
+                Err(error) => {
+                    let rest = chunk.split_off(1);
+                    drop(chunk);
+                    self.settle_loss(1, None, error.code());
+                    self.restore_unsealed(
+                        rest.into_iter()
+                            .chain(chunks.into_iter().flatten())
+                            .collect(),
+                    );
                     return Err(error);
                 }
             };
-            let (framed, frame) =
-                match frame_leading(chunk.len(), |rows| self.build_frame(&chunk[..rows])) {
-                    Ok(framed) => framed,
-                    Err(error) => {
-                        drop(frame_guard);
-                        let rest = chunk.split_off(1);
-                        drop(chunk);
-                        self.settle_loss(1, None, error.code());
-                        self.restore_unsealed(
-                            rest.into_iter()
-                                .chain(chunks.into_iter().flatten())
-                                .collect(),
-                        );
-                        return Err(error);
-                    }
-                };
             if framed < chunk.len() {
                 chunks.push_front(chunk.split_off(framed));
             }
             let producer_traces = producer_traces(&chunk);
-            let frame_guard = frame_guard.resize(frame.len()).attach_batch();
             let batch = SealedBatch {
                 table: self.table.clone(),
                 table_version: self.table_version,
                 batch_id: Uuid::now_v7().into_bytes(),
-                frame: OwnedIpcBytes::new(frame, frame_guard),
+                frame,
                 rows: chunk.len() as u64,
                 request_id: None,
                 producer_traces,
@@ -693,28 +692,58 @@ impl Flushable for RecordQueue {
     }
 }
 
-/// Frames the longest leading run of `rows` items that fits one message,
-/// returning how many it took and the frame `frame` built for them.
+/// Prepares one charged frame from the leading rows of `rows` candidate
+/// rows, returning how many it took and the frame with its charge.
 ///
-/// The whole run is tried first, then its leading half, and so on down to
-/// one item. This is the one subdivision policy every sealed representation
-/// shares: buffered rows and caller-built Arrow batches alike are only ever
-/// divided before anything of them is sent, and always at their front, so
-/// order is kept and the rest can be framed next.
+/// This is the one frame preparation every sealed representation shares:
+/// buffered rows, queued Arrow batches, and direct leading and verbatim
+/// writes. In order, it
+///
+/// 1. takes one `limit` frame charge from the sealing headroom, so a frame
+///    is refused for pressure before anything is concatenated or encoded;
+/// 2. selects a leading candidate whose `body` (its [`body_bytes`]) fits
+///    `limit`, halving from the whole run, so no oversized remainder is
+///    ever built or encoded;
+/// 3. builds that `candidate` and encodes it through the capped writer,
+///    halving again only when the encoded frame is too large; and
+/// 4. shrinks the charge to the frame's retained capacity and counts it as
+///    one live batch, so it follows the frame through settlement and retry.
+///
+/// With `subdivide` false the whole run is the only candidate, so a
+/// verbatim write is never split. The candidate and the encoder's scratch
+/// are dropped before this returns, so they never outlive preparation into
+/// a transport wait; they are bounded by the candidate rather than charged.
+/// Division happens only before anything is sent, and always at the front,
+/// so order is kept and the rest can be framed next.
 ///
 /// # Errors
 ///
-/// Returns the error of framing the first item alone, which no subdivision
-/// can help.
-pub(crate) fn frame_leading<T>(
+/// Returns [`WyrdQueueError::Backpressure`] when the frame charge does not
+/// fit, [`WyrdQueueError::PayloadTooLarge`] when no allowed candidate fits
+/// `limit`, and the candidate's or encoder's
+/// [`WyrdQueueError::SchemaParse`] without subdividing.
+pub(crate) fn prepare_frame<B: std::borrow::Borrow<RecordBatch>>(
+    budget: &ClientByteBudget,
+    limit: usize,
     rows: usize,
-    mut frame: impl FnMut(usize) -> Result<T, WyrdQueueError>,
-) -> Result<(usize, T), WyrdQueueError> {
+    subdivide: bool,
+    body: impl Fn(usize) -> usize,
+    candidate: impl Fn(usize) -> Result<B, WyrdQueueError>,
+) -> Result<(usize, OwnedIpcBytes<ClientByteGuard>), WyrdQueueError> {
+    let charge = budget.reserve_sealing(limit)?;
     let mut take = rows;
     loop {
-        match frame(take) {
-            Ok(framed) => return Ok((take, framed)),
-            Err(_) if take > 1 => take /= 2,
+        let encoded = if body(take) > limit {
+            Err(WyrdQueueError::PayloadTooLarge)
+        } else {
+            encode_ipc(candidate(take)?.borrow(), limit)
+        };
+        match encoded {
+            Ok(frame) => {
+                let charge = charge.resize(frame.capacity()).attach_batch();
+                return Ok((take, OwnedIpcBytes::new(frame, charge)));
+            }
+            Err(WyrdQueueError::PayloadTooLarge) if subdivide && take > 1 => take /= 2,
             Err(error) => return Err(error),
         }
     }
@@ -781,6 +810,8 @@ mod tests {
 
     use super::*;
     use wyrd_spec::vala::ids::RunId;
+
+    use crate::bounded_arrow::body_bytes;
 
     use crate::RowPreflight;
     use crate::sealed_sender::{SealedBatchSender, encode_ipc};
@@ -924,6 +955,177 @@ mod tests {
             assert!(matches!(oversized.0, Err(WyrdQueueError::PayloadTooLarge)));
             assert_eq!((oversized.1, oversized.2, oversized.3), (rows, 0, 0));
         }
+
+        // A direct write takes its frame charge from the sealing headroom
+        // before preparing anything: with ordinary admission saturated it
+        // still seals, and with no room for a frame it is refused for
+        // pressure even when its input could never fit a frame.
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..64)) as arrow::array::ArrayRef,
+        )])
+        .expect("direct batch builds");
+        let config = QueueConfig {
+            max_message_bytes: 4096,
+            client_byte_limit_bytes: 8192,
+            ..QueueConfig::default()
+        };
+        let budget = ClientByteBudget::for_config(&config);
+        let sink = Arc::new(MockSink::new());
+        let sender = SealedBatchSender::new(sink.clone(), budget.clone(), config);
+        let admission = budget
+            .reserve(budget.admission_limit())
+            .expect("ordinary admission saturates");
+        sender
+            .send("events", TableVersion::INITIAL, &batch)
+            .await
+            .expect("a verbatim write seals from the headroom");
+        sender
+            .send_leading("events", TableVersion::INITIAL, &batch)
+            .await
+            .expect("a leading write seals from the headroom");
+        let headroom = budget
+            .reserve_sealing(config.max_message_bytes)
+            .expect("the headroom is free again");
+        let oversized = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..4096)) as arrow::array::ArrayRef,
+        )])
+        .expect("oversized batch builds");
+        for leading in [false, true] {
+            let refused = if leading {
+                sender
+                    .send_leading("events", TableVersion::INITIAL, &oversized)
+                    .await
+            } else {
+                sender
+                    .send("events", TableVersion::INITIAL, &oversized)
+                    .await
+            };
+            assert!(
+                matches!(refused, Err(WyrdQueueError::Backpressure)),
+                "no frame charge refuses before encoding: {refused:?}"
+            );
+        }
+        drop((admission, headroom));
+        assert!(
+            matches!(
+                sender
+                    .send("events", TableVersion::INITIAL, &oversized)
+                    .await,
+                Err(WyrdQueueError::PayloadTooLarge)
+            ),
+            "a verbatim write is never subdivided"
+        );
+        assert_eq!(sink.received().len(), 2);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // The candidate bound counts the validity the writer synthesizes, only
+        // the selected values of a nonzero-offset slice, and only the child
+        // range a list row selects, however large its retained child.
+        let flat = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..4096)) as arrow::array::ArrayRef,
+        )])
+        .expect("flat batch builds");
+        assert_eq!(body_bytes(&flat), 4096 * 8 + 4096 / 8);
+        let strings = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(arrow::array::StringArray::from(vec![
+                "x".repeat(1000),
+                "ab".to_owned(),
+                "c".to_owned(),
+            ])) as arrow::array::ArrayRef,
+        )])
+        .expect("string batch builds");
+        assert_eq!(body_bytes(&strings.slice(1, 2)), 1 + 3 * 4 + 3);
+        let lists = RecordBatch::try_from_iter([(
+            "l",
+            Arc::new(arrow::array::ListArray::from_iter_primitive::<
+                arrow::datatypes::Int64Type,
+                _,
+                _,
+            >(vec![
+                Some(vec![Some(1)]),
+                Some((0..100_000).map(Some).collect::<Vec<_>>()),
+            ])) as arrow::array::ArrayRef,
+        )])
+        .expect("list batch builds");
+        let small = lists.slice(0, 1);
+        assert_eq!(body_bytes(&small), 1 + 2 * 4 + (1 + 8));
+        assert!(
+            crate::retained_bytes(&small).expect("sized") > 100_000 * 8,
+            "the retained child is large"
+        );
+        let structs = RecordBatch::try_from_iter([(
+            "st",
+            Arc::new(arrow::array::StructArray::from(vec![(
+                Arc::new(Field::new("v", DataType::Int64, false)),
+                Arc::new(Int64Array::from_iter_values(0..100)) as arrow::array::ArrayRef,
+            )])) as arrow::array::ArrayRef,
+        )])
+        .expect("struct batch builds");
+        assert_eq!(body_bytes(&structs.slice(10, 16)), 2 + (2 + 16 * 8));
+        let sink = Arc::new(MockSink::new());
+        let budget = ClientByteBudget::new(QueueConfig::DEFAULT_CLIENT_BYTE_LIMIT);
+        let sender = SealedBatchSender::new(
+            sink.clone(),
+            budget.clone(),
+            QueueConfig {
+                max_message_bytes: 4096,
+                ..QueueConfig::default()
+            },
+        );
+        let ack = sender
+            .send_leading("events", TableVersion::INITIAL, &lists)
+            .await
+            .expect("a small nested row over a large child still fits");
+        assert_eq!(ack.rows, 1);
+
+        // Preparation charges the frame before building any candidate, builds
+        // only candidates whose body fits, and keeps the frame's retained
+        // capacity charged until the frame drops.
+        let built = std::cell::RefCell::new(Vec::new());
+        let refused = ClientByteBudget::new(4095);
+        let none = prepare_frame(
+            &refused,
+            4096,
+            4096,
+            true,
+            |rows| body_bytes(&flat.slice(0, rows)),
+            |rows| {
+                built.borrow_mut().push(rows);
+                Ok(flat.slice(0, rows))
+            },
+        );
+        assert!(matches!(none, Err(WyrdQueueError::Backpressure)));
+        assert!(
+            built.borrow().is_empty(),
+            "nothing is built without a charge"
+        );
+        let (rows, frame) = prepare_frame(
+            &budget,
+            4096,
+            4096,
+            true,
+            |rows| body_bytes(&flat.slice(0, rows)),
+            |rows| {
+                built.borrow_mut().push(rows);
+                Ok(flat.slice(0, rows))
+            },
+        )
+        .expect("a leading candidate fits");
+        assert!(
+            built
+                .borrow()
+                .iter()
+                .all(|&rows| body_bytes(&flat.slice(0, rows)) <= 4096)
+        );
+        assert_eq!(built.borrow().last(), Some(&rows));
+        assert!(budget.used_bytes() >= frame.bytes().len() && budget.used_bytes() <= 4096);
+        assert_eq!(budget.metrics().live_batches, 1);
+        drop(frame);
+        assert_eq!((budget.used_bytes(), budget.metrics().live_batches), (0, 0));
     }
 
     /// Aggregate oversize bisects left-first and preserves every row exactly
@@ -943,15 +1145,19 @@ mod tests {
             budget.clone(),
             counters.clone(),
         );
-        let singleton_bytes = probe
-            .build_frame(&[row(&budget, 1)])
-            .expect("singleton builds")
-            .len();
+        let singleton_bytes = encode_ipc(
+            &probe.concat(&[row(&budget, 1)]).expect("singleton builds"),
+            usize::MAX,
+        )
+        .expect("singleton encodes")
+        .len();
         let aggregate_rows = (1..=4).map(|id| row(&budget, id)).collect::<Vec<_>>();
-        let aggregate_bytes = probe
-            .build_frame(&aggregate_rows)
-            .expect("aggregate builds")
-            .len();
+        let aggregate_bytes = encode_ipc(
+            &probe.concat(&aggregate_rows).expect("aggregate builds"),
+            usize::MAX,
+        )
+        .expect("aggregate encodes")
+        .len();
         drop(aggregate_rows);
         assert!(aggregate_bytes > singleton_bytes);
         drop(probe);
@@ -971,6 +1177,17 @@ mod tests {
         for id in 1..=4 {
             queue.push(row(&queue.budget, id));
         }
+        let full = queue
+            .budget
+            .reserve(queue.budget.admission_limit() - queue.budget.used_bytes())
+            .expect("the budget saturates");
+        assert!(matches!(queue.seal(), Err(WyrdQueueError::Backpressure)));
+        assert_eq!(queue.staging_len(), 4, "refused rows are restored");
+        assert!(
+            sink.received().is_empty(),
+            "nothing is framed without a charge"
+        );
+        drop(full);
         let outcome = queue.seal_and_send().await.expect("split leaves settle");
         assert_eq!(outcome.rows_flushed, 4);
         assert_eq!(receipt_ids(&sink.received()), vec![1, 2, 3, 4]);

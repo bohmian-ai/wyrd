@@ -3935,6 +3935,132 @@ async fn a_trial_publishes_outputs_and_links_cards() {
     let history = inventory(&experiments, &run_id, true).await;
     assert!(history.contains(&("plots/roc.png".to_owned(), plot.clone(), false)));
     assert!(history.contains(&("plots/roc.png".to_owned(), replotted.clone(), true)));
+
+    // One call of several batches appends them in order to one output, and
+    // the same rows split at other batch boundaries read back the same.
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let schema = predictions(&[]).schema();
+    let chunked = trial(&experiments, "churn_prediction", "chunked").await;
+    let chunked_id = chunked.run_id().clone();
+    let rows = [("a", 0.1), ("b", 0.2), ("c", 0.3)];
+    let whole = chunked
+        .log_table_batches(
+            "chunks",
+            Arc::clone(&schema),
+            [Ok(predictions(&rows))],
+            None,
+        )
+        .await
+        .expect("one batch appends");
+    let split = chunked
+        .log_table_batches(
+            "chunks",
+            Arc::clone(&schema),
+            [
+                Ok(predictions(&rows[..1])),
+                Ok(predictions(&[])),
+                Ok(predictions(&rows[1..])),
+            ],
+            None,
+        )
+        .await
+        .expect("several batches append as one call");
+    assert_eq!(split, whole);
+    chunked
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    let record = read_until(&experiments, &chunked_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+    let totals: Vec<(&str, Option<i64>)> = record
+        .table_outputs
+        .iter()
+        .map(|output| (output.name.as_str(), output.expected_rows))
+        .collect();
+    assert_eq!(totals, vec![("chunks", Some(6))]);
+    let labels: Vec<String> = output_rows(&bifrost, &whole.table_name, &chunked_id)
+        .await
+        .into_iter()
+        .map(|row| row.label)
+        .collect();
+    assert_eq!(labels, ["a", "a", "b", "b", "c", "c"]);
+
+    // A row over the frame ceiling is refused. Rows accepted before it in the
+    // same call stay, exactly once, and the Run can no longer finish; a
+    // refusal before anything was accepted leaves the Run recording.
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    for (batches, accepted) in [
+        (
+            vec![
+                predictions(&[("accepted", 0.1)]),
+                predictions(&[(&oversized, 0.2)]),
+            ],
+            vec!["accepted"],
+        ),
+        (
+            vec![predictions(&[
+                ("first", 0.1),
+                ("second", 0.2),
+                (&oversized, 0.3),
+            ])],
+            vec!["first", "second"],
+        ),
+        (
+            vec![
+                predictions(&[(&oversized, 0.1)]),
+                predictions(&[("never sent", 0.2)]),
+            ],
+            vec![],
+        ),
+    ] {
+        let partial = trial(&experiments, "churn_prediction", "partial").await;
+        let partial_id = partial.run_id().clone();
+        let output = partial
+            .log_table("notes", &predictions(&[]), None)
+            .await
+            .expect("an empty table binds the output");
+        let refused = partial
+            .log_table_batches(
+                "notes",
+                Arc::clone(&schema),
+                batches.into_iter().map(Ok),
+                None,
+            )
+            .await
+            .expect_err("the oversized row is refused");
+        assert_eq!(refused.code(), "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE");
+        let landed: Vec<String> = output_rows(&bifrost, &output.table_name, &partial_id)
+            .await
+            .into_iter()
+            .map(|row| row.label)
+            .collect();
+        assert_eq!(landed, accepted);
+        if accepted.is_empty() {
+            partial
+                .log_table("notes", &predictions(&[("recovered", 0.4)]), None)
+                .await
+                .expect("the Run keeps recording");
+            partial
+                .end(RunStatus::Finished)
+                .await
+                .expect("the Run ends");
+        } else {
+            let failed = partial
+                .end(RunStatus::Finished)
+                .await
+                .expect_err("a partial table call cannot finish");
+            assert_eq!(failed.code(), "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE");
+            let record = experiments
+                .get_run(&partial_id)
+                .await
+                .expect("the Run reads");
+            assert_eq!(record.summary.status, RunStatus::Running);
+        }
+    }
 }
 
 /// A published output whose Run association is refused keeps its exact

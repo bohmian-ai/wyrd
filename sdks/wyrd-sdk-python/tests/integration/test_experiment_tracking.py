@@ -467,35 +467,64 @@ def test_a_trial_publishes_outputs_and_links_cards(
     # An explicit schema converts exact values and refuses one it would alter,
     # before anything of that call lands; after an accepted chunk the refusal
     # leaves the Run unable to finish.
+    # Numeric leaves inside lists and structs follow the same rule.
     integer = pa.schema([("value", pa.int64())])
+    listed = pa.schema([("value", pa.list_(pa.int64()))])
+    nested = pa.schema([("value", pa.struct([("x", pa.int64())]))])
+    float_list = pa.list_(pa.float64())
+    float_struct = pa.struct([("x", pa.float64())])
+
+    def column(values: list, source: pa.DataType) -> pa.Table:
+        return pa.table({"value": pa.array(values, source)})
+
     with start_run("py-churn", run_name="cast") as cast:
         cast_id = cast.run_id
-        with pytest.raises(WyrdError) as lossy:
-            cast.log_table(pa.table({"value": [1.5]}), name="values", schema=integer)
-        assert lossy.value.code == INVALID
-        values = cast.log_table(pa.table({"value": [2.0, None]}), name="values", schema=integer)
+        for name, lossy_table, schema in (
+            ("values", column([1.5], pa.float64()), integer),
+            ("lists", column([[1.5]], float_list), listed),
+            ("structs", column([{"x": 1.5}], float_struct), nested),
+        ):
+            with pytest.raises(WyrdError) as lossy:
+                cast.log_table(lossy_table, name=name, schema=schema)
+            assert lossy.value.code == INVALID, name
+        values = cast.log_table(
+            column([2.0, None, -0.0], pa.float64()), name="values", schema=integer
+        )
+        lists = cast.log_table(column([[2.0, -0.0], None], float_list), name="lists", schema=listed)
+        structs = cast.log_table(
+            column([{"x": 4.0}, {"x": None}], float_struct), name="structs", schema=nested
+        )
     landed = bifrost.sql(
         f"SELECT value FROM {values.table_name} WHERE run_id = $1 ORDER BY value NULLS FIRST",
         [cast_id],
     ).to_arrow()
     assert landed.schema.field("value").type == pa.int64()
-    assert landed.column("value").to_pylist() == [None, 2]
-    partial = start_run("py-churn", run_name="cast-partial")
-    with pytest.raises(WyrdError) as lossy:
-        partial.log_table(
-            pa.concat_tables([pa.table({"value": [3.0]}), pa.table({"value": [3.5]})]),
-            name="values",
-            schema=integer,
-        )
-    assert lossy.value.code == INVALID
-    landed = bifrost.sql(
-        f"SELECT value FROM {values.table_name} WHERE run_id = $1", [partial.run_id]
-    ).to_arrow()
-    assert landed.column("value").to_pylist() == [3]
-    with pytest.raises(WyrdError) as failed:
-        partial.end()
-    assert failed.value.code == INVALID
-    assert get_run(partial.run_id).status == "running"
+    assert landed.column("value").to_pylist() == [None, 0, 2]
+    for output, expected in ((lists, [[2, 0], None]), (structs, [{"x": 4}, {"x": None}])):
+        landed = bifrost.sql(
+            f"SELECT value FROM {output.table_name} WHERE run_id = $1", [cast_id]
+        ).to_arrow()
+        assert sorted(landed.column("value").to_pylist(), key=str) == sorted(expected, key=str)
+    for output, schema, source, accepted, refused, prefix in (
+        (values, integer, pa.float64(), [3.0], [3.5], [3]),
+        (lists, listed, float_list, [[3.0]], [[3.5]], [[3]]),
+    ):
+        partial = start_run("py-churn", run_name="cast-partial")
+        with pytest.raises(WyrdError) as lossy:
+            partial.log_table(
+                pa.concat_tables([column(accepted, source), column(refused, source)]),
+                name=output.name,
+                schema=schema,
+            )
+        assert lossy.value.code == INVALID
+        landed = bifrost.sql(
+            f"SELECT value FROM {output.table_name} WHERE run_id = $1", [partial.run_id]
+        ).to_arrow()
+        assert landed.column("value").to_pylist() == prefix
+        with pytest.raises(WyrdError) as failed:
+            partial.end()
+        assert failed.value.code == INVALID
+        assert get_run(partial.run_id).status == "running"
 
 
 def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:

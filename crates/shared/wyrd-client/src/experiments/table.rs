@@ -245,12 +245,12 @@ pub(super) fn cast_batch(
 /// type would truncate.
 ///
 /// Arrow's numeric cast truncates `1.5` to `1` even when it errors on
-/// overflow, so a floating or decimal column cast to an integer type is cast
-/// back and must equal the input wherever it holds a value.
+/// overflow, at the top level and at leaves inside lists and structs alike;
+/// [`truncates`] checks every such leaf.
 ///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a value does not convert
-/// or would change.
+/// or would be truncated.
 fn cast_column(
     column: &ArrayRef,
     field: &Field,

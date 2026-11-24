@@ -723,6 +723,9 @@ class ExperimentRun:
 
         The handle records nothing more afterwards, even when ending fails;
         a Run whose final delivery failed stays running and can be resumed.
+        Ending again after a successful end returns the ended Run for the
+        same status and refuses another with
+        ``WYRD_EXPERIMENT_409_STATUS_CONFLICT``.
 
         Args:
             status: ``finished``, ``failed`` or ``killed``.
@@ -732,7 +735,8 @@ class ExperimentRun:
 
         Raises:
             WyrdError: The failed delivery's error, with the Run left
-                running, or the server's refusal of the end.
+                running, the server's refusal of the end, or
+                ``WYRD_EXPERIMENT_409_RUN_CLOSED`` once an end of this handle failed.
         """
         ...
 

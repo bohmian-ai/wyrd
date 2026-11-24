@@ -260,7 +260,7 @@ impl PyMetric {
 
 impl PyMetric {
     /// Read a `Metric` or a `name`/`value`/`step`/`timestamp` field
-    /// dictionary.
+    /// mapping, such as a dict or a read-only `MappingProxyType`.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for another value, an
@@ -269,6 +269,7 @@ impl PyMetric {
         if let Ok(metric) = value.cast::<Self>() {
             return Ok(metric.get().0.clone());
         }
+        let value = plain(value)?;
         let fields = value
             .cast::<PyDict>()
             .map_err(|_| invalid("metric", "expected a Metric or a field dictionary"))?;
@@ -319,6 +320,7 @@ impl PyMetric {
         step: Option<i64>,
         timestamp: Option<&Bound<'_, PyAny>>,
     ) -> WyrdPyResult<Vec<Metric>> {
+        let metrics = plain(metrics)?;
         if let Ok(mapping) = metrics.cast::<PyDict>() {
             let timestamp = timestamp
                 .map(|timestamp| instant("metrics.timestamp", timestamp))
@@ -401,7 +403,7 @@ impl PyParameter {
 }
 
 impl PyParameter {
-    /// Read a `Parameter` or a `name`/`value` field dictionary.
+    /// Read a `Parameter` or a `name`/`value` field mapping.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for another value, an
@@ -410,6 +412,7 @@ impl PyParameter {
         if let Ok(parameter) = value.cast::<Self>() {
             return Ok(parameter.get().0.clone());
         }
+        let value = plain(value)?;
         let fields = value
             .cast::<PyDict>()
             .map_err(|_| invalid("parameter", "expected a Parameter or a field dictionary"))?;
@@ -435,6 +438,7 @@ impl PyParameter {
     /// # Errors
     /// As [`Self::input`].
     fn inputs(parameters: &Bound<'_, PyAny>) -> WyrdPyResult<Vec<Parameter>> {
+        let parameters = plain(parameters)?;
         if let Ok(mapping) = parameters.cast::<PyDict>() {
             return mapping
                 .iter()
@@ -1102,8 +1106,9 @@ impl PyPage {
 ///
 /// Recording methods validate and queue synchronously; publication, link and
 /// `end` await IO with the GIL released. `end` consumes the shared
-/// client's handle, after which every call raises
-/// `WYRD_EXPERIMENT_409_RUN_CLOSED`. As a context manager, entering
+/// client's handle, after which every recording call raises
+/// `WYRD_EXPERIMENT_409_RUN_CLOSED`; a repeated end after a successful one
+/// is the server's same-status replay. As a context manager, entering
 /// returns this handle and leaving ends the Run unless it already ended:
 /// `finished` when the block returned, `killed` on `KeyboardInterrupt` or
 /// cancellation, otherwise `failed`, keeping the block's own exception and
@@ -1124,6 +1129,10 @@ pub struct PyExperimentRun {
     /// The shared client's handle; a read lock records or publishes, and
     /// `end` takes it.
     run: tokio::sync::RwLock<Option<wyrd_client::experiments::ExperimentRun>>,
+    /// Set once `end` succeeded: a repeated end is sent to the server, which
+    /// replays the same status and refuses another, while a handle whose end
+    /// failed stays closed.
+    ended: std::sync::OnceLock<wyrd_client::experiments::Experiments>,
 }
 
 impl PyExperimentRun {
@@ -1136,6 +1145,7 @@ impl PyExperimentRun {
             run_name: run.run_name().map(str::to_owned),
             status: Mutex::new(run.status()),
             run: tokio::sync::RwLock::new(Some(run)),
+            ended: std::sync::OnceLock::new(),
         }
     }
 
@@ -1157,15 +1167,26 @@ impl PyExperimentRun {
     }
 
     /// Drain and end the Run with a terminal `status`, closing the handle
-    /// whether or not the end succeeds.
+    /// whether or not the end succeeds. After a successful end, the same
+    /// request is repeated to the server without draining.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_409_RUN_CLOSED` once the handle has ended,
-    /// otherwise the shared client's delivery and end errors.
+    /// Returns `WYRD_EXPERIMENT_409_RUN_CLOSED` once an end of this handle
+    /// failed, `WYRD_EXPERIMENT_409_STATUS_CONFLICT` when repeating an end
+    /// with another status, otherwise the shared client's delivery and end
+    /// errors.
     fn finish(&self, py: Python<'_>, status: RunStatus) -> Result<RunSummary, WyrdError> {
         let summary = crate::trace::block_on(py, async {
-            let run = self.run.write().await.take();
-            run.ok_or_else(|| closed(&self.run_id))?.end(status).await
+            let Some(run) = self.run.write().await.take() else {
+                let experiments = self.ended.get().ok_or_else(|| closed(&self.run_id))?;
+                return experiments
+                    .end_run(&RunId::from_string(self.run_id.clone()), status)
+                    .await;
+            };
+            let experiments = run.experiments();
+            let summary = run.end(status).await?;
+            self.ended.get_or_init(|| experiments);
+            Ok(summary)
         })?;
         *self
             .status

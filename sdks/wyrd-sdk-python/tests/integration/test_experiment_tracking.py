@@ -149,6 +149,10 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
         run.log_metric({"name": "loss", "value": 0.4, "step": 2})
         run.log_metrics({"auc": 0.8, "f1": 0.7}, step=2)
         run.log_metrics([Metric("auc", 0.9, step=3), {"name": "loss", "value": 0.3, "step": 3}])
+        run.log_metrics(MappingProxyType({"recall": 0.6}), step=4)
+        run.log_metric(MappingProxyType({"name": "precision", "value": 0.65, "step": 4}))
+        run.log_parameters(MappingProxyType({"frozen": "yes"}))
+        run.log_parameter(MappingProxyType({"name": "batch_size", "value": 32}))
         run.set_label("stage", "tuning")
         run.set_labels(MappingProxyType({"owner": "ml"}))
         run.set_description("depth 3, seed 42")
@@ -164,6 +168,9 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
             lambda: Metric("loss", 0.1, timestamp=datetime(2026, 1, 1)),  # noqa: DTZ001
             lambda: Parameter("too_large", 2**63),
             lambda: run.set_labels(MappingProxyType({"owner": 1})),  # ty: ignore[invalid-argument-type]
+            lambda: run.log_metric(MappingProxyType({"name": "loss", "value": 0.2, "model": "m"})),
+            lambda: run.log_metrics(MappingProxyType({"recall": float("inf")}), step=5),
+            lambda: run.log_parameters(MappingProxyType({"seed": 7, "": 1})),
         ):
             with pytest.raises(WyrdError) as invalid:
                 refused()
@@ -195,6 +202,8 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
         "options": ("json", {"layers": [64, 32]}),
         "optimizer": ("str", "adam"),
         "shuffle": ("bool", True),
+        "frozen": ("str", "yes"),
+        "batch_size": ("int", 32),
     }
     assert type(record.parameters["seed"].value) is int
     assert type(record.parameters["learning_rate"].value) is float
@@ -202,7 +211,13 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
     assert all(type(metric) is MetricPoint for metric in record.metrics)
     assert all(aware(metric.timestamp) and aware(metric.recorded_at) for metric in record.metrics)
     latest = {metric.name: (metric.value, metric.step) for metric in record.metrics}
-    assert latest == {"loss": (0.3, 3), "auc": (0.9, 3), "f1": (0.7, 2)}
+    assert latest == {
+        "loss": (0.3, 3),
+        "auc": (0.9, 3),
+        "f1": (0.7, 2),
+        "recall": (0.6, 4),
+        "precision": (0.65, 4),
+    }
     assert record.labels == {"team": "growth", "stage": "tuning", "owner": "ml"}
     assert record.description == "depth 3, seed 42"
     assert type(record.source) is ExperimentSource
@@ -421,6 +436,34 @@ def test_a_training_error_ends_the_run_failed_and_keeps_the_error(
     assert read_until(early.run_id, complete).status == "killed"
 
 
+def test_ending_a_handle_again_returns_the_same_run(wyrd_server: WyrdTestServer) -> None:
+    """A repeated end with the same status replays it; another status conflicts."""
+    run = start_run("py-churn", run_name="ended-twice")
+    run.log_metric(Metric("loss", 0.5, step=1))
+    first = run.end()
+    again = run.end("finished")
+    assert (again.run_id, again.status, again.ended_at) == (
+        first.run_id,
+        "finished",
+        first.ended_at,
+    )
+
+    with pytest.raises(WyrdError) as conflict:
+        run.end("failed")
+    assert conflict.value.code == "WYRD_EXPERIMENT_409_STATUS_CONFLICT"
+    with pytest.raises(WyrdError) as closed:
+        run.log_metric(Metric("loss", 0.1, step=2))
+    assert closed.value.code == "WYRD_EXPERIMENT_409_RUN_CLOSED"
+    with run:
+        pass
+    assert run.status == "finished"
+
+    record = read_until(run.run_id, complete)
+    assert (record.status, record.ended_at) == ("finished", first.ended_at)
+    history = get_metric_history(run.run_id, "loss")
+    assert [(point.step, point.value) for point in history.items] == [(1, 0.5)]
+
+
 def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
     wyrd_server: WyrdTestServer,
 ) -> None:
@@ -460,6 +503,9 @@ def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
         with other:
             pass
     assert cleanup.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    with pytest.raises(WyrdError) as repeated:
+        other.end()
+    assert repeated.value.code == "WYRD_EXPERIMENT_409_RUN_CLOSED"
     assert get_run(other.run_id).status == "running"
 
 

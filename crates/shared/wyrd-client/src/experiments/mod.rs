@@ -205,6 +205,27 @@ impl Experiments {
         self.post(&run_path(run_id, "/end"), request).await
     }
 
+    /// End a Run with `status` under a fresh retry identity and return the
+    /// ended Run, without a recording handle: how a projection repeats the
+    /// end of a handle that already ended its Run.
+    ///
+    /// # Errors
+    /// As [`Self::end`].
+    pub async fn end_run(
+        &self,
+        run_id: &RunId,
+        status: RunStatus,
+    ) -> Result<RunSummary, WyrdError> {
+        self.end(
+            run_id,
+            &EndRunRequest {
+                idempotency_key: Uuid::now_v7(),
+                status,
+            },
+        )
+        .await
+    }
+
     /// Resume one unfinished Run and return a new recording handle for it.
     ///
     /// `options` configure only this handle: with hardware recording, the
@@ -672,6 +693,16 @@ impl ExperimentRun {
     #[must_use]
     pub fn run_name(&self) -> Option<&str> {
         self.run_name.as_deref()
+    }
+
+    /// The tracking client this handle records through, so a projection
+    /// that keeps no handle after [`Self::end`] can still repeat the end
+    /// request, whose same-status replay the server owns.
+    #[must_use]
+    pub fn experiments(&self) -> Experiments {
+        Experiments {
+            client: Arc::clone(&self.client),
+        }
     }
 
     /// Status of the Run when this handle was opened. A handle records only

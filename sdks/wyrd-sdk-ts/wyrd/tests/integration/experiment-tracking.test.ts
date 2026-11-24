@@ -274,6 +274,25 @@ test("a callback error ends the Run failed and keeps the error", async () => {
   expect((await readUntil(runId, complete)).status).toBe("killed");
 });
 
+test("ending a handle again returns the same Run", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  const run = await experiments.startRun({ experiment: "ts-churn", runName: "ended-twice" });
+  run.logMetric(new Metric("loss", 0.5, { step: 1 }));
+  const first = await run.end();
+  const again = await run.end("finished");
+  expect([again.run_id, again.status, again.ended_at]).toEqual([first.run_id, "finished", first.ended_at]);
+
+  await expect(run.end("failed")).rejects.toMatchObject({ code: "WYRD_EXPERIMENT_409_STATUS_CONFLICT" });
+  expect(() => run.logMetric(new Metric("loss", 0.1, { step: 2 }))).toThrow(
+    expect.objectContaining({ code: "WYRD_EXPERIMENT_409_RUN_CLOSED" }),
+  );
+  expect(run.status).toBe("finished");
+  const record = await readUntil(run.runId, complete);
+  expect([record.status, record.ended_at]).toEqual(["finished", first.ended_at]);
+  const history = await experiments.getMetricHistory(run.runId, "loss");
+  expect(history.items.map((point) => [point.step, point.value])).toEqual([[1, 0.5]]);
+});
+
 test("a failed drain keeps the Run open and resume continues it", async () => {
   const experiments = WyrdClient.connect().experiments;
   const seeded = (record: RunRecord) => record.parameters.seed?.value === 1;
@@ -313,6 +332,12 @@ test("a failed drain keeps the Run open and resume continues it", async () => {
       run.logParameter(new Parameter("seed", 2));
     }),
   ).rejects.toMatchObject({ code: "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" });
+  expect((await experiments.getRun(runId)).status).toBe("running");
+
+  const refused = await experiments.resumeRun(runId);
+  refused.logParameter(new Parameter("seed", 2));
+  await expect(refused.end()).rejects.toMatchObject({ code: "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" });
+  await expect(refused.end()).rejects.toMatchObject({ code: "WYRD_EXPERIMENT_409_RUN_CLOSED" });
   expect((await experiments.getRun(runId)).status).toBe("running");
 });
 

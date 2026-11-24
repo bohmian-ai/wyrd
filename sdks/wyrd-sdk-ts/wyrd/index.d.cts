@@ -901,8 +901,9 @@ export declare class NativeExecution {
  *
  * Recording methods validate and queue synchronously on the JavaScript
  * thread; publication, links and `end` resolve as promises. `end` takes the
- * shared client's handle, after which every call is refused with
- * `WYRD_EXPERIMENT_409_RUN_CLOSED`. Collecting the handle without ending
+ * shared client's handle, after which every recording call is refused with
+ * `WYRD_EXPERIMENT_409_RUN_CLOSED`; a repeated end after a successful one
+ * is the server's same-status replay. Collecting the handle without ending
  * it stops its delivery and sampler.
  */
 export declare class NativeExperimentRun {
@@ -977,7 +978,9 @@ export declare class NativeExperimentRun {
    *
    * The handle is closed afterwards whether or not the end succeeded; a
    * Run whose final delivery failed stays running and resumable. A status
-   * that is not terminal is refused before the handle closes.
+   * that is not terminal is refused before the handle closes. After a
+   * successful end, the same request is repeated to the server without
+   * draining: the same status returns the ended Run, another conflicts.
    *
    * # Errors
    * Returns a napi error only when the ended Run cannot be serialized.

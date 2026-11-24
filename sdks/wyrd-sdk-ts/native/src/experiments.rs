@@ -327,8 +327,9 @@ impl NativeExperiments {
 ///
 /// Recording methods validate and queue synchronously on the JavaScript
 /// thread; publication, links and `end` resolve as promises. `end` takes the
-/// shared client's handle, after which every call is refused with
-/// `WYRD_EXPERIMENT_409_RUN_CLOSED`. Collecting the handle without ending
+/// shared client's handle, after which every recording call is refused with
+/// `WYRD_EXPERIMENT_409_RUN_CLOSED`; a repeated end after a successful one
+/// is the server's same-status replay. Collecting the handle without ending
 /// it stops its delivery and sampler.
 #[napi]
 pub struct NativeExperimentRun {
@@ -341,6 +342,10 @@ pub struct NativeExperimentRun {
     /// The shared client's handle; a read lock records or publishes, and
     /// `end` takes it.
     run: Arc<RwLock<Option<ExperimentRun>>>,
+    /// Set once `end` succeeded: a repeated end is sent to the server, which
+    /// replays the same status and refuses another, while a handle whose end
+    /// failed stays closed.
+    ended: Arc<std::sync::OnceLock<Experiments>>,
 }
 
 impl NativeExperimentRun {
@@ -351,6 +356,7 @@ impl NativeExperimentRun {
             experiment_ref: run.experiment_ref().clone(),
             run_name: run.run_name().map(str::to_owned),
             run: Arc::new(RwLock::new(Some(run))),
+            ended: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -604,7 +610,9 @@ impl NativeExperimentRun {
     ///
     /// The handle is closed afterwards whether or not the end succeeded; a
     /// Run whose final delivery failed stays running and resumable. A status
-    /// that is not terminal is refused before the handle closes.
+    /// that is not terminal is refused before the handle closes. After a
+    /// successful end, the same request is repeated to the server without
+    /// draining: the same status returns the ended Run, another conflicts.
     ///
     /// # Errors
     /// Returns a napi error only when the ended Run cannot be serialized.
@@ -615,6 +623,7 @@ impl NativeExperimentRun {
         status: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let run_id = self.run_id.clone();
+        let ended = Arc::clone(&self.ended);
         self.publish(env, async move |run| {
             let status: RunStatus = decode("status", &serde_json::Value::from(status).to_string())?;
             if status == RunStatus::Running {
@@ -623,8 +632,14 @@ impl NativeExperimentRun {
                     "a Run ends finished, failed or killed",
                 ));
             }
-            let open = run.write().await.take();
-            open.ok_or_else(|| closed(&run_id))?.end(status).await
+            let Some(open) = run.write().await.take() else {
+                let experiments = ended.get().ok_or_else(|| closed(&run_id))?;
+                return experiments.end_run(&run_id, status).await;
+            };
+            let experiments = open.experiments();
+            let summary = open.end(status).await?;
+            ended.get_or_init(|| experiments);
+            Ok(summary)
         })
     }
 }

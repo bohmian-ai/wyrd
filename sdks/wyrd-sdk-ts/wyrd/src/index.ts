@@ -4795,7 +4795,9 @@ export class ExperimentRun {
   /**
    * Deliver every queued record, stop hardware sampling, and end the Run.
    * The handle is closed afterwards either way; a Run whose final delivery
-   * failed stays `running` and resumable.
+   * failed stays `running` and resumable. Ending again after a successful
+   * end returns the ended Run for the same status and refuses another with
+   * `WYRD_EXPERIMENT_409_STATUS_CONFLICT`.
    *
    * @param status - `finished` by default, `failed` or `killed`.
    * @returns The ended Run's summary.

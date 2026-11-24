@@ -273,10 +273,26 @@ test("a trial publishes outputs and links Cards", async () => {
     { actual: 1n, probability: 0.9 },
   ]);
 
+  const notes = (...values: (string | null)[]) => new Table({ note: vectorFromArray(values, new Utf8()) });
+  const bifrost = await Bifrost.connect();
+
+  // The same values at other chunk boundaries append in order to one output.
+  const chunked = await experiments.startRun({ experiment: "ts-churn", runName: "chunked" });
+  const whole = await chunked.logTable(notes("a", "b", null), { name: "notes" });
+  expect(await chunked.logTable(notes("a").concat(notes(), notes("b", null)), { name: "notes" })).toEqual(whole);
+  await chunked.end();
+  const chunkedRecord = await readUntil(chunked.runId, complete);
+  expect(chunkedRecord.table_outputs.map((output) => [output.name, output.expected_rows])).toEqual([["notes", 6]]);
+  const chunkedRows = await bifrost.sql(
+    `SELECT note FROM ${whole.table_name} WHERE run_id = $1 ORDER BY note NULLS FIRST`,
+    [chunked.runId],
+    z.object({ note: z.string().nullable() }),
+  );
+  expect(chunkedRows.map((row) => row.note)).toEqual([null, null, "a", "a", "b", "b"]);
+
   // A row over the frame ceiling is refused. Rows accepted before it in the
   // same call stay, exactly once, and the Run can no longer finish; a refusal
   // before anything was accepted leaves the Run recording.
-  const notes = (...values: string[]) => new Table({ note: vectorFromArray(values, new Utf8()) });
   const oversized = "x".repeat(5 * 1024 * 1024);
   for (const [data, accepted] of [
     [notes("accepted").concat(notes(oversized)), ["accepted"]],
@@ -288,7 +304,7 @@ test("a trial publishes outputs and links Cards", async () => {
     await expect(run.logTable(data, { name: "notes" })).rejects.toMatchObject({
       code: "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE",
     });
-    const landed = await (await Bifrost.connect()).sql(
+    const landed = await bifrost.sql(
       `SELECT note FROM ${output.table_name} WHERE run_id = $1 ORDER BY note`,
       [run.runId],
       z.object({ note: z.string() }),

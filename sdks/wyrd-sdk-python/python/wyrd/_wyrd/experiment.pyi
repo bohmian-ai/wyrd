@@ -529,10 +529,11 @@ class ExperimentRun:
         """Queue labels, all or none.
 
         Args:
-            labels: The labels to set.
+            labels: The labels to set, from any string mapping.
 
         Raises:
-            WyrdError: As ``log_metric``.
+            WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for a value that is not a
+                string mapping, then as ``log_metric``.
         """
         ...
     def set_description(self, description: str | None) -> None:

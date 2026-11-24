@@ -19,7 +19,8 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyType,
+    PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyMapping, PyModule, PyString,
+    PyType,
 };
 use pyo3::{PyClass, PyClassInitializer};
 use serde::Serialize;
@@ -52,14 +53,31 @@ fn closed(run_id: &str) -> WyrdError {
     }
 }
 
+/// `value` copied into a dict when it is a non-dict `Mapping`, such as a
+/// read-only `MappingProxyType`, so the dict-only JSON conversion reads its
+/// entries rather than its `str()`; any other value is returned unchanged.
+///
+/// # Errors
+/// Returns the `PyErr` of a mapping whose items cannot be read.
+fn plain<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    match value.cast::<PyMapping>() {
+        Ok(mapping) if !value.is_instance_of::<PyDict>() => {
+            let dict = PyDict::new(value.py());
+            dict.update(mapping)?;
+            Ok(dict.into_any())
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
 /// Decode a JSON-compatible Python value into the typed contract `T`.
 ///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `field` when the
 /// value is not JSON-compatible or does not match the contract.
 fn decode<T: DeserializeOwned>(field: &str, value: &Bound<'_, PyAny>) -> WyrdPyResult<T> {
-    let json =
-        pyobject_to_json(value).map_err(|_| invalid(field, "expected a JSON-compatible value"))?;
+    let json = pyobject_to_json(&plain(value)?)
+        .map_err(|_| invalid(field, "expected a JSON-compatible value"))?;
     serde_json::from_value(json).map_err(|error| invalid(field, &error.to_string()).into())
 }
 
@@ -72,7 +90,8 @@ fn decode<T: DeserializeOwned>(field: &str, value: &Bound<'_, PyAny>) -> WyrdPyR
 /// that is not a mapping, a naive datetime, a value that is not
 /// JSON-compatible, or a mapping that does not match the contract.
 fn decode_fields<T: DeserializeOwned>(field: &str, value: &Bound<'_, PyAny>) -> WyrdPyResult<T> {
-    let fields = value
+    let fields = plain(value)?;
+    let fields = fields
         .cast::<PyDict>()
         .map_err(|_| invalid(field, "expected a mapping"))?;
     let mut wire = serde_json::Map::new();
@@ -85,7 +104,7 @@ fn decode_fields<T: DeserializeOwned>(field: &str, value: &Bound<'_, PyAny>) -> 
         } else if let Ok(card) = value.cast::<CardRefPy>() {
             serde_json::to_value(&card.get().0)?
         } else {
-            pyobject_to_json(&value)
+            pyobject_to_json(&plain(&value)?)
                 .map_err(|_| invalid(&key, "expected a JSON-compatible value"))?
         };
         wire.insert(key, value);
@@ -1346,11 +1365,13 @@ impl PyExperimentRun {
         self.queue(py, |run| run.set_label(key, value))
     }
 
-    /// Queue several labels, all or none.
+    /// Queue several labels from any string `Mapping`, all or none.
     ///
     /// # Errors
-    /// As `set_label`.
-    fn set_labels(&self, py: Python<'_>, labels: BTreeMap<String, String>) -> WyrdPyResult<()> {
+    /// Raises `WYRD_EXPERIMENT_422_INVALID_INPUT` for a value that is not a
+    /// string mapping, then as `set_label`.
+    fn set_labels(&self, py: Python<'_>, labels: &Bound<'_, PyAny>) -> WyrdPyResult<()> {
+        let labels: BTreeMap<String, String> = decode("labels", labels)?;
         self.queue(py, |run| run.set_labels(&labels))
     }
 

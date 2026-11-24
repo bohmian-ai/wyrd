@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import assert_type
 
 import matplotlib
@@ -126,7 +127,7 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
     handle = start_run(
         "py-churn",
         run_name="typed",
-        labels={"team": "growth"},
+        labels=MappingProxyType({"team": "growth"}),
         source={"uri": "notebooks/churn.ipynb"},
     )
     assert isinstance(handle, ExperimentRun)
@@ -149,7 +150,7 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
         run.log_metrics({"auc": 0.8, "f1": 0.7}, step=2)
         run.log_metrics([Metric("auc", 0.9, step=3), {"name": "loss", "value": 0.3, "step": 3}])
         run.set_label("stage", "tuning")
-        run.set_labels({"owner": "ml"})
+        run.set_labels(MappingProxyType({"owner": "ml"}))
         run.set_description("depth 3, seed 42")
         run_id = run.run_id
 
@@ -162,6 +163,7 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
             lambda: Metric("loss", 0.1, step=-1),
             lambda: Metric("loss", 0.1, timestamp=datetime(2026, 1, 1)),  # noqa: DTZ001
             lambda: Parameter("too_large", 2**63),
+            lambda: run.set_labels(MappingProxyType({"owner": 1})),  # ty: ignore[invalid-argument-type]
         ):
             with pytest.raises(WyrdError) as invalid:
                 refused()
@@ -303,12 +305,20 @@ def test_a_trial_publishes_outputs_and_links_cards(
             assert invalid.value.code == INVALID
         with pytest.raises(TypeError):
             run.log_table(object(), name="predictions")
+        with pytest.raises(WyrdError) as unknown:
+            run.log_table(
+                pa.table({"actual": pa.array([0], pa.int64())}),
+                name="refused",
+                layout=MappingProxyType({"bloom_columns": ["actual"], "unknown": True}),
+            )
+        assert unknown.value.code == INVALID
 
         predictions = run.log_table(
             pd.DataFrame(
                 {"actual": pd.array([1, 0, None], dtype="Int64"), "probability": [0.9, 0.2, 0.4]}
             ),
             name="predictions",
+            layout=MappingProxyType({"bloom_columns": ["actual"]}),
         )
         assert_type(predictions, RunTableOutput)
         assert type(predictions) is RunTableOutput
@@ -365,6 +375,8 @@ def test_a_trial_publishes_outputs_and_links_cards(
     assert {item.card.uid for item in history} == {text_ref.uid, changed.uid}
     assert [item.card.uid for item in history if item.current] == [changed.uid]
 
+    namespace, table = predictions.table_name.rsplit(".", 1)
+    assert "actual" in bifrost.describe_table(namespace, table)["physical_layout"]["bloom_columns"]
     rows = bifrost.sql(
         f"SELECT actual, probability FROM {predictions.table_name} "
         "WHERE run_id = $1 ORDER BY probability NULLS FIRST",

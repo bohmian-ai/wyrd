@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::WyrdClient;
-#[cfg(feature = "internal")]
 use futures_util::StreamExt;
 #[cfg(feature = "internal")]
 use reqwest::Method;
@@ -20,16 +19,14 @@ use wyrd_spec::registry::{ListCardsRequest, ListCardsResponse};
 #[cfg(feature = "internal")]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
-#[cfg(feature = "internal")]
 use crate::cards::download;
-#[cfg(feature = "internal")]
 use crate::cards::download_progress::DownloadProgressDisplay;
 use crate::cards::engine::{RegistryContext, RegistryEngine};
-#[cfg(feature = "internal")]
 use crate::cards::error::RegistryEngineError;
 use crate::cards::progress::DeclarationProgressSink;
 use crate::cards::reads;
 use crate::cards::{BundleMode, CardGraphPuller, DeclarationReceipt, PullSummary};
+use crate::storage::DownloadOutcome;
 
 /// A read-time Card lookup request.
 ///
@@ -218,7 +215,25 @@ impl Cards {
         destination: impl AsRef<Path>,
     ) -> Result<(), WyrdError> {
         ArtifactMaterializer::new(self, card_uid, destination.as_ref())
-            .materialize()
+            .materialize(DownloadProgressDisplay::stdout())
+            .await
+            .map(drop)
+    }
+
+    /// Download, verify and atomically publish every artifact of one Card
+    /// into `destination` without drawing progress, the work of
+    /// [`Self::download_artifacts_to`] that other capabilities of this
+    /// client reuse.
+    ///
+    /// # Errors
+    /// As [`Self::download_artifacts_to`].
+    pub(crate) async fn download_card_artifacts(
+        &self,
+        card_uid: &CardUid,
+        destination: &Path,
+    ) -> Result<DownloadOutcome, WyrdError> {
+        ArtifactMaterializer::new(self, card_uid, destination)
+            .materialize(DownloadProgressDisplay::hidden())
             .await
     }
 
@@ -593,7 +608,6 @@ impl Cards {
 /// random sibling staging directory and renames that complete directory into
 /// place after every transfer verifies, so failed transfers cannot alter a
 /// prior destination.
-#[cfg(feature = "internal")]
 struct ArtifactMaterializer<'a> {
     /// Authenticated registry transport and storage client.
     engine: &'a Arc<RegistryEngine>,
@@ -604,7 +618,6 @@ struct ArtifactMaterializer<'a> {
 }
 
 /// Runs the staged download and atomic publication workflow.
-#[cfg(feature = "internal")]
 impl<'a> ArtifactMaterializer<'a> {
     /// Create a materializer for one Card inventory and destination.
     #[must_use]
@@ -616,7 +629,9 @@ impl<'a> ArtifactMaterializer<'a> {
         }
     }
 
-    /// Fetch, verify, and atomically publish the complete artifact inventory.
+    /// Fetch, verify, and atomically publish the complete artifact
+    /// inventory, drawing transfers on `display`, and return the total
+    /// bytes written.
     ///
     /// # Errors
     /// Returns a Wyrd error when inventory planning, staging creation, any
@@ -629,7 +644,10 @@ impl<'a> ArtifactMaterializer<'a> {
     /// Cancellation drops the unpublished staging directory and may remove the
     /// active display without completing its bars. The prior destination
     /// remains unchanged.
-    async fn materialize(&self) -> Result<(), WyrdError> {
+    async fn materialize(
+        &self,
+        display: DownloadProgressDisplay,
+    ) -> Result<DownloadOutcome, WyrdError> {
         let inventory = reads::list_artifacts(&self.engine.client, self.card_uid)
             .await
             .map_err(WyrdError::from)?;
@@ -654,7 +672,7 @@ impl<'a> ArtifactMaterializer<'a> {
             .await
             .map_err(RegistryEngineError::from)
             .map_err(WyrdError::from)?;
-        let display = Arc::new(DownloadProgressDisplay::stdout());
+        let display = Arc::new(display);
         let downloads =
             futures_util::stream::iter(inventory.artifacts.into_iter().map(|artifact| {
                 let engine = Arc::clone(self.engine);
@@ -682,9 +700,15 @@ impl<'a> ArtifactMaterializer<'a> {
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        let result = match downloads.into_iter().find_map(Result::err) {
-            Some(error) => Err(WyrdError::from(error)),
-            None => self.publish(&staging_root, staging.path()).await,
+        let written = downloads.into_iter().try_fold(0, |total, outcome| {
+            outcome.map(|outcome| total + outcome.bytes_written)
+        });
+        let result = match written {
+            Err(error) => Err(WyrdError::from(error)),
+            Ok(bytes_written) => self
+                .publish(&staging_root, staging.path())
+                .await
+                .map(|()| DownloadOutcome { bytes_written }),
         };
         display.clear();
         result

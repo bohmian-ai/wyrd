@@ -56,6 +56,8 @@ mod table;
 pub use publish::{ArtifactSource, LoggedCard};
 pub use table::TableData;
 
+pub use crate::storage::DownloadOutcome;
+
 use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
 
@@ -305,6 +307,94 @@ impl Experiments {
     ) -> Result<Page<RunArtifact>, WyrdError> {
         self.get(&with_query(&run_path(run_id, "/artifacts"), query))
             .await
+    }
+
+    /// Download and verify the Artifact a Run recorded at the logical `path`
+    /// into the directory `destination`: the path's current selection, or
+    /// with `artifact`, that exact earlier or current snapshot of it. A file
+    /// keeps its basename and a directory its relative paths; an existing
+    /// `destination` is replaced only after every file verifies. Nothing is
+    /// recorded on the Run.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run, `WYRD_EXPERIMENT_422_INVALID_INPUT` for a path the
+    /// Run has no output at or an `artifact` it never recorded there, and
+    /// the Cards download's authorization, transfer and integrity errors.
+    pub async fn download_artifact(
+        &self,
+        run_id: &RunId,
+        path: &str,
+        destination: impl AsRef<std::path::Path>,
+        artifact: Option<&CardRef>,
+    ) -> Result<DownloadOutcome, WyrdError> {
+        let selected = self.recorded_artifact(run_id, path, artifact).await?;
+        let uid = selected
+            .card
+            .uid
+            .ok_or_else(|| WyrdError::internal("a recorded Artifact carries its UID"))?;
+        crate::cards::Cards::connect_with(&self.client)
+            .await?
+            .download_card_artifacts(&uid, destination.as_ref())
+            .await
+    }
+
+    /// The association a Run recorded at exactly `path`: its current one, or
+    /// the one of `artifact`, whose UID, when given, must match too.
+    ///
+    /// # Errors
+    /// As [`Self::download_artifact`], for the selection.
+    async fn recorded_artifact(
+        &self,
+        run_id: &RunId,
+        path: &str,
+        artifact: Option<&CardRef>,
+    ) -> Result<RunArtifact, WyrdError> {
+        let mut query = RunArtifactsQuery {
+            path: path.to_owned(),
+            history: artifact.is_some(),
+            cursor: None,
+            limit: Some(200),
+        };
+        let mut found_path = false;
+        loop {
+            let page = self.list_artifacts(run_id, &query).await?;
+            for item in page.items {
+                if item.path != path {
+                    continue;
+                }
+                found_path = true;
+                let chosen = match artifact {
+                    None => item.current,
+                    Some(wanted) => {
+                        item.card.kind == wanted.kind
+                            && item.card.name == wanted.name
+                            && item.card.version == wanted.version
+                            && wanted
+                                .uid
+                                .as_ref()
+                                .is_none_or(|uid| item.card.uid.as_ref() == Some(uid))
+                    }
+                };
+                if chosen {
+                    return Ok(item);
+                }
+            }
+            match page.next_cursor {
+                Some(cursor) => query.cursor = Some(cursor),
+                None => break,
+            }
+        }
+        Err(match (found_path, artifact) {
+            (true, Some(wanted)) => WyrdError::experiment_invalid_input(
+                "artifact",
+                format!("{wanted} is not an output this Run recorded at {path}"),
+            ),
+            _ => WyrdError::experiment_invalid_input(
+                "path",
+                format!("this Run recorded no output at {path}"),
+            ),
+        })
     }
 
     /// The recording handle of the Run `summary` describes; `resumed` when

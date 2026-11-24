@@ -4437,3 +4437,134 @@ async fn portable_rows_record_a_typed_table() {
     );
     deployment.shutdown().await;
 }
+
+/// A recorded output downloads as verified bytes: the path's current
+/// snapshot, an explicitly selected earlier one, and a directory with its
+/// relative paths, without recording anything on the Run. A path the Run has
+/// no output at, an Artifact it never recorded there, an unknown Run, another
+/// tenant and a caller without read permission are refused.
+///
+/// # Panics
+/// Panics when downloaded bytes differ from the published ones or a refused
+/// selection downloads.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_recorded_artifact_downloads_current_and_earlier_bytes() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let run = trial(&experiments, "downloads", "snapshots").await;
+    let run_id = run.run_id().clone();
+    let first = run
+        .log_text("first", "notes/summary.txt")
+        .await
+        .expect("the first snapshot publishes");
+    let second = run
+        .log_text("second take", "notes/summary.txt")
+        .await
+        .expect("the replacement publishes");
+    assert_ne!(first, second);
+    let source = tempfile::tempdir().expect("a directory is created");
+    std::fs::create_dir_all(source.path().join("by-step")).expect("the tree is created");
+    std::fs::write(source.path().join("a.txt"), "a").expect("a file is written");
+    std::fs::write(source.path().join("by-step/b.txt"), "bb").expect("a file is written");
+    let tree = run
+        .log_artifact(source.path(), Some("outputs"))
+        .await
+        .expect("the directory publishes");
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    let before = read_until(&experiments, &run_id, |record| {
+        record.summary.recording == Recording::Complete
+    })
+    .await;
+
+    let work = tempfile::tempdir().expect("a directory is created");
+    let current = work.path().join("current");
+    let outcome = experiments
+        .download_artifact(&run_id, "notes/summary.txt", &current, None)
+        .await
+        .expect("the current snapshot downloads");
+    assert_eq!(outcome.bytes_written, 11);
+    assert_eq!(
+        std::fs::read_to_string(current.join("summary.txt")).expect("the file reads"),
+        "second take"
+    );
+    let earlier = work.path().join("earlier");
+    let outcome = experiments
+        .download_artifact(&run_id, "notes/summary.txt", &earlier, Some(&first))
+        .await
+        .expect("the selected snapshot downloads");
+    assert_eq!(outcome.bytes_written, 5);
+    assert_eq!(
+        std::fs::read_to_string(earlier.join("summary.txt")).expect("the file reads"),
+        "first"
+    );
+    // A later download into the same destination replaces it.
+    experiments
+        .download_artifact(&run_id, "notes/summary.txt", &earlier, Some(&second))
+        .await
+        .expect("the current snapshot downloads by reference");
+    assert_eq!(
+        std::fs::read_to_string(earlier.join("summary.txt")).expect("the file reads"),
+        "second take"
+    );
+    let outputs = work.path().join("outputs");
+    let outcome = experiments
+        .download_artifact(&run_id, "outputs", &outputs, Some(&tree))
+        .await
+        .expect("the directory downloads");
+    assert_eq!(outcome.bytes_written, 3);
+    assert_eq!(
+        std::fs::read_to_string(outputs.join("a.txt")).expect("reads"),
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outputs.join("by-step/b.txt")).expect("reads"),
+        "bb"
+    );
+
+    let refused = work.path().join("refused");
+    for (case, path, artifact) in [
+        ("a path without an output", "notes/missing.txt", None),
+        ("a prefix of a recorded path", "notes", None),
+        (
+            "an Artifact recorded at another path",
+            "notes/summary.txt",
+            Some(&tree),
+        ),
+    ] {
+        let error = experiments
+            .download_artifact(&run_id, path, &refused, artifact)
+            .await
+            .expect_err(case);
+        assert_eq!(error.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT", "{case}");
+    }
+    let unknown = experiments
+        .download_artifact(&RunId::new(), "notes/summary.txt", &refused, None)
+        .await
+        .expect_err("an unknown Run downloads nothing");
+    assert_eq!(unknown.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+    let foreign = Experiments::connect_with(
+        &deployment.client(&deployment.other_tenant_admin("other-lab").await),
+    )
+    .await
+    .expect("handle connects");
+    let hidden = foreign
+        .download_artifact(&run_id, "notes/summary.txt", &refused, None)
+        .await
+        .expect_err("another tenant's Run is absent");
+    assert_eq!(hidden.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
+    let denied =
+        Experiments::connect_with(&deployment.client(&deployment.key("no-tracking", &[]).await))
+            .await
+            .expect("handle connects");
+    let forbidden = denied
+        .download_artifact(&run_id, "notes/summary.txt", &refused, None)
+        .await
+        .expect_err("a caller without read permission is refused");
+    assert!(forbidden.code().contains("_403_"), "{forbidden:?}");
+    assert!(!refused.exists(), "a refused download writes nothing");
+
+    let after = experiments.get_run(&run_id).await.expect("the Run reads");
+    assert_eq!(after.cards, before.cards, "downloading records nothing");
+    deployment.shutdown().await;
+}

@@ -11,7 +11,8 @@ use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
 use crate::cards::{download_progress::DownloadProgressDisplay, error::RegistryEngineError};
 
-/// Initialize, render, and execute one verified artifact download.
+/// Initialize, render, and execute one verified artifact download,
+/// returning the bytes written.
 ///
 /// # Errors
 /// Returns the existing registry or storage error when initialization, transfer,
@@ -28,7 +29,7 @@ pub(crate) async fn download_artifact(
     relative_path: &RelativeArtifactPath,
     dest: &Path,
     display: Arc<DownloadProgressDisplay>,
-) -> Result<(), RegistryEngineError> {
+) -> Result<crate::storage::DownloadOutcome, RegistryEngineError> {
     let response: DownloadInitResponse = client
         .http
         .request_json(
@@ -55,7 +56,6 @@ pub(crate) async fn download_artifact(
             }),
         )
         .await
-        .map(|_| ())
         .map_err(RegistryEngineError::from);
     display.finish(relative_path, result.is_ok());
     result

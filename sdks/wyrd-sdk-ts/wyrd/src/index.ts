@@ -4816,7 +4816,9 @@ export class ExperimentRun {
    * @returns The resolved Bifrost table the rows land in.
    * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a {@link TableData} cell that is not finite JSON;
    * `WYRD_EXPERIMENT_422_INVALID_INPUT` for malformed rows or ones whose types cannot be inferred or do not fit
-   * their schema; and for a schema that differs from the registered one.
+   * their schema; and for a schema that differs from the registered one. Rows accepted before a failure stay; once
+   * any row of the call may be durable, the failure also stops the Run's recording, so `end` rejects with it and the
+   * Run stays running.
    */
   async logTable(
     data: TableData | RecordBatch | Table,

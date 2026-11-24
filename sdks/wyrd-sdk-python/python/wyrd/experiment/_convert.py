@@ -83,3 +83,15 @@ def table_ipc(data: Any, schema: pyarrow.Schema | None) -> bytes:
     batches = table.combine_chunks().to_batches()
     batch = batches[0] if batches else pyarrow.RecordBatch.from_pylist([], schema=table.schema)
     return _batch_ipc(batch)
+
+
+def schema_ipc(schema: pyarrow.Schema) -> bytes:
+    """An empty IPC batch carrying ``schema``, which types portable rows.
+
+    Args:
+        schema: The Arrow schema.
+
+    Returns:
+        The single-batch IPC stream.
+    """
+    return _batch_ipc(pyarrow.RecordBatch.from_pylist([], schema=schema))

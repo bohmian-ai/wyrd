@@ -157,6 +157,33 @@ class ParameterValue:
         ...
 
 @final
+class TableData:
+    """Portable table rows: ordered, unique columns and equal-width rows of scalar cells.
+
+    Example:
+        ```python
+        run.log_table(TableData(["label", "score"], [["a", 0.9], ["b", None]]), name="scores")
+        ```
+    """
+
+    def __init__(
+        self, columns: Sequence[str], rows: Sequence[Sequence[str | int | float | bool | None]]
+    ) -> None:
+        """Validate ``rows`` under ``columns``.
+
+        Args:
+            columns: The column names, in order.
+            rows: The rows, one cell per column.
+
+        Raises:
+            WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for no, empty or
+                repeated column names, a row of another width, or a cell that
+                is not a string, a signed 64-bit integer, a finite float, a
+                boolean or ``None``.
+        """
+        ...
+
+@final
 class MetricPoint:
     """One recorded metric sample."""
 
@@ -594,12 +621,15 @@ class ExperimentRun:
         """Append rows to the Run's native table output ``name``.
 
         Args:
-            data: A ``pyarrow.Table`` or ``RecordBatch``, a pandas
-                ``DataFrame`` or a polars ``DataFrame``; other values need
-                explicit conversion.
+            data: Portable ``TableData``, a ``pyarrow.Table`` or
+                ``RecordBatch``, a pandas ``DataFrame`` or a polars
+                ``DataFrame``; other values need explicit conversion.
             name: The logical output name; every Run of the Experiment
                 appends to the same Bifrost table.
-            schema: An Arrow schema to cast ``data`` to first.
+            schema: An Arrow schema to cast ``data`` to first; for
+                ``TableData``, the column types, otherwise inferred from the
+                cells: ``bool``, ``int64``, ``float64`` (also for mixed
+                ints and floats) or ``string``.
             layout: The table's physical layout on first registration.
 
         Returns:
@@ -608,8 +638,11 @@ class ExperimentRun:
         Raises:
             TypeError: For an unsupported ``data`` value.
             WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for an invalid
-                name or a reserved column, and Bifrost's refusal of the
-                schema, layout or rows.
+                name or a reserved column, for ``TableData`` whose types
+                cannot be inferred (an empty or all-null column, or mixed
+                kinds) without ``schema``, or that does not fit
+                ``schema``, and Bifrost's refusal of the schema, layout or
+                rows.
         """
         ...
     def log_text(self, text: str, path: str) -> CardRef:
@@ -913,6 +946,7 @@ __all__ = [
     "RunRecord",
     "RunSummary",
     "RunTableOutput",
+    "TableData",
     "get_metric_history",
     "get_run",
     "list_artifacts",

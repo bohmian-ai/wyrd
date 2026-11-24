@@ -51,8 +51,10 @@ pub use wyrd_spec::vala::ids::RunId;
 
 mod hardware;
 mod publish;
+mod table;
 
 pub use publish::{ArtifactSource, LoggedCard};
+pub use table::TableData;
 
 use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;

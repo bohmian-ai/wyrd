@@ -41,6 +41,7 @@ from wyrd.experiment import (
     RunRecord,
     RunSummary,
     RunTableOutput,
+    TableData,
     get_metric_history,
     get_run,
     list_artifacts,
@@ -406,6 +407,80 @@ def test_a_trial_publishes_outputs_and_links_cards(
         {"actual": None, "probability": 0.4},
         {"actual": 1, "probability": 0.9},
     ]
+
+
+def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
+    """Ordered scalar/null rows land as typed columns; ambiguous or malformed rows are refused."""
+    columns = ["label", "actual", "probability", "kept"]
+    with start_run("py-portable", run_name="rows") as run:
+        run_id = run.run_id
+        refusals = {
+            "a repeated column": lambda: TableData(["a", "a"], []),
+            "a short row": lambda: TableData(["a", "b"], [[1]]),
+            "a NaN cell": lambda: TableData(["a"], [[float("nan")]]),
+            "an infinite cell": lambda: TableData(["a"], [[float("inf")]]),
+            "an integer beyond int64": lambda: TableData(["a"], [[2**64]]),
+            "a nested cell": lambda: TableData(["a"], [[{"nested": 1}]]),
+            "an untyped all-null column": lambda: run.log_table(
+                TableData(["a"], [[None]]), name="scores"
+            ),
+            "untyped empty rows": lambda: run.log_table(TableData(["a"], []), name="scores"),
+            "a column of mixed kinds": lambda: run.log_table(
+                TableData(["a"], [["x"], [1]]), name="scores"
+            ),
+        }
+        for case, refused in refusals.items():
+            with pytest.raises(WyrdError) as invalid:
+                refused()
+            assert invalid.value.code == INVALID, case
+
+        scores = run.log_table(
+            TableData(
+                columns,
+                [["a", 1, 0.5, True], [None, -(2**62), 1, None], ["c", None, None, False]],
+            ),
+            name="scores",
+        )
+        assert (
+            run.log_table(
+                pa.table({"label": ["d"], "actual": [2], "probability": [0.25], "kept": [True]}),
+                name="scores",
+            )
+            == scores
+        )
+        typed = pa.schema([("note", pa.string()), ("weight", pa.float64())])
+        held = run.log_table(
+            TableData(["note", "weight"], [[None, None]]), name="held", schema=typed
+        )
+        empty = run.log_table(TableData(["note", "weight"], []), name="empty", schema=typed)
+        assert len({scores.table_name, held.table_name, empty.table_name}) == 3
+
+    record = read_until(run_id, complete)
+    expected = {output.name: output.expected_rows for output in record.table_outputs}
+    assert expected == {"scores": 4, "held": 1, "empty": 0}
+    rows = bifrost.sql(
+        f"SELECT label, actual, probability, kept FROM {scores.table_name} "
+        "WHERE run_id = $1 ORDER BY label NULLS FIRST",
+        [run_id],
+    ).to_arrow()
+    assert rows.schema.names == columns
+    assert [field.type for field in rows.schema] == [
+        pa.string(),
+        pa.int64(),
+        pa.float64(),
+        pa.bool_(),
+    ]
+    assert rows.to_pylist() == [
+        {"label": None, "actual": -(2**62), "probability": 1.0, "kept": None},
+        {"label": "a", "actual": 1, "probability": 0.5, "kept": True},
+        {"label": "c", "actual": None, "probability": None, "kept": False},
+        {"label": "d", "actual": 2, "probability": 0.25, "kept": True},
+    ]
+    held_rows = bifrost.sql(
+        f"SELECT note, weight FROM {held.table_name} WHERE run_id = $1", [run_id]
+    ).to_arrow()
+    assert [field.type for field in held_rows.schema] == [pa.string(), pa.float64()]
+    assert held_rows.to_pylist() == [{"note": None, "weight": None}]
 
 
 def test_a_training_error_ends_the_run_failed_and_keeps_the_error(

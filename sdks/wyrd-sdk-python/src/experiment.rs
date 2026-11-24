@@ -31,7 +31,7 @@ use wyrd_client::experiments::{
     ArtifactSource, CardRole, ExperimentSource, Experiments, HardwareLimitation, HardwareRecording,
     Metric, MetricHistoryQuery, MetricPoint, Page, Parameter, ParameterValue, Recording, ResumeRun,
     RunArtifact, RunArtifactsQuery, RunCardAssociation, RunId, RunQuery, RunRecord, RunStatus,
-    RunSummary, RunTableOutput, StartRun,
+    RunSummary, RunTableOutput, StartRun, TableData,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
@@ -186,6 +186,59 @@ fn native(client: Option<PyRef<'_, PyWyrdClient>>) -> WyrdPyResult<Option<WyrdCl
     Ok(client
         .map(|client| PyWyrdClient::resolve(Some(&client)))
         .transpose()?)
+}
+
+/// Portable table rows: ordered, unique column names and equal-width rows
+/// of `str`, `int`, finite `float`, `bool` or `None` cells.
+#[pyclass(module = "wyrd._wyrd.experiment", name = "TableData", frozen)]
+pub struct PyTableData(TableData);
+
+#[pymethods]
+impl PyTableData {
+    /// Validate `rows` under `columns`.
+    ///
+    /// # Errors
+    /// Raises `WYRD_EXPERIMENT_422_INVALID_INPUT` for no, empty or repeated
+    /// column names, a row of another width, or a cell that is not a string,
+    /// a signed 64-bit integer, a finite float, a boolean or `None`.
+    #[new]
+    #[pyo3(signature = (columns, rows))]
+    fn __new__(columns: Vec<String>, rows: Vec<Vec<Bound<'_, PyAny>>>) -> WyrdPyResult<Self> {
+        let rows = rows
+            .iter()
+            .map(|row| row.iter().map(Self::cell).collect::<Result<Vec<_>, _>>())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self(TableData::new(columns, rows)?))
+    }
+}
+
+impl PyTableData {
+    /// One cell as its JSON scalar; a non-finite float is refused here
+    /// because JSON has no spelling for it.
+    ///
+    /// # Errors
+    /// As `__new__`, for the cell.
+    fn cell(cell: &Bound<'_, PyAny>) -> WyrdPyResult<serde_json::Value> {
+        let refused = |reason: &str| WyrdPyError::from(invalid("data", reason));
+        if cell.is_none() {
+            Ok(serde_json::Value::Null)
+        } else if let Ok(flag) = cell.cast::<PyBool>() {
+            Ok(flag.is_true().into())
+        } else if cell.is_instance_of::<PyInt>() {
+            let value: i64 = cell
+                .extract()
+                .map_err(|_| refused("an integer cell is beyond signed 64 bits"))?;
+            Ok(value.into())
+        } else if let Ok(float) = cell.cast::<PyFloat>() {
+            serde_json::Number::from_f64(float.value())
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| refused("a float cell is not finite"))
+        } else if let Ok(text) = cell.cast::<PyString>() {
+            Ok(text.to_str()?.into())
+        } else {
+            Err(refused("a cell is not a str, int, float, bool or None"))
+        }
+    }
 }
 
 /// One immutable, validated metric sample.
@@ -1484,12 +1537,13 @@ impl PyExperimentRun {
         Ok(CardRefPy(card))
     }
 
-    /// Append a pyarrow, pandas or polars table to the Run's table output
-    /// `name`, cast to `schema` first when given.
+    /// Append portable `TableData` rows, typed by `schema` or inferred, or a
+    /// pyarrow, pandas or polars table cast to `schema` first when given, to
+    /// the Run's table output `name`.
     ///
     /// # Errors
     /// Raises `TypeError` for unsupported `data`, then the shared client's
-    /// name, layout, schema and delivery errors.
+    /// typing, name, layout, schema and delivery errors.
     #[pyo3(signature = (data, name, schema = None, layout = None))]
     fn log_table(
         &self,
@@ -1499,8 +1553,22 @@ impl PyExperimentRun {
         schema: Option<&Bound<'_, PyAny>>,
         layout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRunTableOutput> {
-        let batch_ipc = Self::convert(py, "table_ipc", (data, schema))?;
-        let batch = crate::bifrost::decode_batch_ipc(batch_ipc.as_bytes()).map_err(PyErr::from)?;
+        let batch = if let Ok(rows) = data.cast::<PyTableData>() {
+            let schema = schema
+                .map(|schema| {
+                    let ipc = Self::convert(py, "schema_ipc", (schema,))?;
+                    Ok::<_, PyErr>(
+                        crate::bifrost::decode_batch_ipc(ipc.as_bytes())
+                            .map_err(PyErr::from)?
+                            .schema(),
+                    )
+                })
+                .transpose()?;
+            edge(rows.get().0.to_batch(schema))?
+        } else {
+            let batch_ipc = Self::convert(py, "table_ipc", (data, schema))?;
+            crate::bifrost::decode_batch_ipc(batch_ipc.as_bytes()).map_err(PyErr::from)?
+        };
         let layout = layout
             .map(|layout| decode::<PhysicalLayoutWire>("table.layout", layout))
             .transpose()
@@ -1812,6 +1880,7 @@ fn list_artifacts(
 pub fn register_experiment(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMetric>()?;
     module.add_class::<PyParameter>()?;
+    module.add_class::<PyTableData>()?;
     module.add_class::<PyExperimentRun>()?;
     module.add_class::<PyParameterValue>()?;
     module.add_class::<PyMetricPoint>()?;

@@ -3802,6 +3802,22 @@ async fn a_trial_publishes_outputs_and_links_cards() {
         .await
         .expect("the same snapshot attaches");
     assert_eq!(again, replotted);
+    // A rendered image file publishes its bytes: the same image as a file is
+    // the snapshot its bytes published, and a JPEG file publishes as one.
+    let redrawn_file = dir.path().join("redrawn.png");
+    std::fs::write(&redrawn_file, REDRAWN).expect("the image file is written");
+    let from_file = run
+        .log_plot_file(&redrawn_file, "plots/roc.png")
+        .await
+        .expect("the image file publishes");
+    assert_eq!(from_file, replotted);
+    let jpeg_file = dir.path().join("pr.jpeg");
+    std::fs::write(&jpeg_file, JPEG).expect("the image file is written");
+    let pr_curve = run
+        .log_plot_file(&jpeg_file, "plots/pr.jpeg")
+        .await
+        .expect("a JPEG file publishes");
+    assert_eq!(pr_curve.kind, CardKind::Artifact);
 
     // Refused outputs publish nothing.
     let before = cards
@@ -3822,6 +3838,24 @@ async fn a_trial_publishes_outputs_and_links_cards() {
             .log_plot(image, path)
             .await
             .expect_err("an unsafe path or invalid image is refused");
+        assert_eq!(
+            refused.code(),
+            "WYRD_EXPERIMENT_422_INVALID_INPUT",
+            "{path}"
+        );
+    }
+    let text_file = dir.path().join("text.png");
+    std::fs::write(&text_file, "not an image").expect("the file is written");
+    for (file, path) in [
+        (jpeg_file.clone(), "plots/mislabeled.png"),
+        (text_file, "plots/text.png"),
+        (dir.path().join("missing.png"), "plots/missing.png"),
+        (redrawn_file.clone(), "plots/roc.gif"),
+    ] {
+        let refused = run
+            .log_plot_file(&file, path)
+            .await
+            .expect_err("a missing, mislabeled or invalid image file is refused");
         assert_eq!(
             refused.code(),
             "WYRD_EXPERIMENT_422_INVALID_INPUT",
@@ -3885,6 +3919,7 @@ async fn a_trial_publishes_outputs_and_links_cards() {
     for expected in [
         ("plots/roc.png", &replotted),
         ("plots/roc.jpg", &changed),
+        ("plots/pr.jpeg", &pr_curve),
         ("notes/summary.txt", &text),
         ("metrics/final.json", &json),
         ("report.csv", &file),

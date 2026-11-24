@@ -4702,15 +4702,19 @@ export class ExperimentRun {
   }
 
   /**
-   * Publish rendered PNG or JPEG bytes.
+   * Publish a rendered PNG or JPEG image: its bytes, or the path of an image file.
    *
-   * @param image - The encoded image.
-   * @param options - `path`, ending `.png` or `.jpg`/`.jpeg` to match the bytes.
+   * @param image - The encoded image, or the local path of an image file.
+   * @param options - `path`, ending `.png` or `.jpg`/`.jpeg` to match the image.
    * @returns The exact Artifact reference.
-   * @throws {@link WyrdError} for bytes that are not that image or an unsafe path.
+   * @throws {@link WyrdError} for an unreadable file, an image that is not that encoding, or an unsafe path.
    */
-  async logPlot(image: Uint8Array, options: { readonly path: string }): Promise<CardRef> {
-    return lifecycleValue(await this.#native.logPlot(Buffer.from(image), options.path));
+  async logPlot(image: Uint8Array | string, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(
+      typeof image === "string"
+        ? await this.#native.logPlotFile(image, options.path)
+        : await this.#native.logPlot(Buffer.from(image), options.path),
+    );
   }
 
   /**

@@ -177,6 +177,13 @@ test("a trial publishes outputs and links Cards", async () => {
     expect(await run.logCard(trainingRef, { role: "input", context: "evaluation" })).toEqual(trainingRef);
 
     const plot = await run.logPlot(PNG, { path: "plots/loss.png" });
+    const plotFile = join(directory, "loss.png");
+    writeFileSync(plotFile, PNG);
+    expect(await run.logPlot(plotFile, { path: "plots/loss.png" })).toEqual(plot);
+    const curveFile = await run.logPlot(plotFile, { path: "plots/curve.png" });
+    expect(curveFile).toMatchObject({ kind: "Artifact", uid: expect.any(String) });
+    const textFile = join(directory, "text.png");
+    writeFileSync(textFile, "not an image");
     const text = await run.logText("first", { path: "notes/summary.txt" });
     const json = await run.logJson({ auc: 0.9, classes: [0, 1] }, { path: "metrics/final.json" });
     const file = await run.logArtifact(report);
@@ -191,6 +198,9 @@ test("a trial publishes outputs and links Cards", async () => {
       () => run.logText("x", { path: "../escape.txt" }),
       () => run.logPlot(Buffer.from("not an image"), { path: "plots/bad.png" }),
       () => run.logPlot(PNG, { path: "plots/bad.jpg" }),
+      () => run.logPlot(plotFile, { path: "plots/mislabeled.jpg" }),
+      () => run.logPlot(textFile, { path: "plots/text.png" }),
+      () => run.logPlot(join(directory, "missing.png"), { path: "plots/missing.png" }),
       () => run.logJson({ a: 1 }, { path: "metrics/final.txt" }),
     ]) {
       await expect(refused()).rejects.toMatchObject({ code: INVALID });
@@ -199,7 +209,7 @@ test("a trial publishes outputs and links Cards", async () => {
     const table = await run.logTable(predictions([1n, 0n, null], [0.9, 0.2, 0.4]), { name: "predictions" });
     const batch = predictions([1n], [null]).batches[0] as RecordBatch;
     expect(await run.logTable(batch, { name: "predictions" })).toEqual(table);
-    return { runId: run.runId, trainingRef, plot, json, file, tree, text, changed, table };
+    return { runId: run.runId, trainingRef, plot, curveFile, json, file, tree, text, changed, table };
   });
 
   for (const ref of [published.plot, published.json, published.file, published.tree]) {
@@ -220,6 +230,7 @@ test("a trial publishes outputs and links Cards", async () => {
   );
   expect(current).toMatchObject({
     "plots/loss.png": published.plot.uid,
+    "plots/curve.png": published.curveFile.uid,
     "notes/summary.txt": published.changed.uid,
     "report.csv": published.file.uid,
     "reports/again.csv": published.file.uid,

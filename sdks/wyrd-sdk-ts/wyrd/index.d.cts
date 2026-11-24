@@ -944,6 +944,14 @@ export declare class NativeExperimentRun {
    */
   logPlot(image: Buffer, path: string): Promise<NativeLifecycleResult>
   /**
+   * Publish the rendered PNG or JPEG image file `file` at `path`; the
+   * shared client reads it off the JavaScript thread.
+   *
+   * # Errors
+   * Returns a napi error only when the reference cannot be serialized.
+   */
+  logPlotFile(file: string, path: string): Promise<NativeLifecycleResult>
+  /**
    * Publish `text` at `path`.
    *
    * # Errors

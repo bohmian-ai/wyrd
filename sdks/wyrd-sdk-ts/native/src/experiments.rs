@@ -516,6 +516,27 @@ impl NativeExperimentRun {
         })
     }
 
+    /// Publish the rendered PNG or JPEG image file `file` at `path`; the
+    /// shared client reads it off the JavaScript thread.
+    ///
+    /// # Errors
+    /// Returns a napi error only when the reference cannot be serialized.
+    #[napi]
+    pub fn log_plot_file<'env>(
+        &self,
+        env: &'env Env,
+        file: String,
+        path: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let run_id = self.run_id.clone();
+        self.publish(env, async move |run| {
+            on_open(&run, &run_id, async |run| {
+                run.log_plot_file(&file, &path).await
+            })
+            .await
+        })
+    }
+
     /// Publish `text` at `path`.
     ///
     /// # Errors

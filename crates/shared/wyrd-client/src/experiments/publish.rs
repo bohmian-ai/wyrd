@@ -175,6 +175,28 @@ impl ExperimentRun {
         self.publish_bytes(image, path, "plot").await
     }
 
+    /// Publish the rendered PNG or JPEG image file `file` at `path`, as
+    /// [`Self::log_plot`] publishes its bytes. The file is read off the
+    /// async workers.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a file that cannot be
+    /// read, before anything is published; otherwise as [`Self::log_plot`].
+    pub async fn log_plot_file(
+        &self,
+        file: impl AsRef<Path>,
+        path: &str,
+    ) -> Result<CardRef, WyrdError> {
+        let file = file.as_ref();
+        let image = tokio::fs::read(file).await.map_err(|error| {
+            WyrdError::experiment_invalid_input(
+                "plot.file",
+                format!("{} cannot be read: {error}", file.display()),
+            )
+        })?;
+        self.log_plot(&image, path).await
+    }
+
     /// Publish `text` as an Artifact at `path` and return its exact
     /// reference. The text is stored as given; nothing in it is rendered or
     /// executed. Snapshots follow [`Self::log_artifact`].

@@ -10741,6 +10741,7 @@ dependencies = [
  "walkdir",
  "workspace-hack",
  "wyrd-spec",
+ "wyrd-types",
  "wyrd-utils",
  "zstd 0.13.3",
 ]

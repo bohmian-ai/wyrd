@@ -60,7 +60,7 @@ for crate in crates/skald/*/; do
   crate="wyrd-$(basename "$crate")"
   hits=$(cargo tree --locked -p "$crate" --all-features -e normal --prefix none |
     rg '^(wyrd|vala)-' |
-    rg -v '^(wyrd-skald-[a-z]+|wyrd-spec|wyrd-semver|wyrd-interfaces|wyrd-utils|wyrd-runtime|wyrd-error-derive|wyrd-tls) ' |
+    rg -v '^(wyrd-skald-[a-z]+|wyrd-spec|wyrd-semver|wyrd-interfaces|wyrd-types|wyrd-utils|wyrd-runtime|wyrd-error-derive|wyrd-tls) ' |
     sort -u || true)
   if [[ -n "$hits" ]]; then
     echo "FAIL: $crate reaches Wyrd/Vala crates outside the Skald foundation set:"

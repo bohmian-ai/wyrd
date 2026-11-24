@@ -13,6 +13,7 @@ python = ["dep:pyo3", "dep:flate2", "dep:zstd", "wyrd-utils/python"]
 
 [dependencies]
 wyrd-spec = { workspace = true }
+wyrd-types = { workspace = true }
 wyrd-utils = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

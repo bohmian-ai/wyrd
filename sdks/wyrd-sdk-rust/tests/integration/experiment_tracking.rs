@@ -17,7 +17,7 @@ use wyrd_ai::experiments::{
     Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
     MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
     RecordRunRequest, Recording, ResumeRun, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
-    RunStatus, RunTableOutput, SortDirection, SourceFilter, StartRun,
+    RunStatus, RunTableOutput, SortDirection, SourceFilter, StartRun, TableData,
 };
 use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
@@ -4275,4 +4275,165 @@ struct MetricCount {
 struct RecordedMetricName {
     /// The `name` column.
     name: String,
+}
+
+/// One row of portable `TableData` as Bifrost reads it back.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct PortableRow {
+    label: Option<String>,
+    actual: Option<i64>,
+    probability: Option<f64>,
+    kept: Option<bool>,
+}
+
+/// Portable rows of `cells` under `columns`.
+///
+/// # Panics
+/// Panics when the rows are malformed.
+fn portable(columns: &[&str], rows: Vec<Vec<serde_json::Value>>) -> TableData {
+    TableData::new(
+        columns.iter().map(|&column| column.to_owned()).collect(),
+        rows,
+    )
+    .expect("the rows are well formed")
+}
+
+/// Portable scalar/null rows infer ordered typed columns and append to a
+/// native output; an explicit schema types empty and all-null rows.
+///
+/// # Panics
+/// Panics when the rows are not registered, typed or read back as given.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn portable_rows_record_a_typed_table() {
+    use serde_json::{Value, json};
+
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+    let bifrost = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects");
+    let run = trial(&experiments, "portable", "rows").await;
+    let run_id = run.run_id().clone();
+
+    let rows = portable(
+        &["label", "actual", "probability", "kept"],
+        vec![
+            vec![json!("a"), json!(1), json!(0.5), json!(true)],
+            vec![Value::Null, json!(i64::MIN), json!(1), Value::Null],
+            vec![json!("c"), Value::Null, Value::Null, json!(false)],
+        ],
+    );
+    let batch = rows.to_batch(None).expect("the column types infer");
+    let inferred: Vec<(String, DataType)> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect();
+    assert_eq!(
+        inferred,
+        [
+            ("label".to_owned(), DataType::Utf8),
+            ("actual".to_owned(), DataType::Int64),
+            ("probability".to_owned(), DataType::Float64),
+            ("kept".to_owned(), DataType::Boolean),
+        ]
+    );
+    let scores = run
+        .log_table("scores", &batch, None)
+        .await
+        .expect("the rows append");
+    let typed = Arc::new(Schema::new(vec![
+        Field::new("note", DataType::Utf8, true),
+        Field::new("weight", DataType::Float64, true),
+    ]));
+    let held = portable(&["note", "weight"], vec![vec![Value::Null, Value::Null]])
+        .to_batch(Some(Arc::clone(&typed)))
+        .expect("a schema types an all-null row");
+    let held = run
+        .log_table("held", &held, None)
+        .await
+        .expect("the typed rows append");
+    let empty = portable(&["note", "weight"], Vec::new())
+        .to_batch(Some(typed))
+        .expect("a schema types empty rows");
+    let empty = run
+        .log_table("empty", &empty, None)
+        .await
+        .expect("a typed empty output registers");
+    for (case, untyped) in [
+        (
+            "untyped all-null",
+            portable(&["a"], vec![vec![Value::Null]]),
+        ),
+        ("untyped empty", portable(&["a"], Vec::new())),
+        (
+            "mixed kinds",
+            portable(&["a"], vec![vec![json!("x")], vec![json!(1)]]),
+        ),
+    ] {
+        let error = untyped.to_batch(None).expect_err(case);
+        assert_eq!(error.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT", "{case}");
+    }
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+
+    let record = read_until(&experiments, &run_id, |record| {
+        record.table_outputs.len() == 3
+            && record
+                .table_outputs
+                .iter()
+                .all(|output| output.expected_rows.is_some())
+    })
+    .await;
+    let mut expected: Vec<(String, Option<i64>)> = record
+        .table_outputs
+        .iter()
+        .map(|output| (output.name.clone(), output.expected_rows))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        expected,
+        [
+            ("empty".to_owned(), Some(0)),
+            ("held".to_owned(), Some(1)),
+            ("scores".to_owned(), Some(3)),
+        ]
+    );
+    assert_ne!(held.table_name, empty.table_name);
+    let read: Vec<PortableRow> = bifrost
+        .sql_as(
+            &format!(
+                "SELECT label, actual, probability, kept FROM {} WHERE run_id = $1 \
+                  ORDER BY label NULLS FIRST",
+                scores.table_name
+            ),
+            &[QueryParam::String(run_id.to_string())],
+        )
+        .await
+        .expect("the rows read");
+    assert_eq!(
+        read,
+        [
+            PortableRow {
+                label: None,
+                actual: Some(i64::MIN),
+                probability: Some(1.0),
+                kept: None
+            },
+            PortableRow {
+                label: Some("a".to_owned()),
+                actual: Some(1),
+                probability: Some(0.5),
+                kept: Some(true)
+            },
+            PortableRow {
+                label: Some("c".to_owned()),
+                actual: None,
+                probability: None,
+                kept: Some(false)
+            },
+        ]
+    );
+    deployment.shutdown().await;
 }

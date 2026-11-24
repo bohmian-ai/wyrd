@@ -464,6 +464,39 @@ def test_a_trial_publishes_outputs_and_links_cards(
             partial.log_table(notes("recovered"), name="notes")
             assert partial.end().status == "finished"
 
+    # An explicit schema converts exact values and refuses one it would alter,
+    # before anything of that call lands; after an accepted chunk the refusal
+    # leaves the Run unable to finish.
+    integer = pa.schema([("value", pa.int64())])
+    with start_run("py-churn", run_name="cast") as cast:
+        cast_id = cast.run_id
+        with pytest.raises(WyrdError) as lossy:
+            cast.log_table(pa.table({"value": [1.5]}), name="values", schema=integer)
+        assert lossy.value.code == INVALID
+        values = cast.log_table(pa.table({"value": [2.0, None]}), name="values", schema=integer)
+    landed = bifrost.sql(
+        f"SELECT value FROM {values.table_name} WHERE run_id = $1 ORDER BY value NULLS FIRST",
+        [cast_id],
+    ).to_arrow()
+    assert landed.schema.field("value").type == pa.int64()
+    assert landed.column("value").to_pylist() == [None, 2]
+    partial = start_run("py-churn", run_name="cast-partial")
+    with pytest.raises(WyrdError) as lossy:
+        partial.log_table(
+            pa.concat_tables([pa.table({"value": [3.0]}), pa.table({"value": [3.5]})]),
+            name="values",
+            schema=integer,
+        )
+    assert lossy.value.code == INVALID
+    landed = bifrost.sql(
+        f"SELECT value FROM {values.table_name} WHERE run_id = $1", [partial.run_id]
+    ).to_arrow()
+    assert landed.column("value").to_pylist() == [3]
+    with pytest.raises(WyrdError) as failed:
+        partial.end()
+    assert failed.value.code == INVALID
+    assert get_run(partial.run_id).status == "running"
+
 
 def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
     """Ordered scalar/null rows land as typed columns; ambiguous or malformed rows are refused."""

@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use arrow::array::{Array, ArrayRef};
+use arrow::compute::kernels::cmp::distinct;
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::json::ReaderBuilder;
@@ -214,7 +216,8 @@ pub(super) fn cast_schema(source: &Schema, target: &Schema) -> Result<(), WyrdEr
 ///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `schema` names other
-/// columns, a value does not convert, or a non-nullable column holds a null.
+/// columns, a value does not convert, a fractional value would be truncated
+/// to an integer, or a non-nullable column holds a null.
 pub(super) fn cast_batch(
     batch: &RecordBatch,
     schema: &SchemaRef,
@@ -231,10 +234,50 @@ pub(super) fn cast_batch(
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| cast_with_options(column, field.data_type(), &options))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| invalid(error.to_string()))?;
+        .map(|(column, field)| cast_column(column, field, &options))
+        .collect::<Result<Vec<_>, _>>()?;
     RecordBatch::try_new(Arc::clone(schema), columns).map_err(|error| invalid(error.to_string()))
+}
+
+/// `column` cast to `field`'s type, refusing a fractional value an integer
+/// type would truncate.
+///
+/// Arrow's numeric cast truncates `1.5` to `1` even when it errors on
+/// overflow, so a floating or decimal column cast to an integer type is cast
+/// back and must equal the input wherever it holds a value.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a value does not convert
+/// or would change.
+fn cast_column(
+    column: &ArrayRef,
+    field: &Field,
+    options: &CastOptions<'_>,
+) -> Result<ArrayRef, WyrdError> {
+    let source = column.data_type();
+    let cast = cast_with_options(column, field.data_type(), options)
+        .map_err(|error| invalid(error.to_string()))?;
+    let fractional = source.is_floating()
+        || matches!(
+            source,
+            DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        );
+    if fractional && field.data_type().is_integer() {
+        let back = cast_with_options(&cast, source, options)
+            .map_err(|error| invalid(error.to_string()))?;
+        let changed = distinct(&back, column).map_err(|error| invalid(error.to_string()))?;
+        if changed.true_count() > 0 {
+            return Err(invalid(format!(
+                "column {} holds a fractional value {} would truncate",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(cast)
 }
 
 /// The refusal of invalid table rows.
@@ -250,7 +293,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use serde_json::{Value, json};
 
-    use super::TableData;
+    use super::{RecordBatch, TableData, cast_batch};
 
     /// Rows of `cells` under `columns`.
     fn table(
@@ -392,5 +435,58 @@ mod tests {
                 .expect_err("the schema does not fit");
             assert_eq!(error.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
         }
+    }
+
+    /// An explicit integer schema converts exact fractional values and keeps
+    /// nulls, but refuses a value it would truncate; other casts are untouched.
+    #[test]
+    fn a_cast_refuses_fractional_truncation() {
+        let integer = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let batch = |values: Vec<Option<f64>>| {
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Float64Array::from(values)) as arrow::array::ArrayRef,
+            )])
+            .expect("floats build")
+        };
+        let exact = cast_batch(&batch(vec![Some(2.0), None, Some(-3.0)]), &integer)
+            .expect("exact values convert");
+        let exact = exact
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cast to int64");
+        assert_eq!(
+            exact.iter().collect::<Vec<_>>(),
+            vec![Some(2), None, Some(-3)]
+        );
+        let lossy = cast_batch(&batch(vec![Some(2.0), Some(1.5)]), &integer)
+            .expect_err("a fractional value is refused");
+        assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let widened = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let ints = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int64Array::from(vec![1, 2])) as arrow::array::ArrayRef,
+        )])
+        .expect("ints build");
+        assert_eq!(
+            cast_batch(&ints, &widened)
+                .expect("integers widen")
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("cast to float64")
+                .values()
+                .to_vec(),
+            vec![1.0, 2.0]
+        );
     }
 }

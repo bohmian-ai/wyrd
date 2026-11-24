@@ -1,21 +1,19 @@
 """Experiment tracking: record a Run's parameters, metrics, outputs and hardware."""
 
-from .._wyrd.experiment import Metric, Parameter
-from ._run import (
-    CardRole,
+from .._wyrd.experiment import CardRole as CardRole
+from .._wyrd.experiment import (
     ExperimentRun,
     ExperimentSource,
     HardwareLimitation,
     HardwareRecording,
-    MetricInput,
+    Metric,
     MetricPoint,
     Page,
-    ParameterInput,
+    Parameter,
+    ParameterValue,
     RunArtifact,
     RunCardAssociation,
-    RunQuery,
     RunRecord,
-    RunStatus,
     RunSummary,
     RunTableOutput,
     get_metric_history,
@@ -25,24 +23,27 @@ from ._run import (
     search_runs,
     start_run,
 )
+from .._wyrd.experiment import ExperimentSourceFields as ExperimentSourceFields
+from .._wyrd.experiment import MetricInput as MetricInput
+from .._wyrd.experiment import ParameterInput as ParameterInput
+from .._wyrd.experiment import ParameterType as ParameterType
+from .._wyrd.experiment import Recording as Recording
+from .._wyrd.experiment import RunQuery as RunQuery
+from .._wyrd.experiment import RunStatus as RunStatus
 
 __all__ = [
-    "CardRole",
     "ExperimentRun",
     "ExperimentSource",
     "HardwareLimitation",
     "HardwareRecording",
     "Metric",
-    "MetricInput",
     "MetricPoint",
     "Page",
     "Parameter",
-    "ParameterInput",
+    "ParameterValue",
     "RunArtifact",
     "RunCardAssociation",
-    "RunQuery",
     "RunRecord",
-    "RunStatus",
     "RunSummary",
     "RunTableOutput",
     "get_metric_history",

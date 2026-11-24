@@ -1,6 +1,7 @@
 """Public modules export what they list, and the package root re-exports them."""
 
 import importlib
+import importlib.util
 import subprocess
 import sys
 
@@ -133,3 +134,30 @@ def test_decision_authoring_from_dictionaries_needs_no_pydantic() -> None:
     )
 
     assert (ran.returncode, ran.stdout, ran.stderr) == (0, "models need pydantic\n", "")
+
+
+def test_experiment_exports_the_native_handle_and_read_records() -> None:
+    from wyrd import experiment
+    from wyrd._wyrd import experiment as native
+
+    classes = {name: getattr(experiment, name) for name in experiment.__all__}
+
+    assert {name: value is getattr(native, name) for name, value in classes.items()} == {
+        name: True for name in classes
+    }
+    assert {
+        "ExperimentRun",
+        "ExperimentSource",
+        "HardwareLimitation",
+        "HardwareRecording",
+        "MetricPoint",
+        "Page",
+        "ParameterValue",
+        "RunArtifact",
+        "RunCardAssociation",
+        "RunRecord",
+        "RunSummary",
+        "RunTableOutput",
+    } <= set(classes)
+    assert issubclass(native.RunRecord, native.RunSummary)
+    assert importlib.util.find_spec("wyrd.experiment._run") is None

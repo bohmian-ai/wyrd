@@ -5,23 +5,19 @@ with ``get_run``, ``search_runs``, ``get_metric_history`` and
 ``list_artifacts``.
 """
 
-from wyrd._wyrd.experiment import Metric, Parameter
-
-from ._run import (
-    CardRole,
+from .._wyrd.experiment import (
     ExperimentRun,
     ExperimentSource,
     HardwareLimitation,
     HardwareRecording,
-    MetricInput,
+    Metric,
     MetricPoint,
     Page,
-    ParameterInput,
+    Parameter,
+    ParameterValue,
     RunArtifact,
     RunCardAssociation,
-    RunQuery,
     RunRecord,
-    RunStatus,
     RunSummary,
     RunTableOutput,
     get_metric_history,
@@ -33,22 +29,18 @@ from ._run import (
 )
 
 __all__ = [
-    "CardRole",
     "ExperimentRun",
     "ExperimentSource",
     "HardwareLimitation",
     "HardwareRecording",
     "Metric",
-    "MetricInput",
     "MetricPoint",
     "Page",
     "Parameter",
-    "ParameterInput",
+    "ParameterValue",
     "RunArtifact",
     "RunCardAssociation",
-    "RunQuery",
     "RunRecord",
-    "RunStatus",
     "RunSummary",
     "RunTableOutput",
     "get_metric_history",

@@ -12,8 +12,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import assert_type
 
 import matplotlib
 import pandas as pd
@@ -27,9 +28,18 @@ from wyrd.cards import CardKind, CardRef
 from wyrd.data import DataCard, FieldSpec, PandasInterface
 from wyrd.experiment import (
     ExperimentRun,
+    ExperimentSource,
+    HardwareRecording,
     Metric,
+    MetricPoint,
+    Page,
     Parameter,
+    ParameterValue,
+    RunArtifact,
+    RunCardAssociation,
     RunRecord,
+    RunSummary,
+    RunTableOutput,
     get_metric_history,
     get_run,
     list_artifacts,
@@ -82,7 +92,19 @@ def complete(record: RunRecord) -> bool:
     Returns:
         True once the Run's recording is complete.
     """
-    return record["recording"] == "complete"
+    return record.recording == "complete"
+
+
+def aware(instant: datetime | None) -> bool:
+    """Whether a read instant is timezone-aware UTC.
+
+    Args:
+        instant: A read instant.
+
+    Returns:
+        True for a UTC instant.
+    """
+    return instant is not None and instant.utcoffset() == timedelta(0)
 
 
 def png() -> bytes:
@@ -101,13 +123,25 @@ def png() -> bytes:
 
 def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTestServer) -> None:
     """Typed records, field dictionaries and mappings record the same values."""
-    handle = start_run("py-churn", run_name="typed", labels={"team": "growth"})
+    handle = start_run(
+        "py-churn",
+        run_name="typed",
+        labels={"team": "growth"},
+        source={"uri": "notebooks/churn.ipynb"},
+    )
     assert isinstance(handle, ExperimentRun)
     with handle as run:
         assert run is handle
         run.log_parameter(Parameter("seed", 42))
         run.log_parameter({"name": "learning_rate", "value": 0.05})
-        run.log_parameters({"max_depth": 3, "large": 2**62, "options": {"layers": [64, 32]}})
+        run.log_parameters(
+            {
+                "max_depth": 3,
+                "largest": 2**63 - 1,
+                "smallest": -(2**63),
+                "options": {"layers": [64, 32]},
+            }
+        )
         run.log_parameters([Parameter("optimizer", "adam"), {"name": "shuffle", "value": True}])
         run.log_parameter(Parameter("seed", 42))
         run.log_metric(Metric("loss", 0.5, step=1))
@@ -135,30 +169,71 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
 
     assert run.status == "finished"
     record = read_until(run_id, complete)
-    assert record["status"] == "finished"
-    assert record["run_name"] == "typed"
-    assert record["experiment_ref"]["name"] == "py-churn"
-    assert record["parameters"] == {
-        "seed": {"type": "int", "value": 42},
-        "learning_rate": {"type": "float", "value": 0.05},
-        "max_depth": {"type": "int", "value": 3},
-        "large": {"type": "int", "value": 2**62},
-        "options": {"type": "json", "value": {"layers": [64, 32]}},
-        "optimizer": {"type": "str", "value": "adam"},
-        "shuffle": {"type": "bool", "value": True},
+    assert_type(get_run(run_id), RunRecord)
+    assert type(record) is RunRecord
+    assert isinstance(record, RunSummary)
+    assert record.run_id == run_id
+    assert record.status == "finished"
+    assert record.run_name == "typed"
+    assert isinstance(record.experiment_ref, CardRef)
+    assert record.experiment_ref == run.experiment_ref
+    assert record.experiment_ref.name == "py-churn"
+    assert record.parent_run_id is None
+    assert aware(record.started_at)
+    assert aware(record.ended_at)
+    assert record.ended_at is not None and record.started_at <= record.ended_at
+    assert all(type(value) is ParameterValue for value in record.parameters.values())
+    parameters = {name: (value.type, value.value) for name, value in record.parameters.items()}
+    assert parameters == {
+        "seed": ("int", 42),
+        "learning_rate": ("float", 0.05),
+        "max_depth": ("int", 3),
+        "largest": ("int", 2**63 - 1),
+        "smallest": ("int", -(2**63)),
+        "options": ("json", {"layers": [64, 32]}),
+        "optimizer": ("str", "adam"),
+        "shuffle": ("bool", True),
     }
-    latest = {metric["name"]: (metric["value"], metric["step"]) for metric in record["metrics"]}
+    assert type(record.parameters["seed"].value) is int
+    assert type(record.parameters["learning_rate"].value) is float
+    assert type(record.parameters["shuffle"].value) is bool
+    assert all(type(metric) is MetricPoint for metric in record.metrics)
+    assert all(aware(metric.timestamp) and aware(metric.recorded_at) for metric in record.metrics)
+    latest = {metric.name: (metric.value, metric.step) for metric in record.metrics}
     assert latest == {"loss": (0.3, 3), "auc": (0.9, 3), "f1": (0.7, 2)}
-    assert record["labels"] == {"team": "growth", "stage": "tuning", "owner": "ml"}
-    assert record["description"] == "depth 3, seed 42"
-    found = search_runs({"experiment": "py-churn", "run_ids": [run_id]})
-    assert [summary["run_id"] for summary in found["items"]] == [run_id]
-    history = get_metric_history(run_id, "loss")
-    assert [(point["step"], point["value"]) for point in history["items"]] == [
-        (1, 0.5),
-        (2, 0.4),
-        (3, 0.3),
-    ]
+    assert record.labels == {"team": "growth", "stage": "tuning", "owner": "ml"}
+    assert record.description == "depth 3, seed 42"
+    assert type(record.source) is ExperimentSource
+    assert record.source.uri == "notebooks/churn.ipynb"
+    assert record.source.repository is None
+    assert record.source.commit is None
+    assert record.source.dirty is None
+    assert record.cards == []
+    assert record.table_outputs == []
+    assert type(record.hardware) is HardwareRecording
+    assert record.hardware.enabled is False
+    assert record.hardware.measurements == []
+    assert record.hardware.limitations == []
+
+    found = search_runs({"experiment": run.experiment_ref, "run_ids": [run_id]})
+    assert_type(found, Page[RunSummary])
+    assert isinstance(found, Page)
+    assert [type(summary) for summary in found.items] == [RunSummary]
+    assert [summary.run_id for summary in found.items] == [run_id]
+    assert found.items[0].parameters["largest"].value == 2**63 - 1
+    assert found.next_cursor is None
+    assert found.recording == "complete"
+    assert search_runs({"run_ids": [run_id], "ended_before": record.started_at}).items == []
+
+    first = get_metric_history(run_id, "loss", order="step", limit=2)
+    assert_type(first, Page[MetricPoint])
+    assert [type(point) for point in first.items] == [MetricPoint, MetricPoint]
+    assert [(point.step, point.value) for point in first.items] == [(1, 0.5), (2, 0.4)]
+    assert isinstance(first.next_cursor, str)
+    rest = get_metric_history(run_id, "loss", order="step", cursor=first.next_cursor)
+    assert [(point.step, point.value) for point in rest.items] == [(3, 0.3)]
+    assert rest.next_cursor is None
+    assert rest.recording == "complete"
 
     with pytest.raises(WyrdError) as closed:
         run.log_metric(Metric("loss", 0.1))
@@ -188,7 +263,8 @@ def test_a_trial_publishes_outputs_and_links_cards(
     (outputs / "a.txt").write_text("a")
     (outputs / "by-step" / "b.txt").write_text("b")
 
-    with start_run("py-churn", run_name="published") as run:
+    source = ExperimentSource(uri="jobs/publish.py", dirty=True)
+    with start_run("py-churn", run_name="published", source=source) as run:
         run_id = run.run_id
         training_ref = run.log_data(data_card, role="input", context="training")
         assert isinstance(training_ref, CardRef)
@@ -234,6 +310,11 @@ def test_a_trial_publishes_outputs_and_links_cards(
             ),
             name="predictions",
         )
+        assert_type(predictions, RunTableOutput)
+        assert type(predictions) is RunTableOutput
+        assert predictions.name == "predictions"
+        assert predictions.table_uid
+        assert predictions.expected_rows is None
         assert (
             run.log_table(
                 pl.DataFrame(
@@ -252,23 +333,40 @@ def test_a_trial_publishes_outputs_and_links_cards(
     for ref in (figure_ref, bytes_ref, json_ref, file_ref, tree_ref):
         assert ref.kind == CardKind.Artifact and ref.uid
     record = read_until(run_id, complete)
-    assert record["status"] == "finished"
-    linked = {(card["card"]["uid"], card["role"], card.get("context")) for card in record["cards"]}
-    assert (training_ref.uid, "input", "training") in linked
-    assert (training_ref.uid, "input", "evaluation") in linked
-    assert (model_ref.uid, "output", None) in linked
-    assert [output["name"] for output in record["table_outputs"]] == ["predictions"]
-    current = {item["path"]: item["card"]["uid"] for item in list_artifacts(run_id)["items"]}
+    assert record.status == "finished"
+    assert record.source == source
+    assert record.source is not None and record.source.dirty is True
+    assert all(type(card) is RunCardAssociation for card in record.cards)
+    assert all(isinstance(card.card, CardRef) for card in record.cards)
+    linked = [(card.card, card.role, card.context) for card in record.cards]
+    assert (training_ref, "input", "training") in linked
+    assert (training_ref, "input", "evaluation") in linked
+    assert (model_ref, "output", None) in linked
+    assert [type(output) for output in record.table_outputs] == [RunTableOutput]
+    (output,) = record.table_outputs
+    assert (output.name, output.table_uid, output.table_name) == (
+        "predictions",
+        predictions.table_uid,
+        predictions.table_name,
+    )
+    assert output.expected_rows == 5
+    artifacts = list_artifacts(run_id)
+    assert_type(artifacts, Page[RunArtifact])
+    assert all(type(item) is RunArtifact for item in artifacts.items)
+    assert all(item.current is True and aware(item.recorded_at) for item in artifacts.items)
+    assert artifacts.next_cursor is None
+    current = {item.path: item.card.uid for item in artifacts.items}
     assert current["plots/roc.png"] == figure_ref.uid
     assert current["notes/summary.txt"] == changed.uid
     assert current["report.csv"] == file_ref.uid
     assert current["reports/again.csv"] == file_ref.uid
     assert current["outputs"] == tree_ref.uid
-    history = list_artifacts(run_id, path="notes/summary.txt", history=True)["items"]
-    assert {item["card"]["uid"] for item in history} == {text_ref.uid, changed.uid}
+    history = list_artifacts(run_id, path="notes/summary.txt", history=True).items
+    assert {item.card.uid for item in history} == {text_ref.uid, changed.uid}
+    assert [item.card.uid for item in history if item.current] == [changed.uid]
 
     rows = bifrost.sql(
-        f"SELECT actual, probability FROM {predictions['table_name']} "
+        f"SELECT actual, probability FROM {predictions.table_name} "
         "WHERE run_id = $1 ORDER BY probability NULLS FIRST",
         [run_id],
     ).to_arrow()
@@ -293,17 +391,22 @@ def test_a_training_error_ends_the_run_failed_and_keeps_the_error(
             raise ValueError("diverged")
 
     record = read_until(run.run_id, complete)
-    assert record["status"] == "failed"
-    assert [metric["name"] for metric in record["metrics"]] == ["loss"]
+    assert record.status == "failed"
+    assert [metric.name for metric in record.metrics] == ["loss"]
 
     with pytest.raises(KeyboardInterrupt):
         with start_run("py-churn", run_name="cancelled") as cancelled:
             raise KeyboardInterrupt
-    assert read_until(cancelled.run_id, complete)["status"] == "killed"
+    assert read_until(cancelled.run_id, complete).status == "killed"
 
     with start_run("py-churn", run_name="ended-early") as early:
-        early.end("killed")
-    assert read_until(early.run_id, complete)["status"] == "killed"
+        ended = early.end("killed")
+        assert_type(ended, RunSummary)
+        assert type(ended) is RunSummary
+        assert (ended.run_id, ended.status) == (early.run_id, "killed")
+        assert aware(ended.ended_at)
+    assert early.status == "killed"
+    assert read_until(early.run_id, complete).status == "killed"
 
 
 def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
@@ -312,9 +415,7 @@ def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
     """A refused final delivery never claims success; a resumed handle continues accepted history."""
     run = start_run("py-churn", run_name="conflicting")
     run.log_parameter(Parameter("seed", 1))
-    read_until(
-        run.run_id, lambda record: record["parameters"].get("seed") == {"type": "int", "value": 1}
-    )
+    read_until(run.run_id, lambda record: "seed" in record.parameters)
     run.log_parameter(Parameter("seed", 2))
 
     with pytest.raises(ValueError, match="training failed") as raised:
@@ -322,7 +423,8 @@ def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
             raise ValueError("training failed")
     notes = "\n".join(getattr(raised.value, "__notes__", []))
     assert "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" in notes
-    assert get_run(run.run_id)["status"] == "running"
+    running = get_run(run.run_id)
+    assert (running.status, running.ended_at, running.recording) == ("running", None, "pending")
 
     with resume_run(run.run_id, record_hardware=True) as resumed:
         assert resumed.run_id == run.run_id
@@ -331,22 +433,22 @@ def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
         resumed.log_metric(Metric("loss", 0.2, step=1))
 
     record = read_until(run.run_id, complete)
-    assert record["status"] == "finished"
-    assert record["parameters"] == {"seed": {"type": "int", "value": 1}}
-    assert record["hardware"]["enabled"] is True
-    assert "memory.total_memory" in record["hardware"]["measurements"]
+    assert record.status == "finished"
+    assert {name: (value.type, value.value) for name, value in record.parameters.items()} == {
+        "seed": ("int", 1)
+    }
+    assert record.hardware.enabled is True
+    assert "memory.total_memory" in record.hardware.measurements
 
     other = start_run("py-churn", run_name="conflict-at-exit")
     other.log_parameter(Parameter("seed", 1))
-    read_until(
-        other.run_id, lambda record: record["parameters"].get("seed") == {"type": "int", "value": 1}
-    )
+    read_until(other.run_id, lambda record: "seed" in record.parameters)
     other.log_parameter(Parameter("seed", 2))
     with pytest.raises(WyrdError) as cleanup:
         with other:
             pass
     assert cleanup.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
-    assert get_run(other.run_id)["status"] == "running"
+    assert get_run(other.run_id).status == "running"
 
 
 ABANDONED = """
@@ -365,10 +467,10 @@ def test_an_unended_sampling_handle_lets_python_exit(wyrd_server: WyrdTestServer
     )
     run_id = exited.stdout.strip()
 
-    read_until(run_id, lambda record: record["status"] == "running")
+    read_until(run_id, lambda record: record.status == "running")
     with resume_run(run_id) as resumed:
         resumed.log_metric(Metric("loss", 0.5, step=2))
-    assert read_until(run_id, complete)["status"] == "finished"
+    assert read_until(run_id, complete).status == "finished"
 
 
 def test_a_trial_samples_its_hardware(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
@@ -378,9 +480,10 @@ def test_a_trial_samples_its_hardware(wyrd_server: WyrdTestServer, bifrost: Bifr
         run.log_metric(Metric("loss", 0.5, step=1))
 
     record = read_until(run.run_id, complete)
-    assert record["hardware"]["enabled"] is True
+    assert type(record.hardware) is HardwareRecording
+    assert record.hardware.enabled is True
     for name in ("cpu.cpu_percent_utilization", "memory.total_memory", "process.resident_memory"):
-        assert name in record["hardware"]["measurements"], name
+        assert name in record.hardware.measurements, name
     rows = (
         bifrost.sql(
             "SELECT DISTINCT name, unit, scope FROM bifrost.experiments.hardware "
@@ -395,8 +498,8 @@ def test_a_trial_samples_its_hardware(wyrd_server: WyrdTestServer, bifrost: Bifr
 
     with start_run("py-churn", run_name="unsampled") as plain:
         plain.log_metric(Metric("loss", 0.5, step=1))
-    unsampled = read_until(plain.run_id, complete)["hardware"]
-    assert unsampled == {"enabled": False}
+    unsampled = read_until(plain.run_id, complete).hardware
+    assert (unsampled.enabled, unsampled.measurements, unsampled.limitations) == (False, [], [])
 
 
 def test_the_guide_program_records_a_run(wyrd_server: WyrdTestServer, tmp_path: Path) -> None:
@@ -414,15 +517,15 @@ def test_the_guide_program_records_a_run(wyrd_server: WyrdTestServer, tmp_path: 
     assert status == "finished"
 
     record = read_until(run_id, complete)
-    assert record["experiment_ref"]["name"] == "churn-training"
-    assert record["parameters"] == {
-        "learning_rate": {"type": "float", "value": 0.05},
-        "max_depth": {"type": "int", "value": 3},
+    assert record.experiment_ref.name == "churn-training"
+    assert {name: (value.type, value.value) for name, value in record.parameters.items()} == {
+        "learning_rate": ("float", 0.05),
+        "max_depth": ("int", 3),
     }
     history = get_metric_history(run_id, "loss")
-    assert [(point["step"], point["value"]) for point in history["items"]] == [
+    assert [(point.step, point.value) for point in history.items] == [
         (1, 0.52),
         (2, 0.41),
         (3, 0.33),
     ]
-    assert [item["path"] for item in list_artifacts(run_id)["items"]] == ["notes/summary.txt"]
+    assert [item.path for item in list_artifacts(run_id).items] == ["notes/summary.txt"]

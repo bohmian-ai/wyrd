@@ -28,7 +28,8 @@ use serde::de::DeserializeOwned;
 use wyrd_cards::card_ref::CardRefPy;
 use wyrd_client::WyrdClient;
 use wyrd_client::experiments::{
-    ArtifactSource, CardRole, ExperimentSource, Experiments, HardwareLimitation, HardwareRecording,
+    ArtifactSource, CardRole, DownloadOutcome, ExperimentSource, Experiments, HardwareLimitation,
+    HardwareRecording,
     Metric, MetricHistoryQuery, MetricPoint, Page, Parameter, ParameterValue, Recording, ResumeRun,
     RunArtifact, RunArtifactsQuery, RunCardAssociation, RunId, RunQuery, RunRecord, RunStatus,
     RunSummary, RunTableOutput, StartRun, TableData,
@@ -186,6 +187,31 @@ fn native(client: Option<PyRef<'_, PyWyrdClient>>) -> WyrdPyResult<Option<WyrdCl
     Ok(client
         .map(|client| PyWyrdClient::resolve(Some(&client)))
         .transpose()?)
+}
+
+/// What one Artifact download wrote.
+#[pyclass(
+    module = "wyrd._wyrd.experiment",
+    name = "DownloadOutcome",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyDownloadOutcome(DownloadOutcome);
+
+#[pymethods]
+impl PyDownloadOutcome {
+    /// Total bytes written to the destination.
+    #[getter]
+    fn bytes_written(&self) -> u64 {
+        self.0.bytes_written
+    }
+
+    /// Readable form naming every field.
+    fn __repr__(&self) -> String {
+        format!("DownloadOutcome(bytes_written={})", self.0.bytes_written)
+    }
 }
 
 /// Portable table rows: ordered, unique column names and equal-width rows
@@ -1837,6 +1863,38 @@ fn get_metric_history(
     Ok(PyPage::project(py, page, PyMetricPoint)?)
 }
 
+/// Download and verify the Artifact a Run recorded at `path` into the
+/// directory `destination`: the current snapshot, or the exact `artifact`
+/// recorded there.
+///
+/// # Errors
+/// Raises the shared client's selection, read, authorization, transfer and
+/// integrity errors.
+#[pyfunction]
+#[pyo3(signature = (run_id, path, destination, *, artifact = None, client = None))]
+fn download_artifact(
+    py: Python<'_>,
+    run_id: String,
+    path: String,
+    destination: PathBuf,
+    artifact: Option<CardRefPy>,
+    client: Option<PyRef<'_, PyWyrdClient>>,
+) -> WyrdPyResult<PyDownloadOutcome> {
+    let client = native(client)?;
+    let outcome = crate::trace::block_on(py, async move {
+        connect(client)
+            .await?
+            .download_artifact(
+                &RunId::from_string(run_id),
+                &path,
+                &destination,
+                artifact.as_ref().map(|artifact| &artifact.0),
+            )
+            .await
+    })?;
+    Ok(PyDownloadOutcome(outcome))
+}
+
 /// Read one page of a Run's named Artifact outputs.
 ///
 /// # Errors
@@ -1881,6 +1939,7 @@ pub fn register_experiment(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyMetric>()?;
     module.add_class::<PyParameter>()?;
     module.add_class::<PyTableData>()?;
+    module.add_class::<PyDownloadOutcome>()?;
     module.add_class::<PyExperimentRun>()?;
     module.add_class::<PyParameterValue>()?;
     module.add_class::<PyMetricPoint>()?;
@@ -1899,5 +1958,6 @@ pub fn register_experiment(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(search_runs, module)?)?;
     module.add_function(wrap_pyfunction!(get_metric_history, module)?)?;
     module.add_function(wrap_pyfunction!(list_artifacts, module)?)?;
+    module.add_function(wrap_pyfunction!(download_artifact, module)?)?;
     Ok(())
 }

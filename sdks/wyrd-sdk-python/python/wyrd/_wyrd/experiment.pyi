@@ -328,6 +328,15 @@ class RunTableOutput:
         ...
 
 @final
+class DownloadOutcome:
+    """What one Artifact download wrote."""
+
+    @property
+    def bytes_written(self) -> int:
+        """Total bytes written to the destination."""
+        ...
+
+@final
 class RunArtifact:
     """One named Artifact output of a Run."""
 
@@ -931,7 +940,46 @@ def list_artifacts(
     """
     ...
 
+def download_artifact(
+    run_id: str,
+    path: str,
+    destination: str | PathLike[str],
+    *,
+    artifact: CardRef | None = None,
+    client: WyrdClient | None = None,
+) -> DownloadOutcome:
+    """Download and verify the Artifact a Run recorded at ``path``.
+
+    A file keeps its basename and a directory its relative paths beneath
+    ``destination``, which is replaced only after every file verifies.
+    Nothing is recorded on the Run.
+
+    Example:
+        ```python
+        download_artifact(run_id, "plots/roc.png", "work/roc")
+        ```
+
+    Args:
+        run_id: The Run that recorded the output.
+        path: The output's exact logical path.
+        destination: The directory the Artifact's files are written to.
+        artifact: An exact Artifact recorded at ``path``, such as an
+            earlier snapshot; omitted, the path's current one.
+        client: The client to read as; omitted, the configured one.
+
+    Returns:
+        The bytes written.
+
+    Raises:
+        WyrdError: ``WYRD_EXPERIMENT_404_RUN_NOT_FOUND`` for an unknown or
+            unreadable Run, ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for a path
+            without an output or an ``artifact`` not recorded there, and the
+            download's authorization, transfer and integrity errors.
+    """
+    ...
+
 __all__ = [
+    "DownloadOutcome",
     "ExperimentRun",
     "ExperimentSource",
     "HardwareLimitation",
@@ -947,6 +995,7 @@ __all__ = [
     "RunSummary",
     "RunTableOutput",
     "TableData",
+    "download_artifact",
     "get_metric_history",
     "get_run",
     "list_artifacts",

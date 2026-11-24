@@ -26,8 +26,10 @@ from sklearn.linear_model import LinearRegression
 from wyrd import WyrdError
 from wyrd.bifrost import Bifrost
 from wyrd.cards import CardKind, CardRef
+from wyrd.client import WyrdClient
 from wyrd.data import DataCard, FieldSpec, PandasInterface
 from wyrd.experiment import (
+    DownloadOutcome,
     ExperimentRun,
     ExperimentSource,
     HardwareRecording,
@@ -42,6 +44,7 @@ from wyrd.experiment import (
     RunSummary,
     RunTableOutput,
     TableData,
+    download_artifact,
     get_metric_history,
     get_run,
     list_artifacts,
@@ -420,7 +423,7 @@ def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost
             "a NaN cell": lambda: TableData(["a"], [[float("nan")]]),
             "an infinite cell": lambda: TableData(["a"], [[float("inf")]]),
             "an integer beyond int64": lambda: TableData(["a"], [[2**64]]),
-            "a nested cell": lambda: TableData(["a"], [[{"nested": 1}]]),
+            "a nested cell": lambda: TableData(["a"], [[{"nested": 1}]]),  # ty: ignore[invalid-argument-type]
             "an untyped all-null column": lambda: run.log_table(
                 TableData(["a"], [[None]]), name="scores"
             ),
@@ -481,6 +484,77 @@ def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost
     ).to_arrow()
     assert [field.type for field in held_rows.schema] == [pa.string(), pa.float64()]
     assert held_rows.to_pylist() == [{"note": None, "weight": None}]
+
+
+def test_a_recorded_artifact_downloads_current_and_earlier_bytes(
+    wyrd_server: WyrdTestServer, other_tenant: str, tmp_path: Path
+) -> None:
+    """A Run's current or earlier output downloads as verified bytes; bad selections are refused."""
+    outputs = tmp_path / "outputs"
+    (outputs / "by-step").mkdir(parents=True)
+    (outputs / "a.txt").write_text("a")
+    (outputs / "by-step" / "b.txt").write_text("bb")
+    with start_run("py-downloads", run_name="snapshots") as run:
+        first = run.log_text("first", path="notes/summary.txt")
+        second = run.log_text("second take", path="notes/summary.txt")
+        tree = run.log_artifact(outputs, path="outputs")
+    before = read_until(run.run_id, complete)
+
+    current = download_artifact(run.run_id, "notes/summary.txt", tmp_path / "current")
+    assert_type(current, DownloadOutcome)
+    assert type(current) is DownloadOutcome
+    assert current.bytes_written == 11
+    assert (tmp_path / "current" / "summary.txt").read_text() == "second take"
+    earlier = download_artifact(
+        run.run_id, "notes/summary.txt", str(tmp_path / "earlier"), artifact=first
+    )
+    assert earlier.bytes_written == 5
+    assert (tmp_path / "earlier" / "summary.txt").read_text() == "first"
+    download_artifact(run.run_id, "notes/summary.txt", tmp_path / "earlier", artifact=second)
+    assert (tmp_path / "earlier" / "summary.txt").read_text() == "second take"
+    assert download_artifact(run.run_id, "outputs", tmp_path / "tree").bytes_written == 3
+    assert (tmp_path / "tree" / "by-step" / "b.txt").read_text() == "bb"
+
+    refused = tmp_path / "refused"
+    foreign = WyrdClient(
+        credential=wyrd_server.bootstrap_service_in_tenant(
+            other_tenant, ["admin"], name="py-download-other"
+        )
+    )
+    denied = WyrdClient(credential=wyrd_server.scoped_api_key("py_download_denied", []))
+    refusals = {
+        "a path without an output": (
+            lambda: download_artifact(run.run_id, "notes/x.txt", refused),
+            INVALID,
+        ),
+        "a prefix of a recorded path": (
+            lambda: download_artifact(run.run_id, "notes", refused),
+            INVALID,
+        ),
+        "an Artifact recorded at another path": (
+            lambda: download_artifact(run.run_id, "notes/summary.txt", refused, artifact=tree),
+            INVALID,
+        ),
+        "an unknown Run": (
+            lambda: download_artifact(
+                "01900000-0000-7000-8000-000000000000", "notes/summary.txt", refused
+            ),
+            "WYRD_EXPERIMENT_404_RUN_NOT_FOUND",
+        ),
+        "another tenant": (
+            lambda: download_artifact(run.run_id, "notes/summary.txt", refused, client=foreign),
+            "WYRD_EXPERIMENT_404_RUN_NOT_FOUND",
+        ),
+    }
+    for case, (refusal, code) in refusals.items():
+        with pytest.raises(WyrdError) as error:
+            refusal()
+        assert error.value.code == code, case
+    with pytest.raises(WyrdError) as forbidden:
+        download_artifact(run.run_id, "notes/summary.txt", refused, client=denied)
+    assert "_403_" in forbidden.value.code
+    assert not refused.exists()
+    assert get_run(run.run_id).cards == before.cards
 
 
 def test_a_training_error_ends_the_run_failed_and_keeps_the_error(

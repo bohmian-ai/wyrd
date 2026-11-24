@@ -2,6 +2,7 @@
 
 from .._wyrd.experiment import CardRole as CardRole
 from .._wyrd.experiment import (
+    DownloadOutcome,
     ExperimentRun,
     ExperimentSource,
     HardwareLimitation,
@@ -16,6 +17,8 @@ from .._wyrd.experiment import (
     RunRecord,
     RunSummary,
     RunTableOutput,
+    TableData,
+    download_artifact,
     get_metric_history,
     get_run,
     list_artifacts,
@@ -32,6 +35,7 @@ from .._wyrd.experiment import RunQuery as RunQuery
 from .._wyrd.experiment import RunStatus as RunStatus
 
 __all__ = [
+    "DownloadOutcome",
     "ExperimentRun",
     "ExperimentSource",
     "HardwareLimitation",
@@ -46,6 +50,8 @@ __all__ = [
     "RunRecord",
     "RunSummary",
     "RunTableOutput",
+    "TableData",
+    "download_artifact",
     "get_metric_history",
     "get_run",
     "list_artifacts",

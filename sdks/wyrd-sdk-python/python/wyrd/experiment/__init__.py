@@ -2,10 +2,11 @@
 
 Start a Run with ``start_run``, record through its handle, and read it back
 with ``get_run``, ``search_runs``, ``get_metric_history`` and
-``list_artifacts``.
+``list_artifacts``, and fetch a recorded output with ``download_artifact``.
 """
 
 from .._wyrd.experiment import (
+    DownloadOutcome,
     ExperimentRun,
     ExperimentSource,
     HardwareLimitation,
@@ -21,6 +22,7 @@ from .._wyrd.experiment import (
     RunSummary,
     RunTableOutput,
     TableData,
+    download_artifact,
     get_metric_history,
     get_run,
     list_artifacts,
@@ -30,6 +32,7 @@ from .._wyrd.experiment import (
 )
 
 __all__ = [
+    "DownloadOutcome",
     "ExperimentRun",
     "ExperimentSource",
     "HardwareLimitation",
@@ -45,6 +48,7 @@ __all__ = [
     "RunSummary",
     "RunTableOutput",
     "TableData",
+    "download_artifact",
     "get_metric_history",
     "get_run",
     "list_artifacts",

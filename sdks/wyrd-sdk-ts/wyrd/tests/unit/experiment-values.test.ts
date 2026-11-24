@@ -9,8 +9,11 @@ const MAX = "9223372036854775807";
 const MIN = "-9223372036854775808";
 const UNSAFE = "9007199254740993";
 
-/** A summary as the shared client serializes it, with integers at the signed 64-bit bounds. */
-const SUMMARY = `{
+/** One metric sample as the shared client serializes it, at the largest step. */
+const POINT = `{"name": "loss", "value": 3, "step": ${MAX}, "timestamp": "2026-11-23T00:00:00Z", "recorded_at": "2026-11-23T00:00:00Z"}`;
+
+/** Summary fields as the shared client serializes them, with integers at the signed 64-bit bounds. */
+const SUMMARY_FIELDS = `
   "run_id": "01a20b4a-0000-7000-8000-000000000001",
   "experiment_ref": {"kind": "Experiment", "name": "bounds", "version": "1.0.0"},
   "status": "finished",
@@ -25,11 +28,11 @@ const SUMMARY = `{
     "shuffle": {"type": "bool", "value": true},
     "options": {"type": "json", "value": {"count": ${UNSAFE}, "step": ${MAX}, "type": "int", "value": ${MAX}}}
   },
-  "metrics": [{"name": "loss", "value": 3, "step": ${MAX}, "timestamp": "2026-11-23T00:00:00Z", "recorded_at": "2026-11-23T00:00:00Z"}],
-  "recording": "complete"
-}`;
+  "metrics": [${POINT}],
+  "recording": "complete"`;
+const SUMMARY = `{${SUMMARY_FIELDS}}`;
 const OUTPUT = `{"name": "predictions", "table_uid": "t", "table_name": "bifrost.experiments.p", "expected_rows": ${UNSAFE}}`;
-const RECORD = `${SUMMARY.slice(0, -2)}, "cards": [], "hardware": {"enabled": false}, "table_outputs": [${OUTPUT}]}`;
+const RECORD = `{${SUMMARY_FIELDS}, "cards": [], "hardware": {"enabled": false}, "table_outputs": [${OUTPUT}]}`;
 
 /** A client whose native experiment handles answer the fixtures above. */
 function client(): WyrdClient {
@@ -56,7 +59,7 @@ function client(): WyrdClient {
     },
     async getMetricHistory() {
       return {
-        valueJson: `{"items": [${SUMMARY.match(/"metrics": \[(.*)\]/)?.[1]}], "next_cursor": "c", "recording": "pending"}`,
+        valueJson: `{"items": [${POINT}], "next_cursor": "c", "recording": "pending"}`,
       };
     },
   };

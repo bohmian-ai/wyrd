@@ -330,6 +330,45 @@ impl NativeExperiments {
         })
     }
 
+    /// Download and verify the Artifact a Run recorded at `path` into the
+    /// directory `destination`: the current snapshot, or the exact Artifact
+    /// `artifact_json` names.
+    ///
+    /// # Errors
+    /// Returns a napi error only when the outcome cannot be serialized; the
+    /// promise resolves the shared client's selection, read and download
+    /// errors.
+    #[napi]
+    pub fn download_artifact<'env>(
+        &self,
+        env: &'env Env,
+        run_id: String,
+        path: String,
+        destination: String,
+        artifact_json: Option<String>,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let experiments = self.experiments.clone();
+        crate::trace::spawn(env, async move {
+            let outcome = match artifact_json
+                .map(|artifact| decode::<CardRef>("artifact", &artifact))
+                .transpose()
+            {
+                Ok(artifact) => {
+                    experiments
+                        .download_artifact(
+                            &RunId::from_string(run_id),
+                            &path,
+                            destination,
+                            artifact.as_ref(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(outcome)
+        })
+    }
+
     /// Read one page of a Run's Artifact outputs with a JSON
     /// `RunArtifactsQuery`.
     ///

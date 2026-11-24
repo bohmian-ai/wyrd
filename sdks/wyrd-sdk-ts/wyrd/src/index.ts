@@ -4581,7 +4581,39 @@ export class Experiments {
   async listArtifacts(runId: RunId, query: RunArtifactsQuery = {}): Promise<Page<RunArtifact>> {
     return trackingValue(await this.#native.listArtifacts(runId, JSON.stringify(query)));
   }
+
+  /**
+   * Download and verify the Artifact a Run recorded at `path` into the
+   * directory `destination`. A file keeps its basename and a directory its
+   * relative paths; an existing `destination` is replaced only after every
+   * file verifies. Nothing is recorded on the Run.
+   *
+   * @param runId - The Run that recorded the output.
+   * @param path - The output's exact logical path.
+   * @param destination - The directory the Artifact's files are written to.
+   * @param options - `artifact`, an exact Artifact recorded at `path`, such as an earlier snapshot; omitted, the
+   * path's current one.
+   * @returns The bytes written.
+   * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or unreadable Run,
+   * `WYRD_EXPERIMENT_422_INVALID_INPUT` for a path without an output or an `artifact` not recorded there, and the
+   * download's authorization, transfer and integrity errors.
+   */
+  async downloadArtifact(
+    runId: RunId,
+    path: string,
+    destination: string,
+    options: { readonly artifact?: CardRef } = {},
+  ): Promise<DownloadOutcome> {
+    const artifact = options.artifact === undefined ? null : JSON.stringify(options.artifact);
+    return trackingValue(await this.#native.downloadArtifact(runId, path, destination, artifact));
+  }
 }
+
+/** What one Artifact download wrote. */
+export type DownloadOutcome = {
+  /** Total bytes written to the destination. */
+  readonly bytes_written: number;
+};
 
 /** Whether `end` has been called on `run`, which closes its handle whatever the outcome. */
 let runEnded: (run: ExperimentRun) => boolean;

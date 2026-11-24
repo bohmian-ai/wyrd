@@ -1047,6 +1047,17 @@ export declare class NativeExperiments {
    */
   getMetricHistory(runId: string, name: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
+   * Download and verify the Artifact a Run recorded at `path` into the
+   * directory `destination`: the current snapshot, or the exact Artifact
+   * `artifact_json` names.
+   *
+   * # Errors
+   * Returns a napi error only when the outcome cannot be serialized; the
+   * promise resolves the shared client's selection, read and download
+   * errors.
+   */
+  downloadArtifact(runId: string, path: string, destination: string, artifactJson?: string | undefined | null): Promise<NativeLifecycleResult>
+  /**
    * Read one page of a Run's Artifact outputs with a JSON
    * `RunArtifactsQuery`.
    *

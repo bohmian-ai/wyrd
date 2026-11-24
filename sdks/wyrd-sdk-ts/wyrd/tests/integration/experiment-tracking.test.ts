@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -339,6 +339,69 @@ test("portable rows record a typed table", async () => {
     z.object({ note: z.string().nullable(), weight: z.number().nullable() }),
   );
   expect(heldRows).toEqual([{ note: null, weight: null }]);
+});
+
+test("a recorded Artifact downloads current and earlier bytes", async ({ server }) => {
+  const experiments = WyrdClient.connect().experiments;
+  const directory = mkdtempSync(join(tmpdir(), "wyrd-download-"));
+  const outputs = join(directory, "outputs");
+  mkdirSync(join(outputs, "by-step"), { recursive: true });
+  writeFileSync(join(outputs, "a.txt"), "a");
+  writeFileSync(join(outputs, "by-step", "b.txt"), "bb");
+  const logged = await experiments.withRun({ experiment: "ts-downloads", runName: "snapshots" }, async (run) => ({
+    runId: run.runId,
+    first: await run.logText("first", { path: "notes/summary.txt" }),
+    second: await run.logText("second take", { path: "notes/summary.txt" }),
+    tree: await run.logArtifact(outputs, { path: "outputs" }),
+  }));
+  const before = await readUntil(logged.runId, complete);
+
+  const current = join(directory, "current");
+  expect(await experiments.downloadArtifact(logged.runId, "notes/summary.txt", current)).toEqual({ bytes_written: 11 });
+  expect(readFileSync(join(current, "summary.txt"), "utf8")).toBe("second take");
+  const earlier = join(directory, "earlier");
+  expect(
+    await experiments.downloadArtifact(logged.runId, "notes/summary.txt", earlier, { artifact: logged.first }),
+  ).toEqual({ bytes_written: 5 });
+  expect(readFileSync(join(earlier, "summary.txt"), "utf8")).toBe("first");
+  await experiments.downloadArtifact(logged.runId, "notes/summary.txt", earlier, { artifact: logged.second });
+  expect(readFileSync(join(earlier, "summary.txt"), "utf8")).toBe("second take");
+  const tree = join(directory, "tree");
+  expect(await experiments.downloadArtifact(logged.runId, "outputs", tree)).toEqual({ bytes_written: 3 });
+  expect(readFileSync(join(tree, "by-step", "b.txt"), "utf8")).toBe("bb");
+
+  const refused = join(directory, "refused");
+  const foreign = WyrdClient.connect({
+    credential: server.bootstrapServiceInTenant(server.seedTenant("ts-download-other"), ["admin"], "ts-download-other"),
+  }).experiments;
+  const denied = WyrdClient.connect({ credential: server.scopedApiKey("ts_download_denied", []) }).experiments;
+  const refusals = {
+    "a path without an output": [() => experiments.downloadArtifact(logged.runId, "notes/x.txt", refused), INVALID],
+    "a prefix of a recorded path": [() => experiments.downloadArtifact(logged.runId, "notes", refused), INVALID],
+    "an Artifact recorded at another path": [
+      () => experiments.downloadArtifact(logged.runId, "notes/summary.txt", refused, { artifact: logged.tree }),
+      INVALID,
+    ],
+    "an unknown Run": [
+      () => experiments.downloadArtifact("01900000-0000-7000-8000-000000000000", "notes/summary.txt", refused),
+      "WYRD_EXPERIMENT_404_RUN_NOT_FOUND",
+    ],
+    "another tenant": [
+      () => foreign.downloadArtifact(logged.runId, "notes/summary.txt", refused),
+      "WYRD_EXPERIMENT_404_RUN_NOT_FOUND",
+    ],
+  } as const;
+  for (const [name, [download, code]] of Object.entries(refusals)) {
+    const error = await download().catch((caught: unknown) => caught);
+    expect(error, name).toBeInstanceOf(WyrdError);
+    expect((error as WyrdError).code, name).toBe(code);
+  }
+  const forbidden = await denied
+    .downloadArtifact(logged.runId, "notes/summary.txt", refused)
+    .catch((caught: unknown) => caught);
+  expect((forbidden as WyrdError).code).toMatch(/_403_/);
+  expect(existsSync(refused)).toBe(false);
+  expect((await experiments.getRun(logged.runId)).cards).toEqual(before.cards);
 });
 
 test("a callback error ends the Run failed and keeps the error", async () => {

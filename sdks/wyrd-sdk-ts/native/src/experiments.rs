@@ -643,8 +643,8 @@ impl NativeExperimentRun {
             let layout = layout_json
                 .map(|layout| decode::<PhysicalLayoutWire>("table.layout", &layout))
                 .transpose()?;
-            on_open(&run, &run_id, async |run| {
-                run.log_table_ipc(&name, &ipc, None, layout).await
+            on_open(&run, &run_id, async move |run| {
+                run.log_table_ipc(&name, ipc, None, layout).await
             })
             .await
         })

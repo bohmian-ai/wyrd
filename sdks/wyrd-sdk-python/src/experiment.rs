@@ -1654,7 +1654,7 @@ impl PyExperimentRun {
             let run = run.as_ref().ok_or_else(|| closed(&self.run_id))?;
             match rows {
                 Rows::Portable(batch) => run.log_table(name, &batch, layout).await,
-                Rows::Stream(ipc) => run.log_table_ipc(name, &ipc, schema, layout).await,
+                Rows::Stream(ipc) => run.log_table_ipc(name, ipc, schema, layout).await,
             }
         }))?;
         Ok(PyRunTableOutput(output))

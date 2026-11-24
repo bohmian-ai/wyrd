@@ -930,6 +930,8 @@ impl ExperimentRun {
     /// Append the batches of one Arrow IPC stream to the table output `name`,
     /// decoding them one at a time: [`Self::log_table_batches`] of the
     /// stream's schema and batches, each first cast to `schema` when given.
+    /// The call owns `ipc`, so each batch is decoded and cast on the
+    /// blocking pool rather than an async worker.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `ipc` is not an Arrow
@@ -939,7 +941,7 @@ impl ExperimentRun {
     pub async fn log_table_ipc(
         &self,
         name: &str,
-        ipc: &[u8],
+        ipc: Vec<u8>,
         schema: Option<SchemaRef>,
         layout: Option<PhysicalLayoutWire>,
     ) -> Result<RunTableOutput, WyrdError> {
@@ -971,7 +973,9 @@ impl ExperimentRun {
     /// Run and version of the Experiment reuses it. `layout` is the table's
     /// physical layout on first registration; Bloom filters on the Experiment
     /// and Run identity columns are always added to it. Every row is stamped
-    /// with that identity and the Run sequence. Rows are sent in frames the
+    /// with that identity and the Run sequence. Each batch is pulled from
+    /// `batches` and stamped on the runtime's blocking pool, so producing,
+    /// decoding or casting a batch never occupies an async worker. Rows are sent in frames the
     /// Bifrost writer bounds, and each frame's rows are recorded as accepted
     /// once Bifrost has made them durable, before the next is sent. With no
     /// rows at all the output is bound without rows. Each call is a new
@@ -1002,6 +1006,7 @@ impl ExperimentRun {
     ) -> Result<RunTableOutput, WyrdError>
     where
         I: IntoIterator<Item = Result<RecordBatch, WyrdError>>,
+        I::IntoIter: Send + 'static,
     {
         TableOutputRows::validate_name(name)?;
         for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
@@ -1064,11 +1069,34 @@ impl ExperimentRun {
             sending: false,
             returned: false,
         };
-        for batch in batches {
-            let batch = batch.and_then(|batch| self.stamped(&batch, outputs.sequence));
+        let identity = self.identity()?;
+        let mut source = batches.into_iter();
+        loop {
+            let sequence = outputs.sequence;
+            let stamp = Arc::clone(&identity);
+            let pulled = tokio::task::spawn_blocking(move || {
+                let batch = source
+                    .next()
+                    .map(|batch| batch.and_then(|batch| stamped(&stamp, &batch, sequence)));
+                (source, batch)
+            })
+            .await;
+            let batch = match pulled {
+                Ok((rest, batch)) => {
+                    source = rest;
+                    batch
+                }
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => {
+                    return Err(call.stop(WyrdError::internal(format!(
+                        "a table batch could not be prepared: {error}"
+                    ))));
+                }
+            };
             let batch = match batch {
-                Ok(batch) => batch,
-                Err(error) => return Err(call.stop(error)),
+                None => break,
+                Some(Ok(batch)) => batch,
+                Some(Err(error)) => return Err(call.stop(error)),
             };
             let rows = batch.num_rows();
             let mut offset = 0;
@@ -1203,23 +1231,18 @@ impl ExperimentRun {
         Ok(response.sequence)
     }
 
-    /// `data` with the Run identity of every row appended, stamped with the
-    /// Run `sequence`.
+    /// The Run identity columns and values every output row is stamped with.
     ///
     /// # Errors
     /// Returns an internal error when the Experiment reference has no UID.
-    fn stamped(&self, data: &RecordBatch, sequence: i64) -> Result<RecordBatch, WyrdError> {
-        let rows = data.num_rows();
+    fn identity(&self) -> Result<Arc<[(&'static str, String)]>, WyrdError> {
         let uid = self
             .experiment_ref
             .uid
             .as_ref()
             .ok_or_else(|| WyrdError::internal("a started Run names its Experiment UID"))?
             .to_string();
-        let schema = data.schema();
-        let mut fields = schema.fields().to_vec();
-        let mut columns = data.columns().to_vec();
-        for (column, value) in [
+        Ok(Arc::new([
             ("experiment_card_uid", uid),
             ("experiment_name", self.experiment_ref.name.to_string()),
             (
@@ -1227,16 +1250,7 @@ impl ExperimentRun {
                 self.experiment_ref.version.to_string(),
             ),
             ("run_id", self.run_id.to_string()),
-        ] {
-            fields.push(Arc::new(Field::new(column, DataType::Utf8, false)));
-            columns.push(Arc::new(StringArray::from_iter_values(
-                std::iter::repeat_n(value.as_str(), rows),
-            )));
-        }
-        fields.push(Arc::new(Field::new("run_sequence", DataType::Int64, false)));
-        columns.push(Arc::new(Int64Array::from(vec![sequence; rows])));
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .map_err(|error| WyrdError::internal(format!("stamped output rows: {error}")))
+        ]))
     }
 
     /// Deliver every queued record, then end the Run with `status`.
@@ -1368,6 +1382,32 @@ fn retryable(error: &WyrdError) -> bool {
 /// accepted: a client error other than throttling.
 fn refused(error: &WyrdError) -> bool {
     (400..500).contains(&error.status()) && error.status() != 429
+}
+
+/// `data` with the Run `identity` of every row appended, stamped with the
+/// Run `sequence`.
+///
+/// # Errors
+/// Returns an internal error when the stamped columns do not form a batch.
+fn stamped(
+    identity: &[(&'static str, String)],
+    data: &RecordBatch,
+    sequence: i64,
+) -> Result<RecordBatch, WyrdError> {
+    let rows = data.num_rows();
+    let schema = data.schema();
+    let mut fields = schema.fields().to_vec();
+    let mut columns = data.columns().to_vec();
+    for (column, value) in identity {
+        fields.push(Arc::new(Field::new(*column, DataType::Utf8, false)));
+        columns.push(Arc::new(StringArray::from_iter_values(
+            std::iter::repeat_n(value.as_str(), rows),
+        )));
+    }
+    fields.push(Arc::new(Field::new("run_sequence", DataType::Int64, false)));
+    columns.push(Arc::new(Int64Array::from(vec![sequence; rows])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map_err(|error| WyrdError::internal(format!("stamped output rows: {error}")))
 }
 
 /// The partial-acceptance state of one logical table-output call, across

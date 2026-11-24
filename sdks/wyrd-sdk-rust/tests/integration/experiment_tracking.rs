@@ -4061,6 +4061,53 @@ async fn a_trial_publishes_outputs_and_links_cards() {
             assert_eq!(record.summary.status, RunStatus::Running);
         }
     }
+
+    // Dropping a call while it waits for its next batch, after an earlier
+    // batch was accepted, keeps that batch exactly once, and the Run can no
+    // longer finish.
+    let dropped = trial(&experiments, "churn_prediction", "dropped").await;
+    let dropped_id = dropped.run_id().clone();
+    let output = dropped
+        .log_table("notes", &predictions(&[]), None)
+        .await
+        .expect("an empty table binds the output");
+    let (pulled, waiting) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut pulled = Some(pulled);
+    let mut first = Some(predictions(&[("accepted", 0.1)]));
+    let batches = std::iter::from_fn(move || {
+        if let Some(batch) = first.take() {
+            return Some(Ok(batch));
+        }
+        if let Some(pulled) = pulled.take() {
+            let _ = pulled.send(());
+            let _ = held.recv();
+        }
+        None
+    });
+    tokio::select! {
+        result = dropped.log_table_batches("notes", Arc::clone(&schema), batches, None) => {
+            panic!("the call waits for its second batch: {result:?}");
+        }
+        second = waiting => second.expect("the second batch is requested"),
+    }
+    drop(release);
+    let landed: Vec<String> = output_rows(&bifrost, &output.table_name, &dropped_id)
+        .await
+        .into_iter()
+        .map(|row| row.label)
+        .collect();
+    assert_eq!(landed, ["accepted"]);
+    let failed = dropped
+        .end(RunStatus::Finished)
+        .await
+        .expect_err("a dropped partial call cannot finish");
+    assert_eq!(failed.code(), "WYRD_SPEC_500_INTERNAL");
+    let record = experiments
+        .get_run(&dropped_id)
+        .await
+        .expect("the Run reads");
+    assert_eq!(record.summary.status, RunStatus::Running);
 }
 
 /// A published output whose Run association is refused keeps its exact

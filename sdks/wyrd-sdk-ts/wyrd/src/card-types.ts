@@ -2750,19 +2750,19 @@ export interface ExperimentSource {
   /**
    * Producing commit; requires `repository`.
    */
-  readonly commit?: string | null;
+  readonly commit?: string;
   /**
    * Whether the producing checkout had uncommitted changes.
    */
-  readonly dirty?: boolean | null;
+  readonly dirty?: boolean;
   /**
    * Exact producing Repository Card.
    */
-  readonly repository?: CardRef | null;
+  readonly repository?: CardRef;
   /**
    * Notebook, job, or source location. Recorded only; never fetched.
    */
-  readonly uri?: string | null;
+  readonly uri?: string;
 }
 
 /**
@@ -3688,7 +3688,7 @@ export interface HardwareLimitation {
   /**
    * Producer that could not measure, when known.
    */
-  readonly producer_id?: string | null;
+  readonly producer_id?: string;
   /**
    * Why it is unavailable.
    */
@@ -7661,7 +7661,7 @@ export interface RunCardAssociation {
   /**
    * User-chosen purpose of the association.
    */
-  readonly context?: string | null;
+  readonly context?: string;
   /**
    * Whether the Run consumed or produced the Card.
    */
@@ -7775,11 +7775,11 @@ export interface RunRecord {
   /**
    * Current description.
    */
-  readonly description?: string | null;
+  readonly description?: string;
   /**
    * When the server ended the Run.
    */
-  readonly ended_at?: string | null;
+  readonly ended_at?: string;
   /**
    * Exact Experiment the Run belongs to.
    */
@@ -7803,7 +7803,7 @@ export interface RunRecord {
   /**
    * Parent Run, for a child trial.
    */
-  readonly parent_run_id?: RunId | null;
+  readonly parent_run_id?: RunId;
   /**
    * Whether every accepted record of the Run is visible.
    */
@@ -7815,11 +7815,11 @@ export interface RunRecord {
   /**
    * Display and search name.
    */
-  readonly run_name?: string | null;
+  readonly run_name?: string;
   /**
    * Producing source provenance; absent when none was recorded.
    */
-  readonly source?: ExperimentSource | null;
+  readonly source?: ExperimentSource;
   /**
    * When the server started the Run.
    */
@@ -7893,11 +7893,11 @@ export interface RunSummary {
   /**
    * Current description.
    */
-  readonly description?: string | null;
+  readonly description?: string;
   /**
    * When the server ended the Run.
    */
-  readonly ended_at?: string | null;
+  readonly ended_at?: string;
   /**
    * Exact Experiment the Run belongs to.
    */
@@ -7917,7 +7917,7 @@ export interface RunSummary {
   /**
    * Parent Run, for a child trial.
    */
-  readonly parent_run_id?: RunId | null;
+  readonly parent_run_id?: RunId;
   /**
    * Whether every accepted record of the Run is visible.
    */
@@ -7929,11 +7929,11 @@ export interface RunSummary {
   /**
    * Display and search name.
    */
-  readonly run_name?: string | null;
+  readonly run_name?: string;
   /**
    * Producing source provenance; absent when none was recorded.
    */
-  readonly source?: ExperimentSource | null;
+  readonly source?: ExperimentSource;
   /**
    * When the server started the Run.
    */
@@ -7952,7 +7952,7 @@ export interface RunTableOutput {
   /**
    * Rows the Run's accepted writes appended; known once the Run ended.
    */
-  readonly expected_rows?: number | null;
+  readonly expected_rows?: number;
   /**
    * Logical output name.
    */

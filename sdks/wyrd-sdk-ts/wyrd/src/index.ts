@@ -29,7 +29,7 @@ import type {
   RunRecord as RunRecordWire,
   RunStatus,
   RunSummary as RunSummaryWire,
-  RunTableOutput,
+  RunTableOutput as RunTableOutputWire,
 } from "./card-types.js";
 export type {
   CardRole,
@@ -44,7 +44,6 @@ export type {
   RunId,
   RunQuery,
   RunStatus,
-  RunTableOutput,
 } from "./card-types.js";
 import type {
   AlterTableRequest as AlterTableRequestWire,
@@ -4276,6 +4275,11 @@ export type ParameterValue =
 /** One metric sample as read back; a step outside the safe range is a `bigint`. */
 export type MetricPoint = Omit<MetricPointWire, "step"> & { readonly step: number | bigint };
 
+/** A Run's native table output as read back; a row count outside the safe range is a `bigint`. */
+export type RunTableOutput = Omit<RunTableOutputWire, "expected_rows"> & {
+  readonly expected_rows?: number | bigint;
+};
+
 /** A Run's summary as read back. */
 export type RunSummary = Omit<RunSummaryWire, "parameters" | "metrics"> & {
   readonly parameters: Readonly<Record<string, ParameterValue>>;
@@ -4283,10 +4287,28 @@ export type RunSummary = Omit<RunSummaryWire, "parameters" | "metrics"> & {
 };
 
 /** A Run read in full. */
-export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics"> & {
+export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics" | "table_outputs"> & {
   readonly parameters: Readonly<Record<string, ParameterValue>>;
   readonly metrics: readonly MetricPoint[];
+  readonly table_outputs: readonly RunTableOutput[];
 };
+
+/**
+ * `summary` with each JSON parameter holding JSON numbers: the tracking
+ * reviver reads every unsafe integer as a `bigint`, which only the signed
+ * 64-bit fields carry.
+ */
+function runRead<T extends { readonly parameters: Readonly<Record<string, ParameterValue>> }>(summary: T): T {
+  const parameters = Object.fromEntries(
+    Object.entries(summary.parameters).map(([name, parameter]) => [
+      name,
+      parameter.type === "json"
+        ? { type: "json", value: JSON.parse(losslessJson(parameter.value)) as JsonValue }
+        : parameter,
+    ]),
+  );
+  return { ...summary, parameters };
+}
 
 /** One page of a tracking read. */
 export type Page<T> = {
@@ -4486,7 +4508,7 @@ export class Experiments {
    * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown Run.
    */
   async getRun(runId: RunId): Promise<RunRecord> {
-    return trackingValue(await this.#native.getRun(runId));
+    return runRead(trackingValue<RunRecord>(await this.#native.getRun(runId)));
   }
 
   /**
@@ -4497,7 +4519,8 @@ export class Experiments {
    * @throws {@link WyrdError} for an invalid query.
    */
   async searchRuns(query: RunQuery = {}): Promise<Page<RunSummary>> {
-    return trackingValue(await this.#native.searchRuns(losslessJson(query)));
+    const page = trackingValue<Page<RunSummary>>(await this.#native.searchRuns(losslessJson(query)));
+    return { ...page, items: page.items.map(runRead) };
   }
 
   /**
@@ -4730,7 +4753,7 @@ export class ExperimentRun {
     const table = data instanceof Table ? data : new Table(data);
     const ipc = Buffer.from(tableToIPC(table, "stream"));
     const layout = options.layout === undefined ? null : JSON.stringify(options.layout);
-    return lifecycleValue(await this.#native.logTable(options.name, ipc, layout));
+    return trackingValue(await this.#native.logTable(options.name, ipc, layout));
   }
 
   /**
@@ -4780,7 +4803,7 @@ export class ExperimentRun {
    */
   async end(status: Exclude<RunStatus, "running"> = "finished"): Promise<RunSummary> {
     this.#ended = true;
-    const summary = trackingValue<RunSummary>(await this.#native.end(status));
+    const summary = runRead(trackingValue<RunSummary>(await this.#native.end(status)));
     this.#status = summary.status;
     return summary;
   }

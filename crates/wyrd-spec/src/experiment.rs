@@ -172,15 +172,19 @@ pub enum ExperimentSelector {
 pub struct ExperimentSource {
     /// Exact producing Repository Card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<CardRef>")]
     pub repository: Option<CardRef>,
     /// Producing commit; requires `repository`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub commit: Option<String>,
     /// Notebook, job, or source location. Recorded only; never fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub uri: Option<String>,
     /// Whether the producing checkout had uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<bool>")]
     pub dirty: Option<bool>,
 }
 
@@ -458,6 +462,7 @@ pub fn validate_logical_path(path: &str) -> Result<(), WyrdError> {
 pub struct HardwareLimitation {
     /// Producer that could not measure, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub producer_id: Option<String>,
     /// The unavailable measurement.
     pub measurement: String,
@@ -997,6 +1002,7 @@ pub struct RunCardAssociation {
     pub role: CardRole,
     /// User-chosen purpose of the association.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub context: Option<String>,
 }
 
@@ -1013,6 +1019,7 @@ pub struct RunTableOutput {
     pub table_name: String,
     /// Rows the Run's accepted writes appended; known once the Run ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<i64>")]
     pub expected_rows: Option<i64>,
 }
 
@@ -1040,9 +1047,11 @@ pub struct RunSummary {
     pub experiment_ref: CardRef,
     /// Display and search name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub run_name: Option<String>,
     /// Parent Run, for a child trial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<RunId>")]
     pub parent_run_id: Option<RunId>,
     /// Lifecycle status.
     pub status: RunStatus,
@@ -1050,9 +1059,11 @@ pub struct RunSummary {
     pub started_at: DateTime<Utc>,
     /// When the server ended the Run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<DateTime<Utc>>")]
     pub ended_at: Option<DateTime<Utc>>,
     /// Current description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
     pub description: Option<String>,
     /// Current labels.
     #[serde(default)]
@@ -1065,6 +1076,7 @@ pub struct RunSummary {
     pub metrics: Vec<MetricPoint>,
     /// Producing source provenance; absent when none was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<ExperimentSource>")]
     pub source: Option<ExperimentSource>,
     /// Whether every accepted record of the Run is visible.
     pub recording: Recording,

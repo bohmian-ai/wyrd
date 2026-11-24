@@ -55,13 +55,22 @@ test("a managed trial records typed and object values", async () => {
       handle = run;
       run.logParameter(new Parameter("seed", 42));
       run.logParameter({ name: "learning_rate", value: 0.05 });
-      run.logParameters({ max_depth: 3, large: 2n ** 62n, huge: 2 ** 60, options: { layers: [64, 32] } });
+      run.logParameters({
+        max_depth: 3,
+        large: 2n ** 62n,
+        largest: 2n ** 63n - 1n,
+        smallest: -(2n ** 63n),
+        unsafe: Number.MAX_SAFE_INTEGER + 1,
+        huge: 2 ** 60,
+        options: { layers: [64, 32], count: Number.MAX_SAFE_INTEGER },
+      });
       run.logParameters([new Parameter("optimizer", "adam"), { name: "shuffle", value: true }]);
       run.logParameter(new Parameter("seed", 42));
       run.logMetric(new Metric("loss", 0.5, { step: 1 }));
       run.logMetric({ name: "loss", value: 0.4, step: 2n });
       run.logMetrics({ auc: 0.8, f1: 0.7 }, { step: 2 });
       run.logMetrics([new Metric("auc", 0.9, { step: 3 }), { name: "loss", value: 0.3, step: 3 }]);
+      run.logMetric(new Metric("epoch", 1, { step: 2n ** 63n - 1n }));
       run.setLabel("stage", "tuning");
       run.setLabels({ owner: "ml" });
       run.setDescription("depth 3, seed 42");
@@ -75,9 +84,19 @@ test("a managed trial records typed and object values", async () => {
         () => run.logMetric(new Metric("loss", 0.1, { step: -1 })),
         () => run.logMetric(new Metric("loss", 0.1, { timestamp: "2026-01-01T00:00:00" })),
         () => run.logParameter(new Parameter("too_large", 2n ** 63n)),
+        () => run.logParameter(new Parameter("too_small", -(2n ** 63n) - 1n)),
+        () => run.logMetric(new Metric("loss", 0.1, { step: 2n ** 63n })),
+        () => run.logMetric(new Metric("loss", 0.1, { step: 1.5 })),
       ]) {
         expect(refused).toThrow(expect.objectContaining({ code: INVALID }));
       }
+      // A JSON value is checked by the SDK's exact-JSON snapshot, shared with Cards and logJson.
+      expect(() => run.logParameter(new Parameter("nested", { count: 2 ** 60 }))).toThrow(
+        expect.objectContaining({
+          code: "WYRD_SPEC_400_VALIDATION",
+          details: { field: "parameters.nested", path: "$.count", reason: "is an integer beyond the safe range" },
+        }),
+      );
       return run.runId;
     },
   );
@@ -96,15 +115,25 @@ test("a managed trial records typed and object values", async () => {
     learning_rate: { type: "float", value: 0.05 },
     max_depth: { type: "int", value: 3 },
     large: { type: "int", value: 2n ** 62n },
+    largest: { type: "int", value: 2n ** 63n - 1n },
+    smallest: { type: "int", value: -(2n ** 63n) },
+    unsafe: { type: "float", value: Number.MAX_SAFE_INTEGER + 1 },
     huge: { type: "float", value: 2 ** 60 },
-    options: { type: "json", value: { layers: [64, 32] } },
+    options: { type: "json", value: { layers: [64, 32], count: Number.MAX_SAFE_INTEGER } },
     optimizer: { type: "str", value: "adam" },
     shuffle: { type: "bool", value: true },
   });
   const latest = Object.fromEntries(record.metrics.map((metric) => [metric.name, [metric.value, metric.step]]));
-  expect(latest).toEqual({ loss: [0.3, 3], auc: [0.9, 3], f1: [0.7, 2] });
+  expect(latest).toEqual({ loss: [0.3, 3], auc: [0.9, 3], f1: [0.7, 2], epoch: [1, 2n ** 63n - 1n] });
+  expect(typeof record.parameters.seed?.value).toBe("number");
+  expect(typeof record.parameters.learning_rate?.value).toBe("number");
+  expect(record).not.toHaveProperty("parent_run_id");
+  expect(record).not.toHaveProperty("source");
   const found = await experiments.searchRuns({ experiment: "ts-churn", run_ids: [runId] });
   expect(found.items.map((summary) => summary.run_id)).toEqual([runId]);
+  expect(found.items[0]?.parameters).toEqual(record.parameters);
+  const epoch = await experiments.getMetricHistory(runId, "epoch");
+  expect(epoch.items.map((point) => point.step)).toEqual([2n ** 63n - 1n]);
   const history = await experiments.getMetricHistory(runId, "loss");
   expect(history.items.map((point) => [point.step, point.value])).toEqual([
     [1, 0.5],
@@ -184,7 +213,8 @@ test("a trial publishes outputs and links Cards", async () => {
       { card: published.trainingRef, role: "input", context: "evaluation" },
     ]),
   );
-  expect(record.table_outputs.map((output) => output.name)).toEqual(["predictions"]);
+  expect(published.table).not.toHaveProperty("expected_rows");
+  expect(record.table_outputs.map((output) => [output.name, output.expected_rows])).toEqual([["predictions", 4]]);
   const current = Object.fromEntries(
     (await experiments.listArtifacts(published.runId)).items.map((item) => [item.path, item.card.uid]),
   );

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::json::ReaderBuilder;
 use arrow::record_batch::RecordBatch;
@@ -189,8 +190,55 @@ impl Serialize for Row<'_> {
     }
 }
 
+/// Whether `target` types the columns of `source` by name, in order.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when it names other columns.
+pub(super) fn cast_schema(source: &Schema, target: &Schema) -> Result<(), WyrdError> {
+    let named = |schema: &Schema| -> Vec<String> {
+        schema.fields().iter().map(|f| f.name().clone()).collect()
+    };
+    if named(source) == named(target) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "the schema names columns {:?}, the table {:?}",
+            named(target),
+            named(source)
+        )))
+    }
+}
+
+/// `batch` under `schema`, each column cast with Arrow's own cast kernel; a
+/// batch already of `schema` is returned unchanged, sharing its buffers.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `schema` names other
+/// columns, a value does not convert, or a non-nullable column holds a null.
+pub(super) fn cast_batch(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+) -> Result<RecordBatch, WyrdError> {
+    if batch.schema_ref() == schema {
+        return Ok(batch.clone());
+    }
+    cast_schema(batch.schema_ref(), schema)?;
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| cast_with_options(column, field.data_type(), &options))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| invalid(error.to_string()))?;
+    RecordBatch::try_new(Arc::clone(schema), columns).map_err(|error| invalid(error.to_string()))
+}
+
 /// The refusal of invalid table rows.
-fn invalid(reason: impl Into<String>) -> WyrdError {
+pub(super) fn invalid(reason: impl Into<String>) -> WyrdError {
     WyrdError::experiment_invalid_input("data", reason)
 }
 

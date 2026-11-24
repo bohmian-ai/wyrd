@@ -272,6 +272,38 @@ test("a trial publishes outputs and links Cards", async () => {
     { actual: 0n, probability: 0.6 },
     { actual: 1n, probability: 0.9 },
   ]);
+
+  // A row over the frame ceiling is refused. Rows accepted before it in the
+  // same call stay, exactly once, and the Run can no longer finish; a refusal
+  // before anything was accepted leaves the Run recording.
+  const notes = (...values: string[]) => new Table({ note: vectorFromArray(values, new Utf8()) });
+  const oversized = "x".repeat(5 * 1024 * 1024);
+  for (const [data, accepted] of [
+    [notes("accepted").concat(notes(oversized)), ["accepted"]],
+    [notes("first", "second", oversized), ["first", "second"]],
+    [notes(oversized).concat(notes("never sent")), []],
+  ] as const) {
+    const run = await experiments.startRun({ experiment: "ts-churn", runName: "partial" });
+    const output = await run.logTable(notes(), { name: "notes" });
+    await expect(run.logTable(data, { name: "notes" })).rejects.toMatchObject({
+      code: "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE",
+    });
+    const landed = await (await Bifrost.connect()).sql(
+      `SELECT note FROM ${output.table_name} WHERE run_id = $1 ORDER BY note`,
+      [run.runId],
+      z.object({ note: z.string() }),
+    );
+    expect(landed.map((row) => row.note)).toEqual([...accepted].sort());
+    if (accepted.length > 0) {
+      await expect(run.end()).rejects.toMatchObject({ code: "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE" });
+      const record = await experiments.getRun(run.runId);
+      expect(record.status).toBe("running");
+      expect(record.table_outputs.map((bound) => bound.name)).toEqual(["notes"]);
+    } else {
+      await run.logTable(notes("recovered"), { name: "notes" });
+      expect((await run.end()).status).toBe("finished");
+    }
+  }
 });
 
 test("portable rows record a typed table", async () => {

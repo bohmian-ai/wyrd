@@ -773,6 +773,29 @@ impl Bifrost {
             .map_err(Into::into)
     }
 
+    /// Write the longest leading slice of `batch` that fits one frame to
+    /// `table`, await its durability, and return how many rows it held.
+    ///
+    /// The bounded counterpart of [`Self::write_batch`] for a batch that may
+    /// exceed the frame ceiling: a caller sends the rest by writing the
+    /// remaining slice next, so it can account each durable slice before the
+    /// next one is sent. Only unsent rows are divided; a sent slice keeps its
+    /// one identity through every resend.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_batch`]; the frame ceiling refuses only a first row
+    /// too large to fit alone.
+    pub(crate) async fn write_leading(
+        &self,
+        table: &str,
+        batch: &RecordBatch,
+    ) -> Result<usize, BifrostClientError> {
+        let table = self.resolve_writer_table(table).await?;
+        let ack = self.writer.write_leading(&table, batch).await?;
+        Ok(usize::try_from(ack.rows).unwrap_or(usize::MAX))
+    }
+
     /// Enqueue one owned Arrow batch for `table` without waiting for publication.
     ///
     /// This is the bounded, fire-and-return counterpart of

@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use reqwest::Method;
@@ -26,7 +27,6 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wyrd_queue::WyrdQueueError;
 pub use wyrd_spec::card::common::ParameterValue;
 use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::experiment::{
@@ -58,7 +58,7 @@ pub use table::TableData;
 
 pub use crate::storage::DownloadOutcome;
 
-use crate::bifrost::{Bifrost, BifrostClientError, BifrostOptions, TableConfig};
+use crate::bifrost::{Bifrost, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
 
 /// Collection path of the tracking Run resource.
@@ -67,9 +67,6 @@ const RUNS: &str = "/v1/experiments/runs";
 const DELIVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// Most records a Run holds locally before logging is refused.
 const QUEUE_CAPACITY: usize = 10_000;
-/// Target in-memory size of one table-output transport batch: half the
-/// default message ceiling, so the encoded frame stays under it.
-const OUTPUT_BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// Columns every native table output is Bloom-filtered on, whatever layout
 /// it declares.
 const IDENTITY_BLOOMS: [&str; 4] = [
@@ -916,39 +913,105 @@ impl ExperimentRun {
     }
 
     /// Append `data` to the Run's native table output `name` and return the
-    /// Bifrost table it lands in.
-    ///
-    /// The first call for `name` registers one table per Experiment name and
-    /// output name, `bifrost.datasets.<experiment>_<name>_<digest>`, from
-    /// `data`'s Arrow schema plus the Run identity columns, and binds it to the
-    /// Run; every Run and version of the Experiment reuses it. `layout` is
-    /// the table's physical layout on first registration; Bloom filters on
-    /// the Experiment and Run identity columns are always added to it. Every
-    /// row is stamped with that identity and the Run sequence. The rows are
-    /// durable in Bifrost when this resolves, and the Run then records them as
-    /// accepted; a typed empty `data` binds the output without rows. Each call
-    /// is a new append.
+    /// Bifrost table it lands in: [`Self::log_table_batches`] of one batch.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid output name
-    /// or a column that collides with a Run identity column, Bifrost's stable
-    /// error for a schema, layout or batch the destination refuses, and the
-    /// error of a failed delivery. A refused batch inserts nothing and the Run
-    /// keeps recording. A recording batch the server deferred is sent again
-    /// first; a retryable error that defers it again returns before anything
-    /// of this call is written, and the Run keeps recording. A delivery whose outcome is unknown, or whose rows were
-    /// written but not recorded as accepted, stops the Run's recording, so the
-    /// Run cannot end as if it succeeded.
-    ///
-    /// # Panics
-    /// Never: a bound output always has the Bifrost writer that registered it.
+    /// As [`Self::log_table_batches`].
     pub async fn log_table(
         &self,
         name: &str,
         data: &RecordBatch,
         layout: Option<PhysicalLayoutWire>,
     ) -> Result<RunTableOutput, WyrdError> {
+        self.log_table_batches(name, data.schema(), [Ok(data.clone())], layout)
+            .await
+    }
+
+    /// Append the batches of one Arrow IPC stream to the table output `name`,
+    /// decoding them one at a time: [`Self::log_table_batches`] of the
+    /// stream's schema and batches, each first cast to `schema` when given.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `ipc` is not an Arrow
+    /// IPC stream, a batch does not decode, or `schema` does not name the
+    /// stream's columns in order or a value does not cast to it; otherwise as
+    /// [`Self::log_table_batches`].
+    pub async fn log_table_ipc(
+        &self,
+        name: &str,
+        ipc: &[u8],
+        schema: Option<SchemaRef>,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError> {
+        let reader = StreamReader::try_new(std::io::Cursor::new(ipc), None)
+            .map_err(|error| table::invalid(error.to_string()))?;
+        let source = reader.schema();
+        let target = match schema {
+            Some(schema) => {
+                table::cast_schema(&source, &schema)?;
+                schema
+            }
+            None => source,
+        };
+        let cast = Arc::clone(&target);
+        let batches = reader.map(move |batch| {
+            let batch = batch.map_err(|error| table::invalid(error.to_string()))?;
+            table::cast_batch(&batch, &cast)
+        });
+        self.log_table_batches(name, target, batches, layout).await
+    }
+
+    /// Append every batch of `batches`, in order and all of `schema`, to the
+    /// Run's native table output `name` as one call, and return the Bifrost
+    /// table it lands in.
+    ///
+    /// The first call for `name` registers one table per Experiment name and
+    /// output name, `bifrost.datasets.<experiment>_<name>_<digest>`, from
+    /// `schema` plus the Run identity columns, and binds it to the Run; every
+    /// Run and version of the Experiment reuses it. `layout` is the table's
+    /// physical layout on first registration; Bloom filters on the Experiment
+    /// and Run identity columns are always added to it. Every row is stamped
+    /// with that identity and the Run sequence. Rows are sent in frames the
+    /// Bifrost writer bounds, and each frame's rows are recorded as accepted
+    /// once Bifrost has made them durable, before the next is sent. With no
+    /// rows at all the output is bound without rows. Each call is a new
+    /// append, and is not atomic: rows accepted before a failure stay.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid output name
+    /// or a column that collides with a Run identity column, Bifrost's stable
+    /// error for a schema, layout or batch the destination refuses, the error
+    /// of a batch `batches` could not produce, and the error of a failed
+    /// delivery. A refusal before any row of this call was accepted inserts
+    /// nothing and the Run keeps recording. A recording batch the server
+    /// deferred is sent again first; a retryable error that defers it again
+    /// returns before anything of this call is written, and the Run keeps
+    /// recording. Once any row of this call may be durable, every later
+    /// failure, a delivery whose outcome is unknown, rows written but not
+    /// recorded as accepted, and dropping the call before it returns all stop
+    /// the Run's recording, so the Run cannot end as if it succeeded.
+    ///
+    /// # Panics
+    /// Never: a bound output always has the Bifrost writer that registered it.
+    pub async fn log_table_batches<I>(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+        batches: I,
+        layout: Option<PhysicalLayoutWire>,
+    ) -> Result<RunTableOutput, WyrdError>
+    where
+        I: IntoIterator<Item = Result<RecordBatch, WyrdError>>,
+    {
         TableOutputRows::validate_name(name)?;
+        for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
+            if schema.field_with_name(column).is_ok() {
+                return Err(WyrdError::experiment_invalid_input(
+                    "data",
+                    format!("column {column} is the Run identity every output row carries"),
+                ));
+            }
+        }
         let mut outputs = self.outputs.lock().await;
         if let Some(error) = self.writer.lock().failed.clone() {
             return Err(error);
@@ -983,89 +1046,80 @@ impl ExperimentRun {
         let output = if let Some(output) = outputs.bound.get(name).cloned() {
             if layout.is_some() {
                 // Registration is idempotent, so restating a definition checks it.
-                self.register_output(&mut outputs, name, data, layout)
+                self.register_output(&mut outputs, name, &schema, layout)
                     .await?;
             }
             output
         } else {
             let output = self
-                .register_output(&mut outputs, name, data, layout)
+                .register_output(&mut outputs, name, &schema, layout)
                 .await?;
             outputs.sequence = self.report(&output, 0).await?;
             outputs.bound.insert(name.to_owned(), output.clone());
             output
         };
-        if data.num_rows() == 0 {
-            return Ok(output);
-        }
-        let batch = self.stamped(data, outputs.sequence)?;
-        // Each slice is one transport batch: its own identity survives resends,
-        // and its rows are reported only once Bifrost has made them durable.
-        // Slices start at the average row size; one the encoder finds over
-        // the frame ceiling was never sent, so it is halved and sent again.
-        let rows = batch.num_rows();
-        let mut per_slice =
-            (rows * OUTPUT_BATCH_BYTES / batch.get_array_memory_size().max(1)).max(1);
-        let mut offset = 0;
-        while offset < rows {
-            let slice = batch.slice(offset, per_slice.min(rows - offset));
-            let bifrost = outputs
-                .bifrost
-                .as_ref()
-                .expect("a bound output has its Bifrost writer");
-            match bifrost.write_batch(&output.table_name, &slice).await {
-                Ok(()) => {}
-                Err(BifrostClientError::Queue(WyrdQueueError::PayloadTooLarge))
-                    if slice.num_rows() > 1 =>
+        let mut call = TableCall {
+            writer: &self.writer,
+            accepted: false,
+            sending: false,
+            returned: false,
+        };
+        for batch in batches {
+            let batch = batch.and_then(|batch| self.stamped(&batch, outputs.sequence));
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => return Err(call.stop(error)),
+            };
+            let rows = batch.num_rows();
+            let mut offset = 0;
+            while offset < rows {
+                let bifrost = outputs
+                    .bifrost
+                    .as_ref()
+                    .expect("a bound output has its Bifrost writer");
+                call.sending = true;
+                let written = match bifrost
+                    .write_leading(&output.table_name, &batch.slice(offset, rows - offset))
+                    .await
                 {
-                    per_slice = slice.num_rows() / 2;
-                    continue;
-                }
-                Err(error) => {
-                    let error = WyrdError::from(error);
-                    // An accepted slice before this one stays, so only a refusal
-                    // of the first slice leaves the Run able to continue.
-                    if offset > 0 || !refused(&error) {
-                        self.writer.lock().failed = Some(error.clone());
+                    Ok(written) => written,
+                    Err(error) => {
+                        let error = WyrdError::from(error);
+                        // A definitive refusal accepted nothing of this frame.
+                        call.sending = !refused(&error);
+                        return Err(call.stop(error));
                     }
-                    return Err(error);
+                };
+                call.accepted = true;
+                offset += written;
+                match self
+                    .report(&output, i64::try_from(written).unwrap_or(i64::MAX))
+                    .await
+                {
+                    Ok(sequence) => outputs.sequence = sequence,
+                    Err(error) => return Err(call.stop(error)),
                 }
-            }
-            offset += slice.num_rows();
-            match self
-                .report(&output, i64::try_from(slice.num_rows()).unwrap_or(i64::MAX))
-                .await
-            {
-                Ok(sequence) => outputs.sequence = sequence,
-                Err(error) => {
-                    self.writer.lock().failed = Some(error.clone());
-                    return Err(error);
-                }
+                call.sending = false;
             }
         }
+        call.returned = true;
         Ok(output)
     }
 
-    /// Register the destination of output `name` from `data`'s schema.
+    /// Register the destination of output `name` from `schema`, which names
+    /// no Run identity column.
     ///
     /// # Errors
-    /// As [`Self::log_table`], for registration.
+    /// As [`Self::log_table_batches`], for registration.
     async fn register_output(
         &self,
         outputs: &mut Outputs,
         name: &str,
-        data: &RecordBatch,
+        schema: &SchemaRef,
         layout: Option<PhysicalLayoutWire>,
     ) -> Result<RunTableOutput, WyrdError> {
-        let schema = data.schema();
         let mut fields = schema.fields().to_vec();
         for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
-            if schema.field_with_name(column).is_ok() {
-                return Err(WyrdError::experiment_invalid_input(
-                    "data",
-                    format!("column {column} is the Run identity every output row carries"),
-                ));
-            }
             let kind = if column == "run_sequence" {
                 DataType::Int64
             } else {
@@ -1314,6 +1368,50 @@ fn retryable(error: &WyrdError) -> bool {
 /// accepted: a client error other than throttling.
 fn refused(error: &WyrdError) -> bool {
     (400..500).contains(&error.status()) && error.status() != 429
+}
+
+/// The partial-acceptance state of one logical table-output call, across
+/// every batch and frame it sends.
+///
+/// Dropping a call that may have made rows durable before it returned, as an
+/// abandoned or cancelled future does, stops the Run's recording, so a
+/// partial call can never end as a successful one.
+struct TableCall<'w> {
+    /// The Run's writer, whose failure fences recording and `end`.
+    writer: &'w Writer,
+    /// Whether Bifrost has made any row of this call durable.
+    accepted: bool,
+    /// Whether a frame is sent or durable but not yet recorded as accepted.
+    sending: bool,
+    /// Whether the call returned, successfully or through [`Self::stop`].
+    returned: bool,
+}
+
+impl TableCall<'_> {
+    /// Return `error` from the call, first stopping the Run's recording with
+    /// it when any row of the call may be durable.
+    fn stop(&mut self, error: WyrdError) -> WyrdError {
+        if self.accepted || self.sending {
+            self.writer
+                .lock()
+                .failed
+                .get_or_insert_with(|| error.clone());
+        }
+        self.returned = true;
+        error
+    }
+}
+
+impl Drop for TableCall<'_> {
+    /// Stop the Run's recording when the call was abandoned after any of its
+    /// rows may have become durable.
+    fn drop(&mut self) {
+        if !self.returned && (self.accepted || self.sending) {
+            self.writer.lock().failed.get_or_insert_with(|| {
+                WyrdError::internal("a table output call stopped after rows may have been written")
+            });
+        }
+    }
 }
 
 /// The bounded queue of one Run and the signal that starts its final drain.

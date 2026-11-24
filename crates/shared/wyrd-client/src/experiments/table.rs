@@ -8,10 +8,12 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef};
-use arrow::compute::kernels::cmp::distinct;
+use arrow::array::{Array, ArrayRef, AsArray, Int8Array, Scalar, make_array};
+use arrow::compute::kernels::cmp::neq;
+use arrow::compute::kernels::numeric::sub;
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::error::ArrowError;
 use arrow::json::ReaderBuilder;
 use arrow::record_batch::RecordBatch;
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -254,30 +256,77 @@ fn cast_column(
     field: &Field,
     options: &CastOptions<'_>,
 ) -> Result<ArrayRef, WyrdError> {
-    let source = column.data_type();
     let cast = cast_with_options(column, field.data_type(), options)
         .map_err(|error| invalid(error.to_string()))?;
-    let fractional = source.is_floating()
+    if truncates(column.as_ref(), cast.as_ref(), options)
+        .map_err(|error| invalid(error.to_string()))?
+    {
+        return Err(invalid(format!(
+            "column {} holds a fractional value {} would truncate",
+            field.name(),
+            field.data_type()
+        )));
+    }
+    Ok(cast)
+}
+
+/// Whether casting `source` to `cast` truncated a fractional value at any
+/// numeric leaf, including leaves inside lists, maps and structs.
+///
+/// A floating or decimal leaf cast to an integer type is cast back; it
+/// truncated where the difference from the input is non-zero, so `-0.0`
+/// converting to `0` is exact. Struct children pair as Arrow's cast pairs
+/// them: by name when every target name is in the source, otherwise in order.
+///
+/// # Errors
+/// Returns the Arrow error when the leaf cannot be cast back or compared.
+fn truncates(
+    source: &dyn Array,
+    cast: &dyn Array,
+    options: &CastOptions<'_>,
+) -> Result<bool, ArrowError> {
+    let from = source.data_type();
+    let fractional = from.is_floating()
         || matches!(
-            source,
+            from,
             DataType::Decimal32(..)
                 | DataType::Decimal64(..)
                 | DataType::Decimal128(..)
                 | DataType::Decimal256(..)
         );
-    if fractional && field.data_type().is_integer() {
-        let back = cast_with_options(&cast, source, options)
-            .map_err(|error| invalid(error.to_string()))?;
-        let changed = distinct(&back, column).map_err(|error| invalid(error.to_string()))?;
-        if changed.true_count() > 0 {
-            return Err(invalid(format!(
-                "column {} holds a fractional value {} would truncate",
-                field.name(),
-                field.data_type()
-            )));
-        }
+    if fractional && cast.data_type().is_integer() {
+        let back = cast_with_options(cast, from, options)?;
+        let change = sub(&back, &source)?;
+        let zero = cast_with_options(&Int8Array::from(vec![0]), change.data_type(), options)?;
+        return Ok(neq(&change, &Scalar::new(zero))?.true_count() > 0);
     }
-    Ok(cast)
+    if let (Some(from), Some(to)) = (source.as_struct_opt(), cast.as_struct_opt()) {
+        let by_name = to
+            .column_names()
+            .iter()
+            .all(|name| from.column_by_name(name).is_some());
+        for (index, (name, child)) in to.column_names().into_iter().zip(to.columns()).enumerate() {
+            let paired = if by_name {
+                from.column_by_name(name)
+            } else {
+                from.columns().get(index)
+            };
+            if let Some(paired) = paired
+                && truncates(paired.as_ref(), child.as_ref(), options)?
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    match (source.to_data().child_data(), cast.to_data().child_data()) {
+        ([from], [to]) => truncates(
+            make_array(from.clone()).as_ref(),
+            make_array(to.clone()).as_ref(),
+            options,
+        ),
+        _ => Ok(false),
+    }
 }
 
 /// The refusal of invalid table rows.
@@ -289,8 +338,12 @@ pub(super) fn invalid(reason: impl Into<String>) -> WyrdError {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{Array, BooleanArray, Float64Array, Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{
+        Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
+        StructArray,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use serde_json::{Value, json};
 
     use super::{RecordBatch, TableData, cast_batch};
@@ -467,6 +520,94 @@ mod tests {
         let lossy = cast_batch(&batch(vec![Some(2.0), Some(1.5)]), &integer)
             .expect_err("a fractional value is refused");
         assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let zero = cast_batch(&batch(vec![Some(-0.0)]), &integer).expect("-0.0 converts");
+        assert_eq!(
+            zero.column(0).as_primitive::<Int64Type>().values().to_vec(),
+            vec![0]
+        );
+
+        // Numeric leaves inside lists and structs follow the same rule.
+        let floats = |values: Vec<Option<f64>>| Arc::new(Float64Array::from(values)) as ArrayRef;
+        let item = |data_type| Arc::new(Field::new_list_field(data_type, true));
+        let list = |values: Vec<Option<f64>>, nulls: Option<NullBuffer>| {
+            let offsets = OffsetBuffer::from_lengths(vec![1; values.len()]);
+            Arc::new(ListArray::new(
+                item(DataType::Float64),
+                offsets,
+                floats(values),
+                nulls,
+            )) as ArrayRef
+        };
+        let record = |name: &str, field: Field, column: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                name,
+                column.data_type().clone(),
+                true,
+            )]));
+            (
+                RecordBatch::try_new(schema, vec![column]).expect("nested builds"),
+                Arc::new(Schema::new(vec![field.with_name(name)])),
+            )
+        };
+        let listed = Field::new("v", DataType::List(item(DataType::Int64)), true);
+        let (lossy, target) = record("v", listed.clone(), list(vec![Some(1.5)], None));
+        let lossy = cast_batch(&lossy, &target).expect_err("a listed fraction is refused");
+        assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let (exact, target) = record(
+            "v",
+            listed,
+            list(
+                vec![Some(2.0), Some(0.0), Some(-0.0)],
+                Some(NullBuffer::from(vec![true, false, true])),
+            ),
+        );
+        let exact = cast_batch(&exact, &target).expect("exact listed values convert");
+        let exact = exact.column(0).as_list::<i32>();
+        assert_eq!(
+            exact
+                .iter()
+                .map(|row| row.map(|v| v.as_primitive::<Int64Type>().values().to_vec()))
+                .collect::<Vec<_>>(),
+            vec![Some(vec![2]), None, Some(vec![0])]
+        );
+        let structured = |values: Vec<Option<f64>>| {
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("x", DataType::Float64, true)),
+                    floats(values.clone()),
+                ),
+                (
+                    Arc::new(Field::new("label", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec!["a"; values.len()])) as ArrayRef,
+                ),
+            ])) as ArrayRef
+        };
+        let to_struct = Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("x", DataType::Int64, true),
+                    Field::new("label", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            true,
+        );
+        let (lossy, target) = record("s", to_struct.clone(), structured(vec![Some(1.5)]));
+        let lossy = cast_batch(&lossy, &target).expect_err("a struct fraction is refused");
+        assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let (exact, target) = record("s", to_struct, structured(vec![Some(4.0), None]));
+        let exact = cast_batch(&exact, &target).expect("exact struct values convert");
+        let exact = exact.column(0).as_struct();
+        assert_eq!(exact.column_names(), ["x", "label"]);
+        assert_eq!(
+            exact
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(4), None]
+        );
         let widened = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Float64,

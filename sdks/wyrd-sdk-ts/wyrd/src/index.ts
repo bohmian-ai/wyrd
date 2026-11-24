@@ -4355,6 +4355,40 @@ export class Metric implements MetricInput {
   }
 }
 
+/** A portable table cell: a string, a finite safe-integer or float `number`, a boolean or `null`. */
+export type TableCell = string | number | boolean | null;
+
+/**
+ * Portable table rows: ordered, unique column names and equal-width rows of
+ * {@link TableCell}s; validated by the shared Rust client when logged.
+ */
+export class TableData {
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly TableCell[])[];
+  readonly schema?: Schema;
+
+  /**
+   * @param columns - The column names, in order.
+   * @param rows - The rows, one cell per column.
+   * @param options - `schema`, the Arrow column types; omitted, each column is
+   * inferred from its non-null cells as `Bool`, `Int64`, `Float64` (also for
+   * mixed integers and floats) or `Utf8`. An empty or all-null column, or one
+   * of mixed kinds, needs it. Pass an exact 64-bit integer beyond the safe
+   * range as an Arrow `Int64` table instead.
+   */
+  constructor(
+    columns: readonly string[],
+    rows: readonly (readonly TableCell[])[],
+    options: { readonly schema?: Schema } = {},
+  ) {
+    this.columns = columns;
+    this.rows = rows;
+    if (options.schema !== undefined) {
+      this.schema = options.schema;
+    }
+  }
+}
+
 /** One immutable Run parameter; validated by the shared Rust client when logged. */
 export class Parameter implements ParameterInput {
   readonly name: string;
@@ -4745,18 +4779,25 @@ export class ExperimentRun {
    * Append rows to the Run's native table output `name`; the first call
    * registers its Bifrost table from the rows' Arrow schema.
    *
-   * @param data - An Arrow `RecordBatch`, or a `Table` of any number of batches.
+   * @param data - Portable {@link TableData}, an Arrow `RecordBatch`, or a `Table` of any number of batches.
    * @param options - `name`, the logical output name; `layout`, the table's physical layout on first registration.
    * @returns The resolved Bifrost table the rows land in.
-   * @throws {@link WyrdError} for a schema that differs from the registered one.
+   * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a {@link TableData} cell that is not finite JSON;
+   * `WYRD_EXPERIMENT_422_INVALID_INPUT` for malformed rows or ones whose types cannot be inferred or do not fit
+   * their schema; and for a schema that differs from the registered one.
    */
   async logTable(
-    data: RecordBatch | Table,
+    data: TableData | RecordBatch | Table,
     options: { readonly name: string; readonly layout?: PhysicalLayout },
   ): Promise<RunTableOutput> {
+    const layout = options.layout === undefined ? null : JSON.stringify(options.layout);
+    if (data instanceof TableData) {
+      const rows = strictJson("data", { columns: data.columns, rows: data.rows });
+      const schema = data.schema === undefined ? null : Buffer.from(tableToIPC(new Table(data.schema), "stream"));
+      return trackingValue(await this.#native.logTableRows(options.name, rows, schema, layout));
+    }
     const table = data instanceof Table ? data : new Table(data);
     const ipc = Buffer.from(tableToIPC(table, "stream"));
-    const layout = options.layout === undefined ? null : JSON.stringify(options.layout);
     return trackingValue(await this.#native.logTable(options.name, ipc, layout));
   }
 

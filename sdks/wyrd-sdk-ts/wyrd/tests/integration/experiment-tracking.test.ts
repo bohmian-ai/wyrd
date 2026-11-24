@@ -5,10 +5,20 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
-import { Float64, Int64, type RecordBatch, Table, vectorFromArray } from "apache-arrow";
+import { Field, Float64, Int64, type RecordBatch, Schema, Table, Utf8, vectorFromArray } from "apache-arrow";
 import { expect, vi } from "vitest";
 import { z } from "zod";
-import { Bifrost, type ExperimentRun, Metric, Parameter, type RunRecord, verify, WyrdClient } from "wyrd-ai";
+import {
+  Bifrost,
+  type ExperimentRun,
+  Metric,
+  Parameter,
+  type RunRecord,
+  TableData,
+  verify,
+  WyrdClient,
+  WyrdError,
+} from "wyrd-ai";
 
 import { serverTest } from "../support/server.js";
 
@@ -262,6 +272,73 @@ test("a trial publishes outputs and links Cards", async () => {
     { actual: 0n, probability: 0.6 },
     { actual: 1n, probability: 0.9 },
   ]);
+});
+
+test("portable rows record a typed table", async () => {
+  const experiments = WyrdClient.connect().experiments;
+  const typed = new Schema([new Field("note", new Utf8(), true), new Field("weight", new Float64(), true)]);
+  const logged = await experiments.withRun({ experiment: "ts-portable", runName: "rows" }, async (run) => {
+    const refusals = {
+      "a repeated column": [new TableData(["a", "a"], []), INVALID],
+      "a short row": [new TableData(["a", "b"], [[1]]), INVALID],
+      "a NaN cell": [new TableData(["a"], [[Number.NaN]]), "WYRD_SPEC_400_VALIDATION"],
+      "an infinite cell": [new TableData(["a"], [[Number.POSITIVE_INFINITY]]), "WYRD_SPEC_400_VALIDATION"],
+      "an untyped all-null column": [new TableData(["a"], [[null]]), INVALID],
+      "untyped empty rows": [new TableData(["a"], []), INVALID],
+      "a column of mixed kinds": [new TableData(["a"], [["x"], [1]]), INVALID],
+    } as const;
+    for (const [name, [data, code]] of Object.entries(refusals)) {
+      const error = await run.logTable(data, { name: "scores" }).catch((caught: unknown) => caught);
+      expect(error, name).toBeInstanceOf(WyrdError);
+      expect((error as WyrdError).code, name).toBe(code);
+    }
+    const scores = await run.logTable(
+      new TableData(
+        ["label", "actual", "probability", "kept"],
+        [
+          ["a", 1, 0.5, true],
+          [null, -(2 ** 52), 1, null],
+          ["c", null, null, false],
+        ],
+      ),
+      { name: "scores" },
+    );
+    const held = await run.logTable(new TableData(["note", "weight"], [[null, null]], { schema: typed }), {
+      name: "held",
+    });
+    const empty = await run.logTable(new TableData(["note", "weight"], [], { schema: typed }), { name: "empty" });
+    expect(new Set([scores.table_name, held.table_name, empty.table_name]).size).toBe(3);
+    return { runId: run.runId, scores, held };
+  });
+
+  const record = await readUntil(logged.runId, complete);
+  expect(Object.fromEntries(record.table_outputs.map((output) => [output.name, output.expected_rows]))).toEqual({
+    scores: 3,
+    held: 1,
+    empty: 0,
+  });
+  const bifrost = await Bifrost.connect();
+  const rows = await bifrost.sql(
+    `SELECT label, actual, probability, kept FROM ${logged.scores.table_name} WHERE run_id = $1 ORDER BY label NULLS FIRST`,
+    [logged.runId],
+    z.object({
+      label: z.string().nullable(),
+      actual: z.bigint().nullable(),
+      probability: z.number().nullable(),
+      kept: z.boolean().nullable(),
+    }),
+  );
+  expect(rows).toEqual([
+    { label: null, actual: -(2n ** 52n), probability: 1, kept: null },
+    { label: "a", actual: 1n, probability: 0.5, kept: true },
+    { label: "c", actual: null, probability: null, kept: false },
+  ]);
+  const heldRows = await bifrost.sql(
+    `SELECT note, weight FROM ${logged.held.table_name} WHERE run_id = $1`,
+    [logged.runId],
+    z.object({ note: z.string().nullable(), weight: z.number().nullable() }),
+  );
+  expect(heldRows).toEqual([{ note: null, weight: null }]);
 });
 
 test("a callback error ends the Run failed and keeps the error", async () => {

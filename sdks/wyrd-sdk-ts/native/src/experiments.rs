@@ -21,7 +21,7 @@ use tokio::sync::RwLock;
 use wyrd_client::experiments::{
     ArtifactSource, CardRole, ExperimentRun, ExperimentSelector, ExperimentSource, Experiments,
     Metric, MetricHistoryQuery, Parameter, ResumeRun, RunArtifactsQuery, RunId, RunQuery,
-    RunStatus, StartRun,
+    RunStatus, StartRun, TableData,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
@@ -70,6 +70,16 @@ fn table_batches(ipc: &[u8]) -> napi::Result<Vec<arrow::record_batch::RecordBatc
         batches.push(arrow::record_batch::RecordBatch::new_empty(schema));
     }
     Ok(batches)
+}
+
+/// Portable table rows as Node passes them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableRows {
+    /// Column names, in order.
+    columns: Vec<String>,
+    /// Rows, each one cell per column.
+    rows: Vec<Vec<serde_json::Value>>,
 }
 
 /// The step and observation instant a name-to-value metric mapping shares.
@@ -626,6 +636,40 @@ impl NativeExperimentRun {
                     output = Some(run.log_table(&name, batch, layout.take()).await?);
                 }
                 output.ok_or_else(|| WyrdError::internal("a table always has a batch"))
+            })
+            .await
+        })
+    }
+
+    /// Append portable rows, given as `{columns, rows}` JSON of scalar or
+    /// null cells, to the table output `name`, typed by the schema of
+    /// `schema_ipc` or inferred from the cells.
+    ///
+    /// # Errors
+    /// Returns a napi error when `schema_ipc` is not an Arrow IPC stream; the
+    /// promise resolves the shared client's row, typing, name, layout and
+    /// delivery errors.
+    #[napi]
+    pub fn log_table_rows<'env>(
+        &self,
+        env: &'env Env,
+        name: String,
+        rows_json: String,
+        schema_ipc: Option<Buffer>,
+        layout_json: Option<String>,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let run_id = self.run_id.clone();
+        let schema = schema_ipc
+            .map(|ipc| table_batches(&ipc).map(|batches| batches[0].schema()))
+            .transpose()?;
+        self.publish(env, async move |run| {
+            let rows = decode::<TableRows>("data", &rows_json)?;
+            let batch = TableData::new(rows.columns, rows.rows)?.to_batch(schema)?;
+            let layout = layout_json
+                .map(|layout| decode::<PhysicalLayoutWire>("table.layout", &layout))
+                .transpose()?;
+            on_open(&run, &run_id, async |run| {
+                run.log_table(&name, &batch, layout).await
             })
             .await
         })

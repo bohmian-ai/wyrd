@@ -976,6 +976,17 @@ export declare class NativeExperimentRun {
    */
   logTable(name: string, batchIpc: Buffer, layoutJson?: string | undefined | null): Promise<NativeLifecycleResult>
   /**
+   * Append portable rows, given as `{columns, rows}` JSON of scalar or
+   * null cells, to the table output `name`, typed by the schema of
+   * `schema_ipc` or inferred from the cells.
+   *
+   * # Errors
+   * Returns a napi error when `schema_ipc` is not an Arrow IPC stream; the
+   * promise resolves the shared client's row, typing, name, layout and
+   * delivery errors.
+   */
+  logTableRows(name: string, rowsJson: string, schemaIpc?: Buffer | undefined | null, layoutJson?: string | undefined | null): Promise<NativeLifecycleResult>
+  /**
    * Link an exact Card, given as JSON, as an `input` or `output`; with
    * `data_only` it must be a Data Card.
    *

@@ -209,6 +209,11 @@ test("a trial publishes outputs and links Cards", async () => {
     const table = await run.logTable(predictions([1n, 0n, null], [0.9, 0.2, 0.4]), { name: "predictions" });
     const batch = predictions([1n], [null]).batches[0] as RecordBatch;
     expect(await run.logTable(batch, { name: "predictions" })).toEqual(table);
+    const chunked = predictions([0n], [0.6]).concat(predictions([null], [null]));
+    expect(chunked.batches).toHaveLength(2);
+    expect(await run.logTable(chunked, { name: "predictions" })).toEqual(table);
+    const empty = await run.logTable(predictions([], []), { name: "holdout" });
+    expect(empty.table_name).not.toEqual(table.table_name);
     return { runId: run.runId, trainingRef, plot, curveFile, json, file, tree, text, changed, table };
   });
 
@@ -224,7 +229,10 @@ test("a trial publishes outputs and links Cards", async () => {
     ]),
   );
   expect(published.table).not.toHaveProperty("expected_rows");
-  expect(record.table_outputs.map((output) => [output.name, output.expected_rows])).toEqual([["predictions", 4]]);
+  expect(record.table_outputs.map((output) => [output.name, output.expected_rows]).sort()).toEqual([
+    ["holdout", 0],
+    ["predictions", 6],
+  ]);
   const current = Object.fromEntries(
     (await experiments.listArtifacts(published.runId)).items.map((item) => [item.path, item.card.uid]),
   );
@@ -248,8 +256,10 @@ test("a trial publishes outputs and links Cards", async () => {
   );
   expect(rows).toEqual([
     { actual: 1n, probability: null },
+    { actual: null, probability: null },
     { actual: 0n, probability: 0.2 },
     { actual: null, probability: 0.4 },
+    { actual: 0n, probability: 0.6 },
     { actual: 1n, probability: 0.9 },
   ]);
 });

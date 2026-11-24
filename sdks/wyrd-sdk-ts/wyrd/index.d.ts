@@ -966,11 +966,13 @@ export declare class NativeExperimentRun {
    */
   logJson(valueJson: string, path: string): Promise<NativeLifecycleResult>
   /**
-   * Append one single-batch Arrow IPC stream to the table output `name`.
+   * Append the rows of one Arrow IPC stream to the table output `name`,
+   * batch by batch: every batch of a chunked Table, or none for a typed
+   * empty one, which still binds the output.
    *
    * # Errors
-   * Returns a napi error when the bytes are not one single-batch Arrow IPC
-   * stream or the output cannot be serialized.
+   * Returns a napi error when the bytes are not an Arrow IPC stream or the
+   * output cannot be serialized.
    */
   logTable(name: string, batchIpc: Buffer, layoutJson?: string | undefined | null): Promise<NativeLifecycleResult>
   /**

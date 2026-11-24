@@ -4745,7 +4745,7 @@ export class ExperimentRun {
    * Append rows to the Run's native table output `name`; the first call
    * registers its Bifrost table from the rows' Arrow schema.
    *
-   * @param data - An Arrow `RecordBatch` or `Table`.
+   * @param data - An Arrow `RecordBatch`, or a `Table` of any number of batches.
    * @param options - `name`, the logical output name; `layout`, the table's physical layout on first registration.
    * @returns The resolved Bifrost table the rows land in.
    * @throws {@link WyrdError} for a schema that differs from the registered one.

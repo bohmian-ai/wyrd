@@ -1,7 +1,7 @@
 //! Thin napi projection of the shared Experiment tracking client.
 //!
-//! Node passes records, options and queries as JSON text and table rows as a
-//! single-batch Arrow IPC stream; both decode into the typed `wyrd-spec`
+//! Node passes records, options and queries as JSON text and table rows as an
+//! Arrow IPC stream; both decode into the typed `wyrd-spec`
 //! contracts here. Validation, the writer, delivery, hardware sampling,
 //! publication and every read stay in [`wyrd_client::experiments`]. Results
 //! project through [`NativeLifecycleResult`] and [`NativeWyrdError`], so
@@ -46,6 +46,30 @@ fn closed(run_id: &RunId) -> WyrdError {
         message: "this handle has ended its Run and records nothing more".to_owned(),
         details: serde_json::json!({ "run_id": run_id.as_str() }),
     }
+}
+
+/// The batches of an Arrow IPC stream, in order, without copying their
+/// rows: a chunked Table's non-empty batches, or one empty batch of its
+/// schema when it has no rows, so a typed empty Table still binds its output.
+///
+/// # Errors
+/// Returns a napi error when the bytes are not an Arrow IPC stream.
+fn table_batches(ipc: &[u8]) -> napi::Result<Vec<arrow::record_batch::RecordBatch>> {
+    let reason = |error: arrow::error::ArrowError| napi::Error::from_reason(error.to_string());
+    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None)
+        .map_err(reason)?;
+    let schema = reader.schema();
+    let mut batches = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(reason)?;
+        if batch.num_rows() > 0 {
+            batches.push(batch);
+        }
+    }
+    if batches.is_empty() {
+        batches.push(arrow::record_batch::RecordBatch::new_empty(schema));
+    }
+    Ok(batches)
 }
 
 /// The step and observation instant a name-to-value metric mapping shares.
@@ -572,11 +596,13 @@ impl NativeExperimentRun {
         })
     }
 
-    /// Append one single-batch Arrow IPC stream to the table output `name`.
+    /// Append the rows of one Arrow IPC stream to the table output `name`,
+    /// batch by batch: every batch of a chunked Table, or none for a typed
+    /// empty one, which still binds the output.
     ///
     /// # Errors
-    /// Returns a napi error when the bytes are not one single-batch Arrow IPC
-    /// stream or the output cannot be serialized.
+    /// Returns a napi error when the bytes are not an Arrow IPC stream or the
+    /// output cannot be serialized.
     #[napi]
     pub fn log_table<'env>(
         &self,
@@ -586,13 +612,20 @@ impl NativeExperimentRun {
         layout_json: Option<String>,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let run_id = self.run_id.clone();
-        let batch = crate::decode_batch_ipc(&batch_ipc)?;
+        let batches = table_batches(&batch_ipc)?;
         self.publish(env, async move |run| {
-            let layout = layout_json
+            let mut layout = layout_json
                 .map(|layout| decode::<PhysicalLayoutWire>("table.layout", &layout))
                 .transpose()?;
             on_open(&run, &run_id, async |run| {
-                run.log_table(&name, &batch, layout).await
+                // Each batch is one append; one refused after others were
+                // accepted is the explicit partial failure the shared client
+                // reports, and the layout is checked once, with the first.
+                let mut output = None;
+                for batch in &batches {
+                    output = Some(run.log_table(&name, batch, layout.take()).await?);
+                }
+                output.ok_or_else(|| WyrdError::internal("a table always has a batch"))
             })
             .await
         })

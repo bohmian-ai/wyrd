@@ -8,12 +8,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Int8Array, Scalar, make_array};
-use arrow::compute::kernels::cmp::neq;
-use arrow::compute::kernels::numeric::sub;
-use arrow::compute::{CastOptions, cast_with_options};
+use arrow::compute::{CastOptions, cast_without_fractional_truncation};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use arrow::error::ArrowError;
 use arrow::json::ReaderBuilder;
 use arrow::record_batch::RecordBatch;
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -216,6 +212,10 @@ pub(super) fn cast_schema(source: &Schema, target: &Schema) -> Result<(), WyrdEr
 /// `batch` under `schema`, each column cast with Arrow's own cast kernel; a
 /// batch already of `schema` is returned unchanged, sharing its buffers.
 ///
+/// A float or decimal with a fraction does not convert to an integer type,
+/// wherever it sits in the column, as Arrow's
+/// [`cast_without_fractional_truncation`] refuses it.
+///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `schema` names other
 /// columns, a value does not convert, a fractional value would be truncated
@@ -236,97 +236,12 @@ pub(super) fn cast_batch(
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| cast_column(column, field, &options))
+        .map(|(column, field)| {
+            cast_without_fractional_truncation(column, field.data_type(), &options)
+                .map_err(|error| invalid(format!("column {}: {error}", field.name())))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     RecordBatch::try_new(Arc::clone(schema), columns).map_err(|error| invalid(error.to_string()))
-}
-
-/// `column` cast to `field`'s type, refusing a fractional value an integer
-/// type would truncate.
-///
-/// Arrow's numeric cast truncates `1.5` to `1` even when it errors on
-/// overflow, at the top level and at leaves inside lists and structs alike;
-/// [`truncates`] checks every such leaf.
-///
-/// # Errors
-/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a value does not convert
-/// or would be truncated.
-fn cast_column(
-    column: &ArrayRef,
-    field: &Field,
-    options: &CastOptions<'_>,
-) -> Result<ArrayRef, WyrdError> {
-    let cast = cast_with_options(column, field.data_type(), options)
-        .map_err(|error| invalid(error.to_string()))?;
-    if truncates(column.as_ref(), cast.as_ref(), options)
-        .map_err(|error| invalid(error.to_string()))?
-    {
-        return Err(invalid(format!(
-            "column {} holds a fractional value {} would truncate",
-            field.name(),
-            field.data_type()
-        )));
-    }
-    Ok(cast)
-}
-
-/// Whether casting `source` to `cast` truncated a fractional value at any
-/// numeric leaf, including leaves inside lists, maps and structs.
-///
-/// A floating or decimal leaf cast to an integer type is cast back; it
-/// truncated where the difference from the input is non-zero, so `-0.0`
-/// converting to `0` is exact. Struct children pair as Arrow's cast pairs
-/// them: by name when every target name is in the source, otherwise in order.
-///
-/// # Errors
-/// Returns the Arrow error when the leaf cannot be cast back or compared.
-fn truncates(
-    source: &dyn Array,
-    cast: &dyn Array,
-    options: &CastOptions<'_>,
-) -> Result<bool, ArrowError> {
-    let from = source.data_type();
-    let fractional = from.is_floating()
-        || matches!(
-            from,
-            DataType::Decimal32(..)
-                | DataType::Decimal64(..)
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-        );
-    if fractional && cast.data_type().is_integer() {
-        let back = cast_with_options(cast, from, options)?;
-        let change = sub(&back, &source)?;
-        let zero = cast_with_options(&Int8Array::from(vec![0]), change.data_type(), options)?;
-        return Ok(neq(&change, &Scalar::new(zero))?.true_count() > 0);
-    }
-    if let (Some(from), Some(to)) = (source.as_struct_opt(), cast.as_struct_opt()) {
-        let by_name = to
-            .column_names()
-            .iter()
-            .all(|name| from.column_by_name(name).is_some());
-        for (index, (name, child)) in to.column_names().into_iter().zip(to.columns()).enumerate() {
-            let paired = if by_name {
-                from.column_by_name(name)
-            } else {
-                from.columns().get(index)
-            };
-            if let Some(paired) = paired
-                && truncates(paired.as_ref(), child.as_ref(), options)?
-            {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    match (source.to_data().child_data(), cast.to_data().child_data()) {
-        ([from], [to]) => truncates(
-            make_array(from.clone()).as_ref(),
-            make_array(to.clone()).as_ref(),
-            options,
-        ),
-        _ => Ok(false),
-    }
 }
 
 /// The refusal of invalid table rows.
@@ -339,8 +254,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
-        StructArray,
+        Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, DictionaryArray, Float64Array,
+        Int8Array, Int64Array, ListArray, StringArray, StructArray,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -608,6 +523,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(4), None]
         );
+
+        // Decimal and dictionary-encoded sources follow it too.
+        let decimals = |values: Vec<Option<i128>>| {
+            Arc::new(
+                Decimal128Array::from(values)
+                    .with_precision_and_scale(5, 2)
+                    .expect("decimals build"),
+            ) as ArrayRef
+        };
+        let plain = Field::new("d", DataType::Int64, true);
+        let (lossy, target) = record("d", plain.clone(), decimals(vec![Some(150)]));
+        let lossy = cast_batch(&lossy, &target).expect_err("a decimal 1.50 is refused");
+        assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let (exact, target) = record("d", plain.clone(), decimals(vec![Some(200), None]));
+        let exact = cast_batch(&exact, &target).expect("a decimal 2.00 converts");
+        assert_eq!(
+            exact
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(2), None]
+        );
+        let encoded = |keys: Vec<Option<i8>>, values: Vec<Option<f64>>| {
+            Arc::new(DictionaryArray::new(Int8Array::from(keys), floats(values))) as ArrayRef
+        };
+        let (lossy, target) = record("d", plain.clone(), encoded(vec![Some(0)], vec![Some(1.5)]));
+        let lossy = cast_batch(&lossy, &target).expect_err("an encoded 1.5 is refused");
+        assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let (exact, target) = record(
+            "d",
+            plain,
+            encoded(vec![Some(1), None, Some(0)], vec![Some(-0.0), Some(2.0)]),
+        );
+        let exact = cast_batch(&exact, &target).expect("encoded whole values convert");
+        assert_eq!(
+            exact
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(2), None, Some(0)]
+        );
+
         let widened = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Float64,

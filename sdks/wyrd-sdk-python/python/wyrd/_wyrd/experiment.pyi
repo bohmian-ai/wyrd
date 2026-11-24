@@ -649,9 +649,11 @@ class ExperimentRun:
             WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for an invalid
                 name or a reserved column, for ``TableData`` whose types
                 cannot be inferred (an empty or all-null column, or mixed
-                kinds) without ``schema``, or that does not fit
+                kinds) without ``schema``, or data that does not fit
                 ``schema``, and Bifrost's refusal of the schema, layout or
-                rows.
+                rows. Rows accepted before a failure stay; once any row of
+                the call may be durable, the failure also stops the Run's
+                recording, so ``end`` raises it and the Run stays running.
         """
         ...
     def log_text(self, text: str, path: str) -> CardRef:

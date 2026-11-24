@@ -5,8 +5,9 @@
 //! [`wyrd_client::experiments`]. The shared client owns validation, the
 //! writer, delivery, hardware sampling and publication; this module only
 //! projects them. Reads return native classes wrapping the shared client's
-//! records. Matplotlib figures and dataframes are converted by the private
-//! `wyrd.experiment._convert` helpers, and Card holders are declared through
+//! records. Matplotlib figures and table schemas are converted by the private
+//! `wyrd.experiment._convert` helpers, framework tables leave as Arrow IPC
+//! through the Data interface detection, and Card holders are declared through
 //! `wyrd.cards.Cards`, before their bytes or exact references reach the
 //! shared client.
 
@@ -16,7 +17,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyKeyboardInterrupt;
+use pyo3::exceptions::{PyKeyboardInterrupt, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyMapping, PyModule, PyString,
@@ -33,6 +34,7 @@ use wyrd_client::experiments::{
     Recording, ResumeRun, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunId, RunQuery,
     RunRecord, RunStatus, RunSummary, RunTableOutput, StartRun, TableData,
 };
+use wyrd_interfaces::data::dtype::{DataSourceKind, detect_data_source, is_framework_class};
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
@@ -1310,6 +1312,49 @@ impl PyExperimentRun {
         Ok(root.extract::<CardRefPy>()?)
     }
 
+    /// The Arrow IPC stream of a pyarrow `Table` or `RecordBatch`, or of a
+    /// pandas or polars `DataFrame` as the Data interface detection
+    /// classifies it, one batch per chunk, without combining them.
+    ///
+    /// # Errors
+    /// Raises `TypeError` for any other value, then the framework's export
+    /// errors.
+    fn table_stream(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let pyarrow = py.import("pyarrow")?;
+        let table = if is_framework_class(py, data, "pyarrow", "RecordBatch")? {
+            pyarrow
+                .getattr("Table")?
+                .call_method1("from_batches", ([data],))?
+        } else {
+            match detect_data_source(py, data) {
+                Ok(DataSourceKind::Arrow) => data.clone(),
+                Ok(DataSourceKind::Pandas) => {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("preserve_index", false)?;
+                    pyarrow
+                        .getattr("Table")?
+                        .call_method("from_pandas", (data,), Some(&kwargs))?
+                }
+                Ok(DataSourceKind::Polars) => data.call_method0("to_arrow")?,
+                _ => {
+                    return Err(PyTypeError::new_err(format!(
+                        "log_table takes a pyarrow Table or RecordBatch, a pandas DataFrame, \
+                         or a polars DataFrame; convert {} explicitly",
+                        data.get_type().name()?
+                    )));
+                }
+            }
+        };
+        let sink = pyarrow.call_method0("BufferOutputStream")?;
+        let writer = py
+            .import("pyarrow.ipc")?
+            .call_method1("new_stream", (&sink, table.getattr("schema")?))?;
+        writer.call_method1("write_table", (&table,))?;
+        writer.call_method0("close")?;
+        let stream = sink.call_method0("getvalue")?.call_method0("to_pybytes")?;
+        Ok(stream.cast_into::<PyBytes>()?.as_bytes().to_vec())
+    }
+
     /// Call one private `wyrd.experiment._convert` helper.
     ///
     /// # Errors
@@ -1326,6 +1371,14 @@ impl PyExperimentRun {
             .call1(args)?
             .cast_into::<PyBytes>()?)
     }
+}
+
+/// The representation table `data` reaches the shared client in.
+enum Rows {
+    /// Portable rows, typed into one batch.
+    Portable(arrow::record_batch::RecordBatch),
+    /// A framework table's Arrow IPC stream.
+    Stream(Vec<u8>),
 }
 
 #[pymethods]
@@ -1562,9 +1615,9 @@ impl PyExperimentRun {
         Ok(CardRefPy(card))
     }
 
-    /// Append portable `TableData` rows, typed by `schema` or inferred, or a
-    /// pyarrow, pandas or polars table cast to `schema` first when given, to
-    /// the Run's table output `name`.
+    /// Append portable `TableData` rows, typed by `schema` or inferred, or
+    /// every chunk of a pyarrow, pandas or polars table, cast to `schema`
+    /// when given, to the Run's table output `name` as one shared call.
     ///
     /// # Errors
     /// Raises `TypeError` for unsupported `data`, then the shared client's
@@ -1578,21 +1631,19 @@ impl PyExperimentRun {
         schema: Option<&Bound<'_, PyAny>>,
         layout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRunTableOutput> {
-        let batch = if let Ok(rows) = data.cast::<PyTableData>() {
-            let schema = schema
-                .map(|schema| {
-                    let ipc = Self::convert(py, "schema_ipc", (schema,))?;
-                    Ok::<_, PyErr>(
-                        crate::bifrost::decode_batch_ipc(ipc.as_bytes())
-                            .map_err(PyErr::from)?
-                            .schema(),
-                    )
-                })
-                .transpose()?;
-            edge(rows.get().0.to_batch(schema))?
-        } else {
-            let batch_ipc = Self::convert(py, "table_ipc", (data, schema))?;
-            crate::bifrost::decode_batch_ipc(batch_ipc.as_bytes()).map_err(PyErr::from)?
+        let schema = schema
+            .map(|schema| {
+                let ipc = Self::convert(py, "schema_ipc", (schema,))?;
+                Ok::<_, PyErr>(
+                    crate::bifrost::decode_batch_ipc(ipc.as_bytes())
+                        .map_err(PyErr::from)?
+                        .schema(),
+                )
+            })
+            .transpose()?;
+        let rows = match data.cast::<PyTableData>() {
+            Ok(rows) => Rows::Portable(edge(rows.get().0.to_batch(schema.clone()))?),
+            Err(_) => Rows::Stream(Self::table_stream(py, data)?),
         };
         let layout = layout
             .map(|layout| decode::<PhysicalLayoutWire>("table.layout", layout))
@@ -1601,7 +1652,10 @@ impl PyExperimentRun {
         let output = edge(crate::trace::block_on(py, async {
             let run = self.run.read().await;
             let run = run.as_ref().ok_or_else(|| closed(&self.run_id))?;
-            run.log_table(name, &batch, layout).await
+            match rows {
+                Rows::Portable(batch) => run.log_table(name, &batch, layout).await,
+                Rows::Stream(ipc) => run.log_table_ipc(name, &ipc, schema, layout).await,
+            }
         }))?;
         Ok(PyRunTableOutput(output))
     }

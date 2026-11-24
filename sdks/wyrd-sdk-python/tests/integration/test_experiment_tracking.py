@@ -411,6 +411,59 @@ def test_a_trial_publishes_outputs_and_links_cards(
         {"actual": 1, "probability": 0.9},
     ]
 
+    def notes(*values: str | None) -> pa.Table:
+        return pa.table({"note": pa.array(values, pa.string())})
+
+    # The same values at other chunk boundaries, and from pandas or polars,
+    # append in order to one output without being combined first.
+    with start_run("py-churn", run_name="chunked") as chunked:
+        chunked_id = chunked.run_id
+        whole = chunked.log_table(notes("a", "b", None), name="notes")
+        for data in (
+            pa.concat_tables([notes("a"), notes(), notes("b", None)]),
+            pd.DataFrame({"note": pd.array(["a", "b", None], dtype="string")}),
+            pl.concat(
+                [pl.DataFrame({"note": ["a"]}), pl.DataFrame({"note": ["b", None]})],
+                rechunk=False,
+            ),
+        ):
+            assert chunked.log_table(data, name="notes") == whole
+    (output,) = read_until(chunked_id, complete).table_outputs
+    assert (output.name, output.expected_rows) == ("notes", 12)
+    landed = bifrost.sql(
+        f"SELECT note FROM {whole.table_name} WHERE run_id = $1 ORDER BY note NULLS FIRST",
+        [chunked_id],
+    ).to_arrow()
+    assert landed.column("note").to_pylist() == [None] * 4 + ["a"] * 4 + ["b"] * 4
+
+    # A row over the frame ceiling is refused. Rows accepted before it in the
+    # same call stay, exactly once, and the Run can no longer finish; a
+    # refusal before anything was accepted leaves the Run recording.
+    oversized = "x" * (5 * 1024 * 1024)
+    for data, accepted in (
+        (pa.concat_tables([notes("accepted"), notes(oversized)]), ["accepted"]),
+        (notes("first", "second", oversized), ["first", "second"]),
+        (pa.concat_tables([notes(oversized), notes("never sent")]), []),
+    ):
+        partial = start_run("py-churn", run_name="partial")
+        output = partial.log_table(notes(), name="notes")
+        with pytest.raises(WyrdError) as refused:
+            partial.log_table(data, name="notes")
+        assert refused.value.code == "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE"
+        landed = bifrost.sql(
+            f"SELECT note FROM {output.table_name} WHERE run_id = $1 ORDER BY note",
+            [partial.run_id],
+        ).to_arrow()
+        assert landed.column("note").to_pylist() == sorted(accepted)
+        if accepted:
+            with pytest.raises(WyrdError) as failed:
+                partial.end()
+            assert failed.value.code == "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE"
+            assert get_run(partial.run_id).status == "running"
+        else:
+            partial.log_table(notes("recovered"), name="notes")
+            assert partial.end().status == "finished"
+
 
 def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
     """Ordered scalar/null rows land as typed columns; ambiguous or malformed rows are refused."""

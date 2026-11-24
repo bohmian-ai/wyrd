@@ -19,6 +19,7 @@ use wyrd_spec::vala::ids::TableVersion;
 use crate::config::QueueConfig;
 use crate::error::WyrdQueueError;
 use crate::producer::{ClientByteBudget, ClientByteGuard};
+use crate::queue::frame_leading;
 use crate::sink::{BatchSink, DurableBatchAck, OwnedIpcBytes, SealedBatch, SinkError};
 
 /// Attempts one identical sealed batch is sent before its ambiguity is fatal.
@@ -91,8 +92,54 @@ impl SealedBatchSender {
         batch: &RecordBatch,
     ) -> Result<DurableBatchAck, WyrdQueueError> {
         let frame = encode_ipc(batch, self.config.max_message_bytes)?;
+        self.seal(table, table_version, frame, batch.num_rows())
+            .await
+    }
+
+    /// Seals and settles the longest leading slice of `batch` that fits one
+    /// message, returning its durable acknowledgement; its `rows` are how far
+    /// the caller has advanced through `batch`.
+    ///
+    /// This is the bounded counterpart of [`Self::send`] for a batch that may
+    /// exceed the frame ceiling. Only unsent material is divided: the slice
+    /// shares `batch`'s buffers, is found by the same halving every sealed
+    /// representation uses, and, once sealed, keeps its one identity and
+    /// bytes through every resend. A caller sends the rest by calling again
+    /// with the remaining slice, so each acknowledgement can be accounted
+    /// before the next frame is sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`]; [`WyrdQueueError::PayloadTooLarge`] only when the
+    /// first row alone exceeds the ceiling.
+    pub async fn send_leading(
+        &self,
+        table: &str,
+        table_version: TableVersion,
+        batch: &RecordBatch,
+    ) -> Result<DurableBatchAck, WyrdQueueError> {
+        let limit = self.config.max_message_bytes;
+        let (rows, frame) = frame_leading(batch.num_rows(), |rows| {
+            encode_ipc(&batch.slice(0, rows), limit)
+        })?;
+        self.seal(table, table_version, frame, rows).await
+    }
+
+    /// Charges `frame`, holding `rows` rows, to the handle budget and
+    /// settles it under one fresh, stable identity.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`], after encoding.
+    async fn seal(
+        &self,
+        table: &str,
+        table_version: TableVersion,
+        frame: Vec<u8>,
+        rows: usize,
+    ) -> Result<DurableBatchAck, WyrdQueueError> {
         let guard = self.budget.reserve_sealed(frame.len())?;
-        let rows = batch.num_rows() as u64;
+        let rows = rows as u64;
         let sealed = SealedBatch {
             table: table.to_owned(),
             table_version,

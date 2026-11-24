@@ -580,7 +580,8 @@ impl RecordQueue {
     /// The batch shares its selected producer contexts with their rows, so
     /// their admitted charge moves to the batch instead of being reserved
     /// again.
-    /// A chunk that cannot be framed is bisected so every encodable row still
+    /// A chunk that cannot be framed seals its longest framable leading half
+    /// ([`frame_leading`]) and retries the rest, so every encodable row still
     /// seals; a single row that cannot be framed is settled as lost. Rows
     /// already sealed stay in the outbox even when a later chunk fails.
     ///
@@ -605,7 +606,6 @@ impl RecordQueue {
             chunks.push_back(chunk);
         }
         while let Some(mut chunk) = chunks.pop_front() {
-            let producer_traces = producer_traces(&chunk);
             let frame_guard = match self.budget.reserve_sealing(self.config.max_message_bytes) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -614,23 +614,26 @@ impl RecordQueue {
                     return Err(error);
                 }
             };
-            let frame = match self.build_frame(&chunk) {
-                Ok(frame) => frame,
-                Err(_) if chunk.len() > 1 => {
-                    drop(frame_guard);
-                    let right = chunk.split_off(chunk.len() / 2);
-                    chunks.push_front(right);
-                    chunks.push_front(chunk);
-                    continue;
-                }
-                Err(error) => {
-                    drop(frame_guard);
-                    drop(chunk);
-                    self.settle_loss(1, None, error.code());
-                    self.restore_unsealed(chunks.into_iter().flatten().collect());
-                    return Err(error);
-                }
-            };
+            let (framed, frame) =
+                match frame_leading(chunk.len(), |rows| self.build_frame(&chunk[..rows])) {
+                    Ok(framed) => framed,
+                    Err(error) => {
+                        drop(frame_guard);
+                        let rest = chunk.split_off(1);
+                        drop(chunk);
+                        self.settle_loss(1, None, error.code());
+                        self.restore_unsealed(
+                            rest.into_iter()
+                                .chain(chunks.into_iter().flatten())
+                                .collect(),
+                        );
+                        return Err(error);
+                    }
+                };
+            if framed < chunk.len() {
+                chunks.push_front(chunk.split_off(framed));
+            }
+            let producer_traces = producer_traces(&chunk);
             let frame_guard = frame_guard.resize(frame.len()).attach_batch();
             let batch = SealedBatch {
                 table: self.table.clone(),
@@ -687,6 +690,33 @@ impl Flushable for RecordQueue {
         self.seal_and_send()
             .await
             .map(|outcome| outcome.rows_flushed)
+    }
+}
+
+/// Frames the longest leading run of `rows` items that fits one message,
+/// returning how many it took and the frame `frame` built for them.
+///
+/// The whole run is tried first, then its leading half, and so on down to
+/// one item. This is the one subdivision policy every sealed representation
+/// shares: buffered rows and caller-built Arrow batches alike are only ever
+/// divided before anything of them is sent, and always at their front, so
+/// order is kept and the rest can be framed next.
+///
+/// # Errors
+///
+/// Returns the error of framing the first item alone, which no subdivision
+/// can help.
+pub(crate) fn frame_leading<T>(
+    rows: usize,
+    mut frame: impl FnMut(usize) -> Result<T, WyrdQueueError>,
+) -> Result<(usize, T), WyrdQueueError> {
+    let mut take = rows;
+    loop {
+        match frame(take) {
+            Ok(framed) => return Ok((take, framed)),
+            Err(_) if take > 1 => take /= 2,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -753,7 +783,9 @@ mod tests {
     use wyrd_spec::vala::ids::RunId;
 
     use crate::RowPreflight;
+    use crate::sealed_sender::{SealedBatchSender, encode_ipc};
     use crate::sink::MockSink;
+    use wyrd_spec::vala::ids::TableVersion;
 
     /// The preflight over the one-column `id` user schema the tests stage.
     fn preflight() -> RowPreflight {
@@ -987,6 +1019,69 @@ mod tests {
             .await
             .expect("restored later row settles");
         assert_eq!(receipt_ids(&poison_sink.received()), vec![1, 3]);
+
+        // A caller-built Arrow batch over the ceiling is divided by the same
+        // policy, before anything of it is sent: each leading slice is its own
+        // frame, rows keep their order, and every byte is released. A first
+        // row that cannot fit alone is refused with nothing sent.
+        let rows = |payloads: &[usize]| {
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from_iter_values(
+                        (1..=payloads.len()).map(|id| i64::try_from(id).expect("few rows")),
+                    )) as arrow::array::ArrayRef,
+                ),
+                (
+                    "payload",
+                    Arc::new(arrow::array::StringArray::from_iter_values(
+                        payloads.iter().map(|&bytes| "x".repeat(bytes)),
+                    )),
+                ),
+            ])
+            .expect("arrow rows build")
+        };
+        let batch = rows(&[1024; 4]);
+        let one_row = encode_ipc(&batch.slice(0, 1), usize::MAX)
+            .expect("one row encodes")
+            .len();
+        let arrow_sink = Arc::new(MockSink::new());
+        let arrow_budget = ClientByteBudget::new(QueueConfig::DEFAULT_CLIENT_BYTE_LIMIT);
+        let sender = SealedBatchSender::new(
+            arrow_sink.clone(),
+            arrow_budget.clone(),
+            QueueConfig {
+                max_message_bytes: one_row,
+                ..QueueConfig::default()
+            },
+        );
+        let mut sent = 0;
+        while sent < batch.num_rows() {
+            let ack = sender
+                .send_leading(
+                    "events",
+                    TableVersion::INITIAL,
+                    &batch.slice(sent, batch.num_rows() - sent),
+                )
+                .await
+                .expect("each leading slice fits");
+            assert_eq!(ack.rows, 1, "one row fits the ceiling");
+            sent += 1;
+        }
+        assert_eq!(receipt_ids(&arrow_sink.received()), vec![1, 2, 3, 4]);
+        assert_eq!(arrow_budget.used_bytes(), 0);
+        assert!(matches!(
+            sender
+                .send_leading("events", TableVersion::INITIAL, &rows(&[4096, 1]))
+                .await,
+            Err(WyrdQueueError::PayloadTooLarge)
+        ));
+        assert_eq!(
+            arrow_sink.received().len(),
+            4,
+            "the refused row is never sent"
+        );
+        assert_eq!(arrow_budget.used_bytes(), 0);
     }
 
     /// A fixed identity produces the exact deterministic sequence through the
@@ -1187,5 +1282,23 @@ mod tests {
         let attempts = sink.attempted_traces();
         assert_eq!(attempts, vec![vec![trace(7), trace(3)]; 2]);
         assert_eq!(sink.received()[0].producer_traces, attempts[0]);
+
+        // A leading Arrow slice resends its one sealed identity on doubt too.
+        let arrow_sink = Arc::new(MockSink::new());
+        let sender =
+            SealedBatchSender::new(arrow_sink.clone(), budget.clone(), QueueConfig::default());
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..3)) as arrow::array::ArrayRef,
+        )])
+        .expect("arrow rows build");
+        arrow_sink.fail_next(1);
+        let ack = sender
+            .send_leading("events", TableVersion::INITIAL, &batch)
+            .await
+            .expect("the resend settles");
+        let attempted = arrow_sink.attempted();
+        assert_eq!((attempted.len(), attempted[0]), (2, attempted[1]));
+        assert_eq!((ack.batch_id, ack.rows), (attempted[0], 3));
     }
 }

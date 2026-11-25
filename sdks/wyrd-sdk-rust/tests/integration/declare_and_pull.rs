@@ -317,6 +317,42 @@ async fn latest_version_resolves_to_the_declared_card() {
     deployment.shutdown().await;
 }
 
+/// A Card list names what each listed Service is from its description,
+/// in the same page read; a Card of any other kind lists none.
+///
+/// # Panics
+/// Panics when a list fails or a description differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_listed_service_names_its_description() {
+    let deployment = Deployment::start().await;
+    let cards = deployment.cards().await;
+    declare_desk(&cards).await;
+    let listed = |kind: CardKind, name: &str| ListCardsRequest {
+        kind: Some(kind),
+        name: Some(name.parse().expect("name parses")),
+        version_range: None,
+        status: None,
+        filter: None,
+        include_prerelease: false,
+        limit: None,
+        cursor: None,
+    };
+
+    let desk = cards
+        .list(listed(CardKind::Service, "support-desk"))
+        .await
+        .expect("the desk lists");
+    let model = cards
+        .list(listed(CardKind::Model, "support-model"))
+        .await
+        .expect("the model lists");
+
+    assert_eq!(desk.items[0].description.as_deref(), Some("Support agent"));
+    assert_eq!(model.items[0].description, None);
+    deployment.shutdown().await;
+}
+
 /// Registering the unchanged graph again keeps its root. The desk's only
 /// binding has no schedule Trigger, so no binding is projected either time.
 ///

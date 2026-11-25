@@ -3188,7 +3188,9 @@ query Bifrost: Card listing, hydration, downloads, verifier Card resolution,
 workspace Artifact files, and drift baseline fitting serve a Card's
 declared files that storage completed, from its PostgreSQL manifest, read in
 the Card's own tenant transaction. Activation re-verifies each declared
-upload and records it before the Card turns `Active`.
+upload and records it before the Card turns `Active`. Each Card listing
+summary carries a Service Card's `spec.description` as `description`,
+projected from the same row; every other kind carries none.
 
 ### Idempotency
 

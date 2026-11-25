@@ -660,7 +660,8 @@ fn verify_card_hashes(
 /// Project one stored registry row onto its metadata-only list summary.
 ///
 /// The summary carries the flat `kind`/`name`/`version` identity, its UID,
-/// hashes, lifecycle, and timestamps; it never reads the Card blob.
+/// hashes, lifecycle, and timestamps, plus a Service's `spec.description`
+/// from the row's own spec column; it never reads the Card blob.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when the stored status, kind,
@@ -670,10 +671,19 @@ fn verify_card_hashes(
 fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
     let status = CardStatus::from_db_str(&row.status)
         .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
+    let kind = CardKind::from_wire_name(&row.kind)
+        .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))?;
+    let description = (kind == CardKind::Service)
+        .then(|| {
+            row.spec
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten()
+        .map(str::to_owned);
     Ok(CardSummary {
         card_uid: CardUid::from_uuid(row.card_uid).map_err(WyrdError::from_card_uid_error)?,
-        kind: CardKind::from_wire_name(&row.kind)
-            .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))?,
+        kind,
         name: CardName::new(row.name.clone())
             .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?,
         version: row
@@ -682,6 +692,7 @@ fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
             .map_err(|error| WyrdError::registry_invalid_version_block(error.to_string()))?,
         spec_hash: row.spec_hash.clone(),
         artifact_hash: row.artifact_hash.clone(),
+        description,
         status: lifecycle_status(status),
         created_at: row.created_at,
         updated_at: row.updated_at,

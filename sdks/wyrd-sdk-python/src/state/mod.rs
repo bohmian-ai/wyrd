@@ -1686,6 +1686,12 @@ impl PyCardSummary {
         self.inner.artifact_hash.as_deref()
     }
 
+    /// A Service Card's description; `None` for other kinds.
+    #[getter]
+    fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
+    }
+
     /// Server lifecycle status.
     #[getter]
     fn status(&self) -> &'static str {

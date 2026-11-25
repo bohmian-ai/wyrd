@@ -1230,6 +1230,8 @@ class CardSummary:
         spec_hash: BLAKE3 hash of the Card spec.
         artifact_hash: BLAKE3 hash of the artifact manifest, or `None` for a
             Card without artifacts.
+        description: a Service Card's description, or `None` for any other
+            kind and for a Service without one.
         status: lifecycle status: ``"pending"``, ``"active"``,
             ``"deprecated"``, ``"failed"``, ``"expired"``, or ``"deleted"``.
         created_at: RFC 3339 creation time.
@@ -1242,6 +1244,7 @@ class CardSummary:
     version: str
     spec_hash: str
     artifact_hash: str | None
+    description: str | None
     status: str
     created_at: str
     updated_at: str

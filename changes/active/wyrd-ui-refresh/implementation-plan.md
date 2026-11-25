@@ -395,3 +395,23 @@ apply them (see Implementer invocation), and each Codex task review checks them
    exact aggregates. It adds a query-count regression test and records a
    page → queries table in evidence. At integration the orchestrator audits the
    remaining UI Bifrost routes that no task touched.
+- 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant
+  admin Settings page, "Data expiration", in the existing Secrets list pattern: a row
+  per expirable table with policy, effective horizon and inline set/clear. This ruling
+  is its reference in place of a mock. TASK-009 Forge selection reads the live
+  Iceberg snapshot's manifests, pruned by manifest-list partition summaries. It does
+  not read vala.file_list, because rewrite outputs have no file_list rows.
+- 2026-11-25, maintainer, TASK-004 Usage: the page shows the spec's 8 server sources in
+  the mock's layout; the UI never regroups them into the mock's 4 groups. The Retained
+  storage card shows "Stored, compressed" from a server-owned measure. "Accepted data
+  it holds" and "Compression" show "Not measured". Stored bytes come from the live
+  Iceberg snapshot's data files plus the tenant object inventory, never from summing
+  vala.file_list.
+- 2026-11-25, TASK-007: requested query profiles are recorded by the Oracle through a
+  `QueryProfileRecorder` on `OracleBuildConfig`, at the terminal settle and on
+  pre-stream failures, so timeouts before the first batch still reach history.
+  Integration with TASK-003 checks the shared seams in oracle/mod.rs and query_stream.rs.
+- 2026-11-25, maintainer, TASK-002 Overview: the Service description line is shown as
+  the mock does. `CardSummary` gains `description: Option<String>`, projected from
+  `ServiceSpec.description` for Service Cards only and None for every other kind. It is
+  filled in the same list read and carried through every SDK and wyrd-design.md.

@@ -88,9 +88,11 @@ These are not open for discussion in a task or review.
   enterprise cloud share one code path with full tenant separation.
   "Single-server" means one logical `wyrd-server` surface, possibly many
   replicas and `WYRD_TARGET` pods. No private enterprise code, keys, or gates.
-- **Agent-first.** MCP, CLI, HTTP, schemas, stable errors, and
-  machine-readable docs are primary. The UI never owns a workflow. MCP read
-  tools are always available; write tools need explicit scopes. Design every
+- **Agent-first.** HTTP, CLI, schemas, stable errors, and machine-readable
+  docs are primary; each capability's approved spec names its surfaces, and
+  not every capability is exposed over MCP. The UI never owns a workflow.
+  Where a capability ships MCP, its read tools are always available and write
+  tools need explicit scopes. Design every
   surface for ML engineers, data scientists, platform teams, and agents: a
   careful, literal reader who cannot ask for clarification.
 - **Cards.** Envelope `apiVersion: wyrd/v1`, `metadata`, `kind`, `spec`,

@@ -124,6 +124,15 @@ service resumes in the real process/deployment topology. Do not turn a local
 component failure into a shared-service outage unless authority requires it.
 Check mandatory performance evidence when applicable, not just functional tests.
 
+For UI work, hold production against the approved mock, which is the source of
+truth. Every difference without a cited spec or security contradiction or a
+recorded user ruling is a finding. For every UI route that reads Bifrost, verify
+the query audit independently of the task's own table. Trace the load functions
+and BFF routes, and count the actual queries per page load and interaction.
+Report N+1, per-panel or per-row fan-out, repeated reads, missing tenant or
+time-range pruning predicates, browser/BFF-side aggregation, inexact aggregates,
+or a missing query-count regression test (`wyrd-ui` § Frontend rules).
+
 Treat recorded failure diagnoses as claims: the cause must explain the trace
 and the fix must sit at the shared owner. Check diagnostic requirements from
 `wyrd-implement` for unexpected failures; an expected TDD RED is not such a

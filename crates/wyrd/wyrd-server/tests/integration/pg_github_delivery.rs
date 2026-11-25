@@ -8,11 +8,16 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
+use wyrd_runtime::Permission;
+use wyrd_runtime::permission::{Action, Resource};
+use wyrd_spec::auth::PermissionScope;
+use wyrd_testing::Bootstrap;
 use wyrd_testing::github::DeliveryFault;
 
 use super::pg_github_pull_request_extraction::{
@@ -326,6 +331,13 @@ async fn a_code_review_report_becomes_one_check_and_one_comment_review() {
         "the suggestion replaces exactly the anchored line: {body}"
     );
 
+    reads_and_assesses_the_review(&deployment, execution).await;
+    assert_eq!(
+        reviews_of(&deployment, execution).len(),
+        1,
+        "feedback never re-delivers the review"
+    );
+
     let Delivered { check, served } = &shown["wyrd/incomplete-review"];
     assert_eq!(served["result"]["outcome"]["verdict"], "failed", "{served}");
     assert_eq!(check["conclusion"], "failure", "{check}");
@@ -347,6 +359,248 @@ async fn a_code_review_report_becomes_one_check_and_one_comment_review() {
     );
     assert_eq!(reviews[0]["event"], "COMMENT");
     assert_eq!(reviews[0]["comments"], json!([]), "with nothing inline");
+}
+
+/// `method uri` with optional JSON `body` as the holder of `jwt`; the
+/// status and JSON answer.
+///
+/// # Panics
+/// Panics when the request does not answer JSON.
+async fn send(
+    deployment: &Deployment,
+    jwt: &str,
+    method: Method,
+    uri: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let response = deployment
+        .server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("request answers");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("body reads");
+    (status, serde_json::from_slice(&bytes).expect("JSON answer"))
+}
+
+/// The review reader of the agent-review `execution`: details name the
+/// selected report and place each finding exactly as delivery did, each
+/// retained anchor pointing at source text inside the extraction; then a
+/// principal holding `executions:write` saves, replays, revises, and
+/// conflicts on one finding, which the editor reads as another author's
+/// over HTTP and MCP, while the editor's own save is refused.
+///
+/// # Panics
+/// Panics when an inspection, receipt, page or refusal differs.
+async fn reads_and_assesses_the_review(deployment: &Deployment, execution: &str) {
+    let details = deployment.get(&details_uri(execution)).await;
+    let review = &details["review"];
+    assert_eq!(
+        (&review["state"], &review["source"]),
+        (&json!("selected"), &json!({"step": "review"})),
+        "{review}"
+    );
+    let findings = review["findings"].as_array().expect("findings");
+    let by_id = |id: &str| {
+        findings
+            .iter()
+            .find(|finding| finding["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {review}"))
+    };
+    assert_eq!(
+        by_id("F-1")["comment"],
+        json!({"placement": "inline", "suggestion": true})
+    );
+    assert_eq!(by_id("F-2")["comment"], json!({"placement": "summary"}));
+    assert_eq!(by_id("F-3")["comment"], json!({"placement": "summary"}));
+    assert_eq!(by_id("F-3")["anchors"], json!([]));
+    for (id, reason) in [
+        ("F-4", "anchor_commit_mismatch"),
+        ("F-5", "anchor_out_of_range"),
+        ("F-6", "anchor_path_unknown"),
+    ] {
+        assert_eq!(
+            by_id(id)["comment"],
+            json!({"placement": "refused", "reason": reason}),
+            "delivery refused {id} the same way"
+        );
+    }
+    let pr = details["outcome"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["id"] == "pr")
+        .expect("the extraction step");
+    let anchor = &by_id("F-1")["anchors"][0];
+    assert_eq!(
+        (
+            &anchor["role"],
+            &anchor["source"]["state"],
+            &anchor["source"]["step"]
+        ),
+        (&json!("location"), &json!("retained"), &json!("pr")),
+        "{anchor}"
+    );
+    let text = pr["output"]
+        .pointer(anchor["source"]["pointer"].as_str().expect("pointer"))
+        .and_then(Value::as_str)
+        .expect("the pointer names retained source text");
+    assert!(text.contains("lookupUser(id.trim())"), "{text}");
+
+    let target = json!({"step": "review", "finding": "F-1"});
+    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let (status, refused) = send(
+        deployment,
+        &deployment.jwt,
+        Method::PUT,
+        &uri,
+        Some(&json!({"target": target, "assessment": "correct"})),
+    )
+    .await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (
+            StatusCode::FORBIDDEN,
+            &json!("WYRD_PERMISSION_403_DENIED_RBAC")
+        ),
+        "the editor holds executions:read only: {refused}"
+    );
+    deployment
+        .server
+        .seed_role(
+            "finding_assessor",
+            &[Permission {
+                resource: Resource::Executions,
+                action: Action::Write,
+                scope: PermissionScope::All,
+            }],
+        )
+        .await
+        .expect("the assessor role seeds");
+    let Bootstrap::User { jwt: assessor, .. } = deployment
+        .server
+        .bootstrap_user("finding-assessor", &["editor", "finding_assessor"])
+        .await
+        .expect("the assessor bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let saved = |status: StatusCode, answer: &Value| {
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer.clone()
+    };
+    let first_body =
+        json!({"target": target, "assessment": "incorrect", "note": "The id is trimmed upstream."});
+    let (status, answer) = send(deployment, &assessor, Method::PUT, &uri, Some(&first_body)).await;
+    let first = saved(status, &answer);
+    assert_eq!(
+        (
+            &first["revision"],
+            &first["assessment"],
+            &first["author"]["principal_kind"]
+        ),
+        (&json!(1), &json!("incorrect"), &json!("user")),
+        "{first}"
+    );
+    let (status, answer) = send(deployment, &assessor, Method::PUT, &uri, Some(&first_body)).await;
+    assert_eq!(
+        saved(status, &answer),
+        first,
+        "an identical save replays the receipt"
+    );
+    let changed = json!({"target": target, "assessment": "not_actionable"});
+    let (status, answer) = send(deployment, &assessor, Method::PUT, &uri, Some(&changed)).await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("WYRD_VERIFICATION_409_FEEDBACK_CONFLICT")
+        ),
+        "a change must name the revision it read: {answer}"
+    );
+    let mut current = changed.clone();
+    current["expected_revision"] = json!(1);
+    let (status, answer) = send(deployment, &assessor, Method::PUT, &uri, Some(&current)).await;
+    let revised = saved(status, &answer);
+    assert_eq!(
+        (&revised["revision"], revised.get("note")),
+        (&json!(2), None),
+        "{revised}"
+    );
+    let mut stale = first_body.clone();
+    stale["expected_revision"] = json!(1);
+    let (status, answer) = send(deployment, &assessor, Method::PUT, &uri, Some(&stale)).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a stale revision changes nothing: {answer}"
+    );
+    let (status, answer) = send(
+        deployment,
+        &assessor,
+        Method::PUT,
+        &uri,
+        Some(&json!({"target": {"step": "review", "finding": "F-9"}, "assessment": "correct"})),
+    )
+    .await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (
+            StatusCode::NOT_FOUND,
+            &json!("WYRD_VERIFICATION_404_FINDING_NOT_FOUND")
+        ),
+        "{answer}"
+    );
+
+    let read = format!("{uri}?step=review&finding=F-1");
+    let (status, mine) = send(deployment, &assessor, Method::GET, &read, None).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!((&mine["mine"], &mine["others"]), (&revised, &json!([])));
+    let theirs = deployment.get(&read).await;
+    assert_eq!(
+        theirs,
+        json!({"others": [revised.clone()]}),
+        "the editor reads it as another's"
+    );
+    let over_mcp = deployment
+        .mcp_call(
+            &deployment.jwt,
+            "verification.get_finding_feedback",
+            json!({"execution_id": execution, "step": "review", "finding": "F-1"}),
+        )
+        .await;
+    assert_eq!(over_mcp, theirs, "MCP serves the same page");
+    let over_mcp = deployment
+        .mcp_call(
+            &assessor,
+            "verification.save_finding_feedback",
+            json!({"execution_id": execution, "target": {"step": "review", "finding": "F-2"},
+                   "assessment": "correct"}),
+        )
+        .await;
+    assert_eq!(
+        (&over_mcp["revision"], &over_mcp["target"]["finding"]),
+        (&json!(1), &json!("F-2")),
+        "{over_mcp}"
+    );
+    assert_eq!(
+        deployment.get(&details_uri(execution)).await["outcome"],
+        details["outcome"],
+        "feedback never changes the report or verdict"
+    );
+}
+
+/// The details route of `execution`.
+fn details_uri(execution: &str) -> String {
+    format!("/v1/verification/executions/{execution}/details")
 }
 
 /// Each execution selects its report from its accepted final outputs: no
@@ -968,13 +1222,15 @@ fn example_citations() -> Value {
 }
 
 /// Run the public `examples/review-a-pull-request` policy, declared as
-/// published, on PR [`PR`] at head `a…` whose reviewer answers `report`;
-/// returns the deployment and the execution's delivered Check.
+/// published, on PR [`PR`] at head `a…`. Exactly `support` independent
+/// sweeps answer with `report`'s candidates; the others find none. The
+/// critic groups each candidate and the authored consensus selects it.
+/// Returns the deployment and the execution's delivered Check.
 ///
 /// # Panics
-/// Panics when the example does not declare or its Check is never
-/// delivered.
-async fn review_example(report: &Value) -> (Deployment, Delivered) {
+/// Panics when the example does not declare, eight sweep items do not
+/// succeed, or its Check is never delivered.
+async fn review_example(report: &Value, support: usize) -> (Deployment, Delivered) {
     let example = |file: &str| {
         std::fs::read_to_string(format!(
             "{}/../../../examples/review-a-pull-request/{file}",
@@ -982,27 +1238,59 @@ async fn review_example(report: &Value) -> (Deployment, Delivered) {
         ))
         .expect("the example file reads")
     };
-    let (repository, verifier, reviewer) = (
+    let (repository, verifier, reviewer, critic) = (
         example("repository.yaml"),
         example("verifier.yaml"),
         example("reviewer.yaml"),
+        example("critic.yaml"),
     );
     let deployment = Deployment::start(&[
         ("policy.yaml", &repository),
         ("verifier.yaml", &verifier),
         ("reviewer.yaml", &reviewer),
+        ("critic.yaml", &critic),
     ])
     .await;
     let head = sha('a');
     deployment.head(&head, &sha('8'), HANDLER_A);
     deployment.compare(&sha('c'), &head, &sha('c'), HANDLER_A, PATCH_A);
+    for sweep in 0..8 {
+        let candidates = json!({
+            "summary": report["summary"], "coverage": report["coverage"],
+            "findings": if sweep < support { report["findings"].clone() } else { json!([]) },
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(format!("REVIEW-SWEEP {sweep}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-sweep", "object": "chat.completion", "created": 1, "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": candidates.to_string()}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })))
+            .mount(&deployment.model)
+            .await;
+    }
+    let groups: Vec<Value> = report["findings"]
+        .as_array()
+        .expect("report findings")
+        .iter()
+        .enumerate()
+        .map(|(index, _)| json!({
+            "primary": {"sweep": 0, "index": index},
+            "support": (0..support).map(|sweep| json!({"sweep": sweep, "index": index})).collect::<Vec<_>>(),
+            "accepted": true, "reason": "The pinned source confirms the candidate.",
+        }))
+        .collect();
+    let critique =
+        json!({"summary": report["summary"], "coverage": report["coverage"], "groups": groups});
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Active changes"))
+        .and(body_string_contains("REVIEW-CRITIC"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "chatcmpl-review", "object": "chat.completion", "created": 1, "model": "gpt-4o",
+            "id": "chatcmpl-critic", "object": "chat.completion", "created": 1, "model": "gpt-4o",
             "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": report.to_string()}}],
+                         "message": {"role": "assistant", "content": critique.to_string()}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })))
         .mount(&deployment.model)
@@ -1012,6 +1300,43 @@ async fn review_example(report: &Value) -> (Deployment, Delivered) {
     let check = shown
         .remove("wyrd/code-review")
         .expect("the example's Check");
+    let details = deployment
+        .get(&format!(
+            "/v1/verification/executions/{}/details",
+            check.check["external_id"].as_str().expect("execution id")
+        ))
+        .await;
+    assert_eq!(
+        details["outcome"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .map(|step| step["id"].as_str().expect("step id"))
+            .collect::<Vec<_>>(),
+        ["pr", "sweeps", "critic", "consensus", "report"],
+        "{details}"
+    );
+    let sweeps = details["outcome"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["id"] == "sweeps")
+        .expect("the sweep step");
+    assert_eq!(sweeps["status"], "succeeded", "{sweeps}");
+    assert_eq!(
+        sweeps["output"]
+            .as_array()
+            .expect("sweep item outputs")
+            .len(),
+        8,
+        "eight sweep items execute successfully"
+    );
+    let calls = deployment
+        .model
+        .received_requests()
+        .await
+        .expect("model requests");
+    assert_eq!(calls.len(), 9, "eight sweeps and one independent critic");
     (deployment, check)
 }
 
@@ -1090,7 +1415,7 @@ async fn the_review_example_cites_the_pinned_pull_request_it_passes() {
         ),
     ] {
         let (deployment, Delivered { check, served }) =
-            review_example(&example_report(complete, &json!([]))).await;
+            review_example(&example_report(complete, &json!([])), 8).await;
         assert_eq!(
             example_decision(&deployment, &check, &served).await,
             (
@@ -1130,7 +1455,7 @@ async fn the_review_example_fails_on_a_high_finding_and_comments_its_fix() {
                       "remediation": {"explanation": "Lower-case the id.",
                                       "suggested_edit": {"location": line, "replacement": fix}}}]);
     let (deployment, Delivered { check, served }) =
-        review_example(&example_report(true, &findings)).await;
+        review_example(&example_report(true, &findings), 8).await;
     assert_eq!(
         example_decision(&deployment, &check, &served).await,
         (
@@ -1156,6 +1481,37 @@ async fn the_review_example_fails_on_a_high_finding_and_comments_its_fix() {
             && body.contains(&format!("```suggestion\n{fix}```")),
         "{body}"
     );
+}
+
+/// The authored policy requires three distinct sweep supporters. Two
+/// matching candidates stay in the analysis but are not published; three
+/// produce the canonical high finding and the failed Check.
+///
+/// # Panics
+/// Panics when the consensus boundary, report or delivery differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_example_requires_three_sweeps_to_publish_a_finding() {
+    let findings = json!([{"id": "case", "severity": "high", "confidence": "high",
+        "title": "Mixed-case ids miss their user", "explanation": "The lookup needs lower-case ids.",
+        "locations": [], "evidence": [], "remediation": null}]);
+    for (support, verdict, conclusion, published) in [
+        (2, "passed", "success", false),
+        (3, "failed", "failure", true),
+    ] {
+        let (_, Delivered { check, served }) =
+            review_example(&example_report(true, &findings), support).await;
+        assert_eq!(served["result"]["outcome"]["verdict"], verdict, "{served}");
+        assert_eq!(check["conclusion"], conclusion, "{check}");
+        assert_eq!(
+            check["output"]["summary"]
+                .as_str()
+                .expect("Check report text")
+                .contains("Mixed-case ids miss their user"),
+            published,
+            "{check}"
+        );
+        assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
+    }
 }
 
 /// A code requirement judged after an approval resumes the execution cites

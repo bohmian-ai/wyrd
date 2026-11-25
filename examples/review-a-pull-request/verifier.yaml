@@ -2,30 +2,93 @@ apiVersion: wyrd/v1
 kind: Verifier
 metadata:
   name: code-review
-  version: 1.0.0
+  version: 1.1.0
 spec:
-  description: An Agent reviews each pull request; it passes when the review is complete with no critical or high findings.
+  description: Eight independent sweeps, an independent critic and three-sweep consensus review the pinned pull request before one final report is judged.
   steps:
-    - id: pr  # the pull request's pinned source, changes and context
+    - id: pr
       action: {kind: extract, extractor: pull_request}
-    - id: review
+    - id: sweeps
       depends_on: [pr]
+      foreach: {count: 8}
       action:
         kind: agent
         agent: ./reviewer.yaml
-        inputs: {pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context}
-        workspace: {/inputs/pr.json: steps.pr.output}  # the whole extraction, readable with fs.read
+        inputs: {sweep: item_index, pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context}
+        workspace: {/inputs/pr.json: steps.pr.output}
+    - id: critic
+      depends_on: [sweeps]
+      action:
+        kind: agent
+        agent: ./critic.yaml
+        inputs: {pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context, sweeps: steps.sweeps.output}
+        workspace: {/inputs/pr.json: steps.pr.output}
+    - id: consensus
+      depends_on: [critic]
+      action:
+        kind: code
+        entrypoint: consolidate
+        inputs: {sweeps: steps.sweeps.output, critique: steps.critic.output}
+        source:
+          inline: |
+            def consolidate(sweeps, critique):
+                if len(sweeps) != 8:
+                    raise ValueError("The review requires eight settled sweeps.")
+                limitations = []
+                for analysis in sweeps + [critique]:
+                    for limitation in analysis["coverage"]["limitations"]:
+                        if limitation not in limitations:
+                            limitations.append(limitation)
+                complete = all(analysis["coverage"]["complete"] for analysis in sweeps + [critique])
+                referenced = set()
+                findings = []
+                decisions = []
+                ids = set()
+                for group in critique["groups"]:
+                    support = set()
+                    for reference in group["support"]:
+                        sweep, index = reference["sweep"], reference["index"]
+                        if not 0 <= sweep < len(sweeps) or not 0 <= index < len(sweeps[sweep]["findings"]):
+                            raise ValueError("The critic referenced an unknown candidate.")
+                        if (sweep, index) in referenced:
+                            raise ValueError("The critic assigned a candidate to more than one group.")
+                        referenced.add((sweep, index))
+                        support.add(sweep)
+                    primary = group["primary"]
+                    key = (primary["sweep"], primary["index"])
+                    if not any(reference == primary for reference in group["support"]):
+                        raise ValueError("The representative must belong to its support group.")
+                    accepted = group["accepted"] and len(support) >= 3
+                    decisions.append({"primary": primary, "supporting_sweeps": sorted(support), "accepted": accepted, "reason": group["reason"] if not group["accepted"] or accepted else "Fewer than three independent sweeps support this finding."})
+                    if accepted:
+                        finding = sweeps[key[0]]["findings"][key[1]]
+                        if finding["id"] in ids:
+                            raise ValueError("Canonical finding ids must be unique.")
+                        ids.add(finding["id"])
+                        findings.append(finding)
+                expected = {(sweep, index) for sweep, analysis in enumerate(sweeps) for index in range(len(analysis["findings"]))}
+                if referenced != expected:
+                    raise ValueError("The critic must account for every sweep candidate.")
+                return {"summary": critique["summary"], "coverage": {"complete": complete, "limitations": limitations}, "findings": findings, "decisions": decisions}
+    - id: report
+      depends_on: [consensus]
+      action:
+        kind: code
+        entrypoint: render
+        inputs: {analysis: steps.consensus.output}
+        source:
+          inline: |
+            def render(analysis):
+                return {"format": "code_review", "version": 1, "summary": analysis["summary"], "coverage": analysis["coverage"], "findings": analysis["findings"]}
   requirements:
     - id: acceptable-review
       statement: The review is complete with no critical or high findings
       check:
         kind: code
         entrypoint: judge
-        inputs: {report: steps.review.output, pr: steps.pr.output.pr}  # the code_review report and the pinned pull request
+        inputs: {report: steps.report.output, pr: steps.pr.output.pr}
         source:
           inline: |
-            # `pull_request` is the extraction's own source slot: these cite the
-            # reviewed head commit and the commit the review compared from.
             CITATIONS = [
                 {"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}},
                 {"slot": "pull_request", "locator": {"json_pointer": "/review/comparison_base"}},

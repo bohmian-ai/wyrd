@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from wyrd.github import GithubConnectionView
 
 REPOSITORY = "bohmian-ai/wyrd-example-py"
-VERIFIER = CardRef(CardKind.Verifier, "code-review", "1.0.0")
 
 
 def waiting_for(view: GithubConnectionView) -> str | None:
@@ -58,14 +57,15 @@ def wait(github: GithubConnection, poll_seconds: float) -> GithubConnectionView 
         time.sleep(poll_seconds)
 
 
-def declare(cards: Cards, view: GithubConnectionView) -> CardRef:
-    """Declare the demo's Repository and return the selected version.
+def declare(cards: Cards, view: GithubConnectionView) -> tuple[CardRef, CardRef]:
+    """Declare the demo's Repository and return it with its exact Verifier.
 
     Raises:
         WyrdError: the server's refusal of the declaration.
         RuntimeError: when the declared version is not selected with exactly
             the seeded Verifier's pull request binding.
     """
+    verifier = cards.get(cards.declare_from_path(Path("review/code-review.yaml")).root).card_ref
     entry = next(e for e in view["repositories"] if e["full_name"].lower() == REPOSITORY)
     card = {
         "apiVersion": "wyrd/v1",
@@ -78,8 +78,8 @@ def declare(cards: Cards, view: GithubConnectionView) -> CardRef:
                 {
                     "verifier": {
                         "kind": "Verifier",
-                        "name": VERIFIER.name,
-                        "version": VERIFIER.version,
+                        "name": verifier.name,
+                        "version": verifier.version,
                     },
                     "runs_on": {"kind": "pull_request"},
                 }
@@ -93,7 +93,6 @@ def declare(cards: Cards, view: GithubConnectionView) -> CardRef:
     declared = cards.get(root)
     selection = (declared.status or {}).get("repository") or {}
     bindings = declared.spec.get("verified_by", [])
-    verifier = cards.get(VERIFIER).card_ref
     bound = [binding["verifier"] for binding in bindings]
     if (
         root.kind != CardKind.Repository
@@ -106,9 +105,9 @@ def declare(cards: Cards, view: GithubConnectionView) -> CardRef:
         or bindings[0].get("runs_on") != {"kind": "pull_request"}
     ):
         raise RuntimeError(
-            f"{root} is not selected with exactly {VERIFIER} on pull requests: {selection} {bindings}"
+            f"{root} is not selected with exactly {verifier} on pull requests: {selection} {bindings}"
         )
-    return root
+    return root, verifier
 
 
 def main() -> int:
@@ -120,13 +119,13 @@ def main() -> int:
                 "review       off: this server has no GitHub App (see CONTRIBUTING.md)", flush=True
             )
             return 0
-        root = declare(Cards(), view)
+        root, verifier = declare(Cards(), view)
     except (WyrdError, RuntimeError) as error:
         print(f"review       FAILED to register {REPOSITORY}: {error}", file=sys.stderr, flush=True)
         return 1
     print(
         f"review       registered {REPOSITORY} as {root.kind.name}/{root.name}@{root.version}, "
-        f"reviewing pull requests with {VERIFIER.kind.name}/{VERIFIER.name}@{VERIFIER.version}",
+        f"reviewing pull requests with {verifier.kind.name}/{verifier.name}@{verifier.version}",
         flush=True,
     )
     return 0

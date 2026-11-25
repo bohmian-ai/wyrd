@@ -845,7 +845,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
       await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
       expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${mode} ${width}`).toBeLessThanOrEqual(width);
-      for (const region of ['Services', 'Signal coverage']) expect(await page.getByRole('region', { name: region }).isVisible()).toBe(true);
+      for (const region of ['Services', 'Signal coverage']) expect(await page.getByRole('region', { name: region, exact: true }).isVisible()).toBe(true);
       if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
     }
   }

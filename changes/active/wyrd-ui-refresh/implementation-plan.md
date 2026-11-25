@@ -366,3 +366,23 @@ version ranges are allocated per task (wyrd-sql and vala-sql).
 - 2026-11-25, TASK-004→TASK-008 seam: `usage_source` matches BifrostNamespace
   exhaustively. Whichever of 004/008 integrates second adds
   `BifrostNamespace::Rum => UsageSource::OtherManaged`.
+- 2026-11-25, maintainer: API-key sign-in returns 500 "role … is corrupt" for a
+  hyphenated role name seeded by `scopedApiKey`. Workarounds are rejected; TASK-002
+  fixes the root cause at the shared auth owner, test-first. The fix is either
+  read-side acceptance or a stable create-time refusal, as the authority decides.
+
+### Maintainer hard rules — 2026-11-25
+
+These bind every implementer and task review in this packet:
+
+1. **The mock is the source of truth for implemented UIs.** Production pages are held
+   against `design/mock/`. Mock elements are not dropped or simplified for convenience.
+   Shared components are extended to match. A deviation needs a contradicting spec or
+   security rule cited in evidence. Reviews treat an unjustified mock gap as a finding.
+2. **Every UI route that queries Bifrost is audited for correctness and speed.** Each
+   task enumerates the per-page-load and per-interaction queries of every route it adds
+   or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
+   runs independent reads concurrently, and proves partition-pruning predicates and
+   exact aggregates. It adds a query-count regression test and records a
+   page → queries table in evidence. At integration the orchestrator audits the
+   remaining UI Bifrost routes that no task touched.

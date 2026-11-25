@@ -70,7 +70,11 @@ Proof owner/tier: Oracle/profile unit/seam and real distributed Bifrost query jo
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Unit/seam: `crates/vala/vala-bifrost-redux/src/oracle/profile.rs` `tests::requested_profile_snapshots_distinct_executed_nodes` snapshots the executed root (`ProfileGraph::of`) after execution. RED, observed before `ProfileGraph::of` existed: `assertion left == right failed: two filters stay two nodes, left: 0, right: 2` (profile.rs:512). GREEN: `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/oracle::profile::tests::/)'` → 4 passed.
+- Distributed journey: `crates/wyrd/wyrd-testing/tests/bifrost/oracle/profile.rs` `profiled_query_reports_and_records_its_own_execution` runs on 3 BifrostQuery pods plus 1 BifrostIngest. It asserts exactly one admitted attempt (no rerun), the same rows as the unprofiled run, the Analytical class and actual `output_rows`; reopening equals the terminal document with no attempt or lease advance. The history row holds only the JSON document; no Arrow buffers, result rows or plan are retained (`ScribeWrite::QueryProfile` row in `scribe_outbox.rs`). GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"` → 5 passed (3 profile journeys, MCP profile journey, plus the S02 single-server journeys).
+- Surfaces: Rust (`Bifrost::sql_profiled`/`profile`), Python `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/bifrost/test_bifrost_e2e.py -k profiled"` (after `mise run py:setup` and `mise run build:server`) → passed; TypeScript `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/query-bifrost.test.ts -t profiled"` (after `mise run ts:build ts:build:testing build:server`) → passed; MCP `bifrost.query` `profile: true` + `bifrost.query_profile` in `oracle/mcp.rs` `agent_profiles_a_query_and_reopens_it_through_mcp` → passed. All surfaces also assert binds are redacted (`secret_bind_value` absent).
+- TDD: the unit RED was observed. The journeys were written after the behavior existed, so they are retained proof, not manufactured RED.
 
 ### S01b — Distinct nodes and stages
 
@@ -83,7 +87,7 @@ Proof owner/tier: Oracle/profile unit/seam and real distributed Bifrost query jo
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `requested_profile_snapshots_distinct_executed_nodes` (two FilterExecs stay two nodes with unique ids and parents) and `unrequested_profile_has_no_document` (opt-out yields `None`), RED as in S01a. GREEN: `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/oracle::profile::tests::/)'`. The distributed journey asserts ≥2 `AggregateExec` nodes, unique node ids, present stages, edges that reference real nodes, `actual` output rows plus an `estimated_rows` marker, and that the unprofiled terminal has no profile (repeated in the Python, TS and MCP journeys). GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S02a — Partial terminal
 
@@ -96,7 +100,7 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `partial_executions_report_their_gaps` (unit) asserts `not_completed`, `distributed_metrics_unavailable` and `node_limit` gaps, truncation counted with `truncated_nodes`, and the coverage `partial`/`unavailable`. RED was observed with S01a. The journey `profiled_query_reports_and_records_its_own_execution` (S02a block, profile.rs) pauses a follower with `arm_execute_pause`, runs a profiled query with a 3 s deadline, and asserts `WYRD_VALA_504_QUERY_TIMEOUT` at that deadline (not extended) and a recorded profile with outcome Failed, coverage not Complete and the `NotCompleted` gap. RED (journey): `profile … was never reopenable` (a pre-first-batch timeout recorded nothing while recording lived in the server stream inspect). Fixed by moving recording into Oracle (`QueryProfile::finish`/`finish_unopened` via the `OracleBuildConfig.profiles` recorder); orchestrator accepted. GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S02b — History lifecycle
 
@@ -109,7 +113,12 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: profile.rs `profiled_query_reports_and_records_its_own_execution`:
+- Persist and reopen without rerun, as in S01a.
+- Recording loss: `WyrdTestServer::lose_next_query_profile_recording` makes one write fail. The query's rows and terminal profile are unchanged, a later witness query's profile is recorded, and the lost id reopens as `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND`. The loss is counted through the Scribe outbox loss counters.
+- Expiry visibility: `profile_history_hides_profiles_past_retention` overrides the window to 5 s (`set_query_profile_retention_for_test`). The old profile is then NOT_FOUND and the current one is still OK. The default is 7 days (`bifrost.oracle.query_profile_retention_days`, env `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS`), and the read binds a `recorded_at` lower bound.
+- GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
+- Limit: physical expiry is TASK-009's (REQ-031). Its proof waits on TASK-009's reviewed output, and none was built here.
 
 ### S02c — Creator with source rights
 
@@ -122,7 +131,7 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: profile.rs `profile_history_requires_reader_authority_and_current_source_rights`, "S02c" marker. The creator is a service account with a table-scoped `bifrost_query:read` on `traces.spans` plus an unrelated admission scope, and it reopens via `await_recorded`. The administrator creator reopen is also asserted in the distributed journey. GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S02d — Source rights alone denied
 
@@ -135,7 +144,7 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: same journey, "S02d" marker. A viewer holding identical source roles but neither creator identity nor `audit:read` gets `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`. The Python, TS and MCP journeys repeat the stranger denial. GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S02e — Explicit history authority
 
@@ -148,7 +157,7 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: same journey, "S02e" marker. Granting the viewer `profile_history` (`audit:read`) makes the reopen succeed (`await_outcome(.., None)`), and the read runs no SQL against the source (one bounded SYSTEM read of `query_profiles`). GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S02f — Revoked source rights
 
@@ -161,7 +170,7 @@ Proof owner/tier: Real query/server/Scribe history/authorization journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: same journey, "S02f" marker. Revoking `profile_source` from the viewer (history holder) gives FORBIDDEN, and revoking it from the creator also gives FORBIDDEN. The administrator label is covered too: a profile that read gateway payload is reopened through a narrowed admin user key (ceiling `bifrost_query:read`, `bifrost_table:read`, `audit:read`, so no payload read) and gets FORBIDDEN. GREEN: `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run-ignored=all -E 'test(/^profile::|agent_profiles_a_query/)'"`.
 
 ### S03a — Workbench run
 
@@ -265,3 +274,20 @@ updates evidence and returns for focused re-review. Do not self-review, merge, p
 spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
+
+## Shared files touched
+
+Shared Oracle seams, to be checked when integrating with TASK-003:
+- `crates/vala/vala-bifrost-redux/src/oracle/mod.rs`: the `OracleBuildConfig.profiles` field and the engine recorder, `prepare_query_attempt` `.recorded_by`, the `classify_one_build` `classified` line, the `run_sql_query` error-path `finish_unopened`, the extracted `query_attribution`, and `authorize_resolved_tables` source permissions. No entry-point signature changed.
+- `crates/vala/vala-bifrost-redux/src/oracle/query_stream.rs`: `settle_and_finish_stream` now calls `finish`.
+
+Other shared files:
+- `vala-bifrost-redux/src/tables/mod.rs` (BUILTIN_TABLES `query_profiles`)
+- `wyrd-server` `scribe_outbox.rs`, `boot/mod.rs`, `state.rs`, `config.rs`, `test_support.rs`, `query/service.rs`, `query/routes.rs`, `query/collect.rs`, `mcp/mod.rs`, `mcp/bifrost.rs`
+- `wyrd-spec` `error.rs`, `vala/api.rs` (request-field guard test), the new `vala/query_profile.rs`, and `examples/gen_schemas.rs`
+- `scripts/gen_ts_types.py` and generated TS `card-types.ts`, `error-codes.ts`, `index.d.ts`/`.d.cts`
+- TS `index.ts` and native `lib.rs`; the Python SDK client/stubs/native; the `wyrd-client` query facade
+- `wyrd-queue` `json_result.rs` and `wyrd-tonic` `query_conversion.rs`
+- `wyrd-mcp` discovery/connectivity tests and docs `mcp-tools.md`
+- `wyrd-testing` `src/server.rs` and `tests/bifrost/oracle/{main,profile,mcp}.rs`
+- `architecture/bifrost-design.md` (Read audit and terminal contract) and `architecture/wyrd-security-posture.md` (Resource and retained-data visibility)

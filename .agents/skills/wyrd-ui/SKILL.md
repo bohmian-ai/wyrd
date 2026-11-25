@@ -27,10 +27,7 @@ Before claiming a match:
 - capture the mock with its `selfcheck.mjs --shots` and the production page at the
   same widths, in light and dark, and look at them side by side;
 - list every remaining difference in the task's evidence and get the user's ruling
-  on each one. The mock is the source of truth: a difference stands only where the
-  approved spec or a security/tenancy rule contradicts it (cite it) or the user has
-  ruled on it. Extend a shared component to match the mock rather than accepting
-  its different look.
+  on each one.
 
 Do not replace a mock element with an existing component's different look, and do
 not add a control the mock lacks, without the user's approval. A mock element that
@@ -110,15 +107,6 @@ Authority is `brand/`: read `DESIGN.md` first, then `palette.json` and
   reachable. Errors are stable problems (code, title, remediation), not raw messages.
 - Accessibility: semantic elements, keyboard reach, visible focus in both modes, dense
   data in a labeled horizontal scroll region rather than crushed.
-- Audit every Bifrost query a route issues, for correctness and speed. Enumerate
-  the queries per page load and per interaction. No N+1, per-row, per-panel or
-  repeated queries. Combine reads of the same table and range into one grouped query
-  where results stay exact, and run independent reads concurrently. Every query
-  carries tenant and time-range predicates that prune partitions. Aggregate in SQL,
-  never by fetching rows into the browser or BFF; aggregates stay exact (no averaged
-  quantiles, no double counting). A route covers its query count with a regression
-  test, and its task evidence records page → queries (count, purpose, tables,
-  predicates). A trace page once issued 14 queries where 2–4 sufficed.
 - No new dependency unless the user asks.
 
 ## Verification

@@ -113,15 +113,6 @@ commands after adding them, before RED. List only the owner lanes, boundary
 checks and format/lint checks needed for the task. Integrated change review
 owns full journey lanes for shipped surfaces and any required broad aggregate.
 
-A task that builds or changes UI pages with an approved mock includes proof
-against that mock: source comparison plus production-vs-mock screenshots at the
-mock's widths in light and dark (`wyrd-ui` § Matching an approved mock). The mock
-is the source of truth. A task that adds or changes a UI route that reads Bifrost
-includes a query-audit scenario (`wyrd-ui` § Frontend rules). That scenario
-enumerates per-load and per-interaction queries, removes fan-out and duplicates,
-proves pruning predicates and exact SQL aggregation, and adds a query-count
-regression test.
-
 Private helpers, signatures, module layout, algorithms, control flow, test
 fixtures and use of already-approved dependencies remain implementation-owned.
 

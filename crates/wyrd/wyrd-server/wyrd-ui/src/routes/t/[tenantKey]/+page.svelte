@@ -8,6 +8,8 @@
 <script lang="ts">
   import { EmptyState, Panel, Sparkline, StatStrip, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
   import { writeDetail, writeInventory } from '$lib/cards-host';
+  import { CARD_KINDS } from 'wyrd-ai-ui/loaders';
+  import { failedHref } from '$lib/overview';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -29,16 +31,8 @@
   const services = $derived(home?.services.state === 'populated' ? home.services.data : undefined);
   const failing = $derived(home?.attention.state === 'populated' ? home.attention.data.length : undefined);
 
-  /** Verify filtered to one failed group's exact Verifier and subject, over Home's window. */
-  function verifyHref(item: { verifier_card_uid: string; subject_card_uid: string | null; workload_card_uid: string | null }): string {
-    const where = [
-      { column: 'verifier_card_uid', value: item.verifier_card_uid },
-      { column: 'verdict', value: 'failed' },
-      ...(item.subject_card_uid ? [{ column: 'subject_card_uid', value: item.subject_card_uid }] : []),
-      ...(item.workload_card_uid ? [{ column: 'workload_card_uid', value: item.workload_card_uid }] : [])
-    ];
-    return `${base}/verify?${new URLSearchParams({ where: JSON.stringify(where), last: '6h' })}`;
-  }
+  /** Whether the Cards inventory lists `kind`; a server-owned kind is counted but has no list. */
+  const listable = (kind: string): kind is (typeof CARD_KINDS)[number] => (CARD_KINDS as readonly string[]).includes(kind);
 
   /** Percent of `part` in `whole`, one decimal; recorded counts only. */
   const percent = (part: number, whole: number) => `${((part / whole) * 100).toFixed(1)}%`;
@@ -68,7 +62,7 @@
             <ul class="actions">
               {#each home.attention.data as item (`${item.verifier_card_uid}:${item.subject_card_uid}:${item.workload_card_uid}:${item.verifier_version}`)}
                 <li>
-                  <a href={verifyHref(item)}>
+                  <a href={failedHref(base, item, '6h')}>
                     <span class="dot" aria-hidden="true">●</span>
                     <span>
                       <span class="what">{item.service ?? item.subject_name ?? 'Unattributed'} · {item.verifier?.name ?? 'Verifier'} failing</span><br />
@@ -95,6 +89,7 @@
         {/snippet}
         {#if home.services.state === 'populated'}
           {#if home.signals}<EmptyState state={home.signals.state} title="Activity and verification are unavailable" problem={home.signals.problem} />{/if}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
           <div class="scroll" role="region" aria-label="Services" tabindex="0">
             <table>
               <thead><tr><th>Service</th><th>Requests · 6h</th><th>Errors</th><th>p95</th><th>Verification</th></tr></thead>
@@ -155,10 +150,14 @@
             <ul class="kinds" aria-label="Registered versions by kind">
               {#each counts as each (each.kind)}
                 <li>
-                  <a href="{base}/cards{writeInventory({ kind: each.kind, include_prerelease: true })}">
-                    <span><span class="swatch" style:background={KIND_TOKENS[each.kind] ?? 'var(--border)'}></span>{each.kind}</span>
-                    <span class="sub">{each.count}</span>
-                  </a>
+                  {#if listable(each.kind)}
+                    <a href="{base}/cards{writeInventory({ kind: each.kind, include_prerelease: true })}">
+                      <span><span class="swatch" style:background={KIND_TOKENS[each.kind] ?? 'var(--border)'}></span>{each.kind}</span>
+                      <span class="sub">{each.count}</span>
+                    </a>
+                  {:else}
+                    <span class="row"><span><span class="swatch" style:background="var(--border)"></span>{each.kind}</span><span class="sub">{each.count}</span></span>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -326,7 +325,8 @@
     height: 8px;
     margin-bottom: 12px;
   }
-  .kinds a {
+  .kinds a,
+  .kinds .row {
     display: flex;
     justify-content: space-between;
     padding: 3px 0;

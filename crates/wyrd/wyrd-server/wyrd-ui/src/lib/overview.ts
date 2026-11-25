@@ -60,12 +60,12 @@ export const ATTENTION_ROWS = 20;
 
 /**
  * Groups with at least one `failed` verdict in `range`, newest failure first,
- * optionally under one owner Service: the recorded verdicts counted as the
- * server recorded them.
+ * optionally only those judging one of `subjects`: the recorded verdicts
+ * counted as the server recorded them.
  */
-export async function readAttention(context: ReadContext, range: AbsoluteRange, workload?: string): Promise<Loaded<readonly Attention[]>> {
+export async function readAttention(context: ReadContext, range: AbsoluteRange, subjects?: readonly string[]): Promise<Loaded<readonly Attention[]>> {
   const params: QueryParam[] = [range.from, range.to];
-  const owner = workload ? ` AND workload_card_uid = $${params.push(workload)}` : '';
+  const owner = subjects ? ` AND subject_card_uid IN (${subjects.map((uid) => `$${params.push(uid)}`).join(', ')})` : '';
   const sql =
     'SELECT verifier_card_uid, verifier_version, subject_kind, subject_name, subject_version, subject_card_uid, workload_card_uid, ' +
     "count(*) FILTER (WHERE verdict = 'failed') AS failed, count(*) AS results, max(ended_at) FILTER (WHERE verdict = 'failed') AS latest " +
@@ -224,41 +224,6 @@ export async function readComponentActivity(context: ReadContext, range: Absolut
   return { state: 'populated', data };
 }
 
-/** One pull request reviewed under an owner Service, with its recorded executions. */
-export interface ChangeReview {
-  readonly pull_request: string;
-  readonly repository: string;
-  readonly number: number;
-  readonly passed: number;
-  readonly failed: number;
-  /** Executions with no recorded verdict yet. */
-  readonly waiting: number;
-  readonly latest: string;
-}
-
-/**
- * Pull request review executions accepted in `range` whose recorded owner
- * or subject is one of `uids`, newest first. Only what the executions record
- * links a pull request to a Card; nothing is inferred from repository names.
- */
-export async function readChangeReviews(context: ReadContext, range: AbsoluteRange, uids: readonly string[]): Promise<Loaded<readonly ChangeReview[]>> {
-  const params: QueryParam[] = [range.from, range.to];
-  const values = uids.map((uid) => `$${params.push(uid)}`).join(', ');
-  const sql =
-    "SELECT pull_request, count(*) FILTER (WHERE verdict = 'passed') AS passed, count(*) FILTER (WHERE verdict = 'failed') AS failed, " +
-    'count(*) FILTER (WHERE verdict IS NULL) AS waiting, max(recorded_at) AS latest ' +
-    `FROM ${SIGNALS.executions.table} WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz AND pull_request IS NOT NULL ` +
-    `AND (workload_card_uid IN (${values}) OR subject_card_uid IN (${values})) GROUP BY pull_request ORDER BY latest DESC LIMIT 20`;
-  const read = await rows(context, sql, params);
-  if (read.state !== 'populated') return read;
-  const data = read.data.map((row): ChangeReview => {
-    const pull = String(row.pull_request);
-    const at = pull.lastIndexOf('#');
-    return { pull_request: pull, repository: pull.slice(0, at), number: Number(pull.slice(at + 1)), passed: Number(row.passed), failed: Number(row.failed), waiting: Number(row.waiting), latest: String(row.latest) };
-  });
-  return data.length ? { state: 'populated', data } : { state: 'empty', data, reason: 'No pull request review execution in this range records this Service or its components.' };
-}
-
 /** One recorded drift result: its window and each feature's report. */
 export interface DriftWindow {
   readonly verifier_card_uid: string;
@@ -342,4 +307,19 @@ export async function nameVerifiers(context: ReadContext, uids: readonly string[
       return read.ok ? [[uid, { kind: 'Verifier', name: read.value.metadata.name, version: read.value.metadata.version ?? '', uid } as CardRef] as const] : [];
     })
   );
+}
+
+/** Verify filtered to one failed group's exact Verifier, subject and owner over the last `last`. */
+export function failedHref(
+  base: string,
+  item: { readonly verifier_card_uid: string; readonly subject_card_uid: string | null; readonly workload_card_uid: string | null },
+  last: string
+): string {
+  const where = [
+    { column: 'verifier_card_uid', value: item.verifier_card_uid },
+    { column: 'verdict', value: 'failed' },
+    ...(item.subject_card_uid ? [{ column: 'subject_card_uid', value: item.subject_card_uid }] : []),
+    ...(item.workload_card_uid ? [{ column: 'workload_card_uid', value: item.workload_card_uid }] : [])
+  ];
+  return `${base}/verify?${new URLSearchParams({ where: JSON.stringify(where), last })}`;
 }

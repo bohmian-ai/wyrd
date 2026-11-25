@@ -18,7 +18,8 @@ import {
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS } from '$lib/cards-host';
-import { serviceSelection } from '$lib/service-host';
+import { loadServiceSections, serviceSelection } from '$lib/service-host';
+import { loadSubjectSections } from '$lib/subject-host';
 import type { PageServerLoad } from './$types';
 
 /**
@@ -67,7 +68,12 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     return { cardRef, tab, compare, header, facts, relationships, prompts };
   }
   const selection = serviceSelection(header.result.data.card, cardRef.version);
-  if (selection) return { cardRef, tab, compare, header, facts, relationships, service: { selection } };
+  if (selection)
+    return { cardRef, tab, compare, header, facts, relationships, service: { selection, sections: await loadServiceSections(context, header.result.data.card, selection) } };
+  if (cardRef.kind === 'Model' || cardRef.kind === 'Data') {
+    const [subject, artifacts] = await Promise.all([loadSubjectSections(context, header.result.data.card), panel('ArtifactTable', one) as Promise<ArtifactTableProps>]);
+    return { cardRef, tab, compare, header, facts, relationships, subject, artifacts };
+  }
   if (cardRef.kind !== 'Prompt') return { cardRef, tab, compare, header, facts, relationships };
   const [messages, variables, usedBy, diff] = (await Promise.all([
     panel('PromptMessages', one),

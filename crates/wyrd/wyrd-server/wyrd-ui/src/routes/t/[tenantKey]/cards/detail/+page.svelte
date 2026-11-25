@@ -30,8 +30,11 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
+  import ServiceDeclared from './ServiceDeclared.svelte';
   import ServiceOverview from './ServiceOverview.svelte';
+  import SubjectOverview from './SubjectOverview.svelte';
   import VersionList from './VersionList.svelte';
+  import type { CardTypes } from 'wyrd-ai';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -129,7 +132,9 @@
           {/if}
           <VerifierDefinition {...data.verifier.definition} />
         {:else if data.service}
-          <ServiceOverview {base} selection={data.service.selection} />
+          <ServiceOverview {base} selection={data.service.selection} sections={data.service.sections} />
+        {:else if data.artifacts && data.header.result.state === 'populated'}
+          <SubjectOverview {base} card={data.header.result.data.card} sections={data.subject} artifacts={data.artifacts} />
         {:else if data.prompt}
           <PromptMessages {...data.prompt.messages} />
           <PromptVariables {...data.prompt.variables} />
@@ -152,8 +157,9 @@
       </div>
       <aside>
         {#if data.verifier}<RunsOn {...data.verifier.runsOn} {actions} onaction={onaction('RunsOn')} />{/if}
+        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} />{/if}
         <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} />
-        {#if data.prompt || data.verifier || data.service}<CardFacts {...data.facts} />{/if}
+        {#if data.prompt || data.verifier || data.service || data.artifacts}<CardFacts {...data.facts} />{/if}
       </aside>
     </div>
   {/if}

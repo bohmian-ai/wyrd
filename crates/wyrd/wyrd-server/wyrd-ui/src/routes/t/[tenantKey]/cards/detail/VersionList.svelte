@@ -17,6 +17,7 @@
 
 <Panel title="Versions" note="registered versions, newest first">
   {#if versions.state === 'populated'}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
     <div class="scroll" role="region" aria-label="Versions" tabindex="0">
       <table>
         <thead><tr><th>Version</th><th>Status</th><th>Registered</th></tr></thead>

@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from ._client import (
     AsyncBifrost,
@@ -14,6 +14,7 @@ from ._client import (
     PartitionField,
     PhysicalLayout,
     QueryParam,
+    QueryProfileHistoryEntry,
     QueryResult,
     ResolvedTable,
     Resource,
@@ -64,6 +65,10 @@ class QueryTerminal:
     def error_detail(self) -> str | None:
         """Scrubbed failure diagnostic for a failed terminal, when sent."""
         ...
+    @property
+    def profile(self) -> dict[str, Any] | None:
+        """Executed profile of a run that requested one, otherwise ``None``."""
+        ...
 
 __all__ = [
     "AsyncBifrost",
@@ -79,6 +84,7 @@ __all__ = [
     "PartitionField",
     "PhysicalLayout",
     "QueryParam",
+    "QueryProfileHistoryEntry",
     "QueryResult",
     "QueryTerminal",
     "ResolvedTable",

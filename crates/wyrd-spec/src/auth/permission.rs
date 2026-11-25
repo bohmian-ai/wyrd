@@ -162,6 +162,13 @@ pub enum Resource {
     /// prove it. An operator may need to rotate the deployment's root
     /// credential without also being able to register new administrators.
     PlatformCredentials,
+    /// Platform-only fleet metrics and self-collected `wyrd-server` traces.
+    ///
+    /// A platform-plane resource for explaining fleet pressure. Holding it
+    /// reads safe server diagnostics under the system owner only; it confers no
+    /// tenant read, no Observe, Query, RUM or archival access, and no tenant
+    /// data the projection did not already exclude.
+    PlatformTelemetry,
     /// Bifrost table definitions (DDL: create/list/describe).
     BifrostTable,
     /// Bifrost record ingest (the streaming write surface).
@@ -292,6 +299,7 @@ impl Resource {
             Self::Tenants => "tenants",
             Self::PlatformIdentity => "platform_identity",
             Self::PlatformCredentials => "platform_credentials",
+            Self::PlatformTelemetry => "platform_telemetry",
             Self::BifrostTable => "bifrost_table",
             Self::BifrostRecord => "bifrost_record",
             Self::BifrostQuery => "bifrost_query",
@@ -790,6 +798,16 @@ impl Permission {
         Self {
             resource: Resource::PlatformCredentials,
             action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read platform fleet metrics and self-collected server traces.
+    #[must_use]
+    pub const fn platform_telemetry_read() -> Self {
+        Self {
+            resource: Resource::PlatformTelemetry,
+            action: Action::Read,
             scope: PermissionScope::All,
         }
     }

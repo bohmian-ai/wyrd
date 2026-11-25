@@ -8,7 +8,7 @@
 <script lang="ts">
   import { EmptyState, Panel, Sparkline, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
   import { writeDetail, writeInventory } from '$lib/cards-host';
-  import { CARD_KINDS } from 'wyrd-ai-ui/loaders';
+  import { CARD_KINDS, bucketWidth } from 'wyrd-ai-ui/loaders';
   import { failedHref, queryHref, type Verdicts } from '$lib/overview';
   import Vitals from '$lib/Vitals.svelte';
   import type { PageProps } from './$types';
@@ -60,15 +60,24 @@
   const observed = $derived.by(() => {
     if (home?.observe.state !== 'populated' && home?.observe.state !== 'empty') return undefined;
     const { spans, errors, p95, buckets } = home.observe.data;
-    const minutes = (Date.parse(home.observe.query.params[1] as string) - Date.parse(home.observe.query.params[0] as string)) / 60_000;
+    const range = { from: home.observe.query.params[0] as string, to: home.observe.query.params[1] as string };
+    const minutes = (Date.parse(range.to) - Date.parse(range.from)) / 60_000;
     const tallest = Math.max(1, ...buckets.map((bucket) => bucket.spans));
+    // One slot per bucket of the range, so a quiet bucket is an empty slot rather than a wider neighbour.
+    const width = bucketWidth(range);
+    const first = Math.floor(Date.parse(range.from) / width);
+    const slots: ({ height: number; error: boolean } | undefined)[] = Array.from({ length: Math.floor((Date.parse(range.to) - 1) / width) - first + 1 }, () => undefined);
+    for (const bucket of buckets) {
+      const index = Math.floor(Date.parse(bucket.at) / width) - first;
+      if (index >= 0 && index < slots.length) slots[index] = { height: Math.max(2, Math.round((bucket.spans / tallest) * 40)), error: bucket.errors > 0 };
+    }
     return {
       vitals: [
         { value: spans ? perMinute(spans / minutes) : '—', sub: 'spans / min' },
         { value: spans ? percent(errors, spans) : '—', sub: 'error rate', tone: errors ? ('danger' as const) : undefined },
         { value: p95 === null ? '—' : fmtDuration(Math.round(p95 / 1e6)), sub: 'p95' }
       ],
-      bars: buckets.map((bucket) => ({ at: bucket.at, height: Math.max(2, Math.round((bucket.spans / tallest) * 40)), error: bucket.errors > 0 }))
+      bars: slots
     };
   });
 </script>
@@ -78,7 +87,7 @@
 
 <section class="hero">
   <div class="greeting">
-    <h1>{`${greeting}, ${data.session.subject.name}`}</h1>
+    <h1>{`${greeting}, ${data.me?.name ?? data.session.subject.name}`}</h1>
     <p>
       {data.tenant.key}{#if services}{` · ${services.families} ${services.families === 1 ? 'Service' : 'Services'}`}{/if}{#if failing}{' · '}<span class="danger"
           >{failing} need attention</span
@@ -175,7 +184,7 @@
           <div class="observe">
             <Vitals label="Spans over the last hour" items={observed.vitals} />
             <div class="spark" aria-hidden="true">
-              {#each observed.bars as bar (bar.at)}<span style:height="{bar.height}px" class:error={bar.error}></span>{/each}
+              {#each observed.bars as bar, index (index)}<span style:height="{bar?.height ?? 0}px" class:error={bar?.error}></span>{/each}
             </div>
             <a class="more" href="{base}/observe">Open Traces →</a>
           </div>

@@ -75,7 +75,7 @@
   }
 
   /** The declared facts a Model or Data page's Metadata shows before the server-managed ones. */
-  const declaredFacts = $derived.by((): (readonly [string, string | undefined])[] => {
+  const declaredFacts = $derived.by((): (readonly [string, string | undefined, boolean?])[] => {
     const card = data.header?.result.state === 'populated' ? data.header.result.data.card : undefined;
     if (card?.kind === 'Model') {
       const spec = card.spec as CardTypes.ModelSpec;
@@ -85,7 +85,16 @@
     if (card?.kind === 'Data') {
       const { stats, interface: declared } = card.spec as CardTypes.DataSpec;
       const stat = (value: number | null | undefined) => (value === null || value === undefined ? undefined : `${value.toLocaleString('en-US')} · spec.stats`);
-      return [['interface', declared.kind], ['rows', stat(stats.row_count)], ['columns', stat(stats.col_count)], ['bytes', stat(stats.byte_count)], ['sha256', stats.sha256]];
+      const compression = (declared.meta as { compression?: string } | undefined)?.compression;
+      const files = data.artifacts?.result.state === 'populated' ? data.artifacts.result.data.map((file) => file.relative_path).join(', ') : undefined;
+      return [
+        ['interface', `${declared.kind}${compression ? ` · ${compression}` : ''}`],
+        ['rows', stat(stats.row_count)],
+        ['columns', stat(stats.col_count)],
+        ['bytes', stat(stats.byte_count)],
+        ['sha256', stats.sha256 ?? undefined, true],
+        ['artifact', files]
+      ];
     }
     return [];
   });

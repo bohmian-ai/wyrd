@@ -10,8 +10,12 @@
   import Panel from './Panel.svelte';
 
   interface Props {
-    /** Declared facts the host shows first, such as a Model's interface; an undefined value reads "none". */
-    extra?: readonly (readonly [string, string | undefined])[];
+    /**
+     * Declared facts the host shows first, such as a Model's interface; an
+     * undefined value reads "none", and a `true` third entry shows the value as
+     * a shortened hash with a copy button.
+     */
+    extra?: readonly (readonly [string, string | undefined, boolean?])[];
   }
 
   let { input, result, extra = [] }: CardFactsProps & Props = $props();
@@ -23,7 +27,7 @@
     const labels = Object.entries(metadata.labels ?? {}).map(([key, value]) => `${key}=${value}`);
     // The header already carries the uid and lifecycle phase.
     const rows: [string, string | undefined, boolean?][] = [
-      ...extra.map(([term, value]): [string, string | undefined] => [term, value]),
+      ...extra.map(([term, value, hash]): [string, string | undefined, boolean?] => [term, value, hash]),
       ['labels', labels.length > 0 ? labels.join(', ') : undefined],
       ...Object.entries(metadata.annotations ?? {}).map(([key, value]): [string, string] => [`annotations.${key}`, typeof value === 'string' ? value : JSON.stringify(value)]),
       ['spec hash', metadata.spec_hash ?? undefined, true],

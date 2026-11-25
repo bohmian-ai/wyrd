@@ -4919,9 +4919,10 @@ judged('Model and Data pages show their declaration, then only the drift and tel
     expect((await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toMatch(new RegExp(`^latency float64 latency-drift · Psi · threshold ${feature.threshold.toFixed(3)} .*Psi ${feature.score.toFixed(3)} · ${feature.verdict}`));
     expect(await page.locator('tr[data-column="tier"]').textContent()).toContain('no drift report names this column');
     expect(await page.locator('.chart[data-feature="latency"]').count()).toBe(1);
-    expect(await text('Declared')).toContain('none declared · Parquet');
+    expect(await text('Declared')).toContain('none declared · file-backed Parquet');
     expect(await page.locator('aside').last().getByRole('button', { name: /^baseline for Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
-    expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toContain(`interface Parquet rows 100 · spec.stats columns 2 · spec.stats bytes 1,213 · spec.stats sha256 ${(data.spec as { stats: { sha256: string } }).stats.sha256}`);
+    expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toMatch(/interface Parquet · Snappy rows 100 · spec\.stats columns 2 · spec\.stats bytes 1,213 · spec\.stats sha256 \S+…\S+ ⧉ artifact data\/data\.parquet /);
+    expect(await page.locator('aside').last().locator(`[title="${(data.spec as { stats: { sha256: string } }).stats.sha256}"]`).count()).toBe(1);
 
     // Versions and YAML stay on this exact Data version.
     await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: /^Versions/ }).click();

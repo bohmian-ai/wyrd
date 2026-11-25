@@ -1649,7 +1649,7 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
   };
   host.executor = executor;
   /** The reads one page load issued: Bifrost queries, and Card reads by op. */
-  const issued = async (load: () => Promise<unknown>) => {
+  const issued = async (load: () => unknown) => {
     requests.length = 0;
     await load();
     const queries = requests.flatMap((request) => (request.op === 'bifrost.query' ? [request] : []));

@@ -58,7 +58,11 @@
   const method = (window: DriftWindow) => window.method ?? 'drift';
   const day = (instant: string | null) => (instant ? instant.slice(5, 10) : '—');
 
-  /** A polyline over the recorded scores in a 160-wide box, nulls skipped; the threshold as its own line when one was reported. */
+  /**
+   * A polyline over the recorded scores in a 160-wide box, nulls skipped; the
+   * threshold as its own line when one was reported. A single recorded window
+   * is a point at the newest edge, never a drawn trend.
+   */
   function plot(windows: readonly { score: number | null; threshold: number | null }[], height: number) {
     const scores = windows.flatMap((each) => (each.score === null ? [] : [each.score]));
     const threshold = windows.at(-1)?.threshold ?? null;
@@ -66,7 +70,8 @@
     const y = (value: number) => (height - 4 - (value / top) * (height - 8)).toFixed(1);
     const step = scores.length > 1 ? 160 / (scores.length - 1) : 0;
     return {
-      path: scores.map((value, index) => `${index ? 'L' : 'M'}${(index * step).toFixed(1)} ${y(value)}`).join(' '),
+      single: scores.length === 1,
+      path: scores.length === 1 ? `M158 ${y(scores[0])} h0.01` : scores.map((value, index) => `${index ? 'L' : 'M'}${(index * step).toFixed(1)} ${y(value)}`).join(' '),
       threshold: threshold === null ? undefined : y(threshold)
     };
   }
@@ -126,7 +131,7 @@
           <div class="chart">
             <svg width="100%" height="60" viewBox="0 0 160 60" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
               {#if line.threshold}<path d="M0 {line.threshold} L160 {line.threshold}" class="threshold" vector-effect="non-scaling-stroke" />{/if}
-              <path d={line.path} class="score" vector-effect="non-scaling-stroke" />
+              <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
             </svg>
             <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>window_end</span><span>{day(newest.at.window_end)}</span></div>
           </div>
@@ -172,7 +177,7 @@
       <div class="chart" data-feature={feature.feature}>
         <svg width="100%" height="80" viewBox="0 0 160 80" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
           {#if line.threshold}<path d="M0 {line.threshold} L160 {line.threshold}" class="threshold" vector-effect="non-scaling-stroke" />{/if}
-          <path d={line.path} class="score" vector-effect="non-scaling-stroke" />
+          <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
         </svg>
         <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>{newest.threshold === null ? 'window_end' : `threshold ${score(newest.threshold)} ─ ─`}</span><span>{day(newest.at.window_end)}</span></div>
       </div>
@@ -182,7 +187,7 @@
     <dl class="kv">
       <dt>splits</dt><dd>{#if data.splits && Object.keys(data.splits).length}{fmtYaml(data.splits).trim()}{:else}<span class="sub">none declared</span>{/if}</dd>
       <dt>target_columns</dt><dd>{#if data.target_columns?.length}{data.target_columns.join(', ')}{:else}<span class="sub">none declared</span>{/if}</dd>
-      <dt>sql</dt><dd>{#if data.sql}{fmtYaml(data.sql).trim()}{:else}<span class="sub">none declared · {data.interface.kind}</span>{/if}</dd>
+      <dt>sql</dt><dd>{#if data.sql}{fmtYaml(data.sql).trim()}{:else}<span class="sub">none declared · file-backed {data.interface.kind}</span>{/if}</dd>
     </dl>
   </Panel>
 {/if}
@@ -337,6 +342,10 @@
   }
   .score {
     stroke: var(--declare);
+  }
+  .point {
+    stroke-linecap: round;
+    stroke-width: 6;
   }
   .threshold {
     stroke: var(--danger);

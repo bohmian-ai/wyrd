@@ -10,5 +10,6 @@ pub mod health;
 pub mod operators;
 pub mod platform;
 pub mod principals;
+pub mod rum;
 pub mod storage;
 pub mod verification;

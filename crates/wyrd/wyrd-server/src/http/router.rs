@@ -24,6 +24,7 @@ use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::auth_router;
 use crate::components::cards::cards_router;
 use crate::components::gateway::{gateway_ingress_router, gateway_router};
+use crate::components::rum::rum_router;
 use crate::components::github::{github_router, github_webhook_router};
 use crate::components::health::health_router;
 use crate::components::operators::operator_connections_router;
@@ -86,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin_router())
         .merge(identity_router())
         .merge(gateway_router())
+        .merge(rum_router())
         .merge(github_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),

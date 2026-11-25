@@ -30,6 +30,7 @@ use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
 use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
+use crate::tables::{DomainTable as _, SpansTable};
 
 /// Hard private plan-size default enforced before protobuf decoding.
 pub const DEFAULT_MAX_PHYSICAL_PLAN_BYTES: usize = 8 * 1024 * 1024;
@@ -1141,8 +1142,8 @@ where
             if assignment.scan_id.is_empty()
                 || assignment.schema_fingerprint.is_empty()
                 || (assignment.binding.tenant_id == DataTenantId::SYSTEM_OWNER
-                    && (assignment.binding.namespace != "bifrost.traces"
-                        || assignment.binding.table != "spans"))
+                    && (assignment.binding.namespace != SpansTable::NAMESPACE
+                        || assignment.binding.table != SpansTable::NAME))
                 || assignment.binding.tenant_id != authenticated.tenant_id
                 || assignment.binding.namespace.trim().is_empty()
                 || assignment.binding.table.trim().is_empty()

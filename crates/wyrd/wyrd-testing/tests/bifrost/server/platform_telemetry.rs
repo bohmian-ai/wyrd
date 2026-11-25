@@ -1,0 +1,510 @@
+//! Platform telemetry journeys: a server self-collects safe diagnostics of
+//! tenant work, and a platform administrator reads them, and the fleet metric
+//! panels, through the public platform client.
+//!
+//! Each journey boots a real bound server and drives it with the public
+//! tenant SDK and `wyrd_client::Platform`. Stored diagnostics are inspected by
+//! replaying the acknowledged Scribe WAL, the durable record of what the
+//! server wrote under the system owner.
+
+use std::time::Duration;
+
+use chrono::{TimeDelta, Utc};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use wyrd_client::bifrost::{Bifrost, BifrostOptions};
+use wyrd_client::platform::{
+    MetricPanel, MetricsQueryRequest, Platform, ServerTraceDetail, TraceSearchRequest,
+};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::platform_telemetry::{
+    OPERATIONS, RETENTION_DAYS, SERVER_SERVICE_NAME, SourceState, Subsystem,
+};
+use wyrd_spec::vala::ids::TraceId;
+use wyrd_testing::WyrdTestServer;
+
+use super::query::{ServerJourneyError, client_for};
+
+/// A recognizable tenant value every journey injects; it must never reach
+/// stored diagnostics or a platform response.
+const TENANT_SECRET: &str = "zqtenantsecret7319";
+
+/// Longest a journey waits for the outbox to make a diagnostic readable.
+const VISIBLE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Bearer token the controlled metrics backend requires.
+const BACKEND_TOKEN: &str = "backend-token-4417";
+
+/// Every column of every system-owner row of `table` the server's WAL
+/// acknowledged, each rendered as text.
+///
+/// # Errors
+/// Returns the replay or decode failure.
+fn stored_system_rows(
+    server: &WyrdTestServer,
+    table: &str,
+) -> Result<Vec<Vec<String>>, ServerJourneyError> {
+    let root = server
+        .scribe_wal_root_for_test()
+        .ok_or("the server composes no Scribe WAL")?;
+    let replayed = vala_bifrost_redux::scribe::replay::replay_wal_directory(root)?;
+    let mut rows = Vec::new();
+    for stream in replayed.values().filter(|stream| {
+        stream.seal_key.tenant == DataTenantId::SYSTEM_OWNER && stream.seal_key.table.name == table
+    }) {
+        for record in &stream.data_records {
+            let reader =
+                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(record), None)?;
+            for batch in reader {
+                let batch = batch?;
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| arrow::util::display::array_value_to_string(column, row))
+                            .collect::<Result<_, _>>()?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// A platform client holding a session for the deployment's root.
+///
+/// # Errors
+/// Returns the initialization or session-exchange failure.
+async fn platform_admin(server: &WyrdTestServer) -> Result<Platform, ServerJourneyError> {
+    let root = server.initialize_platform_root().await?;
+    Ok(Platform::connect_with(&client_for(server, &root)?).await?)
+}
+
+/// Polls the platform search until a trace matching `found` is readable.
+///
+/// # Errors
+/// Returns the search failure, or a timeout when no trace appears.
+async fn await_trace(
+    server: &WyrdTestServer,
+    platform: &Platform,
+    request: &TraceSearchRequest,
+    found: impl Fn(&ServerTraceDetail) -> bool,
+) -> Result<ServerTraceDetail, ServerJourneyError> {
+    let deadline = tokio::time::Instant::now() + VISIBLE_DEADLINE;
+    loop {
+        server.settle_bifrost_outbox().await?;
+        for summary in platform.search_traces(request).await?.traces {
+            let detail = platform.server_trace(&summary.trace_id, None).await?;
+            if found(&detail) {
+                return Ok(detail);
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err("no matching server trace became readable".into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A self-collecting server turns a tenant's SDK work into a safe server
+/// trace that a platform administrator reads with no tenant credential.
+///
+/// The tenant injects a recognizable value through SQL, a table name, a URL
+/// path and query, baggage, trace state and a fake service name. Neither the
+/// stored rows nor any platform response carries it; every stored span is a
+/// catalog operation of `wyrd-server`. Reading diagnostics stages no
+/// diagnostic of the read itself, while the read's audit decisions remain.
+///
+/// # Errors
+/// Returns the server, SDK or platform failure.
+///
+/// # Panics
+/// Panics when the trace is missing, unsafe, duplicated or recursive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::builder()
+        .with_server_trace_self_collection_for_test()
+        .start_bound()
+        .await?;
+    let tenant = server.data_tenant_id();
+    let key = server
+        .bootstrap_service_in_tenant(tenant, "telemetry-journey", &["admin"])
+        .await?
+        .api_key()
+        .ok_or("the service has an API key")?
+        .clone();
+    let client = client_for(&server, &key)?;
+    let bifrost = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
+    bifrost.list_tables().await?;
+    let missing = bifrost
+        .describe_table("bifrost.events", TENANT_SECRET)
+        .await;
+    assert!(missing.is_err(), "the injected table does not exist");
+    let _ = bifrost
+        .sql(&format!("SELECT '{TENANT_SECRET}' AS secret"), &[])
+        .await;
+
+    let caller_trace = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736")?;
+    let tenant_token = server.exchange_api_key(&key).await?;
+    let base = server.base_url().ok_or("bound HTTP URL")?;
+    let http = reqwest::Client::new();
+    let injected = http
+        .get(format!("{base}/v1/cards/{TENANT_SECRET}?q={TENANT_SECRET}"))
+        .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+        .header(
+            "traceparent",
+            format!("00-{}-00f067aa0ba902b7-01", caller_trace.to_hex()),
+        )
+        .header("tracestate", format!("tenant={TENANT_SECRET}"))
+        .header("baggage", format!("tenant={TENANT_SECRET}"))
+        .header("x-service-name", "customer-app")
+        .send()
+        .await?;
+    assert!(
+        !injected.status().is_success(),
+        "the injected card does not exist"
+    );
+
+    let platform = platform_admin(&server).await?;
+    let status = platform.telemetry_status().await?;
+    assert_eq!(status.traces.state, SourceState::Available);
+    assert_eq!(status.metrics, SourceState::Unconfigured);
+    assert_eq!(status.traces.retention_days, RETENTION_DAYS);
+
+    let caller = await_trace(
+        &server,
+        &platform,
+        &TraceSearchRequest::default(),
+        |trace| trace.trace_id == caller_trace,
+    )
+    .await?;
+    let edge = caller
+        .spans
+        .iter()
+        .find(|span| span.operation == "request")
+        .expect("the injected request has its edge span");
+    assert_eq!(edge.subsystem, Subsystem::Http);
+    assert_eq!(edge.http_method.as_deref(), Some("GET"));
+    assert!(
+        edge.http_status_code.is_some_and(|code| code >= 400),
+        "the edge records the refusal: {edge:?}"
+    );
+    assert!(
+        caller.coverage.missing_parents >= 1,
+        "the caller's own parent span is reported missing, not filled in"
+    );
+    let gate_query = await_trace(
+        &server,
+        &platform,
+        &TraceSearchRequest::default(),
+        |trace| {
+            trace
+                .spans
+                .iter()
+                .any(|span| span.operation == "bifrost.gate.query")
+        },
+    )
+    .await?;
+
+    let search = platform
+        .search_traces(&TraceSearchRequest {
+            from: Some(Utc::now() - TimeDelta::days(8)),
+            to: Some(Utc::now() - TimeDelta::days(6)),
+            ..TraceSearchRequest::default()
+        })
+        .await?;
+    assert!(
+        search.from
+            >= Utc::now() - TimeDelta::days(i64::from(RETENTION_DAYS)) - TimeDelta::minutes(1),
+        "reads never reach behind the seven-day window: {}",
+        search.from
+    );
+
+    let recent = platform
+        .search_traces(&TraceSearchRequest::default())
+        .await?;
+    let mut trace_ids: Vec<_> = recent
+        .traces
+        .iter()
+        .map(|trace| trace.trace_id.to_hex())
+        .collect();
+    trace_ids.sort_unstable();
+    trace_ids.dedup();
+    assert_eq!(
+        trace_ids.len(),
+        recent.traces.len(),
+        "each trace is listed once"
+    );
+    for detail in [&caller, &gate_query] {
+        let mut span_ids: Vec<_> = detail
+            .spans
+            .iter()
+            .map(|span| span.span_id.to_hex())
+            .collect();
+        span_ids.sort_unstable();
+        span_ids.dedup();
+        assert_eq!(
+            span_ids.len(),
+            detail.spans.len(),
+            "each span is shown once"
+        );
+        for span in &detail.spans {
+            assert!(OPERATIONS.iter().any(|op| op.name == span.operation));
+            assert!(!span.replica.is_empty() && !span.version.is_empty());
+        }
+    }
+    let responses = serde_json::to_string(&(&status, &recent, &caller, &gate_query))?;
+    assert!(
+        !responses.contains(TENANT_SECRET) && !responses.contains("customer-app"),
+        "platform responses carry no tenant value"
+    );
+
+    let stored = stored_system_rows(&server, "spans")?;
+    assert!(!stored.is_empty(), "the server stored its diagnostics");
+    for row in &stored {
+        let text = row.join("\u{1f}");
+        assert!(
+            !text.contains(TENANT_SECRET) && !text.contains("customer-app"),
+            "a stored diagnostic carries a tenant value: {row:?}"
+        );
+        assert!(
+            row.iter().any(|cell| cell == SERVER_SERVICE_NAME),
+            "every stored diagnostic names wyrd-server: {row:?}"
+        );
+    }
+
+    // Reading diagnostics adds only the reads' own request edges: none of
+    // the Oracle or Scribe work behind them is projected.
+    let behind_requests = |rows: &[Vec<String>]| {
+        rows.iter()
+            .filter(|row| row.iter().any(|cell| cell.starts_with("bifrost.")))
+            .count()
+    };
+    server.settle_bifrost_outbox().await?;
+    let before = behind_requests(&stored_system_rows(&server, "spans")?);
+    for _ in 0..3 {
+        platform
+            .search_traces(&TraceSearchRequest::default())
+            .await?;
+        platform.server_trace(&caller_trace, None).await?;
+    }
+    server.settle_bifrost_outbox().await?;
+    assert_eq!(
+        behind_requests(&stored_system_rows(&server, "spans")?),
+        before,
+        "reading diagnostics projects none of the read's own work"
+    );
+    server.await_audit_retained().await?;
+    let decisions = stored_system_rows(&server, "audit_log")?
+        .into_iter()
+        .filter(|row| row.iter().any(|cell| cell.contains("platform_telemetry")))
+        .count();
+    assert!(
+        decisions >= 7,
+        "every platform read stages its permission decision, saw {decisions}"
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// A server that does not self-collect stores no diagnostics and says so,
+/// and tenant work there is unaffected.
+///
+/// # Errors
+/// Returns the server, SDK or platform failure.
+///
+/// # Panics
+/// Panics when diagnostics are stored or reported available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn a_server_that_does_not_self_collect_stores_no_diagnostics()
+-> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let tenant = server.data_tenant_id();
+    let key = server
+        .bootstrap_service_in_tenant(tenant, "telemetry-off", &["admin"])
+        .await?
+        .api_key()
+        .ok_or("the service has an API key")?
+        .clone();
+    let bifrost =
+        Bifrost::connect_with(&client_for(&server, &key)?, BifrostOptions::default()).await?;
+    bifrost.list_tables().await?;
+    let platform = platform_admin(&server).await?;
+    let status = platform.telemetry_status().await?;
+    assert_eq!(status.traces.state, SourceState::Unconfigured);
+    assert_eq!((status.traces.staged, status.traces.dropped), (0, 0));
+    server.settle_bifrost_outbox().await?;
+    assert!(
+        stored_system_rows(&server, "spans")?.is_empty(),
+        "no diagnostic is stored without self-collection"
+    );
+    assert!(
+        platform
+            .search_traces(&TraceSearchRequest::default())
+            .await?
+            .traces
+            .is_empty()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The problem code of a refused raw platform request.
+///
+/// # Errors
+/// Returns the transport or decode failure.
+async fn refused(
+    request: reqwest::RequestBuilder,
+) -> Result<(reqwest::StatusCode, String), ServerJourneyError> {
+    let response = request.send().await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    Ok((status, body["code"].as_str().unwrap_or_default().to_owned()))
+}
+
+/// Fleet metric panels come from the configured backend through fixed
+/// server queries, and every read is authorized again, cache hits included.
+///
+/// The backend's bearer token and address never leave the server; a series
+/// carrying an undeclared label is reduced to its closed dimensions. A tenant
+/// token reaches no platform route, a session whose grant lacks the
+/// permission is refused, and withdrawing the permission refuses the very
+/// query the cache already holds. A slow backend is a retryable unavailable.
+///
+/// # Errors
+/// Returns the server, backend or platform failure.
+///
+/// # Panics
+/// Panics when a panel is unsafe or a refusal is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), ServerJourneyError> {
+    let backend = MockServer::start().await;
+    let now = Utc::now().timestamp();
+    Mock::given(method("POST"))
+        .and(path("/prom/api/v1/query_range"))
+        .and(header("authorization", format!("Bearer {BACKEND_TOKEN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": { "resultType": "matrix", "result": [
+                { "metric": { "replica": "pod-a", "tenant": TENANT_SECRET },
+                  "values": [[now - 30, "1"], [now - 15, "1"]] },
+                { "metric": { "replica": "pod-b" },
+                  "values": [[now - 30, "1"], [now - 15, "NaN"]] }
+            ] }
+        })))
+        .mount(&backend)
+        .await;
+    let server = WyrdTestServer::builder()
+        .with_platform_metrics_for_test(
+            &format!("{}/prom", backend.uri()),
+            Some(SecretString::from(BACKEND_TOKEN)),
+        )
+        .start_bound()
+        .await?;
+    let platform = platform_admin(&server).await?;
+    let status = platform.telemetry_status().await?;
+    assert_eq!(status.metrics, SourceState::Available);
+    assert_eq!(status.scrape_interval_seconds, 15);
+
+    let request = MetricsQueryRequest {
+        panel: MetricPanel::FleetReplicas,
+        from: None,
+        to: None,
+        replica: None,
+        step_seconds: None,
+    };
+    let panel = platform.query_metrics(&request).await?;
+    assert_eq!(panel.panel, MetricPanel::FleetReplicas);
+    assert_eq!(panel.series.len(), 2, "both replicas are reported");
+    for series in &panel.series {
+        assert!(
+            series.labels.keys().all(|key| key == "replica"),
+            "only closed dimensions leave the adapter: {:?}",
+            series.labels
+        );
+    }
+    let pod_b = panel
+        .series
+        .iter()
+        .find(|series| series.labels.get("replica").map(String::as_str) == Some("pod-b"))
+        .expect("pod-b is reported");
+    assert_eq!(pod_b.points.len(), 1, "a NaN sample is a gap, not a zero");
+    let answered = serde_json::to_string(&(&status, &panel))?;
+    assert!(
+        !answered.contains(TENANT_SECRET)
+            && !answered.contains(BACKEND_TOKEN)
+            && !answered.contains(&backend.uri()),
+        "no backend credential, address or undeclared label value is returned"
+    );
+
+    let base = server.base_url().ok_or("bound HTTP URL")?;
+    let tenant_key = server
+        .bootstrap_service_in_tenant(server.data_tenant_id(), "telemetry-tenant", &["admin"])
+        .await?
+        .api_key()
+        .ok_or("the service has an API key")?
+        .clone();
+    let tenant_token = server.exchange_api_key(&tenant_key).await?;
+    let http = reqwest::Client::new();
+    let (code, problem) = refused(
+        http.get(format!("{base}/platform/telemetry/status"))
+            .header("x-wyrd-access-token", format!("Bearer {tenant_token}")),
+    )
+    .await?;
+    assert_eq!(code, 401, "a tenant token reaches no platform route");
+    assert_eq!(problem, "WYRD_AUTH_401_UNAUTHENTICATED");
+
+    let operator = server.operator_pool();
+    let withdraw = "UPDATE platform.principal_grants SET permissions = \
+         (SELECT COALESCE(jsonb_agg(grant_), '[]'::jsonb) FROM jsonb_array_elements(permissions) grant_ \
+          WHERE grant_->>'resource' <> 'platform_telemetry')";
+    sqlx::query(withdraw).execute(operator.pool()).await?;
+    let cached = platform.query_metrics(&request).await;
+    assert!(
+        matches!(cached, Err(WyrdError::PermissionDeniedRbac { .. })),
+        "a withdrawn grant refuses even the cached answer: {cached:?}"
+    );
+    let missing = platform.search_traces(&TraceSearchRequest::default()).await;
+    assert!(
+        matches!(missing, Err(WyrdError::PermissionDeniedRbac { .. })),
+        "a grant without the permission reads no diagnostics: {missing:?}"
+    );
+    sqlx::query(
+        "UPDATE platform.principal_grants SET permissions = permissions || \
+         '[{\"resource\": \"platform_telemetry\", \"action\": \"read\", \"scope\": \"all\"}]'::jsonb",
+    )
+    .execute(operator.pool())
+    .await?;
+    platform.query_metrics(&request).await?;
+
+    backend.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(6))
+                .set_body_json(json!({ "status": "success",
+                    "data": { "resultType": "matrix", "result": [] } })),
+        )
+        .mount(&backend)
+        .await;
+    let slow = platform
+        .query_metrics(&MetricsQueryRequest {
+            panel: MetricPanel::ProcessMemory,
+            ..request.clone()
+        })
+        .await;
+    assert!(
+        matches!(&slow, Err(WyrdError::PlatformTelemetryUnavailable { details, .. })
+            if details["cause"] == "deadline"),
+        "a slow backend is a retryable unavailable: {slow:?}"
+    );
+    server.shutdown().await?;
+    Ok(())
+}

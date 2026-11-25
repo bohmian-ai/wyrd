@@ -7,6 +7,7 @@
 mod audit_retention;
 mod observe_ingest;
 mod owner_inspection;
+mod platform_telemetry;
 mod query;
 mod query_lifecycle;
 mod verification_runtime;

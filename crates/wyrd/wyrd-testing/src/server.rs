@@ -537,6 +537,10 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// Whether the server self-collects its safe platform diagnostics.
+    self_collect_server_traces: bool,
+    /// The platform metrics backend the server reads fleet history from.
+    platform_metrics: Option<wyrd_server::config::PlatformMetricsConfig>,
     /// Optional production-shaped Oracle server identity and peer trust paths.
     /// Peer identity for this server; provisioned by the builder when absent.
     peer_tls: Option<TestBifrostPeerTls>,
@@ -705,6 +709,8 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            self_collect_server_traces: false,
+            platform_metrics: None,
             peer_tls: None,
             peer_tls_root: None,
             peer_bind: None,
@@ -4911,6 +4917,30 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Self-collect this server's safe platform diagnostics, as
+    /// `WYRD_SELF_COLLECT_SERVER_TRACES=true` does.
+    #[must_use]
+    pub fn with_server_trace_self_collection_for_test(mut self) -> Self {
+        self.self_collect_server_traces = true;
+        self
+    }
+
+    /// Read platform fleet metrics from the Prometheus-compatible backend at
+    /// `url`, presenting `bearer_token` when one is given, as
+    /// `[platform_metrics]` and its token environment variables do.
+    #[must_use]
+    pub fn with_platform_metrics_for_test(
+        mut self,
+        url: &str,
+        bearer_token: Option<secrecy::SecretString>,
+    ) -> Self {
+        self.platform_metrics = Some(wyrd_server::config::PlatformMetricsConfig {
+            url: Some(url.to_owned()),
+            bearer_token,
+        });
+        self
+    }
+
     /// Register the test-support MCP context probe in this server's `/mcp`
     /// tool catalog.
     ///
@@ -5743,6 +5773,10 @@ impl WyrdTestServerBuilder {
             config.shutdown.drain_ms = u64::try_from(drain.as_millis()).unwrap_or(u64::MAX);
         }
         config.metrics.enabled = false;
+        config.telemetry.self_collect_server_traces = self.self_collect_server_traces;
+        if let Some(platform_metrics) = self.platform_metrics.take() {
+            config.platform_metrics = platform_metrics;
+        }
         config.serve.mode = ServeMode::Both;
         let query_stream_fault = QueryStreamFaultController::default();
         let BootedServer {

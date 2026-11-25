@@ -340,8 +340,9 @@ impl MetricsSource {
         let endpoint = base
             .join("api/v1/query_range")
             .map_err(|error| error.to_string())?;
+        // The query's own deadline bounds the whole call, so a slow backend
+        // reports `deadline` rather than a transport failure.
         let client = reqwest::Client::builder()
-            .timeout(METRICS_DEADLINE)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?;

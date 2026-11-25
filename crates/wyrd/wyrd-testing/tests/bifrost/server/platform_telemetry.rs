@@ -225,9 +225,32 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         search.from
     );
 
-    let recent = platform
-        .search_traces(&TraceSearchRequest::default())
+    // Reads are themselves request edges, so the pages share a fixed end.
+    server.settle_bifrost_outbox().await?;
+    let window = TraceSearchRequest {
+        to: Some(Utc::now()),
+        ..TraceSearchRequest::default()
+    };
+    let recent = platform.search_traces(&window).await?;
+    let first = platform
+        .search_traces(&TraceSearchRequest {
+            limit: Some(1),
+            ..window.clone()
+        })
         .await?;
+    let cursor = first.next_cursor.clone().expect("more traces follow one");
+    let second = platform
+        .search_traces(&TraceSearchRequest {
+            limit: Some(1),
+            cursor: Some(cursor),
+            ..window.clone()
+        })
+        .await?;
+    assert_eq!(
+        [first.traces.as_slice(), second.traces.as_slice()].concat(),
+        recent.traces[..2],
+        "pages continue the newest-first order without gaps or repeats"
+    );
     let mut trace_ids: Vec<_> = recent
         .traces
         .iter()
@@ -494,16 +517,38 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         )
         .mount(&backend)
         .await;
-    let slow = platform
-        .query_metrics(&MetricsQueryRequest {
-            panel: MetricPanel::ProcessMemory,
+    // Four calls hold the backend; a fifth is refused at once as busy, and
+    // the four held calls end at the query deadline.
+    let panels = [
+        MetricPanel::ProcessMemory,
+        MetricPanel::ProcessCpu,
+        MetricPanel::ManagedMemory,
+        MetricPanel::ManagedMemoryCapacity,
+        MetricPanel::MemoryPools,
+    ];
+    let slow = futures_util::future::join_all(panels.map(|panel| {
+        let platform = platform.clone();
+        let request = MetricsQueryRequest {
+            panel,
             ..request.clone()
+        };
+        async move { platform.query_metrics(&request).await }
+    }))
+    .await;
+    let mut causes: Vec<_> = slow
+        .iter()
+        .map(|answer| match answer {
+            Err(WyrdError::PlatformTelemetryUnavailable { details, .. }) => {
+                details["cause"].as_str().unwrap_or_default().to_owned()
+            }
+            other => format!("{other:?}"),
         })
-        .await;
-    assert!(
-        matches!(&slow, Err(WyrdError::PlatformTelemetryUnavailable { details, .. })
-            if details["cause"] == "deadline"),
-        "a slow backend is a retryable unavailable: {slow:?}"
+        .collect();
+    causes.sort();
+    assert_eq!(
+        causes,
+        ["busy", "deadline", "deadline", "deadline", "deadline"],
+        "overload and a slow backend are retryable unavailable"
     );
     server.shutdown().await?;
     Ok(())

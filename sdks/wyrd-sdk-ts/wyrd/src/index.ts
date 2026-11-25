@@ -17,9 +17,12 @@ import {
 } from "./native.js";
 import type {
   AlterTableRequest as AlterTableRequestWire,
+  FindingAssessment,
   FindingFeedback,
   FindingFeedbackPage,
   FindingFeedbackQuery,
+  FindingTarget,
+  ReviewInspection,
   SaveFindingFeedbackRequest,
   ArtifactInventoryResponse,
   ApprovalDecision,

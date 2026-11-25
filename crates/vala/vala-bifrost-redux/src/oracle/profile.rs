@@ -16,20 +16,25 @@
 //! [`QueryExecutionProfile`]. The snapshot holds values only, never the plan.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricValue, Time,
 };
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
+use datafusion_distributed::NetworkBoundaryExt as _;
 
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
 use wyrd_spec::vala::query_profile::{
-    MAX_QUERY_PROFILE_SOURCE_PERMISSIONS, QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileCompleteness,
-    QueryProfileCoverage, QueryProfileEdge, QueryProfileGap, QueryProfileNode, QueryProfilePhase,
-    QueryProfilePhaseName, QueryProfileStage,
+    MAX_QUERY_PROFILE_NODE_EXPRESSIONS, MAX_QUERY_PROFILE_NODE_METRICS, MAX_QUERY_PROFILE_NODES,
+    MAX_QUERY_PROFILE_SOURCE_PERMISSIONS, MAX_QUERY_PROFILE_STAGES, MAX_QUERY_PROFILE_TEXT_BYTES,
+    QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileBasis,
+    QueryProfileCompleteness, QueryProfileCoverage, QueryProfileEdge, QueryProfileGap,
+    QueryProfileMetric, QueryProfileNode, QueryProfilePhase, QueryProfilePhaseName,
+    QueryProfileStage, QueryProfileUnit,
 };
 
 use crate::profile::{ProfileFamily, ProfileValue};
@@ -109,11 +114,6 @@ struct ProfileGraph {
 }
 
 impl QueryProfile {
-    /// Registers every Oracle step metric on a fresh metrics set.
-    pub(crate) fn new() -> Self {
-        Self::requested(None)
-    }
-
     /// Registers every Oracle step metric, keeping a per-node snapshot when
     /// `requested` names the execution whose caller asked for its profile.
     pub(crate) fn requested(requested: Option<RequestId>) -> Self {
@@ -190,13 +190,13 @@ impl QueryProfile {
             {
                 match permissions.card_objects(&executions.0, &executions.1) {
                     None => required.push(wyrd_runtime::Permission::executions_read_any()),
-                    Some(scopes) => required.extend(scopes.into_iter().map(|scope| {
-                        wyrd_runtime::Permission {
+                    Some(scopes) => {
+                        required.extend(scopes.into_iter().map(|scope| wyrd_runtime::Permission {
                             resource: executions.0.clone(),
                             action: executions.1.clone(),
                             scope: wyrd_runtime::PermissionScope::Card(scope),
-                        }
-                    })),
+                        }))
+                    }
                 }
                 continue;
             }
@@ -354,11 +354,76 @@ const PHASES: [(&str, QueryProfilePhaseName); 8] = [
 
 impl ProfileGraph {
     /// Snapshots every node of `root` in depth-first order.
+    ///
+    /// A node past [`MAX_QUERY_PROFILE_NODES`] is counted as truncated with
+    /// its whole subtree. A network boundary's input stage is the stage of
+    /// every node beneath it until the next boundary; the leader's own nodes
+    /// carry no stage.
     fn of(root: &dyn ExecutionPlan, remote_metrics_missing: bool) -> Self {
-        let _ = root;
-        Self {
+        let mut graph = Self {
             remote_metrics_missing,
             ..Self::default()
+        };
+        graph.visit(&StatisticsContext::new(), root, None, None);
+        graph
+    }
+
+    /// Records `plan` under `parent` in `stage`, then its children.
+    ///
+    /// `statistics` memoizes planner estimates across the walk.
+    fn visit(
+        &mut self,
+        statistics: &StatisticsContext,
+        plan: &dyn ExecutionPlan,
+        parent: Option<u32>,
+        stage: Option<u32>,
+    ) {
+        if self.nodes.len() >= MAX_QUERY_PROFILE_NODES {
+            self.truncated = self.truncated.saturating_add(subtree_size(plan));
+            return;
+        }
+        let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        let metrics = node_metrics(statistics, plan);
+        let output_rows = metrics
+            .iter()
+            .find(|metric| metric.name == "output_rows")
+            .map(|metric| metric.value);
+        if let Some(parent) = parent {
+            self.edges.push(QueryProfileEdge {
+                from: id,
+                to: parent,
+                rows: output_rows,
+            });
+        }
+        self.nodes.push(QueryProfileNode {
+            id,
+            parent,
+            stage,
+            operator: bounded(plan.name()),
+            label: None,
+            expressions: redacted_expressions(plan),
+            metrics,
+        });
+        let child_stage = plan.as_network_boundary().map_or(stage, |boundary| {
+            let input = boundary.input_stage();
+            let num = u32::try_from(input.num()).unwrap_or(u32::MAX);
+            if self.stages.len() < MAX_QUERY_PROFILE_STAGES
+                && !self.stages.iter().any(|known| known.id == num)
+            {
+                self.stages.push(QueryProfileStage {
+                    id: num,
+                    tasks: match input {
+                        datafusion_distributed::Stage::Local(local) => {
+                            u32::try_from(local.tasks).ok()
+                        }
+                        datafusion_distributed::Stage::Remote(_) => None,
+                    },
+                });
+            }
+            Some(num)
+        });
+        for child in plan.children() {
+            self.visit(statistics, child.as_ref(), Some(id), child_stage);
         }
     }
 
@@ -399,6 +464,182 @@ impl Drop for QueryProfile {
     }
 }
 
+/// Number of nodes in the subtree rooted at `plan`.
+fn subtree_size(plan: &dyn ExecutionPlan) -> u32 {
+    plan.children().into_iter().fold(1_u32, |total, child| {
+        total.saturating_add(subtree_size(child.as_ref()))
+    })
+}
+
+/// `text` cut to [`MAX_QUERY_PROFILE_TEXT_BYTES`] on a character boundary.
+fn bounded(text: &str) -> String {
+    let mut end = text.len().min(MAX_QUERY_PROFILE_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// The node's own measured metrics, summed across partitions and tasks, and
+/// its planner row estimate.
+///
+/// Measured values are those the operator registered; a metric it never
+/// registered is absent, never zero. Timestamps, ratios, and custom values
+/// are omitted because they have no single additive value.
+fn node_metrics(
+    statistics: &StatisticsContext,
+    plan: &dyn ExecutionPlan,
+) -> Vec<QueryProfileMetric> {
+    let mut metrics = Vec::new();
+    let actual = |name: &str, value: usize, unit| QueryProfileMetric {
+        name: bounded(name),
+        value: u64::try_from(value).unwrap_or(u64::MAX),
+        unit,
+        basis: QueryProfileBasis::Actual,
+    };
+    if let Some(set) = plan.metrics() {
+        for metric in set.aggregate_by_name().iter() {
+            let value = metric.value();
+            let name = value.name();
+            match value {
+                MetricValue::OutputRows(_) | MetricValue::SpilledRows(_) => {
+                    metrics.push(actual(name, value.as_usize(), QueryProfileUnit::Rows));
+                }
+                MetricValue::OutputBatches(_) => {
+                    metrics.push(actual(name, value.as_usize(), QueryProfileUnit::Batches));
+                }
+                MetricValue::OutputBytes(_)
+                | MetricValue::SpilledBytes(_)
+                | MetricValue::CurrentMemoryUsage(_)
+                | MetricValue::PeakMemoryUsage { .. } => {
+                    metrics.push(actual(name, value.as_usize(), QueryProfileUnit::Bytes));
+                }
+                MetricValue::ElapsedCompute(_) | MetricValue::Time { .. } => {
+                    metrics.push(actual(
+                        name,
+                        value.as_usize(),
+                        QueryProfileUnit::Nanoseconds,
+                    ));
+                }
+                MetricValue::SpillCount(_) => {
+                    metrics.push(actual(name, value.as_usize(), QueryProfileUnit::Count));
+                }
+                MetricValue::Count { .. } | MetricValue::Gauge { .. } => {
+                    metrics.push(actual(name, value.as_usize(), named_unit(name)));
+                }
+                MetricValue::PruningMetrics {
+                    pruning_metrics, ..
+                } => {
+                    metrics.push(actual(
+                        &format!("{name}_pruned"),
+                        pruning_metrics.pruned(),
+                        QueryProfileUnit::Count,
+                    ));
+                    metrics.push(actual(
+                        &format!("{name}_matched"),
+                        pruning_metrics.matched(),
+                        QueryProfileUnit::Count,
+                    ));
+                }
+                MetricValue::StartTimestamp(_)
+                | MetricValue::EndTimestamp(_)
+                | MetricValue::Ratio { .. }
+                | MetricValue::Custom { .. } => {}
+            }
+        }
+    }
+    metrics.sort_by(|left, right| left.name.cmp(&right.name));
+    metrics.truncate(MAX_QUERY_PROFILE_NODE_METRICS - 1);
+    if let Ok(statistics) = statistics.compute(plan, &StatisticsArgs::new())
+        && let Some(rows) = statistics.num_rows.get_value()
+    {
+        metrics.push(QueryProfileMetric {
+            name: "estimated_rows".to_owned(),
+            value: u64::try_from(*rows).unwrap_or(u64::MAX),
+            unit: QueryProfileUnit::Rows,
+            basis: QueryProfileBasis::Estimated,
+        });
+    }
+    metrics
+}
+
+/// The unit a named counter reports, from its conventional suffix.
+fn named_unit(name: &str) -> QueryProfileUnit {
+    if name.ends_with("bytes") || name.contains("mem") {
+        QueryProfileUnit::Bytes
+    } else if name.ends_with("rows") {
+        QueryProfileUnit::Rows
+    } else {
+        QueryProfileUnit::Count
+    }
+}
+
+/// The operator's expressions with every literal replaced by `?`.
+///
+/// Only operators whose expressions are typed physical expressions are
+/// rendered: a filter's predicate, a projection's expressions, a sort's keys,
+/// a hash join's keys, and an aggregate's grouping keys and function names.
+/// Binds reach the plan as literals, so they are redacted with them; a scan's
+/// storage locators and pushed predicates are never rendered.
+fn redacted_expressions(plan: &dyn ExecutionPlan) -> Vec<String> {
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::joins::HashJoinExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+
+    let mut expressions = Vec::new();
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        expressions.push(redacted(filter.predicate()));
+    } else if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        expressions.extend(projection.expr().iter().map(|item| redacted(&item.expr)));
+    } else if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        expressions.extend(sort.expr().iter().map(|key| redacted(&key.expr)));
+    } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        expressions.extend(
+            join.on()
+                .iter()
+                .map(|(left, right)| format!("{} = {}", redacted(left), redacted(right))),
+        );
+    } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        expressions.extend(
+            aggregate
+                .group_expr()
+                .expr()
+                .iter()
+                .map(|(expr, _)| redacted(expr)),
+        );
+        expressions.extend(
+            aggregate
+                .aggr_expr()
+                .iter()
+                .map(|function| format!("{}(..)", function.fun().name())),
+        );
+    }
+    expressions.truncate(MAX_QUERY_PROFILE_NODE_EXPRESSIONS);
+    expressions.iter().map(|text| bounded(text)).collect()
+}
+
+/// `expr` rendered with every literal replaced by `?`.
+fn redacted(expr: &Arc<dyn PhysicalExpr>) -> String {
+    use datafusion::common::ScalarValue;
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
+    use datafusion::physical_expr::expressions::Literal;
+
+    Arc::clone(expr)
+        .transform_down(|node| {
+            Ok(if node.downcast_ref::<Literal>().is_some() {
+                Transformed::yes(
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some("?".to_owned()))))
+                        as Arc<dyn PhysicalExpr>,
+                )
+            } else {
+                Transformed::no(node)
+            })
+        })
+        .map_or_else(|_| "?".to_owned(), |redacted| redacted.data.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -422,7 +663,7 @@ mod tests {
     /// keyed by operator and metric name.
     #[tokio::test]
     async fn profile_folds_oracle_steps_and_operator_metrics() {
-        let profile = QueryProfile::new();
+        let profile = QueryProfile::requested(None);
         profile
             .cut_read
             .add_duration(std::time::Duration::from_micros(5));
@@ -483,9 +724,8 @@ mod tests {
         let inner: Arc<dyn ExecutionPlan> = Arc::new(
             FilterExec::try_new(predicate(Operator::Lt, 70), source).expect("inner filter"),
         );
-        let root: Arc<dyn ExecutionPlan> = Arc::new(
-            FilterExec::try_new(predicate(Operator::Gt, 4), inner).expect("outer filter"),
-        );
+        let root: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate(Operator::Gt, 4), inner).expect("outer filter"));
         collect(Arc::clone(&root), Arc::new(TaskContext::default()))
             .await
             .expect("execute the filters");
@@ -553,7 +793,7 @@ mod tests {
     /// An unrequested profile keeps no snapshot and has no document.
     #[tokio::test]
     async fn unrequested_profile_has_no_document() {
-        let profile = QueryProfile::new();
+        let profile = QueryProfile::requested(None);
         let root = executed_filters().await;
         profile.fold_root(root.as_ref());
         assert!(

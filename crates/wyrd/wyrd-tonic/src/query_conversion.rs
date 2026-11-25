@@ -355,7 +355,6 @@ impl From<domain::QueryStreamFrame> for proto::QueryStreamFrame {
                         domain::QueryClass::Interactive => proto::QueryClass::Interactive as i32,
                         domain::QueryClass::Analytical => proto::QueryClass::Analytical as i32,
                     },
-                    profile_json: Vec::new(),
                 })
             }
         };

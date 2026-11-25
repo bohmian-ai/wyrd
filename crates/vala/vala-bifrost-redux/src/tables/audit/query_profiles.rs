@@ -63,7 +63,11 @@ impl DomainTable for QueryProfilesTable {
     /// Daily partitions on `recorded_at`, newest first, Bloom-pruned on the
     /// request every reopen looks up.
     fn physical_layout() -> PhysicalLayoutWire {
-        daily_layout(RECORDED_AT, vec![sort_desc(RECORDED_AT)], &[WYRD_REQUEST_ID])
+        daily_layout(
+            RECORDED_AT,
+            vec![sort_desc(RECORDED_AT)],
+            &[WYRD_REQUEST_ID],
+        )
     }
 }
 

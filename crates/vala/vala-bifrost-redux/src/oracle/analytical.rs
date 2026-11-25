@@ -7276,7 +7276,7 @@ impl AnalyticalGraphMetricFold {
     ) -> Self {
         Self {
             fold,
-            profile: Arc::new(super::profile::QueryProfile::new()),
+            profile: Arc::new(super::profile::QueryProfile::requested(None)),
             unfolded: None,
         }
     }

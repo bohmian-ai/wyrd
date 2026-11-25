@@ -1528,9 +1528,11 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
-                    ("system", "query_profiles") => {
-                        ("recorded_at", PartitionTransformWire::Day, &["wyrd_request_id"])
-                    }
+                    ("system", "query_profiles") => (
+                        "recorded_at",
+                        PartitionTransformWire::Day,
+                        &["wyrd_request_id"],
+                    ),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
             let audit = matches!(definition.name, "audit_log" | "query_profiles");
@@ -1552,7 +1554,9 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if audit {
+            let blooms: Vec<&str> = if definition.name == "query_profiles" {
+                lookup.to_vec()
+            } else if audit {
                 vec![
                     "sub_principal_id",
                     "act_principal_id",

@@ -144,7 +144,7 @@
                 <td><a class="mono" href="/platform/ui/traces/{trace.trace_id}" data-testid="platform-trace">{trace.trace_id}</a></td>
               </tr>
             {:else}
-              <tr><td colspan="4" class="muted">No traces in this range.</td></tr>
+              <tr><td colspan="4" class="muted">No slow traces in this range.</td></tr>
             {/each}
           {/if}
         </tbody>
@@ -421,11 +421,25 @@
   .perf :global(.mono) {
     font-size: 12px;
   }
+  /* A server replica id stays on one line; the table scrolls instead. */
+  .perf :global(td.mono) {
+    white-space: nowrap;
+  }
   .perf :global(.selected td) {
     background: var(--declare-soft);
   }
   .perf :global(select.app-input) {
     padding-right: 28px;
+  }
+  /* The mock's replica picker sits beside the range, not pushed to the end as the console's search inputs are. */
+  .perf :global(.toolbar .app-input) {
+    width: auto;
+    margin-left: 0;
+  }
+  /* Replica and trace links read as links, as the mock's do. */
+  .perf :global(a.mono) {
+    color: var(--declare);
+    text-decoration: none;
   }
   .perf :global(.seg) {
     max-width: 100%;

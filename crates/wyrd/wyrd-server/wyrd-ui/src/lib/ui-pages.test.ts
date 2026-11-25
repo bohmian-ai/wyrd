@@ -1708,7 +1708,7 @@ test('Performance shows a refusal, an unconfigured backend and a failed panel ea
   expect(unconfigured.calls.map((call) => call.path)).toEqual(['/telemetry/status', '/telemetry/traces/search']);
   const quietPage = render(PerformancePage, { data: quiet } as never);
   expect(quietPage.getByTestId('perf-unconfigured')).toHaveTextContent('No telemetry history is configured');
-  expect(quietPage.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')).toHaveTextContent('No traces in this range.');
+  expect(quietPage.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')).toHaveTextContent('No slow traces in this range.');
   quietPage.unmount();
 
   const failing = telemetrySession((method, path, body) =>

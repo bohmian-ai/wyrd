@@ -922,10 +922,10 @@ async function captureLifecycle(page: Page, name: string) {
 }
 
 /** The console pages under `root` compared with the approved mock, as `<prefix>-<state>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
-async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin') {
+async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin', widths: readonly number[] = [1280, 390]) {
   const shots = process.env.WYRD_UI_CAPTURE_DIR;
   if (!shots) return;
-  for (const width of [1280, 390]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 });
     for (const state of states) {
       for (const mode of ['light', 'dark'] as const) {
@@ -4683,13 +4683,13 @@ withTelemetry('a platform administrator reads Performance and opens a platform t
     expect(await page.getByRole('note').first().textContent()).toContain('platform spans only');
     expect(await page.getByRole('alert').count()).toBe(0);
     expect(await page.getByRole('treeitem').count()).toBeGreaterThan(0);
-    await captureAdmin(page, `${bff.url}/platform/ui`, [`traces/${traceId}`], 'perf');
+    await captureAdmin(page, `${bff.url}/platform/ui`, [`traces/${traceId}`], 'perf', [1440, 390]);
     await page.getByRole('link', { name: 'Back to Performance' }).click();
     await page.waitForURL(`${bff.url}/platform/ui/performance`);
     await page.goto(`${bff.url}/platform/ui/traces/00000000000000000000000000000001`);
     expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_404_NOT_FOUND');
 
-    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance', 'performance?section=memory', 'performance?section=verification', 'performance?section=bifrost', 'performance?section=gateway', 'performance?replica=wyrd-a'], 'perf');
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance', 'performance?section=memory', 'performance?section=verification', 'performance?section=bifrost', 'performance?section=gateway', 'performance?replica=wyrd-a'], 'perf', [1440, 390]);
 
     // A failing backend shows its problem in each panel; the traces source stays readable.
     prometheus.fail(true);
@@ -4706,6 +4706,7 @@ withTelemetry('a platform administrator reads Performance and opens a platform t
     expect(await page.getByTestId('perf-denied').textContent()).toContain("You can't view platform performance");
     expect(await page.getByTestId('perf-denied').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
     expect(prometheus.queries).toEqual([]);
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance'], 'perf-denied', [1440, 390]);
   } finally {
     await browser.close();
     bff.stop();

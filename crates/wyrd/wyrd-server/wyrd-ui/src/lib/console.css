@@ -85,7 +85,7 @@
 
   /* Settings rows: label and one line of help left, control right. */
   .card { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); margin-bottom: 24px; }
-  .card > header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border-soft); }
+  .card > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 14px 20px; border-bottom: 1px solid var(--border-soft); }
   .card > header h2 { font-size: 16px; font-weight: var(--weight-strong); }
   .card > header .pill { margin-left: 4px; }
   .card > header .right { margin-left: auto; display: flex; gap: 8px; }

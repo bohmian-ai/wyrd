@@ -19,11 +19,11 @@ publish = false
 ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["chrono-tz"] }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["prettyprint"] }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", features = ["lz4", "zstd"] }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["canonical_extension_types"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["chrono-tz"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["prettyprint"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["canonical_extension_types"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8" }
@@ -158,11 +158,11 @@ zstd-sys = { version = "2", default-features = false, features = ["legacy", "std
 ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["chrono-tz"] }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["prettyprint"] }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", features = ["lz4", "zstd"] }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "ede787d7bf407ab4083e656e2859e3154c9bcf1c", default-features = false, features = ["canonical_extension_types"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["chrono-tz"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["prettyprint"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "081c0f82326848579ea4fdc3a94013fbd7352323", default-features = false, features = ["canonical_extension_types"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8" }

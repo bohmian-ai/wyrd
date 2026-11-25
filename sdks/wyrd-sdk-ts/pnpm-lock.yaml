@@ -217,6 +217,9 @@ importers:
       apache-arrow:
         specifier: 21.1.0
         version: 21.1.0
+      web-vitals:
+        specifier: 6.2.3
+        version: 6.2.3
     optionalDependencies:
       wyrd-ai-darwin-arm64:
         specifier: 0.4.2
@@ -1858,6 +1861,9 @@ packages:
       jsdom:
         optional: true
 
+  web-vitals@6.2.3:
+    resolution: {integrity: sha512-Dmy+vdO1UPMqXiAtZSNayhl4f794Bxfd94W4HIj2HlYtczEQfEOon969memlcpcHrTuOKLa5baFjX7WbgmOq+A==}
+
   which@2.0.2:
     resolution: {integrity: sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==}
     engines: {node: '>= 8'}
@@ -3281,6 +3287,8 @@ snapshots:
       - terser
       - tsx
       - yaml
+
+  web-vitals@6.2.3: {}
 
   which@2.0.2:
     dependencies:

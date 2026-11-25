@@ -748,7 +748,7 @@ mod tests {
     use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
     use wyrd_spec::vala::query_profile::{
         QueryProfileBasis, QueryProfileCompleteness, QueryProfileEdge, QueryProfileGap,
-        QueryProfileNode, QueryProfileUnit,
+        QueryProfileMetric, QueryProfileNode, QueryProfileUnit,
     };
 
     /// A timed Oracle step and the executed root's operators both appear,
@@ -866,6 +866,17 @@ mod tests {
             from: filters[1].id,
             to: filters[0].id,
             rows: Some(3),
+        }));
+        let source = document
+            .nodes
+            .iter()
+            .find(|node| node.operator == "DataSourceExec")
+            .expect("the memory source is a node");
+        assert!(source.metrics.contains(&QueryProfileMetric {
+            name: "estimated_rows".to_owned(),
+            value: 3,
+            unit: QueryProfileUnit::Rows,
+            basis: QueryProfileBasis::Estimated,
         }));
         assert_eq!(filters[0].expressions, vec!["id@0 > ?".to_owned()]);
         assert!(

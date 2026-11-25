@@ -352,7 +352,7 @@ version ranges are allocated per task (wyrd-sql and vala-sql).
 | TASK-006 | impl-006 | `../wyrd-ui-refresh-TASK-006` | `task/wyrd-ui-refresh/TASK-006` | `e262ec5d7` | — | in_progress | `20261125006000`–`20261125006999` | — |
 | TASK-007 | impl-007 | `../wyrd-ui-refresh-TASK-007` | `task/wyrd-ui-refresh/TASK-007` | `e262ec5d7` | — | in_progress | `20261125007000`–`20261125007999` | — |
 | TASK-008 | impl-008 | `../wyrd-ui-refresh-TASK-008` | `task/wyrd-ui-refresh/TASK-008` | `e262ec5d7` | — | in_progress | `20261125008000`–`20261125008999` | — |
-| TASK-009 | impl-009 | `../wyrd-ui-refresh-TASK-009` | `task/wyrd-ui-refresh/TASK-009` | (rev-3 commit) | — | in_progress | `20261125009000`–`20261125009999` | — |
+| TASK-009 | impl-009 | `../wyrd-ui-refresh-TASK-009` | `task/wyrd-ui-refresh/TASK-009` | `52851447b` | — | in_progress | `20261125009000`–`20261125009999` | — |
 
 ### Orchestrator decisions
 

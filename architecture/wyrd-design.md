@@ -28,7 +28,7 @@ drift, not permission for code and documentation to diverge.
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
   - [Service](#service) · [Audit](#audit)
-  - [Verifier](#verifier) · [Bifrost](#bifrost)
+  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Saved analytics](#saved-analytics)
   - [Trigger](#trigger) · [Operator](#operator)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
@@ -660,6 +660,8 @@ spec:
                                  # Importing it materializes the service's locked card snapshot
                                  # at runtime. Wyrd doesn't import this; the deploy image does.
   verified_by: [VerificationBinding]
+  charts?: [DeclaredChart]       # { name, title, visualization, query: inline } — versioned with
+                                 # the Service; validated at registration, never executed there.
 ```
 
 Identity is derived from the Service's `card_ref` and bound on first deploy
@@ -2727,6 +2729,43 @@ each row its selected published and online live sources hold exactly once,
 including rows published while it runs. A Scribe that cannot be listed yields a
 degraded terminal; losing a Scribe whose capture was accepted fails the query,
 even before its first row. `bifrost-design.md` owns the source-selection and failure details.
+
+### Saved analytics
+
+Saved queries, charts and dashboards are tenant resources, never Cards. Each
+has a stable `AnalyticsAssetId` and immutable numbered revisions. A definition
+holds SQL, typed parameter declarations, visualization settings and layout;
+it never holds results, credentials or rendered output. `wyrd-spec::analytics`
+owns the contract and its pure structural validation; the server
+`Analytics` owner in `wyrd-server` owns persistence, authorization and
+execution; HTTP `/v1/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
+TypeScript), the `wyrd analytics` CLI and the `analytics.*` MCP tools are its
+projections.
+
+- **Revisions.** A save names the `base_revision` it edited; a stale base is
+  `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision`, so
+  the editor rereads and merges instead of overwriting.
+- **Pins.** A chart's saved query and a dashboard's panels pin an exact
+  revision. Revising a library asset never changes what already pins it.
+  Archive refuses new placements (`WYRD_ANALYTICS_409_ASSET_ARCHIVED`) and
+  keeps existing pins working. Copy makes a new asset from one readable
+  revision, recording provenance.
+- **Association.** An asset is private to its maintainer unless associated
+  with a Service family, whose Card authority then governs it. A Service's
+  own `spec.charts` are versioned with the Service and carry inline queries.
+- **Execution.** Every run reads through the ordinary Bifrost query service
+  as the viewer, never the author. A Service-scoped run restricts every scan
+  to the selected exact version's population
+  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
+  Result-schema drift is reported in the outcome and never edits the
+  definition. A dashboard runs at most 24 panels, at most
+  `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
+  identical in SQL, bindings and population within one request; nothing is
+  cached across requests or viewers. Each panel carries its own outcome, so a
+  refusal or failure never hides another panel.
+
+Access rules live in
+[the security posture](./wyrd-security-posture.md#saved-analytics-access).
 
 ### Coordination clock
 

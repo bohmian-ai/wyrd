@@ -6301,6 +6301,7 @@ async fn deleted_objects_survive_completion_replay() {
         card_uid: Some(prompt.card_uid.clone()),
         relative_path: Some("prompt.txt".to_owned()),
         state: ObjectState::Completed,
+        intake: None,
     };
     ObjectInventory::new(server.state())
         .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
@@ -6622,6 +6623,7 @@ async fn compensation_records_inventory_deletion() {
         card_uid: Some(card_uid.clone()),
         relative_path: Some("a.txt".to_owned()),
         state: ObjectState::Completed,
+        intake: None,
     };
     ObjectInventory::new(server.state())
         .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])

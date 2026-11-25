@@ -34,9 +34,9 @@ use wyrd_spec::gateway::openai::{
 };
 use wyrd_spec::gateway::{
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayDecimal,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayUsageAmount, ModelRef,
-    ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayStatusView,
+    GatewayUsageAmount, ModelRef, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_storage::StorageError;
@@ -79,6 +79,7 @@ pub fn gateway_router() -> OpenApiRouter<AppState> {
         .routes(routes!(put_fallback, get_fallback, delete_fallback))
         .routes(routes!(put_governance, get_governance, delete_governance))
         .routes(routes!(put_capture, get_capture))
+        .routes(routes!(get_status))
 }
 
 /// Parses a path segment as a credential name.
@@ -821,6 +822,36 @@ pub(crate) async fn get_governance(
         GatewayAdministration::new(&state)
             .governance(&caller)
             .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/status",
+    responses(
+        (status = 200, body = GatewayStatusView),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/status`.
+///
+/// Reads price catalog freshness, prices in force, quota consumption,
+/// deployment cooldown, and metadata recording health as the answering
+/// replica's enforcement owners hold them.
+///
+/// # Errors
+/// Returns authentication, permission, or storage errors.
+#[tracing::instrument(skip(state, caller), fields(operation = "gateway.status.get"))]
+pub(crate) async fn get_status(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> GatewayResult<Json<GatewayStatusView>> {
+    Ok(Json(
+        GatewayAdministration::new(&state).status(&caller).await?,
     ))
 }
 
@@ -2963,6 +2994,7 @@ mod usage_bound_tests {
                     json!({"mode": "disabled", "payload_fields": [], "version": 1}),
                 )
                 .expect("capture"),
+                enforcement_prices: None,
             };
             let body = json!({
                 "model": models[0].to_string(),

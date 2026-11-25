@@ -117,7 +117,26 @@ Proof owner/tier: Policy SQL/RLS integration and HTTP → WyrdTestServer/reposit
 RED target: missing typed policy operation or durable tenant-qualified persistence;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- Journey: `crates/wyrd/wyrd-testing/tests/bifrost/server/expiration.rs::expiration_policy_survives_restart_and_deletes_nothing`.
+  Command (server journey lane, narrowed):
+  `CARGO_BUILD_JOBS=8 scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run build:server && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(/expiration::/)"'`.
+  An admin registers two datasets over `POST /v1/bifrost/tables`, publishes
+  rows into both, and `PUT`s a 30-day horizon on one: the response carries the
+  stored policy and effective horizon, and the published file listing is
+  unchanged ("the policy request deletes nothing"). After `restart_bound`, a
+  fresh admin's `GET` returns the same policy (horizon and `updated_at`) and
+  `GET /v1/bifrost/expiration` lists the other dataset with no policy and no
+  effective horizon. A production maintenance pass leaves both tables' files
+  in place (rows are newer than the horizon). Old data under no policy is
+  retained by the pass: S02b `expiry_revalidates_the_policy_before_its_commit`.
+  Durable tenant-qualified persistence and RLS:
+  `crates/vala/vala-sql/tests/integration/pg_table_expiration.rs`.
+- GREEN: 2 passed (with S01b).
+- RED: not observed; the HTTP handlers were written before this journey (TDD
+  process violation). Mutation check: replacing the `PUT` commit with a drop
+  fails at "the same durable policy" (`left: Null`).
 
 ### S01b — Eligibility, bounds and authority
 
@@ -130,7 +149,39 @@ Proof owner/tier: Real server HTTP and CLI journeys, a production browser journe
 RED target: missing declared eligibility/bounds or ineffective tenant/admin enforcement;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- HTTP journey: `crates/wyrd/wyrd-testing/tests/bifrost/server/expiration.rs::expiration_refusals_leave_the_policy_unchanged`
+  (S01a command). Against a stored 7-day policy: the retained built-in
+  `bifrost.traces.spans` refuses `PUT`, `DELETE` and `GET` with `400
+  WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED`; amount 0 is `400
+  WYRD_VALA_400_EXPIRATION_HORIZON_INVALID`; an unknown unit is `400
+  WYRD_SPEC_400_VALIDATION`; a principal without `table_expiration:write`
+  gets `403 WYRD_PERMISSION_403_DENIED_RBAC` on `PUT` and `DELETE`, and both
+  denials are retained in the tenant's `bifrost.system.audit_log`; another
+  tenant's admin gets `404 WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` on `GET`,
+  `PUT` and `DELETE`, its list is empty, and its three decisions are retained
+  in its own tenant's audit log. The stored policy is unchanged after every
+  refusal; the admin then clears it.
+- Below-minimum and deployment-owned refusals: no table registered at this
+  task's base declares a minimum or a deployment horizon (every built-in is
+  `Retained`; the usage, RUM, trace and profile declarations land with
+  TASK-004/006/007/008). The refusals are proven at the declaration owner,
+  `wyrd-spec::vala::expiration::tests::tenant_writes_follow_the_declaration`,
+  which every write and clear handler calls before storing; the HTTP status
+  and code mapping is the `WyrdError` derive on `BifrostError`. The consumer
+  tasks' connected scenarios observe them over HTTP on their tables.
+- Audit delivery failure: `audit::authorize` stages on the existing
+  nonblocking Scribe outbox; a failed delivery is logged and counted there
+  and never changes the decision (existing owner proof in
+  `crates/wyrd/wyrd-testing/tests/bifrost/server/audit_retention.rs`).
+- GREEN: 2 passed. Mutation check: with the `check_tenant_write` call
+  removed, amount 0 reaches Postgres and fails as `503` instead of `400
+  WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` (the policy table's CHECK
+  constraint also refuses it).
+- RED: not observed (handlers preceded the journey; TDD process violation).
+- OpenAPI/authorization: `mise run test:principals:integration` passed.
+- CLI and Settings panel refusals: see the CLI and UI entries below.
 
 ### S02a — Whole-partition expiry
 

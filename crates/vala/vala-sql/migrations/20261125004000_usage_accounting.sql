@@ -33,8 +33,8 @@ CREATE TABLE vala.usage_deliveries (
     lease_expires_at timestamptz NOT NULL,
     PRIMARY KEY (data_tenant_id, delivery_id)
 );
--- The receipt cleaner protects the receipt of every unresolved delivery.
-CREATE UNIQUE INDEX usage_deliveries_id_idx ON vala.usage_deliveries (delivery_id);
+-- The receipt cleaner keeps a tenant's usage-table receipts while any of its
+-- deliveries is unresolved; the primary key serves that tenant lookup.
 
 -- One publication's metered summary awaiting delivery.
 CREATE TABLE vala.usage_contributions (

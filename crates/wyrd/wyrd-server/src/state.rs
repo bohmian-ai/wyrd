@@ -1355,9 +1355,6 @@ pub struct QueryStreamFaultController {
     stall: Arc<std::sync::Mutex<Option<Arc<QueryStreamStall>>>>,
     /// Observer retained for the one armed passive probe capture.
     capture: Arc<std::sync::Mutex<Option<Arc<QueryStreamProbeCapture>>>>,
-    /// Loses the next executed profile's history recording, independent of
-    /// the stream fault slot, so the query itself still completes.
-    lose_profile: Arc<std::sync::atomic::AtomicBool>,
     /// Replaces the configured query-history visibility window, whose
     /// one-day granularity no journey can wait out.
     profile_retention: Arc<std::sync::Mutex<Option<Duration>>>,
@@ -1396,14 +1393,6 @@ impl QueryStreamFaultController {
         capture
     }
 
-    /// Arms the loss of the next executed profile's history recording.
-    ///
-    /// The query and its terminal profile are unchanged; only the Scribe
-    /// write is lost, as an outbox loss would lose it.
-    pub fn lose_next_profile_recording(&self) {
-        self.lose_profile.store(true, Ordering::Release);
-    }
-
     /// Bounds query-history visibility to `retention` instead of the
     /// configured whole days.
     pub fn set_profile_retention(&self, retention: Duration) {
@@ -1415,13 +1404,10 @@ impl QueryStreamFaultController {
     /// The visibility window [`Self::set_profile_retention`] set, if any.
     #[must_use]
     pub fn profile_retention(&self) -> Option<Duration> {
-        self.profile_retention.lock().ok().and_then(|current| *current)
-    }
-
-    /// Claims and clears an armed profile recording loss.
-    #[must_use]
-    pub fn claim_profile_loss(&self) -> bool {
-        self.lose_profile.swap(false, Ordering::AcqRel)
+        self.profile_retention
+            .lock()
+            .ok()
+            .and_then(|current| *current)
     }
 
     /// Claim and clear the one-shot fault atomically.

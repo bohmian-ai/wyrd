@@ -1606,8 +1606,17 @@ impl WyrdTestServer {
 
     /// Lose the next executed profile's query-history recording while the
     /// query and its terminal profile complete unchanged.
-    pub fn lose_next_query_profile_recording(&self) {
-        self.inner.query_stream_fault.lose_next_profile_recording();
+    ///
+    /// # Errors
+    /// Returns an error when this server composes no Oracle.
+    pub fn lose_next_query_profile_recording(&self) -> Result<(), WyrdTestServerError> {
+        self.inner
+            .state
+            .bifrost_query()
+            .ok_or_else(|| WyrdTestServerError::Io("server composes no Oracle".to_owned()))?
+            .engine()
+            .lose_next_profile_recording_for_test();
+        Ok(())
     }
 
     /// Bound this server's query-history visibility to `retention` instead

@@ -1955,6 +1955,7 @@ impl OracleRoleBuilder<'_> {
             cluster: Arc::clone(&cluster),
             local_role: role.clone(),
             memory: OracleMemoryResources { resources },
+            profiles: crate::query::service::query_profile_recorder(Arc::clone(&audit)),
             audit,
             reservations,
             stage_authority: Some(stage_authority),

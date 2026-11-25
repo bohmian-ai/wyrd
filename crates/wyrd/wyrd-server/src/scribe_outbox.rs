@@ -90,8 +90,8 @@ use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, QueryProfilesTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ResultsTable, SpansTable,
+    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
+    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, SpansTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -770,9 +770,7 @@ impl ScribeTable {
     fn table_ref(self) -> TableRef {
         match self {
             Self::AuditLog => TableRef::new(BifrostNamespace::Audit, AuditLogTable::NAME),
-            Self::QueryProfiles => {
-                TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME)
-            }
+            Self::QueryProfiles => TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME),
             Self::Calls => TableRef::new(BifrostNamespace::Gateway, CallsTable::NAME),
             Self::Spans => TableRef::new(BifrostNamespace::Traces, SpansTable::NAME),
             Self::Results => TableRef::new(BifrostNamespace::Verification, ResultsTable::NAME),
@@ -2237,9 +2235,7 @@ impl OutboxSink for ScribeSink {
         match item {
             ScribeWrite::Audit(row)
             | ScribeWrite::QueryProfile(row)
-            | ScribeWrite::Status { row, .. } => {
-                row.as_ref().map_or(0, StagedRow::owned_bytes)
-            }
+            | ScribeWrite::Status { row, .. } => row.as_ref().map_or(0, StagedRow::owned_bytes),
             ScribeWrite::Capture(capture) => capture.content_bytes(),
             ScribeWrite::Result { payload, .. } => {
                 payload.rows().iter().map(ResultRow::owned_bytes).sum()

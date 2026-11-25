@@ -83,6 +83,7 @@ mod participant_cut;
 pub mod peer;
 pub mod planner;
 mod profile;
+pub use profile::QueryProfileRecorder;
 mod query_stream;
 mod running;
 pub(crate) mod spill;
@@ -782,18 +783,7 @@ fn query_audit_event(
         operation.to_owned(),
         "bifrost.query".to_owned(),
         None,
-        context.served_subject.map_or_else(
-            || {
-                let verified = wyrd_runtime::delegated_attribution(
-                    &context.principal,
-                    &context.delegation_chain,
-                );
-                context
-                    .executed_by
-                    .map_or(verified, |actor| verified.executed_by(actor))
-            },
-            |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
-        ),
+        query_attribution(context),
         context
             .served_subject
             .map_or_else(|| context.principal.kind.tag(), |served| served.kind),
@@ -802,6 +792,22 @@ fn query_audit_event(
     )
     .with_credential_id(context.principal.credential_id)
     .with_detail(detail)
+}
+
+/// The subject and actor one query ran as: a served subject on behalf of
+/// the authenticated principal, otherwise the verified delegation chain,
+/// with the SYSTEM executor as actor when Wyrd performs the work.
+fn query_attribution(context: &AuthorizedQueryContext) -> wyrd_spec::auth::Attribution {
+    context.served_subject.map_or_else(
+        || {
+            let verified =
+                wyrd_runtime::delegated_attribution(&context.principal, &context.delegation_chain);
+            context
+                .executed_by
+                .map_or(verified, |actor| verified.executed_by(actor))
+        },
+        |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
+    )
 }
 
 /// Locked T1 projection of one immutable local Oracle read decision.
@@ -899,6 +905,8 @@ pub struct OracleBuildConfig {
     pub memory: OracleMemoryResources,
     /// Read/security audit collaborator.
     pub audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder for every requested execution profile.
+    pub profiles: QueryProfileRecorder,
     /// Reservation owner this node's Analytical graphs charge against.
     ///
     /// One registry per node, shared with the peer worker that holds each
@@ -1186,6 +1194,12 @@ pub struct Oracle {
     fail_next_analytical_plan: std::sync::atomic::AtomicBool,
     /// Mandatory immutable read/security audit collaborator.
     audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder every requested profile finishes through.
+    profiles: QueryProfileRecorder,
+    /// One-shot loss of the next profile recording, as an outbox loss
+    /// would lose it.
+    #[cfg(feature = "test-support")]
+    lose_next_profile_recording: Arc<std::sync::atomic::AtomicBool>,
     /// Optional distributed fragment owner assembled from server capabilities.
     fragment_dispatcher: Option<Arc<dispatcher::FragmentDispatcher>>,
     /// Distributed Analytical execution owners.
@@ -1459,6 +1473,14 @@ impl Oracle {
         }
     }
 
+    /// Loses the next requested profile's history recording while the query
+    /// and its terminal profile complete unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn lose_next_profile_recording_for_test(&self) {
+        self.lose_next_profile_recording
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Arms one refusal of the pinned distributed physical build.
     ///
     /// The refusal is checked immediately before the second
@@ -1487,6 +1509,8 @@ impl Oracle {
     /// Returns [`BifrostError::Internal`] when the configured SQL floor is zero.
     pub fn new(config: OracleBuildConfig) -> Result<Self, BifrostError> {
         validate_oracle_config(config.config)?;
+        #[cfg(feature = "test-support")]
+        let lose_next_profile_recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let planner = OraclePlanner::new(config.config);
         OracleTelemetry::register();
         telemetry::install_query_span_propagation();
@@ -1539,6 +1563,20 @@ impl Oracle {
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
+            #[cfg(feature = "test-support")]
+            profiles: {
+                let recorder = config.profiles;
+                let lose = Arc::clone(&lose_next_profile_recording);
+                Arc::new(move |tenant, attribution, profile| {
+                    if !lose.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        recorder(tenant, attribution, profile);
+                    }
+                })
+            },
+            #[cfg(not(feature = "test-support"))]
+            profiles: config.profiles,
+            #[cfg(feature = "test-support")]
+            lose_next_profile_recording,
             fragment_dispatcher,
             analytical,
             shutdown,
@@ -1856,9 +1894,14 @@ impl Oracle {
                 (statement, &tables),
                 deadline,
                 &self.catalog,
-                Arc::new(profile::QueryProfile::requested(
-                    profiled.then(|| context.request_id.clone()),
-                )),
+                Arc::new(
+                    profile::QueryProfile::requested(profiled.then(|| context.request_id.clone()))
+                        .recorded_by(
+                            Arc::clone(&self.profiles),
+                            context.data_tenant_id,
+                            query_attribution(context),
+                        ),
+                ),
             )
             .await?;
         #[cfg(feature = "test-support")]
@@ -2000,17 +2043,25 @@ impl Oracle {
         }
         let deadline = instant_deadline(roster.deadline())?;
         let mut query_telemetry = None;
-        self.run_sql_attempt(
-            SqlAttemptInput {
-                context: &context,
-                request: &request,
-                deadline,
-                roster,
-                prepared,
-            },
-            &mut query_telemetry,
-        )
-        .await
+        let profile = Arc::clone(&prepared.profile);
+        let started = self
+            .run_sql_attempt(
+                SqlAttemptInput {
+                    context: &context,
+                    request: &request,
+                    deadline,
+                    roster,
+                    prepared,
+                },
+                &mut query_telemetry,
+            )
+            .await;
+        // A run that ends before its stream opens has no terminal; its
+        // profile records whatever the attempt gathered.
+        if started.is_err() {
+            profile.finish_unopened();
+        }
+        started
     }
 
     /// Derives one candidate's immutable Analytical identity from the attempt.
@@ -2152,6 +2203,7 @@ impl Oracle {
                 .await?;
         };
         let query_class = exec::query_class_for_root(retained.root.as_ref());
+        planned.profile.classified(query_class);
         tracing::Span::current().record("query_class", query_class_label(query_class));
         let participant_cut = roster
             .finalize(query_class)

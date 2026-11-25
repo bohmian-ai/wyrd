@@ -698,7 +698,7 @@ async fn settle_and_finish_stream(inputs: StreamSettlementInputs<'_>) -> QueryTe
     let mut terminal = terminal;
     terminal.profile = profile
         .as_deref()
-        .and_then(|profile| profile.document(terminal.outcome, terminal.query_class))
+        .and_then(|profile| profile.finish(terminal.outcome, terminal.query_class))
         .map(Box::new);
     // Dropped only here. Every leader-local batch source was dropped by the
     // caller and the distributed and Analytical settlements have joined, so

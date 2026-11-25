@@ -215,10 +215,7 @@ pub async fn stream_query(
         edge_timer.hand_off();
     }
     match state.bifrost.query_sql(context, request).await {
-        Ok(stream) => {
-            let stream = recorded(&state, &caller, stream);
-            revalidated(&state, caller, stream).await
-        }
+        Ok(stream) => revalidated(&state, caller, stream).await,
         // Oracle took the authoritative object decision against its resolved
         // scan set. The tenant and principal are verified here, so the refusal
         // is recorded on the same audited boundary as a coarse route denial.
@@ -229,46 +226,25 @@ pub async fn stream_query(
     }
 }
 
-/// Stages the executed profile a profiled query's terminal frame carries as
-/// its `bifrost.system.query_profiles` row, attributed to `caller`, and
-/// passes every frame through unchanged.
-///
-/// Staging never blocks or fails the stream: a profile the outbox sheds, or
-/// one that cannot be projected, is counted lost, and its reopen reports it
-/// not recorded. The query's own result and terminal outcome are unaffected.
-fn recorded(state: &AppState, caller: &Caller, mut stream: OracleQueryStream) -> OracleQueryStream {
-    use futures_util::StreamExt as _;
-    use wyrd_spec::vala::api::QueryStreamFrame;
-
-    let outbox = std::sync::Arc::clone(state.bifrost.scribe_outbox());
-    let (tenant, attribution) = (caller.data_tenant_id, caller.attribution());
-    #[cfg(feature = "test-support")]
-    let faults = state.test_hooks.query_stream_fault.clone();
-    stream.frames = Box::pin(stream.frames.inspect(move |frame| {
-        if let Ok(QueryStreamFrame::Terminal(terminal)) = frame
-            && let Some(profile) = terminal.profile.as_deref()
-        {
-            #[cfg(feature = "test-support")]
-            if faults
-                .as_ref()
-                .is_some_and(crate::state::QueryStreamFaultController::claim_profile_loss)
-            {
-                outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(None));
-                return;
-            }
-            let row = vala_bifrost_redux::tables::audit::stage_query_profile(
-                profile,
-                attribution,
-                chrono::Utc::now(),
-            )
-            .inspect_err(|error| {
-                tracing::error!(%error, request_id = %profile.request_id, "an executed query profile cannot be staged");
-            })
-            .ok();
-            outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(row));
-        }
-    }));
-    stream
+/// The history recorder Oracle finishes every requested profile through:
+/// it stages the compact document on the process Scribe outbox for the
+/// query's tenant and returns, so recording never delays or fails a query.
+/// A document that cannot be staged is logged and counted as a lost write.
+pub(crate) fn query_profile_recorder(
+    outbox: std::sync::Arc<crate::scribe_outbox::ScribeOutbox>,
+) -> vala_bifrost_redux::oracle::QueryProfileRecorder {
+    std::sync::Arc::new(move |tenant, attribution, profile| {
+        let row = vala_bifrost_redux::tables::audit::stage_query_profile(
+            profile,
+            attribution,
+            chrono::Utc::now(),
+        )
+        .inspect_err(|error| {
+            tracing::error!(%error, request_id = %profile.request_id, "an executed query profile cannot be staged");
+        })
+        .ok();
+        outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(row));
+    })
 }
 
 /// Binds an admitted stream to the authority its request was authorized
@@ -351,8 +327,8 @@ pub async fn get_query_profile(
         .await?
         .ok_or(BifrostError::QueryProfileNotFound)?;
     let held = &caller.principal.effective_permissions;
-    let history = creator == caller.principal.id.to_string()
-        || held.contains(&Permission::audit_read());
+    let history =
+        creator == caller.principal.id.to_string() || held.contains(&Permission::audit_read());
     let sources = entry
         .profile
         .source_permissions
@@ -417,8 +393,8 @@ async fn retained_profile(
         .as_ref()
         .and_then(crate::state::QueryStreamFaultController::profile_retention)
         .unwrap_or(retention);
-    let since =
-        chrono::Utc::now() - chrono::Duration::from_std(retention).unwrap_or(chrono::TimeDelta::MAX);
+    let since = chrono::Utc::now()
+        - chrono::Duration::from_std(retention).unwrap_or(chrono::TimeDelta::MAX);
     let mut rows = Vec::new();
     let caller = crate::query::scheduled::ScheduledQueryCaller::new(
         state.clone(),
@@ -465,9 +441,7 @@ async fn retained_profile(
     };
     let profile = serde_json::from_str::<QueryExecutionProfile>(text("profile_json")?)
         .map_err(|error| unavailable(&error))?;
-    profile
-        .validate()
-        .map_err(|error| unavailable(&error))?;
+    profile.validate().map_err(|error| unavailable(&error))?;
     let recorded_at = batch
         .column_by_name("recorded_at")
         .and_then(|column| column.as_primitive_opt::<TimestampMicrosecondType>())

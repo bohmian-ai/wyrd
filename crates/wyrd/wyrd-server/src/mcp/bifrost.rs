@@ -324,9 +324,12 @@ impl WyrdMcpHandler {
         let arguments: wyrd_spec::vala::query_profile::GetQueryProfileRequest =
             parse_arguments(QUERY_PROFILE, arguments)?;
         let result = async {
-            let entry =
-                crate::query::service::get_query_profile(&self.state, &caller, arguments.request_id)
-                    .await?;
+            let entry = crate::query::service::get_query_profile(
+                &self.state,
+                &caller,
+                arguments.request_id,
+            )
+            .await?;
             serde_json::to_value(&entry)
                 .map(CallToolResult::structured)
                 .map_err(|error| WyrdError::Internal {
@@ -408,7 +411,14 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["deadline_ms", "max_bytes", "max_rows", "params", "profile", "sql"],
+            vec![
+                "deadline_ms",
+                "max_bytes",
+                "max_rows",
+                "params",
+                "profile",
+                "sql"
+            ],
             "the query input is exactly the six closed fields"
         );
         assert_eq!(

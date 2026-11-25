@@ -139,7 +139,7 @@ async fn prove_profiled_execution() -> Result<(), JourneyError> {
     // and is visible as a profile history does not hold.
     cluster
         .server(COORDINATOR)?
-        .lose_next_query_profile_recording();
+        .lose_next_query_profile_recording()?;
     let lost = bifrost.sql_profiled(&sql, &bound).await?;
     if lost.terminal().profile.is_none() || rows(lost.batches())? != rows(ordinary.batches())? {
         return Err("a lost recording changed the query's own result".into());

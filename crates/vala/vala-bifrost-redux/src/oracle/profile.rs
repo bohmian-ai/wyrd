@@ -16,7 +16,8 @@
 //! [`QueryExecutionProfile`]. The snapshot holds values only, never the plan.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use datafusion::physical_expr::PhysicalExpr;
@@ -26,6 +27,8 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
 use datafusion_distributed::NetworkBoundaryExt as _;
 
+use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::Attribution;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
 use wyrd_spec::vala::query_profile::{
@@ -41,6 +44,33 @@ use crate::profile::{ProfileFamily, ProfileValue};
 
 /// Prefix naming the Oracle's own steps among the operator events.
 const ORACLE_EVENT: &str = "Oracle";
+
+/// Retains one finished execution profile in query history for `tenant`,
+/// attributed to the query's subject and actor.
+///
+/// Supplied by the serving composition; it only stages the write and returns,
+/// so a slow or failed recording never delays or fails the query.
+pub type QueryProfileRecorder =
+    Arc<dyn Fn(DataTenantId, Attribution, &QueryExecutionProfile) + Send + Sync>;
+
+/// Where one requested profile is recorded when its execution finishes.
+struct ProfileRecording {
+    /// The composition's history recorder.
+    recorder: QueryProfileRecorder,
+    /// Tenant whose history receives the profile.
+    tenant: DataTenantId,
+    /// Subject and actor the query ran as.
+    attribution: Attribution,
+}
+
+impl std::fmt::Debug for ProfileRecording {
+    /// Prints the destination without the recorder, which has no state to show.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileRecording")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Accumulated time and counts for one query, emitted when the last owner drops.
 ///
@@ -95,6 +125,12 @@ pub(crate) struct QueryProfile {
     graph: Mutex<Option<ProfileGraph>>,
     /// Permissions this attempt's reads relied on, replaced by each pin.
     sources: Mutex<Vec<wyrd_runtime::Permission>>,
+    /// Where the finished document is recorded; `None` records nothing.
+    recording: Option<ProfileRecording>,
+    /// The class derived from the executed root, once one exists.
+    class: OnceLock<QueryClass>,
+    /// Whether the finished document was already produced.
+    finished: AtomicBool,
 }
 
 /// Per-node values snapshotted from one executed root.
@@ -141,7 +177,63 @@ impl QueryProfile {
             started: Instant::now(),
             graph: Mutex::default(),
             sources: Mutex::default(),
+            recording: None,
+            class: OnceLock::new(),
+            finished: AtomicBool::new(false),
             metrics,
+        }
+    }
+
+    /// Records the finished document of a requested profile through
+    /// `recorder` in `tenant`'s history, attributed to `attribution`.
+    pub(crate) fn recorded_by(
+        mut self,
+        recorder: QueryProfileRecorder,
+        tenant: DataTenantId,
+        attribution: Attribution,
+    ) -> Self {
+        if self.requested.is_some() {
+            self.recording = Some(ProfileRecording {
+                recorder,
+                tenant,
+                attribution,
+            });
+        }
+        self
+    }
+
+    /// Notes the class derived from the executed root, which a run that
+    /// fails before its stream opens reports.
+    pub(crate) fn classified(&self, class: QueryClass) {
+        let _ = self.class.set(class);
+    }
+
+    /// The finished document of an execution that ended with `outcome` on
+    /// `query_class`, recorded in history the first time it is produced.
+    ///
+    /// Returns `None` when profiling was not requested or the document was
+    /// already finished.
+    pub(crate) fn finish(
+        &self,
+        outcome: QueryTerminalOutcome,
+        query_class: QueryClass,
+    ) -> Option<QueryExecutionProfile> {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let document = self.document(outcome, query_class)?;
+        if let Some(recording) = &self.recording {
+            (recording.recorder)(recording.tenant, recording.attribution, &document);
+        }
+        Some(document)
+    }
+
+    /// Finishes a classified execution that failed before its stream opened,
+    /// recording the facts it gathered; an attempt that never derived a
+    /// class executed nothing and records nothing.
+    pub(crate) fn finish_unopened(&self) {
+        if let Some(class) = self.class.get() {
+            let _ = self.finish(QueryTerminalOutcome::Failed, *class);
         }
     }
 

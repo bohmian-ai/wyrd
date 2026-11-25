@@ -1,0 +1,324 @@
+//! Integration tests for usage custody between publication and the usage
+//! table.
+//!
+//! Tests verify:
+//! - a claim groups pending contributions by hour, source, and meter version
+//!   into one delivery within its row and byte bounds, and further pending
+//!   contributions wait for further bounded deliveries
+//! - a contribution larger than the bounds is delivered alone
+//! - a lapsed delivery is taken over with its identical id and rows, a live
+//!   one blocks a second delivery of its tenant, and resolution happens once
+//! - one tenant's held or retried delivery never keeps another tenant from
+//!   being due and claimed
+//! - freshness reports the pending backlog, its oldest age, and the latest
+//!   resolution
+
+mod pg_tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use uuid::Uuid;
+    use vala_sql::queries::usage::{DeliveryBounds, UsageCustody, UsageDeliveryRow};
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_spec::DataTenantId;
+
+    /// One hour, in microseconds.
+    const HOUR: i64 = 3_600_000_000;
+
+    /// Bounds of `max_rows` rows, a body large enough for them, and `lease`.
+    fn bounds(max_rows: usize, lease: Duration) -> DeliveryBounds {
+        DeliveryBounds {
+            max_rows,
+            max_bytes: 1 << 20,
+            lease,
+        }
+    }
+
+    /// Records one published contribution of `tenant` at `lsn` holding
+    /// `entries` of `(hour, source, bytes)`, each one row and no object.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the insert fails.
+    async fn contribute(
+        fixture: &PgFixture,
+        tenant: DataTenantId,
+        lsn: i64,
+        entries: &[(i64, &str, u64)],
+    ) {
+        let entries = entries
+            .iter()
+            .map(|(hour, source, bytes)| {
+                json!({ "hour_start_micros": hour * HOUR, "source": source,
+                        "bytes": bytes, "rows": 1, "objects": 0 })
+            })
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "INSERT INTO vala.usage_contributions \
+               (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
+             VALUES ($1, $2, 1, $3, $3, 1, $4)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(Uuid::nil())
+        .bind(lsn)
+        .bind(serde_json::Value::Array(entries))
+        .execute(fixture.operator_pool().pool())
+        .await
+        .expect("the contribution records");
+    }
+
+    /// `(hour, source, bytes, rows)` of each delivered row.
+    fn sums(rows: &[UsageDeliveryRow]) -> Vec<(i64, &str, u64, u64)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.hour_start_micros / HOUR,
+                    row.source.as_str(),
+                    row.bytes,
+                    row.rows,
+                )
+            })
+            .collect()
+    }
+
+    /// Pending contributions group into bounded deliveries.
+    ///
+    /// Three contributions sharing two keys sum into one delivery of two
+    /// rows. Under a two-row bound, a contribution whose keys would cross it
+    /// waits for the next delivery, as does one that would cross a byte
+    /// bound, and a contribution wider than the bound
+    /// is delivered alone rather than never.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot start, a statement fails, or a
+    /// delivery holds other rows or crosses its bound.
+    #[tokio::test]
+    async fn a_claim_groups_contributions_within_its_bounds() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = fixture.data_tenant_id();
+        let custody = UsageCustody::new(fixture.operator_pool().clone());
+        let lease = Duration::from_secs(60);
+        let claim = |max_rows| custody.claim(tenant, bounds(max_rows, lease));
+        contribute(&fixture, tenant, 1, &[(10, "traces", 5), (11, "logs", 7)]).await;
+        contribute(&fixture, tenant, 2, &[(10, "traces", 3)]).await;
+        contribute(&fixture, tenant, 3, &[(11, "logs", 1)]).await;
+        let grouped = claim(4_096)
+            .await
+            .expect("claim runs")
+            .expect("a delivery is due");
+        assert_eq!(
+            sums(&grouped.rows),
+            [(10, "traces", 8, 2), (11, "logs", 8, 2)],
+            "matching keys sum into one row each"
+        );
+        custody
+            .complete(tenant, grouped.delivery_id)
+            .await
+            .expect("resolves");
+
+        contribute(&fixture, tenant, 4, &[(12, "metrics", 2)]).await;
+        contribute(&fixture, tenant, 5, &[(13, "logs", 1), (14, "logs", 1)]).await;
+        let bounded = claim(2).await.expect("claim runs").expect("a delivery is due");
+        assert_eq!(
+            sums(&bounded.rows),
+            [(12, "metrics", 2, 1)],
+            "a contribution that would cross the row bound waits"
+        );
+        custody
+            .complete(tenant, bounded.delivery_id)
+            .await
+            .expect("resolves");
+        let waited = claim(2).await.expect("claim runs").expect("the rest is due");
+        assert_eq!(sums(&waited.rows), [(13, "logs", 1, 1), (14, "logs", 1, 1)]);
+        custody
+            .complete(tenant, waited.delivery_id)
+            .await
+            .expect("resolves");
+
+        contribute(&fixture, tenant, 7, &[(15, "traces", 1)]).await;
+        contribute(&fixture, tenant, 8, &[(16, "traces", 1)]).await;
+        let small = DeliveryBounds {
+            max_rows: 4_096,
+            max_bytes: 300,
+            lease,
+        };
+        let sized = custody
+            .claim(tenant, small)
+            .await
+            .expect("claim runs")
+            .expect("a delivery is due");
+        assert_eq!(
+            sums(&sized.rows),
+            [(15, "traces", 1, 1)],
+            "a contribution that would cross the byte bound waits"
+        );
+        assert!(
+            serde_json::to_vec(&sized.rows).expect("body encodes").len() <= small.max_bytes,
+            "the delivered body stays within its byte bound"
+        );
+        custody
+            .complete(tenant, sized.delivery_id)
+            .await
+            .expect("resolves");
+        let rest = custody
+            .claim(tenant, small)
+            .await
+            .expect("claim runs")
+            .expect("the rest is due");
+        assert_eq!(sums(&rest.rows), [(16, "traces", 1, 1)]);
+        custody
+            .complete(tenant, rest.delivery_id)
+            .await
+            .expect("resolves");
+
+        contribute(
+            &fixture,
+            tenant,
+            6,
+            &[(1, "traces", 1), (2, "traces", 1), (3, "traces", 1)],
+        )
+        .await;
+        let wide = claim(2)
+            .await
+            .expect("claim runs")
+            .expect("an oversized contribution is still delivered");
+        assert_eq!(wide.rows.len(), 3, "it is delivered alone, whole");
+        custody
+            .complete(tenant, wide.delivery_id)
+            .await
+            .expect("resolves");
+        assert!(
+            claim(2).await.expect("claim runs").is_none(),
+            "nothing is left to deliver"
+        );
+    }
+
+    /// A delivery is taken over identical once its lease lapses, a live one
+    /// blocks another of its tenant, and resolution is idempotent.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot start, a statement fails, a takeover
+    /// differs from the original, or a second delivery is claimed while one
+    /// is live.
+    #[tokio::test]
+    async fn a_lapsed_delivery_is_taken_over_identically_and_resolves_once() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = fixture.data_tenant_id();
+        let custody = UsageCustody::new(fixture.operator_pool().clone());
+        contribute(&fixture, tenant, 1, &[(10, "traces", 5)]).await;
+
+        let original = custody
+            .claim(tenant, bounds(4_096, Duration::ZERO))
+            .await
+            .expect("claim runs")
+            .expect("a delivery is due");
+        contribute(&fixture, tenant, 2, &[(10, "traces", 9)]).await;
+        let taken = custody
+            .claim(tenant, bounds(4_096, Duration::from_secs(60)))
+            .await
+            .expect("claim runs")
+            .expect("the lapsed delivery is taken over");
+        assert_eq!(taken, original, "a takeover resends the identical delivery");
+        assert!(
+            custody
+                .claim(tenant, bounds(4_096, Duration::from_secs(60)))
+                .await
+                .expect("claim runs")
+                .is_none(),
+            "a live delivery blocks another of its tenant"
+        );
+
+        custody
+            .complete(tenant, original.delivery_id)
+            .await
+            .expect("resolves");
+        custody
+            .complete(tenant, original.delivery_id)
+            .await
+            .expect("resolving again changes nothing");
+        let next = custody
+            .claim(tenant, bounds(4_096, Duration::from_secs(60)))
+            .await
+            .expect("claim runs")
+            .expect("the later contribution is due");
+        assert_eq!(
+            sums(&next.rows),
+            [(10, "traces", 9, 1)],
+            "the resolved contribution is never delivered again"
+        );
+    }
+
+    /// One tenant's held delivery never stalls another tenant, and each
+    /// tenant's freshness reports only its own backlog.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot start, a statement fails, a due tenant
+    /// is missing, or freshness reports another tenant's work.
+    #[tokio::test]
+    async fn one_tenants_retry_never_blocks_another() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let retrying = fixture.data_tenant_id();
+        let other = fixture
+            .seed_additional_tenant("usage-other")
+            .await
+            .expect("second tenant");
+        let custody = UsageCustody::new(fixture.operator_pool().clone());
+        contribute(&fixture, retrying, 1, &[(10, "traces", 5)]).await;
+        custody
+            .claim(retrying, bounds(4_096, Duration::ZERO))
+            .await
+            .expect("claim runs")
+            .expect("a delivery is due");
+        contribute(&fixture, other, 1, &[(10, "logs", 3)]).await;
+        contribute(&fixture, other, 2, &[(11, "logs", 4)]).await;
+
+        let due = custody.due_tenants(10).await.expect("due tenants read");
+        assert_eq!(
+            due,
+            [retrying, other],
+            "a lapsed retry and fresh work are both due, oldest first"
+        );
+        let delivered = custody
+            .claim(other, bounds(4_096, Duration::from_secs(60)))
+            .await
+            .expect("claim runs")
+            .expect("the other tenant is claimed while the first retries");
+        assert_eq!(delivered.tenant, other);
+
+        let mut conn = fixture
+            .vala_postgres()
+            .tenant_conn(retrying)
+            .await
+            .expect("tenant connection");
+        let backlog = UsageCustody::freshness(&mut conn, retrying)
+            .await
+            .expect("freshness reads");
+        conn.commit().await.expect("commit");
+        assert_eq!(backlog.pending, 1, "only its own contribution is pending");
+        assert!(backlog.oldest_pending_at.is_some());
+        assert_eq!(backlog.last_projected_at, None, "nothing was recorded yet");
+
+        custody
+            .complete(other, delivered.delivery_id)
+            .await
+            .expect("resolves");
+        let mut conn = fixture
+            .vala_postgres()
+            .tenant_conn(other)
+            .await
+            .expect("tenant connection");
+        let backlog = UsageCustody::freshness(&mut conn, other)
+            .await
+            .expect("freshness reads");
+        conn.commit().await.expect("commit");
+        assert_eq!(
+            (backlog.pending, backlog.oldest_pending_at),
+            (0, None),
+            "a resolved tenant has no backlog"
+        );
+        assert!(backlog.last_projected_at.is_some());
+    }
+}

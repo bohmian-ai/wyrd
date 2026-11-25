@@ -485,7 +485,11 @@ impl RumEvent {
             RumEventBody::View { view } => text(&at("view.name"), &view.name, MAX_NAME),
             RumEventBody::Resource { resource } => {
                 text(&at("resource.method"), &resource.method, 16)?;
-                if !resource.method.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                if !resource
+                    .method
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase())
+                {
                     return Err(RumContractError::new(
                         at("resource.method"),
                         "must be an upper-case HTTP method",
@@ -516,16 +520,15 @@ impl RumEvent {
             RumEventBody::Error { error } => {
                 text(&at("error.type"), &error.error_type, MAX_NAME)?;
                 bounded(&at("error.message"), &error.message, MAX_MESSAGE)?;
-                error
-                    .stack
-                    .as_deref()
-                    .map_or(Ok(()), |stack| bounded(&at("error.stack"), stack, MAX_STACK))
+                error.stack.as_deref().map_or(Ok(()), |stack| {
+                    bounded(&at("error.stack"), stack, MAX_STACK)
+                })
             }
             RumEventBody::Action { action } => {
                 text(&at("action.name"), &action.name, MAX_NAME)?;
-                action
-                    .duration_ms
-                    .map_or(Ok(()), |duration| measure(&at("action.duration_ms"), duration))
+                action.duration_ms.map_or(Ok(()), |duration| {
+                    measure(&at("action.duration_ms"), duration)
+                })
             }
             RumEventBody::LongTask { long_task } => {
                 measure(&at("long_task.duration_ms"), long_task.duration_ms)
@@ -535,7 +538,11 @@ impl RumEvent {
                 if vital.unit != vital.name.unit() {
                     return Err(RumContractError::new(
                         at("vital.unit"),
-                        format!("{} is measured in {:?}", vital.name.as_str(), vital.name.unit()),
+                        format!(
+                            "{} is measured in {:?}",
+                            vital.name.as_str(),
+                            vital.name.unit()
+                        ),
                     ));
                 }
                 if self.view_id.is_none() {
@@ -991,10 +998,22 @@ mod tests {
     #[test]
     fn malformed_batches_are_refused_by_field() {
         let cases: [(&str, serde_json::Value, &str); 6] = [
-            ("/batch_id", json!("01938f3e-0000-4000-8000-000000000001"), "batch_id"),
+            (
+                "/batch_id",
+                json!("01938f3e-0000-4000-8000-000000000001"),
+                "batch_id",
+            ),
             ("/sample_rate", json!(0), "sample_rate"),
-            ("/events/1/vital/unit", json!("unitless"), "events[1].vital.unit"),
-            ("/events/1/event_id", json!("01938f3e-0000-7000-8000-000000000002"), "events[1].event_id"),
+            (
+                "/events/1/vital/unit",
+                json!("unitless"),
+                "events[1].vital.unit",
+            ),
+            (
+                "/events/1/event_id",
+                json!("01938f3e-0000-7000-8000-000000000002"),
+                "events[1].event_id",
+            ),
             ("/events/0/view/name", json!(""), "events[0].view.name"),
             ("/release", json!("x".repeat(MAX_TOKEN + 1)), "release"),
         ];
@@ -1034,12 +1053,21 @@ mod tests {
         };
         assert_eq!(resource(json!(null), json!(null)), Ok(()));
         assert_eq!(
-            resource(json!("4bf92f3577b34da6a3ce929d0e0e4736"), json!("00f067aa0ba902b7")),
+            resource(
+                json!("4bf92f3577b34da6a3ce929d0e0e4736"),
+                json!("00f067aa0ba902b7")
+            ),
             Ok(())
         );
         assert!(resource(json!("4bf92f3577b34da6a3ce929d0e0e4736"), json!(null)).is_err());
         assert!(resource(json!("0".repeat(32)), json!("00f067aa0ba902b7")).is_err());
-        assert!(resource(json!("4BF92F3577B34DA6A3CE929D0E0E4736"), json!("00f067aa0ba902b7")).is_err());
+        assert!(
+            resource(
+                json!("4BF92F3577B34DA6A3CE929D0E0E4736"),
+                json!("00f067aa0ba902b7")
+            )
+            .is_err()
+        );
     }
 
     /// Proves source artifacts need a path or debug id and a URL path.
@@ -1056,7 +1084,11 @@ mod tests {
         assert!(identity(Some("/assets/app.js"), None).validate().is_ok());
         assert!(identity(None, Some(Uuid::now_v7())).validate().is_ok());
         assert!(identity(None, None).validate().is_err());
-        assert!(identity(Some("https://cdn.example.com/app.js"), None).validate().is_err());
+        assert!(
+            identity(Some("https://cdn.example.com/app.js"), None)
+                .validate()
+                .is_err()
+        );
         assert!(identity(Some("assets/app.js"), None).validate().is_err());
     }
 }

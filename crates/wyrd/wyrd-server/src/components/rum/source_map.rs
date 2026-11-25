@@ -62,7 +62,9 @@ fn invalid(reason: impl Into<String>) -> RumContractError {
 fn vlq(bytes: &[u8], at: &mut usize) -> Result<i64, RumContractError> {
     let (mut value, mut shift) = (0_i64, 0_u32);
     loop {
-        let byte = *bytes.get(*at).ok_or_else(|| invalid("truncated mappings"))?;
+        let byte = *bytes
+            .get(*at)
+            .ok_or_else(|| invalid("truncated mappings"))?;
         *at += 1;
         let digit = match byte {
             b'A'..=b'Z' => byte - b'A',
@@ -81,7 +83,11 @@ fn vlq(bytes: &[u8], at: &mut usize) -> Result<i64, RumContractError> {
             break;
         }
     }
-    Ok(if value & 1 == 1 { -(value >> 1) } else { value >> 1 })
+    Ok(if value & 1 == 1 {
+        -(value >> 1)
+    } else {
+        value >> 1
+    })
 }
 
 /// Adds signed `delta` to `base`, refusing a value outside `u32`.
@@ -110,7 +116,11 @@ impl SourceMap {
                 if root.is_empty() || source.contains("://") {
                     source
                 } else {
-                    format!("{}/{source}", root.trim_end_matches('/'))
+                    if root.ends_with('/') {
+                        format!("{root}{source}")
+                    } else {
+                        format!("{root}/{source}")
+                    }
                 }
             })
             .collect::<Vec<_>>();
@@ -209,9 +219,10 @@ pub fn parse_stack(stack: &str) -> Vec<RumStackFrame> {
             let line = line.trim();
             let (function, location) = if let Some(rest) = line.strip_prefix("at ") {
                 match rest.rsplit_once(" (") {
-                    Some((function, location)) => {
-                        (Some(function), location.strip_suffix(')').unwrap_or(location))
-                    }
+                    Some((function, location)) => (
+                        Some(function),
+                        location.strip_suffix(')').unwrap_or(location),
+                    ),
                     None => (None, rest),
                 }
             } else {

@@ -24,7 +24,6 @@ use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::auth_router;
 use crate::components::cards::cards_router;
 use crate::components::gateway::{gateway_ingress_router, gateway_router};
-use crate::components::rum::rum_router;
 use crate::components::github::{github_router, github_webhook_router};
 use crate::components::health::health_router;
 use crate::components::operators::operator_connections_router;
@@ -34,6 +33,7 @@ use crate::components::platform::{
     platform_stored_secrets_router,
 };
 use crate::components::principals::principals_router;
+use crate::components::rum::rum_router;
 use crate::components::storage::storage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;

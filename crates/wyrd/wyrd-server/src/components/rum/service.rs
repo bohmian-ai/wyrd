@@ -37,24 +37,26 @@ use wyrd_runtime::{Action, Permission, Resource};
 use wyrd_semver::VersionBlock;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::CardPermissionScope;
-use wyrd_spec::card::CardKind;
+use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
     MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationWrite, RumBatch,
-    RumBatchReceipt, RumContractError, RumErrorDetail, RumErrorGroup, RumErrorGroupList,
-    RumEvent, RumEventBody, RumMappingStatus, RumPerformance, RumRange, RumResolvedFrame,
-    RumResourceSummary, RumSessionList, RumSessionSummary, RumSessionTimeline, RumSourceArtifact,
+    RumBatchReceipt, RumContractError, RumErrorDetail, RumErrorGroup, RumErrorGroupList, RumEvent,
+    RumEventBody, RumMappingStatus, RumPerformance, RumRange, RumResolvedFrame, RumResourceSummary,
+    RumSessionList, RumSessionSummary, RumSessionTimeline, RumSourceArtifact,
     RumSourceArtifactIdentity, RumSourceArtifactList, RumStackMapping, RumStoredEvent,
     RumVitalName, RumVitalSummary,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
-use wyrd_sql::queries::auth::service_accounts::system_principal_id;
-use wyrd_sql::queries::cards::get::find_card_by_ref;
-use wyrd_sql::queries::rum::{self, RumApplicationRow, RumSourceArtifactRow, RumSourceArtifactWrite};
 use wyrd_sql::TenantConn;
+use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::find_card_by_ref;
+use wyrd_sql::queries::rum::{
+    self, RumApplicationRow, RumSourceArtifactRow, RumSourceArtifactWrite,
+};
 use wyrd_storage::tenant_path;
 
 use super::source_map::{SourceMap, parse_stack, url_path};
@@ -236,10 +238,14 @@ impl<'s> Rum<'s> {
             )?;
         }
         let environments: Vec<String> = write.environments.into_iter().collect();
-        let row =
-            rum::upsert_rum_application(&mut conn, name.as_str(), write.service.as_str(), &environments)
-                .await
-                .map_err(unavailable)?;
+        let row = rum::upsert_rum_application(
+            &mut conn,
+            name.as_str(),
+            write.service.as_str(),
+            &environments,
+        )
+        .await
+        .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
         Self::view(row)
     }
@@ -266,9 +272,14 @@ impl<'s> Rum<'s> {
     ///
     /// # Errors
     /// Returns storage unavailability.
-    pub async fn list_applications(&self, caller: &Caller) -> Result<RumApplicationList, WyrdError> {
+    pub async fn list_applications(
+        &self,
+        caller: &Caller,
+    ) -> Result<RumApplicationList, WyrdError> {
         let mut conn = self.conn(caller).await?;
-        let rows = rum::rum_applications(&mut conn).await.map_err(unavailable)?;
+        let rows = rum::rum_applications(&mut conn)
+            .await
+            .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
         let mut applications = Vec::with_capacity(rows.len());
         for row in rows {
@@ -299,14 +310,24 @@ impl<'s> Rum<'s> {
     ) -> Result<(), WyrdError> {
         let mut conn = self.conn(caller).await?;
         let row = self
-            .application(caller, &mut conn, name, Action::Write, "rum.application.delete")
+            .application(
+                caller,
+                &mut conn,
+                name,
+                Action::Write,
+                "rum.application.delete",
+            )
             .await?;
         let artifacts = rum::rum_source_artifacts(&mut conn, row.application_id)
             .await
             .map_err(unavailable)?;
         for artifact in &artifacts {
-            self.delete_object(caller.data_tenant_id, row.application_id, artifact.artifact_id)
-                .await?;
+            self.delete_object(
+                caller.data_tenant_id,
+                row.application_id,
+                artifact.artifact_id,
+            )
+            .await?;
         }
         rum::delete_rum_application(&mut conn, name.as_str())
             .await
@@ -370,12 +391,17 @@ impl<'s> Rum<'s> {
             .ok_or_else(release_refused)?;
         let ids: Vec<Uuid> = batch.events.iter().map(|event| event.event_id).collect();
         let window = i64::try_from(DEDUP_WINDOW.as_secs()).unwrap_or(i64::MAX);
-        let claimed: BTreeSet<Uuid> =
-            rum::claim_rum_events(&mut conn, application.application_id, batch.batch_id, &ids, window)
-                .await
-                .map_err(unavailable)?
-                .into_iter()
-                .collect();
+        let claimed: BTreeSet<Uuid> = rum::claim_rum_events(
+            &mut conn,
+            application.application_id,
+            batch.batch_id,
+            &ids,
+            window,
+        )
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .collect();
         conn.commit().await.map_err(unavailable)?;
         let accepted = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
         let duplicates = u32::try_from(ids.len() - claimed.len()).unwrap_or(u32::MAX);
@@ -404,7 +430,12 @@ impl<'s> Rum<'s> {
 
     /// Stages `rows` as one fenced Scribe batch keyed by `key` and waits for
     /// its acknowledgement.
-    async fn stage(&self, caller: &Caller, key: Uuid, rows: Vec<StagedRow>) -> Result<(), WyrdError> {
+    async fn stage(
+        &self,
+        caller: &Caller,
+        key: Uuid,
+        rows: Vec<StagedRow>,
+    ) -> Result<(), WyrdError> {
         let writer = || {
             WyrdError::from(BifrostError::WriterUnavailable {
                 table: EVENTS.to_owned(),
@@ -412,7 +443,10 @@ impl<'s> Rum<'s> {
         };
         let deadline = Instant::now() + self.budget();
         let outbox = self.state.bifrost.scribe_outbox();
-        let slot = outbox.reserve_until(1, deadline).await.map_err(|_| writer())?;
+        let slot = outbox
+            .reserve_until(1, deadline)
+            .await
+            .map_err(|_| writer())?;
         let (sender, acked) = oneshot::channel();
         let tenant = caller.data_tenant_id;
         slot.stage(
@@ -482,7 +516,11 @@ impl<'s> Rum<'s> {
             .ok_or_else(|| not_found("application", name.as_str()))?;
         conn.commit().await.map_err(unavailable)?;
         let artifact_id = Uuid::now_v7();
-        let path = tenant_path::rum_source(caller.data_tenant_id, application.application_id, artifact_id);
+        let path = tenant_path::rum_source(
+            caller.data_tenant_id,
+            application.application_id,
+            artifact_id,
+        );
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let size_bytes = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
         self.state
@@ -541,7 +579,10 @@ impl<'s> Rum<'s> {
             .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
         Ok(RumSourceArtifactList {
-            artifacts: rows.into_iter().map(Self::artifact).collect::<Result<_, _>>()?,
+            artifacts: rows
+                .into_iter()
+                .map(Self::artifact)
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -599,7 +640,7 @@ impl<'s> Rum<'s> {
     /// The wire view of a stored artifact.
     fn artifact(row: RumSourceArtifactRow) -> Result<RumSourceArtifact, WyrdError> {
         Ok(RumSourceArtifact {
-            artifact_id: RumSourceArtifactId::new(row.artifact_id.to_string())
+            artifact_id: RumSourceArtifactId::new(row.artifact_id)
                 .map_err(|_| WyrdError::internal("stored RUM artifact id is invalid"))?,
             release: row.release,
             minified_path: row.minified_path,
@@ -662,7 +703,11 @@ impl<'s> Rum<'s> {
 
     /// Runs `select` over `bifrost.rum.events` of `tenant` as its SYSTEM
     /// principal granted only that table.
-    async fn query(&self, tenant: DataTenantId, sql: String) -> Result<Vec<RecordBatch>, WyrdError> {
+    async fn query(
+        &self,
+        tenant: DataTenantId,
+        sql: String,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
         let read_failed = |error: &dyn std::fmt::Display| {
             tracing::warn!(%error, "RUM events cannot be read");
             WyrdError::from(BifrostError::QueryVisibilityUnavailable)
@@ -673,9 +718,10 @@ impl<'s> Rum<'s> {
             .map_err(|error| read_failed(&error))?;
         conn.commit().await.map_err(|error| read_failed(&error))?;
         let table = [TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME)];
-        let read = SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
-            .await
-            .map_err(|error| read_failed(&error))?;
+        let read =
+            SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
+                .await
+                .map_err(|error| read_failed(&error))?;
         let query = ScheduledQueryCaller::new(
             self.state.clone(),
             read.into_context(),
@@ -725,7 +771,9 @@ impl<'s> Rum<'s> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.sessions.list").await?;
         if !exists {
-            return Ok(RumSessionList { sessions: Vec::new() });
+            return Ok(RumSessionList {
+                sessions: Vec::new(),
+            });
         }
         let sql = format!(
             "SELECT session_id, min(client_time) AS started_at, max(client_time) AS ended_at, \
@@ -788,7 +836,11 @@ impl<'s> Rum<'s> {
     }
 
     /// Stored events matching `predicate`, an SQL tail after `WHERE`.
-    async fn stored(&self, tenant: DataTenantId, predicate: &str) -> Result<Vec<RumStoredEvent>, WyrdError> {
+    async fn stored(
+        &self,
+        tenant: DataTenantId,
+        predicate: &str,
+    ) -> Result<Vec<RumStoredEvent>, WyrdError> {
         let sql = format!(
             "SELECT event, release, environment, sample_rate, ingested_at FROM {EVENTS} WHERE {predicate}"
         );
@@ -935,9 +987,10 @@ impl<'s> Rum<'s> {
             .into_iter()
             .collect();
         let mut conn = self.conn(caller).await?;
-        let rows = rum::rum_source_artifacts_matching(&mut conn, application_id, release, &paths, &[])
-            .await
-            .map_err(unavailable)?;
+        let rows =
+            rum::rum_source_artifacts_matching(&mut conn, application_id, release, &paths, &[])
+                .await
+                .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
         // Newest first, so the first row per path is its current state.
         let mut current: HashMap<String, RumSourceArtifactRow> = HashMap::new();
@@ -954,7 +1007,8 @@ impl<'s> Rum<'s> {
             if row.deleted_at.is_some() {
                 continue;
             }
-            let object = tenant_path::rum_source(caller.data_tenant_id, application_id, row.artifact_id);
+            let object =
+                tenant_path::rum_source(caller.data_tenant_id, application_id, row.artifact_id);
             let bytes = self
                 .state
                 .storage
@@ -1037,7 +1091,10 @@ impl<'s> Rum<'s> {
             let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
                 if let Some(name) = columns.text("name", row)? {
-                    measured.insert(name, (columns.count("views", row)?, columns.float("p75", row)?));
+                    measured.insert(
+                        name,
+                        (columns.count("views", row)?, columns.float("p75", row)?),
+                    );
                 }
             }
         }
@@ -1107,11 +1164,15 @@ struct RowContext<'a> {
 impl RowContext<'_> {
     /// The staged `bifrost.rum.events` row of `event`.
     fn row(&self, event: &RumEvent) -> Result<StagedRow, WyrdError> {
-        let projection = |error: &dyn std::fmt::Display| WyrdError::internal(format!("RUM row: {error}"));
+        let projection =
+            |error: &dyn std::fmt::Display| WyrdError::internal(format!("RUM row: {error}"));
         let document = serde_json::to_value(event).map_err(|error| projection(&error))?;
-        let variant = EncodedVariant::from_json(&document).map_err(|error| projection(&error))?;
-        let (mut name, mut method, mut status, mut duration, mut outcome) = (None, None, None, None, None);
-        let (mut trace, mut span, mut error_type, mut message, mut value) = (None, None, None, None, None);
+        let variant = EncodedVariant::from_json(&document)
+            .map_err(|error| projection(&format!("{error:?}")))?;
+        let (mut name, mut method, mut status, mut duration, mut outcome) =
+            (None, None, None, None, None);
+        let (mut trace, mut span, mut error_type, mut message, mut value) =
+            (None, None, None, None, None);
         match &event.body {
             RumEventBody::View { view } => name = Some(view.name.as_str()),
             RumEventBody::Resource { resource } => {
@@ -1206,7 +1267,10 @@ impl Columns<'_> {
 
     /// Text at `row` of `column`.
     fn text(&self, column: &str, row: usize) -> Result<Option<String>, WyrdError> {
-        let array = self.0.column_by_name(column).ok_or_else(|| self.malformed(column))?;
+        let array = self
+            .0
+            .column_by_name(column)
+            .ok_or_else(|| self.malformed(column))?;
         let strings = array
             .as_string_opt::<i32>()
             .ok_or_else(|| self.malformed(column))?;
@@ -1222,25 +1286,39 @@ impl Columns<'_> {
 
     /// A non-negative count at `row` of `column`.
     fn count(&self, column: &str, row: usize) -> Result<u64, WyrdError> {
-        let array = self.0.column_by_name(column).ok_or_else(|| self.malformed(column))?;
-        let value = arrow::compute::cast(array, &DataType::Int64)
-            .map_err(|_| self.malformed(column))?;
+        let array = self
+            .0
+            .column_by_name(column)
+            .ok_or_else(|| self.malformed(column))?;
+        let value =
+            arrow::compute::cast(array, &DataType::Int64).map_err(|_| self.malformed(column))?;
         let ints = value.as_primitive::<Int64Type>();
-        Ok(u64::try_from(if ints.is_valid(row) { ints.value(row) } else { 0 }).unwrap_or_default())
+        Ok(u64::try_from(if ints.is_valid(row) {
+            ints.value(row)
+        } else {
+            0
+        })
+        .unwrap_or_default())
     }
 
     /// A float at `row` of `column`.
     fn float(&self, column: &str, row: usize) -> Result<Option<f64>, WyrdError> {
-        let array = self.0.column_by_name(column).ok_or_else(|| self.malformed(column))?;
-        let value = arrow::compute::cast(array, &DataType::Float64)
-            .map_err(|_| self.malformed(column))?;
+        let array = self
+            .0
+            .column_by_name(column)
+            .ok_or_else(|| self.malformed(column))?;
+        let value =
+            arrow::compute::cast(array, &DataType::Float64).map_err(|_| self.malformed(column))?;
         let floats = value.as_primitive::<Float64Type>();
         Ok(floats.is_valid(row).then(|| floats.value(row)))
     }
 
     /// A UTC instant at `row` of `column`.
     fn time(&self, column: &str, row: usize) -> Result<DateTime<Utc>, WyrdError> {
-        let array = self.0.column_by_name(column).ok_or_else(|| self.malformed(column))?;
+        let array = self
+            .0
+            .column_by_name(column)
+            .ok_or_else(|| self.malformed(column))?;
         let value = arrow::compute::cast(
             array,
             &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),

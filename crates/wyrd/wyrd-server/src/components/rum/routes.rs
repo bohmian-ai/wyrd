@@ -17,10 +17,10 @@ use uuid::Uuid;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::ids::{RumApplicationName, RumSourceArtifactId};
 use wyrd_spec::rum::{
-    MAX_BATCH_BYTES, MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList,
-    RumApplicationWrite, RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail,
-    RumErrorGroupList, RumPerformance, RumRange, RumSessionList, RumSessionTimeline,
-    RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
+    MAX_BATCH_BYTES, MAX_SOURCE_MAP_BYTES, RumApplication, RumApplicationList, RumApplicationWrite,
+    RumBatch, RumBatchReceipt, RumContractError, RumErrorDetail, RumErrorGroupList, RumPerformance,
+    RumRange, RumSessionList, RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity,
+    RumSourceArtifactList,
 };
 
 use super::service::{Rum, invalid};
@@ -35,7 +35,11 @@ type RumResult<T> = Result<T, WyrdErrorResponse>;
 pub fn rum_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_applications))
-        .routes(routes!(put_application, get_application, delete_application))
+        .routes(routes!(
+            put_application,
+            get_application,
+            delete_application
+        ))
         .routes(routes!(ingest_batch))
         .layer(DefaultBodyLimit::max(MAX_BATCH_BYTES))
         .merge(
@@ -53,8 +57,13 @@ pub fn rum_router() -> OpenApiRouter<AppState> {
 
 /// Parses an application path name.
 fn application(name: &str) -> RumResult<RumApplicationName> {
-    RumApplicationName::new(name.to_owned())
-        .map_err(|_| invalid(&RumContractError::new("name", "is not a valid application name")).into())
+    RumApplicationName::new(name.to_owned()).map_err(|_| {
+        invalid(&RumContractError::new(
+            "name",
+            "is not a valid application name",
+        ))
+        .into()
+    })
 }
 
 /// Parses a JSON body into `T`, naming the body on refusal.
@@ -121,7 +130,11 @@ pub(crate) async fn put_application(
 ) -> RumResult<Json<RumApplication>> {
     let name = application(&name)?;
     let write = body(bytes)?;
-    Ok(Json(Rum::new(&state).put_application(&caller, &name, write).await?))
+    Ok(Json(
+        Rum::new(&state)
+            .put_application(&caller, &name, write)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -146,7 +159,9 @@ pub(crate) async fn get_application(
     Path(name): Path<String>,
 ) -> RumResult<Json<RumApplication>> {
     let name = application(&name)?;
-    Ok(Json(Rum::new(&state).get_application(&caller, &name).await?))
+    Ok(Json(
+        Rum::new(&state).get_application(&caller, &name).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -292,10 +307,20 @@ pub(crate) async fn delete_source(
     Path((name, artifact_id)): Path<(String, String)>,
 ) -> RumResult<StatusCode> {
     let name = application(&name)?;
-    let artifact_id = RumSourceArtifactId::new(artifact_id).map_err(|_| -> WyrdErrorResponse {
-        invalid(&RumContractError::new("artifact_id", "is not a source artifact id")).into()
-    })?;
-    Rum::new(&state).delete_source(&caller, &name, artifact_id).await?;
+    let artifact_id = Uuid::parse_str(&artifact_id)
+        .ok()
+        .and_then(|id| RumSourceArtifactId::new(id).ok())
+        .ok_or(())
+        .map_err(|()| -> WyrdErrorResponse {
+            invalid(&RumContractError::new(
+                "artifact_id",
+                "is not a source artifact id",
+            ))
+            .into()
+        })?;
+    Rum::new(&state)
+        .delete_source(&caller, &name, artifact_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -323,7 +348,9 @@ pub(crate) async fn list_sessions(
 ) -> RumResult<Json<RumSessionList>> {
     let name = application(&name)?;
     let range = query(range)?;
-    Ok(Json(Rum::new(&state).sessions(&caller, &name, &range).await?))
+    Ok(Json(
+        Rum::new(&state).sessions(&caller, &name, &range).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -351,7 +378,11 @@ pub(crate) async fn get_session(
     Path((name, session_id)): Path<(String, Uuid)>,
 ) -> RumResult<Json<RumSessionTimeline>> {
     let name = application(&name)?;
-    Ok(Json(Rum::new(&state).timeline(&caller, &name, session_id).await?))
+    Ok(Json(
+        Rum::new(&state)
+            .timeline(&caller, &name, session_id)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -378,7 +409,11 @@ pub(crate) async fn list_errors(
 ) -> RumResult<Json<RumErrorGroupList>> {
     let name = application(&name)?;
     let range = query(range)?;
-    Ok(Json(Rum::new(&state).error_groups(&caller, &name, &range).await?))
+    Ok(Json(
+        Rum::new(&state)
+            .error_groups(&caller, &name, &range)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -407,7 +442,11 @@ pub(crate) async fn get_error(
     Path((name, event_id)): Path<(String, Uuid)>,
 ) -> RumResult<Json<RumErrorDetail>> {
     let name = application(&name)?;
-    Ok(Json(Rum::new(&state).error_detail(&caller, &name, event_id).await?))
+    Ok(Json(
+        Rum::new(&state)
+            .error_detail(&caller, &name, event_id)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -434,5 +473,7 @@ pub(crate) async fn get_performance(
 ) -> RumResult<Json<RumPerformance>> {
     let name = application(&name)?;
     let range = query(range)?;
-    Ok(Json(Rum::new(&state).performance(&caller, &name, &range).await?))
+    Ok(Json(
+        Rum::new(&state).performance(&caller, &name, &range).await?,
+    ))
 }

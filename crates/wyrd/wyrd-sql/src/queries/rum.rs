@@ -75,10 +75,20 @@ pub struct RumSourceArtifactWrite<'a> {
     pub sha256: &'a str,
 }
 
-const APPLICATION_COLUMNS: &str =
-    "name, application_id, service_name, environments, created_at, updated_at";
-const ARTIFACT_COLUMNS: &str = "artifact_id, release, minified_path, debug_id, storage_path, \
-     size_bytes, sha256, uploaded_at, deleted_at";
+/// Columns of a [`RumApplicationRow`].
+macro_rules! application_columns {
+    () => {
+        "name, application_id, service_name, environments, created_at, updated_at"
+    };
+}
+
+/// Columns of a [`RumSourceArtifactRow`].
+macro_rules! artifact_columns {
+    () => {
+        "artifact_id, release, minified_path, debug_id, storage_path, size_bytes, sha256, \
+         uploaded_at, deleted_at"
+    };
+}
 
 /// Creates the application or replaces its Service and environments,
 /// keeping its `application_id` on replacement.
@@ -91,7 +101,7 @@ pub async fn upsert_rum_application(
     service_name: &str,
     environments: &[String],
 ) -> Result<RumApplicationRow, Error> {
-    let sql = format!(
+    let sql = concat!(
         "INSERT INTO wyrd.rum_applications AS a
              (data_tenant_id, name, application_id, service_name, environments)
          VALUES ($1, $2, $3, $4, $5)
@@ -99,9 +109,10 @@ pub async fn upsert_rum_application(
              service_name = EXCLUDED.service_name,
              environments = EXCLUDED.environments,
              updated_at = statement_timestamp()
-         RETURNING {APPLICATION_COLUMNS}"
+         RETURNING ",
+        application_columns!()
     );
-    sqlx::query_as::<_, RumApplicationRow>(&sql)
+    sqlx::query_as::<_, RumApplicationRow>(sql)
         .bind(conn.data_tenant_id().as_uuid())
         .bind(name)
         .bind(Uuid::now_v7())
@@ -119,8 +130,12 @@ pub async fn rum_application(
     conn: &mut TenantConn<'_>,
     name: &str,
 ) -> Result<Option<RumApplicationRow>, Error> {
-    let sql = format!("SELECT {APPLICATION_COLUMNS} FROM wyrd.rum_applications WHERE name = $1");
-    sqlx::query_as::<_, RumApplicationRow>(&sql)
+    let sql = concat!(
+        "SELECT ",
+        application_columns!(),
+        " FROM wyrd.rum_applications WHERE name = $1"
+    );
+    sqlx::query_as::<_, RumApplicationRow>(sql)
         .bind(name)
         .fetch_optional(&mut **conn.transaction())
         .await
@@ -131,8 +146,12 @@ pub async fn rum_application(
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
 pub async fn rum_applications(conn: &mut TenantConn<'_>) -> Result<Vec<RumApplicationRow>, Error> {
-    let sql = format!("SELECT {APPLICATION_COLUMNS} FROM wyrd.rum_applications ORDER BY name");
-    sqlx::query_as::<_, RumApplicationRow>(&sql)
+    let sql = concat!(
+        "SELECT ",
+        application_columns!(),
+        " FROM wyrd.rum_applications ORDER BY name"
+    );
+    sqlx::query_as::<_, RumApplicationRow>(sql)
         .fetch_all(&mut **conn.transaction())
         .await
 }
@@ -220,14 +239,15 @@ pub async fn replace_rum_source_artifact(
     .bind(write.debug_id)
     .fetch_all(&mut **conn.transaction())
     .await?;
-    let sql = format!(
+    let sql = concat!(
         "INSERT INTO wyrd.rum_source_artifacts
              (data_tenant_id, application_id, artifact_id, release, minified_path, debug_id,
               storage_path, size_bytes, sha256)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         RETURNING {ARTIFACT_COLUMNS}"
+         RETURNING ",
+        artifact_columns!()
     );
-    let row = sqlx::query_as::<_, RumSourceArtifactRow>(&sql)
+    let row = sqlx::query_as::<_, RumSourceArtifactRow>(sql)
         .bind(conn.data_tenant_id().as_uuid())
         .bind(write.application_id)
         .bind(write.artifact_id)
@@ -250,12 +270,14 @@ pub async fn rum_source_artifacts(
     conn: &mut TenantConn<'_>,
     application_id: Uuid,
 ) -> Result<Vec<RumSourceArtifactRow>, Error> {
-    let sql = format!(
-        "SELECT {ARTIFACT_COLUMNS} FROM wyrd.rum_source_artifacts
+    let sql = concat!(
+        "SELECT ",
+        artifact_columns!(),
+        " FROM wyrd.rum_source_artifacts
           WHERE application_id = $1 AND deleted_at IS NULL
           ORDER BY uploaded_at DESC, artifact_id DESC"
     );
-    sqlx::query_as::<_, RumSourceArtifactRow>(&sql)
+    sqlx::query_as::<_, RumSourceArtifactRow>(sql)
         .bind(application_id)
         .fetch_all(&mut **conn.transaction())
         .await
@@ -273,13 +295,15 @@ pub async fn rum_source_artifacts_matching(
     paths: &[String],
     debug_ids: &[Uuid],
 ) -> Result<Vec<RumSourceArtifactRow>, Error> {
-    let sql = format!(
-        "SELECT {ARTIFACT_COLUMNS} FROM wyrd.rum_source_artifacts
+    let sql = concat!(
+        "SELECT ",
+        artifact_columns!(),
+        " FROM wyrd.rum_source_artifacts
           WHERE application_id = $1
             AND ((release = $2 AND minified_path = ANY($3)) OR debug_id = ANY($4))
           ORDER BY uploaded_at DESC, artifact_id DESC"
     );
-    sqlx::query_as::<_, RumSourceArtifactRow>(&sql)
+    sqlx::query_as::<_, RumSourceArtifactRow>(sql)
         .bind(application_id)
         .bind(release)
         .bind(paths)

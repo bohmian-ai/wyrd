@@ -1624,9 +1624,7 @@ impl ScribeSink {
                 {
                     Some(payload.result_id().as_uuid())
                 }
-                ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => {
-                    Some(*batch)
-                }
+                ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => Some(*batch),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -2230,7 +2228,9 @@ impl OutboxSink for ScribeSink {
                 Some(execution.as_str())
             }
             ScribeWrite::Status { row: Some(row), .. } => row.text("execution_id"),
-            ScribeWrite::Rum { rows, .. } => rows.first().and_then(|row| row.text("application_id")),
+            ScribeWrite::Rum { rows, .. } => {
+                rows.first().and_then(|row| row.text("application_id"))
+            }
             ScribeWrite::Audit(None)
             | ScribeWrite::Status { row: None, .. }
             | ScribeWrite::ServerSpans { .. } => None,

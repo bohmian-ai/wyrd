@@ -2458,8 +2458,9 @@ mod tests {
         request_properties.sort_unstable();
         assert_eq!(
             request_properties,
-            ["deadline_ms", "params", "sql"],
-            "the request must not accept a source, freshness, path, class, worker, or plan selector"
+            ["deadline_ms", "params", "profile", "sql"],
+            "the request must not accept a source, freshness, path, class, worker, or plan selector; \
+             `profile` only asks for the executed profile of the same run"
         );
 
         let path = serde_json::to_value(schemars::schema_for!(QueryClass))

@@ -179,6 +179,11 @@ pub enum Resource {
     Gateway,
     /// Captured gateway request and response payload fields.
     GatewayPayload,
+    /// Private browser RUM source artifacts and the original frames they resolve.
+    ///
+    /// `read` exposes resolved stack frames; `write` uploads and deletes
+    /// source maps. Reading RUM events never implies it.
+    RumSource,
     /// Built-in Agent tool invocation, optionally scoped to one tool.
     ///
     /// Invocation authority only: a tool's underlying Cards or Bifrost access
@@ -298,6 +303,7 @@ impl Resource {
             Self::BifrostPeer => "bifrost_peer",
             Self::Gateway => "gateway",
             Self::GatewayPayload => "gateway_payload",
+            Self::RumSource => "rum_source",
             Self::Tool => "tool",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
@@ -948,6 +954,26 @@ impl Permission {
         }
     }
 
+    /// Read resolved RUM stack frames from private source artifacts.
+    #[must_use]
+    pub const fn rum_source_read() -> Self {
+        Self {
+            resource: Resource::RumSource,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Upload or delete RUM source artifacts.
+    #[must_use]
+    pub const fn rum_source_write() -> Self {
+        Self {
+            resource: Resource::RumSource,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// Invoke the one built-in Agent tool `tool`.
     ///
     /// The permission each tool call requires before it runs: only a grant of
@@ -1046,6 +1072,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "bifrost_query" => Resource::BifrostQuery,
         "gateway" => Resource::Gateway,
         "gateway_payload" => Resource::GatewayPayload,
+        "rum_source" => Resource::RumSource,
         "tool" => Resource::Tool,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),

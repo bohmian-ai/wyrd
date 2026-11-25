@@ -321,6 +321,80 @@ fn tokens(input: u64, output: u64) -> Vec<GatewayUsageAmount> {
     ]
 }
 
+/// Input and output totals followed by `(dimension, quantity)` subsets.
+fn tokens_with(input: u64, output: u64, subsets: &[(&str, u64)]) -> Vec<GatewayUsageAmount> {
+    let mut amounts = tokens(input, output);
+    amounts.extend(subsets.iter().map(|(dimension, quantity)| GatewayUsageAmount {
+        dimension: (*dimension).to_owned(),
+        unit: "tokens".to_owned(),
+        quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+    }));
+    amounts
+}
+
+/// Each wire's cached, cache-write, audio, and reasoning counts become
+/// subset dimensions of the input and output totals they are part of; zero
+/// or absent counts add none.
+#[test]
+fn provider_usage_details_become_subset_dimensions() {
+    let cases = [
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 3, "audio_tokens": 1}}}),
+            tokens_with(
+                10,
+                6,
+                &[
+                    ("cache_read_input_tokens", 4),
+                    ("reasoning_output_tokens", 3),
+                    ("audio_output_tokens", 1),
+                ],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"input_tokens": 8, "output_tokens": 5, "total_tokens": 13,
+                "input_tokens_details": {"cached_tokens": 2},
+                "output_tokens_details": {"reasoning_tokens": 4}}}),
+            tokens_with(
+                8,
+                5,
+                &[("cache_read_input_tokens", 2), ("reasoning_output_tokens", 4)],
+            ),
+        ),
+        (
+            super::Wire::Anthropic,
+            json!({"usage": {"input_tokens": 1, "output_tokens": 2,
+                "cache_read_input_tokens": 3, "cache_creation_input_tokens": 5}}),
+            tokens_with(
+                9,
+                2,
+                &[("cache_read_input_tokens", 3), ("cache_write_input_tokens", 5)],
+            ),
+        ),
+        (
+            super::Wire::Google,
+            json!({"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2,
+                "thoughtsTokenCount": 1, "cachedContentTokenCount": 6}}),
+            tokens_with(
+                7,
+                3,
+                &[("cache_read_input_tokens", 6), ("reasoning_output_tokens", 1)],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}),
+            tokens(2, 1),
+        ),
+    ];
+    for (wire, body, expected) in cases {
+        assert_eq!(super::usage(wire, &body).normalized, Some(expected), "{body}");
+    }
+}
+
 /// Single JSON body the mock provider received.
 async fn received(server: &MockServer) -> Value {
     let requests = server.received_requests().await.expect("recording");

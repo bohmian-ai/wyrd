@@ -1263,6 +1263,7 @@ pub(crate) mod tests {
                 model,
                 provider: "openai",
                 outcome: GatewayCallOutcome::Succeeded,
+                failure: None,
                 billable: true,
                 usage: AttemptUsage::default(),
                 started_at: now,

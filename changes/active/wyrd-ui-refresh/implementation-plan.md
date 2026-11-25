@@ -1,0 +1,306 @@
+# Wyrd UI refresh: orchestrator implementation plan
+
+Status: proposed execution plan. Contract: [SPEC-wyrd-ui-refresh revision 2](spec.md),
+approved by the maintainer on 2026-11-25. Exactly eight implementation tasks.
+This document schedules and coordinates those tasks; the spec alone defines
+behavior and each task owns its acceptance/evidence entries.
+
+The maintainer explicitly requests one worktree per implementer and independent
+Codex `$wyrd-task-review` after implementation, with required remediation returned
+to the implementer. This is the standing review instruction for execution of
+this packet; do not ask permission again before each authorized task review.
+Writing this plan does not launch implementation, create worktrees or authorize
+Git commits/pushes. At execution launch establish caller authorization for local
+worktree/branch/candidate-commit/integration operations once. Never infer permission
+to push, publish, deploy or delete existing worktrees from task approval.
+
+## Eight tasks and their actual dependencies
+
+| Task | Complete outcome | Start | Inputs needed before full task review |
+|---|---|---|---|
+| [TASK-001](tasks/TASK-001-core-pages.md) | Home; exact Service, Model and Data overview pages and actions | Existing baseline | None |
+| [TASK-002](tasks/TASK-002-observe.md) | Observe Overview, signal drill-downs, GenAI removal and Save as dashboard | Existing telemetry | TASK-003 dashboard creation for the copy journey |
+| [TASK-003](tasks/TASK-003-saved-analytics.md) | Durable definitions/revisions/sharing, common execution, Service Charts and Observe Dashboards | Existing contracts/Oracle/view engine | TASK-001 Service host/exact selection |
+| [TASK-004](tasks/TASK-004-usage.md) | Meter/recovery/shared object path, aggregate delivery/read clients and Usage UI | Existing Scribe/storage | None |
+| [TASK-005](tasks/TASK-005-gateway.md) | Gateway metadata, pricing/pinned budgets, controls, quota presentation and Secrets-linked UI | Existing Gateway/Secrets | None |
+| [TASK-006](tasks/TASK-006-platform-performance.md) | Safe native server traces, platform metrics/read APIs and Performance/trace UI | Existing tracing/auth/outbox | None |
+| [TASK-007](tasks/TASK-007-query.md) | Query workbench, actual executed profiles/history, chart/query saving | Existing Oracle/query page | TASK-003 definitions/save APIs and Service population handoff |
+| [TASK-008](tasks/TASK-008-rum.md) | Browser SDK/relay ingestion, source-map tooling, tenant analysis/explorer | Existing auth/storage/signals | TASK-003 shared analytics and TASK-004 event/source-artifact accounting |
+
+Each task includes the server, contract, migrations, generated/client projections,
+UI and tests its outcome requires. Internal scenario ordering is not another
+set of tasks. Do not split these eight into separate backend/frontend/foundation
+work items without a new maintainer instruction. Review-produced remediation
+records repair the original task; they are not additional feature tracks.
+
+All eight may begin independent scenarios concurrently, subject to machine capacity
+and shared-file ownership. Before a consumer's dependent scenario runs, integrate
+the real producer output into the change branch and update that consumer worktree.
+Publish contract changes early for coordination, but fixture contracts and an
+unreviewed draft are not an integrated dependency or completion evidence.
+
+The full-task review dependency graph is acyclic:
+
+```mermaid
+flowchart LR
+  T1[001 Core pages] --> T3[003 Saved analytics]
+  T3 --> T2[002 Observe]
+  T3 --> T7[007 Query]
+  T3 --> T8[008 RUM]
+  T4[004 Usage] --> T8
+  T4 --> C[Integrated closeout]
+  T5[005 Gateway] --> C
+  T6[006 Platform] --> C
+  T2 --> C
+  T7 --> C
+  T8 --> C
+```
+
+An edge means the final consumer proof needs the producer's reviewed implementation;
+it does not prohibit independent producer/consumer development. TASK-003 must not
+wait for TASK-007's full workbench: it owns the minimal handoff support in the
+existing Query page so its Service chart scope journey already works. TASK-007
+then preserves/extends that behavior. TASK-002 owns the Overview copy action;
+TASK-003 supplies the common create/copy capability and dashboard destination.
+TASK-003 does not depend on TASK-002, preventing a review cycle. TASK-008 also
+requires TASK-004 before full task review: event/source-artifact accounting proof
+cannot be deferred to closeout. SDK, ingestion and source-map work may still start
+independently; closeout rechecks the integrated seam after task PASS.
+
+## Orchestrator responsibilities
+
+1. Read the approved spec, finalized design, eight tasks and repository workflow.
+   Confirm the spec revision and preserve all existing packet/mock/local changes.
+   The current baseline is `24b19868e`, including PR #244. Fetching newer main or
+   changing that baseline is a caller decision, not a requirement of this plan.
+2. Before worktrees fork, put the complete approved packet and current mock into
+   the shared change-branch snapshot using caller-authorized Git actions. This
+   packet is currently local work; a branch made from an older commit will not
+   automatically contain untracked design/spec/task files. Do not silently omit
+   them, force-stage ignored files, discard edits or manufacture approval.
+3. Create one task branch/worktree per implementer from that recorded change
+   snapshot. Record task path, implementer, worktree, start/base commit, candidate
+   commit, current status, dependencies and latest review/verdict in this document's
+   execution record when execution starts. Do not invent task completion now.
+4. Delegate each complete task with `$wyrd-implement`; add `$wyrd-ui` for UI work.
+   Give its worktree, approved revision, exact task and ownership. State explicitly
+   that other implementers are working and their changes must not be reverted.
+5. Coordinate shared contract/file edits and real dependency updates below. Keep
+   independent implementers active; do not launch a separate contract task or
+   require the whole backend to finish before UI work.
+6. When an implementer returns IMPLEMENTED and required producer outputs are
+   integrated, establish an immutable candidate and invoke independent Codex
+   task review. An implementation report alone does not authorize integration.
+7. Send FIX_REQUIRED to the original implementer with the review's remediation
+   record; collect its updated proof and run focused independent re-review.
+8. Integrate passing candidates one at a time, check affected dependency closure,
+   release waiting consumer scenarios and finish integrated proof. Do not expand
+   behavior to satisfy a reviewer preference unsupported by the spec/authority.
+
+Use task status `proposed → ready → in_progress → review → complete` per the
+repository workflow. The caller/orchestrator marks tasks ready when assigning
+execution against the approved contract and records completion only after PASS.
+Do not create a new product readiness or approval process.
+
+## Worktree and shared-file coordination
+
+Worktrees isolate edits, not domain semantics, test services or build resources.
+Each implementer owns its task's feature files. The orchestrator coordinates the
+following collision points rather than creating a ninth implementation task:
+
+| Shared owner | Coordination |
+|---|---|
+| Card detail route | TASK-001 owns overview composition; TASK-003 integrates its Charts placement after the host lands. Do not replace each other's page. |
+| Query route | TASK-003 first adds minimal structured Service-context handoff; TASK-007 consumes/preserves it when completing the workbench. Serialize edits to this route. |
+| Observe layout | TASK-002 owns Overview/nav removal; TASK-003 owns dashboard destination; TASK-008 owns RUM destination. Integrate small navigation changes sequentially through existing layout. |
+| Tenant Settings and platform shell | TASK-004 adds Usage, TASK-005 Gateway and TASK-006 platform Performance to the merged shell owners. Never copy the mock shell into production. |
+| Oracle and query protocol | TASK-003 owns Service population restrictions; TASK-007 owns executed profiling. Coordinate shared entry-point/codec changes before editing; compose both on the updated baseline. |
+| ScribeOutbox/peer/catalog/boot | TASK-004 aggregate delivery, TASK-005 metadata, TASK-006 private diagnostics and TASK-007/TASK-008 recording reuse the same owners. Serialize overlapping hunks; no parallel pipeline or common-file overwrite. |
+| SQL migrations | Allocate unique ordered migration identities before authoring; each task owns its migration. Never edit an applied migration or renumber a reviewed migration without rechecking affected setup. |
+| Spec/auth/catalog/generated roots | Domain types live in their own modules; registration, permissions, generated exports/error catalogs and schema roots are integrated sequentially. Regenerate from canonical sources after integration, never hand-merge generated content. |
+| Architecture and docs | Domain tasks own their relevant sections; serialize overlapping sections and keep one authoritative contract. The approved narrow SYSTEM_OWNER extension is explicit, not an inferred tenant-access exception. |
+| Shared browser/test fixtures | Extend existing fixtures at their owner; avoid eight competing changes to the same support file. Reserve an integration window for shared harness updates. |
+
+Before conflicting edits, the worker tells the orchestrator the shared file and
+needed change. The orchestrator assigns the edit window/owner and communicates the
+result to affected workers. This is a reversible implementation scheduling choice,
+not an additional feature task. Do not require a patch-generation framework or
+separate scaffolding package. Ordinary adjacent private files are not prohibited.
+
+For builds, use worktree-local output directories and keep separate checkouts of
+Node/native outputs. If multiple worktrees share a Cargo target or artifact directory,
+serialize all Cargo-backed commands against it as TESTING.md requires. Separate
+outputs can run concurrently only within available RAM/CPU/disk. Serialize any
+repository service lifecycle commands that would stop/reset another worker's
+Postgres/identity/storage fixtures; preserve isolated per-test databases. Do not
+run eight broad gate jobs or synthetic load generators on the same host.
+
+## Implementer invocation
+
+Give each implementer this instruction with concrete paths and identities:
+
+> Work only in `<task-worktree>` on `<task-branch>` using `$wyrd-implement`
+> (and `$wyrd-ui` for UI). Implement `changes/active/wyrd-ui-refresh/tasks/<task>.md`
+> against approved SPEC-wyrd-ui-refresh revision 2. You own this task's complete
+> capability and its evidence. Other implementers are working in separate worktrees;
+> do not revert their changes. Follow the orchestrator's shared-file ownership and
+> real dependency handoffs. Run the task's ordered scenarios test-first and update
+> their evidence in place. Reuse current owners. Return IMPLEMENTED with immutable
+> diff/candidate reference, proof, TDD status and limits; do not review yourself or
+> launch reviewers. On a supplied validated remediation, fix it in this worktree
+> with `$wyrd-implement`, preserving previously satisfied behavior.
+
+An implementer can finish independent scenarios before its producer lands. It
+continues useful in-scope work while awaiting that input, but cannot mark the
+consumer journey implemented based on mocks. A real external blocker or material
+contract ambiguity is reported precisely under the existing workflow, not hidden
+as a disabled UI or an invented additional task.
+
+## Codex task review and remediation loop
+
+The maintainer has explicitly requested these task reviews as part of execution.
+The orchestrator, not the implementer, invokes the repository's `$wyrd-task-review`
+with a fresh Codex review context. Do not substitute the implementer’s self-check
+or a single unvalidated reviewer summary for that skill.
+
+Supply the reviewer:
+
+- Repository/task review worktree and original task path, approved spec revision 2.
+- Exact task base and candidate commits, actual cumulative diff and scenario evidence.
+- Integrated predecessor identities and any prior review/finding/remediation paths.
+- Applicable authority and scoped owners; no requested verdict.
+
+Use an immutable review checkout/detached worktree where practical; the task source
+must not change during review. Reports/remediation files go under a new packet
+`review/<review-name>/` directory, not into production source. No implementation
+edits in the reviewer checkout. Preserve task branch/base refs for cumulative
+inspection and make review-produced reports available to the original implementer.
+
+The Codex review coordinator follows `$wyrd-task-review`'s required independent
+behavior discovery, boundary specialists where applicable and fresh validation.
+It is not a single agent simulating its own validator. Sensitive usage recovery,
+platform isolation, sharing and RUM ingestion require the relevant boundary scope;
+selection and omission reasons belong in the verdict as the skill requires.
+
+- **PASS:** retain the verdict/candidate identity and queue integration. This is
+  task completion; source changes after PASS invalidate its applicability.
+- **FIX_REQUIRED:** send the verdict and review-produced `<task>-R<n>` record to
+  the original implementer. It fixes code and/or evidence, records closure in the
+  existing scenarios, returns a new immutable candidate, and receives focused
+  independent re-review. Keep the original cumulative base and prior candidate
+  available; validate new findings independently. Do not use `$wyrd-plan` to turn
+  each finding into another implementation track.
+- **SPEC_REVISION_REQUIRED:** stop affected behavior and return the exact material
+  question to the maintainer. Continue unrelated tasks; no silent reinterpretation.
+- **BLOCKED:** resolve the named missing subject, authority, reviewer or access
+  while preserving work. Routine local setup failures are implementation recovery.
+
+After two unsuccessful remediation reviews, report the unresolved cause and
+convergence options under the review skill before attempting another redesign.
+Do not auto-pass or endlessly restart a full audit. Behavioral acceptance and TDD
+compliance are reported separately; later green tests do not invent historical RED.
+No worker or reviewer may weaken assertions, ignore tests or add policy scope to
+force acceptance.
+
+## Integration and combined proof
+
+Merge passing task candidates into the change branch sequentially using the caller's
+authorized Git workflow. Bring integrated producer outputs into waiting worktrees
+before their dependent acceptance scenario and full-task review. Record the new
+base/correspondence if branch ancestry changes; never present a stale verdict as
+proof of modified code. If integration conflict resolution changes behavior,
+return affected changes for focused implementation proof and independent review.
+Even a clean merge needs affected seam checks; it is not whole-change acceptance.
+
+Keep each task's original base-to-candidate range navigable. Do not squash away the
+source/evidence needed for immutable review or overwrite a previous review attempt.
+The orchestrator records integrated commit/verdict references without duplicating
+the task's acceptance scenarios or creating a second requirements ledger.
+
+At integration, exercise actual connections:
+
+- TASK-001 Service selection → TASK-003 chart population → TASK-007 Open in Query,
+  save and executed profile; no implicit scope widening.
+- TASK-002 Overview → TASK-003 persisted dashboard copy; shared definitions and
+  viewer authorization also serve TASK-008 charts.
+- TASK-004 accounts accepted Gateway/RUM/source-artifact data once, excludes its
+  own output and TASK-006 private diagnostics, and preserves append ACK behavior.
+- TASK-005 policy display reads enforcement-owner state while usage/cost analytics
+  remain eventually visible; TASK-006 fleet views use closed existing registries.
+- TASK-008 browser trace correlation remains tenant-authorized; TASK-006 platform
+  navigation has no path into tenant Observe, Query or RUM data.
+
+These seams instantiate existing spec obligations; they add no feature contract.
+They supplement completed task proof, not defer TASK-008 accounting beyond its review.
+The final candidate must retain all eight task verdicts and proof tied to its
+integrated contents, including corrected mock comparisons for approved pages.
+
+## Verification runners and evidence discipline
+
+Each task lists its owning lanes and tests its own scenarios. Read the actual
+mise task and harness before selecting focused commands. All commands run through
+mise. Use repository-managed Postgres/emulators/identity setup, never production
+credentials or a replacement fixture framework. Existing root/nested AGENTS and
+TESTING.md determine feature sets, tier boundaries and SDK parity.
+
+- UI type/component checks: `mise run ui:check` (it does not run real-browser
+  integration files by default).
+- Production browser test owner: `wyrd-ui/src/lib/ui-pages.integration.test.ts`
+  and its existing related integration modules, selected with
+  `WYRD_UI_INTEGRATION=1` by the server identity UI harness. The canonical
+  environment-owning lane is `mise run test:identity:ui`; inspect its
+  `test:identity:ui:inner`/`:suite` and Rust `identity_ui_e2e.rs` wrapper for focused
+  invocation and required build/services. Do not substitute fixture-only Vitest
+  component tests for these actual BFF/server browser journeys.
+- Bifrost functional owners: `mise run test:bifrost:journey:scribe`,
+  `:oracle`, `:observe`, `:server`, and the shipped SDK/MCP lanes as applicable.
+- Gateway connected consumers: `mise run test:gateway:journey` uses local provider
+  mocks and existing actual administration/inference surfaces.
+- Durable SQL and storage seams: `mise run test:sql`,
+  `mise run test:storage:e2e`, with the owning existing emulator lane when touched.
+- Contract/projection checks: `mise run codegen:check`; applicable
+  `check:tenant-isolation`, `check:deps`, `check:storage:drift`; Python authored
+  stubs and TS N-API exports/typechecking under their package guidance.
+- Rust/codegen/build commands sharing artifacts run sequentially. New test names
+  are implementation-owned: after adding a test, confirm its actual selector and
+  record the exact command before RED. Do not copy illustrative selectors into
+  task evidence or claim unselected tests ran.
+
+At whole-change closeout run the required broad aggregate `mise run gate` once
+for the integrated cross-cutting candidate rather than also rerunning all its
+component lanes as a checklist. Run any required proof not in that aggregate,
+including actual page-specific visual comparisons, separately. No new benchmarks,
+live-provider credentials or production-geometry qualification are required by
+this packet. A red required check is fixed under the existing failure-routing
+rules; scope drift returns to the approved-contract workflow.
+
+Final immutable `$wyrd-change-review` remains a separate maintainer-requested
+step after integrated implementation. This runbook's standing review instruction
+covers per-task review/remediation; do not automatically complete/delete the active
+packet or invoke final change review. Return the integrated outcome and evidence
+to the maintainer for that instruction. Keep all packets and mocks intact.
+
+## Enterprise handoff
+
+There are eight OSS tasks, not a ninth enterprise feature task. Approved SaaS
+billing mock/policy ownership remains in wyrd-enterprise. TASK-004 exports the
+stable core consumption/freshness/cutoff contract; preserve the enterprise mock
+and packets and hand that contract to the enterprise owner. Do not implement SaaS
+caps, commercial plan terms, payment integration or fork-sync machinery in OSS.
+Any enterprise execution uses its own approved packet/repo under its maintainer's
+instructions; this runbook does not silently claim those offerings implemented.
+
+## Agreed planning corrections — 2026-11-25
+
+Exactly eight tasks and approved spec revision 2 are preserved. TASK-008 full review
+requires TASK-003 and TASK-004. Query-history scenarios explicitly exercise creator
+or history authority AND current source permissions. Bundled acceptance entries
+are divided into smaller ordered cycles inside the same tasks. These changes
+correct scheduling/proof without adding product requirements.
+
+## Execution record
+
+Not started. No worktrees, task commits, implementation agents or task reviewers
+have been launched by writing this plan. At launch, record actual assignments,
+base/candidate/integration hashes, dependency outputs and verdict/remediation links
+here. Detailed RED/GREEN/proof remains in each task's acceptance entries.

@@ -48,9 +48,9 @@
   
   </section>
   
-  <div style="display:flex;gap:20px;padding:20px 24px 32px;align-items:flex-start">
-    <div style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:16px">
-      <div style="display:flex;align-items:center;gap:8px">
+  <div style="display:flex;flex-wrap:wrap;gap:20px;padding:20px 24px 32px;align-items:flex-start">
+    <div style="flex:999 1 520px;min-width:0;display:flex;flex-direction:column;gap:16px">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
         <span class="chip">
           Last 24h ▾
         </span>
@@ -66,7 +66,7 @@
         <h2>Built in</h2>
         <span class="vs">same chart definition as custom charts · read-only</span>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px">
         <div class="panel cp">
           <div class="ph">
             <span class="h">Verification executions · by verdict</span>
@@ -154,7 +154,7 @@
               <rect x="538.7" y="26.4" width="19.3" height="18.2" fill="var(--danger)"/>
               <rect x="538.7" y="21.2" width="19.3" height="5.2" fill="var(--muted)"/>
             </svg>
-            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:6px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:6px">
               <span class="lg">
                 <span><i style="background:var(--ok)"></i>passed</span>
                 <span><i style="background:var(--danger)"></i>failed</span>
@@ -183,7 +183,7 @@
               <polyline points="0.0,103.1 24.3,102.7 48.7,98.6 73.0,101.6 97.4,99.1 121.7,101.0 146.1,104.2 170.4,103.0 194.8,107.0 219.1,105.3 243.5,107.5 267.8,106.6 292.2,103.3 316.5,99.4 340.9,102.3 365.2,100.8 389.6,98.3 413.9,96.9 438.3,100.3 462.6,102.8 487.0,100.8 511.3,107.4 535.7,102.8 560.0,105.9" fill="none" stroke="var(--declare)" stroke-width="1.6"/>
               <polyline points="0.0,95.1 24.3,93.5 48.7,90.5 73.0,85.7 97.4,87.7 121.7,83.5 146.1,81.4 170.4,81.2 194.8,78.3 219.1,79.4 243.5,77.6 267.8,75.0 292.2,70.3 316.5,70.0 340.9,68.9 365.2,65.5 389.6,64.5 413.9,63.6 438.3,58.8 462.6,57.6 487.0,58.5 511.3,54.8 535.7,53.2 560.0,49.3" fill="none" stroke="var(--observe)" stroke-width="1.6"/>
             </svg>
-            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:6px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:6px">
               <span class="lg">
                 <span><i style="background:var(--declare)"></i>answer_length</span>
                 <span><i style="background:var(--observe)"></i>retrieval_score</span>
@@ -231,7 +231,7 @@
               <rect x="515.3" y="65.6" width="19.3" height="54.4" fill="var(--series-3)"/>
               <rect x="538.7" y="66.0" width="19.3" height="54.0" fill="var(--series-3)"/>
             </svg>
-            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:6px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:6px">
               <span class="lg">
                 <span><i style="background:var(--series-3)"></i>tokens (k)</span>
               </span>
@@ -256,7 +256,7 @@
               <polyline points="0.0,20.4 24.3,21.6 48.7,37.2 73.0,24.0 97.4,26.4 121.7,22.8 146.1,16.8 170.4,31.2 194.8,37.2 219.1,21.6 243.5,33.6 267.8,14.4 292.2,22.8 316.5,34.8 340.9,48.0 365.2,12.0 389.6,31.2 413.9,34.8 438.3,42.0 462.6,25.2 487.0,44.4 511.3,30.0 535.7,46.8 560.0,40.8" fill="none" stroke="var(--declare)" stroke-width="1.6"/>
               <polyline points="0.0,75.4 24.3,78.2 48.7,83.3 73.0,74.4 97.4,75.4 121.7,72.7 146.1,77.5 170.4,82.1 194.8,78.5 219.1,73.4 243.5,75.8 267.8,73.0 292.2,78.7 316.5,78.7 340.9,81.6 365.2,72.0 389.6,77.3 413.9,79.9 438.3,81.6 462.6,78.5 487.0,87.4 511.3,82.8 535.7,88.3 560.0,85.9" fill="none" stroke="var(--series-4)" stroke-width="1.6"/>
             </svg>
-            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:6px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:6px">
               <span class="lg">
                 <span><i style="background:var(--declare)"></i>spans</span>
                 <span><i style="background:var(--series-4)"></i>logs</span>
@@ -273,15 +273,15 @@
         </div>
         <div class="pb" style="display:flex;flex-direction:column;gap:8px;padding:22px 16px">
           <span style="font-size:14px">No metric points carry this Service in the last 24h.</span>
-          <span class="vs" style="line-height:1.6">Metrics appear here when the process exporting them sets <span style="color:var(--text)">OTEL_RESOURCE_ATTRIBUTES=wyrd.service.card_uid=01a2f0b1…e4c09</span>, or exports with a credential bound to this Service. One chart per metric_name.</span>
+          <span class="vs" style="line-height:1.6">Metrics appear here when the process exporting them sets <span style="color:var(--text);overflow-wrap:anywhere">OTEL_RESOURCE_ATTRIBUTES=wyrd.service.card_uid=01a2f0b1…e4c09</span>, or exports with a credential bound to this Service. One chart per metric_name.</span>
         </div>
       </div>
       <div class="sec">
         <h2>Defined in ServiceSpec.charts · 2</h2>
         <span class="vs">versioned with support-desk · edit opens a new version</span>
       </div>
-      <div style="display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px">
-        <div class="panel cp" style="outline:2px solid var(--declare);outline-offset:-1px">
+      <div style="display:flex;flex-wrap:wrap;gap:16px">
+        <div class="panel cp" style="flex:2 1 0;min-width:min(100%,320px);outline:2px solid var(--declare);outline-offset:-1px">
           <div class="ph">
             <span class="h">Tickets per hour</span>
             <a class="vs" href="#/query" style="color:var(--declare)">Open in Query ↗</a>
@@ -320,7 +320,7 @@
               <rect x="515.3" y="96.0" width="19.3" height="24.0" fill="var(--observe)"/>
               <rect x="538.7" y="96.0" width="19.3" height="24.0" fill="var(--observe)"/>
             </svg>
-            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:6px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:6px">
               <span class="lg">
                 <span><i style="background:var(--observe)"></i>tickets</span>
               </span>
@@ -328,7 +328,7 @@
             </div>
           </div>
         </div>
-        <div class="panel cp">
+        <div class="panel cp" style="flex:1 1 0;min-width:min(100%,200px)">
           <div class="ph">
             <span class="h">Tickets today</span>
             <a class="vs" href="#/query" style="color:var(--declare)">Open in Query ↗</a>
@@ -340,7 +340,7 @@
         </div>
       </div>
     </div>
-    <aside class="panel" style="flex:0 0 440px;display:flex;flex-direction:column;border-color:var(--selected-border)">
+    <aside class="panel" aria-label="Edit chart" style="flex:1 1 440px;min-width:0;display:flex;flex-direction:column;border-color:var(--selected-border)">
       <div class="ph">
         <span class="h">Edit chart · tickets-per-hour</span>
         <span class="vs">✕</span>
@@ -354,7 +354,7 @@
             sql_file
           </span>
         </div>
-        <pre class="code" style="font-size:11.5px">charts:
+        <pre class="code" tabindex="0" aria-label="Chart definition" style="font-size:11.5px">charts:
   - id: tickets-per-hour
     title: Tickets per hour
     type: timeseries
@@ -404,7 +404,7 @@
           </div>
         <span class="vs">checked against the result schema · nothing executed</span>
         </div>
-        <div style="display:flex;gap:8px;justify-content:flex-end;border-top:1px solid var(--border);padding-top:14px">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;border-top:1px solid var(--border);padding-top:14px">
           <button class="btn">
             Cancel
           </button>
@@ -417,3 +417,9 @@
   </div>
 
 </div>
+
+<style>
+  /* Narrow widths: headings, legends and links wrap instead of squeezing each other. */
+  .ph, .sec, .lg { flex-wrap: wrap; gap: 4px 12px; }
+  .ph a { white-space: nowrap; }
+</style>

@@ -492,6 +492,7 @@ def test_a_trial_publishes_outputs_and_links_cards(
         cast_id = cast.run_id
         for name, lossy_table, schema in (
             ("values", column([1.5], pa.float64()), integer),
+            ("values", column([2.0**63], pa.float64()), integer),
             ("lists", column([[1.5]], float_list), listed),
             ("structs", column([{"x": 1.5}], float_struct), nested),
             ("decimals", column([Decimal("1.50")], cents), integer),
@@ -518,6 +519,13 @@ def test_a_trial_publishes_outputs_and_links_cards(
                             pa.array([1], pa.int8()), pa.array([1.5, 2.0])
                         )
                     }
+                ),
+                integer,
+            ),
+            "bounds": (column([9223372036854774784.0, None], pa.float64()), integer),
+            "zoned": (
+                pa.table(
+                    {"value": pa.array([0, None, 1]).view(pa.timestamp("s", "not-a-timezone"))}
                 ),
                 integer,
             ),

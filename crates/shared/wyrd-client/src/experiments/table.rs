@@ -254,6 +254,7 @@ mod tests {
     use arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, DictionaryArray, Float64Array,
         Int8Array, Int64Array, ListArray, StringArray, StructArray, TimestampMillisecondArray,
+        TimestampSecondArray,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit, TimestampSecondType};
@@ -438,6 +439,39 @@ mod tests {
         assert_eq!(
             zero.column(0).as_primitive::<Int64Type>().values().to_vec(),
             vec![0]
+        );
+        // 2^63 is past int64 and is refused, not saturated; its float64
+        // neighbor below converts exactly.
+        let saturated = cast_batch(&batch(vec![Some(9_223_372_036_854_775_808.0)]), &integer)
+            .expect_err("2^63 is not an int64");
+        assert_eq!(saturated.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let largest = cast_batch(
+            &batch(vec![Some(9_223_372_036_854_774_784.0), None]),
+            &integer,
+        )
+        .expect("the largest float64 below 2^63 converts");
+        assert_eq!(
+            largest
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(9_223_372_036_854_774_784), None]
+        );
+        // A numeric target does not read the timestamp's time zone.
+        let zoned = Arc::new(
+            TimestampSecondArray::from(vec![Some(0), None, Some(1)])
+                .with_timezone("not-a-timezone"),
+        ) as ArrayRef;
+        let zoned = RecordBatch::try_from_iter([("value", zoned)]).expect("timestamps build");
+        let zoned = cast_batch(&zoned, &integer).expect("an unknown zone converts to int64");
+        assert_eq!(
+            zoned
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(0), None, Some(1)]
         );
 
         // Numeric leaves inside lists and structs follow the same rule.

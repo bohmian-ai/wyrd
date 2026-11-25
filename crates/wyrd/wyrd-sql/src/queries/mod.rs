@@ -22,5 +22,7 @@ pub mod operator_dispatches;
 pub mod platform;
 pub mod storage;
 pub mod verification;
+/// Current per-author assessments of code review findings in `wyrd.verification_finding_feedback`.
+pub mod verification_feedback;
 pub mod verification_target;
 pub mod verifier_executions;

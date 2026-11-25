@@ -23,6 +23,9 @@ use wyrd_spec::verification::execution::{
     ExecutionPageQuery, InvocationPage, Publication, PublicationPage, PublicationSelector,
     VerificationDetails, VerificationExecutionState, VerificationResult,
 };
+use wyrd_spec::verification::feedback::{
+    FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, SaveFindingFeedbackRequest,
+};
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use crate::client::WyrdClient;
@@ -269,6 +272,57 @@ impl Execution {
                     self.id
                 ),
                 Some(&DecideApprovalRequest { decision, reason }),
+            )
+            .await
+    }
+
+    /// Read the caller's own assessment of one finding of the execution's
+    /// selected code review report, and one page of other authors'.
+    ///
+    /// # Arguments
+    /// * `query` - The finding, page size, and continuation.
+    ///
+    /// # Errors
+    /// Returns the server's validation error for a bad target, limit, or
+    /// cursor, its permission error without `executions:read` on the
+    /// execution's parent, `WYRD_VERIFICATION_404_FINDING_NOT_FOUND` unless
+    /// the selected result holds one valid report naming the finding, and
+    /// transport errors.
+    ///
+    /// # Panics
+    /// Never in practice: a query of optional scalars always URL-encodes.
+    pub async fn finding_feedback(
+        &self,
+        query: &FindingFeedbackQuery,
+    ) -> Result<FindingFeedbackPage, WyrdError> {
+        self.get(&format!("feedback?{}", Self::query(query))).await
+    }
+
+    /// Save the caller's own assessment of one finding of the execution's
+    /// selected code review report and return it as stored.
+    ///
+    /// Saving the same assessment and note again returns the stored one, so
+    /// a retry after a lost answer is safe.
+    ///
+    /// # Arguments
+    /// * `request` - The finding, assessment, optional note, and the
+    ///   revision last read, absent for a first assessment.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Execution::finding_feedback`], the server's
+    /// permission error without `executions:write` on the execution's
+    /// parent, `WYRD_VERIFICATION_409_FEEDBACK_CONFLICT` when the caller's
+    /// assessment moved past the named revision, and transport errors.
+    pub async fn save_finding_feedback(
+        &self,
+        request: &SaveFindingFeedbackRequest,
+    ) -> Result<FindingFeedback, WyrdError> {
+        self.client
+            .http
+            .request_json(
+                Method::PUT,
+                &format!("/v1/verification/executions/{}/feedback", self.id),
+                Some(request),
             )
             .await
     }

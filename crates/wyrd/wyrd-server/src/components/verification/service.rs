@@ -22,8 +22,10 @@ use wyrd_runtime::{AcceptedAuthority, Permission};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::verifier::VerifierSpec;
+use wyrd_spec::envelope::Spec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, IdempotencyKey};
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TraceId};
@@ -32,11 +34,15 @@ use wyrd_spec::verification::execution::{
     ExecutedOutcome, GithubDelivery, GithubDeliveryStatus, OutcomeDetails, VerificationDetails,
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::report::{
+    InspectionUnavailableReason, ReviewInspection, select_report,
+};
 use wyrd_spec::verification::{
     VerificationBindingStatus, VerificationExecutionStatus, VerifierReadiness,
 };
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
     Admission, Cause, EnqueueRefusal, Submission, SubmissionOutcome, VerifierExecutionQueue,
 };
@@ -45,6 +51,7 @@ use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::gateway::GatewayCallContext;
 use crate::components::github::delivery::GithubDeliveries;
+use crate::components::github::presentation::{inspect, retained_extraction};
 use crate::components::storage::inventory::ObjectInventory;
 use crate::components::storage::routes::storage_caller;
 use crate::http::error::permission_deny_reason_to_wyrd;
@@ -65,6 +72,7 @@ use crate::verification::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
 mod approvals;
 mod evidence;
+mod feedback;
 mod inspection;
 
 pub(crate) use inspection::Presented;
@@ -86,6 +94,12 @@ const PUBLISH_EVIDENCE: &str = "verification.evidence.publish";
 
 /// Audit operation of an approval decision.
 const DECIDE_APPROVAL: &str = "verification.approval.decide";
+
+/// The finding-feedback read operation name used for audit.
+const READ_FEEDBACK: &str = "verification.feedback.read";
+
+/// The finding-feedback save operation name used for audit.
+const SAVE_FEEDBACK: &str = "verification.feedback.save";
 
 /// Audit operation of a direct execution.
 const EXECUTE: &str = "verification.execute";
@@ -397,7 +411,61 @@ impl<'a> VerificationControl<'a> {
             verifier: identity.verifier.clone(),
             subject: identity.subject.clone(),
             deployment_environment: identity.deployment_environment.clone(),
+            review: Some(
+                self.inspect_review(caller, &identity.verifier, &outcome)
+                    .await,
+            ),
             outcome,
+        })
+    }
+
+    /// The code review report `outcome`'s final steps hold, selected
+    /// against the executed Verifier's own declarations, and where its
+    /// extraction retains each finding anchor.
+    ///
+    /// The Verifier is read by its trusted executed identity with no
+    /// permission check of its own: the caller already reads the execution,
+    /// and the definition only says which steps fan out; nothing of it is
+    /// returned. A definition that cannot be read makes the inspection
+    /// unavailable rather than failing the read.
+    async fn inspect_review(
+        &self,
+        caller: &Caller,
+        verifier: &CardRef,
+        outcome: &OutcomeDetails,
+    ) -> ReviewInspection {
+        let unavailable = ReviewInspection::Unavailable {
+            reason: InspectionUnavailableReason::DefinitionUnavailable,
+        };
+        let Some(uid) = verifier.uid.as_ref() else {
+            return unavailable;
+        };
+        let read = async {
+            let mut conn = self
+                .state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await?;
+            let row = get_card_for_reconciliation(&mut conn, uid).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            Ok::<_, WyrdError>(row.spec)
+        };
+        let spec = match read.await {
+            Ok(Spec::Verifier(spec)) => spec,
+            Ok(_) => return unavailable,
+            Err(error) => {
+                tracing::warn!(%error, "the executed Verifier definition is unreadable");
+                return unavailable;
+            }
+        };
+        let selection = select_report(&spec, &outcome.steps);
+        ReviewInspection::of(&selection, |report| {
+            let extraction = retained_extraction(&outcome.steps);
+            inspect(
+                report,
+                extraction
+                    .as_ref()
+                    .map(|(step, extraction)| (*step, extraction)),
+            )
         })
     }
 

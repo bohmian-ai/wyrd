@@ -261,6 +261,24 @@ export interface AlterTableRequest {
 }
 
 /**
+ * One finding anchor and the retained source that holds it.
+ */
+export interface AnchorInspection {
+  /**
+   * Zero-based position in that list.
+   */
+  readonly index: number;
+  /**
+   * The list it belongs to.
+   */
+  readonly role: AnchorRole;
+  /**
+   * Where it is retained, or why it is not.
+   */
+  readonly source: AnchorSource;
+}
+
+/**
  * A report finding anchor the retained source does not hold.
  */
 export interface AnchorProblem {
@@ -278,6 +296,50 @@ export interface AnchorProblem {
  * Why a finding anchor was refused.
  */
 export type AnchorProblemReason = "anchor_commit_mismatch" | "anchor_path_unknown" | "anchor_source_unavailable" | "anchor_out_of_range";
+
+/**
+ * Which list of a finding an anchor belongs to.
+ */
+export type AnchorRole = "location" | "evidence" | "suggested_edit";
+
+/**
+ * Whether retained source holds an anchor.
+ */
+export type AnchorSource = AnchorSourceRetained | AnchorSourceRefused;
+
+/**
+ * The retained source does not hold the anchor.
+ */
+export interface AnchorSourceRefused {
+  /**
+   * Why.
+   */
+  readonly reason: AnchorProblemReason;
+  readonly state: "refused";
+}
+
+/**
+ * The text at `pointer` in step `step`'s output of the same details
+ * response holds the anchor's lines. That text's first line is line
+ * `first_line` of the file, so anchor line `n` is its line
+ * `n - first_line + 1`.
+ */
+export interface AnchorSourceRetained {
+  /**
+   * The file line the text starts at: 1 for a whole file side, a
+   * context span's own start otherwise.
+   */
+  readonly first_line: number;
+  /**
+   * RFC 6901 JSON Pointer to the text string in that output.
+   */
+  readonly pointer: string;
+  readonly state: "retained";
+  /**
+   * The step whose output retains the text.
+   */
+  readonly step: TaskId;
+}
 
 /**
  * Validated value for free-form Card annotations.
@@ -1265,6 +1327,42 @@ export interface ColumnRename {
    * The column's new name, unused by any other column.
    */
   readonly to: string;
+}
+
+/**
+ * Where GitHub delivery prepares one finding. This is review content, not
+ * a delivery receipt.
+ */
+export type CommentPlacement = CommentPlacementInline | CommentPlacementSummary | CommentPlacementRefused;
+
+/**
+ * An inline comment inside a head-side diff hunk.
+ */
+export interface CommentPlacementInline {
+  readonly placement: "inline";
+  /**
+   * Whether the comment carries the finding's suggested edit.
+   */
+  readonly suggestion: boolean;
+}
+
+/**
+ * Listed in the Check summary with the problem of its first refused
+ * anchor.
+ */
+export interface CommentPlacementRefused {
+  readonly placement: "refused";
+  /**
+   * The refusal.
+   */
+  readonly reason: AnchorProblemReason;
+}
+
+/**
+ * Listed in the Check summary only.
+ */
+export interface CommentPlacementSummary {
+  readonly placement: "summary";
 }
 
 export type CommitSha = string;
@@ -2916,6 +3014,24 @@ export interface FieldSpec2Input {
 }
 
 /**
+ * One selected report finding as the retained source places it.
+ */
+export interface FindingInspection {
+  /**
+   * Every anchor, in [`Finding::anchors`] order.
+   */
+  readonly anchors: readonly AnchorInspection[];
+  /**
+   * How a GitHub `COMMENT` review of the report prepares the finding.
+   */
+  readonly comment: CommentPlacement;
+  /**
+   * The report-local finding ID.
+   */
+  readonly id: string;
+}
+
+/**
  * Bounded fanout of one step's action: exactly one of `count` or `items`.
  *
  * Each item is an independent invocation with its own zero-based index,
@@ -3993,6 +4109,11 @@ export interface InputWait {
    */
   readonly task_id: TaskId;
 }
+
+/**
+ * Why a details read carries no report inspection.
+ */
+export type InspectionUnavailableReason = "definition_unavailable";
 
 /**
  * OTel-canonical instrumentation scope.
@@ -6968,6 +7089,20 @@ export interface Repeat {
 }
 
 /**
+ * The step output, or fanout item of one, that held a report envelope.
+ */
+export interface ReportSource {
+  /**
+   * The zero-based fanout item; absent for a step that does not fan out.
+   */
+  readonly item?: number | null;
+  /**
+   * The step.
+   */
+  readonly step: TaskId;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -7255,6 +7390,89 @@ export interface ResourceAnyOf {
  * object is a JSON Schema. Both serialize exactly as authored.
  */
 export type ResponseFormat = NamedResponseFormat | Readonly<Record<string, JsonValue>>;
+
+/**
+ * What a completed execution's selected result holds of a standard code
+ * review report, derived by the server at read time from
+ * [`select_report`] over its accepted final step outputs.
+ *
+ * It references retained outputs; it never copies a report or source
+ * payload, re-executes work or changes a verdict. A report's validity,
+ * ambiguity or absence describes review content only.
+ */
+export type ReviewInspection = ReviewInspectionNoRetainedEnvelope | ReviewInspectionSelected | ReviewInspectionInvalid | ReviewInspectionAmbiguous | ReviewInspectionUnavailable;
+
+/**
+ * More than one output holds an envelope, so none is the report.
+ */
+export interface ReviewInspectionAmbiguous {
+  /**
+   * Every candidate counted.
+   */
+  readonly candidates: number;
+  /**
+   * The first [`MAX_INSPECTED_SOURCES`] candidates, in step order.
+   */
+  readonly sources: readonly ReportSource[];
+  readonly state: "ambiguous";
+}
+
+/**
+ * Exactly one output holds an envelope that is not a usable report.
+ */
+export interface ReviewInspectionInvalid {
+  /**
+   * The problem, for a reader.
+   */
+  readonly message: string;
+  /**
+   * The stable [`ReportProblem::reason`].
+   */
+  readonly reason: string;
+  /**
+   * Where it is retained.
+   */
+  readonly source: ReportSource;
+  readonly state: "invalid";
+}
+
+/**
+ * No accepted successful output retains a report envelope. Capture may
+ * have omitted an authored report, so this never proves none was
+ * authored.
+ */
+export interface ReviewInspectionNoRetainedEnvelope {
+  readonly state: "no_retained_envelope";
+}
+
+/**
+ * Exactly one output holds a valid report: the step output, or fanout
+ * item of one, at `source` of the same details response.
+ */
+export interface ReviewInspectionSelected {
+  /**
+   * Each finding's retained source and GitHub comment placement, in
+   * report order.
+   */
+  readonly findings: readonly FindingInspection[];
+  /**
+   * Where the report is retained.
+   */
+  readonly source: ReportSource;
+  readonly state: "selected";
+}
+
+/**
+ * The server cannot inspect the result for a report now; generic
+ * details remain readable.
+ */
+export interface ReviewInspectionUnavailable {
+  /**
+   * Why.
+   */
+  readonly reason: InspectionUnavailableReason;
+  readonly state: "unavailable";
+}
 
 /**
  * `POST /v1/principals/{id}/revoke` body.
@@ -8744,6 +8962,13 @@ export interface VerificationDetails {
    * Verdict, requirement and step breakdown, and evidence.
    */
   readonly outcome: OutcomeDetails;
+  /**
+   * The server's inspection of the code review report `outcome.steps`
+   * hold: which output, if any, is the report and where retained source
+   * holds each finding anchor. Absent from a server that does not
+   * inspect reports; a client never infers the report itself.
+   */
+  readonly review?: ReviewInspection | null;
   /**
    * The caller's application Run, when there is one.
    */

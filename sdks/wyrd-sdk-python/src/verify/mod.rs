@@ -20,6 +20,9 @@ use wyrd_client::verify::{
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{ApprovalId, ExecutionId};
 use wyrd_spec::verification::execution::{ApprovalDecision, VerificationResult};
+use wyrd_spec::verification::feedback::{
+    FindingAssessment, FindingFeedbackQuery, FindingTarget, SaveFindingFeedbackRequest,
+};
 use wyrd_utils::py::{WyrdPyError, WyrdPyResult, json_to_pyobject, pyobject_to_json};
 
 use crate::observe::invalid_argument;
@@ -454,6 +457,79 @@ impl PyExecution {
             crate::trace::block_on(py, self.handle(py)?.decide(approval_id, decision, reason))?;
         Ok(json_to_pyobject(py, &serde_json::to_value(receipt)?)?)
     }
+
+    /// The caller's own assessment of the finding `target` names, a mapping
+    /// of `step`, `finding`, and an optional fanout `item`, and one page of
+    /// other authors', as its wire mapping.
+    ///
+    /// # Errors
+    /// Raises `WYRD_SPEC_400_VALIDATION` for a malformed argument, and the
+    /// server's validation, authorization,
+    /// `WYRD_VERIFICATION_404_FINDING_NOT_FOUND`, or transport error.
+    #[pyo3(signature = (target, limit=None, cursor=None))]
+    fn finding_feedback(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let target = finding_target(target)?;
+        let query = FindingFeedbackQuery {
+            step: target.step,
+            item: target.item,
+            finding: target.finding,
+            limit,
+            cursor,
+        };
+        let page = crate::trace::block_on(py, self.handle(py)?.finding_feedback(&query))?;
+        Ok(json_to_pyobject(py, &serde_json::to_value(page)?)?)
+    }
+
+    /// Save the caller's own `assessment` of the finding `target` names and
+    /// return it as stored as its wire mapping. The same assessment and note
+    /// again returns it unchanged; a change names the `expected_revision`
+    /// last read.
+    ///
+    /// # Errors
+    /// Raises `WYRD_SPEC_400_VALIDATION` for a malformed `target` or an
+    /// assessment other than `correct`, `incorrect`, or `not_actionable`,
+    /// and the server's validation, authorization,
+    /// `WYRD_VERIFICATION_404_FINDING_NOT_FOUND`,
+    /// `WYRD_VERIFICATION_409_FEEDBACK_CONFLICT`, or transport error.
+    #[pyo3(signature = (target, assessment, note=None, expected_revision=None))]
+    fn save_finding_feedback(
+        &self,
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+        assessment: &str,
+        note: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let request = SaveFindingFeedbackRequest {
+            target: finding_target(target)?,
+            assessment: FindingAssessment::parse(assessment).ok_or_else(|| {
+                invalid_argument(
+                    "assessment",
+                    "expected correct, incorrect, or not_actionable",
+                )
+            })?,
+            note,
+            expected_revision,
+        };
+        let saved = crate::trace::block_on(py, self.handle(py)?.save_finding_feedback(&request))?;
+        Ok(json_to_pyobject(py, &serde_json::to_value(saved)?)?)
+    }
+}
+
+/// Decode a Python finding target mapping as its wire contract.
+///
+/// # Errors
+/// Raises `WYRD_SPEC_400_VALIDATION` when `target` is not a mapping of a
+/// task-ID `step`, a non-empty `finding`, and an optional non-negative `item`.
+fn finding_target(target: &Bound<'_, PyAny>) -> WyrdPyResult<FindingTarget> {
+    serde_json::from_value(pyobject_to_json(target)?)
+        .map_err(|error| invalid_argument("target", error))
 }
 
 /// Read-only Python view of one attributable Verifier result, generic over

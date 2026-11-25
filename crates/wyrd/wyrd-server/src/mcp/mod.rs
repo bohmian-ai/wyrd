@@ -231,6 +231,7 @@ impl ServerHandler for WyrdMcpHandler {
             .chain(principals::admin_descriptors())
             .chain(verification::write_descriptors())
             .chain(verification::approve_descriptors())
+            .chain(verification::feedback_descriptors())
             .chain(operators::write_descriptors())
             .chain(github::write_descriptors())
             .chain(github::review_descriptors())
@@ -267,6 +268,9 @@ impl ServerHandler for WyrdMcpHandler {
             }
             if verification::may_approve(&caller) {
                 catalog.extend(verification::approve_descriptors());
+            }
+            if verification::may_write_executions(&caller) {
+                catalog.extend(verification::feedback_descriptors());
             }
             if operators::may_manage(&caller) {
                 catalog.extend(operators::write_descriptors());
@@ -457,7 +461,8 @@ impl WyrdMcpHandler {
             name @ (verification::LIST_INVOCATIONS
             | verification::LIST_PUBLICATIONS
             | verification::GET_PUBLICATION
-            | verification::DOWNLOAD_PUBLICATION) => {
+            | verification::DOWNLOAD_PUBLICATION
+            | verification::GET_FINDING_FEEDBACK) => {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 self.mcp_verification_inspect(name, caller, request.arguments)
                     .await
@@ -468,7 +473,8 @@ impl WyrdMcpHandler {
             | verification::EXECUTE
             | verification::ENQUEUE
             | verification::CANCEL
-            | verification::DECIDE_APPROVAL) => {
+            | verification::DECIDE_APPROVAL
+            | verification::SAVE_FINDING_FEEDBACK) => {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation, like revocation.
                 self.mcp_verification_write(name, caller, request.arguments)
@@ -599,6 +605,7 @@ mod tests {
             .chain(principals::admin_descriptors())
             .chain(verification::write_descriptors())
             .chain(verification::approve_descriptors())
+            .chain(verification::feedback_descriptors())
             .chain(operators::write_descriptors())
             .chain(github::write_descriptors())
             .chain(github::review_descriptors())

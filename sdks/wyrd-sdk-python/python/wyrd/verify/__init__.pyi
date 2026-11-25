@@ -442,6 +442,8 @@ class VerificationDetails(TypedDict, Generic[DataT]):
     subject: CardRefWire
     outcome: OutcomeDetails[DataT]
     deployment_environment: NotRequired[str]
+    review: NotRequired[ReviewInspection]
+    """Where the selected code review report is and how its anchors resolve."""
 
 class VerificationResultWire(TypedDict, Generic[DataT]):
     """A result as ``Execution.status()`` carries it under ``result``."""
@@ -710,6 +712,99 @@ class ApprovalReceipt(TypedDict):
     decided_at: str | None
     """RFC 3339 UTC time the decision was accepted."""
     reason: str | None
+
+class ReportSource(TypedDict):
+    """The step output, and fanout item, holding a code review report."""
+
+    step: str
+    item: NotRequired[int]
+
+class CommentPlacement(TypedDict):
+    """Where GitHub delivery places one finding's comment."""
+
+    placement: Literal["inline", "summary", "refused"]
+    suggestion: NotRequired[bool]
+    """``inline`` only: whether the comment carries the suggested edit."""
+    reason: NotRequired[str]
+    """``refused`` only: why an anchor did not resolve."""
+
+class AnchorSource(TypedDict):
+    """Retained source one anchor resolves to, or why it does not."""
+
+    state: Literal["retained", "refused"]
+    step: NotRequired[str]
+    pointer: NotRequired[str]
+    """``retained`` only: JSON Pointer into ``step``'s output to the source text."""
+    first_line: NotRequired[int]
+    """``retained`` only: the line number of the text's first line."""
+    reason: NotRequired[str]
+
+class AnchorInspection(TypedDict):
+    """One anchor of one finding."""
+
+    role: Literal["location", "evidence", "suggested_edit"]
+    index: int
+    source: AnchorSource
+
+class FindingInspection(TypedDict):
+    """One finding's comment placement and anchors, by report-local ID."""
+
+    id: str
+    comment: CommentPlacement
+    anchors: list[AnchorInspection]
+
+class ReviewInspection(TypedDict):
+    """``VerificationDetails["review"]``: the server's code review report selection."""
+
+    state: Literal["no_retained_envelope", "selected", "invalid", "ambiguous", "unavailable"]
+    source: NotRequired[ReportSource]
+    findings: NotRequired[list[FindingInspection]]
+    sources: NotRequired[list[ReportSource]]
+    candidates: NotRequired[int]
+    reason: NotRequired[str]
+    message: NotRequired[str]
+
+class FindingTarget(TypedDict):
+    """One finding of an execution's selected code review report."""
+
+    step: str
+    finding: str
+    item: NotRequired[int]
+
+FindingAssessment: TypeAlias = Literal["correct", "incorrect", "not_actionable"]
+
+class FeedbackDelegationStep(TypedDict):
+    """One principal that acted for a feedback author."""
+
+    principal_id: str
+    principal_kind: str
+    workload_uid: NotRequired[str]
+
+class FeedbackAuthor(TypedDict):
+    """Who recorded one assessment."""
+
+    principal_id: str
+    principal_kind: str
+    delegation: NotRequired[list[FeedbackDelegationStep]]
+
+class FindingFeedback(TypedDict):
+    """One principal's current assessment of one finding."""
+
+    target: FindingTarget
+    result_id: str
+    author: FeedbackAuthor
+    assessment: FindingAssessment
+    note: NotRequired[str]
+    revision: int
+    created_at: str
+    updated_at: str
+
+class FindingFeedbackPage(TypedDict):
+    """``Execution.finding_feedback()``: the caller's assessment and a page of others'."""
+
+    mine: NotRequired[FindingFeedback]
+    others: list[FindingFeedback]
+    next_cursor: NotRequired[str]
 
 class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""
@@ -1204,6 +1299,57 @@ class Execution:
                 ``WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING`` once another
                 decision was accepted or the execution ended or expired; and
                 the client's connection or transport error.
+        """
+        ...
+
+    def finding_feedback(
+        self,
+        target: FindingTarget,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> FindingFeedbackPage:
+        """Read your assessment of one finding and a page of other authors'.
+
+        Args:
+            target: The finding, as ``details()["review"]`` names it.
+            limit: Other authors' assessments per page, 1-100; 50 when omitted.
+            cursor: The previous page's ``next_cursor``.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` or
+                ``WYRD_VERIFICATION_400_INPUT_INVALID`` for a bad target,
+                limit, or cursor; ``WYRD_PERMISSION_403_DENIED_RBAC`` without
+                ``executions:read`` on the execution's parent;
+                ``WYRD_VERIFICATION_404_FINDING_NOT_FOUND`` unless the selected
+                result holds one valid report naming the finding; and the
+                client's connection or transport error.
+        """
+        ...
+
+    def save_finding_feedback(
+        self,
+        target: FindingTarget,
+        assessment: FindingAssessment,
+        note: str | None = None,
+        expected_revision: int | None = None,
+    ) -> FindingFeedback:
+        """Save your assessment of one finding and return it as stored.
+
+        Saving the same assessment and note again returns it unchanged, so a
+        retry is safe. Feedback never changes the report or the verdict.
+
+        Args:
+            target: The finding, as ``details()["review"]`` names it.
+            assessment: ``"correct"``, ``"incorrect"``, or ``"not_actionable"``.
+            note: Plain text of at most 2000 characters.
+            expected_revision: The ``revision`` last read; omit for a first save.
+
+        Raises:
+            WyrdError: The errors of ``finding_feedback``;
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without
+                ``executions:write`` on the execution's parent; and
+                ``WYRD_VERIFICATION_409_FEEDBACK_CONFLICT`` when your
+                assessment changed since ``expected_revision``.
         """
         ...
 

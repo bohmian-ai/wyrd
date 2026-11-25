@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use skald_spec::{NamedResponseFormat, SkaldError};
 
 use super::TaskId;
-use super::execution::{StepResult, StepStatus, VERDICT_FORMAT, Verdict};
+use super::execution::{AnchorProblemReason, StepResult, StepStatus, VERDICT_FORMAT, Verdict};
 use crate::card::verifier::VerifierSpec;
 
 /// The name of the standard code review response format and of its
@@ -414,6 +414,7 @@ pub fn resolve_response_format(
 
 /// The step output, or fanout item of one, that held a report envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ReportSource {
     /// The step.
@@ -507,6 +508,184 @@ pub fn select_report(spec: &VerifierSpec, steps: &[StepResult]) -> ReportSelecti
             report: Box::new(report),
         },
         Some((source, Err(problem))) => ReportSelection::Invalid { source, problem },
+    }
+}
+
+/// The most candidate report sources a [`ReviewInspection::Ambiguous`]
+/// lists; `candidates` still counts every one.
+pub const MAX_INSPECTED_SOURCES: usize = 32;
+
+/// What a completed execution's selected result holds of a standard code
+/// review report, derived by the server at read time from
+/// [`select_report`] over its accepted final step outputs.
+///
+/// It references retained outputs; it never copies a report or source
+/// payload, re-executes work or changes a verdict. A report's validity,
+/// ambiguity or absence describes review content only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewInspection {
+    /// No accepted successful output retains a report envelope. Capture may
+    /// have omitted an authored report, so this never proves none was
+    /// authored.
+    NoRetainedEnvelope,
+    /// Exactly one output holds a valid report: the step output, or fanout
+    /// item of one, at `source` of the same details response.
+    Selected {
+        /// Where the report is retained.
+        source: ReportSource,
+        /// Each finding's retained source and GitHub comment placement, in
+        /// report order.
+        findings: Vec<FindingInspection>,
+    },
+    /// Exactly one output holds an envelope that is not a usable report.
+    Invalid {
+        /// Where it is retained.
+        source: ReportSource,
+        /// The stable [`ReportProblem::reason`].
+        reason: String,
+        /// The problem, for a reader.
+        message: String,
+    },
+    /// More than one output holds an envelope, so none is the report.
+    Ambiguous {
+        /// The first [`MAX_INSPECTED_SOURCES`] candidates, in step order.
+        sources: Vec<ReportSource>,
+        /// Every candidate counted.
+        candidates: u32,
+    },
+    /// The server cannot inspect the result for a report now; generic
+    /// details remain readable.
+    Unavailable {
+        /// Why.
+        reason: InspectionUnavailableReason,
+    },
+}
+
+/// Why a details read carries no report inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InspectionUnavailableReason {
+    /// The executed Verifier's definition, which declares its fanout steps,
+    /// cannot be read.
+    DefinitionUnavailable,
+}
+
+/// One selected report finding as the retained source places it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FindingInspection {
+    /// The report-local finding ID.
+    pub id: String,
+    /// How a GitHub `COMMENT` review of the report prepares the finding.
+    pub comment: CommentPlacement,
+    /// Every anchor, in [`Finding::anchors`] order.
+    pub anchors: Vec<AnchorInspection>,
+}
+
+/// Where GitHub delivery prepares one finding. This is review content, not
+/// a delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "placement", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommentPlacement {
+    /// An inline comment inside a head-side diff hunk.
+    Inline {
+        /// Whether the comment carries the finding's suggested edit.
+        suggestion: bool,
+    },
+    /// Listed in the Check summary only.
+    Summary,
+    /// Listed in the Check summary with the problem of its first refused
+    /// anchor.
+    Refused {
+        /// The refusal.
+        reason: AnchorProblemReason,
+    },
+}
+
+/// Which list of a finding an anchor belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorRole {
+    /// `locations`.
+    Location,
+    /// `evidence`.
+    Evidence,
+    /// `remediation.suggested_edit.location`.
+    SuggestedEdit,
+}
+
+/// One finding anchor and the retained source that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnchorInspection {
+    /// The list it belongs to.
+    pub role: AnchorRole,
+    /// Zero-based position in that list.
+    pub index: u32,
+    /// Where it is retained, or why it is not.
+    pub source: AnchorSource,
+}
+
+/// Whether retained source holds an anchor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnchorSource {
+    /// The text at `pointer` in step `step`'s output of the same details
+    /// response holds the anchor's lines. That text's first line is line
+    /// `first_line` of the file, so anchor line `n` is its line
+    /// `n - first_line + 1`.
+    Retained {
+        /// The step whose output retains the text.
+        step: TaskId,
+        /// RFC 6901 JSON Pointer to the text string in that output.
+        pointer: String,
+        /// The file line the text starts at: 1 for a whole file side, a
+        /// context span's own start otherwise.
+        first_line: u32,
+    },
+    /// The retained source does not hold the anchor.
+    Refused {
+        /// Why.
+        reason: AnchorProblemReason,
+    },
+}
+
+impl ReviewInspection {
+    /// The inspection of `selection`, with `findings` deriving a valid
+    /// report's per-finding source placement.
+    #[must_use]
+    pub fn of(
+        selection: &ReportSelection,
+        findings: impl FnOnce(&CodeReviewReport) -> Vec<FindingInspection>,
+    ) -> Self {
+        match selection {
+            ReportSelection::None => Self::NoRetainedEnvelope,
+            ReportSelection::One { source, report } => Self::Selected {
+                source: source.clone(),
+                findings: findings(report),
+            },
+            ReportSelection::Invalid { source, problem } => Self::Invalid {
+                source: source.clone(),
+                reason: problem.reason().to_owned(),
+                message: problem.to_string(),
+            },
+            ReportSelection::Ambiguous { sources } => Self::Ambiguous {
+                sources: sources
+                    .iter()
+                    .take(MAX_INSPECTED_SOURCES)
+                    .cloned()
+                    .collect(),
+                candidates: u32::try_from(sources.len()).unwrap_or(u32::MAX),
+            },
+        }
     }
 }
 
@@ -738,6 +917,58 @@ mod tests {
                 problem: ReportProblem::Malformed(_),
                 ..
             }
+        ));
+    }
+
+    /// Every selection maps to its inspection state on the wire; only a
+    /// valid report asks for finding placement, and an ambiguous one lists
+    /// at most [`MAX_INSPECTED_SOURCES`] sources beside the full count.
+    ///
+    /// # Panics
+    /// Panics when an inspection differs from the one expected.
+    #[test]
+    fn inspection_reports_each_selection_state() {
+        let spec = spec();
+        let ok = StepStatus::Succeeded;
+        let placed = || {
+            vec![FindingInspection {
+                id: "F-1".to_owned(),
+                comment: CommentPlacement::Summary,
+                anchors: Vec::new(),
+            }]
+        };
+        let none = ReviewInspection::of(&select_report(&spec, &[]), |_| unreachable!());
+        assert_eq!(
+            serde_json::to_value(none).expect("encodes"),
+            json!({"state": "no_retained_envelope"})
+        );
+        let one = ReviewInspection::of(
+            &select_report(&spec, &[step("c", ok, Some(report()))]),
+            |_| placed(),
+        );
+        assert_eq!(
+            serde_json::to_value(one).expect("encodes"),
+            json!({"state": "selected", "source": {"step": "c"},
+                   "findings": [{"id": "F-1", "comment": {"placement": "summary"}, "anchors": []}]})
+        );
+        let mut broken = report();
+        broken["version"] = json!(2);
+        let invalid = ReviewInspection::of(
+            &select_report(&spec, &[step("a", ok, Some(broken))]),
+            |_| unreachable!(),
+        );
+        assert!(
+            matches!(invalid, ReviewInspection::Invalid { ref source, .. } if source.step.as_str() == "a")
+        );
+        let many = Value::Array(vec![report(); MAX_INSPECTED_SOURCES + 3]);
+        let ambiguous = ReviewInspection::of(
+            &select_report(&spec, &[step("fan", ok, Some(many))]),
+            |_| unreachable!(),
+        );
+        assert!(matches!(
+            ambiguous,
+            ReviewInspection::Ambiguous { ref sources, candidates }
+                if sources.len() == MAX_INSPECTED_SOURCES && candidates == 35
         ));
     }
 }

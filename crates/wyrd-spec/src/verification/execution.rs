@@ -36,6 +36,7 @@ use crate::reference::CardRef;
 use crate::storage::ids::UploadId;
 use crate::storage::upload::UploadPlan;
 use crate::vala::ids::{RunId, TraceId};
+use crate::verification::report::ReviewInspection;
 use crate::verification::{PublicationName, TaskId};
 
 /// `POST /v1/verification/execute` and `POST /v1/verification/enqueue`
@@ -741,6 +742,12 @@ pub struct VerificationDetails<T = Map<String, Value>, F: PromptForm = Authored>
     /// Verdict, requirement and step breakdown, and evidence.
     #[cfg_attr(feature = "server", schema(value_type = OutcomeDetails))]
     pub outcome: OutcomeDetails<T, F>,
+    /// The server's inspection of the code review report `outcome.steps`
+    /// hold: which output, if any, is the report and where retained source
+    /// holds each finding anchor. Absent from a server that does not
+    /// inspect reports; a client never infers the report itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewInspection>,
 }
 
 /// Overall verdict with its full requirement and step breakdown and the
@@ -1495,6 +1502,7 @@ impl VerificationDetails {
             subject,
             deployment_environment,
             outcome,
+            review,
         } = self;
         Ok(VerificationDetails {
             execution_id,
@@ -1502,6 +1510,7 @@ impl VerificationDetails {
             verifier,
             subject,
             deployment_environment,
+            review,
             outcome: OutcomeDetails {
                 verdict: outcome.verdict,
                 requirements: outcome

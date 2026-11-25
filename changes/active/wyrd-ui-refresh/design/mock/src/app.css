@@ -1,0 +1,54 @@
+/* Board styles from the canvas helmets, every colour and font mapped to a brand token. */
+html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); }
+a{color:var(--declare);text-decoration:none}a:hover{color:var(--series-4)}
+.mono{font-family:var(--font-mono)}
+.btn{height:34px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 12px;background:var(--surface);border:1px solid var(--border);border-radius:2px;color:var(--text);font:13px var(--font-sans);cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--surface-hover)}
+.btn.primary{background:var(--declare);border-color:var(--declare);color:var(--declare-ink);font-weight:600}
+.h{font:11px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:2px}
+.ph{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border)}
+.pb{padding:14px 16px}
+.kind{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;background:var(--declare-soft);border:1px solid var(--selected-border);color:var(--declare);font:11px var(--font-mono);letter-spacing:.04em;text-transform:uppercase;border-radius:2px}
+.ok{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border:1px solid var(--ok);color:var(--ok);font:11px var(--font-mono);border-radius:2px;white-space:nowrap}
+.bad{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border:1px solid var(--danger);color:var(--danger);font:11px var(--font-mono);border-radius:2px;white-space:nowrap}
+.neutral{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border:1px solid var(--border);color:var(--muted);font:11px var(--font-mono);border-radius:2px;white-space:nowrap}
+.kv{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px 12px;font:12px var(--font-mono)}
+.kv dt{color:var(--muted)}.kv dd{margin:0;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab{padding:10px 2px;margin-right:22px;color:var(--muted);font:13px var(--font-sans)}
+.tab[aria-current]{color:var(--text);box-shadow:inset 0 -2px 0 var(--declare)}
+.vital{padding:14px 16px;display:flex;flex-direction:column;gap:4px;border-right:1px solid var(--border);min-width:0}
+.vital:last-child{border-right:0}
+.vv{font:600 22px var(--font-sans);color:var(--text)}
+.vs{font:11px var(--font-mono);color:var(--muted)}
+table{width:100%;border-collapse:collapse;font:12px var(--font-mono)}
+th{text-align:left;font-weight:400;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase;padding:8px 16px;border-bottom:1px solid var(--border)}
+td{padding:9px 16px;border-bottom:1px solid var(--border-soft);color:var(--text)}
+tr:last-child td{border-bottom:0}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;background:var(--surface-2);border:1px solid var(--border);border-radius:2px;font:12px var(--font-mono);color:var(--text);white-space:nowrap}
+.node{display:flex;flex-direction:column;gap:3px;padding:9px 12px;background:var(--surface);border:1px solid var(--border);border-radius:2px;font:12px var(--font-mono);min-width:0}
+.node small{color:var(--muted);font-size:10.5px}
+.node.self{border:2px solid var(--declare);background:var(--declare-soft)}
+.edge{font:10.5px var(--font-mono);color:var(--muted);display:flex;align-items:center;gap:6px;white-space:nowrap}
+.wait{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border:1px dashed var(--muted);color:var(--muted);font:11px var(--font-mono);border-radius:2px;white-space:nowrap}
+.run{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border:1px solid var(--declare);color:var(--series-4);font:11px var(--font-mono);border-radius:2px;white-space:nowrap}
+.code{font:12px/1.7 var(--font-mono);background:var(--nav-surface);border:1px solid var(--border);padding:12px 14px;margin:0;color:var(--text);white-space:pre;overflow-x:auto}
+.grp td{background:var(--surface-2)}
+.sub{color:var(--muted);font-size:11px}
+.src{display:flex;align-items:center;gap:10px;padding:8px 16px;border-top:1px solid var(--border-soft);font:11px var(--font-mono);color:var(--muted)}
+.src code{color:var(--muted);font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.src a{margin-left:auto;white-space:nowrap}
+.empty{padding:22px 16px;display:flex;flex-direction:column;gap:8px;border:1px dashed var(--border);margin:14px 16px;font:12px var(--font-mono);color:var(--muted)}
+.empty b{color:var(--text);font:600 13px var(--font-sans)}
+.empty pre{margin:0;color:var(--text);font:inherit;white-space:pre-wrap}
+.cp{display:flex;flex-direction:column}.cb{padding:12px 16px 10px}.lg{display:flex;gap:12px;font:11px var(--font-mono);color:var(--muted)}.lg i{display:inline-block;width:8px;height:8px;margin-right:5px}.sec{display:flex;align-items:baseline;gap:12px;margin:4px 0 -4px}.sec h2{margin:0;font-size:15px;font-weight:600}.chk{display:flex;gap:8px;font:12px var(--font-mono);color:var(--text);padding:3px 0}.chk b{color:var(--ok);font-weight:400}
+:focus-visible { outline: 2px solid var(--declare); outline-offset: 2px; }
+
+/* The SQL editor is a code surface: code tokens in both modes. */
+.sql { background: var(--code-bg) !important; color: var(--code-text); }
+.sql [style*="--declare"] { color: var(--code-keyword) !important; }
+.sql [style*="--observe"] { color: var(--code-string) !important; }
+.sql [style*="--warn"] { color: var(--code-number) !important; }
+.sql [style*="--muted"] { color: var(--code-muted) !important; }
+/* DESIGN.md: lime is never text on a light field; there it becomes a two-pixel underline beneath ordinary ink. */
+[data-mode="light"] :not(.sql *)[style*="color:var(--observe)"] { color: var(--text) !important; text-decoration: underline 2px var(--observe); text-underline-offset: 3px; }

@@ -69,7 +69,7 @@ Evidence:
 - Seam: `src/lib/ui-library.integration.test.ts` "TASK-002: Overview counts each observed root once and pools its latency" ingests real OTLP roots with nested children through `WyrdTestServer` and asserts ten roots, not the nested span count; rerunning each chart's `executed` SQL reproduces its rows. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t 'TASK-002'`.
 - RED (stub loader): `AssertionError: {"state":"loading"}: expected 'loading' to be 'populated'`. GREEN: `Tests 1 passed | 26 skipped`.
 - Journey: `src/lib/ui-pages.integration.test.ts` "TASK-002: Observe Overview investigates one population…" asserts `stat-requests` reads `10` over the seeded range. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'TASK-002'`. GREEN `Tests 1 passed`.
-- Bifrost query audit (hard rule 2): one page load is one batch of five concurrent reads, guarded by the unit test's query-count assertion (`expect(batches.map((batch) => batch.length)).toEqual([5])`, and every read binds the range as `::timestamptz`).
+- Bifrost query audit (hard rule 2): one page load is one batch of six concurrent reads, five Bifrost queries and one tenant-scoped registry page. The unit test guards the count: one batch of six, five `bifrost.query` reads that each bind the range as `::timestamptz`, and one `cards.list` read with `kind: 'Service'` and `limit: 200`.
 
   | Read | Table | Predicates | Answers |
   |---|---|---|---|
@@ -78,8 +78,9 @@ Evidence:
   | logs | `bifrost.logs.records` | range; selection as `FILTER` | per-Service error logs, totals and log choices; `GROUPING SETS ((key), ())`, `LIMIT 202` |
   | metrics | metrics table | range; selection as `FILTER` | per-Service points, totals and metric choices; `LIMIT 202` |
   | failures | `bifrost.traces.spans` | range, selection, root, `status_code = 2` | Recent failures, `LIMIT 6` |
+  | Service Cards | registry (PostgreSQL, not Bifrost) | tenant transaction, `kind = Service`, prerelease included, `limit 200` | each row's Service description (`CardSummary.description`), keyed `name@version`; the projection comes from the same list row, with no per-row read |
 
-  Before: 8 reads per load (the five above plus three separate choice reads). After: 5, in one concurrent batch. Per interaction: a range preset, brush, environment or Service change reloads the same five; Open in Query runs one read on the Query page. Percentiles are `approx_percentile_cont` over the pooled root population, never averaged.
+  Before: 8 reads per load (the five Bifrost reads plus three separate choice reads). After: 5 Bifrost reads plus 1 registry page, in one concurrent batch. Per interaction: a range preset, brush, environment or Service change reloads the same five; Open in Query runs one read on the Query page. Percentiles are `approx_percentile_cont` over the pooled root population, never averaged.
 
 ### S01b — Filtered errors and pooled latency
 
@@ -95,7 +96,7 @@ record the exact failing assertion/command before implementing it.
 Evidence:
 - Seam (same test as S01a) seeds unequal durations and error roots across `checkout` production/staging and asserts the filtered error rate, pooled p50/p95 and the environment/Service choices. RED (before the selection flag): `AssertionError: expected [ [ 'checkout', 'staging' ], …(2) ] to deeply equal [ [ 'checkout', 'production' ], …(2) ]`; GREEN after comparing sorted choices.
 - Journey asserts `stat-errors` `20%`, the staging filter reading `1`, and the population label `/root spans.*sampled/s` ("They are the sampled traces Wyrd received, not all traffic").
-- Unit `pnpm exec vitest run src/lib/ui-pages.test.ts -t 'TASK-002'` (from `crates/wyrd/wyrd-server/wyrd-ui`): "each Overview section reads on its own…" asserts the sampling label (`/sampled/`), "ledger and meter send no traces", and the 5-read guard. GREEN `Tests 3 passed | 27 skipped`.
+- Unit `pnpm exec vitest run src/lib/ui-pages.test.ts -t 'TASK-002'` (from `crates/wyrd/wyrd-server/wyrd-ui`): "each Overview section reads on its own…" asserts the sampling label (`/sampled/`), "ledger and meter send no traces", and the read-count guard (5 Bifrost plus 1 `cards.list`). GREEN `Tests 3 passed | 27 skipped`.
 
 ### S02a — Contextual investigation
 
@@ -161,8 +162,13 @@ Evidence:
   - a stopped Service shows a warn pill in Last signal and is named in the note.
 - The journey asserts the Requests plot box is 140px tall with its unit and key, and that Open in Query → Run again → Back works.
 - Side-by-side screenshots (production `WYRD_UI_CAPTURE_DIR`, mock `node selfcheck.mjs --shots`, `observe-populated`/`observe-partial`) were taken at the mock's 1440/390 breakpoints in both modes. Production matches the mock's composition: toolbar; five stats; population label; three trend cards with title + muted subtitle, unit, axes and latest-value key; Services table with blue Service links, version line, Last signal ages and signal links; Recent failures with the operation in bold; Signal coverage with `HH:MM UTC`.
+- Service description (maintainer reversal, 2026-11-25). The Services row reads "{description} · {version}", as the mock does, for example "Checkout API · 1.0.0". `CardSummary.description` projects a Service Card's `spec.description` from the same list row, and every other kind gets `None`. It is carried by `wyrd-spec`, the server's `summary_from_row`, the generated TS `card-types.ts` (`codegen:regen`), the Python `CardSummary.description` getter and `.pyi`, and the Rust client through its re-export. `architecture/wyrd-design.md` (Heavy artifacts, Card reads paragraph) records it. Each journey lists `support-desk` (Service, `description: Support agent`) and `support-model` (Model):
+  - Rust `declare_and_pull::a_listed_service_names_its_description`. RED (projection disabled): `left: None right: Some("Support agent")`. GREEN: 1 passed. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null 2>&1 && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(=declare_and_pull::a_listed_service_names_its_description)'"`.
+  - Python `test_declare_and_pull.py::test_a_listed_service_names_its_description`. RED: `assert None == 'Support agent'`. GREEN: file 14 passed. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner >/dev/null 2>&1 && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -p no:logging tests/integration/test_declare_and_pull.py"`.
+  - TS `declare-and-pull.test.ts` "a listed Service names its description and other kinds none". RED: `expected null to be 'Support agent'`. GREEN: 16/16. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner >/dev/null 2>&1; cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/declare-and-pull.test.ts"`. Also `tests/types/card-types.test-d.ts` pins `string | null` (`tsc --noEmit` clean).
+  - UI: the unit test asserts `service-what` "Checkout API · v1.0.0" for a described Service and a bare version for one without a description. The journey declares `fixtures/cards/ui_cards/checkout-service.yaml` and asserts "Checkout API · 1.0.0". The seeded checkout telemetry version changed from `v1.0.0` to `1.0.0` so it names the declared Card, and the library seam expectation followed.
+- The Verify dashboard journey navigates to Observe while its support gate holds grouped queries and Card lists. The Overview is now the Observe entry and reads both, so the journey releases the destination's own reads after the click. It still asserts that the left page's held reads are abandoned.
 - Remaining differences:
-  - Ruled mock difference (maintainer, 2026-11-25): the Service description ("Claims classifier ·") is not shown. Card list summaries carry no description, and the maintainer accepted the line as a deviation rather than a `CardSummary` contract change; rows show the version only.
   - The mock-only "Sample telemetry" tag is omitted; the REQ-005 sampling label is present in `observe-population`.
   - Ages use the shared `fmtAgo` spelling ("36d ago").
   - The error-rate key reads the column name `error_rate`.

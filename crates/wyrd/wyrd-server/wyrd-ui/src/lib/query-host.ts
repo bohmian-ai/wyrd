@@ -272,11 +272,13 @@ export interface DescribedColumns {
   readonly envelope: readonly (readonly [name: string, type: string, full: string])[];
 }
 
-/** An Arrow logical type as one word; `FixedSizeBinary` reads as `Binary`, the full type is its title. */
+/** An Arrow logical type as one word; `FixedSizeBinary` reads as `Binary(len)`, the full type is its title. */
 export function typeName(type: TableDescriptionWire['user_fields'][number]['data_type']): readonly [short: string, full: string] {
   if (typeof type === 'string') return [type, type];
   const [key] = Object.keys(type);
-  return [key === 'FixedSizeBinary' ? 'Binary' : key, `${key}${JSON.stringify(Object.values(type)[0])}`];
+  const value: unknown = Object.values(type)[0];
+  const len = typeof value === 'number' ? value : (value as { len?: unknown } | null)?.len;
+  return [key === 'FixedSizeBinary' ? `Binary${typeof len === 'number' ? `(${len})` : ''}` : key, `${key}${JSON.stringify(value)}`];
 }
 
 /** The columns of one described table. */

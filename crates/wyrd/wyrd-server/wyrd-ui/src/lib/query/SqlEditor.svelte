@@ -81,6 +81,7 @@
     overflow: auto;
     background: var(--surface);
     color: var(--text);
+    font-family: var(--font-mono);
     font-size: 12.5px;
     line-height: 20px;
   }

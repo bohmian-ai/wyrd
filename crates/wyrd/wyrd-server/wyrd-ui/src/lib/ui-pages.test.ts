@@ -1757,7 +1757,7 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   expect(within(tree).getByRole('treeitem', { name: /spans/ })).toHaveAttribute('aria-selected', 'true');
   expect(tree).toHaveTextContent('Fields · 2');
   expect(tree).toHaveTextContent('Wyrd envelope · 2');
-  expect(within(tree).getByTitle('trace_id · FixedSizeBinary{"len":16}')).toHaveTextContent('trace_idBinary');
+  expect(within(tree).getByTitle('trace_id · FixedSizeBinary{"len":16}')).toHaveTextContent('trace_idBinary(16)');
   await fireEvent.click(page.getByRole('link', { name: 'Details' }));
   expect(page.getByRole('region', { name: 'Request' })).toHaveTextContent('max_rows100');
   await fireEvent.click(page.getByRole('link', { name: 'Chart' }));

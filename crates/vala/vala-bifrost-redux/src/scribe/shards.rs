@@ -3392,7 +3392,7 @@ struct BatchCommitIdentity {
 /// reservation, and otherwise waits for the oldest to finish and is retried
 /// as required, so a busy lane or a tight root degrades to sequential
 /// conversion instead of refusing the group.
-const CONVERSION_WINDOW: usize = 2;
+const CONVERSION_WINDOW: usize = 8;
 
 /// One slice's Variant conversion, planned before any conversion of its group
 /// starts.
@@ -9595,61 +9595,72 @@ mod tests {
     /// scheduler that never overlaps them fails instead of hanging.
     const PARTNER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// Two conversions of a group run at once, never more, and their rows
-    /// come back in plan order.
+    /// A full window of conversions runs at once, never more, and their rows
+    /// return in plan order.
     ///
-    /// The first two jobs each wait for the other to start, so they finish
-    /// only if they overlap; the third may start only after one of them ends.
+    /// The first [`CONVERSION_WINDOW`] jobs each wait until all of them have
+    /// started, so they finish only if the whole window overlaps; the job past
+    /// the window may start only after one of them ends.
     #[tokio::test]
-    async fn conversions_overlap_two_at_a_time_and_return_in_plan_order() {
+    async fn conversions_overlap_a_full_window_and_return_in_plan_order() {
         let budget = crate::resources::ScribeResources::for_test();
-        let lane = ScribeIngressCpuPool::new(4);
-        let mut prepared = vec![
-            prepared_append_for_group_test(&budget),
-            prepared_append_for_group_test(&budget),
-        ];
+        let lane = ScribeIngressCpuPool::new(CONVERSION_WINDOW + 1);
+        let mut prepared: Vec<_> = (0..CONVERSION_WINDOW)
+            .map(|_| prepared_append_for_group_test(&budget))
+            .collect();
+        let started = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let (first_started, first_seen) = std::sync::mpsc::channel::<()>();
-        let (second_started, second_seen) = std::sync::mpsc::channel::<()>();
-        let job = |tag: i64,
-                   started: Option<std::sync::mpsc::Sender<()>>,
-                   partner: Option<std::sync::mpsc::Receiver<()>>| {
+        let job = |tag: i64, waits_for_window: bool| {
+            let started = Arc::clone(&started);
             let running = Arc::clone(&running);
             let peak = Arc::clone(&peak);
             move || {
                 let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                if let Some(started) = started {
-                    let _ = started.send(());
-                }
-                let overlapped =
-                    partner.is_none_or(|partner| partner.recv_timeout(PARTNER_WAIT).is_ok());
+                started.fetch_add(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + PARTNER_WAIT;
+                let overlapped = !waits_for_window
+                    || loop {
+                        if started.load(Ordering::SeqCst) >= CONVERSION_WINDOW {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::yield_now();
+                    };
                 running.fetch_sub(1, Ordering::SeqCst);
                 if overlapped {
                     Ok(conversion_output(tag))
                 } else {
                     Err(ScribeError::Internal {
-                        detail: format!("conversion {tag} never overlapped its partner"),
+                        detail: format!("conversion {tag} never overlapped its window"),
                     })
                 }
             }
         };
-        let planned = vec![
-            planned_conversion(0, 1024, job(0, Some(first_started), Some(second_seen))),
-            planned_conversion(1, 1024, job(1, Some(second_started), Some(first_seen))),
-            planned_conversion(0, 1024, job(2, None, None)),
-        ];
+        let tags: Vec<i64> = (0..=CONVERSION_WINDOW)
+            .map(|tag| i64::try_from(tag).expect("a small tag fits in i64"))
+            .collect();
+        let planned = tags
+            .iter()
+            .map(|&tag| {
+                let index = usize::try_from(tag).expect("tag is a small index");
+                let append = if index < CONVERSION_WINDOW { index } else { 0 };
+                planned_conversion(append, 1024, job(tag, index < CONVERSION_WINDOW))
+            })
+            .collect();
 
         let converted = run_conversions(&lane, &mut prepared, planned)
             .await
             .expect("overlapping conversions succeed");
 
-        assert_eq!(conversion_tags(&converted), [0, 1, 2]);
+        assert_eq!(conversion_tags(&converted), tags);
         assert_eq!(
             peak.load(Ordering::SeqCst),
-            2,
-            "at most two conversions run at once"
+            CONVERSION_WINDOW,
+            "at most one window of conversions runs at once"
         );
     }
 
@@ -9716,48 +9727,62 @@ mod tests {
     /// earliest failure, and leaves every root holding exactly what it held
     /// before its conversions; the rows a conversion finished after the
     /// failure are dropped with its reservation.
+    ///
+    /// The oldest conversion fails once the whole window has started, and
+    /// the others finish only after it failed, so the conversion past the
+    /// window could start only after the failure was observed.
     #[tokio::test]
     async fn a_failed_conversion_awaits_started_ones_and_releases_their_reservations() {
         let budget = crate::resources::ScribeResources::for_test();
-        let lane = ScribeIngressCpuPool::new(4);
-        let mut prepared = vec![
-            prepared_append_for_group_test(&budget),
-            prepared_append_for_group_test(&budget),
-        ];
+        let lane = ScribeIngressCpuPool::new(CONVERSION_WINDOW + 1);
+        let mut prepared: Vec<_> = (0..CONVERSION_WINDOW)
+            .map(|_| prepared_append_for_group_test(&budget))
+            .collect();
         let held: Vec<usize> = prepared
             .iter()
             .map(|append| append.memory.as_ref().expect("root").bytes())
             .collect();
         let prepared_bytes = budget.category_bytes(MemoryCategory::Prepared);
-        let (second_started, second_seen) = std::sync::mpsc::channel::<()>();
-        let (release_second, second_released) = std::sync::mpsc::channel::<()>();
-        let second_finished = Arc::new(AtomicBool::new(false));
-        let third_ran = Arc::new(AtomicBool::new(false));
-        let planned = vec![
-            planned_conversion(0, 4096, move || {
-                let _ = second_seen.recv_timeout(PARTNER_WAIT);
-                let _ = release_second.send(());
+        let started = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let past_window_ran = Arc::new(AtomicBool::new(false));
+        let wait_until = |flag: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + PARTNER_WAIT;
+            while !flag() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        };
+        let mut planned = vec![planned_conversion(0, 4096, {
+            let started = Arc::clone(&started);
+            let failed = Arc::clone(&failed);
+            move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                wait_until(&|| started.load(Ordering::SeqCst) >= CONVERSION_WINDOW);
+                failed.store(true, Ordering::SeqCst);
                 Err(ScribeError::Internal {
                     detail: "first conversion failed".to_owned(),
                 })
-            }),
-            planned_conversion(1, 4096, {
-                let finished = Arc::clone(&second_finished);
-                move || {
-                    let _ = second_started.send(());
-                    let _ = second_released.recv_timeout(PARTNER_WAIT);
-                    finished.store(true, Ordering::SeqCst);
-                    Ok(conversion_output(1))
-                }
-            }),
-            planned_conversion(0, 4096, {
-                let ran = Arc::clone(&third_ran);
-                move || {
-                    ran.store(true, Ordering::SeqCst);
-                    Ok(conversion_output(2))
-                }
-            }),
-        ];
+            }
+        })];
+        for append in 1..CONVERSION_WINDOW {
+            let started = Arc::clone(&started);
+            let failed = Arc::clone(&failed);
+            let finished = Arc::clone(&finished);
+            planned.push(planned_conversion(append, 4096, move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                wait_until(&|| failed.load(Ordering::SeqCst));
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(conversion_output(1))
+            }));
+        }
+        planned.push(planned_conversion(0, 4096, {
+            let ran = Arc::clone(&past_window_ran);
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(conversion_output(2))
+            }
+        }));
 
         let refused = run_conversions(&lane, &mut prepared, planned).await;
 
@@ -9765,12 +9790,13 @@ mod tests {
             matches!(&refused, Err(ScribeError::Internal { detail }) if detail == "first conversion failed"),
             "the earliest failure fails the group: {refused:?}"
         );
-        assert!(
-            second_finished.load(Ordering::SeqCst),
-            "the started conversion was awaited"
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            CONVERSION_WINDOW - 1,
+            "every started conversion was awaited"
         );
         assert!(
-            !third_ran.load(Ordering::SeqCst),
+            !past_window_ran.load(Ordering::SeqCst),
             "no conversion starts after a failure"
         );
         let settled: Vec<usize> = prepared

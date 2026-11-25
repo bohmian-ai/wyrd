@@ -300,7 +300,32 @@ correct scheduling/proof without adding product requirements.
 
 ## Execution record
 
-Not started. No worktrees, task commits, implementation agents or task reviewers
-have been launched by writing this plan. At launch, record actual assignments,
-base/candidate/integration hashes, dependency outputs and verdict/remediation links
-here. Detailed RED/GREEN/proof remains in each task's acceptance entries.
+Launched 2026-11-25. Caller authorized local branches, worktrees, candidate
+commits and sequential local merges into `change/wyrd-ui-refresh`; no push.
+Change snapshot `e262ec5d7` (baseline `24b19868e` + committed packet). All eight
+implementers run concurrently with worktree-local Cargo targets. Migration
+version ranges are allocated per task (wyrd-sql and vala-sql).
+
+| Task | Implementer | Worktree | Branch | Base | Candidate | Status | Migration range | Review |
+|---|---|---|---|---|---|---|---|---|
+| TASK-001 | impl-001 | `../wyrd-ui-refresh-TASK-001` | `task/wyrd-ui-refresh/TASK-001` | `e262ec5d7` | — | in_progress | `20261125001000`–`20261125001999` | — |
+| TASK-002 | impl-002 | `../wyrd-ui-refresh-TASK-002` | `task/wyrd-ui-refresh/TASK-002` | `e262ec5d7` | — | in_progress | `20261125002000`–`20261125002999` | — |
+| TASK-003 | impl-003 | `../wyrd-ui-refresh-TASK-003` | `task/wyrd-ui-refresh/TASK-003` | `e262ec5d7` | — | in_progress | `20261125003000`–`20261125003999` | — |
+| TASK-004 | impl-004 | `../wyrd-ui-refresh-TASK-004` | `task/wyrd-ui-refresh/TASK-004` | `e262ec5d7` | — | in_progress | `20261125004000`–`20261125004999` | — |
+| TASK-005 | impl-005 | `../wyrd-ui-refresh-TASK-005` | `task/wyrd-ui-refresh/TASK-005` | `e262ec5d7` | — | in_progress | `20261125005000`–`20261125005999` | — |
+| TASK-006 | impl-006 | `../wyrd-ui-refresh-TASK-006` | `task/wyrd-ui-refresh/TASK-006` | `e262ec5d7` | — | in_progress | `20261125006000`–`20261125006999` | — |
+| TASK-007 | impl-007 | `../wyrd-ui-refresh-TASK-007` | `task/wyrd-ui-refresh/TASK-007` | `e262ec5d7` | — | in_progress | `20261125007000`–`20261125007999` | — |
+| TASK-008 | impl-008 | `../wyrd-ui-refresh-TASK-008` | `task/wyrd-ui-refresh/TASK-008` | `e262ec5d7` | — | in_progress | `20261125008000`–`20261125008999` | — |
+
+### Orchestrator decisions
+
+- 2026-11-25, TASK-008 S05a: no Bifrost row/partition expiry owner exists; Forge
+  expires only snapshots and orphans. Per REQ-028 ("existing policies… do not invent
+  a hidden RUM default") and bifrost-design ("without an established retention
+  horizon, retain"), `bifrost.rum.events` follows the existing Bifrost retention.
+  Artifact expiry uses object storage/inventory. No new expiry owner is in scope;
+  the limit is recorded in evidence. TASK-004/006/007 were told to raise any
+  physical-expiry mechanism with the orchestrator before building one.
+- 2026-11-25, TASK-004→TASK-008 seam: `usage_source` matches BifrostNamespace
+  exhaustively. Whichever of 004/008 integrates second adds
+  `BifrostNamespace::Rum => UsageSource::OtherManaged`.

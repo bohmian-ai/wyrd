@@ -1155,6 +1155,11 @@ pub(crate) struct ServerSpanSink {
     outbox: Arc<ScribeOutbox>,
     /// Permits for copies staged and not yet written, consumed, or abandoned.
     permits: Arc<Semaphore>,
+    /// This server's platform diagnostic writer, attached once boot has
+    /// composed the outbox when self-collection is enabled. Diagnostics that
+    /// end before it is attached, or on a server that does not self-collect,
+    /// are dropped.
+    diagnostics: std::sync::OnceLock<crate::components::platform::telemetry::DiagnosticWriter>,
 }
 
 impl ServerSpanSink {
@@ -1163,7 +1168,23 @@ impl ServerSpanSink {
         Self {
             outbox,
             permits: Arc::new(Semaphore::new(TENANT_SPAN_PERMITS)),
+            diagnostics: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Start self-collecting through `writer`; a second attach is ignored.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        let _ = self.diagnostics.set(writer);
+    }
+
+    /// This server's diagnostic writer, once attached.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.diagnostics.get()
     }
 }
 
@@ -1183,6 +1204,14 @@ impl wyrd_telemetry::TenantSpanSink for ServerSpanSink {
                 permit,
             },
         );
+    }
+
+    /// Stages one safe diagnostic through the attached writer, or drops it
+    /// when this server does not self-collect or has not attached it yet.
+    fn stage_diagnostic(&self, span: ResourceSpans) {
+        if let Some(writer) = self.diagnostics.get() {
+            writer.stage(&self.outbox, span);
+        }
     }
 }
 

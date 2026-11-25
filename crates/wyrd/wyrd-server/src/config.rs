@@ -1785,6 +1785,35 @@ impl ScribeRuntimeConfig {
     }
 }
 
+/// The Prometheus-compatible backend platform Performance reads fleet history
+/// from (`[platform_metrics]`).
+///
+/// The URL comes from TOML or `WYRD_PLATFORM_METRICS_URL`; the bearer token
+/// only from `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` or
+/// `WYRD_PLATFORM_METRICS_BEARER_TOKEN`, never TOML. Neither is accepted
+/// from a request or returned to a browser. Unset leaves the metric panels
+/// reporting an unconfigured source.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformMetricsConfig {
+    /// Base URL of the backend's HTTP API, `http` or `https`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bearer token the backend requires; environment or file only.
+    #[serde(skip)]
+    pub bearer_token: Option<SecretString>,
+}
+
+impl Debug for PlatformMetricsConfig {
+    /// Redacting debug: prints the URL and whether a token is present.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformMetricsConfig")
+            .field("url", &self.url)
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// Prometheus metrics server configuration.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2683,6 +2712,9 @@ pub struct WyrdServerConfig {
     /// Prometheus metrics server configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// The backend platform Performance reads fleet metric history from.
+    #[serde(default)]
+    pub platform_metrics: PlatformMetricsConfig,
     /// Readiness probe configuration.
     #[serde(default)]
     pub readiness: ReadinessConfig,
@@ -3607,6 +3639,23 @@ impl WyrdServerConfig {
                     key: "WYRD_OTLP_SAMPLE_RATIO".to_string(),
                     message: e.to_string(),
                 })?);
+        }
+
+        // telemetry.self_collect_server_traces
+        if let Some(val) = env_opt("WYRD_SELF_COLLECT_SERVER_TRACES")? {
+            self.telemetry.self_collect_server_traces =
+                parse_flag(&val, "WYRD_SELF_COLLECT_SERVER_TRACES")?;
+        }
+
+        // platform_metrics.url and its bearer token
+        if let Some(val) = env_opt("WYRD_PLATFORM_METRICS_URL")? {
+            self.platform_metrics.url = Some(val);
+        }
+        if let Some(token) = load_env_secret(
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE",
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN",
+        )? {
+            self.platform_metrics.bearer_token = Some(token);
         }
 
         // telemetry.export_timeout_ms

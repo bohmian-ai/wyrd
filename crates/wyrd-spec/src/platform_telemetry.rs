@@ -213,7 +213,14 @@ impl SpanOutcome {
 pub const HTTP_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// The closed server roles a replica may record.
-pub const SERVER_ROLES: [&str; 4] = ["server", "scribe", "oracle", "forge"];
+pub const SERVER_ROLES: [&str; 6] = [
+    "combined",
+    "direct",
+    "worker",
+    "bifrost-ingest",
+    "bifrost-query",
+    "bifrost-maintenance",
+];
 
 /// The one owner of what a self-collected server span may contain.
 ///

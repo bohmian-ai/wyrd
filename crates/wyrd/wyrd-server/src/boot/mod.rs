@@ -1347,6 +1347,13 @@ impl AppState {
             test_controls: bifrost_test_controls,
         })
         .await?;
+        if config.telemetry.self_collect_server_traces
+            && let Some(replica) = bifrost.node_id()
+        {
+            bifrost.attach_diagnostics(
+                crate::components::platform::telemetry::DiagnosticWriter::new(replica, config.role),
+            );
+        }
         attach_human_logins(
             &mut auth,
             &dependencies.postgres,

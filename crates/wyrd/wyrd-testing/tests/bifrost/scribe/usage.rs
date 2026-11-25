@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use chrono::Utc;
+use chrono::{DurationRound as _, Utc};
 use uuid::Uuid;
 use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
@@ -391,6 +391,68 @@ async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
         "restored and reconciled rows count once each"
     );
     assert_eq!(published_rows(&server, tenant, &name).await, 6);
+
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// A summary recorded late updates the hour its rows were accepted in.
+///
+/// Two publications of rows accepted five hours ago arrive one after the
+/// other, as after a stalled projector or a recovered pod. Each adds to that
+/// original hour's bucket; neither lands in the hour it was recorded.
+///
+/// # Panics
+/// Panics when a contribution cannot be recorded or a total lands in another
+/// hour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn a_late_summary_updates_its_original_hour() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let usage = Usage::connect_with(&endpoint_client(
+        &server,
+        &tenant_key(&server, tenant).await,
+    ))
+    .await
+    .expect("usage connects");
+    let hour = (Utc::now() - chrono::TimeDelta::hours(5))
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .expect("the hour truncates");
+    let operator = server
+        .state()
+        .postgres
+        .operator_pool()
+        .expect("the pod owns an operator pool");
+    for (lsn, bytes) in [(1_i64, 40_u64), (2, 2)] {
+        sqlx::query(
+            "INSERT INTO vala.usage_contributions \
+               (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
+             VALUES ($1, $2, 1, $3, $3, 1, $4)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(Uuid::now_v7())
+        .bind(lsn)
+        .bind(serde_json::json!([{
+            "hour_start_micros": hour.timestamp_micros(), "source": "custom_data",
+            "bytes": bytes, "rows": 1, "objects": 0
+        }]))
+        .execute(operator.pool())
+        .await
+        .expect("the late publication's contribution records");
+        project_until(&server, &usage, if lsn == 1 { 40 } else { 42 }).await;
+    }
+    let report = read(&usage).await;
+    let buckets = report
+        .buckets
+        .iter()
+        .filter(|bucket| bucket.source == UsageSource::CustomData)
+        .map(|bucket| (bucket.start, bucket.bytes, bucket.rows))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        buckets,
+        [(hour, 42, 2)],
+        "both late summaries add to their original hour"
+    );
 
     server.shutdown().await.expect("the pod stops");
 }

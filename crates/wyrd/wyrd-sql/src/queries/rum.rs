@@ -198,23 +198,21 @@ pub async fn claim_rum_events(
 
 /// Indexes a new artifact, tombstoning any live artifact it supersedes.
 ///
-/// Returns the new row and the storage paths of superseded artifacts, whose
-/// objects the caller deletes after commit.
+/// Returns the new row and the ids of superseded artifacts, whose objects
+/// the caller deletes after commit.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
 pub async fn replace_rum_source_artifact(
     conn: &mut TenantConn<'_>,
     write: RumSourceArtifactWrite<'_>,
-) -> Result<(RumSourceArtifactRow, Vec<String>), Error> {
-    let superseded: Vec<String> = sqlx::query_scalar(
-        "UPDATE wyrd.rum_source_artifacts a
+) -> Result<(RumSourceArtifactRow, Vec<Uuid>), Error> {
+    let superseded: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE wyrd.rum_source_artifacts
             SET deleted_at = statement_timestamp(), storage_path = NULL
-           FROM wyrd.rum_source_artifacts p
-          WHERE a.application_id = $1 AND a.deleted_at IS NULL
-            AND ((a.release = $2 AND a.minified_path = $3) OR a.debug_id = $4)
-            AND p.data_tenant_id = a.data_tenant_id AND p.artifact_id = a.artifact_id
-         RETURNING p.storage_path",
+          WHERE application_id = $1 AND deleted_at IS NULL
+            AND ((release = $2 AND minified_path = $3) OR debug_id = $4)
+         RETURNING artifact_id",
     )
     .bind(write.application_id)
     .bind(write.release)
@@ -290,8 +288,8 @@ pub async fn rum_source_artifacts_matching(
         .await
 }
 
-/// Tombstones one live artifact and returns its storage path, which the
-/// caller deletes after commit; `None` when no live artifact has that id.
+/// Tombstones one live artifact, whose object the caller deletes after
+/// commit; `false` when no live artifact has that id.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
@@ -299,17 +297,15 @@ pub async fn delete_rum_source_artifact(
     conn: &mut TenantConn<'_>,
     application_id: Uuid,
     artifact_id: Uuid,
-) -> Result<Option<String>, Error> {
-    sqlx::query_scalar(
-        "UPDATE wyrd.rum_source_artifacts a
+) -> Result<bool, Error> {
+    let deleted = sqlx::query(
+        "UPDATE wyrd.rum_source_artifacts
             SET deleted_at = statement_timestamp(), storage_path = NULL
-           FROM wyrd.rum_source_artifacts p
-          WHERE a.application_id = $1 AND a.artifact_id = $2 AND a.deleted_at IS NULL
-            AND p.data_tenant_id = a.data_tenant_id AND p.artifact_id = a.artifact_id
-         RETURNING p.storage_path",
+          WHERE application_id = $1 AND artifact_id = $2 AND deleted_at IS NULL",
     )
     .bind(application_id)
     .bind(artifact_id)
-    .fetch_optional(&mut **conn.transaction())
-    .await
+    .execute(&mut **conn.transaction())
+    .await?;
+    Ok(deleted.rows_affected() == 1)
 }

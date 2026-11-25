@@ -411,6 +411,7 @@ apply them (see Implementer invocation), and each Codex task review checks them
   `QueryProfileRecorder` on `OracleBuildConfig`, at the terminal settle and on
   pre-stream failures, so timeouts before the first batch still reach history.
   Integration with TASK-003 checks the shared seams in oracle/mod.rs and query_stream.rs.
-- 2026-11-25, maintainer, TASK-002 Overview: the mock's Service description line is an
-  accepted deviation. Production shows the version only, because CardSummary has no
-  description field and this change does not add one.
+- 2026-11-25, maintainer, TASK-002 Overview: the Service description line is shown as
+  the mock does. `CardSummary` gains `description: Option<String>`, projected from
+  `ServiceSpec.description` for Service Cards only and None for every other kind. It is
+  filled in the same list read and carried through every SDK and wyrd-design.md.

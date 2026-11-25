@@ -1,7 +1,7 @@
 ---
 id: TASK-007-R1
 kind: remediation
-status: proposed
+status: complete
 spec: SPEC-verification-workflow-ui
 spec_revision: 8
 requirements: [REQ-009, AC-009]
@@ -10,6 +10,8 @@ remediates: []
 ---
 
 # Identify execution errors beside GitHub delivery
+
+Review: **PASS** at `d74c51184` on 2026-11-25. See the [accepted verdict](../TASK-007-R1-d74c51184-01/verdict.md).
 
 ## Outcome and authority
 

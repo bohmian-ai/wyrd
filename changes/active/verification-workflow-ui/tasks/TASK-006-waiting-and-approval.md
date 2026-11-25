@@ -1,7 +1,7 @@
 ---
 id: TASK-006
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-workflow-ui
 spec_revision: 8
 supporting_spec: SPEC-authorization-model
@@ -325,3 +325,18 @@ Earlier backend/architecture exclusions are superseded only for that work;
 completed approval/idempotency and Origin evidence remains intact. The explicit
 no-TDD exception applies only to TASK-006A. Prior recorded evidence and this
 task's original revision metadata remain historical, not proof of 006A delivery.
+
+## Completion — 2026-11-24
+
+Marked complete at the maintainer's explicit direction. The original review
+remains a historical verdict on its original candidate. Its recovery-ordering
+finding was closed by the recorded maintainer ruling in
+[TASK-006-R1](../review/TASK-006-bfbdf016a-01/TASK-006-R1-approval-recovery-and-boundaries.md);
+that record also contains the Origin correction and focused passing evidence.
+The remaining simultaneous-state reporting and proof shipped in TASK-006A,
+whose independent [review passed](../review/TASK-006A-e031fbd11-01/verdict.md)
+at `e031fbd110f5b5b4ae8aafcfdaa23ca040825d97`.
+
+This completion records the maintainer's acceptance and the separate TASK-006A
+PASS; it does not create a new TASK-006 remediation-review verdict or alter
+the historical reports. TASK-006A's TDD waiver does not extend to other tasks.

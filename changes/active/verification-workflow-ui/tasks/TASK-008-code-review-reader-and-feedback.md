@@ -1,0 +1,301 @@
+---
+id: TASK-008
+kind: implementation
+status: ready
+spec: SPEC-verification-workflow-ui
+spec_revision: 11
+requirements: [REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-009, REQ-012, REQ-014, REQ-017, REQ-021, REQ-023, REQ-024, REQ-025, REQ-026, REQ-027, REQ-028, REQ-029, AC-016, AC-017, AC-018, AC-019, AC-020, AC-021, AC-022, AC-002, AC-007, AC-008, AC-009, AC-011, AC-014]
+depends_on: [TASK-002, TASK-005, TASK-007]
+---
+
+# Complete the production PR and code-review UI
+
+## Outcome
+
+Complete the missing PR and code-review experience within Wyrd's verification
+UI, using the finalized design and approved Svelte mock. A user opens a PR,
+selects its current or historical review, reads findings and pinned evidence,
+understands remediation and suggested changes, inspects the authored analysis,
+records structured feedback, and returns without losing context. This must work
+in the actual production UI for retained reviews, independently of GitHub delivery.
+
+The existing PR page and generic execution inspector are groundwork, not proof
+that this experience is implemented. A delivered report must be readable in
+Wyrd even when it was returned only as ordinary step output. The task closes
+that producer-to-screen gap and the missing report/findings/feedback presentation.
+
+The canonical multi-stage example and `mise run dev:full` support implementation
+inspection and connected verification. They are not the task's primary product
+outcome, and a working demo alone does not complete the PR/code-review UI.
+
+## Contract and dependency inputs
+
+The maintainer approved [spec revision 11](../spec.md) and directed this task's
+revision. It authorizes the bounded details inspection, structured-feedback API
+and named forced-RLS feedback table/migration alongside the full production UI.
+The report-consumer and feedback authority changes are synchronized in
+`architecture/wyrd-design.md` and `architecture/wyrd-security-posture.md`.
+No spec revision, authority synchronization or product decision remains pending.
+
+Use the [finalized design](../design/notes.md),
+[reader journey](../design/task-008-code-review-proposal.md#reader-journey-and-presentation-decisions),
+[implementation owners](../design/task-008-code-review-proposal.md#connected-implementation-flow-and-owners)
+and [approved mock](../design/mock/README.md). The
+[diagnosis](../design/code-review-diagnosis.md) explains the original omission.
+Requirements are defined by the approved spec; scenarios below exercise them.
+Rejected revision 10 is historical and supplies no independent authority.
+
+TASK-002 supplies the shared execution inspector and details loader. TASK-005
+supplies accepted current/pinned PR review-set membership and member navigation.
+TASK-007 supplies retained PR context and independent delivery status after queue
+cleanup. Consume their actual integrated outputs. This task does not restart
+unrelated discovery, waiting/approval or Settings implementation, nor certify
+those tasks' unresolved acceptance gaps. Preserve the current merged shell,
+Settings routes and authorization boundaries from main.
+
+## Product implementation and ownership
+
+Implement the connected presentation first-class in the existing PR route and
+shared execution inspector. Do not build a parallel PR dashboard or another
+verification runtime. Use the approved mock for layout, wording and interactions;
+Mitari is a workflow reference, while Wyrd branding and output structures govern.
+
+| Part of the journey | Reuse, extend or build |
+|---|---|
+| PR identity, current/pinned review set, policy and independent member status/verdict | Extend existing ReviewSets/PR composition with discoverable report entry links and exact return context. No aggregate PR verdict or eager loading of every report. |
+| Exact execution, graph, requirements and retained outputs | Extend the shared inspector: display ordinary completed step values separately from publications, preserving result and producer identity. |
+| Report summary, coverage, limitations and expandable findings | Build the missing structured presentation for the existing CodeReviewReport. Include ID, title, severity/confidence, explanation, all locations/evidence, remediation, raw JSON and an unapplied replacement disclosure. |
+| Source/evidence and canonical report selection | Reuse select_report and retained-source validation. Extend existing completed-details with authoritative read-time selection/source references; do not reimplement those decisions in the browser. |
+| Sweep/critic/consensus analysis | Reuse graph and instance selection to inspect captured authored values, then return to the exact finding. Completed aggregates are never relabeled as an earlier attempt's output. |
+| Comments and delivery | Show report content used for GitHub COMMENT delivery separately from recorded execution-level delivery. Reuse delivery behavior; do not invent discussion readback or per-comment receipts. |
+| Structured feedback | Add real per-finding UI and the agreed typed backend capability. Reuse principals, trusted-parent authorization, transports and the existing verification/SQL owners. |
+| Styling and code | Extend canonical Wyrd tokens and one shared safe code renderer to match the agreed severity palette, light code surfaces and language-specific highlighting. |
+
+### Backend work serving the UI
+
+- `wyrd-spec` report/execution contracts and server `VerificationControl` own the
+  optional completed-details inspection extension. The existing captured output
+  remains the report payload. Preserve unique/no-retained-envelope/invalid/
+  ambiguous/unavailable results and references to the selected producer/item;
+  do not recursively guess from JSON or pick the last step. Reuse trusted executed
+  Verifier metadata internally without requiring definition access from the user.
+- Extract reusable source-resolution results from existing GitHub presentation
+  validation. Reference retained source with correct commit/path/side/line/context
+  offsets; never fetch live HEAD as replacement evidence. Keep provider formatting
+  and delivery/retries with the existing GitHub owner. Missing optional inspection
+  must not erase generic details or a readable report with unavailable source.
+- Implement the agreed structured-feedback contract under the verification service:
+  one current correct/incorrect/not_actionable assessment and optional note per
+  authenticated principal and exact execution/result/report-producer/item/finding.
+  Authorized review readers can read; author-only correction requires parent read
+  plus executions:write. Retain principal kind and actor/delegation attribution.
+  After authorization, identical assessment/note saves return the current receipt
+  without another write, duplicate or revision increment, even with an older
+  revision. Different values require the current revision; a stale edit conflicts
+  and preserves newer feedback. Read back current state before another save.
+  Use database timestamps; failed
+  saves preserve existing data and form input. Do not mutate the report/verdict/
+  delivery. Follow the design's note bounds, retention and failure semantics.
+- Existing outputs and delivery cannot store mutable author-owned assessments.
+  The design selects one new tenant-qualified PostgreSQL control record/table
+  owned by wyrd-sql with forced RLS, exact-target/author uniqueness and no copied
+  report/source or queue-row cascade. Approved REQ-027 names `wyrd.verification_finding_feedback` and migration
+  `20261125000000_verification_finding_feedback.sql`; add that new migration
+  without editing applied migrations. Keep feedback after queue cleanup and principal
+  deactivation; unavailable report evidence cannot become orphan finding proof.
+- Carry inspection and feedback consistently through existing HTTP, Rust/Python/
+  TypeScript SDKs, CLI and MCP contracts, with explicitly scoped MCP writes.
+  Regenerate wire projections from their owners; author Python stubs normally.
+  No UI-only durable workflow or browser credential is introduced.
+
+### UI integration and presentation
+
+Reusable loaders, actions and report/value/code/feedback components belong in
+`wyrd-ui/packages/ui`; URL selection, route composition and Back context belong
+in the SvelteKit host. Support existing portable Node/MCP App adapters and use
+the current shared host shell rather than copying the mock shell into production.
+Use existing generated types/validation and bounded on-demand reads/previews.
+
+Apply the agreed critical red / high orange / medium gold / low slate scale with
+uniform labeled badges independent of status/verdict tokens. Light mode has light
+code surfaces. Code uses path/format-specific highlighting, exact escaped text,
+line attribution and readable anchored-line colors; unknown languages stay plain.
+Update canonical brand sources/generators. Reuse a shared renderer; the prototype's
+sibling node_modules import is not a production dependency pattern. REQ-026
+authorizes the repository's Shiki 4.3.0 dependency at the UI package owner; update
+its lockfile through the package manager and share one bounded renderer. Preserve both
+themes, narrow/wide layouts, keyboard navigation, focus and safe bounded previews.
+
+Excluded: discussion threads/replies, GitHub discussion synchronization, resolve/
+apply/commit actions, automatic fixes, a new finding schema/report store/runtime,
+PR-wide combined judgments and unrelated verification UI redesign.
+
+## Ordered acceptance scenarios and evidence
+
+These entries are the implementation evidence record. Each scenario starts from
+its actual input, drives the production consumer, and records assertion locations,
+exact focused command, observed RED/GREEN and limitations in place. Existing
+uncommitted work may already implement pieces: assess it against the design and
+report its real history rather than inventing RED or treating it as accepted.
+TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
+
+1. **Captured output is discoverable.** Basis: REQ-023/AC-016 and REQ-005/006; design Existing
+   retention to existing completed read. Complete actual work whose ordinary
+   captured values include scalar/array/null/false/zero and fanout values, with
+   no report publication. Open it through the real details loader and shared
+   inspector. Values are visible separately from publications with correct result/
+   step identity; selecting another invocation does not misattribute the aggregate.
+   Tier: real-server/client plus portable loader/component proof. First failure:
+   ordinary output is omitted from completed details presentation.
+   **Evidence:** NOT RUN.
+
+2. **The PR opens its exact readable review.** Basis: REQ-025/AC-018 and REQ-002/004/005/012;
+   design Reader journey. From actual accepted multi-member/current/historical
+   PR sets, use the report entry to open the same execution page with its ordinary
+   report selected and details loaded on demand. Read summary/coverage/limitations,
+   expand findings, inspect all source/evidence/remediation and unapplied changes,
+   open raw JSON, follow authored stages and return to the finding and pinned PR.
+   Copy/reload links and test an unknown finding without silently substituting
+   another. Preserve independent member verdicts and exact source/result identity.
+   Tier: production BFF/browser over real records and portable-host integration.
+   First failure: the connected report/findings experience is missing.
+   **Evidence:** NOT RUN.
+
+3. **Selection, evidence and unavailable states are authoritative.** Basis:
+   REQ-024/AC-017 and REQ-005/006/009/014/021; design Authoritative review inspection. Drive the
+   actual completed-details reader with accepted unique/no/invalid/ambiguous
+   reports, consumed envelopes, declared fanout, final repeats and excluded failed/
+   discarded/earlier attempts. Verify shared source placement for commits/sides/
+   renames/context offsets and unavailable/invalid anchors. Include clean versus
+   incomplete zero-findings reviews, missing captured values and unreadable internal
+   definition metadata. Capture-specific wording needs a retained reason; otherwise
+   report unavailable captured content without inferring authorship. Generic facts
+   remain readable; no provider IO, rerun or changed verdict occurs. Tier: existing
+   pure selector/source tests plus real-server details and connected UI journeys
+   across shipped consumers. First failure: no authoritative UI inspection projection.
+   **Evidence:** NOT RUN.
+
+4. **Review content and delivery remain distinct.** Basis: REQ-025/AC-018 and REQ-009/021; design
+   Comments and delivery. Open retained reviews with delivery pending/delivered/
+   failed/skipped, including historical work after scheduling cleanup. Report
+   content remains available. Inline/suggestion eligibility and summary-only/
+   rejected anchors reflect server facts, not claimed GitHub receipts. Inspection
+   neither posts a comment nor changes delivery or verdict. Tier: existing delivery/
+   retention server journeys plus actual browser presentation. Existing delivery
+   behavior requires regression proof, not duplicate delivery implementation.
+   **Evidence:** NOT RUN.
+
+5. **Feedback works on the real finding.** Basis: REQ-027/AC-020 and REQ-014; agreed structured-feedback contract. User and Service principals save,
+   reload and revise their own assessment through real server/storage; authorized
+   readers see attributed feedback for that exact finding. Exercise required choice,
+   optional note/bounds and failed-save recovery. An identical saved value,
+   including a stale-identical retry, returns the current receipt with no write
+   or revision increment. A stale differing value conflicts without overwriting
+   newer feedback; readback allows the UI to offer an informed correction.
+   Read-only users read but cannot write; parent-read plus executions:write permits
+   only one's own assessment. Another author/admin cannot overwrite it. Repeat
+   matching HTTP/SDK/CLI/MCP operations and the portable/host UI flow. No report,
+   verdict or delivery mutation occurs. Tier: real Postgres/server/client journeys
+   plus production browser. First failure: durable feedback and controls are absent.
+   **Evidence:** NOT RUN.
+
+6. **Retained reads and feedback preserve access boundaries.** Basis: REQ-024/027, AC-017/020 and REQ-003/005/014/021. Reopen actual review/report/
+   feedback after queue cleanup and author deactivation. A Repository-authorized
+   reader without definition/configuration grants can inspect it. Compare another
+   Repository sharing the Verifier, foreign tenant, missing parent access, invalid
+   target and same finding ID in another execution. Exercise forced RLS and current
+   permissions through real reads/writes; metadata/counts/source/feedback do not
+   leak. Unavailable evidence is not an empty success or authority to create new
+   feedback. Tier: managed-Postgres server/SDK/MCP and connected browser journeys.
+   **Evidence:** NOT RUN.
+
+7. **Production UI matches the agreed design.** Basis: REQ-026/AC-019 and REQ-004/006/014, AC-009;
+   design/mock and agreed severity/highlighting decisions. Capture actual PR and
+   report/finding/evidence/suggestion/feedback screens beside the mock at matching
+   narrow/wide widths in light and dark. Inspect four distinct uniform severity
+   badges, actual contrast, light code fields, language-specific escaped tokens,
+   faithful text/lines, plaintext fallback, keyboard/focus and bounded scrolling.
+   List any remaining mock differences for maintainer disposition. Tier: brand/
+   component checks plus real browser screenshots and visual inspection. A screenshot
+   of a mock, gallery or inert fixture does not establish production completion.
+   **Evidence:** NOT RUN.
+
+8. **Canonical stages demonstrate the delivered UI.** Basis: REQ-028/AC-021 and REQ-017/AC-011;
+   design Canonical authored example. Extend the shipped and canonical review with
+   one extraction/context, eight find-only sweeps, independent critic, distinct-
+   support consensus and one final ordinary report. Execute through real engine/
+   extraction with controlled providers, retaining accepted/rejected reasoning.
+   Observe actual stage outputs and invocations; cover fewer/exactly three distinct
+   supporters, duplicate/invalid references, complete candidate accounting,
+   clean/high findings and incomplete coverage under authored policy. Keep the
+   canonical delivered revision and actual dev pin consistent. Tier: existing
+   server/extraction/delivery and canonical app journeys. YAML formatting is not
+   proof of execution. This supplies representative records, not a new engine.
+   **Evidence:** NOT RUN.
+
+9. **Maintainer can inspect implementation through dev:full.** Basis: REQ-029/AC-022 and AC-009. Start normal mise run dev:full
+   without external GitHub/model credentials. It automatically executes the local
+   canonical PR review and prints exact PR/report links; Repositories and Verify
+   reach the same records. Using the existing development login, inspect the
+   implemented journey and save/reload feedback through the actual backend.
+   Only GitHub integration and the LLM provider are mocked; Wyrd server/UI/SDK,
+   execution, authentication, Postgres/Bifrost and feedback are real, on the same
+   stack as the other workload. No separate test server, fixture executor, fake
+   inserted result or new signup substitutes. Failures stay visible. Tier:
+   development startup and actual production browser/backend walkthrough. This is
+   one inspection/verification scenario, not TASK-008's primary outcome.
+   **Evidence:** NOT RUN.
+
+10. **Preserve live acceptance and honest closeout.** Basis: existing AC-009/011
+    and TASK-004A's live developer scenario. Record actual GitHub App/installation/
+    relay and production-browser passing/failing PR/delivery proof separately from
+    scenario 9, including the new report reader. Missing prerequisites remain
+    NOT RUN. Completion claims must identify remaining live/integrated obligations;
+    passing local examples, narrow tests or earlier task reviews do not certify
+    the whole verification UI. Tier: carried-over live user journey.
+    **Evidence:** NOT RUN; existing live requirement remains open.
+
+## Test owners, verification and handoff
+
+Use existing owners before adding fixtures or runners: wyrd-spec report selector
+unit tests; server `tests/integration/pg_github_delivery.rs` and verification
+inspection tests; production UI `ui-library.test.ts`, `ui-pages.test.ts`,
+`ui-library.integration.test.ts` and `ui-pages.integration.test.ts`; verification
+SDK/HTTP/CLI/MCP journeys. The uncommitted code-review browser scaffold is candidate
+work to assess, not accepted proof. Do not restore main's removed dev-harness
+integration suite or adopt the standalone dev:review test server as dev:full.
+
+Existing exact regressions referenced for reuse (not execution claims):
+
+```sh
+mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(=verification::report::tests::selection_counts_each_retained_final_output)'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_github_delivery::the_review_example_cites_the_pinned_pull_request_it_passes) | test(=pg_github_delivery::the_review_example_fails_on_a_high_finding_and_comments_its_fix) | test(=pg_github_delivery::the_review_example_requires_three_sweeps_to_publish_a_finding)"'
+```
+
+Read TESTING.md and owning mise task bodies before execution. Register actual new
+selectors before their RED runs; use managed Postgres and required client/UI setup
+rather than ad hoc credentials. Run focused tests for changed behavior, relevant
+format/lint/type lanes, `mise run ui:check`, production UI build and generator/
+catalog checks, `mise run codegen:check`, applicable SQL migration/RLS/schema proof,
+`mise run check:deps`, `mise run check:tenant-isolation` and example checks.
+Full shipped-surface aggregates belong to integrated change review; add no benchmark
+or broad gate merely for planning. Use the existing scenario entries for evidence.
+
+Preserve all unrelated working changes. Adopt useful uncommitted report rendering,
+example/provider work only after checking its behavior against this task/design.
+Private component/field names, validator factoring and test layout remain owned by
+implementation. A required public/persisted or authority change beyond the agreed
+inspection/feedback scope returns to specification rather than expanding this task.
+External canonical example publishing/pin delivery requires a concrete available
+revision; this planning request authorizes no commit/push. No implementation or
+whole-UI acceptance is claimed by task authoring or comprehension review.
+
+Contract status: approved spec revision 11 and synchronized authorities govern
+this task. All product decisions, including idempotent feedback saves and stale
+edit handling, are settled. Status ready means implementation can proceed under
+this contract; it does not claim implementation or acceptance evidence.
+
+Authoring verification: independent comprehension found no remaining explanation
+gap or contradictory gate in the revised spec, task and owning architecture.
+Document links, obligation mappings and git diff --check pass. Runtime evidence
+remains NOT RUN in the scenario entries; approval is not implementation acceptance.

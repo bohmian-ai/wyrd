@@ -1,7 +1,153 @@
 # Verification workflows and repository UI
 
-Status: finalized — task-local input-wait reporting agreed on 2026-11-24.
-The prior visual design and approved revision-8 decisions remain settled.
+Status: finalized — maintainer finalized the PR/code-review reader follow-up on 2026-11-25.
+The prior visual design, revision-8 decisions and revision-9 task-local input-wait
+agreement remain settled outside this bounded follow-up.
+
+## Code-review reader — 2026-11-25
+
+### Current baseline and agreed feedback contract
+
+Main is merged as `70627eb41` (origin/main `57665045e`), with local work restored.
+The proposal now uses the current shared host shell, Settings routes and session
+boundaries, preserves portable report components and does not restore the deleted
+dev-harness integration suite. Post-merge UI 124 tests and codegen passed; new
+behavior and live acceptance remain unproved.
+
+The maintainer agreed to continue palette application and proposal reconciliation.
+Claude Code Opus 5.5 owns the bounded prototype palette update; production remains
+outside this design turn.
+
+The [feedback recommendation](task-008-code-review-proposal.md#structured-feedback-recommended-durable-contract)
+was accepted by the maintainer on 2026-11-25: one current assessment per
+principal per exact finding, shared with authorized readers, author-only correction,
+parent read plus `executions:write`, conditional revision and a new RLS-protected
+PostgreSQL control record retained until tenant deletion. It exposes matching
+client operations and never changes report/verdict/delivery. Discussion, vote
+scores and edit history are excluded. This persisted/public contract is now authorized by approved spec revision 11,
+including the named migration. No feedback decision remains open. The maintainer
+finalized the recommendation and explicitly directed spec approval and TASK-008
+revision on 2026-11-25. Owning architecture is synchronized and TASK-008 is ready
+for implementation under that contract.
+
+### Agreed severity scale
+
+The maintainer selected Option A after reviewing the two palette designs:
+critical red, high orange, medium gold, low slate. Use dedicated severity tokens
+and the same badge treatment for all four levels, with visible severity labels.
+Severity describes finding impact and does not imply a verification verdict;
+status/verdict colors remain independent.
+
+| Severity | Light ink / border | Dark ink / border |
+|---|---|---|
+| Critical | `#B91C1C` | `#F87171` |
+| High | `#C2410C` | `#FB923C` |
+| Medium | `#A16207` | `#FACC15` |
+| Low | `#475569` | `#94A3B8` |
+
+These values meet at least 4.5:1 label contrast against the light/dark panel
+backgrounds shown in the comparison. Check the actual final surfaces as well.
+This supersedes the shared-red/fill-versus-outline proposal. Claude has now
+applied the agreed colors with uniform outlined badges to the mock. Canonical
+production brand tokens are unchanged. Option B (purple critical/red high) was
+not selected. The overall design, color choice and structured-feedback contract are finalized.
+
+The maintainer also requested better, language-specific code highlighting.
+Claude's mock extension reuses the docs site's installed Shiki grammars through
+one shared renderer instead of the former JSON regex/plain code blocks. Source
+and suggestions use the source path's language; structured values and authored
+declarations use explicit JSON/YAML/TOML metadata. Unknown languages remain plain
+text. Wyrd theme tokens style the syntax roles, with light surfaces in light mode;
+source bytes, indentation, line numbers and anchors remain unchanged. Production
+implementation must use the UI package's dependency owner, not borrow a sibling
+node_modules path as the prototype does. No production dependency was added.
+The subsequent Option A update also builds and passes all 44 browser checks;
+screenshot-only verification has no page errors or escaped requests. Badge label
+contrast on actual surface fill is at least 4.92:1 light / 6.64:1 dark. Uniform
+surface fill protects the gold/orange labels over hover/open-finding fields.
+Latest severity captures are in `/tmp/wyrd-verification-mock-k9kdcg`; wide
+summaries and narrow expanded findings were inspected in both themes.
+The language-highlighting build and 44 browser checks also pass. Wide/narrow light/dark source,
+suggestion, Markdown-fence and TOML captures in
+`/tmp/wyrd-verification-mock-1DUaaS` were inspected. Token contrast is checked
+against both normal and anchored-line backgrounds; code ligatures are disabled
+so operators such as `<=` stay visually faithful. The prototype tokenizes an
+excerpt from its first shown line; surrounding grammar context is a documented
+limitation to address in the production renderer where retained source permits.
+
+Maintainer UI feedback: light mode must use a light code surface. The mock now
+aliases light code tokens to the existing light surface/ink tokens; dark code
+surfaces remain appropriate in dark mode. This explicitly revises the brand's
+current dark-code-in-both-modes choice for the proposed design. Production work
+must change the canonical palette/generator, not copy the prototype override.
+Critical/high originally shared the danger text class. The earlier
+solid-red/outlined-red distinction is superseded by the agreed scale above;
+changing badge treatment did not address the maintainer's color concern. The
+primary report includes a critical finding for direct comparison.
+
+Existing delivery creates GitHub COMMENT reviews and eligible inline findings;
+Wyrd has no finding discussion or structured-feedback contract. The maintainer
+selected structured feedback only for TASK-008: correct / incorrect / not
+actionable plus an optional note,
+linked to exact execution/report/finding, stored separately from original report
+and verdict. Discussion threads, replies and GitHub discussion synchronization
+are excluded. The subsequent agreed contract above settles attribution, reads/writes,
+author-only correction and persistence through the shared server/client
+surfaces. Approved revision 11 names the new storage and migration. Existing
+report delivery and verdicts remain independent of feedback. No production
+feedback behavior has been implemented.
+The light-code/severity update builds and passes the same 37 browser checks;
+light/dark report captures in `/tmp/wyrd-verification-mock-jFv8aw` were inspected.
+
+The maintainer then explicitly requested Claude make the UI changes. Opus 5.5
+added working simulated feedback forms (required assessment, optional note,
+validation, saved/change state, read-only preview), isolated by execution/report
+producer/item/finding. Saved feedback survives navigation and resets on reload;
+it never mutates the report, verdict or delivery. Per-finding GitHub placement
+wording now explains inline comments/suggestions versus Check-summary content
+without claiming per-comment delivery receipts. No discussion UI is introduced.
+The mock build and 42 browser checks pass. Wide/narrow light/dark feedback and
+severity captures in `/tmp/wyrd-verification-mock-u4q6uV` were inspected. These
+are prototype interactions only; durable feedback and authorization use the subsequently agreed contract;
+production implementation now follows approved revision 11.
+
+The maintainer requested review of the [diagnosis](code-review-diagnosis.md),
+source-backed verification research, a decision-complete TASK-008 recommendation,
+and an Opus 5.5 extension of the existing Svelte mock. The
+[implementation proposal](task-008-code-review-proposal.md) records the connected
+PR -> exact execution -> report/findings/evidence/remediation -> authored analysis
+-> return journey, source evidence, bounded server read projection, canonical
+eight-sweep/critic/consensus example and required proof.
+
+Recommend keeping the shared inspector, making ordinary completed values visible,
+and adding a structured reader for the existing report contract. Reuse server
+selection/source validation through the existing completed-details operation;
+do not duplicate it in the browser. Review content used for GitHub COMMENT
+delivery stays distinct from delivery status and is not a discussion-thread UI.
+No new engine, finding schema, report store or separate PR dashboard is proposed.
+
+This recommendation and mock extension are now maintainer-approved under
+revision 11. Prior approved mock surfaces remain settled outside this extension.
+TASK-008 owns the agreed missing product experience and bounded backend work. Preserve and assess
+the existing uncommitted work separately. No fresh production acceptance is
+claimed; the actual developer App/relay/browser requirement remains open.
+
+The maintainer then directed conventional code-review UI using local
+`mitari-platform` as reference. Its actual `templates/app_run_detail.html`
+report workbench and `render_finding_card` provide the presentation pattern:
+compact context/summary, expandable findings, rationale, locations and proposed
+fix. Adopt that convention inside Wyrd's existing shell and inspector, preserving
+Wyrd's schema/severities and separating unapplied suggestions from delivery.
+The maintainer clarified that Mitari is reference material, not visual authority:
+Claude must follow and improve within Wyrd's established brand/styling conventions
+and defined internal output structures, using conventional code-review patterns.
+
+The proposed [Svelte extension](mock/README.md) is now built and browser-checked:
+37 checks pass, including the connected review journey and ordinary values listed
+separately from publications. Wide light/dark and narrow screens were inspected.
+The [proposal's prototype evidence](task-008-code-review-proposal.md#delivered-prototype-and-verification)
+records commands, captures and simulation limits. This is design evidence only;
+it does not approve the recommendation or close production/live acceptance.
 
 ## Task-local waits — 2026-11-24
 
@@ -102,17 +248,17 @@ product decisions below remain unchanged. No fresh runtime verification ran.
   delivered the request and membership retention, but table-level Bifrost
   permission could expose another Repository's members and counts. The local
   [authorization exploration](authorization-model.md) led to the separate
-  [authorization-model packet](../../authorization-model/spec.md).
+  [authorization-model completion record](../../../completed/2026/authorization-model.md).
 - Current security authority now makes the Repository the trusted read parent
   for PR sets, executions and evidence, with visibility applied before counts
   and pagination. A separate referenced Verifier read is unnecessary for these
   reads; opening its definition remains independently authorized. This
   supersedes the earlier proposed per-member Verifier read prerequisite.
-- Authorization TASK-001 has a [passing backend review](../../authorization-model/review/task-001-r2-300542877-20261120/verdict.md).
-  TASK-002's [latest recorded review](../../authorization-model/review/task-002-r2-3cc2052d9-20261120/verdict.md)
-  closes its behavioral findings, including actual scoped review-output reads,
-  but leaves mandatory dependency lint qualification open. The later onboarding
-  carryover is unfinished; its bounded R2 PASS is not whole-change acceptance.
+- The earlier authorization TASK-001/002 reviews were carried into the
+  [completed record](../../../completed/2026/authorization-model.md). The merged
+  baseline retired the active packet on 2026-11-24 by maintainer direction;
+  administrative closeout does not establish final integrated verification or
+  deployment readiness. Preserve that record's qualification limits.
 - Stored-secret encryption is a separate packet, integrated into authorization
   history. Its active packet and remaining review/lifecycle work must not be
   mistaken for completed change acceptance or for new verification UI scope.
@@ -559,3 +705,68 @@ support zoom/pan. Production viewport/keyboard behavior needs real-host validati
 The original canvases remain unchanged. The three superseded mock folders were
 removed with user authorization; `mock/` is the sole mock. No production code,
 commits, staging or pushes are part of this cleanup.
+
+
+## Finalized code-review handoff — 2026-11-25
+
+The maintainer explicitly finalized this follow-up. The
+[TASK-008 proposal](task-008-code-review-proposal.md) records the connected flow:
+PR member -> exact execution -> retained ordinary report -> findings/source/
+remediation -> authored analysis, with separate delivery status and durable
+structured feedback. Reuse existing runtime, retention, report schema, selector
+and source validation; add the authoritative inspection projection, report reader
+and agreed feedback capability. The canonical example exercises eight sweeps,
+critic, consensus and one report. Approval of this design does not assert live
+acceptance or authorize production implementation ahead of the revised spec.
+Private component/field names, source-validator factoring and test names remain
+implementation-owned. No material design question remains open.
+
+The maintainer rejected `/_gallery` and requires a real runnable review example
+in the normal `mise run dev:full` environment. The review must use the same
+production server, Postgres/Bifrost, SDK, authenticated tenant and production UI
+as the canonical example workload. No separate test server, fixture executor,
+synthetic result insertion or manual external GitHub/PR setup satisfies this.
+
+Agreed development boundary: `dev:full` runs the actual Wyrd server, UI,
+production SDK, Postgres/Bifrost and feedback persistence. The only mocked
+integrations for this review example are GitHub and the LLM provider. No real
+model credential is required and no new missing-model fallback policy is added.
+The maintainer clarified this after an incorrect interpretation that proposed
+a real model provider; that interpretation is rejected.
+
+Extend the canonical example setup with a deterministic local PR served through
+the existing development MockServer/provider boundary. Configure
+local GitHub protocol endpoints through supported development configuration,
+establish its local App connection through ordinary authorization flows, declare
+the Repository and execute the canonical extraction/eight-sweep/critic/consensus
+review through normal APIs. Provider inputs/responses are scripted; execution,
+retention, report inspection and feedback are real. Print direct PR/report URLs
+in `dev:full` startup output and retain normal navigation through Repositories
+and Verify. Feedback survives reload through the real backend. Use the current
+development User login rather than adding another signup path. Keep external
+GitHub acceptance separate and clearly identify the local provider example.
+
+The maintainer agreed to this integration for TASK-008. This records the required
+outcome and agreed mechanism, without implementing it or claiming it works.
+The existing `dev:review` scaffold may supply provider examples, but must not boot
+a second `WyrdTestServer` or replace the normal `dev:full` stack. Update the
+canonical example revision/pin as part of the authorized delivery. Connected proof
+must start `dev:full` without external GitHub credentials, follow its printed PR
+link in the production browser, inspect actual retained stages/report/source,
+save feedback and verify it after reload. Existing workflow/identity owners apply.
+
+
+Specification/planning handoff: [revision 11](../spec.md) is approved by the
+maintainer's explicit instruction; [TASK-008](../tasks/TASK-008-code-review-reader-and-feedback.md)
+is ready and bound to revision 11. Rejected draft 10 and approved revision 9 are
+archived. Architecture and branding guidance are synchronized before code work.
+The goal is the full production PR/code-review UI; canonical/dev:full examples
+are supporting inspection and verification, not the primary outcome.
+
+Feedback saves are idempotent: after current authorization/target checks, identical
+assessment/note returns current saved state without a write, duplicate or revision
+increment, even with an old expected revision. Different feedback requires the
+current revision; stale changing edits refuse without overwriting. Readback lets
+the user see current feedback before another save. No decision remains open and
+no new idempotency ledger or retry service is proposed. These agreements supersede
+earlier draft/pending-authority language in the historical design record.

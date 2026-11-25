@@ -1,7 +1,7 @@
 ---
 id: TASK-007
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-workflow-ui
 spec_revision: 8
 supporting_spec: SPEC-authorization-model
@@ -11,6 +11,8 @@ depends_on: [TASK-002, TASK-005]
 ---
 
 # Retained PR context and independent GitHub delivery status
+
+Review: **PASS** at `d74c51184` on 2026-11-25, including the R1 correction. See the [accepted verdict](../review/TASK-007-R1-d74c51184-01/verdict.md).
 
 ## Outcome and activation
 

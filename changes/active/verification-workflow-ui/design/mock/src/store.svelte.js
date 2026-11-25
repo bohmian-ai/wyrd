@@ -1,6 +1,7 @@
 import { tick } from 'svelte';
 import { DEFS, EVENTS, REPOS, REVIEW_SETS, buildExecutions, finishRunning } from './catalog.js';
 import { NOW, instKey, O, clock } from './data.js';
+import { selectReport } from './codereview.js';
 
 /** Sample executions keyed by exact id: the mock's stand-in for server state. Graph nodes read state from here. */
 export const execs = $state(buildExecutions());
@@ -11,7 +12,8 @@ export const sets = $state(REVIEW_SETS.map((s) => ({ ...s })));
 export const ui = $state({
   route: 'verify', // verify | exec | repos | verifiers | repo | undeclared | pull | verifier | settings | missing
   f: [], range: '24h', brush: null, drag: null, group: 'none', live: true, held: [], shown: 50, scroll: 0, last: '',
-  x: '', sel: '', inst: '', tab: '', out: '', trace: '', cite: '', back: '',
+  x: '', sel: '', inst: '', tab: '', out: '', trace: '', cite: '', back: '', finding: '', ret: '',
+  details: 'allowed', // preview: how the completed-details read answers for code-review samples
   vdef: '', vtab: 'graph',
   card: '', v: '', dtab: 'yaml', reviews: 'latest', q: '', show: 'all', ghid: '', pr: 0, set: '', missing: '',
   fallback: '', // text to copy by hand when the clipboard is unavailable
@@ -59,6 +61,12 @@ export const selection = () => {
 };
 export const reqState = (id) => current().exec?.reqs[id] ?? { outcome: 'none' };
 
+/** The server's review inspection of an execution (simulated). Samples that record no step values hold no report. */
+export const reportOf = (x) => (x ? selectReport(x, DEFS[x.def]) ?? { kind: 'none' } : null);
+const recordsValues = (x) => !!x && Object.values(x.steps).some((s) => s.value);
+/** How the completed-details read answered: allowed | loading | refused | unavailable. Status, graph and verdict never depend on it. */
+export const detailsOf = (x) => (recordsValues(x) ? ui.details : 'allowed');
+
 /** The current invocation of a step: the chosen one if it still exists, else the latest. */
 export function currentInst(stepId) {
   const inst = current().exec.steps[stepId].inst;
@@ -69,7 +77,7 @@ function valid(sel, def, exec) {
   if (sel === '' || (sel === 'execution:' && exec)) return true;
   const [type, id] = [sel.slice(0, sel.indexOf(':')), sel.slice(sel.indexOf(':') + 1)];
   return (type === 'step' && id in def.steps) || (type === 'req' && id in def.reqs) || (type === 'input' && id in def.inputs)
-    || (type === 'member' && !!exec?.members?.includes(id));
+    || (type === 'member' && !!exec?.members?.includes(id)) || (sel === 'report:' && !!exec?.repo);
 }
 
 /** Where an execution opens: its first failed requirement, else a decision it waits for, else running work, else its outputs. */
@@ -82,10 +90,12 @@ function focusOf(x) {
   return Object.keys(d.steps).length ? 'execution:' : `req:${d.after[0]}`;
 }
 
-export function select(sel, { inst, tab, out } = {}) {
+export function select(sel, { inst, tab, out, finding, ret } = {}) {
   const { exec } = current();
   ui.sel = sel;
   ui.trace = '';
+  ui.finding = sel === 'report:' ? finding ?? '' : '';
+  ui.ret = ret ?? '';
   const { type, id } = selection();
   if (type === 'step' && exec) {
     const list = exec.steps[id].inst;
@@ -104,6 +114,8 @@ export function select(sel, { inst, tab, out } = {}) {
 /** Selects the exact producer of a publication: step, invocation, and output name. */
 export function openOutput(step, inst, out) { select(`step:${step}`, { inst, tab: 'outputs', out }); }
 export function openTrace(span) { ui.trace = span; sync(); }
+/** Like select, but as a new history entry, so browser Back returns to the selection you left (a report finding). */
+export function jump(sel, opts) { history.pushState(null, '', location.hash); select(sel, opts); }
 
 /* ---------- Links ---------- */
 
@@ -113,6 +125,8 @@ function selParams(p) {
   if (ui.inst) p.set('inst', ui.inst);
   if (ui.out) p.set('out', ui.out);
   if (ui.trace) p.set('trace', ui.trace);
+  if (ui.finding) p.set('finding', ui.finding);
+  if (ui.ret) p.set('ret', ui.ret);
   return p;
 }
 const q = (p) => (p.size ? `?${p}` : '');
@@ -266,6 +280,27 @@ export function decide(id, step, decision, reason) {
   });
 }
 
+/* ---------- Finding feedback (simulated; held in this page only) ---------- */
+
+/**
+ * Structured feedback on report findings given in this preview session, keyed by `feedbackKey`. Nothing is sent to a
+ * server or to GitHub, and it is gone when the page reloads. It never touches the report, verdict or delivery.
+ */
+export const feedback = $state({});
+/** One exact finding: the execution, the report producer (step and item) and the finding id. */
+export const feedbackKey = (x, source, finding) => `${x.id} · steps.${source.step}.output${source.item == null ? '' : `[${source.item}]`} · ${finding}`;
+export const ASSESSMENTS = { correct: 'Correct', incorrect: 'Incorrect', not_actionable: 'Not actionable' };
+/** Records one assessment and optional note after a simulated round trip; resolves once it is saved. */
+export function giveFeedback(key, assessment, note) {
+  if (ui.busy || !(assessment in ASSESSMENTS)) return Promise.resolve(false);
+  ui.busy = `feedback:${key}`;
+  return new Promise((done) => later(() => {
+    ui.busy = '';
+    feedback[key] = { assessment, note: note.trim() || null, by: 'you (preview admin)', at: stamp() };
+    done(true);
+  }));
+}
+
 export const cancellable = (x) => ['pending', 'running'].includes(x.status);
 /** Cancels unfinished work. Published outputs and judged requirements are kept; a result that wins the race is kept. */
 export function cancel(id) {
@@ -343,7 +378,8 @@ function applySel(p) {
   const { def, exec } = current();
   const sel = p.get('sel') ?? '';
   if (!def || !valid(sel, def, exec) || (exec && !sel)) return select(exec ? focusOf(exec) : '');
-  select(sel, { inst: p.get('inst') ?? undefined, tab: p.get('tab') ?? undefined, out: p.get('out') ?? undefined });
+  select(sel, { inst: p.get('inst') ?? undefined, tab: p.get('tab') ?? undefined, out: p.get('out') ?? undefined,
+    finding: p.get('finding') ?? undefined, ret: p.get('ret') ?? undefined });
   if (p.get('trace') && exec?.spans?.some((s) => s.id === p.get('trace'))) openTrace(p.get('trace'));
 }
 function missing(what) { ui.route = 'missing'; ui.missing = what; }

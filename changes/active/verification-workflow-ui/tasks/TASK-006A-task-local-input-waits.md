@@ -1,7 +1,7 @@
 ---
 id: TASK-006A
 kind: implementation
-status: proposed
+status: complete
 spec: SPEC-verification-workflow-ui
 spec_revision: 9
 requirements: [REQ-005, REQ-008, REQ-014, REQ-022, AC-015]
@@ -222,7 +222,10 @@ workers. Stop old workers before starting format-6 workers. There is no rolling
 switch or dual writer.
 
 **Status.** Behavioral verification PASS. TDD `NOT_APPLICABLE — maintainer waiver`.
-Independent task review is still pending.
+Independent [task review passed](../review/TASK-006A-e031fbd11-01/verdict.md)
+at `e031fbd110f5b5b4ae8aafcfdaa23ca040825d97`, with no blocking findings or
+remediation task. Completion recorded on 2026-11-24 alongside the maintainer's
+TASK-006 completion instruction.
 
 ## Verification and handoff
 

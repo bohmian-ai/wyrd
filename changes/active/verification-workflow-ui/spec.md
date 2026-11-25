@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-workflow-ui
-revision: 9
+revision: 11
 status: approved
 ---
 
@@ -14,6 +14,15 @@ inspect their intermediate outputs, or follow GitHub-triggered verification.
 This change combines that foundation with the approved workflow and Repository
 design in one UI, preserving session and drift investigation.
 
+Revision 11 completes the missing production PR and code-review experience as
+part of verification UI closeout. A user opens a PR, selects an exact current or
+historical review, reads findings, pinned evidence, remediation and unapplied
+suggestions, follows the authored analysis, saves structured feedback, and returns
+without losing context. Existing runtime/report/delivery internals are reused;
+the missing UI and necessary inspection/feedback backend extensions are delivered
+together. Canonical examples and dev:full demonstrate and verify that product
+experience; a demo is not the primary outcome or proof of whole-UI completion.
+
 For example, an engineer follows a PR link while two authored Verifiers are
 running, opens either execution, inspects a retained output, and returns later
 to its recorded judgment. The same execution page serves ordinary, session,
@@ -25,7 +34,11 @@ and [centralized mock](design/mock/README.md) record the agreement. The
 [tasks 005–007 resumption design](design/resume-005-007.md) records revision 8's
 authorization alignment, presentation decisions and retained-read correction.
 The [task-local wait design](design/input-wait-reporting.md) records revision 9's
-server-owned reporting and recovery contract. The mock is
+server-owned reporting and recovery contract. The finalized
+[code-review design](design/task-008-code-review-proposal.md) records revision 11's
+production PR/code-review reader and structured feedback. The canonical example
+and real `dev:full` walkthrough support implementation review and verification.
+The mock is
 the approved visual target; its sample IDs, hash routes and simulated responses
 are illustrative, not production contracts. The preserved original
 [canvases](references/original-canvas/README.md) explain the retained foundation.
@@ -41,15 +54,21 @@ apart from REQ-015's status recording and revision 5's bounded verdict/citation
 correction under REQ-016/017, and revision 6's public EXPLAIN support under
 REQ-018, and revision 7's PR rerequest and retained-membership prerequisite under
 REQ-019/020, and revision 8's existing retained-status read correction under
-REQ-021, and revision 9's task-local input-wait reporting under REQ-022.
+REQ-021, revision 9's task-local input-wait reporting under REQ-022, and
+revision 11's authoritative review inspection and durable finding feedback
+under REQ-023–029.
 TASK-006A owns that reporting across the existing engine, state, clients and UI.
 TASK-004A owns the verdict/citation correction and its development
 journey; TASK-004B owns explanation and UI query consolidation; TASK-005A owns
 the bounded admission extension before TASK-005. TASK-007 owns REQ-021's
 backend read correction before consuming that response in the UI. All other
-server exclusions remain unchanged.
+server exclusions remain unchanged. TASK-008 completes the production PR/code-review UI: connected report/findings/
+evidence/remediation/analysis/feedback and the necessary bounded backend changes.
+Its canonical example and dev:full walkthrough are supporting verification.
 Costs are UI queries, adapters, presentation, status-event writes and real-server visual/journey proof;
-the prototype supplies none of that production evidence.
+revision 11 additionally needs a cross-client read extension, a feedback table
+and operations, shared source validation and local provider setup. The prototype
+supplies none of that production evidence.
 
 ## Required behavior
 
@@ -98,7 +117,7 @@ checks that Card independently. These are the existing authorization-model
 REQ-006/007 boundaries, not new UI permission behavior. If an existing
 surface cannot supply a required authorized projection, record that precise
 external dependency and leave the affected work proposed rather than changing
-the server beyond the explicit REQ-015–021 exceptions, relaxing access or fabricating records. Discovery must not enumerate
+the server beyond the explicit REQ-015–029 exceptions, relaxing access or fabricating records. Discovery must not enumerate
 every execution in the browser or infer review membership.
 
 ### Inspect one workflow
@@ -152,7 +171,9 @@ verification's exact span collection; late spans never revise its judgment.
 **REQ-006 — Equal retained outputs.** List all authorized retained publications
 equally by their actual names, attributed to exact execution, step, item,
 iteration and attempt. Changing instance selects only that producer's outputs.
-There is no primary-output selector, filename heuristic or final-step shortcut.
+There is no generic primary-output selector, filename heuristic or final-step
+shortcut. REQ-024/025 add an explicit standard-report entry point selected by
+the server; this does not prioritize other ordinary outputs or publications.
 Read bounded publication metadata first and bodies only when opened. Provide
 bounded JSON, safe text/Markdown and directory-manifest previews; use authorized
 domain downloads for other files. Do not execute supplied HTML or download a
@@ -476,9 +497,165 @@ compatibility, writer switch, SQL migration, endpoint, new persistence owner,
 scheduling model, extra synchronous IO or PostgreSQL operation is authorized.
 This is reporting over the existing deferred-input scheduler and Scribe path.
 
+### Readable code review and finding feedback
+
+**REQ-023 — Ordinary completed values remain visible.** An authorized execution
+reader can inspect captured ordinary completed step values separately from named
+publications in the shared inspector. Render scalar, array, JSON null, false and
+zero values without treating them as absent. A missing captured value is not proof
+that the step produced nothing. Completed aggregates retain their selected-result
+and step identity; they never become the output of an earlier selected attempt.
+Publication producer/item/iteration/attempt identity is unchanged. Use existing
+bounded preview/read behavior; no-publications wording must not hide step values.
+
+**REQ-024 — Authoritative review inspection.** Extend the existing completed-details
+response with optional server-derived review inspection for its selected result.
+Reuse `select_report` over accepted successful final outputs, including consumed
+outputs and each declared fanout item, excluding failed/discarded work and earlier
+repeat results. A unique valid report references its existing output rather than
+copying its payload. Return distinct no-retained-envelope, invalid, ambiguous and
+inspection-unavailable states, with bounded authorized candidate identities and
+safe diagnostics. No retained envelope does not prove no report was authored.
+
+Reuse the executed Verifier's trusted identity internally for fanout declarations;
+readers need no separate Verifier-definition or GitHub-configuration grant. Missing
+internal definition makes review inspection unavailable; generic details remain
+usable. Old responses without the extension remain readable as generic details;
+clients must not infer canonical selection from arbitrary arrays or JSON searches.
+Share the existing retained-source validation between inspection and GitHub delivery.
+For locations, evidence and suggested-edit anchors, expose source availability or
+rejection plus references into already-returned retained extraction content, with
+correct commit, path, side, inclusive line range and context offsets. Source may be
+unavailable while the report remains readable. Never substitute live HEAD or move
+invalid anchors. These reads neither execute verification nor access the provider,
+change a verdict, or bypass parent/sensitive-content checks. HTTP, Rust/Python/
+TypeScript SDKs, CLI and MCP convey the same details semantics.
+
+**REQ-025 — Connected PR review reader.** From each PR member, Open review report
+opens the same exact execution inspector with its report selected and details loaded
+on demand. No list-wide report fetch is required. Preserve independent member
+verdicts, pinned set/execution/result, selected finding, reload/share links and Back
+context. The report summary, coverage and limitations precede expandable findings
+with ID/title/severity/confidence, explanation, all locations/evidence, remediation,
+optional unapplied suggestion and raw JSON. Follow the producer into authored
+sweep/critic/consensus values and return to the finding. A finding ID is report-local;
+unknown IDs stay missing rather than selecting another finding.
+
+Complete zero findings, incomplete zero findings, invalid/ambiguous reports,
+unavailable captured values, unavailable/refused source and historical reviews have
+honest states. Describe capture as disabled or omitted only when retained facts
+establish that reason; otherwise say no captured value/report is available, without
+inferring whether a report was authored. No-retained-envelope is REQ-024's
+selection state, not a second invented uncaptured-report classification. Optional failures do not erase independently readable facts. Review
+content explains GitHub COMMENT preparation: eligible head-side findings can become
+inline comments/suggestions; other valid findings remain in the Check summary and
+invalid anchors carry their recorded problems. Separate execution-level delivery
+status from report content, without claiming per-comment receipts or discussion
+readback. Failed/skipped/pending delivery never hides a retained report. No reply,
+resolve, apply, commit or provider-write action is introduced by inspection.
+
+**REQ-026 — Wyrd review styling and code readability.** The approved report mock
+is the presentation target within the existing shared shell/portable UI boundaries.
+Use uniform badges with dedicated severity tokens: critical red, high orange,
+medium gold, low slate, with labels/glyphs independent of verdict/status colors.
+Light ink/border values respectively are `#B91C1C`, `#C2410C`, `#A16207`, `#475569`;
+dark values are `#F87171`, `#FB923C`, `#FACC15`, `#94A3B8`. Maintain at least 4.5:1
+label contrast on actual badge surfaces. Light mode uses light code surfaces.
+Update canonical brand sources/generators rather than copying prototype overrides.
+
+One shared language-aware code renderer serves excerpts, original/replacement
+suggestions, structured values, declarations and supported Markdown fences. Select
+language by path or explicit format/fence metadata; unsupported content stays plain
+text. Use escaped text/tokens, preserve exact bytes, indentation, line attribution
+and operator appearance, and readable syntax colors on normal/anchored backgrounds.
+Use retained surrounding grammar context where available. Reuse the repository's
+Shiki 4.3.0 grammar-backed approach; this requirement authorizes declaring that
+dependency in the owning UI package and updating its lockfile, with one shared
+initialized renderer and bounded grammar imports. Do not borrow docs node_modules
+paths in production. Preserve existing bounded previews, keyboard/focus behavior,
+wide/narrow layout and both themes. Mitari supplies
+workflow reference only, not visual styling or replacement output structures.
+
+**REQ-027 — Durable structured finding feedback.** Authorized principals can save
+one current assessment (`correct`, `incorrect`, `not_actionable`) and an optional
+plain-text note of at most 2,000 Unicode scalar values for an exact retained finding.
+The target identifies tenant, execution, selected result, report producer step/item
+and report-local finding ID. The server resolves the selected valid retained report;
+missing/invalid/ambiguous reports, unknown findings or mismatched identities refuse
+writes. Same-ID findings in another report/execution never inherit feedback.
+
+Attribute the assessment to the authenticated subject principal and retain actor/
+delegation attribution. User and Service principals use the same operations and
+are identified by kind; callers cannot choose another author. Authorized review
+readers can read assessments under existing `executions:read`, trusted-parent and
+sensitive-content checks. Writing also requires `executions:write` on that parent.
+Only the author can revise their assessment; admin authority does not let this
+operation overwrite another author. Use the normal shared authorization/audit path.
+
+Return a revision and database-owned timestamps. After target/author authorization,
+a request matching the current assessment and note returns the current receipt
+without mutation, even if its expected revision is stale. This is an idempotent
+no-op: no extra write, duplicate assessment or revision increment occurs. A
+request that would change that value requires the current revision and rejects
+a stale revision. A conflicting save preserves newer feedback; the UI reads the
+current assessment before offering another save. Failed saves preserve the old
+stored value and editable form. Store
+only current assessments, without edit history, threads, deletion actions or vote
+scores. Feedback never changes report bytes, authored verdict or GitHub delivery.
+
+Add exactly one tenant-qualified PostgreSQL table,
+`wyrd.verification_finding_feedback`, via one new immutable migration
+`crates/wyrd/wyrd-sql/migrations/20261125000000_verification_finding_feedback.sql`,
+under `wyrd-sql`, called through the existing
+verification service. Its exact-target/author uniqueness, revision, identity, note
+and assessment support conditional correction, with forced tenant RLS. It stores
+no copied report/source payload. Feedback survives scheduling-row cleanup and
+principal deactivation, remains attributable without a live account join and is
+retained until tenant deletion. Unavailable retained report evidence must not expose
+orphan feedback as proof of a finding or allow new writes. No queue-row cascade,
+feedback history mirror or new retention scheduler is added.
+
+Expose typed bounded reads and conditional own-assessment writes through HTTP,
+Rust/Python/TypeScript SDKs, CLI and explicitly scoped MCP writes. Paginate other
+authors' assessments; load for an expanded finding rather than all PR members.
+The UI shows Your feedback, attributed assessments, pending/saved/change/conflict
+and refusal/unavailability states. Unavailable feedback is not an empty list.
+Existing host/portable executors carry the operations; no UI-only durable workflow.
+
+**REQ-028 — Canonical authored review stages.** Extend the shipped PR example
+and canonical `wyrd-example-py` review with one pinned extraction/context, eight
+find-only sweeps, independent critic, deterministic consensus requiring at least
+three distinct supporting sweeps, and exactly one final ordinary report envelope.
+Retain candidate/rejection reasoning as authored analysis. Each candidate is
+accounted for once; duplicate/invalid references, duplicate accepted IDs and
+incomplete required execution cannot silently yield a clean review. Incomplete
+successful coverage carries limitations and is inconclusive; complete critical/high
+findings fail; otherwise pass. These are example-authored rules, not engine policy.
+Do not add automatic fixes, post-fix review, intensity settings or a new runtime.
+Deliver the canonical example revision and update the actual developer pin;
+uncommitted example files alone do not update `dev:full`.
+
+**REQ-029 — Real review example in dev:full.** The ordinary `mise run dev:full`
+startup establishes a local PR example through the canonical Python app and normal
+production SDK/admission APIs, executes REQ-028 and exposes the resulting PR/report
+in the existing production UI. Only GitHub integration and the LLM provider are
+mocked, through the existing development provider boundary. Wyrd server, execution,
+Postgres/Bifrost retention, authentication, inspection and feedback are real, using
+the same stack and development User as the other canonical workload. No external
+GitHub connection, manually opened remote PR or real model credential is required.
+Print direct exact PR/report URLs and expose the example through Repositories and
+Verify. Saving feedback survives reload through the actual backend.
+
+Label local GitHub and scripted LLM inputs honestly. No gallery, fixture executor,
+inserted fake result, separate test server or new signup path substitutes for this
+journey. Setup/execution failures remain visible rather than fabricated success.
+This local proof does not replace the existing actual GitHub App/relay/browser
+acceptance, including passing/failing PRs and delivery, which remains required.
+
 No visual workflow editor, new verification kind, finding schema, separate PR
 dashboard, general Cards redesign, activation/pause/rollback editor or broader
-Changes/collaboration product is included. No new server API, response field, query service, authorization behavior,
+Changes/collaboration product is included. Outside the enumerated exceptions,
+no new server API, response field, query service, authorization behavior,
 runtime redesign, scheduler, registry, graph store, browser execution ledger,
 event bus or PostgreSQL table is authorized. REQ-016/017 authorize only the
 existing runtime verdict validation and PR evidence/citation correction; they
@@ -492,6 +669,11 @@ exception for correcting the existing retained-status projection; it adds no
 public operation, response field, durable behavior or migration. REQ-022 is the
 bounded exception for task-local reporting, retained format 6 and its client/UI
 projections; it preserves scheduling behavior and adds no endpoint or migration.
+REQ-023–029 add only ordinary-value/report presentation, the optional completed-
+details inspection extension, structured-feedback operations and its named
+PostgreSQL table, brand/code rendering and authored example/development setup.
+No report store, new finding schema, workflow engine or general history service
+is authorized.
 Internal layout algorithms, cursor encoding,
 refresh scheduling and component decomposition remain implementation-owned.
 
@@ -526,7 +708,8 @@ Positive approval receipts retain durable decision acceptance; direct/live
 results do not certify retained visibility. This packet neither implements those
 semantics nor changes their storage, credential or permission owners, apart from
 REQ-019/020's explicit admission extension, REQ-021's read correction and
-REQ-022's task-local reporting/state-format extension under those same owners.
+REQ-022's task-local reporting/state-format extension and REQ-023–029's bounded
+review-inspection/feedback/example additions under the named owners.
 
 Approval of revision 2 enacts the following bounded transfer. The original
 packet records it beside the affected requirements and tasks:
@@ -544,10 +727,12 @@ here, and its retained Changes obligations are unchanged. Do not execute conflic
 or mark the entire original Changes task superseded. Discovery/review-set UI queries and adapters belong to this packet over existing
 read surfaces. Apart from REQ-015's status recording and REQ-016/017's verdict/PR citation
 correction, REQ-018's query explanation, REQ-019/020's admission prerequisite,
-REQ-021's retained-status projection repair and REQ-022's task-local reporting,
+REQ-021's retained-status projection repair, REQ-022's task-local reporting and
+REQ-023–029's bounded review/feedback/example extensions,
 server contract, engine and installation changes remain outside this packet.
-TASK-006A supplies the explicitly approved missing reporting; other missing
-backend capabilities remain external dependencies.
+TASK-006A supplies the existing reporting extension; TASK-008 supplies the
+review inspection and feedback additions under approved revision 11 and the
+synchronized owning authorities. Other missing backend capabilities remain dependencies.
 
 The following backend-owned authority amendments are dependencies of the tasks
 that consume them. They are not a prerequisite for approving the UI behavior
@@ -578,6 +763,7 @@ its applicable current authority.
 | 005 — PR review sets | Existing 002/003/004 and 005A admission/retention outputs under current parent visibility; extend shared recorded-selection navigation without requiring a readable definition. |
 | 006 — Waiting/approval | 002 inspector and existing occurrence/decision/readback/continuation operations. Reuse 005's shared fallback if available; PR-set UI and 007's correction are not prerequisites. |
 | 006A — Task-local waits | Existing 002/006 inspector, deferred-input scheduler, fenced state writer and controlled running-peer fixture; supplies simultaneous input/approval/running proof for the remaining 006 remediation gap. |
+| 008 — Readable review and feedback | Existing 002 inspector, 005 accepted PR membership/navigation and 007 retained delivery projection; approved revision 11 and synchronized owning authority. Supplies the inspection extension, reader, feedback and real canonical dev:full review journey. |
 | 007 — Delivery status | 002 inspector and 005 PR context; first correct/prove the existing backend retained-status response under REQ-021, then consume it in the UI. |
 
 TASK-005A delivers the explicit Wyrd request and retained membership required by
@@ -590,7 +776,7 @@ can proceed; tasks that depend on 005 still require its completed output.
 
 Use existing public server/Postgres/Bifrost reads for real UI input journeys on
 the supported hosts, and real browser journeys for conventional UI behavior. UI fixtures
-supplement rendering/error coverage. The mock's 28 browser checks establish
+supplement rendering/error coverage. The mock's browser checks establish
 prototype behavior only. Each proof below must assert the stated observation,
 not merely the existence of a route/component or a successful command.
 
@@ -612,7 +798,54 @@ not merely the existence of a route/component or a successful command.
 | AC-014 Queue-free PR inspection | Complete actual admitted PR work and record delivery, capture the public status, then clean up its terminal scheduling row while Postgres and retained records remain available. A Repository-scoped reader obtains the same PR/generation/members, selected result/verdict and recorded delivery through HTTP, Rust/Python/TypeScript SDKs, MCP and the connected UI. Another Repository/shared-Verifier-only/foreign reader remains refused or not-found as applicable. The browser reopens a pinned set/member after cleanup; provider failure/skip/retry stays separate from the judgment, and no queue row, execution or provider write is created by inspection. | 002,005,006,009,014,020,021 |
 | AC-015 Task-local waits | Hold an actual independent step running while a direct step/requirement awaits deferred evidence and an approval is pending. Inspect all three together through real public status and the shared UI, without a verdict or definition-based wait inference. Exercise consumption, recovery and terminal clearing, readable older states, scoped reads and shipped client projections. | 005,008,014,022 |
 
+Additional PR/code-review UI closeout observations (revision 11):
+
+| Proof | Situation and expected observation | Requirements (REQ-*) |
+|---|---|---|
+| AC-016 Ordinary values | Inspect actual captured null/false/zero, scalar/array and fanout completed values with no report publication; preserve selected-result/producer identity and bounded previews. | 006,023 |
+| AC-017 Authoritative inspection | Real completed-details reads agree across clients for unique/no/invalid/ambiguous/unavailable reports, consumed/fanout/final-repeat outputs and excluded failed/discarded attempts. Retained source anchors match source/side/context offsets; no rerun/provider access/verdict change occurs. | 024 |
+| AC-018 Connected review reader | Follow an exact PR member into its ordinary report, expand findings/evidence/remediation, inspect authored stages and return. Reopen shared/historical links, unknown findings and incomplete/uncaptured/unavailable variants. Delivery remains independent. | 002,005,009,012,025 |
+| AC-019 Review presentation | Compare actual implementation with the approved mock in both themes and narrow/wide/keyboard operation. Four distinct severity hues use uniform readable badges; code has language-specific escaped tokens and faithful text/line anchors on light/dark surfaces. | 026 |
+| AC-020 Durable feedback | Real HTTP/SDK/CLI/MCP operations save/read/revise one principal's assessment, show it to authorized readers, refuse cross-author, stale-changing, invalid, foreign and read-only writes and preserve exact-finding isolation. Verify identical saves (including stale-identical retries) are no-ops, differing stale saves preserve newer feedback, note bounds, Service attribution, reload and queue cleanup against real storage; report/verdict/delivery remain unchanged. | 027 |
+| AC-021 Canonical pipeline | Execute the shipped/canonical authored review: eight sweeps, critic, distinct-support consensus, complete accounting and one final report. Exercise below/exact threshold, duplicate/invalid support, clean/high findings and incomplete coverage; verify the delivered canonical pin actually contains this flow. | 017,028 |
+| AC-022 dev:full review | Start ordinary dev:full without external GitHub/model credentials. Its printed PR/report links and normal navigation show the actually executed review through the existing production stack. Save feedback and reload; real storage returns it. Only GitHub/LLM are mocked. Live GitHub acceptance remains separate and unclosed by this observation. | 025,027–029 |
+
+## Owning authority alignment
+
+The owning documents are synchronized with this approved revision:
+
+- `architecture/wyrd-design.md`: optional ordinary reports support authorized
+  execution inspection as well as GitHub delivery. The completed-details owner
+  defines read-time inspection metadata; feedback is separate mutable control
+  data in the named PostgreSQL table, never copied verification outcome evidence.
+- `architecture/wyrd-security-posture.md`: feedback follows retained parent read
+  plus executions:write, author-only correction, current attribution/audit and RLS.
+- UI `brand/DESIGN.md`: theme-appropriate code fields and the dedicated severity
+  scale are the approved target; actual token generation/rendering belongs to
+  implementation under REQ-026.
+
+These are approved design changes made before runtime implementation. No Bifrost
+outcome schema, report store or retention-owner change is introduced. No open
+product or contract decision remains for TASK-008; private wire spelling,
+component layout and source-validator factoring remain implementation-owned.
+
 ## Approval and revision history
+
+Revision 11 records the maintainer's explicit instruction to revise TASK-008,
+approve the spec and leave no open decisions, after reaffirming the complete
+production PR/code-review UI scope. REQ-023–029 and AC-016–022 cover that missing
+experience, necessary inspection/feedback backend additions and supporting proof.
+REQ-027 fixes feedback saves as idempotent no-ops when unchanged and refuses only
+stale value-changing edits. It names the feedback table, new migration, tenant RLS,
+write authority, corrections and retention. Owning architecture is synchronized.
+TASK-008 binds to this approved revision. The canonical/dev:full examples remain
+supporting proof with only GitHub and LLM providers mocked.
+
+The rejected draft revision 10 is preserved in
+[revision-10.md](spec-revisions/revision-10.md) as history, not authority.
+[Revision 9](spec-revisions/revision-9.md) is preserved unchanged. This approval
+settles the contract and task activation; it neither claims runtime verification
+nor authorizes commits/pushes. TASK-006A's TDD waiver does not extend to TASK-008.
 
 Revision 9 records the maintainer's explicit 2026-11-24 agreement to the
 [task-local wait proposal](design/input-wait-reporting.md) and instruction to
@@ -689,3 +922,9 @@ capability readiness is still checked per task; unavailable data is not invented
 | 7 | approved (2026-11-19) | Add TASK-005A under REQ-019/020 and AC-013: explicit Wyrd PR-wide rerequest via HTTP/SDKs/MCP, replay identity and complete retained membership including refusals. Preserve UI exclusions and existing admission/security owners; no migration authorized. |
 | 8 | approved (2026-11-23) | Align tasks 005–007 with current Repository-parent reads, definition-independent recorded selection and exact approval permissions/lifecycle; add REQ-021/AC-014 for the existing queue-free PR/delivery status correction in TASK-007. Preserve implemented TASK-003 and existing wire/storage boundaries. |
 | 9 | approved (2026-11-24) | Add REQ-022/AC-015 and TASK-006A for immediate task-local deferred-input waits through existing status, retained format 6, clients and UI. Preserve scheduling/parking and authorization; coordinated upgrade, no migration. Maintainer waives TDD ordering for this task only; passing behavioral verification remains required. |
+| 10 | rejected | Prior draft rejected by the maintainer; retained only as history. |
+| 11 | approved (2026-11-25) | Complete production PR/code-review UI in TASK-008; bounded inspection/feedback contracts and named migration, idempotent unchanged saves, synchronized authorities and subordinate canonical/dev:full verification. |
+
+Authoring verification: spec/task comprehension is checked separately from
+runtime verification. Approval is the maintainer's explicit instruction recorded
+above, not an agent review verdict.

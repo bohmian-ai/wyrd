@@ -1,6 +1,6 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 2
+revision: 3
 status: approved
 ---
 
@@ -274,8 +274,8 @@ storage/compression. Missing accounting is unavailable. Tenant callers cannot re
 other tenants or control queues. Reads bind parameters and bound exports.
 
 Retain hourly history for 13 calendar months by default, with longer configurable
-accounting retention. Start at an explicit rollout cutoff; reconcile pre-cutoff WAL
-under existing custody rules, but do not fabricate historical usage from old staged
+accounting retention; physical expiry uses REQ-031. Start at an explicit rollout
+cutoff; reconcile pre-cutoff WAL under existing custody rules, but do not fabricate historical usage from old staged
 records or compressed storage. Late deltas update the original ingestion hour.
 Freshness includes staging/publication dwell plus projector delay; latest projection
 alone does not certify completeness. Enterprise must reconcile outstanding streams
@@ -371,7 +371,8 @@ and stage nonblocking allow/deny audit. Release auth transactions before backend
 Platform reads fix the private owner/table; no tenant selector, arbitrary SQL, fabricated
 tenant credential or implicit tenant Observe access. A safe trace viewer reuses canonical
 rendering, shows filtered/missing ancestry honestly and cannot fill gaps with tenant
-spans. Expiration applies a seven-day visibility window even before physical cleanup.
+spans. Reads apply a seven-day visibility window even before physical cleanup
+under REQ-031.
 Duplicate delivery cannot duplicate trace/span nodes.
 
 Typed platform HTTP/client contracts are `GET /platform/telemetry/status`,
@@ -418,7 +419,8 @@ Rank measured operator compute and label its share of summed reported compute;
 separate elapsed wall time and overlapping/parallel compute. Initial insights derive
 from measured evidence, never an unsupported performance judgment.
 Asynchronously retain bounded compact documents through Scribe in
-`bifrost.system.query_profiles`, default seven-day deployment-configurable retention.
+`bifrost.system.query_profiles`, default seven-day deployment-configurable retention;
+read-time visibility remains here and physical expiry uses REQ-031.
 Recording failure leaves query success intact and is shown. Reopening history by
 request identity does not execute SQL. Creator or explicit history authority AND
 current original source table/Card/payload permissions are required; revocation denies
@@ -458,9 +460,10 @@ retries cannot duplicate events/charges and sampled-away events create no stored
 
 Provide application setup/collection diagnostics, viewer-authorized session timelines,
 error and performance exploration and shared charts. Tenant event/artifact retention
-uses configured existing tenant/deployment policies and their expiry/cleanup owners;
-do not invent a hidden RUM default. Propagate W3C context only to configured application
-API origins/paths. Allowed tenant trace correlation reuses existing server continuation
+is customer policy: event-table physical expiry uses REQ-031; source artifacts use
+the existing object inventory/storage cleanup owner under configured policy.
+No tenant event policy means retain; do not invent a hidden RUM default. Propagate
+W3C context only to configured application API origins/paths. Allowed tenant trace correlation reuses existing server continuation
 and viewer permissions; untraced requests remain valid resources. Platform diagnostics
 never gain these customer browser records.
 
@@ -486,6 +489,30 @@ query profiles and RUM. The agreed narrow SYSTEM_OWNER extension adds only safe
 canonical server diagnostics and its internal peer writer/platform read capability;
 it does not relax the two-plane boundary. Record that extension explicitly in Bifrost,
 server telemetry and security authority. No production claims arise from mock checks.
+
+**REQ-031 — Generic background expiration.** Wyrd provides collection and storage;
+customers own retention policy. A tenant administrator can configure a durable
+per-tenant, per-table expiration horizon through authorized, audited server
+HTTP operations, the CLI and a tenant-admin Settings panel in the UI, with typed
+wyrd-spec contracts and stable errors. The panel is a client of the same HTTP
+operations and owns no workflow. No MCP tools or SDK projections are added. Tenant policy state uses Postgres RLS; a caller
+cannot select another tenant or manage deployment-owned system policies.
+Eligibility is declared per table with an expirable flag and optional bounds,
+not coded per caller. No policy means retain for tenant tables; usage hourly
+history has the explicit REQ-016 13-calendar-month default/minimum and permits
+longer accounting retention. Deployment-owned tables use deployment configuration.
+
+Forge owns generic background expiration, initially serving `bifrost.rum.events`,
+`bifrost.system.usage_hourly`, private platform traces and
+`bifrost.system.query_profiles`. It removes whole files for complete UTC time
+partitions whose upper time bounds are older than the configured cutoff through
+metadata-only Iceberg commits; expiry granularity is a partition, not a row.
+Existing snapshot expiry and expired-object/orphan cleanup reclaim objects only
+when reader windows, custody, unresolved attempts and other authoritative roots
+permit it. Expiration adds no work or waits to ingest, Scribe admission/group
+commit or query. REQ-023/026 retain their read-time visibility windows independently
+of physical cleanup. Tenant separation and existing Forge lease/fence/recovery
+rules apply throughout.
 
 Relevant governing authority: [product/server contracts](../../../architecture/wyrd-design.md),
 [Bifrost custody](../../../architecture/bifrost-design.md#append-rotation-and-staging),
@@ -513,6 +540,7 @@ for interactions. Mock fixtures alone cannot prove production integration.
 | REQ-025–026 | Run a query with repeated operator types and distributed work; results and profile come from one execution with distinct identities and stage metrics. Reopen history without executing. Cancel/lose a worker and observe partial coverage, not invented zeros. Wall/compute semantics and redaction survive serialization. Profile recording loss does not fail results; current source revocation denies history and retained documents do not hold results/plan buffers. |
 | REQ-027–029 | Instrument a browser fixture through its authenticated relay, ingest view/resource/action/error/vital events, retry batches, and inspect authorized session/error/performance views. No privileged credential/native import reaches the browser. Configuration/start/stop/clear and unsupported API states behave as documented without mandatory consent wiring. Allowed origins correlate a backend trace; third-party requests receive no trace headers. Upload matching/mismatched/late maps with scoped CI credentials: only matching authorized artifacts resolve stacks, late arrival reprocesses, expiry reports unavailable, and event-read alone cannot expose source code. Configured retention expires stored data/artifacts. |
 | REQ-030 | Inspect shipped public contracts, SDK/machine consumers, migrations and owning authority together; every new durable/UI capability has its server owner and required journey proof. Confirm commercial billing/caps stay enterprise-owned while the shared usage contract remains usable self-hosted. |
+| REQ-031 | A tenant admin sets a horizon through real HTTP, CLI and admin UI panel surfaces; after a Forge pass, only older eligible partitions leave the live snapshot. Boundary/newer data and another tenant remain. Concurrent ingest and query keep their existing paths; unauthorized policy changes are refused and audited without mutation. No policy retains tenant data; usage defaults/bounds and deployment-owned policies are enforced. Snapshot expiry/cleanup respect reader/custody roots before reclaiming objects. |
 
 No new tests have been executed for this draft. The baseline's passing UI checks
 and mock selfcheck are recorded in the design and are not acceptance evidence for
@@ -534,3 +562,9 @@ and instruction to write the task packet and orchestrator implementation plan.
 This approval authorizes planning; implementation execution and Git actions remain
 caller-owned.
 No tasks, production edits, staging or commits are part of this spec-writing step.
+
+Revision 3: approved by the maintainer on 2026-11-25. The maintainer
+amendment adds REQ-031 for generic background expiration and assigns physical
+expiry to TASK-009; REQ-016/023/026/028 reference that owner. The maintainer also
+confirmed the 13-calendar-month usage-history minimum and that policy surfaces are
+HTTP, CLI and the admin UI panel only (no MCP or SDK projections).

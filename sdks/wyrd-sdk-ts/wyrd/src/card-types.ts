@@ -8759,14 +8759,14 @@ export interface UsageQuery {
 }
 
 /**
- * One tenant's accepted ingress over a range.
+ * One tenant's accepted ingress over a range, with its storage now.
  *
  * Totals are sums of recorded hourly deltas. Hours before
  * `accounting_start` or `retained_from` are unavailable, never zero. A
  * `provisional` report may still grow as late deltas land in their original
- * hours. Retained physical storage and compression are not part of this
- * report; ingress is counted from accepted logical values, never inferred
- * from stored file sizes. Core imposes no commercial cap.
+ * hours. Retained physical storage is reported apart in `storage`; ingress
+ * is counted from accepted logical values, never inferred from stored file
+ * sizes. Core imposes no commercial cap.
  */
 export interface UsageReport {
   /**
@@ -8801,6 +8801,10 @@ export interface UsageReport {
    * Earliest hour the configured history retention still serves.
    */
   readonly retained_from: string;
+  /**
+   * Storage the tenant's data occupies now, independent of the range.
+   */
+  readonly storage: UsageStorage;
   /**
    * Exclusive end of the reported range.
    */
@@ -8843,6 +8847,25 @@ export interface UsageSourceTotal {
    * The category.
    */
   readonly source: UsageSource;
+}
+
+/**
+ * What one tenant's data occupies in storage now, across every period.
+ *
+ * Reported apart from ingress: compression and compaction change it while
+ * accepted ingress never changes, and neither is inferred from the other.
+ */
+export interface UsageStorage {
+  /**
+   * When the measure was taken.
+   */
+  readonly measured_at: string;
+  /**
+   * Compressed bytes stored: every live file of each table's current
+   * snapshot plus every uploaded object not deleted. Rows not yet
+   * published and files only a replaced snapshot holds are not counted.
+   */
+  readonly stored_bytes: number;
 }
 
 /**

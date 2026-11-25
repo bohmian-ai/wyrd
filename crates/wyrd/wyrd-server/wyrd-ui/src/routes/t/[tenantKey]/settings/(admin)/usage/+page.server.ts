@@ -19,6 +19,7 @@ export type UsageReport = {
   total_bytes: number;
   provisional: boolean;
   freshness: { last_projected_at: string | null; pending_summaries: number; oldest_pending_at: string | null };
+  storage: { stored_bytes: number; measured_at: string };
 };
 /** One UTC calendar month a person can pick. */
 export type Period = { key: string; start: number; end: number };

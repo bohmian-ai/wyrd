@@ -196,7 +196,7 @@ fn rows(delivery: &UsageDelivery) -> Result<RecordBatch, arrow::error::ArrowErro
             TimestampMicrosecondArray::from_iter_values(
                 delivery.rows.iter().map(|row| row.hour_start_micros),
             )
-            .with_timezone(iceberg::arrow::UTC_TIME_ZONE),
+            .with_timezone(wyrd_spec::vala::api::UTC_TIME_ZONE),
         ),
         Arc::new(StringArray::from_iter_values(
             delivery.rows.iter().map(|row| row.source.as_str()),

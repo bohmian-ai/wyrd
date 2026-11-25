@@ -2,7 +2,8 @@
   Settings → Usage: what this workspace sends Wyrd to store in a calendar month, counted once when it is
   accepted, with retained storage reported apart. The server sums every day and source; this page lays the
   answer out. Days not counted yet, before accounting started, or past history retention show no value,
-  never zero. Plans, allowances and charges are not part of this page.
+  never zero. Stored bytes are the server's measure; the accepted data they hold and the compression are
+  not measured, never inferred. Plans, allowances and charges are not part of this page.
 -->
 <script lang="ts">
   import { niceTop, StackedBars, type StackedSeries } from 'wyrd-ai-ui';
@@ -65,9 +66,8 @@
     return (source: UsageSource) => days.map((start) => (start >= data.now || start + DAY <= counted ? null : (byDay.get(`${start}|${source}`) ?? 0)));
   });
   const totals = $derived(report?.totals ?? []);
-  /** Sources that accepted anything this month; every source while nothing was. */
-  const charted = $derived(totals.some((t) => t.bytes > 0) ? totals.filter((t) => t.bytes > 0) : totals);
-  const series = $derived<StackedSeries[]>(charted.map(({ source }) => ({ key: source, label: LABELS[source][0], values: values(source) })));
+  /** Every server source, in the server's order: the chart, tables and CSV never regroup them. */
+  const series = $derived<StackedSeries[]>(totals.map(({ source }) => ({ key: source, label: LABELS[source][0], values: values(source) })));
   const dayTotal = (d: number) => series.reduce((sum, s) => sum + (s.values[d] ?? 0), 0);
   const scale = $derived.by(() => {
     const top = niceTop(Math.max(0, ...days.map((_, d) => dayTotal(d))));
@@ -184,7 +184,7 @@
   <section class="card" aria-labelledby="retained-title" data-testid="retained">
     <header><h2 id="retained-title">Retained storage</h2><span class="muted small">All periods, now. Reported apart from ingress.</span></header>
     <div class="cardbody retained">
-      <div><span class="k">Stored, compressed</span><b class="muted">Not measured</b><span class="muted small">This deployment does not report stored size yet</span></div>
+      <div><span class="k">Stored, compressed</span><b data-testid="retained-stored">{gb(report.storage.stored_bytes)}</b><span class="mono muted">{bytes(report.storage.stored_bytes)}</span></div>
       <div><span class="k">Accepted data it holds</span><b class="muted">Not measured</b><span class="muted small">Accepted ingress above is exact</span></div>
       <div><span class="k">Compression</span><b class="muted">Not measured</b><span class="muted small">accepted ÷ stored</span></div>
     </div>

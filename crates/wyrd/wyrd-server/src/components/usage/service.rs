@@ -5,7 +5,9 @@
 //! the tenant SYSTEM principal granted only the usage table. The SQL binds its
 //! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
-//! never sees another tenant's totals or queues.
+//! never sees another tenant's totals or queues. Storage is measured apart,
+//! concurrently: the live files of the tenant's own tables and one aggregate
+//! over its object inventory.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +26,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::usage::{
     DEFAULT_USAGE_RETENTION_MONTHS, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket,
     UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
+    UsageStorage,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
@@ -31,6 +34,7 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::components::storage::inventory::ObjectInventory;
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
@@ -92,14 +96,15 @@ impl<'s> UsageReports<'s> {
         let backlog = self.backlog(tenant).await?;
         let now = Utc::now();
         let retained_from = retained_from(now, DEFAULT_USAGE_RETENTION_MONTHS);
-        let batches = self
-            .rows(
+        let (batches, storage) = tokio::try_join!(
+            self.rows(
                 tenant,
                 query.granularity,
                 query.from.max(retained_from),
                 query.to,
-            )
-            .await?;
+            ),
+            self.storage(tenant),
+        )?;
         let sums = fold(&batches)?;
         let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
         let buckets = sums
@@ -145,6 +150,35 @@ impl<'s> UsageReports<'s> {
                 pending_summaries,
                 oldest_pending_at: backlog.oldest_pending_at,
             },
+            storage,
+        })
+    }
+
+    /// What `tenant`'s data occupies now: its tables' live files and its
+    /// uploaded objects, measured concurrently.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the catalog
+    /// or a table cannot be read, and the object inventory's errors.
+    async fn storage(&self, tenant: DataTenantId) -> Result<UsageStorage, WyrdError> {
+        let catalog = self
+            .state
+            .bifrost
+            .catalog()
+            .ok_or_else(|| unavailable(&"no Bifrost catalog"))?;
+        let inventory = ObjectInventory::new(self.state);
+        let (tables, objects) = tokio::try_join!(
+            async {
+                catalog
+                    .stored_bytes(tenant)
+                    .await
+                    .map_err(|error| unavailable(&error))
+            },
+            inventory.stored_bytes(tenant),
+        )?;
+        Ok(UsageStorage {
+            stored_bytes: tables + objects,
+            measured_at: Utc::now(),
         })
     }
 

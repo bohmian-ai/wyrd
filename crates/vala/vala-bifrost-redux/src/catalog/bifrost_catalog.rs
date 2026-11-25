@@ -1853,6 +1853,67 @@ impl BifrostCatalog {
             .collect()
     }
 
+    /// Compressed bytes `tenant`'s tables hold now: the sum of every live
+    /// file's stored size in each registered table's current snapshot.
+    ///
+    /// Read from the snapshot's manifests, never from `vala.file_list`,
+    /// which names no compaction output. Files a replaced snapshot still
+    /// pins until cleanup, and rows not yet published, are not counted. A
+    /// table with no snapshot holds nothing. Up to eight tables are read at
+    /// once.
+    ///
+    /// # Errors
+    /// Returns a catalog error when the registrations, a table's metadata, or
+    /// one of its manifests cannot be read.
+    pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, BifrostCatalogError> {
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        // ponytail: reads every table's manifests per call; cache by
+        // snapshot id if tenants grow to many large tables.
+        let tables = self
+            .list_tables(tenant)
+            .await?
+            .into_iter()
+            .filter_map(|entry| {
+                BifrostNamespace::from_wire(&entry.namespace)
+                    .map(|namespace| TableRef::new(namespace, &entry.name))
+            })
+            .collect::<Vec<_>>();
+        futures_util::stream::iter(tables)
+            .map(|table| self.live_file_bytes(tenant, table))
+            .buffer_unordered(8)
+            .try_fold(0_u64, |total, bytes| async move { Ok(total + bytes) })
+            .await
+    }
+
+    /// Stored bytes of every live file in `table`'s current snapshot.
+    ///
+    /// # Errors
+    /// Returns a catalog error when the table cannot be bound or loaded, or a
+    /// manifest cannot be read.
+    async fn live_file_bytes(
+        &self,
+        tenant: DataTenantId,
+        table: TableRef,
+    ) -> Result<u64, BifrostCatalogError> {
+        let binding = TenantTableBinding::resolve((tenant, table))
+            .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
+        let table = self.catalog.load_table(&binding.table_ident()).await?;
+        let Some(snapshot) = table.metadata().current_snapshot() else {
+            return Ok(0);
+        };
+        let mut bytes = 0;
+        for manifest in table.manifest_list_reader(snapshot).load().await?.entries() {
+            let manifest = manifest.load_manifest(table.file_io()).await?;
+            bytes += manifest
+                .entries()
+                .iter()
+                .filter(|entry| entry.is_alive())
+                .map(|entry| entry.data_file().file_size_in_bytes())
+                .sum::<u64>();
+        }
+        Ok(bytes)
+    }
+
     /// Describe one tenant-qualified table and its stored physical schema.
     ///
     /// The version and physical layout are the current metadata's, so a

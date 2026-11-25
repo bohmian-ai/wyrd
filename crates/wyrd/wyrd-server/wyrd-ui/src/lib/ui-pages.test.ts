@@ -1392,7 +1392,8 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
     })),
     total_bytes: 4_000_000_000,
     provisional: true,
-    freshness: { last_projected_at: '2026-11-24T13:24:00Z', pending_summaries: 2, oldest_pending_at: '2026-11-24T13:00:00Z' }
+    freshness: { last_projected_at: '2026-11-24T13:24:00Z', pending_summaries: 2, oldest_pending_at: '2026-11-24T13:00:00Z' },
+    storage: { stored_bytes: 312_500_000, measured_at: '2026-11-24T13:30:00Z' }
   };
   const requested: string[] = [];
   const answer = (status: number, body: unknown) => (path: string) => {
@@ -1419,13 +1420,25 @@ test('Usage reads its month once and shows a refusal or outage as a problem, nev
   expect(shown.getByTestId('usage-freshness')).toHaveTextContent('2 summaries still being counted');
   expect(shown.getByTestId('usage-freshness')).toHaveTextContent('Counted from 3 Nov 2026, 08:00 UTC');
   expect(shown.getByTestId('usage-provisional')).toBeInTheDocument();
-  // Only sources that accepted anything are charted; every source is listed by source.
-  expect(shown.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual(['Traces', 'File and artifact uploads']);
+  // Every server source is charted and listed in the server's order, never regrouped.
+  expect(shown.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+    'Traces',
+    'Logs',
+    'Metrics',
+    'Verification evidence',
+    'Gateway capture',
+    'Custom data',
+    'File and artifact uploads',
+    'Other managed data'
+  ]);
   expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(8);
   expect(decodeURIComponent(shown.getByTestId('usage-csv').getAttribute('href') ?? '')).toContain(
     'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,object_content,1000000000\n'
   );
-  expect(shown.getByTestId('retained')).toHaveTextContent('Not measured');
+  expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
+  expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');
+  // The accepted data storage holds and the compression are never inferred from ingress.
+  expect(shown.getByTestId('retained').textContent?.match(/Not measured/g)).toHaveLength(2);
   shown.unmount();
 
   for (const [status, code, text] of [

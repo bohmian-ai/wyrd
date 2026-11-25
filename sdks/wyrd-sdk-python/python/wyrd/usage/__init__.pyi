@@ -56,6 +56,17 @@ class UsageFreshness(TypedDict):
     pending_summaries: int
     oldest_pending_at: str | None
 
+class UsageStorage(TypedDict):
+    """What the tenant's data occupies in storage now, across every period.
+
+    ``stored_bytes`` is compressed: every live file of each table's current
+    snapshot plus every uploaded object not deleted, measured at
+    ``measured_at``. It never derives ingress, nor ingress it.
+    """
+
+    stored_bytes: int
+    measured_at: str
+
 UsageReport = TypedDict(
     "UsageReport",
     {
@@ -70,6 +81,7 @@ UsageReport = TypedDict(
         "total_bytes": int,
         "provisional": bool,
         "freshness": UsageFreshness,
+        "storage": UsageStorage,
     },
 )
 """Exact accepted ingress over the widened range ``from``/``to``.
@@ -77,7 +89,7 @@ UsageReport = TypedDict(
 ``buckets`` lists nonzero buckets in start, then source order; ``totals``
 lists every source. Intake before ``accounting_start`` or before
 ``retained_from`` is not counted. ``provisional`` is true while the totals
-may still grow. Retained storage is not part of this report.
+may still grow. ``storage`` reports retained storage apart from ingress.
 """
 
 class Usage:

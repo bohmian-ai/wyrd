@@ -368,7 +368,74 @@ impl<'s> ObjectInventory<'s> {
         Self::file_fold(tenant, size_bytes, &batches)
     }
 
+    /// Stored bytes of `tenant`'s objects that still exist: each completed
+    /// path counted once, unless a deletion names its path or its Card.
+    ///
+    /// One aggregate over the whole inventory, since an object stored in
+    /// any period is still held now. A tenant that never recorded an object
+    /// holds none.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the sum is
+    /// malformed.
+    #[tracing::instrument(skip_all, fields(%tenant))]
+    pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, WyrdError> {
+        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
+        let batches = self
+            .query(
+                tenant,
+                format!(
+                    "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
+                     SELECT storage_path, MAX(size_bytes) AS size_bytes FROM {OBJECTS} \
+                     WHERE state = {completed} \
+                     AND storage_path NOT IN \
+                     (SELECT storage_path FROM {OBJECTS} WHERE state = {deleted}) \
+                     AND (subject_card_uid IS NULL OR subject_card_uid NOT IN \
+                     (SELECT subject_card_uid FROM {OBJECTS} \
+                     WHERE state = {deleted} AND subject_card_uid IS NOT NULL)) \
+                     GROUP BY storage_path)",
+                    completed = ObservationWindow::text(ObjectState::Completed.as_str()),
+                ),
+            )
+            .await?;
+        let malformed = || {
+            tracing::warn!("the object inventory sum is malformed");
+            WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+        };
+        let mut bytes = 0_u64;
+        for batch in &batches {
+            let sums = batch
+                .column_by_name("bytes")
+                .and_then(|column| column.as_primitive_opt::<Int64Type>())
+                .ok_or_else(malformed)?;
+            for row in 0..batch.num_rows() {
+                bytes += u64::try_from(sums.value(row)).map_err(|_| malformed())?;
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Read every inventory row of `tenant` matching SQL `predicate`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    async fn rows(
+        &self,
+        tenant: DataTenantId,
+        predicate: &str,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        self.query(
+            tenant,
+            format!(
+                "SELECT storage_path, sha256, size_bytes, content_type, origin, relative_path, state \
+                 FROM {OBJECTS} WHERE {predicate}"
+            ),
+        )
+        .await
+    }
+
+    /// Run `sql` over the inventory of `tenant`.
     ///
     /// The read runs under the tenant's SYSTEM principal granted only this
     /// table: the one [`Self::executed_by`] supplied, else the one the
@@ -379,10 +446,10 @@ impl<'s> ObjectInventory<'s> {
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
     /// when it fails.
-    async fn rows(
+    async fn query(
         &self,
         tenant: DataTenantId,
-        predicate: &str,
+        sql: String,
     ) -> Result<Vec<RecordBatch>, WyrdError> {
         let unavailable = |error: &dyn std::fmt::Display| {
             tracing::warn!(%error, "the object inventory cannot be read");
@@ -408,10 +475,6 @@ impl<'s> ObjectInventory<'s> {
             CancellationToken::new(),
         );
         let mut batches = Vec::new();
-        let sql = format!(
-            "SELECT storage_path, sha256, size_bytes, content_type, origin, relative_path, state \
-             FROM {OBJECTS} WHERE {predicate}"
-        );
         let run = query.run_with(
             BifrostQueryRequest {
                 params: Vec::new(),

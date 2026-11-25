@@ -40,6 +40,7 @@ def test_admin_reads_a_provisional_report_of_every_source(wyrd_server: WyrdTestS
     assert report["provisional"] is True
     assert [total["source"] for total in report["totals"]] == SOURCES
     assert report["total_bytes"] == sum(total["bytes"] for total in report["totals"])
+    assert report["storage"]["stored_bytes"] >= 0
     assert report["retained_from"] < report["from"]
 
 

@@ -30,6 +30,7 @@ test("an administrator reads a provisional report of every source", async ({ ser
     "other_managed",
   ]);
   expect(report.total_bytes).toBe(report.totals.reduce((sum, total) => sum + total.bytes, 0));
+  expect(report.storage.stored_bytes).toBeGreaterThanOrEqual(0);
 });
 
 test("an over-long hourly range is refused", async ({ server: _ }) => {

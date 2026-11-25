@@ -6259,7 +6259,8 @@ async fn completed_objects_use_one_inventory() {
 /// the upload still leaves one listed file. Deleting the Card removes its
 /// bytes through existing cleanup. A later completion is refused because
 /// the object is gone, and an old completion fact that lands after the
-/// deletion still cannot resurrect the file.
+/// deletion still cannot resurrect the file. Stored object bytes count the
+/// file and envelope once each, and nothing once the Card is deleted.
 ///
 /// # Panics
 /// Panics when setup, a replay, the delete, or an inventory read fails, or
@@ -6277,6 +6278,22 @@ async fn deleted_objects_survive_completion_replay() {
         .await
         .expect("artifacts list after replay");
     assert_eq!(listed.artifacts.len(), 1);
+    let inventory = ObjectInventory::new(server.state());
+    let (_, envelope_size) = inventory
+        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+        .await
+        .expect("inventory reads")
+        .envelope
+        .expect("envelope is recorded");
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        u64::try_from(envelope_size).expect("size fits")
+            + u64::try_from(prompt.artifact.len()).expect("size fits"),
+        "the thrice-recorded file and its envelope are each stored once"
+    );
 
     prompt
         .cards
@@ -6315,6 +6332,14 @@ async fn deleted_objects_survive_completion_replay() {
     assert!(objects.deleted);
     assert!(objects.files.is_empty());
     assert_eq!(objects.envelope, None);
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        0,
+        "a deleted Card's objects are no longer stored, even after a late completion"
+    );
 
     prompt
         .server

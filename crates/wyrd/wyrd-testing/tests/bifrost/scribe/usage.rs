@@ -121,8 +121,8 @@ async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) ->
 
 /// Accepted rows are counted once, at their logical size, through staging,
 /// publication, and delivery; a retried append, a second publication, and a
-/// second projection pass add nothing, the read is tenant-isolated, and a
-/// caller without `usage:read` is refused.
+/// second projection pass add nothing, stored files are reported apart, the
+/// read is tenant-isolated, and a caller without `usage:read` is refused.
 ///
 /// # Panics
 /// Panics when a total, isolation, or refusal differs from the story.
@@ -170,6 +170,11 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
             .all(|bucket| bucket.start < report.to && bucket.start >= report.from),
         "every bucket lies in the range"
     );
+    assert!(
+        report.storage.stored_bytes > 0,
+        "published tables report their stored files"
+    );
+    assert!(report.storage.measured_at <= Utc::now());
 
     projector(&server).tick().await;
     server.flush_bifrost().await.expect("usage rows publish");
@@ -187,10 +192,11 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         Usage::connect_with(&endpoint_client(&server, &tenant_key(&server, other).await))
             .await
             .expect("usage connects");
+    let theirs = read(&stranger).await;
     assert_eq!(
-        custom(&read(&stranger).await),
-        (0, 0),
-        "another tenant never sees this tenant's usage"
+        (custom(&theirs), theirs.storage.stored_bytes),
+        ((0, 0), 0),
+        "another tenant never sees this tenant's usage or storage"
     );
 
     let unprivileged = server

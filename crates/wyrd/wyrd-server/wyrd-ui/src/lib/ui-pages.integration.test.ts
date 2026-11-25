@@ -766,23 +766,23 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await page.locator('tr[data-service="ledger"]').textContent()).toContain('No traces');
 
   // Environment and Service selections live in the URL; reload and Back keep each step.
-  await page.getByLabel('Environment').selectOption('staging');
+  await page.getByLabel('Environment', { exact: true }).selectOption('staging');
   await page.waitForURL((url) => url.searchParams.get('environment') === 'staging');
   await expect.poll(() => stat('requests').textContent()).toBe('1');
   await page.reload();
   await expect.poll(() => stat('requests').textContent()).toBe('1');
-  expect(await page.getByLabel('Environment').inputValue()).toBe('staging');
+  expect(await page.getByLabel('Environment', { exact: true }).inputValue()).toBe('staging');
   await page.goBack();
   await page.waitForURL((url) => !url.searchParams.has('environment'));
   await expect.poll(() => stat('requests').textContent()).toBe('10');
-  await page.getByLabel('Service').selectOption('inventory');
+  await page.getByLabel('Service', { exact: true }).selectOption('inventory');
   await page.waitForURL((url) => url.searchParams.get('service') === 'inventory');
   await expect.poll(() => stat('requests').textContent()).toBe('9');
   await page.goBack();
   await expect.poll(() => stat('requests').textContent()).toBe('10');
 
   // A range preset changes every section's range and keeps the selection.
-  await page.getByLabel('Service').selectOption('checkout');
+  await page.getByLabel('Service', { exact: true }).selectOption('checkout');
   await page.waitForURL((url) => url.searchParams.get('service') === 'checkout');
   await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7d' }).click();
   await page.waitForURL((url) => url.searchParams.get('last') === '7d' && !url.searchParams.has('from'));
@@ -825,7 +825,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
   // Scoped keys live in the fixture tenant, whose own signals sit outside the seeded Overview range.
   await seedOverview(server, server.apiKey);
-  const reader = await signIn(ui.browser, ui.base, server.tenantSlug, server.scopedApiKey('ui-overview-traces', [tracesOnly]));
+  const reader = await signIn(ui.browser, ui.base, server.tenantSlug, server.scopedApiKey('ui_overview_traces', [tracesOnly]));
   await reader.goto(`${ui.base}/t/${server.tenantSlug}/observe/overview?${range}`);
   await expect.poll(() => reader.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
   expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);

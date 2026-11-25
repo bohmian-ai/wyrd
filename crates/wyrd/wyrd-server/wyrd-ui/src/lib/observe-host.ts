@@ -303,7 +303,17 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
   }
 }
 
-/** The Overview's selection, as its URL holds it. */
+/** The Overview's range presets; the first page of Observe defaults to the last day. */
+export const OVERVIEW_PRESETS = ['1h', '6h', '24h', '7d'] as const;
+/** The Overview's default preset. */
+const OVERVIEW_DEFAULT = '24h';
+/** The selection columns the Overview carries into a signal's WHERE. */
+const OVERVIEW_COLUMNS = { service: 'service_name', environment: 'deployment_environment' } as const;
+
+/**
+ * The Overview's selection, as its URL holds it: a preset or an absolute
+ * range, and at most one Service and one environment.
+ */
 export interface OverviewState {
   readonly last: string;
   readonly from?: string;
@@ -312,22 +322,66 @@ export interface OverviewState {
   readonly environment?: string;
 }
 
-/** Read the Overview's selection. */
-export function readOverview(_params: Params): OverviewState {
-  return { last: '1h' };
+/** The state without its absent fields, so equal selections compare equal. */
+function present(state: OverviewState): OverviewState {
+  return Object.fromEntries(Object.entries(state).filter(([, value]) => value !== undefined)) as unknown as OverviewState;
 }
 
-/** Write the Overview's selection. */
-export function writeOverview(_state: OverviewState): URLSearchParams {
-  return new URLSearchParams();
+/**
+ * Read the Overview's selection. An unknown preset falls back to the last
+ * day; an absolute range needs both bounds; the range schema validates them.
+ */
+export function readOverview(params: Params): OverviewState {
+  const from = params.get('from') ?? undefined;
+  const to = params.get('to') ?? undefined;
+  const absolute = from !== undefined && to !== undefined;
+  return present({
+    last: OVERVIEW_PRESETS.find((each) => each === params.get('last')) ?? OVERVIEW_DEFAULT,
+    from: absolute ? from : undefined,
+    to: absolute ? to : undefined,
+    service: params.get('service') || undefined,
+    environment: params.get('environment') || undefined
+  });
 }
 
-/** The signal page the Overview opens. */
-export function fromOverview(_state: OverviewState, _range: { from: string; to: string }, signal: ObserveState['signal'], _where: readonly HostFilter[] = []): ObserveState {
-  return { ...readState(new URLSearchParams()), signal };
+/** Write the Overview's selection, omitting defaults so links stay short. */
+export function writeOverview(state: OverviewState): URLSearchParams {
+  const params = new URLSearchParams();
+  if (state.last !== OVERVIEW_DEFAULT) params.set('last', state.last);
+  if (state.from !== undefined && state.to !== undefined) {
+    params.set('from', state.from);
+    params.set('to', state.to);
+  }
+  if (state.service) params.set('service', state.service);
+  if (state.environment) params.set('environment', state.environment);
+  return params;
 }
 
-/** The Overview a signal page returns to. */
-export function toOverview(_state: ObserveState): OverviewState {
-  return { last: '1h' };
+/**
+ * The signal page an Overview link opens: the Overview's resolved range as
+ * absolute bounds, its preset as the range Reset returns to, and its Service
+ * and environment as WHERE clauses before the link's own.
+ */
+export function fromOverview(state: OverviewState, range: { from: string; to: string }, signal: ObserveState['signal'], where: readonly HostFilter[] = []): ObserveState {
+  const selected = (Object.keys(OVERVIEW_COLUMNS) as (keyof typeof OVERVIEW_COLUMNS)[]).flatMap((key) => (state[key] ? [{ column: OVERVIEW_COLUMNS[key], value: state[key] }] : []));
+  return { ...readState(new URLSearchParams()), signal, last: state.last, from: range.from, to: range.to, where: [...selected, ...where] };
+}
+
+/**
+ * The Overview a signal page returns to: its range, and the Service and
+ * environment its WHERE selects by one equality clause each. A preset the
+ * Overview does not offer falls back to its default.
+ */
+export function toOverview(state: ObserveState): OverviewState {
+  const value = (column: string) => {
+    const chosen = state.where.filter((each) => each.column === column && !each.not && typeof each.value === 'string');
+    return chosen.length === 1 ? String(chosen[0].value) : undefined;
+  };
+  return present({
+    last: OVERVIEW_PRESETS.find((each) => each === state.last) ?? OVERVIEW_DEFAULT,
+    from: state.from,
+    to: state.to,
+    service: value(OVERVIEW_COLUMNS.service),
+    environment: value(OVERVIEW_COLUMNS.environment)
+  });
 }

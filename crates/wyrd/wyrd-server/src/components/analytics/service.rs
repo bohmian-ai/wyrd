@@ -1434,17 +1434,15 @@ impl<'a> Analytics<'a> {
         }
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
-        let mut outcomes: Vec<Option<ExecutionOutcome>> = vec![None; unique.len()];
-        let mut reads = stream::iter(unique.into_iter().enumerate().map(|(slot, read)| {
-            let state = self.state.clone();
-            let caller = self.caller.clone();
-            let cancel = cancel.clone();
-            async move { (slot, Self::run(state, caller, read, cancel).await) }
-        }))
-        .buffer_unordered(MAX_CONCURRENT_PANEL_READS);
-        while let Some((slot, outcome)) = reads.next().await {
-            outcomes[slot] = Some(outcome);
-        }
+        let outcomes = run_bounded(unique, |read| {
+            Self::run(
+                self.state.clone(),
+                self.caller.clone(),
+                read,
+                cancel.clone(),
+            )
+        })
+        .await;
         let panels = panels
             .into_iter()
             .map(|(id, (title, prepared))| {
@@ -1486,6 +1484,25 @@ impl<'a> Analytics<'a> {
 }
 
 /// The asset kind a stored row names.
+/// Run every read with at most [`MAX_CONCURRENT_PANEL_READS`] in flight,
+/// returning each outcome in its read's slot.
+async fn run_bounded<R, F, Fut>(reads: Vec<R>, run: F) -> Vec<Option<ExecutionOutcome>>
+where
+    F: Fn(R) -> Fut,
+    Fut: Future<Output = ExecutionOutcome>,
+{
+    let mut outcomes = vec![None; reads.len()];
+    let mut running = stream::iter(reads.into_iter().enumerate().map(|(slot, read)| {
+        let outcome = run(read);
+        async move { (slot, outcome.await) }
+    }))
+    .buffer_unordered(MAX_CONCURRENT_PANEL_READS);
+    while let Some((slot, outcome)) = running.next().await {
+        outcomes[slot] = Some(outcome);
+    }
+    outcomes
+}
+
 fn kind_of(kind: &str) -> Result<AnalyticsAssetKind, WyrdErrorResponse> {
     serde_json::from_value(Value::String(kind.to_owned())).map_err(internal)
 }
@@ -1600,5 +1617,43 @@ mod tests {
             outcome_of(&unsupported),
             ExecutionOutcome::Failed { .. }
         ));
+    }
+
+    /// Proves a dashboard never has more than
+    /// [`MAX_CONCURRENT_PANEL_READS`] reads in flight, still runs every read,
+    /// and returns each outcome in its own slot.
+    ///
+    /// # Panics
+    /// Panics when more reads overlap, a read is skipped, or an outcome lands
+    /// in another slot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn panel_reads_never_exceed_the_concurrency_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let reads: Vec<usize> = (0..MAX_CONCURRENT_PANEL_READS * 3).collect();
+        let outcomes = run_bounded(reads, |read| {
+            let (in_flight, peak) = (&in_flight, &peak);
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                ExecutionOutcome::Populated {
+                    result: json!({ "read": read }),
+                }
+            }
+        })
+        .await;
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_PANEL_READS);
+        for (slot, outcome) in outcomes.iter().enumerate() {
+            assert!(
+                matches!(outcome, Some(ExecutionOutcome::Populated { result }) if result["read"] == slot),
+                "slot {slot}: {outcome:?}"
+            );
+        }
     }
 }

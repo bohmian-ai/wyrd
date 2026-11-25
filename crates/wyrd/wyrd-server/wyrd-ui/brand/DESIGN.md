@@ -45,6 +45,9 @@ designed but not yet built.
   as the primary accent, and lime as the observation and evidence signal. Lime, green, amber,
   and red are the same hue in both modes; only the primary accent and the neutrals shift.
   Code blocks sit on the dark panel field in both modes, lifted above the dark canvas.
+  An editor the reader types into, such as the Query SQL editor, is a work surface rather
+  than a code block: it sits on `--surface` with `--text` ink in both modes, keywords and
+  binds in `--declare`, and code string and number colours only on the dark field.
   Layout, type, geometry, and interaction behavior remain shared.
 - The Observe canvas roles (navigation surface, selected/filter border, log info fill and
   series 3–5) were adopted on 2026-11-02 from the approved Observe boards: their dark values

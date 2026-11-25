@@ -5,20 +5,21 @@
   import Data from './pages/Data.svelte';
   import Model from './pages/Model.svelte';
   import Query from './pages/Query.svelte';
-  import QueryChart from './pages/QueryChart.svelte';
   import Service from './pages/Service.svelte';
   import ServiceCharts from './pages/ServiceCharts.svelte';
 
   const ROUTES = {
-    home: Home, data: Data, model: Model, query: Query, 'query/chart': QueryChart,
+    home: Home, data: Data, model: Model, query: Query,
     service: Service, 'service/charts': ServiceCharts,
   };
   const PREVIEW = [['home', 'Home'], ['service', 'Service'], ['service/charts', 'Service charts'], ['data', 'Data'],
-    ['model', 'Model'], ['query', 'Query'], ['query/chart', 'Query chart']];
+    ['model', 'Model'], ['query', 'Query']];
   const read = () => location.hash.replace(/^#\/?/, '').split('?')[0] || 'home';
   const readView = () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('view') ?? 'table';
   let route = $state(read());
   let view = $state(readView());
+  const readQ = () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('q') ?? undefined;
+  let q = $state(readQ());
   let mode = $state(new URLSearchParams(location.search).get('mode') === 'light' ? 'light' : 'dark');
   $effect(() => { document.documentElement.dataset.mode = mode; });
   const Page = $derived(ROUTES[route]);
@@ -26,7 +27,7 @@
   $effect(() => { window.scrollTo(0, 0); route; });
 </script>
 
-<svelte:window onhashchange={() => { route = read(); view = readView(); }} />
+<svelte:window onhashchange={() => { route = read(); view = readView(); q = readQ(); }} />
 
 <div class="preview" aria-label="Design preview controls">
   <span>Design preview · ported from the approved canvas · sample data · not product controls</span>
@@ -55,7 +56,7 @@
   </aside>
   <main class="view">
     {#if Page}
-      <Page {view} />
+      {#key `${route}|${q}`}<Page {view} example={q} />{/key}
     {:else}
       <div class="elsewhere">
         <h1>Not part of this preview</h1>

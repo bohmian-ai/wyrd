@@ -27,7 +27,7 @@ await new Promise((r) => server.once('listening', r));
 const origin = `http://127.0.0.1:${server.address().port}/`;
 const shots = process.argv.includes('--shots') ? await mkdtemp(join(tmpdir(), 'wyrd-ui-refresh-mock-')) : null;
 
-const PAGES = ['home', 'service', 'service/charts', 'data', 'model', 'query', 'query?view=chart', 'query?view=details', 'query/chart', 'elsewhere/Verify'];
+const PAGES = ['home', 'service', 'service/charts', 'data', 'model', 'query', 'query?view=chart', 'query?view=chart&q=over-time', 'query?view=chart&q=tokens', 'query?view=details', 'elsewhere/Verify'];
 const problems = [];
 const browser = await chromium.launch();
 for (const mode of ['dark', 'light']) {

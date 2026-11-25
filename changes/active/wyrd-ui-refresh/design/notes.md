@@ -2,11 +2,6 @@
 
 Status: exploring
 
-The user asked for this change on 2026-11-24. On the user's direction the preview in [mock/](mock/) ports the approved
-`wyrd-ui-main-integration` canvas boards for Home, Service, Service Charts, Data, Model, Query and Query Chart into one
-Svelte preview, with every colour mapped to a brand token. See [mock/README.md](mock/README.md). The sections below
-on the component-composed mock are superseded by it and await the user's review.
-
 ## Problem
 
 - Home, Query, Service, Data and Model are unbuilt (`wyrd-ui-main-integration`
@@ -14,7 +9,13 @@ on the component-composed mock are superseded by it and await the user's review.
   generic Card page, which shows only CardFacts and RelationshipList. Home is a
   placeholder.
 - The built pages have drifted from their approved designs, and some surfaces
-  fail on the live stack (see the next section).
+  fail on the live stack (see the review below).
+
+## Desired outcome
+
+The unbuilt pages look and read as the preview in [mock/](mock/) does, in both
+modes, on brand tokens only, showing nothing the Wyrd and Bifrost contracts do
+not provide. See [mock/README.md](mock/README.md) for routes and how to run it.
 
 ## Review of the built pages
 
@@ -37,67 +38,95 @@ Live dev:full stack, 2026-11-24, 1440px, both modes.
 The refresh does not restyle Observe, Verify, Cards or the Prompt and Verifier
 pages. Their work is the deltas and bug fixes in the table.
 
-## Pages mocked from real components
+## Proposed implementation
 
-All six use the existing shell, the `.bar` breadcrumb, CardHeader with tabs,
-and the `1fr 360px` main/side grid from `cards/detail/+page.svelte`. The
-right-hand rail always ends with RelationshipList and CardFacts. Each figure
-has a source line with "Open in Query ↗" that reproduces it.
+The mock is the approved look for these pages; the build happens in the
+`wyrd-ui-main-integration` tasks that own them.
 
-| Page | Task | Built from | Adapted from the canvas |
-|---|---|---|---|
-| Home | TASK-011 | Attention panel, a Services table with Sparkline and StatusMark, StatStrip (last 1h), kind counts, recently registered CardRefChips | "+ New Change Request" removed (gated). A Service with no telemetry names the missing `wyrd.service.card_uid` |
-| Query | TASK-006 | Catalog tree (`bifrost.*` namespaces; `workload_card_uid` and `subject_card_uid` tagged as Card), starter queries, SQL editor with binds and BoundedQuery limits, Table / Chart / Details over one result (RecordTable with labels, Chart) | History is disabled (blocked on TASK-006). No saved queries. "Add to Service charts" removed (`ServiceSpec.charts` is gated) |
-| Service | TASK-010 | Needs attention, StatStrip by `workload_card_uid`, Components composition, a By component table grouped by `subject_card_uid`, a Verification table; rail: Deployment, Telemetry correlation with the `OTEL_RESOURCE_ATTRIBUTES` line | Charts tab and Change Requests removed (gated). No pass-rate targets |
-| Agent | TASK-008 | Composition (prompt → agent → route), StatStrips for invocations and model usage, Verification table, RecordTable of `invoke_agent` spans | Keeps PromptMessages for the referenced prompt, which the built generic page has today |
-| Model | TASK-008 | Interface (inputs → loader → outputs), ArtifactTable, a telemetry StatStrip that shows its empty state with the `wyrd.run` snippet, a Drift EmptyState | No "verified by" (a Model has none). Drift waits on TASK-007 |
-| Data | TASK-008 | Schema table with drift StatusMark per column, a PSI-per-window Chart, Declared facts; rail: Baseline for (from the Verifier drift `baseline_ref`), Statistics (`spec.stats`) | Drift reads `results` ⋈ `execution_outputs` by `binding_id`. There is no `result_features` table |
+| Mock route | Owner task | Source |
+|---|---|---|
+| `#/home` | TASK-011 | `mock/src/pages/Home.svelte` |
+| `#/service`, `#/service/charts` | TASK-010 | `Service.svelte`, `ServiceCharts.svelte` |
+| `#/data`, `#/model` | TASK-008 | `Data.svelte`, `Model.svelte` |
+| `#/query` | TASK-006 | `Query.svelte`, `query-examples.js` |
 
-## New components
+Home, Service, Service charts, Data and Model are the canvas boards with every
+colour mapped to a token and the Data/Model hero gradient dropped.
 
-Each needs a `components.json` contract, an export, a fixture and a test, per
-the `wyrd-ui` skill. Their mock sources are in `mock/src/`.
+### Query
 
-| Component | Owner task | Mock source | Notes |
-|---|---|---|---|
-| AttentionList | TASK-011, TASK-010 | `Attention.svelte` | A Panel of rows: StatusMark badge, what and detail, since. One server query |
-| SourceLine | all new pages | `Source.svelte` | The footer Chart and RecordTable already draw, extracted so tables and facts can use it |
-| CompositionGraph | TASK-008, TASK-010 | `Composition.svelte` | Node boxes and edges from the spec. Could reuse the VerifierGraph flow pieces instead; to decide in the plan |
-| SignalBreakdownTable | TASK-011, TASK-010 | the Service tables in Home and Service | Rows grouped by a Card uid column |
-| VerificationBindings | TASK-008, TASK-010 | the Verification tables | Bound Verifiers with their last-6h result |
-| ModelInterface | TASK-008 | the Model Interface panel | |
-| TableCatalog, QueryEditor | TASK-006 | `Query.svelte` | The catalog reads the existing `GET /bifrost/tables` endpoints |
-| CardInventorySummary | TASK-011 | the Home Cards panel | |
-| Topbar | — | none | Still `status: spec` in `components.json`. The mock uses the bar the built pages already have |
+An analytics workspace (Snowflake worksheets, BigQuery console, Beekeeper
+Studio as references), on the brand's panels and tokens:
+
+- **Schema browser** (left, 296px): `bifrost.*` namespaces → tables with
+  column counts → columns as name plus Arrow type in muted text
+  (`FixedSizeBinary` shortened to `Binary`; the full type is the title). A
+  table's own fields and the 7-column Wyrd envelope list separately. The table
+  the SQL reads is highlighted. Filter box; Examples below. Reads the existing
+  `GET /bifrost/tables` endpoints.
+- **Header**: time range (binds `$1`/`$2`), Limit (`max_rows`), Copy SQL, Run.
+- **SQL panel**: highlighted editor on `--surface`/`--text` in both modes
+  (keywords and binds in `--declare`; strings and numbers in code colours on
+  the dark field only); a binds strip; a bottom handle resizes it by drag or
+  ArrowUp/ArrowDown (`role="separator"`).
+- **Results / Chart / Details** tabs over one `BoundedQueryResult`, with the
+  terminal status, row count, query class, `max_rows` and CSV. History shows
+  disabled.
+  - Results: headings with name and Arrow type, row numbers, right-aligned
+    formatted numbers, 1px column rules, muted `NULL`, heading sort in the page
+    (as `RecordTable` already sorts authored SQL), footer with rows, columns and
+    order.
+  - Chart: the package `Chart` plus a builder that edits only
+    `ChartInputSchema` fields (type, x, y, series, unit, title).
+  - Details: the terminal frame and `source_completion`, the `bifrost.query`
+    request fields, the same read from the CLI, and the columns.
+
+Proposed for the build: extend `RecordTable`'s authored-SQL mode with the
+Results treatment above rather than adding a second table component, so
+Observe's SQL lists and Query share one grid.
 
 ## Constraints and non-goals
 
-- `brand/DESIGN.md` applies unchanged. The mock imports the package's
-  `theme.css` and nothing else.
-- The server owns meaning. Every number in the mock is a bounded Bifrost query
-  or a Card field.
+- `brand/DESIGN.md` applies. The mock imports the package's `theme.css` and
+  nothing else.
+- The server owns meaning. Every number is a bounded Bifrost query or a Card
+  field; the chart plots rows as returned.
 - Out of scope while gated: Change Requests, Service charts, query history,
   saved queries, pass-rate targets, previous-period comparisons, likely-cause
-  hints.
+  hints. Chart aggregate, sort and axis labels are not in `ChartInputSchema`.
 
 ## Decisions and alternatives
 
-- Proposed: this packet owns no page design of its own. The mocks become the
-  approved designs for TASK-006, 008, 010 and 011 in
-  `wyrd-ui-main-integration`, and its canvas stays the reference for anything
-  not mocked here. The rejected alternative was a separate page system that
-  restyles every page. The user rejected that direction.
+- User, 2026-11-24: aligned with the UI in the mock.
+- User: Query is an analytics workspace, not the canvas port, and every field
+  it shows comes from an existing contract. Card uid links and correlation tags
+  in Query were rejected as overkill.
+- User: the editor must not be dark in light mode; a type legend of symbols was
+  rejected because readers cannot decode it.
+- User: "Open in Query" must not appear where it leads nowhere. Done in
+  `packages/ui`: `Chart` and `RecordTable` draw it only when the host passes
+  `onaction`; `components.json` and `ui-library.test.ts` updated;
+  `mise run ui:check` passes. This also removes the dead link from the live
+  `/query` route. Uncommitted.
+- Rejected: a separate page system that restyles every page.
+
+## Standards conflicts
+
+- `brand/DESIGN.md` (Color semantics): "Code blocks sit on the dark panel
+  field in both modes." The Query editor is a work surface, not a code block,
+  so it follows the page surface. Disposition: revised. DESIGN.md (Tokens &
+  modes) now says an editor is a work surface on `--surface`/`--text` in both
+  modes.
 
 ## Open questions
 
-1. Does this packet close once those four tasks adopt these mocks, or does it
-   also carry the Observe, Verify and execution-page fixes from the review?
-2. CompositionGraph: a static row of boxes, as mocked, or the Svelte Flow graph
-   VerifierGraph uses?
-3. Agent page: keep the referenced prompt's messages inline, or link to the
-   Prompt Card only?
-4. Narrow widths (390px) are not mocked. Mock them now, or at spec time?
+1. Does this packet close once TASK-006, 008, 010 and 011 adopt the mock, or
+   does it also carry the Observe, Verify and execution-page fixes from the
+   review?
+2. `#/service/charts` is in the mock, but Service charts (`ServiceSpec.charts`)
+   is gated. Keep it as the future design, or drop it from this packet?
+3. Narrow widths (390px) are not mocked. Mock them now, or at spec time?
 
 ## Handoff
 
-Not ready for `$wyrd-spec` until the user rules on the mocks and on question 1.
+Not ready for `$wyrd-spec` until questions 1 and 2 are answered.

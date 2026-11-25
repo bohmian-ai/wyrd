@@ -10,10 +10,7 @@ The remaining `wyrd-ui-main-integration` pages, ported from its approved canvas
 | `#/service/charts` | `ServiceCharts.dc.html` |
 | `#/data` | `Data.dc.html` |
 | `#/model` | `Model.dc.html` |
-| `#/query` | `Query.dc.html`, result grid redone as a plain query grid |
-| `#/query?view=chart` | the package's `Chart` component over the same result |
-| `#/query?view=details` | the result's terminal frame, request and columns |
-| `#/query/chart` | `QueryChart.dc.html` |
+| `#/query` | an analytics workspace replacing `Query.dc.html` and `QueryChart.dc.html` (see below) |
 
 Each page in `src/pages/` is the board's markup with every colour and font replaced by a brand token from
 `theme.css`, so the preview renders in light and dark. The board's one gradient (the Data and Model hero) is dropped,
@@ -32,9 +29,9 @@ Open `dist/index.html` over any static server; add `?mode=light` for light mode.
 
 - Controls inside the pages are static, as in the canvas: chart-type pickers, the chart editor, filters and Run do
   nothing. The page tabs navigate, and the Query chart-type buttons switch the real `Chart`.
-- Query Table, Chart and Details read one `BoundedQueryResult` and one `bifrost.query` request (`sql`, `params`,
-  `deadline_ms`, `max_rows`, `max_bytes`). The canvas's elapsed time, bytes scanned and query id are dropped from the
-  status line because no query contract carries them. Chart types are `ChartInputSchema`'s: timeseries, bar, stat, table.
-- `#/query/chart` keeps the canvas's drawn time series for a different query (q_08). Its Details tab opens q_07's.
-- Change Requests, `ServiceSpec.charts` and query History appear because the canvas shows them; all three are
-  externally gated or blocked.
+- Query is an analytics workspace, not a canvas port: a schema browser of the tables `bifrost.list_tables` returns
+  (`bifrost.traces.spans` described field for field), the SQL panel with its `$n` binds (its bottom handle resizes it by
+  drag or ArrowUp/ArrowDown), and the results below. `?q=by-service|over-time|tokens` picks an example;
+  `?view=chart|details` picks the view. Results is a typed grid in the brand's table vocabulary (type marks, row numbers, aligned numbers, page sort as `RecordTable` sorts authored SQL); Chart is the package's `Chart` with a builder over `ChartInputSchema` (type, x, y, series, unit, title); Details
+  is the `BoundedQueryResult` terminal, the `bifrost.query` request and the columns. Run, the editor and the time range
+  are static. Nothing shown comes from outside those contracts.

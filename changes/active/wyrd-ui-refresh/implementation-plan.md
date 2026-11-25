@@ -165,9 +165,10 @@ Give each implementer this instruction with concrete paths and identities:
 > add or touch. You own this task's complete
 > capability and its evidence. Other implementers are working in separate worktrees;
 > do not revert their changes. Follow the orchestrator's shared-file ownership and
-> real dependency handoffs. Run the task's ordered scenarios test-first and update
-> their evidence in place. Reuse current owners. Return IMPLEMENTED with immutable
-> diff/candidate reference, proof, TDD status and limits; do not review yourself or
+> real dependency handoffs. Implement in cohesive increments under the current
+> `$wyrd-implement`, covering every scenario, and update their evidence in place.
+> Bug fixes start from a failing regression test where practical. Reuse current owners. Return IMPLEMENTED with immutable
+> diff/candidate reference, proof and limits; do not review yourself or
 > launch reviewers. On a supplied validated remediation, fix it in this worktree
 > with `$wyrd-implement`, preserving previously satisfied behavior.
 
@@ -224,8 +225,8 @@ selection and omission reasons belong in the verdict as the skill requires.
 
 After two unsuccessful remediation reviews, report the unresolved cause and
 convergence options under the review skill before attempting another redesign.
-Do not auto-pass or endlessly restart a full audit. Behavioral acceptance and TDD
-compliance are reported separately; later green tests do not invent historical RED.
+Do not auto-pass or endlessly restart a full audit. Review assesses required behavioral proof,
+not per-scenario TDD order; records never invent historical RED.
 No worker or reviewer may weaken assertions, ignore tests or add policy scope to
 force acceptance.
 
@@ -415,3 +416,21 @@ apply them (see Implementer invocation), and each Codex task review checks them
   the mock does. `CardSummary` gains `description: Option<String>`, projected from
   `ServiceSpec.description` for Service Cards only and None for every other kind. It is
   filled in the same list read and carried through every SDK and wyrd-design.md.
+- 2026-11-25, maintainer, mock deviations (standing rule): implementations follow the
+  mock. A deviation is allowed only where the mock shows data the server does not
+  surface or have, or where the spec forbids the element. Accepted for TASK-001: no
+  "NEEDS ATTENTION" header pill (REQ-003); no artifact Download link and no "space"
+  metadata row; no Model "verified by" for Service-bound Verifiers (the Drift section
+  names them); p95 not threshold-coloured; the Drift note reads "last 30d".
+- 2026-11-25, maintainer: Change Requests no longer exist in Wyrd. Remove the Service
+  page's Change Requests section; it is not built as an empty state.
+- 2026-11-25, maintainer: spec revision 4 removes Change Requests (REQ-002 action and
+  New Change Request button, REQ-003 Service section, verification table). TASK-001
+  drops S01c and the Change Request links in S02b; its implementer edits the task file
+  on its branch.
+- 2026-11-25, maintainer: the revised `$wyrd-spec`, `$wyrd-plan`, `$wyrd-implement` and
+  `$wyrd-task-review` skills (and TESTING.md, changes/implementation-execution.md,
+  changes/spec-driven-development.md) govern the remaining work. Scenarios define
+  coverage, not execution order. Increments are cohesive, and native artifacts are
+  built once and reused. Review judges behavioral proof, not a per-scenario TDD
+  verdict. Earlier "strictly test-first" notes in this plan are superseded.

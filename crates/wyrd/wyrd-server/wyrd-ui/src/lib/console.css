@@ -203,4 +203,13 @@
   .menu-list > *:hover { background: var(--surface-hover); }
   .menu-list span { display: block; font-size: 12px; color: var(--muted); white-space: normal; }
   .menu-list .danger { color: var(--danger); }
+
+  /* Usage: freshness line, card body and footer, right-aligned figures; a segmented control scrolls on narrow screens. */
+  .freshness { font: 12px var(--font-mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+  .cardbody { padding: 14px 20px; }
+  .cardfoot { padding: 8px 20px; border-top: 1px solid var(--border-soft); font: 11px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .small { font-size: 12px; }
+  .seg { max-width: 100%; overflow-x: auto; }
+  .seg a { white-space: nowrap; }
 }

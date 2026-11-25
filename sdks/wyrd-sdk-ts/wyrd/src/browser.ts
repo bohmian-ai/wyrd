@@ -1,4 +1,3 @@
-/// <reference lib="dom" />
 /**
  * Browser real-user monitoring: the browser-safe `wyrd-ai/browser` entry.
  *

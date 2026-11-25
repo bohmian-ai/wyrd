@@ -308,6 +308,17 @@ description = "Run the live provider gateway smoke tests with their lifecycle al
 dir = "sdks/wyrd-sdk-python"
 run = "uv run python -m pytest -q -rs -m smoke tests/smoke"
 
+[tasks."ts:test:rum:journey"]
+description = "Run the real-server TypeScript browser RUM ingest, read, and source-map journeys"
+depends = ["ts:build", "ts:build:testing"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run ts:test:rum:journey:inner'"
+
+[tasks."ts:test:rum:journey:inner"]
+hide = true
+description = "Run the real-server TypeScript RUM journeys with their lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-ts/wyrd"
+run = "pnpm exec vitest run tests/integration/rum.test.ts"
+
 [tasks."ts:test:gateway:journey:inner"]
 hide = true
 description = "Run the TypeScript gateway administration and inference journeys with their lifecycle already provisioned"
@@ -1566,7 +1577,7 @@ run = "pnpm exec biome lint --error-on-warnings"
 description = "Typecheck wyrd-ai incl. integration sources that resolve the local @wyrd/testing workspace dep (slice 13a), the support-desk TypeScript reference app, and the docs examples"
 depends = ["ts:build", "ts:build:testing"]
 dir = "sdks/wyrd-sdk-ts/wyrd"
-run = ["pnpm exec tsc --noEmit", "pnpm --dir .. --filter @wyrd/example-support-desk-app exec tsc --noEmit", "pnpm --dir .. --filter @wyrd/examples exec tsc --noEmit"]
+run = ["pnpm exec tsc --noEmit", "pnpm exec tsc --noEmit -p tsconfig.browser.json", "pnpm --dir .. --filter @wyrd/example-support-desk-app exec tsc --noEmit", "pnpm --dir .. --filter @wyrd/examples exec tsc --noEmit"]
 
 [tasks."ts:test:unit"]
 description = "wyrd-ai unit tests: auth-parity + an error-set native {value,error} envelope makes unwrapNative throw instanceof WyrdError (hand-authored TS class) exposing code/status/title/detail as properties, not parsed from message (slice 13a)"

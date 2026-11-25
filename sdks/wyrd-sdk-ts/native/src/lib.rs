@@ -17,6 +17,8 @@ pub mod github;
 pub mod operators;
 /// The napi projection of the tenant principal handle.
 pub mod principals;
+/// Browser RUM application, ingest, source-map, and read handle.
+pub mod rum;
 pub mod trace;
 pub mod verification;
 

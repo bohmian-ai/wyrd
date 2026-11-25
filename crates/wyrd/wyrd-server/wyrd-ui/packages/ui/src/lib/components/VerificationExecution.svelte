@@ -380,7 +380,7 @@
         {@render fact('Owner Card', status.owner_card_uid)}
       </dl>
       {#if status.error}
-        <p class="failure" role="note"><span aria-hidden="true">✕</span> {status.error.code}: {status.error.message}</p>
+        <p class="failure" role="note" aria-label="Execution error"><span aria-hidden="true">✕</span> <strong>Execution error</strong> {status.error.code}: {status.error.message}</p>
       {/if}
       {#if definition?.spec.description}<p class="description">{definition.spec.description}</p>{/if}
       <ActionNote state={act('card.open')} />

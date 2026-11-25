@@ -4169,10 +4169,10 @@ test("a pull request execution shows its recorded GitHub delivery apart from its
   // Setup: one settled pull request execution whose recorded verdict stays the same across every delivery outcome.
   const admitted = { host: 'github.com', repository_id: '718204331', number: 482, base: { ref: 'main', sha: 'b1' }, head: { ref: 'refund-window', sha: '9f2c1ab0c4' }, generation: 'g1', members: [EXECUTIONS.settled] };
   const settledStatus = executionStatus[EXECUTIONS.settled];
-  const open = async (github_delivery?: CardTypes.GithubDelivery, refuse?: string) => {
+  const open = async (github_delivery?: CardTypes.GithubDelivery, refuse?: string, recorded: Partial<typeof settledStatus> = {}) => {
     const reads = fixtureRecording((request) =>
       request.op === 'verification.get_execution'
-        ? { ok: true, value: { ...settledStatus, pull_request: admitted, ...(github_delivery === undefined ? {} : { github_delivery }) } }
+        ? { ok: true, value: { ...settledStatus, ...recorded, pull_request: admitted, ...(github_delivery === undefined ? {} : { github_delivery }) } }
         : request.op === refuse
           ? { ok: false, problem: { code: 'WYRD_AUTH_403_FORBIDDEN', title: 'Forbidden', status: 403 } }
           : undefined
@@ -4213,6 +4213,17 @@ test("a pull request execution shows its recorded GitHub delivery apart from its
   expect(delivery(pending.view)).toHaveTextContent('pending');
   expect(delivery(pending.view)).not.toHaveTextContent('queued');
   pending.view.unmount();
+
+  // A cancelled member's own error is labelled as the execution's, apart from its still-pending delivery.
+  const cancelled = await open({ status: 'pending' }, undefined, { status: 'cancelled', result: undefined, error: { code: 'pull_request_superseded', message: 'a newer head replaced this review set' } });
+  const executionError = within(cancelled.view.container).getByRole('note', { name: 'Execution error' });
+  expect(executionError).toHaveTextContent('Execution error');
+  expect(executionError).toHaveTextContent('pull_request_superseded: a newer head replaced this review set');
+  expect(delivery(cancelled.view)).toHaveAttribute('data-github-delivery', 'pending');
+  expect(delivery(cancelled.view)).not.toHaveTextContent('queued');
+  expect(delivery(cancelled.view)).not.toHaveTextContent('pull_request_superseded');
+  expect(cancelled.view.container.querySelector('[data-execution-status]')).toHaveAttribute('data-execution-status', 'cancelled');
+  cancelled.view.unmount();
 
   // An unreadable Verifier definition does not erase the readable delivery.
   const undefinedVerifier = await open({ status: 'failed', reason: 'github_unavailable' }, 'cards.get_by_ref');

@@ -3174,6 +3174,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
       await expect.poll(() => on.locator('[data-execution-status]').getAttribute('data-execution-status'), { timeout: 30_000 }).toBe('cancelled');
       expect(await on.locator('[data-github-delivery]').getAttribute('data-github-delivery')).toBe('pending');
       expect(await on.locator('[data-github-delivery]').textContent()).not.toContain('queued');
+      expect(await on.getByRole('note', { name: 'Execution error' }).textContent()).toContain('Execution error');
       expect(await on.locator('main').textContent()).toContain(`${repository}#7`);
     };
 

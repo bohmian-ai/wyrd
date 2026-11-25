@@ -9,6 +9,8 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+/// Saved queries, charts and dashboards.
+pub mod analytics;
 pub mod auth;
 mod authoring;
 pub mod bifrost;
@@ -33,6 +35,7 @@ pub mod storage;
 pub mod transport;
 pub mod verify;
 
+pub use analytics::Analytics;
 pub use bifrost::{Bifrost, QueueConfig};
 pub use client::WyrdClient;
 pub use gateway_admin::Gateway;

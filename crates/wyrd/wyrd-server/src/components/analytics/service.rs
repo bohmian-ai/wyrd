@@ -951,11 +951,24 @@ impl<'a> Analytics<'a> {
         let definition: AnalyticsDefinition =
             serde_json::from_value(revision.definition).map_err(internal)?;
         let mut private = Vec::new();
-        for (reference, _) in definition.references() {
+        // Every pinned revision reachable from the asset, so a dashboard's
+        // chart's saved query is shared or reported with the chart.
+        let mut pending = definition.references();
+        let mut seen = BTreeSet::new();
+        while let Some((reference, _)) = pending.pop() {
             let dependency = reference.id.as_uuid();
+            if !seen.insert(dependency) {
+                continue;
+            }
             let target = self
                 .load(&mut conn, dependency, "analytics.access.grant", None)
                 .await?;
+            let pinned = Self::revision_of(&mut conn, &target, Some(reference.revision)).await?;
+            pending.extend(
+                serde_json::from_value::<AnalyticsDefinition>(pinned.definition)
+                    .map_err(internal)?
+                    .references(),
+            );
             let shared = target.association.is_some()
                 || matches!(&request.subject, BindingSubject::Principal { id, .. } if id.as_uuid() == target.row.maintainer)
                 || Self::grants(&mut conn, dependency)

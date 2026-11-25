@@ -692,6 +692,24 @@ mod tests {
         let refused = cast_batch(&malformed, &target).expect_err("nan(1-2) is not a float64");
         assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
 
+        // Decimal text with a scale past every width converts or refuses
+        // without panicking.
+        let to_cents = Field::new("c", DataType::Decimal128(10, 2), true);
+        let zeros = format!("0.{}", "0".repeat(130));
+        let (long_zero, target) = record("c", to_cents.clone(), text(vec![Some(&zeros)]));
+        let long_zero = cast_batch(&long_zero, &target).expect("a long zero is 0.00");
+        assert_eq!(
+            long_zero
+                .column(0)
+                .as_primitive::<arrow::datatypes::Decimal128Type>()
+                .values()
+                .to_vec(),
+            vec![0]
+        );
+        let (tiny, target) = record("c", to_cents, text(vec![Some("1e-2147483648")]));
+        let refused = cast_batch(&tiny, &target).expect_err("1e-2147483648 loses digits");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
         let widened = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Float64,

@@ -371,6 +371,74 @@ async fn foreign_and_malformed_batches_are_refused() {
     deployment.shutdown().await;
 }
 
+/// The relay's credential scopes ingest to the application's Service: the
+/// Service's own runtime account, rooted at the release, ingests; a relay
+/// rooted at another Service, or a family account that selected no root, is
+/// refused before anything stores.
+///
+/// # Panics
+/// Panics when a relay outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn ingest_is_scoped_to_the_application_service() {
+    let (deployment, _, release) = registered().await;
+    let root = deployment.admin_root().clone();
+    let relay = Rum::connect_with(&deployment.service_client(&root).await)
+        .await
+        .expect("relay connects");
+    let receipt = relay
+        .ingest(
+            &storefront(),
+            &batch(&release, vec![event(Uuid::now_v7(), 1, Utc::now(), view())]),
+        )
+        .await
+        .expect("the Service's own relay ingests");
+    assert_eq!(receipt.accepted, 1);
+
+    let other = deployment
+        .server()
+        .bootstrap_service("other_relay", &["admin"])
+        .await
+        .expect("another Service bootstraps");
+    let other_root = other.card_ref().expect("other root").clone();
+    let key = match other {
+        wyrd_testing::Bootstrap::Machine { api_key, .. } => {
+            secrecy::ExposeSecret::expose_secret(&api_key).to_owned()
+        }
+        wyrd_testing::Bootstrap::User { .. } => panic!("expected a machine principal"),
+    };
+    let foreign = Rum::connect_with(&deployment.rooted(&key, &other_root))
+        .await
+        .expect("foreign relay connects");
+    assert_eq!(
+        foreign
+            .ingest(
+                &storefront(),
+                &batch(&release, vec![event(Uuid::now_v7(), 1, Utc::now(), view())]),
+            )
+            .await
+            .expect_err("a relay of another Service is refused")
+            .code(),
+        "WYRD_VALA_403_BIFROST_CARD_SCOPE"
+    );
+    let (_, family_key) = crate::support::runtime_account(&deployment.admin(), &root).await;
+    let rootless = Rum::connect_with(&deployment.client(&family_key))
+        .await
+        .expect("rootless relay connects");
+    assert_eq!(
+        rootless
+            .ingest(
+                &storefront(),
+                &batch(&release, vec![event(Uuid::now_v7(), 1, Utc::now(), view())]),
+            )
+            .await
+            .expect_err("a rootless family account is refused")
+            .code(),
+        "WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED"
+    );
+    deployment.shutdown().await;
+}
+
 /// CI uploads a mismatched map, then the right one late: the existing error
 /// stays unmatched until the right map arrives, then resolves for a
 /// source reader only; an event-only reader learns the status but no

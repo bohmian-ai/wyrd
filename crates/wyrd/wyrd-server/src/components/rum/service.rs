@@ -34,7 +34,7 @@ use vala_bifrost_redux::tables::RumEventsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState};
 use wyrd_queue::variant::{EncodedVariant, variant_cell_to_json};
-use wyrd_runtime::principal::PrincipalId;
+use wyrd_runtime::principal::{CardAttribution, PrincipalId};
 use wyrd_runtime::{Action, Permission, Resource};
 use wyrd_semver::VersionBlock;
 use wyrd_spec::DataTenantId;
@@ -334,7 +334,9 @@ impl<'s> Rum<'s> {
     /// Accepts one relayed browser batch for application `name`.
     ///
     /// Requires `bifrost_record:write`, which a relay's workload credential
-    /// holds. Validates the batch, its environment against the application,
+    /// holds, and Card attribution to the release's exact Service version: a
+    /// scoped relay credential must name it, and a family-restricted one must
+    /// have selected a root. Validates the batch, its environment against the application,
     /// and its release as an exact version of the application's Service;
     /// claims its events once per application; and stages the newly claimed
     /// events, waiting for Scribe's acknowledgement. A retry of the same
@@ -346,7 +348,9 @@ impl<'s> Rum<'s> {
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` naming the refused field,
     /// `WYRD_RUM_404_NOT_FOUND` for an unknown application, the mapped
-    /// permission denial, and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE`
+    /// permission denial, `WYRD_VALA_403_BIFROST_CARD_SCOPE` for a relay
+    /// scoped to another Card, `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` for a
+    /// rootless family credential, and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE`
     /// when Scribe does not acknowledge in time; the relay retries then.
     pub async fn ingest(
         &self,
@@ -386,6 +390,17 @@ impl<'s> Rum<'s> {
         let card = find_card_by_ref(&mut conn, CardKind::Service, &service, &version)
             .await?
             .ok_or_else(release_refused)?;
+        match caller.principal.card_attribution() {
+            CardAttribution::Scoped(cards) if !cards.contains(&card.card_uid) => {
+                return Err(BifrostError::CardScopeDenied.into());
+            }
+            CardAttribution::RootRequired(_) => {
+                return Err(WyrdError::workload_context_required(
+                    "the relay credential is restricted to one Service and selected no root",
+                ));
+            }
+            CardAttribution::Scoped(_) | CardAttribution::AnyRegistered => {}
+        }
         let ids: Vec<Uuid> = batch.events.iter().map(|event| event.event_id).collect();
         let window = i64::try_from(DEDUP_WINDOW.as_secs()).unwrap_or(i64::MAX);
         let claimed: HashMap<Uuid, DateTime<Utc>> = rum::claim_rum_events(

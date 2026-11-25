@@ -1652,6 +1652,54 @@ test('TASK-002: the Overview selection lives in the URL and opens each signal ov
   expect(toOverview(readState(new URLSearchParams('last=5m')))).toEqual({ last: '24h' });
 });
 
+test('TASK-002: the Overview trends, freshness and delays follow the approved mock', async () => {
+  const open = async (executor: Executor, search: string) => {
+    host.executor = executor;
+    const data = await loadOverview(asSession(`observe/overview?${search}`));
+    return render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  };
+  const page = await open(overviewExecutor(), `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`);
+  // Each trend is a 140px plot with a unit, five value gridlines and time labels, a key naming each series with its latest value, and Open in Query; no SQL footer.
+  for (const [title, unit, latest] of [['Requests', 'spans', '9'], ['Error rate', '% of spans', '11%'], ['Latency', 'seconds', 'p95110ms']]) {
+    const region = page.getByRole('region', { name: title });
+    expect(region.querySelector('svg.plot')?.getAttribute('viewBox')).toBe('0 0 560 140');
+    expect(region.querySelector('text.unit')).toHaveTextContent(unit);
+    expect(region.querySelectorAll('line.grid')).toHaveLength(5);
+    expect(region.querySelector('ul.latest')).toHaveTextContent(latest);
+    expect(region.querySelector('footer')).toBeNull();
+    await fireEvent.click(within(region).getByRole('button', { name: /Open in Query/ }));
+  }
+  // Open in Query opens the chart's own SQL and binds, returning here.
+  const opened = vi.mocked(goto).mock.calls.at(-1)?.[0] as string;
+  const query = new URL(opened, 'http://ui.test').searchParams;
+  expect(opened.startsWith('/t/acme/query?')).toBe(true);
+  expect(query.get('sql')).toContain('approx_percentile_cont');
+  expect(JSON.parse(query.get('params') ?? '[]')).toContain(RANGE.from);
+  expect(query.has('back')).toBe(true);
+  // An absolute range names both ends; nothing lags, so nothing reads Partial or Delayed.
+  expect(page.getByTestId('observe-freshness')).toHaveTextContent('2026-10-20 00:00 to 2026-10-21 00:00 UTC');
+  expect(page.queryByTestId('observe-partial')).toBeNull();
+  page.unmount();
+
+  // A live preset whose traces lag the other signals reads Partial with its note, a Delayed coverage row, and requests "through" the last trace.
+  const late = await open(overviewExecutor({}, false, { traces: '2026-10-20T00:20:00.000000000+00:00' }), 'last=24h');
+  expect(late.getByTestId('observe-freshness')).toHaveTextContent(/Partial\s*Last 24 hours to \d\d:\d\d UTC/);
+  expect(late.getByTestId('observe-partial')).toHaveTextContent('Traces after 00:20 UTC have not arrived yet');
+  expect(late.getByTestId('stat-requests')).toHaveTextContent('Requests · root spans · through 00:20 UTC');
+  expect(within(late.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).toHaveTextContent(/Delayed\s*00:20 UTC/);
+  expect(within(late.getByTestId('observe-coverage')).getByText('Logs').closest('tr')).not.toHaveTextContent('Delayed');
+  late.unmount();
+
+  // A Service whose newest record lags the rest of its signals has stopped: its Last signal is a warning and the note names it.
+  const stopped = await open(overviewExecutor({}, false, { inventory: '2026-10-20T00:10:00.000000000+00:00' }), 'last=24h');
+  const inventory = stopped.container.querySelector('tr[data-service="inventory"]') as HTMLElement;
+  expect(inventory.querySelector('.pill.warn')).toHaveTextContent(/ago/);
+  expect(stopped.container.querySelector('tr[data-service="checkout"] .pill')).toBeNull();
+  expect(stopped.getByTestId('observe-partial')).toHaveTextContent('inventory in production has sent nothing since 00:10 UTC');
+  expect(within(stopped.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).not.toHaveTextContent('Delayed');
+  stopped.unmount();
+});
+
 test('TASK-002: each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
   const open = async (executor: Executor, search = `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`) => {
     host.executor = executor;
@@ -1662,12 +1710,12 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
   // One load is five reads in one batch: roots, Services, logs, metrics and failures; the choices ride on the per-Service reads.
-  const batches: WireRequest[][] = [];
+  const batches: (readonly WireRequest[])[] = [];
   const counted = overviewExecutor();
   (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page.unmount();
   expect(batches.map((batch) => batch.length)).toEqual([5]);
   // Every read carries the resolved range, so Bifrost prunes to its partitions.
-  expect(batches[0].every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params.includes(RANGE.from))).toBe(true);
+  expect(batches[0].every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
   // Logs refused and metrics failing leave every trace section working, each with its own state.
   const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
   const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;

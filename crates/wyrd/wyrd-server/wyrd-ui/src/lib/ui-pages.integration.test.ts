@@ -767,7 +767,11 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
 
   // A chart opens its own SQL and binds in Query, and Back returns to the Overview.
   const requestsChart = page.getByRole('region', { name: 'Requests', exact: true });
-  await page.getByRole('link', { name: 'Open Requests in Query' }).click();
+  // The mock's trend: a 140px plot with a unit, value and time axes, and each series' latest value.
+  expect(await requestsChart.locator('text.unit').textContent()).toBe('spans');
+  expect(Math.round((await requestsChart.locator('svg.plot').boundingBox())!.height)).toBe(140);
+  expect(await requestsChart.locator('ul.latest li').count()).toBeGreaterThan(0);
+  await requestsChart.getByRole('button', { name: /Open in Query/ }).click();
   await page.waitForURL(/\/query\?/);
   expect(await page.locator('pre').textContent()).toContain('parent_span_id IS NULL');
   expect(await page.locator('.binds').textContent()).toContain(JSON.stringify(OVERVIEW_RANGE.from));

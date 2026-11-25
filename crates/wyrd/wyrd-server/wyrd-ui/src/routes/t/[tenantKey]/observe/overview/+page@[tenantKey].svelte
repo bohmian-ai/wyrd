@@ -10,14 +10,20 @@
   import '$lib/console.css';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { Chart, fmtDuration, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
+  import { Chart, fmtAgo, fmtCount, fmtDuration, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
   import { validateIntent } from 'wyrd-ai-ui/loaders';
   import { OVERVIEW_PRESETS, fromOverview, writeOverview, writeState, type HostFilter, type ObserveState, type OverviewState } from '$lib/observe-host';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
   const SIGNALS = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' } as const;
-  const LABELS: Record<string, string> = { '1h': 'hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' };
+  const LABELS: Record<string, string> = { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' };
+  /**
+   * How far a live signal's or Service's newest record may trail the newest
+   * record of the rest before it reads Delayed or stopped.
+   * ponytail: one fixed lag for every range; a per-signal ingest SLO from the server when one exists.
+   */
+  const LAG = 15 * 60_000;
   type Signal = keyof typeof SIGNALS;
   type Row = { name: string; version: string | null; env: string | null; requests?: number; errors?: number; p95?: number; errorLogs?: number; latest: number; signals: Set<Signal> };
 
@@ -64,13 +70,29 @@
     const sorted = (values: unknown[], chosen?: string) => [...new Set([...values.filter((each): each is string => typeof each === 'string'), ...(chosen ? [chosen] : [])])].sort();
     return { services: sorted(all.map((each) => each.service_name), sel.service), environments: sorted(all.map((each) => each.deployment_environment), sel.environment) };
   });
-  const coverage = $derived(
-    (['traces', 'logs', 'metrics'] as const).map((signal) => {
+  /** Each row's newest record per signal it sends, from that signal's own read. */
+  const seen = $derived.by(() => {
+    const at = new Map<string, number>();
+    if (ov) for (const [signal, read] of [['traces', ov.services], ['logs', ov.logs], ['metrics', ov.metrics]] as const) for (const record of records(read)) at.set(`${signal} ${key(record)}`, parseInstant(record.latest));
+    return at;
+  });
+  const signalLatest = (signal: Signal, row: Row) => seen.get(`${signal} ${JSON.stringify([row.name, row.version, row.env])}`) ?? 0;
+  /** Only a live preset can lag: an absolute range ends where the reader put it. */
+  const live = $derived(!sel.from);
+  const coverage = $derived.by(() => {
+    const each = (['traces', 'logs', 'metrics'] as const).map((signal) => {
       const read = ov && { traces: ov.services, logs: ov.logs, metrics: ov.metrics }[signal];
       const reporting = rows.filter((row) => row.signals.has(signal));
-      return { signal, unread: unread(read), reporting, latest: reporting.length ? Math.max(...reporting.map((row) => row.latest)) : undefined, silent: rows.filter((row) => !row.signals.has(signal)) };
-    })
-  );
+      return { signal, unread: unread(read), reporting, latest: reporting.length ? Math.max(...reporting.map((row) => signalLatest(signal, row))) : undefined, silent: rows.filter((row) => !row.signals.has(signal)) };
+    });
+    const newest = Math.max(0, ...each.map((signal) => signal.latest ?? 0));
+    return each.map((signal) => ({ ...signal, delayed: live && signal.latest !== undefined && signal.latest < newest - LAG }));
+  });
+  const delayed = $derived(coverage.filter((each) => each.delayed));
+  const tracesThrough = $derived(coverage.find((each) => each.signal === 'traces' && each.delayed)?.latest);
+  /** A live row whose newest record trails its signals' newest record from any Service has stopped sending. */
+  const stopped = (row: Row) => live && [...row.signals].every((signal) => signalLatest(signal, row) < (coverage.find((each) => each.signal === signal)?.latest ?? 0) - LAG);
+  const halted = $derived(rows.filter(stopped));
 
   const here = (next: Partial<OverviewState>) => `?${writeOverview({ ...sel, ...next })}`;
   const pick = (field: 'service' | 'environment') => (event: Event) => goto(here({ [field]: (event.currentTarget as HTMLSelectElement).value || undefined }), { keepFocus: true, noScroll: true });
@@ -82,18 +104,32 @@
   const serviceHref = (row: Row) =>
     row.version ? `${base}/cards/detail?${new URLSearchParams({ kind: 'Service', name: row.name, version: row.version })}` : `${base}/cards?${new URLSearchParams({ kind: 'Service', q: row.name })}`;
   const pct = (value: unknown) => `${fmtNumber(Math.round(Number(value) * 10) / 10)}%`;
+  /** A trend's percent, whole from ten up. */
+  const share = (value: number) => `${value.toFixed(value >= 10 ? 0 : 1)}%`;
+  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  const trends = $derived(
+    ov
+      ? [
+          { chart: ov.requests, unit: 'spans', format: fmtCount, note: `root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` },
+          { chart: ov.errorRate, unit: '% of spans', format: share, note: 'share of root spans with status Error' },
+          { chart: ov.latency, unit: 'seconds', format: (value: number) => ms(value), note: 'root-span duration, p50 and p95' }
+        ]
+      : []
+  );
   const ms = (value: unknown) => fmtDuration(Math.round(Number(value)));
   const clock = (value: string) => fmtInstant(Date.parse(value));
-  /** A brushed range narrows every section, keeping the preset a range change returns to. */
+  /** A brushed range narrows every section, keeping the preset a range change returns to; Open in Query opens the chart's own SQL and binds, returning here. */
   const onaction = (intent: ActionIntent) => {
     const valid = validateIntent('Chart', intent);
-    if ('code' in valid || valid.name !== 'chart.range') return;
-    const { from, to } = valid.input as { from: string; to: string };
-    void goto(here({ from, to }), { keepFocus: true, noScroll: true });
+    if ('code' in valid) return;
+    if (valid.name === 'chart.open_in_query') {
+      const { sql, params } = valid.input as NonNullable<ChartProps['executed']>;
+      void goto(`${base}/query?${new URLSearchParams({ sql, params: JSON.stringify(params), back: `${page.url.pathname}${page.url.search}` })}`);
+    } else if (valid.name === 'chart.range') {
+      const { from, to } = valid.input as { from: string; to: string };
+      void goto(here({ from, to }), { keepFocus: true, noScroll: true });
+    }
   };
-  /** The Query inspector over a chart's own SQL and binds, returning here. */
-  const inQuery = (chart: ChartProps) =>
-    `${base}/query?${new URLSearchParams({ sql: chart.executed?.sql ?? '', params: JSON.stringify(chart.executed?.params ?? []), back: `${page.url.pathname}${page.url.search}` })}`;
 </script>
 
 <svelte:head><title>Observe · {data.tenant.name} · Wyrd</title></svelte:head>
@@ -139,7 +175,8 @@
       </select>
       {#if sel.environment || sel.service}<a class="app-control" href={here({ environment: undefined, service: undefined })}>Clear filters</a>{/if}
       <span class="freshness" data-testid="observe-freshness">
-        <span>{sel.from ? '' : `Last ${LABELS[sel.last]}: `}{clock(ov.range.from)} to {clock(ov.range.to)}</span>
+        {#if delayed.length || halted.length}<span class="pill warn"><span class="g" aria-hidden="true">!</span>Partial</span>{/if}
+        <span>{sel.from ? `${clock(ov.range.from).replace(' UTC', '')} to ${clock(ov.range.to)}` : `Last ${LABELS[sel.last]} to ${hhmm(Date.parse(ov.range.to))} UTC`}</span>
       </span>
     </div>
 
@@ -162,10 +199,22 @@
         <a class="app-control" href={here({ environment: undefined, service: undefined })}>Clear filters</a>
       </div>
     {:else}
+      {#if delayed.length || halted.length}
+        {@const current = coverage.filter((each) => !each.delayed && !each.unread && each.latest !== undefined).map((each) => SIGNALS[each.signal])}
+        <div class="note warn" data-testid="observe-partial">
+          <span class="g" aria-hidden="true">!</span>
+          <div class="grow">
+            {#each delayed as each (each.signal)}{SIGNALS[each.signal]} after {hhmm(each.latest ?? 0)} UTC have not arrived yet{each.signal === 'traces' ? ', so requests, errors and latency stop there; charts show the gap as missing, not zero' : ''}. {/each}
+            {#if delayed.length && current.length}{current.join(' and ')} {current.length === 1 ? 'is' : 'are'} current. {/if}
+            {#each halted as row (JSON.stringify([row.name, row.version, row.env]))}{row.name} in {row.env ?? 'no environment'} has sent nothing since {hhmm(row.latest)} UTC. {/each}
+          </div>
+        </div>
+      {/if}
+
       <div class="stats" data-testid="observe-stats">
         <div class="stat" data-testid="stat-requests">
           {#if unread(ov.totals)}<span class="v">{why(ov.totals)}</span><span class="k mono">{unread(ov.totals)?.problem.code}</span>
-          {:else}<span class="v">{totals ? fmtNumber(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans</span>{/if}
+          {:else}<span class="v">{totals ? fmtNumber(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans{tracesThrough === undefined ? '' : ` · through ${hhmm(tracesThrough)} UTC`}</span>{/if}
         </div>
         <div class="stat" data-testid="stat-errors">
           <span class="v">{totals ? pct(totals.error_rate) : '—'}</span><span class="k">{totals ? `${fmtNumber(Number(totals.errors))} root spans with status Error` : 'No traces'}</span>
@@ -185,18 +234,15 @@
 
       {#if totals}
         <div class="grid3">
-          {#each [{ chart: ov.requests, note: `Root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` }, { chart: ov.errorRate, note: 'Share of root spans with status Error' }, { chart: ov.latency, note: 'Root-span duration, p50 and p95' }] as tile (tile.chart.input.title)}
-            <div class="tile">
-              <Chart {...tile.chart} compact note={tile.note} {onaction} />
-              <a class="inquery" href={inQuery(tile.chart)} aria-label="Open {tile.chart.input.title} in Query">Open in Query</a>
-            </div>
+          {#each trends as tile (tile.chart.input.title)}
+            <Chart {...tile.chart} input={{ ...tile.chart.input, unit: tile.unit }} trend note={tile.note} format={tile.format} {onaction} />
           {/each}
         </div>
       {/if}
 
       <section class="card" aria-labelledby="ob-services">
         <header>
-          <h2 id="ob-services">Services</h2><span class="muted small">most error spans first</span>
+          <h2 id="ob-services">Services</h2><span class="muted small">{sel.from ? 'This range' : LABELS[sel.last]}, most error spans first</span>
           <span class="right"><a class="app-control" href={signalHref('traces', undefined, [{ column: 'status_code', value: 2 }])}>Open failing traces</a></span>
         </header>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -215,7 +261,7 @@
                   <td class="num">{row.requests ? pct(((row.errors ?? 0) * 100) / row.requests) : '—'}</td>
                   <td class="num">{row.p95 === undefined ? '—' : ms(row.p95)}</td>
                   <td class="num">{#if row.errorLogs !== undefined}{fmtNumber(row.errorLogs)}{:else if unread(ov.logs)}<span class="unknown">{why(ov.logs)}</span>{:else}<span class="unknown">No logs</span>{/if}</td>
-                  <td class="nowrap mono">{fmtInstant(row.latest)}</td>
+                  <td class="nowrap">{#if stopped(row)}<span class="pill warn"><span class="g" aria-hidden="true">!</span>{fmtAgo(row.latest)}</span>{:else}<span class="muted">{fmtAgo(row.latest)}</span>{/if}</td>
                   <td class="open">
                     {#each ['traces', 'logs', 'metrics'] as const as signal (signal)}
                       {#if row.signals.has(signal)}<a href={signalHref(signal, row)} data-testid="open-{signal}">{SIGNALS[signal]}</a>{/if}
@@ -239,7 +285,7 @@
               {#each records(ov.failures) as failure (failure.trace_id)}
                 {@const trace = String(failure.trace_id)}
                 <li>
-                  <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {fmtInstant(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
+                  <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {fmtAgo(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
                   {#if failure.status_message}<div class="why"><span class="g" aria-hidden="true">✕</span>{failure.status_message}</div>{/if}
                   <div class="links">
                     <a href={signalHref('traces', undefined, [], { trace })} data-testid="failure-trace">Trace</a>
@@ -248,7 +294,7 @@
                   </div>
                 </li>
               {:else}
-                <li class="muted">No failed root spans in this range.</li>
+                <li class="muted">No failed root spans in this range{tracesThrough === undefined ? '' : ` received so far (traces through ${hhmm(tracesThrough)} UTC)`}.</li>
               {/each}
             {/if}
           </ul>
@@ -267,7 +313,11 @@
                       <td colspan="3"><span class="unknown">{why(each.unread)}</span> <span class="mono">{each.unread.problem.code}</span></td>
                     {:else}
                       <td class="num">{each.reporting.length} of {rows.length}</td>
-                      <td class="nowrap">{#if each.latest === undefined}<span class="unknown">None in range</span>{:else}<span class="mono">{fmtInstant(each.latest)}</span>{/if}</td>
+                      <td class="nowrap">
+                        {#if each.latest === undefined}<span class="unknown">None in range</span>
+                        {:else if each.delayed}<span class="pill warn"><span class="g" aria-hidden="true">!</span>Delayed</span> <span class="mono">{hhmm(each.latest)} UTC</span>
+                        {:else}<span class="mono">{hhmm(each.latest)} UTC</span>{/if}
+                      </td>
                       <td class="small">{each.silent.map((row) => `${row.name} (${row.env ?? '—'})`).join(', ') || '—'}</td>
                     {/if}
                   </tr>
@@ -304,9 +354,9 @@
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid2 > .card { margin-bottom: 0; min-width: 0; }
-  .tile { display: grid; gap: 6px; min-width: 0; }
-  .inquery { justify-self: end; font-size: 12px; color: var(--declare); }
+  .grid3 > :global(.chart) { min-width: 0; }
   .svc a { font-weight: var(--weight-strong); }
+  .svc a, .open a { color: var(--declare); text-decoration: none; }
   .svc > span { display: block; white-space: nowrap; }
   .pair { align-items: start; }
   td { padding: 10px 16px; }

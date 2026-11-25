@@ -551,8 +551,7 @@
     max-width: 100%;
     overflow-x: auto;
   }
-  .tabs a,
-  .tabs span {
+  .tabs a {
     display: flex;
     align-items: center;
     padding: 0 14px;

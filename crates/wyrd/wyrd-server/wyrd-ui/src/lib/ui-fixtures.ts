@@ -750,10 +750,17 @@ type OverviewSignal = 'traces' | 'logs' | 'metrics';
  * root spans in production, one failing; `inventory` takes part in the same
  * traces without a root; `ledger` sends only logs and `meter` only metrics.
  * Each signal named in `refuse` answers its reads with that problem instead,
- * and `empty` answers every read with no rows.
+ * and `empty` answers every read with no rows. `late.traces` moves every
+ * trace record earlier than the logs and metrics, and `late.inventory` only
+ * inventory's newest span.
  */
-export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: string; title: string; status: number }>> = {}, empty = false): Executor {
+export function overviewExecutor(
+  refuse: Partial<Record<OverviewSignal, { code: string; title: string; status: number }>> = {},
+  empty = false,
+  late: { traces?: string; inventory?: string } = {}
+): Executor {
   const at = '2026-10-20T01:00:00.000000000+00:00';
+  const traced = late.traces ?? at;
   const n = (name: string) => col(name, 'Int64');
   const f = (name: string) => col(name, 'Float64');
   const key = [col('service_name'), col('service_version'), col('deployment_environment')];
@@ -761,10 +768,10 @@ export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: 
     if (sql.includes('GROUPING SETS ((at, environment)'))
       return result(
         [n('whole'), n('pooled'), col('at', NS), col('environment'), n('requests'), n('errors'), f('error_rate'), f('p50'), f('p95')],
-        empty ? [[1, 1, null, null, 0, null, null, null, null]] : [[0, 0, at, 'production', 9, 1, 11.1, 100, 110], [0, 1, at, null, 9, 1, 11.1, 100, 110], [1, 1, null, null, 9, 1, 11.1, 100, 110]]
+        empty ? [[1, 1, null, null, 0, null, null, null, null]] : [[0, 0, traced, 'production', 9, 1, 11.1, 100, 110], [0, 1, traced, null, 9, 1, 11.1, 100, 110], [1, 1, null, null, 9, 1, 11.1, 100, 110]]
       );
     if (sql.includes('LEFT JOIN'))
-      return result([n('selected'), ...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [[1, 'checkout', 'v1.0.0', 'production', 9, 1, 110, at], [1, 'inventory', 'v3.2.0', 'production', 9, 1, 110, at]]);
+      return result([n('selected'), ...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [[1, 'checkout', 'v1.0.0', 'production', 9, 1, 110, traced], [1, 'inventory', 'v3.2.0', 'production', 9, 1, 110, late.inventory ?? traced]]);
     if (sql.includes('status_message'))
       return result(
         [col('trace_id'), col('span_id'), col('name'), col('service_name'), col('deployment_environment'), col('start_time_unix_nano', NS), f('duration_ms'), col('status_message')],

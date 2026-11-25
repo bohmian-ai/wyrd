@@ -4087,7 +4087,9 @@ mod tests {
         spans.stage_diagnostic(diagnostic(wyrd_spec::platform_telemetry::RECORD_BYTES));
         assert_eq!(outbox.pending(), 2_048, "the diagnostic cap holds");
         assert_eq!(
-            spans.diagnostics().map(|writer| writer.health()),
+            spans
+                .diagnostics()
+                .map(crate::components::platform::telemetry::DiagnosticWriter::health),
             Some((2_048, 17)),
             "shed and oversize diagnostics are counted"
         );

@@ -66,9 +66,10 @@ export declare class NativeHeldMemory {
 /**
  * In-process server handle used only by TypeScript integration tests.
  *
- * Journeys steer the server through exactly seven test controls, each backed
+ * Journeys steer the server through exactly eight test controls, each backed
  * by the production code path: `flushBifrost`, `waitForBaseline`,
- * `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
+ * `makeBindingDue`, `holdPublications`, `staleConsoleProof`,
+ * `withdrawPlatformPermission`, and, for
  * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
  * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
  * coordination state, which no production owner performs yet. The remaining

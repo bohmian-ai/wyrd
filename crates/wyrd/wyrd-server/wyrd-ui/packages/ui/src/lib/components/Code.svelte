@@ -27,9 +27,31 @@
   const lines = $derived(language ? tokenize(text, language) : undefined);
 </script>
 
-{#snippet line(tokens: Token[])}{#each tokens as token, index (index)}{#if token.role}<span data-role={token.role}>{token.text}</span>{:else}{token.text}{/if}{/each}{/snippet}
+<!-- Inside <pre> every character is text, so the block renders through these snippets, whose own newlines are not. -->
+{#snippet line(tokens: Token[])}
+  {#each tokens as token, index (index)}
+    {#if token.role}<span data-role={token.role}>{token.text}</span>{:else}{token.text}{/if}
+  {/each}
+{/snippet}
+{#snippet numbered(tokens: Token[], index: number)}
+  <span class="ln" data-mark={gutter?.[index]?.mark}><span class="no" aria-hidden="true">{gutter?.[index]?.no}</span>{@render line(tokens)}{@render end(index)}</span>
+{/snippet}
+{#snippet end(index: number)}
+  {#if lines && index < lines.length - 1}{'\n'}{/if}
+{/snippet}
+{#snippet body()}
+  {#if lines}
+    {#each lines as tokens, index (index)}
+      {#if gutter}{@render numbered(tokens, index)}{:else}{@render line(tokens)}{@render end(index)}{/if}
+    {/each}
+  {:else}
+    {#each codeTokens(text, toml) as token, index (index)}
+      {#if token.kind === 'text'}{token.text}{:else}<span data-token={token.kind}>{token.text}</span>{/if}
+    {/each}
+  {/if}
+{/snippet}
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling block must be reachable by keyboard -->
-<pre class="code" tabindex="0" data-language={language} aria-label={label}>{#if lines}{#each lines as tokens, index (index)}{#if gutter}<span class="ln" data-mark={gutter[index]?.mark}><span class="no" aria-hidden="true">{gutter[index]?.no}</span>{@render line(tokens)}{#if index < lines.length - 1}{'\n'}{/if}</span>{:else}{@render line(tokens)}{#if index < lines.length - 1}{'\n'}{/if}{/if}{/each}{:else}{#each codeTokens(text, toml) as token, index (index)}{#if token.kind === 'text'}{token.text}{:else}<span data-token={token.kind}>{token.text}</span>{/if}{/each}{/if}</pre>
+<pre class="code" tabindex="0" data-language={language} aria-label={label}>{@render body()}</pre>
 
 <style>
   pre.code {

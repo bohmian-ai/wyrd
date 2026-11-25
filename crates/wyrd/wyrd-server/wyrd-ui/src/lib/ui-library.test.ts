@@ -207,6 +207,7 @@ import {
 } from '$lib/ui-fixtures';
 import { reactive } from '$lib/ui-fixtures.svelte';
 import { languageOf, languageOfPath, tokenize } from '../../packages/ui/src/lib/highlight';
+import Code from '../../packages/ui/src/lib/components/Code.svelte';
 
 /** An executor answering each read with `answer` and recording every request and signal. */
 function recording(answer: (request: WireRequest) => WireResult | Promise<WireResult>) {
@@ -3197,6 +3198,21 @@ test('finding feedback saves one assessment of the exact finding, refuses a stal
   expect(onaction.mock.calls).toHaveLength(before);
   expect(within(form).getByRole('alert')).toHaveTextContent('Choose an assessment before submitting.');
   expect(within(form).getByRole('radio', { name: 'Correct' })).toHaveFocus();
+});
+
+test('a code block renders its source text exactly, highlighted, numbered or plain', () => {
+  const source = 'def f(x):\n    return "a<b>"  # c\n\nend = 1';
+  for (const props of [{ language: 'python' as const }, { language: 'text' as const }, {}]) {
+    const shown = render(Code, { text: source, ...props });
+    expect(shown.container.querySelector('pre')?.textContent).toBe(source);
+    shown.unmount();
+  }
+  // With a gutter, each line keeps its own text; numbers are presentation outside the source.
+  const shown = render(Code, { text: source, language: 'python', gutter: source.split('\n').map((_, index) => ({ no: index + 1 })) });
+  const lines = [...shown.container.querySelectorAll('.ln')].map((line) => [...line.childNodes].filter((node) => !(node as HTMLElement).classList?.contains('no')).map((node) => node.textContent).join(''));
+  expect(lines.join('')).toBe(source);
+  expect(lines).toEqual(['def f(x):\n', '    return "a<b>"  # c\n', '\n', 'end = 1']);
+  expect(shown.container.querySelector('script, b')).toBeNull();
 });
 
 test('the shared highlighter keeps source text exactly and falls back to plain lines', () => {

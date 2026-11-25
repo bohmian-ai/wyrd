@@ -1018,6 +1018,13 @@ unattributed telemetry stay table-scoped; captured gateway payloads need separat
 permission even in predicates, and audit history needs explicit tenant audit read.
 See [Bifrost public surface](bifrost-design.md#public-surface) for source enforcement.
 
+A retained query profile reopens only for its creator or a holder of tenant
+`audit:read`, and only while the reader currently holds every source
+permission the profiled execution recorded, respecting key ceilings; losing
+either refuses with `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`. The profile row
+itself is read as SYSTEM, so `bifrost.system.query_profiles` grants no query
+access to any tenant principal.
+
 ### Access administration
 
 Settings → Access exposes Users, Service accounts, Roles and optional Groups

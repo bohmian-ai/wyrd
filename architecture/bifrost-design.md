@@ -1694,6 +1694,29 @@ terminal of the one public query operation. The public
 query deadline range is `1..=u32::MAX` milliseconds across Rust, HTTP, gRPC,
 Python, TypeScript, and MCP.
 
+A query request may set `profile`. The query still runs once on its normal
+path; its terminal then carries one `QueryExecutionProfile` snapshotted from
+that execution's own root after the leader settles it: Oracle's measured
+phases, distributed stages, every executed operator with its summed metrics
+and planner row estimate, child-to-parent row edges, and coverage that names
+each gap (`not_completed`, `distributed_metrics_unavailable`, `node_limit`).
+Expressions render with every literal, and so every bind, replaced by `?`; scan
+locators and pushed predicates never render. The profile also lists the source
+permissions the execution's reads relied on. Oracle owns recording: once an
+attempt is classified, its profile is finished exactly once, on the terminal
+or on a failure before the stream opens, and handed to the
+`OracleBuildConfig.profiles` recorder, which the server wires to the process
+Scribe outbox as one `bifrost.system.query_profiles` row keyed by request id.
+Recording never blocks or fails the query, and a lost write is counted like any
+outbox loss; a run whose recording was lost reopens as
+`WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND`. `bifrost.system.query_profiles` is
+readable only by SYSTEM. Reopening by request id never reruns the query: the
+server reads one row as SYSTEM with a request-id bloom predicate and a
+`recorded_at` lower bound of `bifrost.oracle.query_profile_retention_days`
+(default 7), so an older profile is not found even before physical expiry,
+which the generic background expiration owner removes. Reopen authority is in
+[Resource and retained-data visibility](wyrd-security-posture.md#resource-and-retained-data-visibility).
+
 `bifrost.system.audit_log` is the authoritative retained audit history. Every
 audit event is staged in memory on the process Scribe outbox, whose one
 logical dispatcher cuts each tenant's writes into its fixed producer lanes keyed by

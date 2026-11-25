@@ -96,6 +96,17 @@ pub enum BuiltinTool {
     /// for the step's successors; only a step Agent may declare it.
     #[serde(rename = "publish")]
     Publish,
+    /// List one page of an exact Artifact's stored files without reading a
+    /// byte.
+    #[serde(rename = "artifacts.list_files")]
+    ArtifactsListFiles,
+    /// Copy one verified Artifact original into the invocation's `/work`.
+    #[serde(rename = "artifacts.download")]
+    ArtifactsDownload,
+    /// Read a bounded image or table selection of an Artifact file or a
+    /// workspace file, with its identity and digest.
+    #[serde(rename = "artifacts.open")]
+    ArtifactsOpen,
 }
 
 /// One tool of a registered external MCP server.
@@ -165,7 +176,7 @@ impl std::fmt::Display for ToolId {
 
 impl BuiltinTool {
     /// Every built-in, in catalog order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::CardsList,
         Self::CardsGet,
         Self::BifrostListTables,
@@ -178,6 +189,9 @@ impl BuiltinTool {
         Self::FsWrite,
         Self::CodeRun,
         Self::Publish,
+        Self::ArtifactsListFiles,
+        Self::ArtifactsDownload,
+        Self::ArtifactsOpen,
     ];
 
     /// The wire name, identical to the serde spelling.
@@ -196,6 +210,9 @@ impl BuiltinTool {
             Self::FsWrite => "fs.write",
             Self::CodeRun => "code.run",
             Self::Publish => "publish",
+            Self::ArtifactsListFiles => "artifacts.list_files",
+            Self::ArtifactsDownload => "artifacts.download",
+            Self::ArtifactsOpen => "artifacts.open",
         }
     }
 
@@ -217,18 +234,31 @@ impl BuiltinTool {
     }
 
     /// True for every tool that runs in the invocation's workspace: the
-    /// filesystem tools, `fs.write`, `code.run`, and `publish`. Without a
-    /// declared workspace they share a private scratch-only one.
+    /// filesystem tools, `fs.write`, `code.run`, `publish`,
+    /// `artifacts.download`, and `artifacts.open`. Without a declared
+    /// workspace they share a private scratch-only one.
     #[must_use]
     pub const fn uses_workspace(self) -> bool {
-        self.is_filesystem() || matches!(self, Self::FsWrite | Self::CodeRun | Self::Publish)
+        self.is_filesystem()
+            || matches!(
+                self,
+                Self::FsWrite
+                    | Self::CodeRun
+                    | Self::Publish
+                    | Self::ArtifactsDownload
+                    | Self::ArtifactsOpen
+            )
     }
 
     /// True for the tools that create files in private `/work` scratch,
-    /// `fs.write` and `code.run`. Selecting one gives the filesystem reading
-    /// tools something to read, so they need no declared input workspace.
+    /// `fs.write`, `code.run`, and `artifacts.download`. Selecting one gives
+    /// the filesystem reading tools something to read, so they need no
+    /// declared input workspace.
     pub const fn writes_scratch(self) -> bool {
-        matches!(self, Self::FsWrite | Self::CodeRun)
+        matches!(
+            self,
+            Self::FsWrite | Self::CodeRun | Self::ArtifactsDownload
+        )
     }
 }
 

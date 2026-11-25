@@ -1356,6 +1356,28 @@ impl Workspace {
         self.inputs.get(path).map(|input| &input.sources)
     }
 
+    /// The host path of regular workspace file `path`, its declared or
+    /// stored format, else the one its extension names, and, for an
+    /// `/inputs` file holding exactly one input's own bytes, that input's
+    /// slot: the original `artifacts.open` reports.
+    ///
+    /// # Errors
+    /// Returns [`Self::file`]'s refusals.
+    pub fn located(
+        &self,
+        path: &str,
+    ) -> Result<(PathBuf, Option<MediaFormat>, Option<SlotName>), ToolError> {
+        let (host, _) = self.file(path)?;
+        let input = self.inputs.get(path);
+        let format = input
+            .and_then(|input| input.format)
+            .or_else(|| super::evidence::extension_format(path));
+        let slot = input
+            .filter(|input| input.origin == Origin::Original && input.sources.len() == 1)
+            .and_then(|input| input.sources.first().cloned());
+        Ok((host, format, slot))
+    }
+
     /// `fs.list`: files under virtual directory `dir` with their sizes and,
     /// for `/inputs` files, the original slots they came from.
     ///

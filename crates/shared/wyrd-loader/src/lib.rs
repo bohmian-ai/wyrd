@@ -9,6 +9,7 @@ mod config;
 mod diagnose;
 mod error;
 mod extract;
+mod inspect;
 mod manifest;
 mod order;
 mod parse;
@@ -27,6 +28,7 @@ pub use extract::{
     EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction, lines, locates, quoted, units,
     zip_guard,
 };
+pub use inspect::{Image, TableSlice};
 pub use manifest::{ArtifactManifest, build_artifact_manifest};
 pub use parse::AuthoredCard;
 pub use repository::{head_commit, origin_remote};

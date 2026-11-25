@@ -1,0 +1,310 @@
+//! Artifact inspection wire contracts: `artifacts.list_files`,
+//! `artifacts.download`, and `artifacts.open`.
+//!
+//! Listing projects an exact Artifact's stored inventory without reading a
+//! byte; downloading transfers one verified original into an invocation's
+//! `/work`; opening returns a bounded, model-visible selection of one
+//! source with the identity, digest, and locations it consumed. The three are
+//! distinct operations with distinct budgets: a full download may be refused
+//! while a bounded open of the same file succeeds.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use skald_spec::MediaFormat;
+
+use crate::auth::Sha256Hex;
+use crate::reference::CardRef;
+
+/// Entries an inventory page or table selection returns when the caller
+/// names no limit.
+pub const DEFAULT_PAGE: u32 = 50;
+
+/// Most entries an inventory page or table selection returns, whatever the
+/// caller asks; byte, memory, and media ceilings may return fewer.
+pub const MAX_PAGE: u32 = 200;
+
+/// `artifacts.list_files`: one page of an exact Artifact's stored files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ListArtifactFilesRequest {
+    /// Exact Artifact Card reference.
+    pub card: CardRef,
+    /// Keep only paths starting with this prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// `next_cursor` of the previous page of this same listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Most files to return; [`DEFAULT_PAGE`] when absent, at most
+    /// [`MAX_PAGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// One page of stored files, in path order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ListArtifactFilesResponse {
+    /// The page's files.
+    pub files: Vec<ArtifactFile>,
+    /// Continues this listing, or `null` after its last file.
+    pub next_cursor: Option<String>,
+}
+
+/// One stored Artifact file as its inventory records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactFile {
+    /// Card-relative path.
+    pub path: String,
+    /// Stored length in bytes.
+    pub size_bytes: u64,
+    /// SHA-256 of the stored bytes.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub sha256: Sha256Hex,
+    /// The format its stored content type or extension names, if supported.
+    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+    pub format: Option<MediaFormat>,
+    /// The selections `artifacts.open` reads it with; empty when none.
+    pub read_kinds: Vec<ReadKind>,
+}
+
+/// A selection kind `artifacts.open` supports for a format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReadKind {
+    /// Bounded pixels.
+    Image,
+    /// Ordered cells.
+    Table,
+    /// Bounded text.
+    Text,
+}
+
+impl ReadKind {
+    /// The selections that read `format`, in preference order; none for an
+    /// unknown or unsupported one.
+    #[must_use]
+    pub fn of(format: Option<MediaFormat>) -> Vec<Self> {
+        match format {
+            Some(MediaFormat::Png | MediaFormat::Jpeg) => vec![Self::Image],
+            Some(MediaFormat::Csv) => vec![Self::Table, Self::Text],
+            Some(MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Json) => {
+                vec![Self::Text]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// One file of an exact Artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactFileRef {
+    /// Exact Artifact Card reference; results carry its UID.
+    pub card: CardRef,
+    /// Card-relative file path.
+    pub path: String,
+}
+
+/// What `artifacts.open` reads: exactly one source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactSource {
+    /// A stored file of an exact Artifact.
+    Artifact(ArtifactFileRef),
+    /// A file visible in the invocation's own workspace.
+    Workspace {
+        /// Absolute `/inputs` or `/work` path.
+        path: String,
+    },
+}
+
+/// `artifacts.open`: one source and one selection of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenArtifactRequest {
+    /// What to read.
+    pub source: ArtifactSource,
+    /// What part of it to read.
+    pub selection: ArtifactSelection,
+}
+
+/// Which part of a source `artifacts.open` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactSelection {
+    /// Bounded pixels of an image.
+    Image(ImageSelection),
+    /// Ordered cells of a table.
+    Table(TableSelection),
+}
+
+/// An image selection; an empty one is the whole image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ImageSelection {
+    /// Pixel region of the source image; `null` is the whole image.
+    #[serde(default)]
+    pub crop: Option<Crop>,
+}
+
+/// A pixel rectangle, origin top-left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Crop {
+    /// Left column.
+    pub x: u32,
+    /// Top row.
+    pub y: u32,
+    /// Width in pixels, at least one.
+    pub width: u32,
+    /// Height in pixels, at least one.
+    pub height: u32,
+}
+
+/// A table selection: projected columns and a bounded run of data rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TableSelection {
+    /// Header names to project, in the order returned; every column when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    /// `next_cursor` of a previous open of this same source and selection;
+    /// it carries the projection and limit, so neither is repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Most data rows; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// What `artifacts.open` read and returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenArtifactResult {
+    /// The source as requested.
+    pub source: ArtifactSource,
+    /// The exact Artifact file the bytes are, when known: the source itself,
+    /// or the original a workspace file still holds unchanged.
+    pub original: Option<ArtifactFileRef>,
+    /// SHA-256 of the whole source file.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub sha256: Sha256Hex,
+    /// Length of the whole source file in bytes.
+    pub size_bytes: u64,
+    /// The format the file was read as.
+    #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+    pub format: Option<MediaFormat>,
+    /// The selection actually read.
+    pub selection: ArtifactSelection,
+    /// The content read; an image's pixels travel beside this result as
+    /// native model media.
+    pub content: OpenedContent,
+    /// Continues this selection, or `null` when nothing follows.
+    pub next_cursor: Option<String>,
+    /// What the read could not show, such as a downscaled image.
+    pub limitations: Vec<String>,
+}
+
+/// The content of one open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenedContent {
+    /// The delivered image's dimensions; its pixels are the media.
+    Image(OpenedImage),
+    /// Ordered cells.
+    Table(OpenedTable),
+}
+
+/// The image delivered to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenedImage {
+    /// Delivered width in pixels.
+    pub width: u32,
+    /// Delivered height in pixels.
+    pub height: u32,
+    /// MIME type of the delivered media.
+    pub mime_type: String,
+}
+
+/// Ordered cells of a bounded run of data rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenedTable {
+    /// Projected header names, in cell order.
+    pub columns: Vec<String>,
+    /// The rows read.
+    pub rows: Vec<TableRow>,
+}
+
+/// One source row's projected cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TableRow {
+    /// One-based source row number; the header is row 1.
+    pub row: u64,
+    /// Cell text in [`OpenedTable::columns`] order.
+    pub cells: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Sources and selections are single-key tagged objects, so a request
+    /// can never mix two sources.
+    ///
+    /// # Panics
+    /// Panics when the wire forms change or a mixed source is accepted.
+    #[test]
+    fn open_requests_take_exactly_one_source_and_selection() {
+        let request: OpenArtifactRequest = serde_json::from_value(json!({
+            "source": {"workspace": {"path": "/inputs/a.png"}},
+            "selection": {"image": {"crop": {"x": 1, "y": 0, "width": 2, "height": 2}}},
+        }))
+        .expect("a workspace image request parses");
+        assert_eq!(
+            request.selection,
+            ArtifactSelection::Image(ImageSelection {
+                crop: Some(Crop {
+                    x: 1,
+                    y: 0,
+                    width: 2,
+                    height: 2
+                })
+            })
+        );
+        assert!(
+            serde_json::from_value::<ArtifactSource>(json!({
+                "workspace": {"path": "/inputs/a.png"},
+                "artifact": {"card": {"kind": "Artifact", "name": "a", "version": "1.0.0"}, "path": "a.png"},
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(ArtifactSelection::Image(ImageSelection::default()))
+                .expect("serializes"),
+            json!({"image": {"crop": null}})
+        );
+    }
+}

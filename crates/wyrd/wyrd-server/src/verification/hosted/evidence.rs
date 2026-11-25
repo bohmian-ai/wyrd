@@ -491,6 +491,20 @@ impl TenantEvidence {
         path: Option<&str>,
     ) -> Result<StoredFile, BlockError> {
         let inventory = self.inventory(card).await?;
+        self.file_in(&inventory, path)
+    }
+
+    /// The stored metadata of the file `path` names in `inventory`, or its
+    /// only file when `path` is `None`.
+    ///
+    /// # Errors
+    /// Returns [`BlockError::Terminal`] for a path the inventory does not
+    /// hold or a malformed inventory row.
+    pub(super) fn file_in(
+        &self,
+        inventory: &ArtifactInventory,
+        path: Option<&str>,
+    ) -> Result<StoredFile, BlockError> {
         let entry = match path {
             Some(path) => inventory.files.get(path),
             None if inventory.files.len() == 1 => inventory.files.values().next(),
@@ -499,10 +513,7 @@ impl TenantEvidence {
         .ok_or_else(|| terminal("the Artifact holds no such file; name one of its paths"))?;
         let size = u64::try_from(entry.size_bytes)
             .map_err(|_| terminal("the Artifact file has a negative stored size"))?;
-        let sha256 = base64::engine::general_purpose::STANDARD
-            .decode(&entry.sha256)
-            .ok()
-            .and_then(|digest| Sha256Hex::new(&hex::encode(digest)).ok())
+        let sha256 = stored_digest(entry)
             .ok_or_else(|| terminal("the Artifact file has a malformed stored digest"))?;
         let tenant = self.caller.data_tenant_id;
         let object = tenant_path::validate(
@@ -519,6 +530,34 @@ impl TenantEvidence {
                 .as_deref()
                 .and_then(|mime| mime.parse().ok()),
         })
+    }
+
+    /// The UID and stored files of exact Artifact `card`, under the
+    /// caller's own audited `card:read` decision made for this use.
+    ///
+    /// # Errors
+    /// Returns [`Self::inventory`]'s errors.
+    pub(super) async fn artifact_inventory(
+        &self,
+        card: &CardRef,
+    ) -> Result<Arc<ArtifactInventory>, BlockError> {
+        self.inventory(card).await
+    }
+
+    /// The verified bytes of `file`.
+    ///
+    /// # Errors
+    /// Returns [`Self::stored`]'s errors.
+    pub(super) async fn load(&self, file: &StoredFile) -> Result<Loaded, BlockError> {
+        self.stored(&file.object, file.size, &file.sha256).await
+    }
+
+    /// The declaration pinned under `slot` for the admitted execution, if
+    /// any.
+    pub(super) fn declared(&self, slot: &SlotName) -> Option<InputDeclaration> {
+        lock(&self.slots)
+            .upgrade()
+            .and_then(|pinned| pinned.get(slot).cloned())
     }
 
     /// The UID and server-authoritative files of exact Artifact `card`.
@@ -629,11 +668,38 @@ impl TenantEvidence {
 }
 
 /// One exact Artifact's resolved identity and completed files.
-struct ArtifactInventory {
+pub(super) struct ArtifactInventory {
     /// The Card's UID, the namespace of its stored files.
-    uid: CardUid,
+    pub(super) uid: CardUid,
     /// Completed files by Card-relative path.
-    files: BTreeMap<String, StoredArtifactEntry>,
+    pub(super) files: BTreeMap<String, StoredArtifactEntry>,
+}
+
+/// The SHA-256 a stored inventory row records in base64, or `None` when
+/// malformed.
+pub(super) fn stored_digest(entry: &StoredArtifactEntry) -> Option<Sha256Hex> {
+    base64::engine::general_purpose::STANDARD
+        .decode(&entry.sha256)
+        .ok()
+        .and_then(|digest| Sha256Hex::new(&hex::encode(digest)).ok())
+}
+
+/// The format a stored inventory row's content type names, or else the one
+/// its path's extension names, as `artifacts.list_files` and
+/// `artifacts.open` read it; staging keeps only the stored content type.
+pub(super) fn stored_format(entry: &StoredArtifactEntry) -> Option<MediaFormat> {
+    entry
+        .content_type
+        .as_deref()
+        .and_then(|mime| mime.parse().ok())
+        .or_else(|| extension_format(entry.relative_path.as_str()))
+}
+
+/// The format `path`'s extension names, if supported.
+pub(super) fn extension_format(path: &str) -> Option<MediaFormat> {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str()?.parse().ok())
 }
 
 /// One evidence file's stored metadata: a completed File upload's recorded
@@ -644,7 +710,7 @@ pub(super) struct StoredFile {
     /// Expected length in bytes.
     pub(super) size: u64,
     /// Expected SHA-256.
-    sha256: Sha256Hex,
+    pub(super) sha256: Sha256Hex,
     /// The declared format, or the media format an Artifact file's stored
     /// content type names, if supported.
     pub(super) format: Option<MediaFormat>,

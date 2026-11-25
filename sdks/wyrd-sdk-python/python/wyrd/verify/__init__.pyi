@@ -422,6 +422,9 @@ BuiltinTool: TypeAlias = Literal[
     "fs.write",
     "code.run",
     "publish",
+    "artifacts.list_files",
+    "artifacts.download",
+    "artifacts.open",
 ]
 
 class ExternalTool(TypedDict):

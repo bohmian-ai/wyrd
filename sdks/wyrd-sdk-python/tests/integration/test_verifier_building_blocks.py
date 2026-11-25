@@ -28,6 +28,7 @@ selected mounts so each journey asserts exactly what the tools returned.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import io
@@ -36,10 +37,12 @@ import json
 import runpy
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import tracemalloc
+import zlib
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -2302,3 +2305,174 @@ def test_docsite_investigate_example(refund_reader: WyrdTestServer) -> None:
     with pytest.raises(WyrdError) as refused:
         verify.Execution.connect(program["execution_id"], client=foreign).details()
     assert refused.value.code == "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"
+
+
+def png(width: int, height: int, pixels: Sequence[tuple[int, int, int]]) -> bytes:
+    """An 8-bit RGB PNG of ``pixels`` in row order, each row unfiltered."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    rows = b"".join(
+        b"\x00" + bytes(channel for pixel in pixels[y * width : (y + 1) * width] for channel in pixel)
+        for y in range(height)
+    )
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def png_pixels(data: bytes) -> tuple[int, int, list[tuple[int, ...]]]:
+    """The width, height and RGB(A) pixels of an 8-bit non-interlaced PNG, every row filter undone."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    at, idat, header = 8, b"", b""
+    while at < len(data):
+        [length] = struct.unpack(">I", data[at : at + 4])
+        kind, body = data[at + 4 : at + 8], data[at + 8 : at + 8 + length]
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + length
+    width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", header)
+    assert (depth, interlace) == (8, 0) and color in (2, 6), header
+    channels = 3 if color == 2 else 4
+    stride = width * channels
+    raw, previous, out = zlib.decompress(idat), bytearray(stride), []
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for x in range(stride):
+            left = line[x - channels] if x >= channels else 0
+            up, corner = previous[x], previous[x - channels] if x >= channels else 0
+            if kind == 1:
+                line[x] = (line[x] + left) & 0xFF
+            elif kind == 2:
+                line[x] = (line[x] + up) & 0xFF
+            elif kind == 3:
+                line[x] = (line[x] + (left + up) // 2) & 0xFF
+            elif kind == 4:
+                estimate = left + up - corner
+                nearest = min(
+                    (abs(estimate - left), 0, left),
+                    (abs(estimate - up), 1, up),
+                    (abs(estimate - corner), 2, corner),
+                )[2]
+                line[x] = (line[x] + nearest) & 0xFF
+        out.extend(tuple(line[x : x + channels]) for x in range(0, stride, channels))
+        previous = line
+    return width, height, out
+
+
+PLOT_PIXELS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (9, 9, 9), (1, 2, 3), (4, 5, 6), (7, 8, 9), (250, 250, 250)]
+"""A 4 × 2 plot's pixels in row order, each distinct so a crop is checkable."""
+
+PREDICTIONS = "id,label,score\n1,churn,0.91\n2,stay,0.12\n3,churn,0.77\n"
+"""A published prediction table with one header row and three data rows."""
+
+TRIAL_OUTPUTS = {"kind": "Artifact", "name": "trial-outputs", "version": "1.0.0"}
+"""The exact Artifact ``outputs-desk`` mounts."""
+
+
+def sent_images(bodies: Sequence[dict[str, Any]]) -> list[bytes]:
+    """Every image the model was sent across ``bodies``, decoded from its ``data:`` URL, each once in order."""
+    found: list[bytes] = []
+    for body in bodies:
+        for message in body["messages"]:
+            content = message.get("content")
+            for part in content if isinstance(content, list) else []:
+                url = part.get("image_url", {}).get("url", "") if part.get("type") == "image_url" else ""
+                if url.startswith("data:image/png;base64,"):
+                    image = base64.b64decode(url.split(",", 1)[1])
+                    if image not in found:
+                        found.append(image)
+    return found
+
+
+def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    plot = png(4, 2, PLOT_PIXELS)
+    source = tree(tmp_path / "source", {"plots/roc.png": plot, "tables/predictions.csv": PREDICTIONS})
+    cards.upload_artifact(source, pinned_upload("trial-outputs"))
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "outputs-desk")
+    plot_file = {"artifact": {"card": TRIAL_OUTPUTS, "path": "plots/roc.png"}}
+    table_file = {"artifact": {"card": TRIAL_OUTPUTS, "path": "tables/predictions.csv"}}
+    asked = len(receiver.to("/v1/chat/completions"))
+
+    [listed, whole, cropped, rows] = probe.play(
+        ("artifacts.list_files", {"card": TRIAL_OUTPUTS}),
+        ("artifacts.open", {"source": plot_file, "selection": {"image": {}}}),
+        (
+            "artifacts.open",
+            {
+                "source": {"workspace": {"path": "/inputs/outputs/plots/roc.png"}},
+                "selection": {"image": {"crop": {"x": 1, "y": 0, "width": 2, "height": 2}}},
+            },
+        ),
+        (
+            "artifacts.open",
+            {"source": table_file, "selection": {"table": {"columns": ["id", "score"], "limit": 2}}},
+        ),
+    )[0]
+    bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
+
+    # Listing projects the stored inventory and transfers no original.
+    digest = hashlib.sha256(plot).hexdigest()
+    assert listed == {
+        "files": [
+            {
+                "path": "plots/roc.png",
+                "size_bytes": len(plot),
+                "sha256": digest,
+                "format": "png",
+                "read_kinds": ["image"],
+            },
+            {
+                "path": "tables/predictions.csv",
+                "size_bytes": len(PREDICTIONS),
+                "sha256": hashlib.sha256(PREDICTIONS.encode()).hexdigest(),
+                "format": "csv",
+                "read_kinds": ["table", "text"],
+            },
+        ],
+        "next_cursor": None,
+    }
+    assert not sent_images(bodies[:2]), "listing sent the model no image"
+
+    # The model receives the original plot's actual pixels, then the cropped region's.
+    [original, region] = sent_images(bodies)
+    assert original == plot
+    assert png_pixels(region) == (2, 2, [PLOT_PIXELS[1], PLOT_PIXELS[2], PLOT_PIXELS[5], PLOT_PIXELS[6]])
+    uid = whole["original"]["card"]["uid"]
+    exact = {**TRIAL_OUTPUTS, "uid": uid}
+    assert whole["original"] == {"card": exact, "path": "plots/roc.png"}
+    assert (whole["sha256"], whole["size_bytes"], whole["format"]) == (digest, len(plot), "png")
+    assert whole["content"] == {"image": {"width": 4, "height": 2, "mime_type": "image/png"}}
+    assert whole["selection"] == {"image": {"crop": None}}
+    assert whole["limitations"] == []
+    assert cropped["source"] == {"workspace": {"path": "/inputs/outputs/plots/roc.png"}}
+    assert cropped["original"] == {"card": exact, "path": "plots/roc.png"}
+    assert cropped["sha256"] == digest
+    assert cropped["selection"] == {"image": {"crop": {"x": 1, "y": 0, "width": 2, "height": 2}}}
+    assert cropped["content"] == {"image": {"width": 2, "height": 2, "mime_type": "image/png"}}
+
+    # The table arrives as its ordered projected cells with source row locators, and continues.
+    assert rows["original"] == {"card": exact, "path": "tables/predictions.csv"}
+    assert rows["content"]["table"]["columns"] == ["id", "score"]
+    assert rows["content"]["table"]["rows"] == [
+        {"row": 2, "cells": ["1", "0.91"]},
+        {"row": 3, "cells": ["2", "0.12"]},
+    ]
+    assert rows["next_cursor"]
+    assert "0.91" in json.dumps(bodies[-1]["messages"]), "the model was sent the cells"
+    [rest] = probe.play(
+        ("artifacts.open", {"source": table_file, "selection": {"table": {"cursor": rows["next_cursor"]}}})
+    )[0]
+    assert rest["content"]["table"]["columns"] == ["id", "score"]
+    assert rest["content"]["table"]["rows"] == [{"row": 4, "cells": ["3", "0.77"]}]
+    assert rest["next_cursor"] is None

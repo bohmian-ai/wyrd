@@ -54,6 +54,38 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    listing alone transfers no originals. Tier 1 real storage/hosted/provider journey
    plus reader Tier 2 tests. Current missing open/media behavior should fail first;
    a descriptor/path-only fixture cannot pass.
+   - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_verifier_building_blocks.py::test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells`
+     (fixtures `fixtures/cards/artifact_workspaces/{artifact-probe,outputs-desk-check,outputs-desk}.yaml`).
+     A real uploaded Artifact is mounted at `/inputs/outputs`. The hosted Agent
+     lists it, then opens the whole plot from the Artifact, a crop of the mounted
+     `/inputs` copy and two projected CSV rows, and follows `next_cursor`. The
+     assertions decode the `image_url` parts of the captured OpenAI request
+     bodies. They check that the original PNG bytes arrive exactly, that the
+     crop's actual 2×2 pixels arrive, that no image is sent before the first
+     open, and that the cells are in the request. They also check the exact
+     original Card (with UID), path, digest, source row numbers and the
+     cursor's continuation.
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells'`
+     after `mise run py:setup`.
+     RED: the dispatch arms for the three new built-ins refused the call, and
+     the test failed at `:2426` because `listed` was the tool failure, not the
+     inventory. GREEN: 1 passed.
+   - Tier 2: `crates/shared/wyrd-loader/src/inspect.rs::tests::{crops_are_exact_regions_and_round_trip_as_png,shrinking_averages_boxes,table_slices_project_and_continue}`
+     and `crates/wyrd-spec/src/registry/inspection.rs::tests::open_requests_take_exactly_one_source_and_selection`.
+     Commands: `mise exec -- cargo nextest run --locked -p wyrd-loader --lib -E 'test(inspect)'`
+     (3 passed) and `mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(inspection)'`
+     (1 passed). These were written alongside the readers, not before them.
+   - Limitations: an Artifact source is read whole and verified through
+     `TenantEvidence::load` (bounded by the input file limit and charged to
+     memory). A workspace source is read whole without a memory charge, and
+     decoded pixels are uncharged. Both are marked `ponytail:` and are revisited
+     in scenario 4. Table reads cover CSV only. `artifacts.download` is still a
+     refusing placeholder (scenario 2). Listing and open fall back to the file
+     extension when the stored content type names no format. Mounted-input
+     staging keeps the content type alone, because applying the fallback there
+     changed evidence views and failed
+     `test_uploaded_artifacts_are_reused_by_service_judges` and
+     `test_a_judge_cites_the_evidence_its_tools_returned`.
 2. **Discover and consume a downloaded original** (REQ-007, REQ-014–016).
    Produce two Runs using TASK-003A and existing Artifact declaration, then invoke a
    reviewer without prebound outputs. It searches finished/recording-complete,

@@ -42,15 +42,22 @@ use vala_verify::blocks::{
     ToolLimits, ToolSession, hold_permit, tool_error,
 };
 use wyrd_runtime::Permission;
+use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
-use wyrd_spec::registry::ListCardsRequest;
+use wyrd_spec::registry::{
+    ArtifactFile, ArtifactFileRef, ArtifactSource, ListArtifactFilesRequest,
+    ListArtifactFilesResponse, ListCardsRequest, OpenArtifactRequest, OpenArtifactResult, ReadKind,
+};
+use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
-use super::evidence::TenantEvidence;
+use super::evidence::{StoredFile, TenantEvidence, extension_format, stored_digest, stored_format};
+use super::inspection::{Selection, decode_cursor, encode_cursor, page, refused};
 use super::publications::{Publications, PublishCall};
 use super::sandbox::Sandbox;
 use super::workspace::{Search, View, Workspace, Workspaces};
@@ -247,6 +254,7 @@ impl AgentToolset for HostedTools {
         };
         let references = EvidenceReferences::new();
         let invocation = Arc::new(Invocation {
+            evidence: Arc::clone(&self.evidence),
             references: references.clone(),
             state: self.state.clone(),
             caller: self.caller.clone(),
@@ -343,16 +351,19 @@ struct Invocation {
     envelopes: Envelopes,
     /// The evidence references this attempt's evidence views issue.
     references: EvidenceReferences,
+    /// The execution's evidence reader, through which every Artifact file
+    /// is listed and read under the caller's audited `card:read`.
+    evidence: Arc<TenantEvidence>,
 }
 
 impl Invocation {
     /// Run `tool` with `args` as the accepted caller for provider tool call
-    /// `call_id`, when it is known, timed as one [`Envelope::Tool`];
-    /// `code.run` gets `bridge` for its nested `call_tool` requests.
+    /// `call_id`, when it is known, timed as one [`Envelope::Tool`], keeping
+    /// only its JSON value; `code.run` gets `bridge` for its nested
+    /// `call_tool` requests.
     ///
     /// # Errors
-    /// Returns the tool-invoke denial before anything runs, then argument,
-    /// domain authorization, and execution failures.
+    /// Returns [`Self::content`] failures.
     async fn call(
         &self,
         tool: BuiltinTool,
@@ -360,12 +371,30 @@ impl Invocation {
         args: Value,
         bridge: Option<&ToolBridge>,
     ) -> Result<Value, ToolError> {
+        self.content(tool, call_id, args, bridge)
+            .await
+            .map(|output| output.value)
+    }
+
+    /// [`Self::call`], keeping the media `artifacts.open` returns.
+    ///
+    /// # Errors
+    /// Returns the tool-invoke denial before anything runs, then argument,
+    /// domain authorization, and execution failures.
+    async fn content(
+        &self,
+        tool: BuiltinTool,
+        call_id: Option<&str>,
+        args: Value,
+        bridge: Option<&ToolBridge>,
+    ) -> Result<ToolOutput, ToolError> {
         self.envelopes
             .time(Envelope::Tool, self.dispatch(tool, call_id, args, bridge))
             .await
     }
 
-    /// Authorize `tool` for the accepted caller, then run it with `args`.
+    /// Authorize `tool` for the accepted caller, then run it with `args`;
+    /// only `artifacts.open` returns media beside its value.
     ///
     /// # Errors
     /// Returns the tool-invoke denial before anything runs, then argument,
@@ -376,7 +405,7 @@ impl Invocation {
         call_id: Option<&str>,
         args: Value,
         bridge: Option<&ToolBridge>,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<ToolOutput, ToolError> {
         audit::authorize(
             &self.state,
             &self.caller,
@@ -385,7 +414,12 @@ impl Invocation {
             tool.as_str(),
         )
         .map_err(|error| tool_error(&error))?;
-        match tool {
+        let value = match tool {
+            BuiltinTool::ArtifactsOpen => return self.open(parse(args)?).await,
+            BuiltinTool::ArtifactsListFiles => self.list_files(parse(args)?).await,
+            BuiltinTool::ArtifactsDownload => Err(invocation(
+                "artifacts.download is not available yet".to_owned(),
+            )),
             BuiltinTool::CardsList => {
                 let request: ListCardsRequest = parse(args)?;
                 to_value(list_cards_for(&self.state, &self.caller, request).await)
@@ -469,7 +503,174 @@ impl Invocation {
                 })?;
                 self.publish(call_id, parse(args)?).await
             }
+        };
+        value.map(ToolOutput::from)
+    }
+
+    /// `artifacts.list_files`: one page of exact Artifact `card`'s stored
+    /// files in path order, under the caller's audited `card:read`, reading
+    /// no byte of them.
+    ///
+    /// # Errors
+    /// Returns the Card read refusal, a `cursor` refusal for a cursor
+    /// another listing issued, and a malformed stored digest.
+    async fn list_files(&self, request: ListArtifactFilesRequest) -> Result<Value, ToolError> {
+        let inventory = self
+            .evidence
+            .artifact_inventory(&request.card)
+            .await
+            .map_err(blocked)?;
+        let prefix = request.prefix.unwrap_or_default();
+        let start = match &request.cursor {
+            Some(cursor) => {
+                let position: ListPosition = decode_cursor(cursor)?;
+                if position.uid != inventory.uid || position.prefix != prefix {
+                    return Err(refused(
+                        "cursor",
+                        "cursor",
+                        "the cursor continues a different listing; repeat its card and prefix"
+                            .to_owned(),
+                    ));
+                }
+                std::ops::Bound::Excluded(position.after)
+            }
+            None => std::ops::Bound::Included(prefix.clone()),
+        };
+        let limit = page(request.limit) as usize;
+        let mut matching = inventory
+            .files
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(&prefix));
+        let mut files = Vec::with_capacity(limit);
+        for (path, entry) in matching.by_ref().take(limit) {
+            let format = stored_format(entry);
+            files.push(ArtifactFile {
+                path: path.clone(),
+                size_bytes: u64::try_from(entry.size_bytes).unwrap_or_default(),
+                sha256: stored_digest(entry).ok_or_else(|| {
+                    invocation("the Artifact file has a malformed stored digest".to_owned())
+                })?,
+                format,
+                read_kinds: ReadKind::of(format),
+            });
         }
+        let next_cursor = match (matching.next(), files.last()) {
+            (Some(_), Some(last)) => Some(encode_cursor(&ListPosition {
+                uid: inventory.uid.clone(),
+                prefix,
+                after: last.path.clone(),
+            })),
+            _ => None,
+        };
+        to_value(Ok(ListArtifactFilesResponse { files, next_cursor }))
+    }
+
+    /// `artifacts.open`: one bounded selection of an Artifact file or a
+    /// workspace file, with the source's digest and, when the bytes are an
+    /// exact Artifact file's, that original; an image's pixels are media.
+    ///
+    /// An Artifact source is read through [`TenantEvidence`], verified
+    /// against its stored size and digest. A workspace `/inputs` file
+    /// reports its mounted Artifact original only after a fresh audited
+    /// `card:read` and only while its bytes still match that original.
+    ///
+    /// # Errors
+    /// Returns the Card read refusal, workspace path refusals, and the
+    /// selection refusals of [`Selection::read`].
+    async fn open(&self, request: OpenArtifactRequest) -> Result<ToolOutput, ToolError> {
+        let (bytes, sha256, original, format) = match &request.source {
+            ArtifactSource::Artifact(file) => {
+                let (original, stored) = self.original(&file.card, &file.path).await?;
+                let loaded = self.evidence.load(&stored).await.map_err(blocked)?;
+                let format = stored.format.or_else(|| extension_format(&file.path));
+                (loaded.bytes, stored.sha256, Some(original), format)
+            }
+            ArtifactSource::Workspace { path } => {
+                let (host, format, slot) = self.workspace()?.located(path)?;
+                // ponytail: the workspace file is read whole, bounded by
+                // the input and /work file limits but not memory-charged;
+                // stream it when large opens measurably pressure memory.
+                let bytes = self
+                    .blocking(None, move || std::fs::read(host))
+                    .await?
+                    .map_err(|error| {
+                        invocation(format!("the workspace file cannot be read: {error}"))
+                    })?;
+                let sha256 = Sha256Hex::digest(&bytes);
+                let original = match slot.and_then(|slot| self.evidence.declared(&slot)) {
+                    Some(InputDeclaration::Artifact {
+                        artifact,
+                        path: Some(file),
+                    }) => {
+                        let (original, stored) = self.original(&artifact, &file).await?;
+                        (stored.sha256 == sha256).then_some(original)
+                    }
+                    _ => None,
+                };
+                (bytes, sha256, original, format)
+            }
+        };
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let result_max_bytes = self.limits.tool_result_max_bytes;
+        let selection = request.selection;
+        let selected = self
+            .blocking(None, move || {
+                Selection {
+                    bytes: &bytes,
+                    sha256,
+                    format,
+                    result_max_bytes,
+                }
+                .read(selection)
+            })
+            .await??;
+        let value = to_value(Ok(OpenArtifactResult {
+            source: request.source,
+            original,
+            sha256,
+            size_bytes,
+            format,
+            selection: selected.selection,
+            content: selected.content,
+            next_cursor: selected.next_cursor,
+            limitations: selected.limitations,
+        }))?;
+        Ok(ToolOutput {
+            value,
+            media: selected.media.into_iter().collect(),
+        })
+    }
+
+    /// File `path` of exact Artifact `card`, after the caller's audited
+    /// `card:read`, as the original it is and its stored metadata.
+    ///
+    /// # Errors
+    /// Returns the Card read refusal and a path the Artifact lacks.
+    async fn original(
+        &self,
+        card: &CardRef,
+        path: &str,
+    ) -> Result<(ArtifactFileRef, StoredFile), ToolError> {
+        let inventory = self
+            .evidence
+            .artifact_inventory(card)
+            .await
+            .map_err(blocked)?;
+        let stored = self
+            .evidence
+            .file_in(&inventory, Some(path))
+            .map_err(blocked)?;
+        let card = CardRef {
+            uid: Some(inventory.uid.clone()),
+            ..card.clone()
+        };
+        Ok((
+            ArtifactFileRef {
+                card,
+                path: path.to_owned(),
+            },
+            stored,
+        ))
     }
 
     /// Authorize the external tool `id` of the pinned `card` for the
@@ -789,13 +990,25 @@ impl AgentTool for Builtin {
         self.invocation.call(self.tool, None, args, None).await
     }
 
-    /// Authorize, then run the tool for provider tool call `call_id`.
+    /// Authorize, then run the tool for provider tool call `call_id`,
+    /// keeping only its JSON value.
     ///
     /// # Errors
     /// Returns [`Invocation::call`] failures.
     async fn invoke_call(&self, call_id: &str, args: Value) -> Result<Value, ToolError> {
         self.invocation
             .call(self.tool, Some(call_id), args, None)
+            .await
+    }
+
+    /// Authorize, then run the tool for a model's provider call `call_id`,
+    /// keeping the images `artifacts.open` returns.
+    ///
+    /// # Errors
+    /// Returns [`Invocation::content`] failures.
+    async fn invoke_content(&self, call_id: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        self.invocation
+            .content(self.tool, Some(call_id), args, None)
             .await
     }
 }
@@ -868,6 +1081,27 @@ impl CodeTool for Invocation {
     async fn run(&self, args: Value, bridge: ToolBridge) -> Result<Value, ToolError> {
         self.call(BuiltinTool::CodeRun, None, args, Some(&bridge))
             .await
+    }
+}
+
+/// Where an `artifacts.list_files` listing continues: the exact Artifact,
+/// the prefix, and the last path returned.
+#[derive(serde::Serialize, Deserialize)]
+struct ListPosition {
+    /// The listed Artifact's UID.
+    uid: CardUid,
+    /// The listing's path prefix.
+    prefix: String,
+    /// The last path the previous page returned.
+    after: String,
+}
+
+/// The tool failure of evidence failure `error`: a refusal the model can
+/// correct, or the host's own capacity or availability stop.
+fn blocked(error: BlockError) -> ToolError {
+    match error {
+        BlockError::Terminal { reason } => refused("artifact_read", "source", reason),
+        other => host_stop(other),
     }
 }
 
@@ -1029,6 +1263,59 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
                 "value": {"description": "Any JSON value, null included."}
             }, "required": ["name"], "additionalProperties": false}),
         ),
+        BuiltinTool::ArtifactsListFiles => (
+            "List one page of an exact Artifact Card's stored files in path order without \
+             reading them: each file's `path`, `size_bytes`, `sha256`, `format`, and the \
+             `read_kinds` artifacts.open can select. `prefix` keeps paths starting with it; \
+             `limit` defaults to 50 and is at most 200; pass `next_cursor` back as `cursor`, \
+             with the same card and prefix, for the next page.",
+            json!({"type": "object", "properties": {
+                "card": card_ref(),
+                "prefix": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            }, "required": ["card"], "additionalProperties": false}),
+        ),
+        BuiltinTool::ArtifactsDownload => (
+            "Copy one verified Artifact original into /work.",
+            json!({"type": "object"}),
+        ),
+        BuiltinTool::ArtifactsOpen => (
+            "Open a bounded selection of one file and see it: `source` is exactly one of \
+             `artifact` (an exact Artifact `card` and file `path`) or `workspace` (an /inputs \
+             or /work `path`). `selection` is `image` (optional pixel `crop` {x, y, width, \
+             height}), whose actual pixels you receive as an image, or `table` (CSV: optional \
+             `columns` by header name and `limit` rows, default 50, at most 200; or only the \
+             `cursor` a previous open returned). Returns the source's `sha256`, `size_bytes`, \
+             `format`, its exact Artifact `original` when the bytes are one, the `content` read \
+             (image dimensions, or table `columns` and `rows` with one-based source `row` \
+             numbers, the header being row 1), `next_cursor`, and `limitations`, such as an \
+             image downscaled to fit the result limit.",
+            json!({"type": "object", "properties": {
+                "source": {"type": "object", "properties": {
+                    "artifact": {"type": "object", "properties": {
+                        "card": card_ref(),
+                        "path": {"type": "string"}
+                    }, "required": ["card", "path"], "additionalProperties": false},
+                    "workspace": {"type": "object", "properties": {"path": path}, "required": ["path"], "additionalProperties": false}
+                }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false},
+                "selection": {"type": "object", "properties": {
+                    "image": {"type": "object", "properties": {
+                        "crop": {"type": "object", "properties": {
+                            "x": {"type": "integer", "minimum": 0},
+                            "y": {"type": "integer", "minimum": 0},
+                            "width": {"type": "integer", "minimum": 1},
+                            "height": {"type": "integer", "minimum": 1}
+                        }, "required": ["x", "y", "width", "height"], "additionalProperties": false}
+                    }, "additionalProperties": false},
+                    "table": {"type": "object", "properties": {
+                        "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                        "cursor": {"type": "string"}
+                    }, "additionalProperties": false}
+                }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false}
+            }, "required": ["source", "selection"], "additionalProperties": false}),
+        ),
         _ => {
             return crate::mcp::cards::descriptors()
                 .into_iter()
@@ -1044,6 +1331,16 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
         }
     };
     (description.to_owned(), schema)
+}
+
+/// The argument schema of an exact Card reference.
+fn card_ref() -> Value {
+    json!({"type": "object", "properties": {
+        "kind": {"type": "string"},
+        "name": {"type": "string"},
+        "version": {"type": "string"},
+        "uid": {"type": "string"}
+    }, "required": ["kind", "name", "version"], "additionalProperties": false})
 }
 
 /// Deserialize `args` into a tool's closed arguments.

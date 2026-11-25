@@ -482,7 +482,7 @@ def probe_turn(messages: list[dict]) -> dict:
     returned, the probe answers ``done`` with every tool message's content,
     decoded when it is JSON.
     """
-    [prompt] = [each["content"] for each in messages if each.get("role") == "user"]
+    prompt = next(each["content"] for each in messages if each.get("role") == "user")
     script = json.loads(prompt.split("FS PROBE: ", 1)[1])
     returned = [each["content"] for each in messages if each.get("role") == "tool"]
     if len(returned) < len(script):

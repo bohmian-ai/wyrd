@@ -1,0 +1,22 @@
+# Plays the Artifact and file tool calls its script names, one per turn, and returns every result.
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: artifact-probe
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [artifacts.list_files, artifacts.download, artifacts.open, fs.list, fs.write]
+  run_config: {max_iterations: 24}
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: "FS PROBE: {{script}}"
+    response_format:
+      type: object
+      properties:
+        done: {type: boolean}
+        results: {type: array}
+      required: [done, results]

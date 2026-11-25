@@ -59,8 +59,15 @@ async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
         None,
     )
     .expect("workspace materializes");
+    let state = state().await;
     Invocation {
-        state: state().await,
+        evidence: Arc::new(TenantEvidence::new(
+            state.clone(),
+            caller.clone(),
+            limits,
+            wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        )),
+        state,
         caller,
         workspace: Some(Arc::new(workspace)),
         sandbox: idle_sandbox(limits).await,

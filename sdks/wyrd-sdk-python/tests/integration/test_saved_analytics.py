@@ -78,13 +78,7 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     assert stale.value.code == "WYRD_ANALYTICS_409_REVISION_CONFLICT"
     assert author.revision(query_id, 1)["title"] == "requests"
     assert len(author.revisions(query_id)["revisions"]) == 2
-    assert {
-        asset["summary"]["id"] if "summary" in asset else asset["id"]
-        for asset in author.list()["assets"]
-    } >= {
-        query_id,
-        board_id,
-    }
+    assert {asset["id"] for asset in author.list()["assets"]} >= {query_id, board_id}
 
     with pytest.raises(WyrdError) as hidden:
         teammate.get(board_id)

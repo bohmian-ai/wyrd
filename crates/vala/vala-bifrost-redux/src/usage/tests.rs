@@ -212,7 +212,7 @@ fn encodings_and_slices_count_their_expanded_logical_values() {
         7,
         "a sliced run array counts its visible logical rows"
     );
-    let sliced: ArrayRef = Arc::new(StringArray::from(values)).slice(2, 3);
+    let sliced: ArrayRef = Arc::new(StringArray::from(values).slice(2, 3));
     assert_eq!(
         bytes_of(Field::new("s", DataType::Utf8, true), sliced),
         12,
@@ -234,7 +234,7 @@ fn containers_recurse_over_visible_values_and_keys() {
         bytes_of(Field::new("l", DataType::List(item), true), Arc::new(list.clone())),
         16
     );
-    let sliced: ArrayRef = Arc::new(list).slice(1, 2);
+    let sliced: ArrayRef = Arc::new(list.slice(1, 2));
     assert_eq!(
         bytes_of(Field::new("l", sliced.data_type().clone(), true), sliced),
         0,

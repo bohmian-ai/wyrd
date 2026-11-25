@@ -447,12 +447,8 @@ fn add_runs<R: RunEndIndexType>(
     out: &mut [u64],
 ) -> Result<(), String> {
     let values = child_sizes(value_field, runs.values())?;
-    let logical: Vec<usize> = (0..out.len()).collect();
-    let physical = runs
-        .get_physical_indices(&logical)
-        .map_err(|error| error.to_string())?;
-    for (size, index) in out.iter_mut().zip(physical) {
-        *size += values[index];
+    for (row, size) in out.iter_mut().enumerate() {
+        *size += values[runs.get_physical_index(row)];
     }
     Ok(())
 }

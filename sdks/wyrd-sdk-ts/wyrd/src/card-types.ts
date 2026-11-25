@@ -7391,6 +7391,882 @@ export interface RoleView {
 }
 
 /**
+ * One explicit named action.
+ */
+export interface RumAction {
+  /**
+   * Duration the application measured, in milliseconds.
+   */
+  readonly duration_ms: number | null;
+  /**
+   * Application-chosen action name.
+   */
+  readonly name: string;
+}
+
+/**
+ * One stored RUM application.
+ */
+export interface RumApplication {
+  /**
+   * Server-minted identity stamped on every event row.
+   */
+  readonly application_id: string;
+  /**
+   * When the application was created.
+   */
+  readonly created_at: string;
+  /**
+   * Deployment environments the application may report.
+   */
+  readonly environments: readonly string[];
+  /**
+   * Tenant-unique application name.
+   */
+  readonly name: RumApplicationName;
+  /**
+   * Service family whose exact versions are this application's releases.
+   */
+  readonly service: CardName;
+  /**
+   * When the application was last replaced.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * The tenant's RUM applications the caller may read.
+ */
+export interface RumApplicationList {
+  /**
+   * Applications ordered by name.
+   */
+  readonly applications: readonly RumApplication[];
+}
+
+/**
+ * Tenant-unique name of one browser RUM application.
+ */
+export type RumApplicationName = string;
+
+/**
+ * Create or replace one RUM application.
+ */
+export interface RumApplicationWrite {
+  /**
+   * Deployment environments the application may report; non-empty.
+   */
+  readonly environments: readonly string[];
+  /**
+   * Service family whose exact versions are this application's releases.
+   */
+  readonly service: CardName;
+}
+
+/**
+ * One batch as the browser SDK posts it and the relay forwards it.
+ */
+export interface RumBatch {
+  /**
+   * Stable `UUIDv7` batch identity, kept across retries.
+   */
+  readonly batch_id: string;
+  /**
+   * Deployment environment, one of the application's environments.
+   */
+  readonly environment: string;
+  /**
+   * Events in collection order; 1 to [`MAX_BATCH_EVENTS`].
+   */
+  readonly events: readonly RumEvent[];
+  /**
+   * Deployed release: an exact version of the application's Service.
+   */
+  readonly release: string;
+  /**
+   * Session sampling rate the events were collected under, 0 < rate ≤ 1.
+   */
+  readonly sample_rate: number;
+  /**
+   * The collecting SDK.
+   */
+  readonly sdk: RumSdk;
+}
+
+/**
+ * The server's answer to one accepted batch.
+ */
+export interface RumBatchReceipt {
+  /**
+   * Events this batch stored, including a retry of this batch's own events.
+   */
+  readonly accepted: number;
+  /**
+   * The batch identity.
+   */
+  readonly batch_id: string;
+  /**
+   * Events an earlier, different batch already stored, which this one skipped.
+   */
+  readonly duplicates: number;
+}
+
+/**
+ * One JavaScript error.
+ */
+export interface RumError {
+  /**
+   * Error message.
+   */
+  readonly message: string;
+  /**
+   * Where the error came from.
+   */
+  readonly source: RumErrorSource;
+  /**
+   * Raw minified stack, preserved as received.
+   */
+  readonly stack: string | null;
+  /**
+   * Error constructor name.
+   */
+  readonly type: string;
+}
+
+/**
+ * One error occurrence with its stack mapping.
+ */
+export interface RumErrorDetail {
+  /**
+   * The stored error event, its original stack preserved.
+   */
+  readonly event: RumStoredEvent;
+  /**
+   * Its stack mapping.
+   */
+  readonly mapping: RumStackMapping;
+}
+
+/**
+ * Errors grouped by type and message.
+ */
+export interface RumErrorGroup {
+  /**
+   * Occurrences.
+   */
+  readonly count: number;
+  /**
+   * Latest occurrence time.
+   */
+  readonly last_seen: string;
+  /**
+   * The latest occurrence, to open.
+   */
+  readonly latest_event_id: string;
+  /**
+   * Error message.
+   */
+  readonly message: string;
+  /**
+   * Sessions affected.
+   */
+  readonly sessions: number;
+  /**
+   * Error constructor name.
+   */
+  readonly type: string;
+}
+
+/**
+ * Error groups in a time range.
+ */
+export interface RumErrorGroupList {
+  /**
+   * Groups, most frequent first.
+   */
+  readonly groups: readonly RumErrorGroup[];
+}
+
+/**
+ * Where a browser error came from.
+ */
+export type RumErrorSource = "error" | "unhandled_rejection" | "manual";
+
+/**
+ * One collected browser event.
+ */
+export type RumEvent = RumEventView | RumEventResource | RumEventError | RumEventAction | RumEventLongTask | RumEventVital;
+
+/**
+ * The application recorded an action.
+ */
+export interface RumEventAction {
+  /**
+   * The action.
+   */
+  readonly action: RumAction;
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "action";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * An error occurred.
+ */
+export interface RumEventError {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * The error.
+   */
+  readonly error: RumError;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "error";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A long task ran.
+ */
+export interface RumEventLongTask {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "long_task";
+  /**
+   * The task.
+   */
+  readonly long_task: RumLongTask;
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A request settled.
+ */
+export interface RumEventResource {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "resource";
+  /**
+   * The request.
+   */
+  readonly resource: RumResource;
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A view began.
+ */
+export interface RumEventView {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "view";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view.
+   */
+  readonly view: RumView;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A vital was sampled.
+ */
+export interface RumEventVital {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "vital";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+  /**
+   * The sample.
+   */
+  readonly vital: RumVital;
+}
+
+/**
+ * How a browser request was issued.
+ */
+export type RumInitiator = "fetch" | "xhr";
+
+/**
+ * How a view began.
+ */
+export type RumLoadingType = "initial" | "route_change";
+
+/**
+ * One long task.
+ */
+export interface RumLongTask {
+  /**
+   * Task duration in milliseconds.
+   */
+  readonly duration_ms: number;
+}
+
+/**
+ * Whether an error's stack is resolved against an uploaded source map.
+ */
+export type RumMappingStatus = "pending" | "resolved" | "unmatched" | "unavailable" | "not_applicable";
+
+/**
+ * Performance in a time range.
+ */
+export interface RumPerformance {
+  /**
+   * Slowest resources by p75.
+   */
+  readonly resources: readonly RumResourceSummary[];
+  /**
+   * Distinct sampling rates in range; sampled data is not total traffic.
+   */
+  readonly sample_rates: readonly number[];
+  /**
+   * One entry per vital.
+   */
+  readonly vitals: readonly RumVitalSummary[];
+}
+
+/**
+ * A time range and limit of a RUM read.
+ */
+export interface RumRange {
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * Most rows returned, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * One resolved frame beside the minified frame it came from.
+ */
+export interface RumResolvedFrame {
+  /**
+   * The frame as the browser reported it.
+   */
+  readonly minified: RumStackFrame;
+  /**
+   * The original location, when the frame mapped.
+   */
+  readonly original?: RumStackFrame | null;
+}
+
+/**
+ * One `fetch` or XHR request.
+ */
+export interface RumResource {
+  /**
+   * Elapsed milliseconds from the call to its settlement.
+   */
+  readonly duration_ms: number;
+  /**
+   * How the request was issued.
+   */
+  readonly initiator: RumInitiator;
+  /**
+   * Upper-case HTTP method.
+   */
+  readonly method: string;
+  /**
+   * How the request settled.
+   */
+  readonly outcome: RumResourceOutcome;
+  /**
+   * W3C parent span id sent with the request; present with `trace_id`.
+   */
+  readonly span_id: string | null;
+  /**
+   * Response status, when a response arrived.
+   */
+  readonly status_code: number | null;
+  /**
+   * W3C trace id sent with the request, for an allowed trace origin.
+   */
+  readonly trace_id: string | null;
+  /**
+   * Normalized resource name.
+   */
+  readonly url: string;
+}
+
+/**
+ * How a browser request settled.
+ */
+export type RumResourceOutcome = "ok" | "error" | "aborted";
+
+/**
+ * One resource's latency.
+ */
+export interface RumResourceSummary {
+  /**
+   * Requests.
+   */
+  readonly count: number;
+  /**
+   * Requests without a response or with status ≥ 500.
+   */
+  readonly failures: number;
+  /**
+   * Upper-case method.
+   */
+  readonly method: string;
+  /**
+   * 75th percentile duration in milliseconds.
+   */
+  readonly p75_ms: number;
+  /**
+   * Normalized resource name.
+   */
+  readonly url: string;
+}
+
+/**
+ * The SDK that collected a batch.
+ */
+export interface RumSdk {
+  /**
+   * SDK name, such as `wyrd-ai/browser`.
+   */
+  readonly name: string;
+  /**
+   * SDK version.
+   */
+  readonly version: string;
+}
+
+/**
+ * Sessions in a time range.
+ */
+export interface RumSessionList {
+  /**
+   * Sessions, most recent first.
+   */
+  readonly sessions: readonly RumSessionSummary[];
+}
+
+/**
+ * Summary of one session.
+ */
+export interface RumSessionSummary {
+  /**
+   * Latest event client time.
+   */
+  readonly ended_at: string;
+  /**
+   * Environment of its latest event.
+   */
+  readonly environment: string;
+  /**
+   * Errors it reported.
+   */
+  readonly errors: number;
+  /**
+   * Events stored.
+   */
+  readonly events: number;
+  /**
+   * Release of its latest event.
+   */
+  readonly release: string;
+  /**
+   * Sampling rate it was collected under.
+   */
+  readonly sample_rate: number;
+  /**
+   * The session.
+   */
+  readonly session_id: string;
+  /**
+   * Earliest event client time.
+   */
+  readonly started_at: string;
+  /**
+   * Views it began.
+   */
+  readonly views: number;
+}
+
+/**
+ * One session's events in sequence order.
+ */
+export interface RumSessionTimeline {
+  /**
+   * Its events.
+   */
+  readonly events: readonly RumStoredEvent[];
+  /**
+   * The session.
+   */
+  readonly session_id: string;
+}
+
+/**
+ * One stored source artifact.
+ */
+export interface RumSourceArtifact {
+  /**
+   * Server-minted artifact identity.
+   */
+  readonly artifact_id: RumSourceArtifactId;
+  /**
+   * Build debug id, when uploaded by debug id.
+   */
+  readonly debug_id?: string | null;
+  /**
+   * Minified asset path, when uploaded by path.
+   */
+  readonly minified_path?: string | null;
+  /**
+   * Exact release.
+   */
+  readonly release: string;
+  /**
+   * Lowercase hex SHA-256 of the stored bytes.
+   */
+  readonly sha256: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number;
+  /**
+   * When the artifact was uploaded.
+   */
+  readonly uploaded_at: string;
+}
+
+/**
+ * Server-minted identity of one uploaded RUM source artifact.
+ *
+ * Keys the artifact's `wyrd.rum_source_artifacts` row and its private
+ * object; replacing the map for the same identity mints a new one.
+ */
+export type RumSourceArtifactId = string;
+
+/**
+ * The identity one source artifact is uploaded under.
+ */
+export interface RumSourceArtifactIdentity {
+  /**
+   * Build debug id injected into the minified asset and its map.
+   */
+  readonly debug_id: string | null;
+  /**
+   * Path of the minified asset the map describes, such as
+   * `/assets/app.3f2a.js`; required without `debug_id`.
+   */
+  readonly minified_path: string | null;
+  /**
+   * Exact release the map was built for.
+   */
+  readonly release: string;
+}
+
+/**
+ * An application's source artifacts.
+ */
+export interface RumSourceArtifactList {
+  /**
+   * Artifacts newest first.
+   */
+  readonly artifacts: readonly RumSourceArtifact[];
+}
+
+/**
+ * One frame of a minified or resolved stack.
+ */
+export interface RumStackFrame {
+  /**
+   * One-based column.
+   */
+  readonly column: number;
+  /**
+   * Script URL or original source file.
+   */
+  readonly file: string;
+  /**
+   * Function name, when known.
+   */
+  readonly function?: string | null;
+  /**
+   * One-based line.
+   */
+  readonly line: number;
+}
+
+/**
+ * The mapping of one error's stack.
+ */
+export interface RumStackMapping {
+  /**
+   * Resolved frames; present only with source access and a resolved status.
+   */
+  readonly frames?: readonly RumResolvedFrame[] | null;
+  /**
+   * Whether the caller holds `rum_source:read`.
+   */
+  readonly source_access: boolean;
+  /**
+   * Mapping status.
+   */
+  readonly status: RumMappingStatus;
+}
+
+/**
+ * One stored event with its server-stamped context.
+ */
+export interface RumStoredEvent {
+  /**
+   * The environment it was collected under.
+   */
+  readonly environment: string;
+  /**
+   * The event as collected.
+   */
+  readonly event: RumEvent;
+  /**
+   * When the server accepted it.
+   */
+  readonly ingested_at: string;
+  /**
+   * The release it was collected under.
+   */
+  readonly release: string;
+  /**
+   * Session sampling rate it was collected under.
+   */
+  readonly sample_rate: number;
+}
+
+/**
+ * One view: an initial page load or an SPA route change.
+ */
+export interface RumView {
+  /**
+   * How the view began.
+   */
+  readonly loading_type: RumLoadingType;
+  /**
+   * Normalized route name.
+   */
+  readonly name: string;
+  /**
+   * Which Web Vitals the browser can measure; `false` means unknown.
+   */
+  readonly vital_support: RumVitalSupport;
+}
+
+/**
+ * One Web Vitals sample; a view's latest sample of a vital is its value.
+ */
+export interface RumVital {
+  /**
+   * The measurement's identity; its updates share it.
+   */
+  readonly metric_id: string;
+  /**
+   * The vital.
+   */
+  readonly name: RumVitalName;
+  /**
+   * The vital's unit.
+   */
+  readonly unit: RumVitalUnit;
+  /**
+   * Current value in `unit`.
+   */
+  readonly value: number;
+}
+
+/**
+ * A Core Web Vital.
+ */
+export type RumVitalName = "LCP" | "INP" | "CLS";
+
+/**
+ * One vital's distribution over the latest sample of each view.
+ */
+export interface RumVitalSummary {
+  /**
+   * The vital.
+   */
+  readonly name: RumVitalName;
+  /**
+   * 75th percentile of the latest per-view samples, when any exist.
+   */
+  readonly p75?: number | null;
+  /**
+   * Views whose browser can measure the vital.
+   */
+  readonly supported_views: number;
+  /**
+   * All views in range; views without support are unknown, not zero.
+   */
+  readonly total_views: number;
+  /**
+   * Its unit.
+   */
+  readonly unit: RumVitalUnit;
+  /**
+   * Views with a sample.
+   */
+  readonly views: number;
+}
+
+/**
+ * Web Vitals the browser of a view can measure.
+ */
+export interface RumVitalSupport {
+  /**
+   * Cumulative Layout Shift.
+   */
+  readonly cls: boolean;
+  /**
+   * Interaction to Next Paint.
+   */
+  readonly inp: boolean;
+  /**
+   * Largest Contentful Paint.
+   */
+  readonly lcp: boolean;
+}
+
+/**
+ * The unit of a vital value.
+ */
+export type RumVitalUnit = "ms" | "unitless";
+
+/**
  * Run identifier carried by every observation from one agent invocation.
  *
  * UUIDv7 string at the wire boundary. Client-generated so retries converge on

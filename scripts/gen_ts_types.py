@@ -112,6 +112,21 @@ WIRE_ROOTS = [
     "PublishEvidenceResponse",
     "ApprovalDecision",
     "ApprovalReceipt",
+    # Browser RUM.
+    "RumApplication",
+    "RumApplicationList",
+    "RumApplicationWrite",
+    "RumBatch",
+    "RumBatchReceipt",
+    "RumErrorDetail",
+    "RumErrorGroupList",
+    "RumPerformance",
+    "RumRange",
+    "RumSessionList",
+    "RumSessionTimeline",
+    "RumSourceArtifact",
+    "RumSourceArtifactIdentity",
+    "RumSourceArtifactList",
 ]
 
 # Wire roots the SDK sends. Every definition reachable from one of these or

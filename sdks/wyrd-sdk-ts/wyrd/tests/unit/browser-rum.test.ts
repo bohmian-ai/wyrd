@@ -101,8 +101,16 @@ afterEach(() => {
 
 test("the browser entry imports no native addon, Node API or Wyrd client", () => {
   const source = readFileSync(new URL("../../src/browser.ts", import.meta.url), "utf8");
-  const imports = [...source.matchAll(/^import .* from "([^"]+)";$/gm)].map((match) => match[1]);
-  expect(imports).toEqual(["web-vitals"]);
+  const imports = [...source.matchAll(/^import (type )?.* from "([^"]+)";$/gm)].map((match) => [
+    match[2],
+    match[1] === "type ",
+  ]);
+  expect(imports).toEqual([
+    ["web-vitals", false],
+    ["./card-types.js", true],
+  ]);
+  const wire = readFileSync(new URL("../../src/card-types.ts", import.meta.url), "utf8");
+  expect(wire).not.toMatch(/^import /m);
 });
 
 test("collects views, resources, errors and actions into one batch at the relay", async () => {
@@ -127,7 +135,7 @@ test("collects views, resources, errors and actions into one batch at the relay"
     view_id: initial.view_id,
     resource: { initiator: "fetch", method: "GET", url: "https://shop.example.com/api/items", status_code: 200 },
   });
-  expect(resource.kind === "resource" && "trace_id" in resource.resource).toBe(false);
+  expect(resource.kind === "resource" && resource.resource.trace_id).toBeNull();
   expect(error).toMatchObject({ view_id: routeChange.view_id, error: { source: "error", type: "TypeError" } });
   expect(action).toMatchObject({ action: { name: "place_order", duration_ms: 12 } });
   expect(new Set(batch.events.map((event) => event.session_id)).size).toBe(1);
@@ -161,7 +169,7 @@ test("only configured trace targets receive W3C trace context", async () => {
   expect(items?.span_id).toBe(header("/api/items")?.split("-")[2]);
   const untraced = resources.find((resource) => resource.url.endsWith("/lib.js"));
   expect(untraced).toMatchObject({ outcome: "ok", status_code: 200 });
-  expect(untraced?.trace_id).toBeUndefined();
+  expect(untraced?.trace_id).toBeNull();
 });
 
 test("a stopped collector records nothing until started, and clear drops queued events", async () => {
@@ -210,7 +218,7 @@ test("sampling, filters and redaction apply before events are queued", async () 
         return null;
       }
       return event.kind === "error"
-        ? { ...event, error: { ...event.error, message: "[redacted]", stack: undefined } }
+        ? { ...event, error: { ...event.error, message: "[redacted]", stack: null } }
         : event;
     },
   });
@@ -224,7 +232,7 @@ test("sampling, filters and redaction apply before events are queued", async () 
   expect(batch.events.map((event) => event.kind)).toEqual(["view", "error", "action"]);
   expect(batch.events[0]).toMatchObject({ view: { name: "/account/:id" } });
   expect(JSON.stringify(batch)).not.toContain("4111");
-  expect(batch.events[1].user_id).toBeUndefined();
+  expect(batch.events[1].user_id).toBeNull();
   expect(batch.events[2].user_id).toBe("customer-7");
   expect(rum.diagnostics().dropped.filtered).toBe(1);
 });

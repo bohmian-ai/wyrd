@@ -26,6 +26,7 @@
  */
 
 import { type Metric, onCLS, onINP, onLCP } from "web-vitals";
+import type { RumBatch, RumError, RumEvent, RumResource, RumView, RumVital } from "./card-types.js";
 
 /** A browser signal the SDK can collect. */
 export type RumSignal = "view" | "resource" | "error" | "action" | "long_task" | "vital";
@@ -39,116 +40,19 @@ export const RUM_SDK_NAME = "wyrd-ai/browser";
 /** The SDK version every batch reports. */
 export const RUM_SDK_VERSION = "0.4.2";
 
-/** One view: an initial page load or an SPA route change. */
-export type RumView = {
-  /** The normalized route, as {@link BrowserRumOptions.normalizeRoute} names it. */
-  readonly name: string;
-  /** How the view began. */
-  readonly loading_type: "initial" | "route_change";
-  /** Which Web Vitals this browser can measure; `false` means unknown, never zero. */
-  readonly vital_support: { readonly lcp: boolean; readonly inp: boolean; readonly cls: boolean };
-};
+export type {
+  RumAction,
+  RumBatch,
+  RumError,
+  RumEvent,
+  RumLongTask,
+  RumResource,
+  RumView,
+  RumVital,
+} from "./card-types.js";
 
-/** One `fetch` or XHR request the page made. */
-export type RumResource = {
-  /** `fetch` or `xhr`. */
-  readonly initiator: "fetch" | "xhr";
-  /** Upper-case HTTP method. */
-  readonly method: string;
-  /** The normalized resource name, as {@link BrowserRumOptions.normalizeResource} names it. */
-  readonly url: string;
-  /** Response status; absent when no response arrived. */
-  readonly status_code?: number;
-  /** Elapsed milliseconds from the call to its settlement. */
-  readonly duration_ms: number;
-  /** `ok` with any response, `error` on a network failure, `aborted` on abort. */
-  readonly outcome: "ok" | "error" | "aborted";
-  /** W3C trace id sent with the request; present only for an allowed trace origin. */
-  readonly trace_id?: string;
-  /** W3C parent span id sent with the request; present with `trace_id`. */
-  readonly span_id?: string;
-};
-
-/** One JavaScript error. */
-export type RumError = {
-  /** `error` for an uncaught error, `unhandled_rejection`, or `manual` from {@link BrowserRum.addError}. */
-  readonly source: "error" | "unhandled_rejection" | "manual";
-  /** The error's constructor name, or `Error` when it has none. */
-  readonly type: string;
-  /** The error message, truncated. */
-  readonly message: string;
-  /** The raw minified stack, truncated; Wyrd resolves it against uploaded source maps. */
-  readonly stack?: string;
-};
-
-/** One explicit named action. */
-export type RumAction = {
-  /** The application-chosen action name. */
-  readonly name: string;
-  /** Optional duration the application measured. */
-  readonly duration_ms?: number;
-};
-
-/** One long task the browser reported. */
-export type RumLongTask = {
-  /** Task duration in milliseconds. */
-  readonly duration_ms: number;
-};
-
-/** One Web Vitals sample; the latest sample of a view and vital is its value. */
-export type RumVital = {
-  /** The vital. */
-  readonly name: "LCP" | "INP" | "CLS";
-  /** The current value: milliseconds for LCP and INP, a unitless score for CLS. */
-  readonly value: number;
-  /** `ms` for LCP and INP, `unitless` for CLS. */
-  readonly unit: "ms" | "unitless";
-  /** The measurement's identity; updates of one measurement share it. */
-  readonly metric_id: string;
-};
-
-/** Fields every event carries. */
-type RumEventBase = {
-  /** Stable event identity, kept across retries. */
-  readonly event_id: string;
-  /** The ephemeral anonymous session. */
-  readonly session_id: string;
-  /** The view the event happened in; `null` before the first view. */
-  readonly view_id: string | null;
-  /** Position of the event in its session. */
-  readonly sequence: number;
-  /** Browser clock time, RFC 3339. */
-  readonly client_time: string;
-  /** Application-supplied user identity, present only after {@link BrowserRum.setUser}. */
-  readonly user_id?: string;
-};
-
-/** One collected event. */
-export type RumEvent = RumEventBase &
-  (
-    | { readonly kind: "view"; readonly view: RumView }
-    | { readonly kind: "resource"; readonly resource: RumResource }
-    | { readonly kind: "error"; readonly error: RumError }
-    | { readonly kind: "action"; readonly action: RumAction }
-    | { readonly kind: "long_task"; readonly long_task: RumLongTask }
-    | { readonly kind: "vital"; readonly vital: RumVital }
-  );
-
-/** The JSON body of one batch, posted to the relay and forwarded to Wyrd unchanged. */
-export type RumBatch = {
-  /** Stable UUIDv7 batch identity, kept across retries. */
-  readonly batch_id: string;
-  /** The deployed application release, matched against the configured Service versions. */
-  readonly release: string;
-  /** The deployment environment, matched against the application's environments. */
-  readonly environment: string;
-  /** The session sampling rate the events were collected under, 0 < rate ≤ 1. */
-  readonly sample_rate: number;
-  /** The collecting SDK. */
-  readonly sdk: { readonly name: string; readonly version: string };
-  /** The events, in collection order. */
-  readonly events: ReadonlyArray<RumEvent>;
-};
+/** Fields every event carries, whatever its kind. */
+type RumEventBase = "event_id" | "session_id" | "view_id" | "sequence" | "client_time" | "user_id";
 
 /** An origin, and optionally a path prefix, whose requests receive W3C trace context. */
 export type RumTraceTarget = string | RegExp | { readonly origin: string; readonly pathPrefix?: string };
@@ -337,10 +241,10 @@ function describe(value: unknown, source: RumError["source"]): RumError {
       source,
       type: truncate(value.name || "Error", MAX_NAME),
       message: truncate(value.message, MAX_MESSAGE),
-      ...(typeof value.stack === "string" ? { stack: truncate(value.stack, MAX_STACK) } : {}),
+      stack: typeof value.stack === "string" ? truncate(value.stack, MAX_STACK) : null,
     };
   }
-  return { source, type: "Error", message: truncate(String(value), MAX_MESSAGE) };
+  return { source, type: "Error", message: truncate(String(value), MAX_MESSAGE), stack: null };
 }
 
 /** Validates a non-negative finite option, or returns its default. */
@@ -455,7 +359,7 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
   }
 
   /** Queue one event of `kind`, when collection and its signal are on and the session is sampled. */
-  function record(signal: RumSignal, body: DistributiveOmit<RumEvent, keyof RumEventBase>): void {
+  function record(signal: RumSignal, body: DistributiveOmit<RumEvent, RumEventBase>): void {
     if (state !== "started" || !signals.has(signal)) {
       return;
     }
@@ -470,7 +374,7 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
       view_id: body.kind === "vital" ? (initialViewId ?? viewId) : viewId,
       sequence: current.sequence,
       client_time: new Date().toISOString(),
-      ...(userId === null ? {} : { user_id: userId }),
+      user_id: userId,
       ...body,
     } as RumEvent;
     if (options.beforeSend !== undefined) {
@@ -675,8 +579,9 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
         url: truncate(name, MAX_NAME),
         duration_ms: Math.max(0, performance.now() - started),
         outcome,
-        ...(status === undefined ? {} : { status_code: status }),
-        ...(trace === null ? {} : { trace_id: trace.traceId, span_id: trace.spanId }),
+        status_code: status ?? null,
+        trace_id: trace?.traceId ?? null,
+        span_id: trace?.spanId ?? null,
       },
     });
   }
@@ -856,7 +761,7 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
         kind: "action",
         action: {
           name: truncate(name, MAX_NAME),
-          ...(durationMs === undefined ? {} : { duration_ms: bound(durationMs, 0, "durationMs") }),
+          duration_ms: durationMs === undefined ? null : bound(durationMs, 0, "durationMs"),
         },
       });
     },

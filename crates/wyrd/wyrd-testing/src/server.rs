@@ -1604,6 +1604,20 @@ impl WyrdTestServer {
             .set_next(QueryStreamFault::EofAfterBatch);
     }
 
+    /// Lose the next executed profile's query-history recording while the
+    /// query and its terminal profile complete unchanged.
+    pub fn lose_next_query_profile_recording(&self) {
+        self.inner.query_stream_fault.lose_next_profile_recording();
+    }
+
+    /// Bound this server's query-history visibility to `retention` instead
+    /// of the configured whole days, so a journey can observe expiry.
+    pub fn set_query_profile_retention_for_test(&self, retention: Duration) {
+        self.inner
+            .query_stream_fault
+            .set_profile_retention(retention);
+    }
+
     /// Stall the next query after its schema frame using test-tier notifications.
     pub fn stall_next_query_after_schema(&self) {
         let stall = self.inner.query_stream_fault.stall_next_after_schema();

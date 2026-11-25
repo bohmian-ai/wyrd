@@ -242,10 +242,20 @@ fn recorded(state: &AppState, caller: &Caller, mut stream: OracleQueryStream) ->
 
     let outbox = std::sync::Arc::clone(state.bifrost.scribe_outbox());
     let (tenant, attribution) = (caller.data_tenant_id, caller.attribution());
+    #[cfg(feature = "test-support")]
+    let faults = state.test_hooks.query_stream_fault.clone();
     stream.frames = Box::pin(stream.frames.inspect(move |frame| {
         if let Ok(QueryStreamFrame::Terminal(terminal)) = frame
             && let Some(profile) = terminal.profile.as_deref()
         {
+            #[cfg(feature = "test-support")]
+            if faults
+                .as_ref()
+                .is_some_and(crate::state::QueryStreamFaultController::claim_profile_loss)
+            {
+                outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(None));
+                return;
+            }
             let row = vala_bifrost_redux::tables::audit::stage_query_profile(
                 profile,
                 attribution,
@@ -399,9 +409,16 @@ async fn retained_profile(
     )
     .await
     .map_err(|error| unavailable(&error))?;
-    let since = chrono::Utc::now()
-        - chrono::Duration::from_std(state.settings.query_profile_retention)
-            .unwrap_or(chrono::TimeDelta::MAX);
+    let retention = state.settings.query_profile_retention;
+    #[cfg(feature = "test-support")]
+    let retention = state
+        .test_hooks
+        .query_stream_fault
+        .as_ref()
+        .and_then(crate::state::QueryStreamFaultController::profile_retention)
+        .unwrap_or(retention);
+    let since =
+        chrono::Utc::now() - chrono::Duration::from_std(retention).unwrap_or(chrono::TimeDelta::MAX);
     let mut rows = Vec::new();
     let caller = crate::query::scheduled::ScheduledQueryCaller::new(
         state.clone(),

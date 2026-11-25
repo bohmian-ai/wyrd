@@ -4,16 +4,23 @@
   what was observed is the main column's.
 -->
 <script lang="ts">
-  import { Panel, fmtYaml } from 'wyrd-ai-ui';
+  import { Panel, StatusPill, fmtYaml } from 'wyrd-ai-ui';
   import type { CardTypes } from 'wyrd-ai';
-  import type { ServiceSelection } from '$lib/service-host';
+  import type { Loaded } from 'wyrd-ai-ui/loaders';
+  import type { ServiceTelemetry } from '$lib/overview';
+  import { SERVICE_WINDOW, type ServiceSelection } from '$lib/service-host';
 
   interface Props {
     spec: CardTypes.ServiceSpec;
     selection: ServiceSelection;
+    /** The Service's telemetry read: whether any span names it is what the pill says. */
+    telemetry: Loaded<ServiceTelemetry>;
   }
 
-  let { spec, selection }: Props = $props();
+  let { spec, selection, telemetry }: Props = $props();
+
+  /** Whether spans recorded this Service in the window: what was observed, never inferred from the declaration. */
+  const receiving = $derived(telemetry.state === 'populated' ? (telemetry.data.service.spans ?? 0) > 0 : undefined);
 
   /** The declared deployment facts, in the mock's order; an undeclared one is absent. */
   const facts = $derived(
@@ -39,6 +46,9 @@
 </Panel>
 
 <Panel title="Telemetry correlation" note="how records name this exact version">
+  {#snippet tools()}
+    {#if receiving !== undefined}<StatusPill tone={receiving ? 'ok' : 'neutral'} label={receiving ? 'receiving' : `nothing in ${SERVICE_WINDOW}`} />{/if}
+  {/snippet}
   <div class="how">
     <span class="sub">Authenticate the running Service with a credential bound to this Service version; its spans, logs and Gateway calls then record workload_card_uid.</span>
     <span class="sub">Set the record attribute wyrd.card_uid to the exact Card a span or log is about; it records subject_card_uid.</span>

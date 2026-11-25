@@ -4,9 +4,9 @@
  * declared components. Read once from the Card the page already loaded, so
  * every section, and every page that receives it, scopes the same records.
  */
-import { loadStatStrip, resolveRange, runsWhen, type AbsoluteRange, type CardRef, type Loaded, type RegisteredCard, type StatStripProps } from 'wyrd-ai-ui/loaders';
+import { resolveRange, runsWhen, type AbsoluteRange, type CardRef, type Loaded, type RegisteredCard } from 'wyrd-ai-ui/loaders';
 import type { CardTypes } from 'wyrd-ai';
-import { nameVerifiers, readAttention, readComponentActivity, readVerdicts, type Attention, type ComponentActivity, type ReadContext, type Verdicts } from '$lib/overview';
+import { nameVerifiers, readServiceTelemetry, readVerification, type Attention, type Query, type ReadContext, type ServiceTelemetryRead, type Verdicts } from '$lib/overview';
 
 /** One directly declared component: the alias its Service gave it and its exact reference. */
 export interface ServiceComponentRef {
@@ -60,17 +60,19 @@ export interface ServiceBinding {
   readonly onFailure: readonly string[];
 }
 
-/** Every section of a Service Overview, each read on its own as the viewer. */
+/** Every section of a Service Overview, from one verification read and the Service's telemetry reads. */
 export interface ServiceSections {
   readonly window: AbsoluteRange;
   readonly attention: Loaded<readonly (Attention & { readonly verifier: CardRef | undefined })[]>;
-  readonly signals: StatStripProps;
   /** Recorded verdicts per judged subject UID among the population. */
   readonly subjects: Loaded<ReadonlyMap<string, Verdicts>>;
-  readonly byComponent: Loaded<ReadonlyMap<string | null, ComponentActivity>>;
-  readonly bindings: readonly ServiceBinding[];
-  /** Recorded verdicts per Verifier UID among results judging the population. */
+  /** Recorded verdicts per bound Verifier UID among results judging the population. */
   readonly verifiers: Loaded<ReadonlyMap<string, Verdicts>>;
+  /** The one query every verification section came from. */
+  readonly verification: Query;
+  /** The records whose `workload_card_uid` is this Service. */
+  readonly telemetry: ServiceTelemetryRead;
+  readonly bindings: readonly ServiceBinding[];
 }
 
 /** An authored reference as a reader sees it: the exact `name@version`, a sibling, an inline spec or the reference string. */
@@ -112,32 +114,39 @@ export function serviceBindings(card: RegisteredCard): ServiceBinding[] {
 
 /**
  * Read every Service Overview section for `selection` over the last
- * {@link SERVICE_WINDOW}. Verification reads results judging the population;
- * telemetry reads records whose `workload_card_uid` is the Service. Each read
- * is independent, so one refusal is only its section's state.
+ * {@link SERVICE_WINDOW}: one verification read of the results judging the
+ * population, giving the failed groups and the verdicts per subject and per
+ * bound Verifier, and the telemetry reads of records whose
+ * `workload_card_uid` is the Service, all concurrent. A Verifier a failed
+ * group names is named from the bindings; only one no binding names is read.
+ * Each read is independent, so one refusal is only its sections' state.
  */
 export async function loadServiceSections(context: ReadContext, card: RegisteredCard, selection: ServiceSelection): Promise<ServiceSections> {
   const window = resolveRange({ last: SERVICE_WINDOW });
   const population = populationUids(selection);
   const bindings = serviceBindings(card);
-  const [attention, signals, subjects, byComponent, verifiers] = await Promise.all([
-    readAttention(context, window, population),
-    loadStatStrip(
-      { stats: ['traces', 'errors', 'duration_p95', 'log_errors', 'tokens'], scope: { column: 'workload_card_uid', uid: selection.service.uid }, range: { last: SERVICE_WINDOW } },
-      { ...context }
-    ) as Promise<StatStripProps>,
-    readVerdicts(context, window, 'subject_card_uid', { column: 'subject_card_uid', uids: population }),
-    readComponentActivity(context, window, selection.service.uid),
-    readVerdicts(context, window, 'verifier_card_uid', { column: 'subject_card_uid', uids: population })
+  const bound = new Map(bindings.flatMap((binding) => (binding.verifier?.uid ? [[binding.verifier.uid, binding.verifier] as const] : [])));
+  const [verification, telemetry] = await Promise.all([
+    readVerification(context, window, { subjects: population, by: { subject_card_uid: population, verifier_card_uid: [...bound.keys()] } }),
+    readServiceTelemetry(context, window, selection.service.uid)
   ]);
-  const names = attention.state === 'populated' ? await nameVerifiers(context, attention.data.map((item) => item.verifier_card_uid)) : new Map<string, CardRef>();
+  const { query, ...read } = verification;
+  if (read.state !== 'populated') {
+    const refused = read.state === 'empty' ? { ...read, data: [] } : read;
+    return { window, attention: refused, subjects: read as Loaded<never>, verifiers: read as Loaded<never>, verification: query, telemetry, bindings };
+  }
+  const { attention, verdicts } = read.data;
+  const unnamed = attention.map((item) => item.verifier_card_uid).filter((uid) => !bound.has(uid));
+  const names = new Map([...bound, ...(await nameVerifiers(context, unnamed))]);
   return {
     window,
-    attention: attention.state === 'populated' ? { ...attention, data: attention.data.map((item) => ({ ...item, verifier: names.get(item.verifier_card_uid) })) } : attention.state === 'empty' ? { ...attention, data: [] } : attention,
-    signals,
-    subjects,
-    byComponent,
-    bindings,
-    verifiers
+    attention: attention.length
+      ? { state: 'populated', data: attention.map((item) => ({ ...item, verifier: names.get(item.verifier_card_uid) })) }
+      : { state: 'empty', data: [], reason: 'No result judging this Service or a component failed in this range.' },
+    subjects: { state: 'populated', data: verdicts.subject_card_uid },
+    verifiers: { state: 'populated', data: verdicts.verifier_card_uid },
+    verification: query,
+    telemetry,
+    bindings
   };
 }

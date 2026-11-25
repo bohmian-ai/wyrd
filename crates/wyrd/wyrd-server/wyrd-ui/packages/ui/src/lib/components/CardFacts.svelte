@@ -9,7 +9,12 @@
   import EmptyState from './EmptyState.svelte';
   import Panel from './Panel.svelte';
 
-  let { input, result }: CardFactsProps = $props();
+  interface Props {
+    /** Declared facts the host shows first, such as a Model's interface; an undefined value reads "none". */
+    extra?: readonly (readonly [string, string | undefined])[];
+  }
+
+  let { input, result, extra = [] }: CardFactsProps & Props = $props();
 
   const card = $derived(result.state === 'populated' ? result.data : undefined);
   const facts = $derived.by(() => {
@@ -18,6 +23,7 @@
     const labels = Object.entries(metadata.labels ?? {}).map(([key, value]) => `${key}=${value}`);
     // The header already carries the uid and lifecycle phase.
     const rows: [string, string | undefined, boolean?][] = [
+      ...extra.map(([term, value]): [string, string | undefined] => [term, value]),
       ['labels', labels.length > 0 ? labels.join(', ') : undefined],
       ...Object.entries(metadata.annotations ?? {}).map(([key, value]): [string, string] => [`annotations.${key}`, typeof value === 'string' ? value : JSON.stringify(value)]),
       ['spec hash', metadata.spec_hash ?? undefined, true],
@@ -26,7 +32,8 @@
       ['updated', card.status?.updated_at ? fmtInstant(parseInstant(card.status.updated_at)) : undefined],
       ['origin', metadata.origin ? JSON.stringify(metadata.origin) : undefined]
     ];
-    return rows.filter(([term, value]) => term === 'labels' || value !== undefined);
+    const kept = new Set(['labels', ...extra.map(([term]) => term)]);
+    return rows.filter(([term, value]) => kept.has(term) || value !== undefined);
   });
 </script>
 

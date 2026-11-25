@@ -1619,3 +1619,75 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   expect(region).toHaveAttribute('tabindex', '0');
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
 });
+
+import { notFound, summary } from '$lib/ui-fixtures';
+
+test('Home, Service, Model and Data overviews read Bifrost a fixed number of times, each read pruned by its time column', async () => {
+  const { load: loadHome } = await import('../routes/t/[tenantKey]/+page.server');
+  const { loadServiceSections, serviceSelection } = await import('$lib/service-host');
+  const { loadSubjectSections } = await import('$lib/subject-host');
+  const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
+  // Three failed groups of three distinct Verifiers: naming them must stay one listing, never one read each.
+  const failedGroups = {
+    columns: ['detail', 'g_workload_card_uid', 'verifier_card_uid', 'verifier_version', 'subject_kind', 'subject_name', 'subject_version', 'subject_card_uid', 'workload_card_uid', 'passed', 'failed', 'inconclusive', 'results', 'latest', 'latest_failed'].map((name) => column(name)),
+    rows: ['V1', 'V2', 'V3'].map((uid) => [0, 0, uid, '1.0.0', 'Agent', 'a', '1.0.0', 'A1', 'card_Service_support-api_1.0.0', 0, 1, 0, 1, RANGE.to, RANGE.to]),
+    terminal: { outcome: 'success', row_count: 3, warnings: [] }
+  };
+  const requests: WireRequest[] = [];
+  const executor: Executor = {
+    run: (batch) =>
+      Promise.resolve(
+        batch.map((request) => {
+          requests.push(request);
+          if (request.op === 'bifrost.query') return { ok: true, value: request.sql.includes('GROUPING SETS ((verifier_card_uid') ? failedGroups : EMPTY };
+          if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
+          if (request.op === 'cards.list')
+            return { ok: true, value: { items: request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : [], next_cursor: null } };
+          return { ok: false, problem: notFound };
+        })
+      ) as never
+  };
+  host.executor = executor;
+  /** The reads one page load issued: Bifrost queries, and Card reads by op. */
+  const issued = async (load: () => Promise<unknown>) => {
+    requests.length = 0;
+    await load();
+    const queries = requests.flatMap((request) => (request.op === 'bifrost.query' ? [request] : []));
+    for (const query of queries) expect(query.sql, query.sql).toMatch(/(ended_at|started_at|start_time_unix_nano|time_unix_nano) >= \$1::timestamptz AND \S+ < \$2::timestamptz/);
+    return { queries: queries.length, cards: requests.filter((request) => request.op !== 'bifrost.query').map((request) => request.op).sort() };
+  };
+
+  const url = new URL('http://ui.test/t/acme');
+  expect(await issued(() => loadHome({ locals: { browserSession: { client: () => ({}) } }, request: new Request(url) } as never))).toEqual({
+    // Observe 1h spans, then one verification read for actions and Service verdicts, and one Service activity read.
+    queries: 3,
+    cards: ['cards.inventory', 'cards.list', 'cards.list']
+  });
+
+  const context = { executor };
+  const service = {
+    apiVersion: 'wyrd/v1',
+    kind: 'Service',
+    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
+    spec: { components: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }] },
+    relationships: { outbound_refs: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } }, { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }], inbound_refs: [] }
+  } as never;
+  expect(await issued(() => loadServiceSections(context, service, serviceSelection(service, '1.0.0')!))).toEqual({
+    // Verification once; spans, error logs, Gateway calls and cost, and token usage once each.
+    queries: 5,
+    // V1 is named by its binding; V2 and V3 by one listing.
+    cards: ['cards.list']
+  });
+
+  const subject = (kind: 'Model' | 'Data') =>
+    ({
+      apiVersion: 'wyrd/v1',
+      kind,
+      metadata: { name: 'm', version: '1.0.0', uid: 'M1' },
+      spec: {},
+      relationships: { outbound_refs: [], inbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
+    }) as never;
+  // Drift once, and spans, logs and metric points in one read.
+  expect(await issued(() => loadSubjectSections(context, subject('Model')))).toEqual({ queries: 2, cards: [] });
+  expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: [] });
+});

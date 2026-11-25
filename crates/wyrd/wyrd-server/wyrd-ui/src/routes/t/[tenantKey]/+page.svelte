@@ -6,10 +6,11 @@
   place and leaves the others standing. Nothing here is a health verdict.
 -->
 <script lang="ts">
-  import { EmptyState, Panel, Sparkline, StatStrip, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
+  import { EmptyState, Panel, Sparkline, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
   import { writeDetail, writeInventory } from '$lib/cards-host';
   import { CARD_KINDS } from 'wyrd-ai-ui/loaders';
-  import { failedHref } from '$lib/overview';
+  import { failedHref, queryHref, type Verdicts } from '$lib/overview';
+  import Vitals from '$lib/Vitals.svelte';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -36,6 +37,37 @@
 
   /** Percent of `part` in `whole`, one decimal; recorded counts only. */
   const percent = (part: number, whole: number) => `${((part / whole) * 100).toFixed(1)}%`;
+  const back = $derived(base);
+
+  /** The viewer's local hour, read in the browser only; the server never guesses a time zone. */
+  let hour = $state<number>();
+  $effect(() => {
+    hour = new Date().getHours();
+  });
+  const greeting = $derived(hour === undefined ? 'Hello' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening');
+
+  /** A Service's recorded verdicts as the share that passed: the server's counts, never a judgment. */
+  const passed = (verdicts: Verdicts) => ({
+    tone: verdicts.failed ? ('danger' as const) : ('ok' as const),
+    label: `${Math.floor((verdicts.passed / verdicts.results) * 100)}% passed`,
+    title: `${verdicts.passed} passed · ${verdicts.failed} failed · ${verdicts.inconclusive} inconclusive of ${verdicts.results} results`
+  });
+
+  /** The Observe summary as spans per minute, error rate and p95, from the whole-range totals. */
+  const observed = $derived.by(() => {
+    if (home?.observe.state !== 'populated' && home?.observe.state !== 'empty') return undefined;
+    const { spans, errors, p95, buckets } = home.observe.data;
+    const minutes = (Date.parse(home.observe.query.params[1] as string) - Date.parse(home.observe.query.params[0] as string)) / 60_000;
+    const tallest = Math.max(1, ...buckets.map((bucket) => bucket.spans));
+    return {
+      vitals: [
+        { value: spans ? (spans / minutes).toFixed(1) : '—', sub: 'spans / min' },
+        { value: spans ? percent(errors, spans) : '—', sub: 'error rate', tone: errors ? ('danger' as const) : undefined },
+        { value: p95 === null ? '—' : fmtDuration(Math.round(p95 / 1e6)), sub: 'p95' }
+      ],
+      bars: buckets.map((bucket) => ({ at: bucket.at, height: Math.max(2, Math.round((bucket.spans / tallest) * 40)), error: bucket.errors > 0 }))
+    };
+  });
 </script>
 
 <svelte:head><title>{data.tenant.name} · Wyrd</title></svelte:head>
@@ -43,11 +75,12 @@
 
 <section class="hero">
   <div class="greeting">
-    <h1>{data.tenant.name}</h1>
+    <h1>{`${greeting}, ${data.session.subject.name}`}</h1>
     <p>
-      Signed in as <strong>{data.session.subject.name}</strong> to tenant <code>{data.tenant.key}</code>{#if services}
+      {data.tenant.key}{#if services}
         · {services.families} {services.families === 1 ? 'Service' : 'Services'}{/if}{#if failing}
-        · <span class="danger">{failing} failing {failing === 1 ? 'group' : 'groups'}</span>{/if}
+        · <span class="danger">{failing} need attention</span>{/if}{#if home}
+        · last checked {fmtAgo(parseInstant(home.checked))}{/if}
     </p>
   </div>
   <a class="app-control primary" href="{base}/repositories">+ New Change Request</a>
@@ -57,7 +90,8 @@
   <div class="cols">
     <div class="main">
       <div class="attention">
-        <Panel title="Requires your action{failing ? ` · ${failing}` : ''}" note="failed verdicts · verification.results · last 6h">
+        <Panel title="Requires your action{failing ? ` · ${failing}` : ''}" note="failed verdicts · verification.results · by workload_card_uid · last 6h">
+          {#snippet tools()}<a href={queryHref(base, home.queries.attention, back)}>Open in Query ↗</a>{/snippet}
           {#if home.attention.state === 'populated'}
             <ul class="actions">
               {#each home.attention.data as item (`${item.verifier_card_uid}:${item.subject_card_uid}:${item.workload_card_uid}:${item.verifier_version}`)}
@@ -83,8 +117,9 @@
         </Panel>
       </div>
 
-      <Panel title="Services" note="root spans by workload_card_uid · newest version · last 6h">
+      <Panel title="Services" note="root spans by workload_card_uid · last 6h">
         {#snippet tools()}
+          <a href={queryHref(base, home.queries.services, back)}>Open in Query ↗</a>
           {#if services}<a href="{base}/cards{writeInventory({ kind: 'Service' })}">All {services.families} ↗</a>{/if}
         {/snippet}
         {#if home.services.state === 'populated'}
@@ -112,12 +147,10 @@
                     {/if}
                     <td>
                       {#if row.verdicts}
-                        <StatusPill
-                          tone={row.verdicts.failed ? 'danger' : 'neutral'}
-                          label="{row.verdicts.failed} failed · {row.verdicts.passed} passed{row.verdicts.inconclusive ? ` · ${row.verdicts.inconclusive} inconclusive` : ''}"
-                        />
+                        {@const shown = passed(row.verdicts)}
+                        <span title={shown.title}><StatusPill tone={shown.tone} label={shown.label} /></span>
                       {:else}
-                        <span class="sub">{home.signals ? 'unavailable' : 'no result recorded'}</span>
+                        <StatusPill label={home.signals ? 'unavailable' : 'no results'} />
                       {/if}
                     </td>
                   </tr>
@@ -135,9 +168,18 @@
     </div>
 
     <aside>
-      <Panel title="Observe · last 1h" note="traces.spans · every Service">
-        <StatStrip {...home.observe} />
-        <a class="more" href="{base}/observe">Open Traces →</a>
+      <Panel title="Observe · last 1h" note="traces.spans · all Services">
+        {#if observed}
+          <div class="observe">
+            <Vitals label="Spans over the last hour" items={observed.vitals} />
+            <div class="spark" aria-hidden="true">
+              {#each observed.bars as bar (bar.at)}<span style:height="{bar.height}px" class:error={bar.error}></span>{/each}
+            </div>
+            <a class="more" href="{base}/observe">Open Traces →</a>
+          </div>
+        {:else if home.observe.state === 'denied' || home.observe.state === 'error'}
+          <EmptyState state={home.observe.state} problem={home.observe.problem} />
+        {/if}
       </Panel>
 
       <Panel title="Cards{total === undefined ? '' : ` · ${total} registered`}">
@@ -222,13 +264,6 @@
     margin: 4px 0 0;
     color: var(--muted);
     font: 14px var(--font-sans);
-  }
-  strong {
-    color: var(--text);
-    font-weight: var(--weight-strong);
-  }
-  code {
-    font: 12px var(--font-mono);
   }
   .danger {
     color: var(--danger);
@@ -318,6 +353,33 @@
     display: inline-block;
     margin-top: 10px;
     font: 12px var(--font-mono);
+  }
+  .observe {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .observe :global(.vitals) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+  }
+  .observe :global(.vital) {
+    padding: 0;
+    border-right: 0;
+  }
+  .spark {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 40px;
+  }
+  .spark span {
+    flex: 1;
+    background: var(--series-3);
+  }
+  .spark span.error {
+    background: var(--danger);
   }
   .bar-chart {
     display: flex;

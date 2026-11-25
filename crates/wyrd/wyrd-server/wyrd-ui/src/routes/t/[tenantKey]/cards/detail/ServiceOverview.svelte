@@ -7,50 +7,76 @@
   so in place; nothing here is a health verdict.
 -->
 <script lang="ts">
-  import { EmptyState, Panel, StatStrip, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
+  import { EmptyState, Panel, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
+  import type { CardTypes } from 'wyrd-ai';
   import { writeDetail } from '$lib/cards-host';
-  import { failedHref, type ComponentActivity, type Verdicts } from '$lib/overview';
+  import { failedHref, queryHref, type ComponentActivity, type Verdicts } from '$lib/overview';
   import { SERVICE_WINDOW, type ServiceSections, type ServiceSelection } from '$lib/service-host';
+  import Vitals from '$lib/Vitals.svelte';
 
   interface Props {
     base: string;
+    /** Where Query returns to: this page. */
+    back: string;
+    spec: CardTypes.ServiceSpec;
     selection: ServiceSelection;
     sections: ServiceSections;
   }
 
-  let { base, selection, sections }: Props = $props();
+  let { base, back, spec, selection, sections }: Props = $props();
 
   const service = $derived(selection.service);
   const components = $derived(selection.components);
+  /** The graph's middle column: the Agents the entry point calls; every other component is a leaf. */
+  const agents = $derived(components.filter((component) => component.ref.kind === 'Agent'));
+  const leaves = $derived(components.filter((component) => component.ref.kind !== 'Agent'));
   /** The component each recorded subject UID names, for the By component rows. */
   const byUid = $derived(new Map(components.flatMap((component) => (component.uid ? [[component.uid, component] as const] : []))));
   const failing = $derived(sections.attention.state === 'populated' ? sections.attention.data.length : 0);
+  const telemetry = $derived(sections.telemetry.read);
+  const whole = $derived(telemetry.state === 'populated' ? telemetry.data.service : undefined);
 
   /** Verify over the Service window, filtered to `where`. */
   const verify = (where: readonly { column: string; value: string }[]) =>
     `${base}/verify?${new URLSearchParams({ where: JSON.stringify(where), last: SERVICE_WINDOW })}`;
 
-  /** A recorded verdict count as a pill: the counts the server recorded, never a judgment. */
+  /** Recorded verdicts as the share that passed: the server's counts, never a judgment. */
   const pill = (verdicts: Verdicts) => ({
-    tone: verdicts.failed ? ('danger' as const) : verdicts.passed ? ('ok' as const) : ('neutral' as const),
-    label: `${verdicts.failed} failed · ${verdicts.passed} passed${verdicts.inconclusive ? ` · ${verdicts.inconclusive} inconclusive` : ''}`
+    tone: verdicts.failed ? ('danger' as const) : ('ok' as const),
+    label: `${Math.floor((verdicts.passed / verdicts.results) * 100)}%`,
+    title: `${verdicts.passed} passed · ${verdicts.failed} failed · ${verdicts.inconclusive} inconclusive of ${verdicts.results} results`
   });
 
   const percent = (part: number | null, whole: number | null) => (part === null || !whole ? '—' : `${((part / whole) * 100).toFixed(1)}%`);
-  const p95 = (nano: number | null) => (nano === null ? '—' : fmtDuration(Math.round(nano / 1e6)));
+  const duration = (nano: number | null) => (nano === null ? '—' : fmtDuration(Math.round(nano / 1e6)));
+  const amount = (value: string) => value.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  const tokens = (row: ComponentActivity) => (row.tokens === null ? '—' : `${fmtNumber(Number(row.tokens))} tok`);
+  const cost = (row: ComponentActivity) => row.cost.map((each) => `${amount(each.amount)} ${each.currency}`).join(' · ');
+
+  const signals = $derived(
+    whole
+      ? [
+          { label: 'Requests', value: whole.requests === null ? '—' : fmtNumber(whole.requests), sub: 'root spans · traces.spans' },
+          { label: 'Errors', value: percent(whole.errors, whole.spans), sub: `${whole.errors === null ? '—' : fmtNumber(whole.errors)} · status_code ERROR`, tone: whole.errors ? ('danger' as const) : undefined },
+          { label: 'p95', value: duration(whole.rootP95), sub: 'root span duration_nano' },
+          { label: 'Error logs', value: telemetry.state === 'populated' ? fmtNumber(telemetry.data.errorLogs) : '—', sub: 'severity ≥ ERROR · logs.records' },
+          { label: 'Model usage', value: tokens(whole), sub: `${cost(whole) || '—'} · gateway.calls` }
+        ]
+      : []
+  );
 </script>
 
-<Panel title="Needs attention{failing ? ` · ${failing}` : ''}" note="failed verdicts judging this Service or a component · last {SERVICE_WINDOW}">
+<Panel title="Needs attention{failing ? ` · ${failing}` : ''}" note="from failed verification · last {SERVICE_WINDOW}">
   {#if sections.attention.state === 'populated'}
     <ul class="actions" aria-label="Needs attention">
       {#each sections.attention.data as item (`${item.verifier_card_uid}:${item.subject_card_uid}:${item.verifier_version}`)}
         <li>
           <a href={failedHref(base, item, SERVICE_WINDOW)}>
-            <StatusPill tone="danger" label="{item.failed} of {item.results}" />
+            <StatusPill tone="danger" label="" />
             <span>
-              {item.verifier?.name ?? item.verifier_card_uid} failed on {item.subject_kind ?? 'subject'}/{item.subject_name ?? '—'}{item.subject_version ? `@${item.subject_version}` : ''}
+              {item.verifier?.name ?? item.verifier_card_uid} · <b>{item.subject_kind ?? 'subject'}/{item.subject_name ?? '—'}{item.subject_version ? `@${item.subject_version}` : ''}</b>
+              failing in {item.failed} of {item.results} results since {fmtAgo(parseInstant(item.latest))} →
             </span>
-            <span class="sub">{fmtAgo(parseInstant(item.latest))} →</span>
           </a>
         </li>
       {/each}
@@ -63,70 +89,73 @@
 </Panel>
 
 <Panel title="Signals · last {SERVICE_WINDOW}" note="workload_card_uid = this Service">
-  <StatStrip {...sections.signals} />
+  {#snippet tools()}<a href={queryHref(base, sections.telemetry.spans, back)}>Open in Query ↗</a>{/snippet}
+  {#if whole}
+    <Vitals label="Signals" items={signals} />
+  {:else if telemetry.state === 'denied' || telemetry.state === 'error'}
+    <EmptyState state={telemetry.state} problem={telemetry.problem} />
+  {/if}
 </Panel>
 
-<Panel title="Components" note="declared on this version · each shows the results judging it · open one">
+<Panel title="Components" note="each node shows its own verification · open one">
   {#if sections.subjects.state === 'denied' || sections.subjects.state === 'error'}
     <EmptyState state={sections.subjects.state} title="Verification is unavailable" problem={sections.subjects.problem} />
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
   <div class="scroll" role="region" aria-label="Components" tabindex="0">
-    <div class="graph">
+    <div class="graph" class:direct={agents.length === 0}>
       <div class="node self">
-        <span class="kind">Service</span>
-        <span>{service.ref.name} v{service.ref.version}</span>
-        {@render badge(service.uid)}
+        <span class="top"><span class="kind">Entry</span>{@render badge(service.uid)}</span>
+        <span>{spec.entry_point ?? `${service.ref.name} v${service.ref.version}`}</span>
+        <small>{spec.entry_point ? 'entry_point' : 'no entry_point declared'}</small>
       </div>
-      <span class="edge" aria-hidden="true">→</span>
-      <div class="leaves">
-        {#each components as component (`${component.alias}:${component.ref.kind}:${component.ref.name}`)}
-          <a class="node" href="{base}/cards/detail{writeDetail(component.ref)}" data-component={component.alias}>
-            <span class="kind">{component.ref.kind}</span>
-            <span>{component.ref.name} v{component.ref.version}</span>
-            {#if component.alias}<small>{component.alias}</small>{/if}
-            {@render badge(component.uid)}
-          </a>
-        {:else}
-          <p class="sub">This version declares no components.</p>
-        {/each}
-      </div>
+      {#if agents.length}
+        <span class="edge" aria-hidden="true">→</span>
+        <div class="column">{#each agents as component (`${component.alias}:${component.ref.name}`)}{@render node(component)}{/each}</div>
+      {/if}
+      {#if leaves.length}
+        <span class="edge" aria-hidden="true">→</span>
+        <div class="column">{#each leaves as component (`${component.alias}:${component.ref.name}`)}{@render node(component)}{/each}</div>
+      {/if}
     </div>
+    {#if components.length === 0}<p class="sub">This version declares no components.</p>{/if}
   </div>
 </Panel>
 
-<Panel title="By component" note="records under this Service grouped by subject_card_uid · last {SERVICE_WINDOW}">
-  {#if sections.byComponent.state === 'populated'}
+<Panel title="By component" note="same records, grouped by subject_card_uid">
+  {#snippet tools()}<a href={queryHref(base, sections.telemetry.spans, back)}>Open in Query ↗</a>{/snippet}
+  {#if telemetry.state === 'populated'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
     <div class="scroll" role="region" aria-label="By component" tabindex="0">
       <table>
-        <thead><tr><th>Component</th><th>Spans</th><th>Errors</th><th>p95</th><th>Gateway calls</th><th>Tokens · cost</th></tr></thead>
+        <thead><tr><th>card_uid</th><th>Spans</th><th>Errors</th><th>p95</th><th>Gateway calls</th><th>Tokens · cost</th></tr></thead>
         <tbody>
           {#each components as component (`${component.alias}:${component.ref.name}`)}
-            {@const row = component.uid ? sections.byComponent.data.get(component.uid) : undefined}
+            {@const row = component.uid ? telemetry.data.bySubject.get(component.uid) : undefined}
             <tr data-component={component.alias}>
               <td><span class="kind">{component.ref.kind}</span> <a href="{base}/cards/detail{writeDetail(component.ref)}">{component.ref.name}</a></td>
-              {#if row}{@render activity(row)}{:else}<td colspan="5" class="sub">no record under this Service names this component as its subject_card_uid</td>{/if}
+              {#if row}{@render activity(row)}{:else}<td colspan="5" class="sub">no records carry this card_uid · records name a component only when they set wyrd.card_uid</td>{/if}
             </tr>
           {/each}
-          {#each [...sections.byComponent.data].filter(([uid]) => uid === null || (uid !== service.uid && !byUid.has(uid))) as [uid, row] (uid)}
-            <tr>
-              <td class="sub">{uid === null ? 'no component' : `other subject ${uid}`}</td>
-              {@render activity(row)}
-            </tr>
+          {#if telemetry.data.bySubject.has(service.uid)}
+            <tr><td class="sub">this Service</td>{@render activity(telemetry.data.bySubject.get(service.uid)!)}</tr>
+          {/if}
+          {#each [...telemetry.data.bySubject].filter(([uid]) => uid !== null && uid !== service.uid && !byUid.has(uid)) as [uid, row] (uid)}
+            <tr><td class="sub">other subject {uid}</td>{@render activity(row)}</tr>
           {/each}
-          {#if sections.byComponent.data.has(service.uid)}
-            <tr><td class="sub">the Service itself</td>{@render activity(sections.byComponent.data.get(service.uid)!)}</tr>
+          {#if telemetry.data.bySubject.has(null)}
+            <tr><td class="sub">no component</td>{@render activity(telemetry.data.bySubject.get(null)!)}</tr>
           {/if}
         </tbody>
       </table>
     </div>
-  {:else if sections.byComponent.state === 'denied' || sections.byComponent.state === 'error'}
-    <EmptyState state={sections.byComponent.state} problem={sections.byComponent.problem} />
+  {:else if telemetry.state === 'denied' || telemetry.state === 'error'}
+    <EmptyState state={telemetry.state} problem={telemetry.problem} />
   {/if}
 </Panel>
 
-<Panel title="Verification" note="declared bindings · results judging this Service or a component · last {SERVICE_WINDOW}">
+<Panel title="Verification" note="pass rate · verification.results · last {SERVICE_WINDOW}">
+  {#snippet tools()}<a href={queryHref(base, sections.verification, back)}>Open in Query ↗</a>{/snippet}
   {#if sections.bindings.length}
     {#if sections.verifiers.state === 'denied' || sections.verifiers.state === 'error'}
       <EmptyState state={sections.verifiers.state} title="Results are unavailable" problem={sections.verifiers.problem} />
@@ -140,17 +169,17 @@
             {@const recorded = binding.verifier?.uid && sections.verifiers.state === 'populated' ? sections.verifiers.data.get(binding.verifier.uid) : undefined}
             <tr data-verifier={binding.verifier?.name ?? binding.authored}>
               <td>
-                {#if binding.verifier}<a href="{base}/cards/detail{writeDetail(binding.verifier)}">{binding.verifier.name}</a> <span class="sub">v{binding.verifier.version}</span>{:else}{binding.authored}{/if}
+                {#if binding.verifier}<a href="{base}/cards/detail{writeDetail(binding.verifier)}">{binding.verifier.name}</a>{:else}{binding.authored}{/if}
               </td>
-              <td class="sub">{binding.alias === null ? 'Service' : `${binding.alias} (${binding.kind})`}</td>
+              <td class="sub">{binding.alias === null ? 'Service' : `${binding.kind} component · ${binding.alias}`}</td>
               <td class="sub">{binding.runsOn}</td>
               <td class="sub">{binding.onFailure.length ? binding.onFailure.join(', ') : '—'}</td>
               <td>
                 {#if recorded && binding.verifier?.uid}
                   {@const shown = pill(recorded)}
-                  <a href={verify([{ column: 'verifier_card_uid', value: binding.verifier.uid }])}><StatusPill tone={shown.tone} label={shown.label} /></a>
+                  <a href={verify([{ column: 'verifier_card_uid', value: binding.verifier.uid }])} title={shown.title}><StatusPill tone={shown.tone} label={shown.label} /></a>
                 {:else}
-                  <span class="sub">{sections.verifiers.state === 'populated' ? 'no result recorded' : 'unavailable'}</span>
+                  <StatusPill label={sections.verifiers.state === 'populated' ? 'no results' : 'unavailable'} />
                 {/if}
               </td>
             </tr>
@@ -163,7 +192,7 @@
   {/if}
 </Panel>
 
-<Panel title="Change Requests" note="pull request verification runs on Repository Cards">
+<Panel title="Change Requests" note="open changes to this Service">
   <EmptyState
     state="empty"
     title="No Change Request names this Service"
@@ -172,22 +201,30 @@
   <a class="more" href="{base}/repositories">Open Repositories →</a>
 </Panel>
 
+{#snippet node(component: ServiceSelection['components'][number])}
+  <a class="node" href="{base}/cards/detail{writeDetail(component.ref)}" data-component={component.alias}>
+    <span class="top"><span class="kind">{component.ref.kind}</span>{@render badge(component.uid)}</span>
+    <span>{component.ref.name} v{component.ref.version}</span>
+    {#if component.alias}<small>{component.alias}</small>{/if}
+  </a>
+{/snippet}
+
 {#snippet badge(uid: string | null)}
   {@const recorded = uid && sections.subjects.state === 'populated' ? sections.subjects.data.get(uid) : undefined}
   {#if recorded}
     {@const shown = pill(recorded)}
-    <StatusPill tone={shown.tone} label={shown.label} />
+    <span title={shown.title}><StatusPill tone={shown.tone} label={shown.label} /></span>
   {:else if sections.subjects.state === 'populated'}
-    <small>no result recorded</small>
+    <StatusPill label="no results" />
   {/if}
 {/snippet}
 
 {#snippet activity(row: ComponentActivity)}
   <td>{row.spans === null ? '—' : fmtNumber(row.spans)}</td>
   <td>{percent(row.errors, row.spans)}</td>
-  <td>{p95(row.p95)}</td>
+  <td>{duration(row.p95)}</td>
   <td>{row.calls === null ? '—' : fmtNumber(row.calls)}</td>
-  <td>{row.tokens === null ? '—' : fmtNumber(Number(row.tokens))}{#each row.cost as cost (cost.currency)} · {cost.amount} {cost.currency}{/each}</td>
+  <td>{tokens(row)}{#if row.cost.length} · {cost(row)}{/if}</td>
 {/snippet}
 
 <style>
@@ -232,12 +269,23 @@
   }
   .graph {
     display: grid;
-    grid-template-columns: minmax(0, 200px) 40px minmax(220px, 1fr);
+    grid-template-columns: minmax(0, 180px) 40px minmax(0, 220px) 40px minmax(220px, 1fr);
     align-items: center;
-    min-width: 480px;
-    padding: 8px 0;
+    min-width: 600px;
+    padding: 10px 0;
   }
-  .leaves {
+  .graph.direct {
+    grid-template-columns: minmax(0, 180px) 40px minmax(220px, 1fr);
+    min-width: 440px;
+  }
+  .top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+  }
+  .column {
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -259,7 +307,8 @@
     border-color: var(--declare);
   }
   .node.self {
-    border-color: var(--declare);
+    border: 2px solid var(--declare);
+    background: var(--declare-soft);
   }
   .node small,
   .sub {
@@ -268,11 +317,14 @@
     font-size: 11px;
   }
   .kind {
-    border: 1px solid var(--border);
+    border: 1px solid var(--selected-border);
     border-radius: var(--r);
     padding: 0 6px;
-    color: var(--muted);
-    font-size: 10px;
+    background: var(--declare-soft);
+    color: var(--declare);
+    font: 10px var(--font-mono);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
   }
   .edge {
     color: var(--muted);

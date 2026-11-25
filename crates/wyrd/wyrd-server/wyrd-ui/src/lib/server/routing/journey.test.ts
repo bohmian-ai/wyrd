@@ -92,7 +92,7 @@ test('real browser-facing loads and actions contain credentials and isolate tena
   const otherTab = await fetch(`${origin}/t/acme`, { headers: { cookie } });
   expect(otherTab.status).toBe(200);
   const home = await otherTab.text();
-  expect(home).toMatch(/Signed in as <strong[^>]*>Jordan Reyes<\/strong>/);
+  expect(home).toMatch(/<h1[^>]*>Hello, Jordan Reyes<\/h1>/);
   // Switching and signing out live on Your account, which the name block opens.
   expect(home).toContain('href="/t/acme/settings/account"');
   const account = await (await fetch(`${origin}/t/acme/settings/account`, { headers: { cookie } })).text();

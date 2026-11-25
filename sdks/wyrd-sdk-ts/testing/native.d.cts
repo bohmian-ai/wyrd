@@ -34,6 +34,27 @@ export declare class NativeGithubAppMock {
    * Panics when the mock holds no such pull request.
    */
   deliverPullRequest(serverBase: string, installation: number, repository: number, number: number, action: string): number
+  /**
+   * Answer the next Check run or review request whose method and path
+   * start with `request`, such as `POST /check-runs`, with `fault`:
+   * `refuse` answers `422` and applies nothing; `lose_answer` applies the
+   * write, then answers `504`, as when GitHub's answer never reaches Wyrd.
+   *
+   * # Errors
+   *
+   * Returns a napi error for any other `fault`.
+   */
+  failNextDeliveryRequest(request: string, fault: string): void
+  /**
+   * Hold the next Check run or review request starting with `request`
+   * until released, then answer it `502 Bad Gateway`.
+   */
+  stallNextDeliveryRequest(request: string): NativeHeldAnswer
+  /**
+   * Every Check run and review request GitHub received, as its method and
+   * path, in arrival order.
+   */
+  deliveryRequests(): Array<string>
   /** Every code, token and secret the mock issued, for leak assertions. */
   secrets(): Array<string>
 }
@@ -52,6 +73,14 @@ export declare class NativeGithubBrowser {
    * is too long.
    */
   open(url: string): NativeBrowserAnswer
+}
+
+/** One GitHub answer the mock holds until the journey releases it. */
+export declare class NativeHeldAnswer {
+  /** Resolve once the held request has arrived and its answer is fixed. */
+  arrived(): Promise<void>
+  /** Let the held answer go. */
+  release(): void
 }
 
 /**

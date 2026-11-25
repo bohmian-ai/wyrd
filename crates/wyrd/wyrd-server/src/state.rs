@@ -2316,6 +2316,8 @@ pub struct AppStateInner {
     pub verification: Verification,
     /// The `/mcp` surface's in-flight work.
     pub mcp: Mcp,
+    /// Platform fleet metrics and server diagnostic reads.
+    pub platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<crate::components::github::GithubApp>>,

@@ -67,8 +67,8 @@ fn validate_logical_transport_frame(
     frame: &ScribeIngressFrame,
     request_limit_bytes: usize,
 ) -> Result<(), ScribeError> {
-    let system_publication = frame.principal.id == PLATFORM_AUDIT_PRINCIPAL
-        && frame.table.system_owned();
+    let system_publication =
+        frame.principal.id == PLATFORM_AUDIT_PRINCIPAL && frame.table.system_owned();
     if frame.authenticated_tenant != frame.principal.tenant_id
         || (frame.authenticated_tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
             && !system_publication)

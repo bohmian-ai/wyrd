@@ -47,3 +47,4 @@ pub use identity::{platform_identity_router, platform_login_router};
 pub use routes::{platform_auth_router, platform_router};
 pub use social::platform_social_router;
 pub use stored_secrets::platform_stored_secrets_router;
+pub use telemetry::platform_telemetry_router;

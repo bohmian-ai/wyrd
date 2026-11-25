@@ -1804,12 +1804,50 @@ pub struct PlatformMetricsConfig {
     pub bearer_token: Option<SecretString>,
 }
 
+impl PlatformMetricsConfig {
+    /// The validated backend base URL, or `None` when unconfigured.
+    ///
+    /// The URL is operator configuration: it must be `http` or `https` and
+    /// carry no userinfo, query or fragment, so no credential rides in it
+    /// and the API path joins cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Invalid`] naming the field, never its value.
+    pub fn endpoint(&self) -> Result<Option<url::Url>, ConfigError> {
+        let Some(raw) = &self.url else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| ConfigError::Invalid {
+            message: format!("platform_metrics.url {reason}"),
+        };
+        let mut url = url::Url::parse(raw).map_err(|_| invalid("is not a URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid("must use http or https"));
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid("must not carry credentials, a query or a fragment"));
+        }
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        Ok(Some(url))
+    }
+}
+
 impl Debug for PlatformMetricsConfig {
     /// Redacting debug: prints the URL and whether a token is present.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlatformMetricsConfig")
             .field("url", &self.url)
-            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -4058,6 +4096,8 @@ impl WyrdServerConfig {
                 message: format!("telemetry.endpoint is invalid: {msg}"),
             })?;
         }
+
+        self.platform_metrics.endpoint()?;
 
         // 15. telemetry.sample_ratio, when set, must be in [0.0, 1.0].
         self.telemetry

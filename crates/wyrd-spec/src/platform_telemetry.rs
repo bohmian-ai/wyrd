@@ -266,7 +266,9 @@ impl DiagnosticPolicy {
         !value.is_empty()
             && value.len() <= 64
             && value.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':')
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'_' | b'-' | b'.' | b':')
             })
     }
 
@@ -677,16 +679,34 @@ mod tests {
     /// The attribute policy admits only closed values.
     #[test]
     fn attribute_policy_is_closed() {
-        assert!(DiagnosticPolicy::span_attribute(ATTR_HTTP_STATUS, &json!(503)));
-        assert!(!DiagnosticPolicy::span_attribute(ATTR_HTTP_STATUS, &json!("503")));
-        assert!(!DiagnosticPolicy::span_attribute("http.route", &json!("/v1/cards")));
-        assert!(!DiagnosticPolicy::span_attribute("path", &json!("/v1/secret")));
+        assert!(DiagnosticPolicy::span_attribute(
+            ATTR_HTTP_STATUS,
+            &json!(503)
+        ));
+        assert!(!DiagnosticPolicy::span_attribute(
+            ATTR_HTTP_STATUS,
+            &json!("503")
+        ));
+        assert!(!DiagnosticPolicy::span_attribute(
+            "http.route",
+            &json!("/v1/cards")
+        ));
+        assert!(!DiagnosticPolicy::span_attribute(
+            "path",
+            &json!("/v1/secret")
+        ));
         assert!(DiagnosticPolicy::span_attribute(
             ATTR_ERROR_CODE,
             &json!("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
         ));
-        assert!(!DiagnosticPolicy::span_attribute(ATTR_ERROR_CODE, &json!("sk-tenant-secret")));
-        assert!(!DiagnosticPolicy::span_attribute(ATTR_ERROR_CODE, &json!("WYRD_X_40_Y")));
+        assert!(!DiagnosticPolicy::span_attribute(
+            ATTR_ERROR_CODE,
+            &json!("sk-tenant-secret")
+        ));
+        assert!(!DiagnosticPolicy::span_attribute(
+            ATTR_ERROR_CODE,
+            &json!("WYRD_X_40_Y")
+        ));
         assert!(DiagnosticPolicy::resource_attribute(
             RESOURCE_SERVICE_NAME,
             &json!(SERVER_SERVICE_NAME)
@@ -695,6 +715,9 @@ mod tests {
             RESOURCE_SERVICE_NAME,
             &json!("customer-app")
         ));
-        assert!(!DiagnosticPolicy::resource_attribute(RESOURCE_REPLICA, &json!("Tenant Secret")));
+        assert!(!DiagnosticPolicy::resource_attribute(
+            RESOURCE_REPLICA,
+            &json!("Tenant Secret")
+        ));
     }
 }

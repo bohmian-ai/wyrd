@@ -62,7 +62,10 @@ impl DiagnosticWriter {
             resource: Resource {
                 attributes: vec![
                     text(RESOURCE_SERVICE_NAME, SERVER_SERVICE_NAME.to_owned()),
-                    text(RESOURCE_SERVICE_VERSION, env!("CARGO_PKG_VERSION").to_owned()),
+                    text(
+                        RESOURCE_SERVICE_VERSION,
+                        env!("CARGO_PKG_VERSION").to_owned(),
+                    ),
                     text(RESOURCE_REPLICA, replica.as_uuid().to_string()),
                     text(RESOURCE_ROLE, role.name().to_owned()),
                 ],

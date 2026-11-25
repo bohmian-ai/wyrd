@@ -17,9 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use opentelemetry::trace::{
-    Span as _, SpanContext, SpanId, Status, TraceId, TraceState,
-};
+use opentelemetry::trace::{Span as _, SpanContext, SpanId, Status, TraceId, TraceState};
 use opentelemetry::{Context, InstrumentationScope, KeyValue, Value};
 use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
 use opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema;
@@ -56,7 +54,9 @@ struct DiagnosticOrigin;
 #[must_use]
 pub fn diagnostic_work() -> tracing::Span {
     let span = tracing::info_span!("wyrd.diagnostic");
-    let parent = tracing::Span::current().context().with_value(DiagnosticOrigin);
+    let parent = tracing::Span::current()
+        .context()
+        .with_value(DiagnosticOrigin);
     // Without an OpenTelemetry layer there is nothing to mark.
     let _ = span.set_parent(parent);
     span
@@ -348,18 +348,48 @@ mod tests {
             }
             assert!(span.events.is_empty() && span.links.is_empty());
             assert!(span.trace_state.is_empty());
-            assert_eq!(span.status.as_ref().map(|s| s.message.as_str()).unwrap_or(""), "");
-            assert!(resource.resource.as_ref().is_none_or(|r| r.attributes.is_empty()));
-            assert_eq!(resource.scope_spans[0].scope.as_ref().map(|s| s.name.as_str()), Some(super::DIAGNOSTIC_SCOPE));
+            assert!(span.status.as_ref().is_none_or(|s| s.message.is_empty()));
+            assert!(
+                resource
+                    .resource
+                    .as_ref()
+                    .is_none_or(|r| r.attributes.is_empty())
+            );
+            assert_eq!(
+                resource.scope_spans[0]
+                    .scope
+                    .as_ref()
+                    .map(|s| s.name.as_str()),
+                Some(super::DIAGNOSTIC_SCOPE)
+            );
         }
         let step = &staged[0].1;
-        assert_eq!(attribute(step, "wyrd.diagnostic.subsystem").as_deref(), Some("verification"));
-        assert_eq!(attribute(step, "error.type"), None, "an unstable error value is dropped");
+        assert_eq!(
+            attribute(step, "wyrd.diagnostic.subsystem").as_deref(),
+            Some("verification")
+        );
+        assert_eq!(
+            attribute(step, "error.type"),
+            None,
+            "an unstable error value is dropped"
+        );
         let request = &staged[1].1;
-        assert_eq!(attribute(request, "http.request.method").as_deref(), Some("POST"));
-        assert_eq!(attribute(request, "http.response.status_code").as_deref(), Some("503"));
-        assert_eq!(attribute(request, "wyrd.diagnostic.outcome").as_deref(), Some("error"));
-        assert_eq!(attribute(request, "wyrd.diagnostic.projection_version").as_deref(), Some("1"));
+        assert_eq!(
+            attribute(request, "http.request.method").as_deref(),
+            Some("POST")
+        );
+        assert_eq!(
+            attribute(request, "http.response.status_code").as_deref(),
+            Some("503")
+        );
+        assert_eq!(
+            attribute(request, "wyrd.diagnostic.outcome").as_deref(),
+            Some("error")
+        );
+        assert_eq!(
+            attribute(request, "wyrd.diagnostic.projection_version").as_deref(),
+            Some("1")
+        );
         assert_eq!(attribute(request, "path"), None);
         assert_eq!(attribute(request, "http.route"), None);
     }
@@ -368,7 +398,10 @@ mod tests {
     /// everything below diagnostic work are not projected.
     #[test]
     fn ineligible_spans_are_not_projected() {
-        assert!(serve(0.0, || {}).is_empty(), "an unsampled request is not projected");
+        assert!(
+            serve(0.0, || {}).is_empty(),
+            "an unsampled request is not projected"
+        );
         let staged = serve(1.0, || {
             tracing::info_span!("gateway.gpt-4o-secret").in_scope(|| {});
             let work = super::diagnostic_work();

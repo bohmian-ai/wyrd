@@ -1408,6 +1408,22 @@ impl AppState {
                 return Err(error);
             }
         };
+        let platform_telemetry = match config.platform_metrics.endpoint().and_then(|url| {
+            crate::components::platform::telemetry::PlatformTelemetry::new(
+                url.as_ref(),
+                config.platform_metrics.bearer_token.clone(),
+                config.telemetry.operator_sample_ratio().unwrap_or_default(),
+                config.telemetry.trace_filter.clone(),
+                config.telemetry.self_collect_server_traces,
+            )
+            .map_err(|message| crate::config::ConfigError::Invalid { message })
+        }) {
+            Ok(telemetry) => telemetry,
+            Err(error) => {
+                rollback_roles(&bifrost).await;
+                return Err(error.into());
+            }
+        };
         let state = Self::assembled(crate::state::AppStateInner {
             settings: ServerSettings {
                 deployment_profile: config.deployment_profile,
@@ -1422,6 +1438,7 @@ impl AppState {
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),
+            platform_telemetry,
             github,
             health: Health::default(),
             shutdown_token: shutdown,

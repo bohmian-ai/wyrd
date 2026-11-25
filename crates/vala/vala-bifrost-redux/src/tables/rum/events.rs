@@ -6,7 +6,8 @@
 //! browser. The shared `subject_card_uid` is the exact Service Card version
 //! the batch's release names. `event` is the full collected event as a
 //! Variant, its raw minified error stack included; the flat columns are the
-//! fields RUM analysis filters and aggregates by. Only the server writes the
+//! fields RUM analysis filters and aggregates by; `vital_support` lists the
+//! vitals (`LCP,INP,CLS`) a view's browser can measure. Only the server writes the
 //! table; Gate refuses public appends. Rows follow the Bifrost default
 //! retention: there is no RUM-specific expiry.
 
@@ -54,6 +55,7 @@ impl DomainTable for EventsTable {
             utf8("error_type", true),
             utf8("message", true),
             float64("value", true),
+            utf8("vital_support", true),
             variant_field("event", false),
         ])
     }

@@ -6,6 +6,7 @@
 mod routes;
 mod service;
 mod source_map;
+mod sql;
 
 pub use routes::rum_router;
 pub use service::Rum;

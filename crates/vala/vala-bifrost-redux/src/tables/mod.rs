@@ -1529,6 +1529,11 @@ mod tests {
                         PartitionTransformWire::Day,
                         &["storage_path", "sha256"],
                     ),
+                    ("rum", "events") => (
+                        "ingested_at",
+                        PartitionTransformWire::Hour,
+                        &["application_id", "session_id", "event_id", "trace_id"],
+                    ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };

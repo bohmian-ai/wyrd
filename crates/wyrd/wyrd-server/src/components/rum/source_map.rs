@@ -115,12 +115,10 @@ impl SourceMap {
                 let source = source.unwrap_or_default();
                 if root.is_empty() || source.contains("://") {
                     source
+                } else if root.ends_with('/') {
+                    format!("{root}{source}")
                 } else {
-                    if root.ends_with('/') {
-                        format!("{root}{source}")
-                    } else {
-                        format!("{root}/{source}")
-                    }
+                    format!("{root}/{source}")
                 }
             })
             .collect::<Vec<_>>();

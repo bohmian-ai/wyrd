@@ -20,7 +20,7 @@ use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{
     DataType, Field, Float64Type, Int64Type, Schema, SchemaRef, TimestampMicrosecondType,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
@@ -60,17 +60,14 @@ use wyrd_sql::queries::rum::{
 use wyrd_storage::tenant_path;
 
 use super::source_map::{SourceMap, parse_stack, url_path};
+use super::sql::{EVENTS, RumSql};
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::scribe_outbox::{ScribeTable, ScribeWrite, fenced_batch_id};
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
-use crate::verification::drift::ObservationWindow;
 use crate::verification::inputs::TABLE_NOT_FOUND;
-
-/// Fully qualified name of the event table.
-const EVENTS: &str = "bifrost.rum.events";
 
 /// How long an event id stays claimed: a different batch carrying the same
 /// event inside this window is skipped as a duplicate. Browser retries give
@@ -747,17 +744,8 @@ impl<'s> Rum<'s> {
         Ok(batches)
     }
 
-    /// The SQL predicate selecting `application`'s events in `range`.
-    fn scope(application: &RumApplicationRow, range: &RumRange) -> String {
-        format!(
-            "application_id = {} AND ingested_at >= {} AND ingested_at < {}",
-            ObservationWindow::text(&application.application_id.to_string()),
-            ObservationWindow::text(&range.from.to_rfc3339_opts(SecondsFormat::Micros, true)),
-            ObservationWindow::text(&range.to.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        )
-    }
-
-    /// Sessions of application `name` in `range`, most recent first.
+    /// Sessions of application `name` in `range`, most recent first: one
+    /// grouped statement.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
@@ -770,21 +758,11 @@ impl<'s> Rum<'s> {
     ) -> Result<RumSessionList, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.sessions.list").await?;
-        if !exists {
-            return Ok(RumSessionList {
-                sessions: Vec::new(),
-            });
-        }
-        let sql = format!(
-            "SELECT session_id, min(client_time) AS started_at, max(client_time) AS ended_at, \
-                    max(release) AS release, max(environment) AS environment, \
-                    sum(CASE WHEN kind = 'view' THEN 1 ELSE 0 END) AS views, \
-                    sum(CASE WHEN kind = 'error' THEN 1 ELSE 0 END) AS errors, \
-                    count(*) AS events, min(sample_rate) AS sample_rate \
-             FROM {EVENTS} WHERE {} GROUP BY session_id ORDER BY ended_at DESC LIMIT {limit}",
-            Self::scope(&application, range)
-        );
         let mut sessions = Vec::new();
+        if !exists {
+            return Ok(RumSessionList { sessions });
+        }
+        let sql = RumSql::new(application.application_id, range, limit).sessions();
         for batch in self.query(caller.data_tenant_id, sql).await? {
             let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
@@ -804,28 +782,25 @@ impl<'s> Rum<'s> {
         Ok(RumSessionList { sessions })
     }
 
-    /// One session's stored events in sequence order.
+    /// One session's stored events in `range`, in sequence order: one
+    /// bounded statement.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_404_NOT_FOUND` for a session with no events, the
-    /// errors of an event read, or query unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range,
+    /// `WYRD_RUM_404_NOT_FOUND` for a session with no events, the errors of
+    /// an event read, or query unavailability.
     pub async fn timeline(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
         session_id: Uuid,
+        range: &RumRange,
     ) -> Result<RumSessionTimeline, WyrdError> {
+        let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.session.get").await?;
         let events = if exists {
-            self.stored(
-                caller.data_tenant_id,
-                &format!(
-                    "application_id = {} AND session_id = {} ORDER BY sequence, client_time",
-                    ObservationWindow::text(&application.application_id.to_string()),
-                    ObservationWindow::text(&session_id.to_string()),
-                ),
-            )
-            .await?
+            let sql = RumSql::new(application.application_id, range, limit).timeline(session_id);
+            self.stored(caller.data_tenant_id, sql).await?
         } else {
             Vec::new()
         };
@@ -835,15 +810,12 @@ impl<'s> Rum<'s> {
         Ok(RumSessionTimeline { session_id, events })
     }
 
-    /// Stored events matching `predicate`, an SQL tail after `WHERE`.
+    /// The stored events `sql` selects.
     async fn stored(
         &self,
         tenant: DataTenantId,
-        predicate: &str,
+        sql: String,
     ) -> Result<Vec<RumStoredEvent>, WyrdError> {
-        let sql = format!(
-            "SELECT event, release, environment, sample_rate, ingested_at FROM {EVENTS} WHERE {predicate}"
-        );
         let mut events = Vec::new();
         for batch in self.query(tenant, sql).await? {
             let columns = Columns(&batch);
@@ -865,7 +837,8 @@ impl<'s> Rum<'s> {
         Ok(events)
     }
 
-    /// Errors of application `name` in `range`, grouped by type and message.
+    /// Errors of application `name` in `range`, grouped by type and message:
+    /// one grouped statement.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
@@ -878,18 +851,11 @@ impl<'s> Rum<'s> {
     ) -> Result<RumErrorGroupList, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.errors.list").await?;
-        if !exists {
-            return Ok(RumErrorGroupList { groups: Vec::new() });
-        }
-        let sql = format!(
-            "SELECT error_type, message, count(*) AS occurrences, \
-                    count(DISTINCT session_id) AS sessions, max(ingested_at) AS last_seen, \
-                    max(event_id) AS latest_event_id \
-             FROM {EVENTS} WHERE kind = 'error' AND {} \
-             GROUP BY error_type, message ORDER BY occurrences DESC, last_seen DESC LIMIT {limit}",
-            Self::scope(&application, range)
-        );
         let mut groups = Vec::new();
+        if !exists {
+            return Ok(RumErrorGroupList { groups });
+        }
+        let sql = RumSql::new(application.application_id, range, limit).error_groups();
         for batch in self.query(caller.data_tenant_id, sql).await? {
             let columns = Columns(&batch);
             for row in 0..batch.num_rows() {
@@ -906,7 +872,8 @@ impl<'s> Rum<'s> {
         Ok(RumErrorGroupList { groups })
     }
 
-    /// One error occurrence with its stack mapping.
+    /// One error occurrence in `range` with its stack mapping: one bounded
+    /// statement, then the matching artifact index and objects.
     ///
     /// Resolution reads the matching uploaded map at read time, so a late
     /// upload resolves earlier errors and a deleted artifact reads
@@ -914,26 +881,22 @@ impl<'s> Rum<'s> {
     /// `rum_source:read`; the original minified stack is always preserved.
     ///
     /// # Errors
-    /// Returns `WYRD_RUM_404_NOT_FOUND` for an unknown error event, the
-    /// errors of an event read, or storage and query unavailability.
+    /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range,
+    /// `WYRD_RUM_404_NOT_FOUND` for an unknown error event, the errors of an
+    /// event read, or storage and query unavailability.
     pub async fn error_detail(
         &self,
         caller: &Caller,
         name: &RumApplicationName,
         event_id: Uuid,
+        range: &RumRange,
     ) -> Result<RumErrorDetail, WyrdError> {
+        let limit = range.limit().map_err(|error| invalid(&error))?;
         let operation = "rum.error.get";
         let (application, exists) = self.readable(caller, name, operation).await?;
         let mut events = if exists {
-            self.stored(
-                caller.data_tenant_id,
-                &format!(
-                    "application_id = {} AND event_id = {} AND kind = 'error'",
-                    ObservationWindow::text(&application.application_id.to_string()),
-                    ObservationWindow::text(&event_id.to_string()),
-                ),
-            )
-            .await?
+            let sql = RumSql::new(application.application_id, range, limit).error(event_id);
+            self.stored(caller.data_tenant_id, sql).await?
         } else {
             Vec::new()
         };
@@ -1039,11 +1002,13 @@ impl<'s> Rum<'s> {
         Ok((status, frames))
     }
 
-    /// Web Vitals and resource latency of application `name` in `range`.
+    /// Web Vitals and resource latency of application `name` in `range`:
+    /// three grouped statements run concurrently.
     ///
     /// A view's vital is its latest sample, so a vital updated several times
-    /// counts once. Views whose browser cannot measure a vital are reported
-    /// apart from views that measured nothing, never as zero.
+    /// counts once, and its p75 is exact. Views whose browser cannot measure
+    /// a vital are reported apart from views that measured nothing, never as
+    /// zero.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid range, the
@@ -1056,7 +1021,7 @@ impl<'s> Rum<'s> {
     ) -> Result<RumPerformance, WyrdError> {
         let limit = range.limit().map_err(|error| invalid(&error))?;
         let (application, exists) = self.readable(caller, name, "rum.performance.get").await?;
-        let empty = || RumPerformance {
+        let mut performance = RumPerformance {
             vitals: RumVitalName::ALL
                 .iter()
                 .map(|vital| RumVitalSummary {
@@ -1072,23 +1037,34 @@ impl<'s> Rum<'s> {
             sample_rates: Vec::new(),
         };
         if !exists {
-            return Ok(empty());
+            return Ok(performance);
         }
-        let scope = Self::scope(&application, range);
         let tenant = caller.data_tenant_id;
-        let views = self
-            .stored(tenant, &format!("kind = 'view' AND {scope}"))
-            .await?;
-        let latest = format!(
-            "SELECT name, approx_percentile_cont(value, 0.75) AS p75, count(*) AS views FROM ( \
-                SELECT name, value, row_number() OVER ( \
-                    PARTITION BY view_id, name ORDER BY client_time DESC, sequence DESC) AS newest \
-                FROM {EVENTS} WHERE kind = 'vital' AND {scope}) \
-             WHERE newest = 1 GROUP BY name"
-        );
+        let [vitals, views, resources] =
+            RumSql::new(application.application_id, range, limit).performance();
+        let (vitals, views, resources) = tokio::try_join!(
+            self.query(tenant, vitals),
+            self.query(tenant, views),
+            self.query(tenant, resources),
+        )?;
+        let mut supported = [0_u64; 3];
+        let mut total = 0;
+        for batch in &views {
+            let columns = Columns(batch);
+            for row in 0..batch.num_rows() {
+                total += columns.count("views", row)?;
+                for (index, column) in ["lcp", "inp", "cls"].into_iter().enumerate() {
+                    supported[index] += columns.count(column, row)?;
+                }
+                if let Some(rate) = columns.float("sample_rate", row)? {
+                    performance.sample_rates.push(rate);
+                }
+            }
+        }
+        performance.sample_rates.sort_by(f64::total_cmp);
         let mut measured: HashMap<String, (u64, Option<f64>)> = HashMap::new();
-        for batch in self.query(tenant, latest).await? {
-            let columns = Columns(&batch);
+        for batch in &vitals {
+            let columns = Columns(batch);
             for row in 0..batch.num_rows() {
                 if let Some(name) = columns.text("name", row)? {
                     measured.insert(
@@ -1098,33 +1074,15 @@ impl<'s> Rum<'s> {
                 }
             }
         }
-        let mut performance = empty();
-        for summary in &mut performance.vitals {
-            summary.total_views = views.len() as u64;
-            summary.supported_views = views
-                .iter()
-                .filter(|stored| match &stored.event.body {
-                    RumEventBody::View { view } => match summary.name {
-                        RumVitalName::Lcp => view.vital_support.lcp,
-                        RumVitalName::Inp => view.vital_support.inp,
-                        RumVitalName::Cls => view.vital_support.cls,
-                    },
-                    _ => false,
-                })
-                .count() as u64;
+        for (index, summary) in performance.vitals.iter_mut().enumerate() {
+            summary.total_views = total;
+            summary.supported_views = supported[index];
             if let Some((count, p75)) = measured.get(summary.name.as_str()) {
                 (summary.views, summary.p75) = (*count, *p75);
             }
         }
-        let resources = format!(
-            "SELECT name, method, count(*) AS requests, \
-                    sum(CASE WHEN outcome <> 'ok' OR status_code >= 500 THEN 1 ELSE 0 END) AS failures, \
-                    approx_percentile_cont(duration_ms, 0.75) AS p75_ms \
-             FROM {EVENTS} WHERE kind = 'resource' AND {scope} \
-             GROUP BY name, method ORDER BY p75_ms DESC LIMIT {limit}"
-        );
-        for batch in self.query(tenant, resources).await? {
-            let columns = Columns(&batch);
+        for batch in &resources {
+            let columns = Columns(batch);
             for row in 0..batch.num_rows() {
                 performance.resources.push(RumResourceSummary {
                     url: columns.text("name", row)?.unwrap_or_default(),
@@ -1135,16 +1093,6 @@ impl<'s> Rum<'s> {
                 });
             }
         }
-        let rates = format!("SELECT DISTINCT sample_rate FROM {EVENTS} WHERE {scope}");
-        for batch in self.query(tenant, rates).await? {
-            let columns = Columns(&batch);
-            for row in 0..batch.num_rows() {
-                if let Some(rate) = columns.float("sample_rate", row)? {
-                    performance.sample_rates.push(rate);
-                }
-            }
-        }
-        performance.sample_rates.sort_by(f64::total_cmp);
         Ok(performance)
     }
 }
@@ -1173,8 +1121,23 @@ impl RowContext<'_> {
             (None, None, None, None, None);
         let (mut trace, mut span, mut error_type, mut message, mut value) =
             (None, None, None, None, None);
+        let mut vital_support: Option<String> = None;
         match &event.body {
-            RumEventBody::View { view } => name = Some(view.name.as_str()),
+            RumEventBody::View { view } => {
+                name = Some(view.name.as_str());
+                let support = view.vital_support;
+                vital_support = Some(
+                    [
+                        (support.lcp, "LCP"),
+                        (support.inp, "INP"),
+                        (support.cls, "CLS"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(supported, vital)| supported.then_some(vital))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                );
+            }
             RumEventBody::Resource { resource } => {
                 name = Some(resource.url.as_str());
                 method = Some(resource.method.as_str());
@@ -1209,6 +1172,7 @@ impl RowContext<'_> {
             event.session_id.to_string(),
         );
         let view_id = event.view_id.map(|id| id.to_string());
+
         let mut variant = Some(variant);
         let cells = SCHEMA
             .fields()
@@ -1242,6 +1206,7 @@ impl RowContext<'_> {
                 "error_type" => Cell::text(error_type),
                 "message" => Cell::text(message),
                 "value" => Cell::Float(value),
+                "vital_support" => Cell::text(vital_support.as_deref()),
                 "event" => Cell::Variant(variant.take()),
                 "service_name" | "subject_name" => {
                     Cell::text(Some(self.application.service_name.as_str()))

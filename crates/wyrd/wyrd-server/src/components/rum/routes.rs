@@ -358,7 +358,8 @@ pub(crate) async fn list_sessions(
     path = "/rum/applications/{name}/sessions/{session_id}",
     params(
         ("name" = String, Path, description = "Application name"),
-        ("session_id" = Uuid, Path, description = "Session id")
+        ("session_id" = Uuid, Path, description = "Session id"),
+        RumRange
     ),
     responses(
         (status = 200, body = RumSessionTimeline),
@@ -376,11 +377,13 @@ pub(crate) async fn get_session(
     State(state): State<AppState>,
     caller: Caller,
     Path((name, session_id)): Path<(String, Uuid)>,
+    range: Result<Query<RumRange>, QueryRejection>,
 ) -> RumResult<Json<RumSessionTimeline>> {
     let name = application(&name)?;
+    let range = query(range)?;
     Ok(Json(
         Rum::new(&state)
-            .timeline(&caller, &name, session_id)
+            .timeline(&caller, &name, session_id, &range)
             .await?,
     ))
 }
@@ -421,7 +424,8 @@ pub(crate) async fn list_errors(
     path = "/rum/applications/{name}/errors/{event_id}",
     params(
         ("name" = String, Path, description = "Application name"),
-        ("event_id" = Uuid, Path, description = "Error event id")
+        ("event_id" = Uuid, Path, description = "Error event id"),
+        RumRange
     ),
     responses(
         (status = 200, body = RumErrorDetail),
@@ -440,11 +444,13 @@ pub(crate) async fn get_error(
     State(state): State<AppState>,
     caller: Caller,
     Path((name, event_id)): Path<(String, Uuid)>,
+    range: Result<Query<RumRange>, QueryRejection>,
 ) -> RumResult<Json<RumErrorDetail>> {
     let name = application(&name)?;
+    let range = query(range)?;
     Ok(Json(
         Rum::new(&state)
-            .error_detail(&caller, &name, event_id)
+            .error_detail(&caller, &name, event_id, &range)
             .await?,
     ))
 }

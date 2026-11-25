@@ -60,6 +60,7 @@ WIRE_ROOTS = [
     "BifrostQueryRequest",
     "BifrostTableDescription",
     "CancelRunningQueryResponse",
+    "QueryProfileHistoryEntry",
     "QueryTerminalFrame",
     "RunningQuerySummary",
     "SpanRecord",

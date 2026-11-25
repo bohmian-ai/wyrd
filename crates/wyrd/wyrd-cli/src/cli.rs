@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::analytics::AnalyticsCommand;
 use crate::auth::AuthCommand;
 use crate::card::{
     ArtifactCommand, DeclareArgs, DeleteArgs, GetArgs, LatestArgs, ListArgs, PullArgs,
@@ -62,6 +63,9 @@ impl Cli {
                 .await
                 .map_err(Into::into),
             Command::Github(command) => crate::github::dispatch(command).await.map_err(Into::into),
+            Command::Analytics(command) => crate::analytics::dispatch(command)
+                .await
+                .map_err(Into::into),
             Command::Principal(command) => crate::principal::dispatch(command)
                 .await
                 .map_err(Into::into),
@@ -111,6 +115,9 @@ pub enum Command {
     /// Connect the tenant to the deployment's GitHub App, read or release it.
     #[command(subcommand)]
     Github(GithubCommand),
+    /// Save, share and run queries, charts and dashboards.
+    #[command(subcommand)]
+    Analytics(AnalyticsCommand),
     /// Manage Wyrd principals (revoke).
     #[command(subcommand)]
     Principal(PrincipalCommand),

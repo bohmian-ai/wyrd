@@ -15,6 +15,115 @@ export declare class NativeAbort {
   abort(): void
 }
 
+/** Saved query, chart and dashboard handle over the shared `wyrd_client` handle. */
+export declare class NativeAnalytics {
+  /**
+   * Lists readable assets from a serialized `ListAnalyticsAssetsQuery`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  list(queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Saves one new asset from a serialized `CreateAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  create(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one asset at its current revision.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  get(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one asset at one exact revision.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revision(id: string, revision: number): Promise<NativeLifecycleResult>
+  /**
+   * Lists one asset's revisions.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revisions(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Saves a new revision from a serialized `UpdateAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  update(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Copies one readable revision from a serialized `CopyAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  copy(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Archives one asset.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  archive(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists the readable assets pinning one asset.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  references(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Shows one asset's maintainer, association and explicit grants.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  access(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Grants access from a serialized `GrantAssetAccessRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  grant(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Revokes one explicit grant.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revoke(id: string, bindingId: string): Promise<NativeLifecycleResult>
+  /**
+   * Reassigns the maintainer from a serialized `SetMaintainerRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  setMaintainer(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one query or chart from a serialized `ExecuteAnalyticsRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  execute(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one dashboard from a serialized `ExecuteDashboardRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  executeDashboard(id: string, requestJson: string): Promise<NativeLifecycleResult>
+}
+
 /** One shared Rust authoring value, edited in place by its YAML field names. */
 export declare class NativeAuthored {
   /**
@@ -1401,6 +1510,14 @@ export declare class NativeValue {
 /** Node-facing handle to one authenticated [`WyrdClient`]. */
 export declare class NativeWyrdClient {
   /**
+   * Connects one analytics handle that calls the server as this client.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  analytics(): Promise<NativeAnalyticsConnection>
+  /**
    * Connects one Card registry handle that calls the server as this client.
    *
    * Completes any credential exchange this client requires before
@@ -1837,6 +1954,14 @@ export declare function connectWyrdClient(serverUrl?: string | undefined | null,
 export interface NativeAccessTokenResult {
   /** Current bearer when the auth path produced one. */
   token?: string
+  /** Catalog failure otherwise. */
+  error?: NativeWyrdError
+}
+
+/** Closed result of connecting one analytics handle: the handle or a catalog error. */
+export interface NativeAnalyticsConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeAnalytics
   /** Catalog failure otherwise. */
   error?: NativeWyrdError
 }

@@ -1150,8 +1150,8 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        3,
-        "internal and public calls share one accounting"
+        4,
+        "internal and public calls, and the authenticated refusal, share one accounting"
     );
 }
 
@@ -4182,13 +4182,21 @@ async fn gateway_correlation_is_authorized_before_dispatch_and_captured() {
         "no refused attribution dispatched"
     );
     assert_eq!(
-        scribe
-            .received()
-            .iter()
-            .filter(|frame| frame.table == "bifrost.gateway.calls")
-            .count(),
-        1,
-        "no refused attribution captured"
+        scribe.calls().len(),
+        3,
+        "each refused attribution is recorded beside the dispatched call"
+    );
+    let refused = scribe
+        .calls()
+        .into_iter()
+        .filter(|row| row["refused"] == json!(true))
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(|row| row["error_code"]
+            == json!("WYRD_VALA_403_BIFROST_CARD_SCOPE")
+            && row["attempt_count"] == json!(0)),
+        "a refusal records its code and no attempt: {refused:?}"
     );
 }
 
@@ -4544,9 +4552,14 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         matches!(&unaffected.body, ResponseBody::Media(answer) if answer.bytes == PAYLOAD_OBJECT_BYTES),
         "the caller's answer is unchanged"
     );
+    assert_eq!(
+        unpublished.calls().len(),
+        1,
+        "unavailable payload storage still stages the call's metadata"
+    );
     assert!(
-        unpublished.attempts() == 0,
-        "the whole capture is dropped before any row is submitted"
+        !unpublished.published().contains("sha256:"),
+        "the metadata row references no unstored object"
     );
 }
 
@@ -4708,8 +4721,9 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
 
 /// Proves captured generated speech keeps its memory charge from the relay's
 /// clean end until the capture settles: while its object read is parked the
-/// bytes stay counted against gateway work; a capture storage then fails
-/// drops and returns the charge, and an unparked capture stages its row with
+/// bytes stay counted against gateway work; a failed payload store drops the
+/// payload, stages the metadata row, and returns the charge, and an unparked
+/// capture stages its row with
 /// the outbox taking the charge over, so process memory returns to its
 /// starting use once delivered, never charged twice or left behind.
 ///
@@ -4837,9 +4851,13 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     .expect("the writer opens");
     drain_gateway(&state).await;
     assert_eq!(
-        scribe.attempts(),
-        0,
-        "a capture storage fails stages nothing"
+        scribe.calls().len(),
+        1,
+        "a failed payload store still stages the call's metadata"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
     );
     assert_eq!(workloads.workload_bytes(Workload::Gateway), 0);
     assert_eq!(
@@ -4865,9 +4883,9 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
 
 /// Proves post-response capture work is bounded by the admitted call's
 /// absolute deadline. With the captured object's storage read parked on a
-/// FIFO, the call still answers, its capture is dropped once as
-/// unavailable when the deadline passes, nothing is staged, and the capture
-/// task ends so tracked gateway work drains while the dependency is still
+/// FIFO, the call still answers, its payload is dropped once as
+/// unavailable when the deadline passes, only the metadata row is staged,
+/// and the capture task ends so tracked gateway work drains while the dependency is still
 /// parked.
 ///
 /// # Panics
@@ -4928,10 +4946,18 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
         "the caller's answer is unchanged"
     );
     drain_gateway(&state).await;
-    assert_eq!(scribe.attempts(), 0, "no row is submitted");
+    assert_eq!(
+        scribe.calls().len(),
+        1,
+        "the call's metadata row is still staged"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
+    );
     assert!(
         recorder.series.lock().expect("series").contains(dropped),
-        "the expired capture is dropped as unavailable"
+        "the expired payload is dropped as unavailable"
     );
     // Release the blocking reader still parked on the FIFO.
     drop(
@@ -7113,8 +7139,12 @@ async fn lane_wait_spends_the_agent_call_budget() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        captured,
-        "a call refused before the ledger is never captured"
+        captured + 1,
+        "a call refused before the ledger is recorded once, as a refusal"
+    );
+    assert_eq!(
+        scribe.calls().last().map(|row| row["refused"].clone()),
+        Some(json!(true))
     );
     assert_eq!(dispatch.seen().len(), 2, "nor dispatched");
     assert_eq!(

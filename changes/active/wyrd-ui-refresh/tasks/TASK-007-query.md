@@ -5,7 +5,7 @@ spec: SPEC-wyrd-ui-refresh
 spec_revision: 2
 obligations: [REQ-001, REQ-006, REQ-025, REQ-026, REQ-030]
 start_after: []
-review_after: [TASK-003]
+review_after: [TASK-003, TASK-009]
 ---
 
 # Query workbench, executed profiles and history
@@ -102,7 +102,7 @@ Evidence: pending implementation.
 
 Maps: REQ-025, REQ-026.
 
-Persist/reopen/expire a compact profile under configurable seven-day default; fail recording for another successful query. Assert no SQL reexecution/result or plan retention, visible loss and unchanged successful result.
+Persist/reopen/expire a compact profile under configurable seven-day default; fail recording for another successful query. Assert no SQL reexecution/result or plan retention, visible loss and unchanged successful result. Read-time visibility remains owned here; TASK-009 owns physical expiry under REQ-031 using the seven-day deployment-configurable policy. Only the physical-expiry proof waits for its reviewed Forge/policy output.
 
 Proof owner/tier: Real query/server/Scribe history/authorization journey;
 

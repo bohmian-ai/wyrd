@@ -5,7 +5,7 @@ spec: SPEC-wyrd-ui-refresh
 spec_revision: 2
 obligations: [REQ-001, REQ-020, REQ-021, REQ-022, REQ-023, REQ-024, REQ-030]
 start_after: []
-review_after: []
+review_after: [TASK-009]
 ---
 
 # Platform metrics, private server diagnostics and dashboards
@@ -72,7 +72,7 @@ Evidence: pending implementation.
 
 Maps: REQ-021, REQ-023.
 
-Exercise boot/shutdown/peer delivery and disable local collection/operator ratio. Assert tenant/external independence, duplicate-free node identity and seven-day visibility.
+Exercise boot/shutdown/peer delivery and disable local collection/operator ratio. Assert tenant/external independence, duplicate-free node identity and seven-day visibility. Read-time visibility remains owned here; TASK-009 owns physical expiry under REQ-031 using deployment configuration. Only the physical-expiry proof waits for its reviewed Forge/policy output.
 
 Proof owner/tier: Real single/multi-replica server/peer/Bifrost journey and platform browser read;
 

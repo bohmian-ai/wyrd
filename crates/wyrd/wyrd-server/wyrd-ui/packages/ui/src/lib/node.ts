@@ -61,7 +61,7 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         return (await cards()).listArtifacts(request.card_ref);
       case 'bifrost.query': {
         // Cancelled while the query starts, the SDK closes its request and throws.
-        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, signal });
+        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, profile: request.profile, signal });
         const abort = () => void stream.return();
         // Cancelled as the stream arrived: close it before reading anything.
         if (signal?.aborted) abort();
@@ -76,6 +76,8 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
           signal?.removeEventListener('abort', abort);
         }
       }
+      case 'bifrost.query_profile':
+        return (await bifrost()).profile(request.request_id);
       case 'bifrost.list_tables':
         return { tables: (await (await bifrost()).listTables()).map(({ namespace, name, status }) => ({ namespace, name, status })) };
       case 'bifrost.describe_table': {

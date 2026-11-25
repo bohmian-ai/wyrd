@@ -25,6 +25,7 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
     case 'cards.list_artifacts':
     case 'verification.read_publication_text':
     case 'bifrost.query':
+    case 'bifrost.query_profile':
     case 'bifrost.list_tables':
     case 'bifrost.describe_table':
     case 'bifrost.validate_predicate':

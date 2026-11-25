@@ -1221,15 +1221,15 @@ leased delivery per tenant (at most 4,096 grouped rows and 1 MiB, an oversized
 contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
 into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
 the custody rows after the write is acknowledged. A lapsed lease is taken over
-with the identical id and rows, and the read deduplicates by delivery id, so a
-resend or takeover counts once. One tenant's retry never blocks another. Receipt
+with the identical id and rows. The delivery id is the Scribe batch identity,
+so the existing batch fence absorbs a resend or takeover and it counts once. One tenant's retry never blocks another. Receipt
 cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
 land in their original hour.
 
 `UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
 over `usage_hourly`. The query is bounded by the requested range and the
-retained-from bound (13 calendar months). Its time and tenant predicates are
-bound as parameters. It reads accounting start and the tenant's backlog
+retained-from bound (13 calendar months), both bound as parameters, and it
+reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
 freshness on an RLS tenant connection. In parallel, it measures stored bytes:
 the alive data files of each table's current Iceberg snapshot, plus completed,
 undeleted objects in `bifrost.storage.objects`. Missing accounting is reported

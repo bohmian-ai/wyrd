@@ -83,6 +83,7 @@ import {
   DurationBar,
   EmptyState,
   FacetRail,
+  LineChart,
   fmtCardRef,
   RecordDetail,
   RecordTable,
@@ -543,6 +544,24 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(duration.container).toHaveTextContent('llm.call 4.21s');
   expect(duration.container.querySelector('.bar')).toHaveStyle({ width: '50%' });
   duration.unmount();
+  // A null value is a gap that breaks the line; the legend names each series with its latest value.
+  const line = render(LineChart, {
+    label: 'Managed memory in use',
+    x: [0, 60_000, 120_000, 180_000],
+    series: [
+      { label: 'wyrd-a', values: [1, null, 3, 4] },
+      { label: 'wyrd-b', values: [2, 2, null, null] }
+    ],
+    xFormat: (ms: number) => `${ms / 60_000}m`,
+    yFormat: (v: number) => `${v} GiB`,
+    unit: 'GiB',
+    threshold: { value: 8, label: 'Plan, 8 GiB' }
+  });
+  expect(line.getByRole('img', { name: 'Managed memory in use, GiB. wyrd-a: latest 4 GiB; wyrd-b: latest 2 GiB' })).toBeInTheDocument();
+  const [first] = line.container.querySelectorAll('svg[role="img"] > path[fill="none"]');
+  expect(first.getAttribute('d')?.match(/M/g)).toHaveLength(2);
+  expect([...line.container.querySelectorAll('.legend li')].map((item) => item.textContent?.trim())).toEqual(['wyrd-a4 GiB', 'wyrd-b2 GiB', 'Plan, 8 GiB']);
+  line.unmount();
   // jsdom has no modal dialog; give it the platform method the browser provides.
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
     this.open = true;

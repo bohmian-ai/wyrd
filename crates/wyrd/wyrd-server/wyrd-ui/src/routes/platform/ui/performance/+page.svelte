@@ -6,7 +6,7 @@
   Observe. A visible page rereads every 15 seconds and a hidden one waits.
 -->
 <script lang="ts">
-  import { invalidate } from '$app/navigation';
+  import { goto, invalidate } from '$app/navigation';
   import { page } from '$app/state';
   import { EmptyState, LineChart, type LineSeries } from 'wyrd-ai-ui';
   import ConsoleProblem from '$lib/ConsoleProblem.svelte';
@@ -14,15 +14,13 @@
   import type { PageProps } from './$types';
   let { data }: PageProps = $props();
 
+  /** A visible page rereads every 15 seconds; a hidden one waits and rereads as soon as it is shown again. */
   const REFRESH_MS = 15_000;
   $effect(() => {
-    let last = Date.now();
     const refresh = () => {
-      if (document.visibilityState !== 'visible' || Date.now() - last < REFRESH_MS) return;
-      last = Date.now();
-      void invalidate('platform:performance');
+      if (document.visibilityState === 'visible') void invalidate('platform:performance');
     };
-    const timer = setInterval(refresh, 1_000);
+    const timer = setInterval(refresh, REFRESH_MS);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       clearInterval(timer);
@@ -45,7 +43,7 @@
   };
   const pick = (event: Event & { currentTarget: HTMLSelectElement }) => {
     const value = event.currentTarget.value;
-    void import('$app/navigation').then(({ goto }) => goto(here({ replica: value === 'all' ? null : value }), { keepFocus: true, noScroll: true }));
+    void goto(here({ replica: value === 'all' ? null : value }), { keepFocus: true, noScroll: true });
   };
 
   /** One panel read of the page; scoped reads follow the replica selection. */

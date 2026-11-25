@@ -1155,7 +1155,7 @@ mod tests {
         assert_eq!(call_rejection(value).as_deref(), Some("attempts[0].cost"));
         let mut value = call_payload();
         value["budget_cost"] = json!("0.02");
-        assert_eq!(call_rejection(value).as_deref(), Some("budget_cost"));
+        assert_eq!(call_rejection(value.clone()).as_deref(), Some("budget_cost"));
         value["budget_currency"] = json!("USD");
         assert_eq!(call_rejection(value.clone()).as_deref(), Some("budget_pricing_versions"));
         value["budget_pricing_versions"] = json!(["catalog:abc"]);

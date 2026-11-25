@@ -760,7 +760,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens(6, 1))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens_with(6, 1, &[("cache_read_input_tokens", 4)]))),
         "{result:?}"
     );
 
@@ -779,7 +779,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens(7, 3))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens_with(7, 3, &[("reasoning_output_tokens", 1)]))),
         "{result:?}"
     );
 
@@ -880,7 +880,10 @@ async fn openai_chat_translates_to_anthropic_and_back() {
         body["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16, "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 2}, "completion_tokens_details": null})
     );
-    assert_eq!(usage.normalized, Some(tokens(12, 4)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(12, 4, &[("cache_read_input_tokens", 2)]))
+    );
 }
 
 /// `OpenAI` Chat Completions ingress translates to Gemini `GenerateContent`,
@@ -954,7 +957,10 @@ async fn openai_chat_translates_to_gemini_and_back() {
         body["usage"]["completion_tokens_details"]["reasoning_tokens"],
         2
     );
-    assert_eq!(usage.normalized, Some(tokens(10, 6)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(10, 6, &[("reasoning_output_tokens", 2)]))
+    );
 }
 
 /// Compatible, Anthropic, and Gemini deployments of one model each.
@@ -2248,7 +2254,10 @@ fn provider_usage_is_typed_and_bounded() {
         super::Wire::Anthropic,
         &json!({"usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "server_tool_use": {"web_search_requests": 9}}}),
     );
-    assert_eq!(anthropic.normalized, Some(tokens(4, 2)));
+    assert_eq!(
+        anthropic.normalized,
+        Some(tokens_with(4, 2, &[("cache_read_input_tokens", 3)]))
+    );
     assert!(
         !anthropic
             .provider_usage_json
@@ -4156,7 +4165,10 @@ async fn a_truncated_gemini_candidate_becomes_a_length_choice() {
     let answer = parsed(body);
     assert_eq!(answer["choices"][0]["finish_reason"], json!("length"));
     assert_eq!(answer["choices"][0]["message"]["content"], Value::Null);
-    assert_eq!(usage.normalized, Some(tokens(8, 13)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(8, 13, &[("reasoning_output_tokens", 13)]))
+    );
 }
 
 /// Native Jev `systemone` body holding one question of each form; the state

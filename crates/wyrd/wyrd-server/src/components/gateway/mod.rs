@@ -17,6 +17,7 @@ mod invocation;
 mod ledger;
 mod multipart;
 mod owner;
+mod recorder;
 #[cfg(test)]
 mod pg_administration_tests;
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub use invocation::{
     GatewayInvocation,
 };
 pub use owner::Gateway;
+pub use recorder::GatewayRecorder;
 pub use routes::gateway_router;
 pub use service::GatewayAdministration;
 pub(crate) use service::invalid;

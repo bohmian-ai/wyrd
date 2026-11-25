@@ -4,8 +4,9 @@
 //! calls: the operator configuration tenants' credentials may name, the
 //! execution engine every invocation entry shares, the per-tenant admission
 //! snapshot cache and its invalidation listener, the in-memory quota usage
-//! and its background persistence, the API-key exchange cache, and the
-//! tracker of in-flight call work that shutdown drains.
+//! and its background persistence, the API-key exchange cache, per-tenant
+//! metadata recording health, and the tracker of in-flight call work that
+//! shutdown drains.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use wyrd_gateway::GatewayEngine;
 use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
-use super::{GatewayApiKeys, GatewaySnapshots, GatewayUsage};
+use super::{GatewayApiKeys, GatewayRecorder, GatewaySnapshots, GatewayUsage};
 use crate::boot::ServerBootError;
 use crate::config::{DeploymentProfile, GatewayConfig};
 use crate::state::EngineWorker;
@@ -40,6 +41,8 @@ pub struct Gateway {
     /// Tokens exchanged for Wyrd API keys presented to public gateway
     /// ingress, reused per key for at most 60 seconds.
     api_keys: GatewayApiKeys,
+    /// Per-tenant call metadata recording health on this replica.
+    recorder: GatewayRecorder,
     /// In-flight call execution and accounting, including accounting that
     /// settles after a stream reached its caller.
     tasks: TaskTracker,
@@ -57,6 +60,7 @@ impl Gateway {
             snapshots: Arc::new(GatewaySnapshots::new(kms)),
             usage: Arc::default(),
             api_keys: GatewayApiKeys::default(),
+            recorder: GatewayRecorder::default(),
             tasks: TaskTracker::new(),
         }
     }
@@ -131,6 +135,11 @@ impl Gateway {
     /// The process quota usage.
     pub(crate) const fn usage(&self) -> &Arc<GatewayUsage> {
         &self.usage
+    }
+
+    /// Per-tenant call metadata recording health on this replica.
+    pub(crate) const fn recorder(&self) -> &GatewayRecorder {
+        &self.recorder
     }
 
     /// The API-key exchange cache of public gateway ingress.

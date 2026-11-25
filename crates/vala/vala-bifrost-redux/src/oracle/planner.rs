@@ -186,6 +186,7 @@ impl OraclePlanner {
             // manifest, or data object is opened: the first point at which
             // every table has its registered UID.
             super::authorize_resolved_tables(context, &identities)?;
+            profile.record_sources(context, &identities);
             let materialize = profile.cut_materialize.timer();
             let materialized = futures_util::future::try_join_all(
                 cut.into_iter()

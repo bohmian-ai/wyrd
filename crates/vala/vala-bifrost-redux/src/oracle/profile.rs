@@ -27,7 +27,7 @@ use datafusion::physical_plan::metrics::{
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
 use wyrd_spec::vala::query_profile::{
-    QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileCompleteness,
+    MAX_QUERY_PROFILE_SOURCE_PERMISSIONS, QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileCompleteness,
     QueryProfileCoverage, QueryProfileEdge, QueryProfileGap, QueryProfileNode, QueryProfilePhase,
     QueryProfilePhaseName, QueryProfileStage,
 };
@@ -88,6 +88,8 @@ pub(crate) struct QueryProfile {
     started: Instant,
     /// Per-node snapshot of the executed root, taken once at release.
     graph: Mutex<Option<ProfileGraph>>,
+    /// Permissions this attempt's reads relied on, replaced by each pin.
+    sources: Mutex<Vec<wyrd_runtime::Permission>>,
 }
 
 /// Per-node values snapshotted from one executed root.
@@ -138,6 +140,7 @@ impl QueryProfile {
             requested,
             started: Instant::now(),
             graph: Mutex::default(),
+            sources: Mutex::default(),
             metrics,
         }
     }
@@ -158,6 +161,78 @@ impl QueryProfile {
         Self::fold_plan(root, &mut operators);
         drop(operators);
         self.snapshot(root, false);
+    }
+
+    /// Records the permissions the pinned cut's resolved tables were read
+    /// under, replacing those of an earlier pin of the same attempt.
+    ///
+    /// A managed verification table read through execution read relies on
+    /// the execution-read scopes that selected its rows; every other table on
+    /// its own scoped query grant.
+    pub(crate) fn record_sources(
+        &self,
+        context: &super::AuthorizedQueryContext,
+        resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
+    ) {
+        if self.requested.is_none() {
+            return;
+        }
+        let permissions = &context.principal.effective_permissions;
+        let executions = (
+            wyrd_runtime::Resource::Executions,
+            wyrd_runtime::Action::Read,
+        );
+        let parent_reader = permissions.covers_operation(&executions.0, &executions.1);
+        let mut required = Vec::new();
+        for (binding, table_uid) in resolved {
+            if parent_reader
+                && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+            {
+                match permissions.card_objects(&executions.0, &executions.1) {
+                    None => required.push(wyrd_runtime::Permission::executions_read_any()),
+                    Some(scopes) => required.extend(scopes.into_iter().map(|scope| {
+                        wyrd_runtime::Permission {
+                            resource: executions.0.clone(),
+                            action: executions.1.clone(),
+                            scope: wyrd_runtime::PermissionScope::Card(scope),
+                        }
+                    })),
+                }
+                continue;
+            }
+            required.push(wyrd_runtime::Permission {
+                resource: wyrd_runtime::Resource::BifrostQuery,
+                action: wyrd_runtime::Action::Read,
+                scope: super::resolved_table_scope(binding, table_uid),
+            });
+        }
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let payload = sources
+            .iter()
+            .any(|permission| *permission == wyrd_runtime::Permission::gateway_payload_read());
+        *sources = required;
+        if payload {
+            sources.push(wyrd_runtime::Permission::gateway_payload_read());
+        }
+    }
+
+    /// Records that the planned query reaches gateway payload columns, so a
+    /// retained profile requires payload read as well.
+    pub(crate) fn record_payload_read(&self) {
+        if self.requested.is_none() {
+            return;
+        }
+        let payload = wyrd_runtime::Permission::gateway_payload_read();
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !sources.contains(&payload) {
+            sources.push(payload);
+        }
     }
 
     /// Snapshots a distributed root whose stage metrics never returned.
@@ -212,6 +287,14 @@ impl QueryProfile {
             })
             .collect();
         let coverage = graph.coverage(outcome);
+        let mut source_permissions = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        source_permissions.sort_by_key(ToString::to_string);
+        source_permissions.dedup();
+        source_permissions.truncate(MAX_QUERY_PROFILE_SOURCE_PERMISSIONS);
         Some(QueryExecutionProfile {
             version: QUERY_EXECUTION_PROFILE_VERSION,
             request_id,
@@ -223,6 +306,7 @@ impl QueryProfile {
             nodes: graph.nodes,
             edges: graph.edges,
             coverage,
+            source_permissions,
         })
     }
 

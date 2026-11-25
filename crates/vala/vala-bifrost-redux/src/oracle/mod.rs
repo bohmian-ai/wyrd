@@ -2969,6 +2969,9 @@ impl Oracle {
         .await?
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
+        if reaches_payload_columns(&logical)? {
+            planned.profile.record_payload_read();
+        }
         let scans = sizing::OracleScans::collect(&logical);
         let listing = planned.profile.scribe_listing.timer();
         let live = self
@@ -4065,10 +4068,6 @@ pub(super) fn authorize_payload_columns(
     context: &AuthorizedQueryContext,
     plan: &datafusion::logical_expr::LogicalPlan,
 ) -> Result<(), BifrostError> {
-    use crate::tables::{CallsTable, DomainTable};
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::logical_expr::LogicalPlan;
-
     if context
         .principal
         .effective_permissions
@@ -4076,6 +4075,30 @@ pub(super) fn authorize_payload_columns(
     {
         return Ok(());
     }
+    if reaches_payload_columns(plan)? {
+        tracing::warn!(
+            request_id = %context.request_id,
+            "Oracle refused a query reaching gateway payload columns without payload-read authority"
+        );
+        return Err(BifrostError::QueryForbidden);
+    }
+    Ok(())
+}
+
+/// Whether an optimized logical plan, subqueries included, reaches
+/// `bifrost.gateway.calls` payload content: a scan whose pushed-down
+/// projection or any pushed-down filter names a payload column.
+///
+/// # Errors
+///
+/// Returns the mapped planning error when the plan cannot be traversed.
+pub(super) fn reaches_payload_columns(
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> Result<bool, BifrostError> {
+    use crate::tables::{CallsTable, DomainTable};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::logical_expr::LogicalPlan;
+
     let calls = format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME);
     let payload = CallsTable::SENSITIVE_PAYLOAD_COLUMNS;
     let mut reached = false;
@@ -4102,14 +4125,7 @@ pub(super) fn authorize_payload_columns(
         })
     })
     .map_err(|error| map_datafusion_error(&error))?;
-    if reached {
-        tracing::warn!(
-            request_id = %context.request_id,
-            "Oracle refused a query reaching gateway payload columns without payload-read authority"
-        );
-        return Err(BifrostError::QueryForbidden);
-    }
-    Ok(())
+    Ok(reached)
 }
 
 /// Digests the coordinator's scoped decision and the exact tables it approved.

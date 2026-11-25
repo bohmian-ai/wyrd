@@ -26,6 +26,8 @@ pub const MAX_QUERY_PROFILE_NODE_EXPRESSIONS: usize = 8;
 pub const MAX_QUERY_PROFILE_TEXT_BYTES: usize = 512;
 /// Most distributed stages one profile carries.
 pub const MAX_QUERY_PROFILE_STAGES: usize = 128;
+/// Most source permissions one profile records.
+pub const MAX_QUERY_PROFILE_SOURCE_PERMISSIONS: usize = 64;
 
 /// One executed query's operator graph, phase timings, and coverage.
 ///
@@ -60,6 +62,14 @@ pub struct QueryExecutionProfile {
     pub edges: Vec<QueryProfileEdge>,
     /// How much of the execution's evidence this document holds.
     pub coverage: QueryProfileCoverage,
+    /// Every permission the execution's reads relied on: each resolved
+    /// table's scoped query grant, the execution-read scopes that selected
+    /// managed verification rows, and payload read when payload columns were
+    /// reached.
+    ///
+    /// Reopening the retained profile requires the reader to hold each of
+    /// these currently, whoever created it.
+    pub source_permissions: Vec<crate::auth::Permission>,
 }
 
 /// One measured Oracle step.
@@ -267,6 +277,9 @@ impl QueryExecutionProfile {
         if self.edges.len() > MAX_QUERY_PROFILE_NODES {
             return Err(QueryProfileContractError::TooMany("edges"));
         }
+        if self.source_permissions.len() > MAX_QUERY_PROFILE_SOURCE_PERMISSIONS {
+            return Err(QueryProfileContractError::TooMany("source_permissions"));
+        }
         let known = |id: u32| self.nodes.iter().any(|node| node.id == id);
         for (index, node) in self.nodes.iter().enumerate() {
             if usize::try_from(node.id).ok() != Some(index) {
@@ -358,6 +371,7 @@ mod tests {
                 gaps: Vec::new(),
                 truncated_nodes: 0,
             },
+            source_permissions: vec![crate::auth::Permission::bifrost_query_read()],
         }
     }
 

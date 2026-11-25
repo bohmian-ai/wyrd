@@ -1,8 +1,11 @@
-//! Versioned pricing selection and exact decimal cost arithmetic.
+//! Versioned pricing selection, the genai-prices catalog, and exact decimal
+//! cost arithmetic.
 //!
 //! The contract layer carries decimals as canonical text; this module owns
 //! the arithmetic. Unknown pricing, an unpriced usage dimension, a unit
-//! mismatch, or absent usage yields `None` — never zero.
+//! mismatch, absent usage, or an unsupported catalog condition yields
+//! `None` — never zero. [`PriceBook`] consults the tenant's own prices before
+//! a [`PriceCatalog`] revision, so tenant overrides always win.
 
 use std::ops::Add;
 use std::str::FromStr;
@@ -10,8 +13,9 @@ use std::str::FromStr;
 use bigdecimal::{BigDecimal, Zero};
 use chrono::{DateTime, Utc};
 use wyrd_spec::gateway::{
-    CurrencyCode, GatewayContractError, GatewayDecimal, GatewayGovernancePolicy,
-    GatewayModelPricing, GatewayUsageAmount, ModelRef,
+    CurrencyCode, GATEWAY_USAGE_SUBSETS, GatewayContractError, GatewayDecimal,
+    GatewayGovernancePolicy, GatewayModelPricing, GatewayPriceRate, GatewayUsageAmount, ModelRef,
+    ProviderAdapter, ProviderDeployment,
 };
 
 /// Fractional digits kept in computed costs; longer fractions truncate.
@@ -91,16 +95,33 @@ impl std::iter::Sum for GatewayCost {
     }
 }
 
-/// The pricing version that applies to one model at admission.
+/// The price one valuation applies to one model at admission: a tenant
+/// pricing version or a catalog revision's entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PricedModel<'a> {
-    /// Selected immutable pricing entry.
-    pricing: &'a GatewayModelPricing,
+    /// Immutable version label calls record.
+    version: &'a str,
+    /// Price currency.
+    currency: &'a CurrencyCode,
+    /// Rates, several per dimension when tiered.
+    rates: &'a [GatewayPriceRate],
+    /// Whether the price comes from a catalog rather than the tenant.
+    catalog: bool,
+}
+
+/// One rate lookup for a usage amount.
+enum Rate<'r> {
+    /// The rate that applies.
+    Found(&'r GatewayPriceRate, u64),
+    /// No rate names the dimension in a compatible unit.
+    Missing,
+    /// Rates are tiered by input tokens, and input usage is unknown.
+    Unknown,
 }
 
 impl<'a> PricedModel<'a> {
-    /// Selects the active entry for `model` with the greatest `effective_at`
-    /// not later than `admitted_at`.
+    /// Selects the tenant's active entry for `model` with the greatest
+    /// `effective_at` not later than `admitted_at`.
     #[must_use]
     pub fn select(
         governance: &'a GatewayGovernancePolicy,
@@ -112,45 +133,480 @@ impl<'a> PricedModel<'a> {
             .iter()
             .filter(|p| p.active && p.model == *model && p.effective_at <= admitted_at)
             .max_by_key(|p| p.effective_at)
-            .map(|pricing| Self { pricing })
+            .map(|pricing| Self::tenant(pricing))
+    }
+
+    /// The tenant pricing version `pricing`.
+    #[must_use]
+    pub fn tenant(pricing: &'a GatewayModelPricing) -> Self {
+        Self {
+            version: &pricing.version,
+            currency: &pricing.currency,
+            rates: &pricing.rates,
+            catalog: false,
+        }
     }
 
     /// Immutable pricing version label.
     #[must_use]
-    pub fn version(&self) -> &'a str {
-        &self.pricing.version
+    pub const fn version(&self) -> &'a str {
+        self.version
     }
 
     /// Pricing currency.
     #[must_use]
-    pub fn currency(&self) -> &'a CurrencyCode {
-        &self.pricing.currency
+    pub const fn currency(&self) -> &'a CurrencyCode {
+        self.currency
     }
 
-    /// Prices `usage`, or `None` when it is empty or any amount lacks a rate
-    /// with the same dimension and a unit of `<n>_<usage unit>` or the usage
-    /// unit itself, where `n` is `1k` or `1m`.
+    /// The rates.
+    #[must_use]
+    pub const fn rates(&self) -> &'a [GatewayPriceRate] {
+        self.rates
+    }
+
+    /// Whether the price comes from a catalog rather than the tenant.
+    #[must_use]
+    pub const fn is_catalog(&self) -> bool {
+        self.catalog
+    }
+
+    /// Prices `usage`, or `None` when it is empty, an amount lacks a rate,
+    /// or a tiered rate needs unknown input usage.
+    ///
+    /// A rate matches an amount with the same dimension and a unit of
+    /// `<n>_<usage unit>` or the usage unit itself, where `n` is `1k` or
+    /// `1m`. Of several tiered rates, the one with the greatest
+    /// `min_input_tokens` not above the call's `input_tokens` applies. A
+    /// subset dimension of [`GATEWAY_USAGE_SUBSETS`] with its own rate is
+    /// charged at it and removed from its parent's quantity; a subset
+    /// without a rate is already charged within its parent. Nothing is
+    /// added twice.
     #[must_use]
     pub fn cost(&self, usage: &[GatewayUsageAmount]) -> Option<GatewayCost> {
         if usage.is_empty() {
             return None;
         }
-        usage
+        let input = usage
             .iter()
-            .map(|amount| {
-                self.pricing.rates.iter().find_map(|rate| {
-                    let scale = unit_scale(&rate.unit, &amount.unit)?;
-                    (rate.dimension == amount.dimension).then(|| {
-                        GatewayCost(
-                            GatewayCost::from_decimal(&amount.quantity).0
-                                * GatewayCost::from_decimal(&rate.price).0
-                                / BigDecimal::from(scale),
-                        )
-                    })
-                })
+            .find(|amount| amount.dimension == "input_tokens" && amount.unit == "tokens")
+            .map(|amount| GatewayCost::from_decimal(&amount.quantity));
+        let mut charged: Vec<(&GatewayUsageAmount, BigDecimal, &GatewayPriceRate, u64)> =
+            Vec::with_capacity(usage.len());
+        for amount in usage {
+            match self.rate(amount, input.as_ref()) {
+                Rate::Found(rate, scale) => charged.push((
+                    amount,
+                    GatewayCost::from_decimal(&amount.quantity).0,
+                    rate,
+                    scale,
+                )),
+                Rate::Missing if subset_parent(&amount.dimension).is_some() => {}
+                Rate::Missing | Rate::Unknown => return None,
+            }
+        }
+        let subsets: Vec<(&str, &str, BigDecimal)> = charged
+            .iter()
+            .filter_map(|(amount, quantity, ..)| {
+                subset_parent(&amount.dimension)
+                    .map(|parent| (parent, amount.unit.as_str(), quantity.clone()))
             })
-            .sum::<Option<GatewayCost>>()
+            .collect();
+        let total = charged
+            .into_iter()
+            .map(|(amount, mut quantity, rate, scale)| {
+                for (parent, unit, part) in &subsets {
+                    if *parent == amount.dimension && *unit == amount.unit {
+                        quantity -= part;
+                    }
+                }
+                if quantity < BigDecimal::zero() {
+                    quantity = BigDecimal::zero();
+                }
+                GatewayCost(
+                    quantity * GatewayCost::from_decimal(&rate.price).0 / BigDecimal::from(scale),
+                )
+            })
+            .sum();
+        Some(total)
     }
+
+    /// The rate that applies to `amount` given the call's `input` tokens.
+    fn rate(&self, amount: &GatewayUsageAmount, input: Option<&GatewayCost>) -> Rate<'a> {
+        let candidates: Vec<(&'a GatewayPriceRate, u64)> = self
+            .rates
+            .iter()
+            .filter(|rate| rate.dimension == amount.dimension)
+            .filter_map(|rate| Some((rate, unit_scale(&rate.unit, &amount.unit)?)))
+            .collect();
+        let Some(&(first, scale)) = candidates.first() else {
+            return Rate::Missing;
+        };
+        if candidates.iter().all(|(rate, _)| rate.min_input_tokens.is_none()) {
+            return Rate::Found(first, scale);
+        }
+        let Some(input) = input else {
+            return Rate::Unknown;
+        };
+        candidates
+            .into_iter()
+            .filter(|(rate, _)| {
+                GatewayCost(BigDecimal::from(rate.min_input_tokens.unwrap_or(0))) <= *input
+            })
+            .max_by_key(|(rate, _)| rate.min_input_tokens.unwrap_or(0))
+            .map_or(Rate::Missing, |(rate, scale)| Rate::Found(rate, scale))
+    }
+}
+
+/// The parent dimension `dimension` counts a part of, if it is a subset.
+fn subset_parent(dimension: &str) -> Option<&'static str> {
+    GATEWAY_USAGE_SUBSETS
+        .iter()
+        .find(|(subset, _)| *subset == dimension)
+        .map(|(_, parent)| *parent)
+}
+
+/// The prices one valuation consults: the tenant's own versions first, then
+/// a catalog revision for models the tenant does not price.
+#[derive(Debug, Clone, Copy)]
+pub struct PriceBook<'a> {
+    /// Tenant governance with its pricing versions.
+    governance: &'a GatewayGovernancePolicy,
+    /// The tenant's deployments, which name each model's adapter.
+    deployments: &'a [ProviderDeployment],
+    /// Catalog revision consulted after tenant prices, if any.
+    catalog: Option<&'a PriceCatalog>,
+}
+
+impl<'a> PriceBook<'a> {
+    /// A book over `governance`'s prices and then `catalog`'s entries for
+    /// the adapters of `deployments`.
+    #[must_use]
+    pub const fn new(
+        governance: &'a GatewayGovernancePolicy,
+        deployments: &'a [ProviderDeployment],
+        catalog: Option<&'a PriceCatalog>,
+    ) -> Self {
+        Self {
+            governance,
+            deployments,
+            catalog,
+        }
+    }
+
+    /// The price of `model` at `admitted_at`: the tenant's version in force,
+    /// else the catalog entry for its deployment's adapter, else `None`
+    /// (unpriced).
+    #[must_use]
+    pub fn select(&self, model: &ModelRef, admitted_at: DateTime<Utc>) -> Option<PricedModel<'a>> {
+        PricedModel::select(self.governance, model, admitted_at).or_else(|| {
+            let adapter = &self
+                .deployments
+                .iter()
+                .find(|deployment| deployment.name == model.deployment)?
+                .adapter;
+            self.catalog?
+                .price(adapter, model.model.as_str(), admitted_at)
+        })
+    }
+}
+
+/// Source name of the supported price catalog.
+pub const PRICE_CATALOG_SOURCE: &str = "genai-prices";
+
+/// Why a fetched catalog document is not a usable revision.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PriceCatalogError {
+    /// The document is not the catalog's JSON shape.
+    #[error("the price catalog document does not decode")]
+    Shape,
+    /// The document decodes but prices no model.
+    #[error("the price catalog prices no model")]
+    Empty,
+}
+
+/// One validated revision of the genai-prices catalog, in USD.
+///
+/// Only plain and tiered per-million-token prices for known usage
+/// dimensions, with optional start-date conditions, are supported. A model
+/// whose matching entry uses any other condition or price kind stays
+/// unpriced rather than approximated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceCatalog {
+    /// Content revision of the document.
+    revision: String,
+    /// Version label calls record: `catalog:<revision>`.
+    version: String,
+    /// When the document was fetched.
+    fetched_at: DateTime<Utc>,
+    /// Catalog currency.
+    currency: CurrencyCode,
+    /// Priced providers by catalog provider id.
+    providers: Vec<(String, Vec<CatalogModel>)>,
+}
+
+/// One catalog model entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogModel {
+    /// Model-name predicate.
+    matcher: Clause,
+    /// Supported rates, or `None` when any price condition or kind is
+    /// unsupported.
+    prices: Option<Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>>,
+}
+
+/// A genai-prices model-name predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Clause {
+    /// Exact name.
+    Equals(String),
+    /// Name prefix.
+    StartsWith(String),
+    /// Name suffix.
+    EndsWith(String),
+    /// Name substring.
+    Contains(String),
+    /// Any clause.
+    Or(Vec<Clause>),
+    /// Every clause.
+    And(Vec<Clause>),
+    /// An unsupported predicate, such as a regex, which never matches.
+    Never,
+}
+
+impl Clause {
+    /// Decodes one predicate object.
+    fn parse(value: &serde_json::Value) -> Self {
+        let Some((kind, operand)) = value.as_object().and_then(|object| object.iter().next())
+        else {
+            return Self::Never;
+        };
+        let text = || operand.as_str().map(str::to_ascii_lowercase);
+        let all = || {
+            operand
+                .as_array()
+                .map(|clauses| clauses.iter().map(Self::parse).collect())
+        };
+        match kind.as_str() {
+            "equals" => text().map_or(Self::Never, Self::Equals),
+            "starts_with" => text().map_or(Self::Never, Self::StartsWith),
+            "ends_with" => text().map_or(Self::Never, Self::EndsWith),
+            "contains" => text().map_or(Self::Never, Self::Contains),
+            "or" => all().map_or(Self::Never, Self::Or),
+            "and" => all().map_or(Self::Never, Self::And),
+            _ => Self::Never,
+        }
+    }
+
+    /// Whether lowercase `name` satisfies the predicate.
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Equals(value) => name == value,
+            Self::StartsWith(value) => name.starts_with(value.as_str()),
+            Self::EndsWith(value) => name.ends_with(value.as_str()),
+            Self::Contains(value) => name.contains(value.as_str()),
+            Self::Or(clauses) => clauses.iter().any(|clause| clause.matches(name)),
+            Self::And(clauses) => clauses.iter().all(|clause| clause.matches(name)),
+            Self::Never => false,
+        }
+    }
+}
+
+/// The genai-prices price keys Wyrd supports and the usage dimension each
+/// prices per million tokens.
+const CATALOG_DIMENSIONS: [(&str, &str); 6] = [
+    ("input_mtok", "input_tokens"),
+    ("output_mtok", "output_tokens"),
+    ("cache_read_mtok", "cache_read_input_tokens"),
+    ("cache_write_mtok", "cache_write_input_tokens"),
+    ("input_audio_mtok", "audio_input_tokens"),
+    ("output_audio_mtok", "audio_output_tokens"),
+];
+
+impl PriceCatalog {
+    /// Validates and parses one fetched genai-prices `document` as
+    /// `revision`, fetched at `fetched_at`.
+    ///
+    /// The document is a JSON array of providers, each with an `id` and
+    /// `models`; each model has a `match` predicate and `prices`, either one
+    /// price set or a list of `{constraint?, prices}` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PriceCatalogError::Shape`] when the document is not that
+    /// shape, the revision is not bounded text, and
+    /// [`PriceCatalogError::Empty`] when no model has a supported price.
+    pub fn parse(
+        document: &[u8],
+        revision: &str,
+        fetched_at: DateTime<Utc>,
+    ) -> Result<Self, PriceCatalogError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(document).map_err(|_| PriceCatalogError::Shape)?;
+        let version = format!("catalog:{revision}");
+        if revision.is_empty() || version.len() > 128 || !revision.is_ascii() {
+            return Err(PriceCatalogError::Shape);
+        }
+        let providers = value
+            .as_array()
+            .ok_or(PriceCatalogError::Shape)?
+            .iter()
+            .map(|provider| {
+                let id = provider
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(PriceCatalogError::Shape)?;
+                let models = provider
+                    .get("models")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or(PriceCatalogError::Shape)?
+                    .iter()
+                    .map(|model| {
+                        let matcher = model.get("match").ok_or(PriceCatalogError::Shape)?;
+                        let prices = model.get("prices").ok_or(PriceCatalogError::Shape)?;
+                        Ok(CatalogModel {
+                            matcher: Clause::parse(matcher),
+                            prices: catalog_prices(prices),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, PriceCatalogError>>()?;
+                Ok((id.to_owned(), models))
+            })
+            .collect::<Result<Vec<_>, PriceCatalogError>>()?;
+        if !providers
+            .iter()
+            .flat_map(|(_, models)| models)
+            .any(|model| model.prices.is_some())
+        {
+            return Err(PriceCatalogError::Empty);
+        }
+        Ok(Self {
+            revision: revision.to_owned(),
+            version,
+            fetched_at,
+            currency: CurrencyCode::new("USD").map_err(|_| PriceCatalogError::Shape)?,
+            providers,
+        })
+    }
+
+    /// Content revision.
+    #[must_use]
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// When the revision was fetched.
+    #[must_use]
+    pub const fn fetched_at(&self) -> DateTime<Utc> {
+        self.fetched_at
+    }
+
+    /// The catalog price of `model` served by `adapter` at `admitted_at`,
+    /// or `None` when the adapter has no catalog provider, no entry matches,
+    /// or the matching entry is unsupported.
+    ///
+    /// The first matching entry of the adapter's provider applies; of its
+    /// prices, the last whose start date has passed, as genai-prices
+    /// specifies.
+    #[must_use]
+    pub fn price(
+        &self,
+        adapter: &ProviderAdapter,
+        model: &str,
+        admitted_at: DateTime<Utc>,
+    ) -> Option<PricedModel<'_>> {
+        let provider = match adapter {
+            ProviderAdapter::OpenAi => "openai",
+            ProviderAdapter::Anthropic => "anthropic",
+            ProviderAdapter::Gemini | ProviderAdapter::Vertex { .. } => "google",
+            ProviderAdapter::Jev | ProviderAdapter::OpenAiCompatible { .. } => return None,
+        };
+        let name = model.to_ascii_lowercase();
+        let (_, models) = self.providers.iter().find(|(id, _)| id == provider)?;
+        let entry = models.iter().find(|entry| entry.matcher.matches(&name))?;
+        let rates = entry
+            .prices
+            .as_ref()?
+            .iter()
+            .rev()
+            .find(|(from, _)| from.is_none_or(|from| from <= admitted_at))
+            .map(|(_, rates)| rates)?;
+        Some(PricedModel {
+            version: &self.version,
+            currency: &self.currency,
+            rates,
+            catalog: true,
+        })
+    }
+}
+
+/// Supported rates of one model's `prices`, or `None` when any entry uses an
+/// unsupported condition or price kind.
+fn catalog_prices(
+    prices: &serde_json::Value,
+) -> Option<Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>> {
+    let Some(entries) = prices.as_array() else {
+        return Some(vec![(None, catalog_rates(prices)?)]);
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let from = match entry.get("constraint") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(constraint) => {
+                    let date = constraint.get("start_date")?.as_str()?;
+                    if constraint.as_object()?.len() != 1 {
+                        return None;
+                    }
+                    Some(
+                        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                            .ok()?
+                            .and_hms_opt(0, 0, 0)?
+                            .and_utc(),
+                    )
+                }
+            };
+            Some((from, catalog_rates(entry.get("prices")?)?))
+        })
+        .collect()
+}
+
+/// Rates of one genai-prices price set, or `None` when it names an
+/// unsupported key or a malformed price. A tier starting at `start` applies
+/// to calls whose input exceeds `start` tokens.
+fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
+    let rate = |dimension: &str, price: &serde_json::Value, min| {
+        Some(GatewayPriceRate {
+            dimension: dimension.to_owned(),
+            unit: "1m_tokens".to_owned(),
+            price: catalog_decimal(price)?,
+            min_input_tokens: min,
+        })
+    };
+    let mut rates = Vec::new();
+    for (key, price) in set.as_object()? {
+        let (_, dimension) = CATALOG_DIMENSIONS.iter().find(|(name, _)| name == key)?;
+        if price.is_number() {
+            rates.push(rate(dimension, price, None)?);
+            continue;
+        }
+        rates.push(rate(dimension, price.get("base")?, None)?);
+        for tier in price.get("tiers")?.as_array()? {
+            let start = tier.get("start")?.as_u64()?;
+            rates.push(rate(dimension, tier.get("price")?, Some(start.checked_add(1)?))?);
+        }
+    }
+    (!rates.is_empty()).then_some(rates)
+}
+
+/// The exact non-negative decimal of a JSON number price.
+fn catalog_decimal(price: &serde_json::Value) -> Option<GatewayDecimal> {
+    let number = price.as_number()?;
+    let exact = BigDecimal::from_str(&number.to_string()).ok()?;
+    if exact < BigDecimal::zero() {
+        return None;
+    }
+    GatewayDecimal::new(&exact.normalized().to_plain_string()).ok()
 }
 
 /// Divisor turning a usage quantity in `usage_unit` into billing `rate_unit`s.
@@ -241,6 +697,177 @@ mod tests {
                 .to_decimal()
                 .as_str(),
             "1.5"
+        );
+    }
+
+    /// A priced subset is charged at its own rate and removed from its
+    /// parent; an unpriced subset stays inside its parent; tiers follow the
+    /// call's input tokens and are unknown without them.
+    #[test]
+    fn subsets_are_never_double_charged_and_tiers_follow_input() {
+        let rates: Vec<GatewayPriceRate> = serde_json::from_value(json!([
+            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "2"},
+            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "4", "min_input_tokens": 1001},
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "10"},
+            {"dimension": "cache_read_input_tokens", "unit": "1m_tokens", "price": "1"},
+        ]))
+        .expect("rates");
+        let currency = CurrencyCode::new("USD").expect("currency");
+        let price = PricedModel {
+            version: "v1",
+            currency: &currency,
+            rates: &rates,
+            catalog: false,
+        };
+        let cost = |items: &[(&str, &str, &str)]| {
+            price
+                .cost(&usage(items))
+                .map(|cost| cost.to_decimal().as_str().to_owned())
+        };
+
+        // 600 uncached input at 2, 400 cached at 1, 100 output at 10.
+        assert_eq!(
+            cost(&[
+                ("input_tokens", "tokens", "1000"),
+                ("cache_read_input_tokens", "tokens", "400"),
+                ("output_tokens", "tokens", "100"),
+            ])
+            .as_deref(),
+            Some("0.0026")
+        );
+        // Reasoning has no rate, so it is already inside output.
+        assert_eq!(
+            cost(&[
+                ("output_tokens", "tokens", "100"),
+                ("reasoning_output_tokens", "tokens", "60"),
+            ])
+            .as_deref(),
+            Some("0.001")
+        );
+        // Above the tier threshold the whole input is charged at 4.
+        assert_eq!(
+            cost(&[("input_tokens", "tokens", "2000")]).as_deref(),
+            Some("0.008")
+        );
+        // A tiered dimension with no input usage is unknown, never zero.
+        assert_eq!(cost(&[("output_tokens", "tokens", "1")]).as_deref(), Some("0.00001"));
+        let tiered_output: Vec<GatewayPriceRate> = serde_json::from_value(json!([
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "1"},
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "2", "min_input_tokens": 10},
+        ]))
+        .expect("rates");
+        let tiered = PricedModel {
+            rates: &tiered_output,
+            ..price
+        };
+        assert_eq!(tiered.cost(&usage(&[("output_tokens", "tokens", "5")])), None);
+    }
+
+    /// The catalog prices adapters' models by match clause and start date,
+    /// leaves unsupported conditions and price kinds unpriced, and loses to
+    /// tenant prices.
+    #[test]
+    fn catalog_prices_supported_entries_and_tenant_prices_win() {
+        let document = json!([
+            {"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
+                {"id": "gpt-4o", "match": {"or": [{"equals": "gpt-4o"}, {"starts_with": "gpt-4o-2024"}]},
+                 "prices": [
+                    {"prices": {"input_mtok": 5, "output_mtok": 15}},
+                    {"constraint": {"start_date": "2026-01-01"},
+                     "prices": {"input_mtok": 2.5, "cache_read_mtok": 1.25, "output_mtok": 10}}
+                 ]},
+                {"id": "o-timed", "match": {"equals": "o-timed"},
+                 "prices": [{"constraint": {"start_time": "08:00:00", "end_time": "12:00:00"}, "prices": {"input_mtok": 1}}]},
+                {"id": "o-requests", "match": {"equals": "o-requests"},
+                 "prices": {"input_mtok": 1, "requests_kcount": 3}},
+                {"id": "o-regex", "match": {"regex": "o-regex.*"}, "prices": {"input_mtok": 1}}
+            ]},
+            {"id": "google", "name": "Google", "api_pattern": "x", "models": [
+                {"id": "gemini", "match": {"starts_with": "gemini-2.5-pro"},
+                 "prices": {"input_mtok": {"base": 1.25, "tiers": [{"start": 200000, "price": 2.5}]}, "output_mtok": 10}}
+            ]}
+        ]);
+        let fetched = "2026-11-01T00:00:00Z".parse::<DateTime<Utc>>().expect("time");
+        let catalog = PriceCatalog::parse(document.to_string().as_bytes(), "abc", fetched)
+            .expect("catalog");
+        assert_eq!(catalog.revision(), "abc");
+        let at = |value: &str| value.parse::<DateTime<Utc>>().expect("timestamp");
+        let now = at("2026-11-25T00:00:00Z");
+
+        let gpt = catalog
+            .price(&ProviderAdapter::OpenAi, "GPT-4o", now)
+            .expect("gpt-4o priced");
+        assert_eq!(gpt.version(), "catalog:abc");
+        assert!(gpt.is_catalog());
+        assert_eq!(gpt.currency().as_str(), "USD");
+        assert_eq!(
+            gpt.cost(&usage(&[("input_tokens", "tokens", "1000000")]))
+                .expect("cost")
+                .to_decimal()
+                .as_str(),
+            "2.5"
+        );
+        let before = catalog
+            .price(&ProviderAdapter::OpenAi, "gpt-4o-2024-08-06", at("2025-06-01T00:00:00Z"))
+            .expect("earlier price");
+        assert_eq!(
+            before
+                .cost(&usage(&[("input_tokens", "tokens", "1000000")]))
+                .expect("cost")
+                .to_decimal()
+                .as_str(),
+            "5"
+        );
+        for unsupported in ["o-timed", "o-requests", "o-regex", "unknown"] {
+            assert_eq!(catalog.price(&ProviderAdapter::OpenAi, unsupported, now), None);
+        }
+        assert_eq!(catalog.price(&ProviderAdapter::Jev, "gpt-4o", now), None);
+        assert_eq!(catalog.price(&ProviderAdapter::Anthropic, "gpt-4o", now), None);
+
+        let gemini = catalog
+            .price(&ProviderAdapter::Gemini, "gemini-2.5-pro", now)
+            .expect("gemini priced");
+        assert_eq!(
+            gemini
+                .cost(&usage(&[("input_tokens", "tokens", "300000")]))
+                .expect("cost")
+                .to_decimal()
+                .as_str(),
+            "0.75"
+        );
+
+        let deployments: Vec<ProviderDeployment> = serde_json::from_value(json!([
+            {"name": "openai", "adapter": "openai", "auth": "none"}
+        ]))
+        .expect("deployments decode");
+        let model = ModelRef::from_projection("openai/gpt-4o").expect("model");
+        let tenant = governance(json!({
+            "limits": [], "budgets": [], "unknown_cost": "allow_unpriced",
+            "pricing": [{"model": model, "version": "mine", "currency": "EUR", "effective_at": "2026-01-01T00:00:00Z",
+                         "active": true, "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "1"}]}]
+        }));
+        let empty = governance(json!({"limits": [], "budgets": [], "unknown_cost": "allow_unpriced", "pricing": []}));
+        assert_eq!(
+            PriceBook::new(&tenant, &deployments, Some(&catalog))
+                .select(&model, now)
+                .map(|price| price.version()),
+            Some("mine")
+        );
+        assert_eq!(
+            PriceBook::new(&empty, &deployments, Some(&catalog))
+                .select(&model, now)
+                .map(|price| price.version()),
+            Some("catalog:abc")
+        );
+        assert_eq!(PriceBook::new(&empty, &deployments, None).select(&model, now), None);
+
+        assert_eq!(
+            PriceCatalog::parse(b"{}", "abc", fetched),
+            Err(PriceCatalogError::Shape)
+        );
+        assert_eq!(
+            PriceCatalog::parse(br#"[{"id":"openai","models":[]}]"#, "abc", fetched),
+            Err(PriceCatalogError::Empty)
         );
     }
 }

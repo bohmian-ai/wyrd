@@ -59,7 +59,7 @@
           { label: 'Requests', value: whole.requests === null ? '—' : fmtNumber(whole.requests), sub: 'root spans · traces.spans' },
           { label: 'Errors', value: percent(whole.errors, whole.spans), sub: `${whole.errors === null ? '—' : fmtNumber(whole.errors)} · status_code ERROR`, tone: whole.errors ? ('danger' as const) : undefined },
           { label: 'p95', value: duration(whole.rootP95), sub: 'root span duration_nano' },
-          { label: 'Error logs', value: telemetry.state === 'populated' ? fmtNumber(telemetry.data.errorLogs) : '—', sub: 'severity ≥ ERROR · logs.records' },
+          { label: 'Error logs', value: telemetry.state === 'populated' && telemetry.data.errorLogs !== null ? fmtNumber(telemetry.data.errorLogs) : '—', sub: 'severity ≥ ERROR · logs.records' },
           { label: 'Model usage', value: tokens(whole), sub: `${cost(whole) || '—'} · gateway.calls` }
         ]
       : []
@@ -102,7 +102,7 @@
     <EmptyState state={sections.subjects.state} title="Verification is unavailable" problem={sections.subjects.problem} />
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-  <div class="scroll" role="region" aria-label="Components" tabindex="0">
+  <div class="scroll" role="region" aria-label="Component graph" tabindex="0">
     <div class="graph" class:direct={agents.length === 0}>
       <div class="node self">
         <span class="top"><span class="kind">Entry</span>{@render badge(service.uid)}</span>
@@ -126,7 +126,7 @@
   {#snippet tools()}<a href={queryHref(base, sections.telemetry.spans, back)}>Open in Query ↗</a>{/snippet}
   {#if telemetry.state === 'populated'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-    <div class="scroll" role="region" aria-label="By component" tabindex="0">
+    <div class="scroll" role="region" aria-label="Records by component" tabindex="0">
       <table>
         <thead><tr><th>card_uid</th><th>Spans</th><th>Errors</th><th>p95</th><th>Gateway calls</th><th>Tokens · cost</th></tr></thead>
         <tbody>
@@ -161,7 +161,7 @@
       <EmptyState state={sections.verifiers.state} title="Results are unavailable" problem={sections.verifiers.problem} />
     {/if}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-    <div class="scroll" role="region" aria-label="Verification" tabindex="0">
+    <div class="scroll" role="region" aria-label="Verification bindings" tabindex="0">
       <table>
         <thead><tr><th>Verifier</th><th>Bound on</th><th>Runs on</th><th>On failure</th><th>Latest</th></tr></thead>
         <tbody>

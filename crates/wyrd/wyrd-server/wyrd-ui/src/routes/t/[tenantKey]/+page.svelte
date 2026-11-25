@@ -127,7 +127,7 @@
         {#if home.services.state === 'populated'}
           {#if home.signals}<EmptyState state={home.signals.state} title="Activity and verification are unavailable" problem={home.signals.problem} />{/if}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
-          <div class="scroll" role="region" aria-label="Services" tabindex="0">
+          <div class="scroll" role="region" aria-label="Services table" tabindex="0">
             <table>
               <thead><tr><th>Service</th><th>Requests · 6h</th><th>Errors</th><th>p95</th><th>Verification</th></tr></thead>
               <tbody>

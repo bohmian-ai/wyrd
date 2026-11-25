@@ -254,8 +254,8 @@ export interface ServiceTelemetry {
   readonly service: ComponentActivity;
   /** Per `subject_card_uid`; the null key holds records naming no subject. */
   readonly bySubject: ReadonlyMap<string | null, ComponentActivity>;
-  /** Log records of severity ERROR or above. */
-  readonly errorLogs: number;
+  /** Log records of severity ERROR or above; null when no log record was recorded at all. */
+  readonly errorLogs: number | null;
 }
 
 /** The telemetry reads of one Service; each is its own query so each section opens exactly its own. */
@@ -287,7 +287,7 @@ export async function readServiceTelemetry(context: ReadContext, range: Absolute
     params
   };
   const logs: Query = {
-    sql: `SELECT count(*) AS errors FROM ${LOGS} WHERE ${SIGNALS.logs.time} >= $1::timestamptz AND ${SIGNALS.logs.time} < $2::timestamptz AND workload_card_uid = $3 AND ${LOG_ERROR}`,
+    sql: `SELECT count(*) AS logs, count(*) FILTER (WHERE ${LOG_ERROR}) AS errors FROM ${LOGS} WHERE ${SIGNALS.logs.time} >= $1::timestamptz AND ${SIGNALS.logs.time} < $2::timestamptz AND workload_card_uid = $3`,
     params
   };
   const calls: Query = {
@@ -319,7 +319,8 @@ export async function readServiceTelemetry(context: ReadContext, range: Absolute
       bySubject.set(uid, { ...held, ...patch(held) });
     }
   };
-  for (const row of spanRows)
+  // The whole-range grouping set has a row even over no spans; no span recorded stays absent, never a zero.
+  for (const row of spanRows.filter((each) => Number(each.spans) > 0))
     merge(row, () => ({ spans: count(row.spans), errors: count(row.errors), p95: count(row.p95), requests: count(row.requests), rootP95: count(row.root_p95) }));
   for (const row of callRows)
     merge(row, (held) => ({
@@ -327,7 +328,7 @@ export async function readServiceTelemetry(context: ReadContext, range: Absolute
       cost: row.amount !== null && row.currency !== null ? [...held.cost, { amount: String(row.amount), currency: String(row.currency) }] : held.cost
     }));
   for (const row of tokenRows) merge(row, () => ({ tokens: text(row.tokens) }));
-  return { read: { state: 'populated', data: { service, bySubject, errorLogs: Number(logRows[0]?.errors ?? 0) } }, spans, logs, calls, tokens };
+  return { read: { state: 'populated', data: { service, bySubject, errorLogs: Number(logRows[0]?.logs ?? 0) ? Number(logRows[0].errors) : null } }, spans, logs, calls, tokens };
 }
 
 /** The records naming one exact Card as their subject over a range. */

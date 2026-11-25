@@ -4659,3 +4659,144 @@ judged('Home counts what the server lists, names failed verification and Service
     bff.stop();
   }
 });
+
+/**
+ * `url` at each mock breakpoint in light and dark: the page never scrolls
+ * sideways (a wide table or diagram scrolls inside its own region), and, when
+ * `WYRD_UI_CAPTURE_DIR` is set, a full-page capture as `core-<name>-<mode>-<width>.png`.
+ */
+async function checkLayout(page: Page, url: string, name: string) {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  for (const width of [320, 390, 768, 1000, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const mode of ['light', 'dark'] as const) {
+      await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url }]);
+      await page.goto(url, { waitUntil: 'networkidle' });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `${name} at ${width}px ${mode} scrolls sideways`).toBeLessThanOrEqual(0);
+      if (shots) await page.screenshot({ path: join(shots, `core-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
+judged('a Service page binds one exact release and its own components, and each component shows only its own evidence', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  await failedAnswer(state);
+  const agent = await cards.get(assistant.agent);
+  const agentUid = agent.metadata.uid as string;
+  await exportServiceTrace(server, assistant.key, assistant.service.uid, agentUid);
+  // A second release declaring only the Model component, with its own description and entry point.
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-release-'));
+  const release = join(dir, 'assistant.yaml');
+  writeFileSync(
+    release,
+    [
+      'apiVersion: wyrd/v1',
+      'kind: Service',
+      'metadata: {name: assistant, version: 2.0.0}',
+      'spec:',
+      '  service_type: agent',
+      '  description: Answers with the latency model only.',
+      '  entry_point: POST /answer',
+      '  components:',
+      '    - alias: model',
+      '      ref: {kind: Model, name: latency-model, version: 1.0.0}',
+      ''
+    ].join('\n')
+  );
+  const second = await cards.declareFromPath(release);
+  const secondUid = declared(second).uid;
+  const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
+  const byVerifier = await recordedVerdicts('verifier_card_uid', assistant.answerCheck.uid);
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const detail = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'assistant', version })}`;
+
+    // S02a: release 1.0.0 declares the agent and the model, each linked to its exact version.
+    await page.goto(detail('1.0.0'));
+    const graph = page.getByRole('region', { name: 'Component graph' });
+    await expect.poll(() => graph.locator('[data-component]').count()).toBe(2);
+    expect(new URL((await graph.locator('[data-component="agent"]').getAttribute('href')) ?? '', bff.url).searchParams.toString()).toBe(
+      new URLSearchParams({ kind: 'Agent', name: assistant.agent.name, version: assistant.agent.version, uid: agentUid }).toString()
+    );
+    expect(await graph.locator('[data-component="model"]').getAttribute('href')).toContain('version=1.0.0');
+
+    // S02b: the agent's own result and record; the model shows none of the agent's.
+    expect(await graph.locator('[data-component="agent"]').textContent()).toMatch(/✕\s*0%/);
+    expect(await graph.locator('[data-component="model"]').textContent()).toContain('no results');
+    const signals = page.getByRole('region', { name: /^Signals/ });
+    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS 1 root spans .* ERRORS 50\.0% 1 · status_code ERROR/);
+    const query = new URL((await signals.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(query.searchParams.get('sql')).toContain('workload_card_uid = $3');
+    expect(JSON.parse(query.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
+    const rows = page.getByRole('region', { name: 'Records by component' });
+    expect((await rows.locator('tr[data-component="agent"]').innerText()).replace(/\s+/g, ' ')).toMatch(/assistant-agent 1 100\.0%/);
+    expect(await rows.locator('tr[data-component="model"]').textContent()).toContain('no records carry this card_uid');
+    expect((await rows.locator('tr').filter({ hasText: 'no component' }).innerText()).replace(/\s+/g, ' ')).toMatch(/no component 1 0\.0%/);
+    const check = page.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]');
+    expect(await check.textContent()).toContain(byVerifier.rate);
+    expect(await check.textContent()).toContain('Agent component · agent');
+    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('receiving');
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${agentUid}`);
+    // Declared versus observed: nothing associates a Change Request with a Service, and that is said.
+    const changes = page.getByRole('region', { name: 'Change Requests' });
+    expect(await changes.textContent()).toContain('No Change Request names this Service');
+    await changes.getByRole('link', { name: 'Open Repositories →' }).click();
+    await page.waitForURL(`${bff.url}/t/${tenant}/repositories`);
+
+    // The failed group opens Verify on the agent's exact result.
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('region', { name: /^Needs attention/ }).getByRole('link').first().click();
+    await page.waitForURL((url) => url.pathname.endsWith('/verify'));
+    expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual(
+      expect.arrayContaining([
+        { column: 'subject_card_uid', value: agentUid },
+        { column: 'workload_card_uid', value: assistant.service.uid }
+      ])
+    );
+
+    // Versions and YAML stay on this exact Service.
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: /^Versions/ }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('2.0.0');
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('version: "1.0.0"');
+
+    // S02a: release 2.0.0 binds its own UID and declares only the model, so nothing of 1.0.0 shows.
+    await page.goto(detail('2.0.0'));
+    await expect.poll(() => graph.locator('[data-component]').count()).toBe(1);
+    expect(await graph.locator('[data-component="model"]').count()).toBe(1);
+    expect(await page.locator('header, section').filter({ hasText: 'Answers with the latency model only.' }).count()).toBeGreaterThan(0);
+    expect(await graph.textContent()).toContain('POST /answer');
+    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS — root spans/);
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${secondUid}`);
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${model.metadata.uid}`);
+    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('nothing in 6h');
+
+    // S02b permissions: a reader of Cards keeps the declaration and the results of Cards it reads; the
+    // telemetry it may not read is refused in place, beside the sections that stand.
+    const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_service_cards_only', ['cards:read']));
+    await reader.goto(detail('1.0.0'));
+    await expect.poll(() => reader.getByRole('region', { name: 'Component graph' }).locator('[data-component]').count()).toBe(2);
+    for (const section of [/^Signals/, /^By component/]) {
+      const refused = reader.getByRole('region', { name: section });
+      expect(await refused.textContent()).toMatch(/denied|forbidden|not allowed|permission/i);
+      expect(await refused.textContent()).not.toMatch(/\b0\.0%|REQUESTS 0\b/);
+    }
+    expect(await reader.getByRole('region', { name: /^Needs attention/ }).textContent()).toContain('answer-check');
+    expect(await reader.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]').textContent()).toContain(byVerifier.rate);
+    await reader.close();
+
+    await checkLayout(page, detail('1.0.0'), 'service');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});

@@ -134,8 +134,8 @@ Evidence:
   Durable tenant-qualified persistence and RLS:
   `crates/vala/vala-sql/tests/integration/pg_table_expiration.rs`.
 - GREEN: 2 passed (with S01b).
-- RED: not observed; the HTTP handlers were written before this journey (TDD
-  process violation). Mutation check: replacing the `PUT` commit with a drop
+- Pre-implementation failure: not observed; the HTTP handlers were written
+  before this journey. Mutation check: replacing the `PUT` commit with a drop
   fails at "the same durable policy" (`left: Null`).
 
 ### S01b — Eligibility, bounds and authority
@@ -179,9 +179,57 @@ Evidence:
   removed, amount 0 reaches Postgres and fails as `503` instead of `400
   WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` (the policy table's CHECK
   constraint also refuses it).
-- RED: not observed (handlers preceded the journey; TDD process violation).
+- Pre-implementation failure: not observed (handlers preceded the journey).
 - OpenAPI/authorization: `mise run test:principals:integration` passed.
-- CLI and Settings panel refusals: see the CLI and UI entries below.
+- CLI journey: `crates/wyrd/wyrd-cli/tests/expiration_journey.rs::pg_tests::tenant_admin_manages_expiration_through_the_cli`.
+  Command: `CARGO_BUILD_JOBS=8 scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo test --locked -p wyrd-cli --test cli -- --test-threads=1 expiration_journey'`.
+  `wyrd expiration list|get|set|clear` against a booted server: an admin's
+  list shows the new dataset with no policy, `set --days 30` and
+  `set --months 13` store the horizon, a viewer's `set` and `clear` fail with
+  `WYRD_PERMISSION_403_DENIED_RBAC`, `set` on `bifrost.traces.spans` fails with
+  `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED`, `get` on an unregistered dataset
+  fails with `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND`, `get` then returns the
+  13-month policy unchanged, and `clear` removes it. Passed.
+- Settings panel journey: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts`,
+  test "an administrator sets and clears a table horizon in Settings, and
+  refusals change nothing" (production browser against BFF and server).
+  Prerequisites: `mise run ts:build && mise run ts:build:testing && mise run build:server`.
+  Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t "sets and clears a table horizon"'`.
+  The admin reaches Settings, then Data expiration, from the nav, sets a
+  30-day horizon inline, and the row shows the policy and "30 days" in force.
+  Posted refusals show their stable problem and "Nothing was changed." with
+  the policy unchanged: amount 0 gives `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID`,
+  a retained built-in gives `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED`, an
+  unregistered table gives `WYRD_SPEC_404_NOT_FOUND` (the BFF's tenant-scoped
+  not found). A principal without tenant-admin authority gets the page refusal
+  `WYRD_PERMISSION_403_DENIED_RBAC` with no table region, and its direct post
+  is refused 403. The admin then clears the policy. Passed. The expiration
+  codes were added to the generated UI problem catalog
+  (`crates/wyrd-spec/examples/gen_schemas.rs`, regenerating
+  `ui_problem_examples.json` and `packages/ui/src/lib/problems.json`); before
+  that the BFF collapsed them into a generic validation problem.
+- UI query audit (maintainer hard rule 2). The page reads Postgres policy
+  state, not a Bifrost OLAP table, so pruning predicates and aggregates do not
+  apply; the count is still pinned.
+
+  | Page / interaction | Backend calls |
+  |---|---|
+  | Settings, Data expiration (nav or direct load) | `GET /v1/bifrost/expiration` once: one tenant-scoped statement over registered tables and stored policies |
+  | Set | `PUT /v1/bifrost/tables/{ns}/{name}/expiration`, then the reload's one `GET /v1/bifrost/expiration` |
+  | Clear | `DELETE .../expiration`, then the reload's one list `GET` |
+
+  Query-count regression: the same browser test records every proxied
+  `/v1/bifrost` and `/v1/query` call and asserts exactly
+  `['GET /v1/bifrost/expiration']` for the nav click and for a direct load.
+- Layout: maintainer-approved layout 2026-11-25 (no mock): the Secrets list
+  pattern, one row per expirable table with policy, horizon in force, updated
+  time and inline set/clear. Screenshots, light and dark at the Settings
+  capture widths 1280 and 390:
+  `/home/thorrester/.cache/wyrd-task009/shots/expiration-expiration-{light,dark}-{1280,390}.png`.
+  Differences from the Secrets pattern, for ruling: no stats strip (the page
+  has no counts to summarize), and set/clear are inline row controls rather
+  than a separate form, as the ruling specifies. At 390 the table scrolls
+  horizontally inside its labelled region.
 
 ### S02a — Whole-partition expiry
 
@@ -232,7 +280,7 @@ Evidence:
   (an all-new table opens zero manifests; a mixed manifest and one without a
   summary are opened; a delete manifest is not). Command:
   `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=forge::expiration::tests::manifest_prune_opens_only_manifests_that_may_hold_expired_days)'`.
-  TDD: written with the prune function, not before it (process violation).
+  Written with the prune function, not before it.
   Mutation check: forcing the prune to open every manifest fails the test.
 
 ### S02b — Protected roots and reclamation
@@ -269,9 +317,9 @@ Evidence:
   lost settlement leaves nothing to reconcile (`dispatch_partition_expiry`
   rustdoc). Newly retained inputs (policy lengthened or cleared) are proven by
   the revalidation test.
-- RED: not observed. Both tests passed on first run because S02a already
-  implemented the claim-time revalidation and delegated reclamation (TDD
-  process violation for those pieces). Mutation check: applying the planned
+- Pre-implementation failure: not observed. Both tests passed on first run
+  because S02a already implemented the claim-time revalidation and delegated
+  reclamation. Mutation check: applying the planned
   cutoff without re-reading the policy fails
   `expiry_revalidates_the_policy_before_its_commit` at "no policy in force:
   nothing is removed".
@@ -288,7 +336,48 @@ Proof owner/tier: Connected browser panel/HTTP/CLI → WyrdTestServer + reposito
 RED target: disconnected policy/Forge flow, tenant leakage or a new foreground dependency on expiration;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- Journey: `crates/wyrd/wyrd-testing/tests/bifrost/forge/partition_expiry.rs::tenant_horizon_expires_old_partitions_while_ingest_and_query_continue`.
+  Command: `CARGO_BUILD_JOBS=8 scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test forge -P journey --run-ignored=all -E "test(/partition_expiry::/)"'`.
+  One embedded pod with the elected Forge leader. Tenants A and B each
+  register the same day-partitioned dataset through `POST /v1/bifrost/tables`
+  and append rows dated three days and one day ago through public gRPC
+  ingest; the production Forge drains promotion, so both live snapshots hold
+  both days. A's admin stores a two-day horizon with `PUT .../expiration`. An
+  append into A's table is admitted and held at the Scribe seam
+  (`stall_next_bifrost_write_into`); with it held, the leader's production
+  maintenance pass completes (the append has not returned), a public query is
+  admitted and returns only A's one-day-old rows, A's live snapshot holds only
+  the one-day-old partition, and B's snapshot and rows are unchanged. Released,
+  the append acknowledges and its rows read back with A's remaining rows. A
+  principal without tenant-admin authority then gets `403
+  WYRD_PERMISSION_403_DENIED_RBAC` on `PUT`, the denial is retained in A's
+  `bifrost.system.audit_log`, and the stored policy reads back unchanged.
+  Audit staging uses the existing nonblocking outbox (`audit::authorize`).
+  Passed.
+- Mutation check: with the `expire_partitions` call removed from
+  `run_maintenance`, the journey fails at "a query admitted during the held
+  append reads only A's unexpired rows" (the three-day-old rows are still
+  returned). Restored.
+- Hot-path wait audit (source): expiration code appears only in
+  `vala-bifrost-redux/src/forge/{expiration,gc,worker,phase,metrics}.rs`, the
+  `tables` declaration resolver (called by Forge and the server's expiration
+  handlers only), `vala-sql` policy, operator-candidate and Forge-task
+  queries, and `wyrd-server/src/bifrost/expiration.rs`. Nothing under
+  `scribe/`, `gate/`, `oracle/` or the ingest and query handlers references
+  it, so no ingest, Scribe admission, group commit or query path waits on or
+  looks up a policy. Expiry commits under the table's existing Forge claim,
+  which Oracle never takes.
+- Mechanical deviation: in this journey the policy is set over HTTP. A
+  browser and a CLI subprocess cannot share one Rust Forge fixture, so the
+  panel and the CLI are proven against the same routes and policy rows in
+  their own journeys (S01b): the browser sets and clears a horizon and the CLI
+  sets, reads back, changes and clears one. All three surfaces write the same
+  `vala.table_expiration_policies` row through the same handlers, and this
+  journey proves what Forge does with that row.
+- Pre-implementation failure: not observed; the Forge strategy and routes
+  preceded this journey.
 
 ### S03b — Background discovery and consumer configuration
 
@@ -312,8 +401,8 @@ Evidence:
   Discovery reads `vala.bifrost_tables` + `vala.table_expiration_policies` in
   one operator statement every pass (`list_expiration_candidates_for_operator`,
   proven in `crates/vala/vala-sql/tests/integration/pg_table_expiration.rs::policies_are_tenant_scoped_and_listed_for_forge`).
-- RED: not observed for discovery (implemented in S02a; TDD process
-  violation). Mutation check: dropping the post-expiry membership refresh
+- Pre-implementation failure: not observed for discovery (implemented in
+  S02a). Mutation check: dropping the post-expiry membership refresh
   fails the test at "the expired table rejoined maintenance and its object was
   reclaimed".
 - Normal timer: the production `maintain` loop (`forge/scheduler.rs`) calls
@@ -351,6 +440,27 @@ Run the affected subsets, `mise run fmt`, `mise run lints`,
 `mise run check:deps` and `mise run check:storage:drift`, plus the affected UI checks. Serialize Cargo/artifact/service use per the
 runbook. Source-based hot-path audits accompany deterministic concurrency proof;
 no benchmark or synthetic host load is required. Integrated closeout owns `gate`.
+
+Final verification, on merge `766ac1f47` (task commits through `c5845bcd7`
+plus `change/wyrd-ui-refresh`, whose merge changed only process documents):
+
+- `mise run fmt`, `mise run lints`, `mise run codegen:check`,
+  `mise run check:tenant-isolation`, `mise run check:deps`,
+  `mise run check:storage:drift` and `mise run ui:check` (11 files, 123
+  tests): all exit 0. `mise run test:principals:integration` passed after the
+  routes landed; no runtime OpenAPI or authorization change followed.
+- Focused tests, one Postgres session, all passed: `wyrd-spec`
+  `vala::expiration::tests::` (4); `vala-bifrost-redux`
+  `tables::tests::table_expiration_resolves_declarations` and
+  `forge::expiration::tests::manifest_prune_opens_only_manifests_that_may_hold_expired_days`;
+  `vala-sql` `pg_table_expiration::` (1); redux integration
+  `forge::partition_expiry::` (5); `wyrd-testing` server `expiration::` (2)
+  and forge `partition_expiry::` (1); the CLI `expiration_journey`; and the
+  browser expiration test, with the commands recorded above.
+- Authority updated: `architecture/bifrost-design.md` (maintenance pass order;
+  partition expiry under Convergence, retention, and cleanup) and
+  `architecture/wyrd-security-posture.md` (expiration authority under Tenant
+  and data isolation).
 
 Return IMPLEMENTED with evidence and behavioral/TDD status to the orchestrator;
 that is not task PASS. The orchestrator invokes independent Codex `$wyrd-task-review`

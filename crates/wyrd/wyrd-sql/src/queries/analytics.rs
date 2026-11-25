@@ -69,7 +69,12 @@ RETURNING current_revision
 ";
 
 /// Read one asset with its current revision's text.
-const ASSET_SQL: &str = concat!("SELECT ", asset_columns!(), asset_from!(), " WHERE a.id = $1");
+const ASSET_SQL: &str = concat!(
+    "SELECT ",
+    asset_columns!(),
+    asset_from!(),
+    " WHERE a.id = $1"
+);
 
 /// List assets, newest change first.
 const LIST_SQL: &str = concat!(
@@ -366,7 +371,10 @@ pub async fn analytics_referencing(
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the write.
-pub async fn archive_analytics_asset(conn: &mut TenantConn<'_>, id: Uuid) -> Result<bool, SqlError> {
+pub async fn archive_analytics_asset(
+    conn: &mut TenantConn<'_>,
+    id: Uuid,
+) -> Result<bool, SqlError> {
     let result = sqlx::query(ARCHIVE_SQL)
         .bind(id)
         .execute(&mut **conn.transaction())

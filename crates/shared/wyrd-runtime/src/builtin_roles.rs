@@ -278,12 +278,21 @@ mod tests {
             scope: all.clone(),
         };
         for name in ["viewer", "workload", "editor", "approver", "auditor"] {
-            assert!(!at(name, &all).contains(&analytics_read), "{name} reads every asset");
+            assert!(
+                !at(name, &all).contains(&analytics_read),
+                "{name} reads every asset"
+            );
         }
         for name in ["analytics_reader", "analytics_editor", "analytics_manager"] {
             let held = at(name, &all);
-            assert!(!held.contains(&Permission::card_read()), "{name} reads Cards");
-            assert!(!held.contains(&Permission::bifrost_query_read()), "{name} queries");
+            assert!(
+                !held.contains(&Permission::card_read()),
+                "{name} reads Cards"
+            );
+            assert!(
+                !held.contains(&Permission::bifrost_query_read()),
+                "{name} queries"
+            );
         }
         for required in [
             Permission::service_accounts_write(),

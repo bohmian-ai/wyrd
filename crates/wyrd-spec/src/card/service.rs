@@ -81,10 +81,9 @@ impl ServiceSpec {
                 ))
             })?;
             if !names.insert(chart.name.as_str()) {
-                return Err(crate::error::WyrdError::registry_invalid_card_spec(format!(
-                    "spec.charts[{index}].name repeats {:?}",
-                    chart.name
-                )));
+                return Err(crate::error::WyrdError::registry_invalid_card_spec(
+                    format!("spec.charts[{index}].name repeats {:?}", chart.name),
+                ));
             }
         }
         Ok(())

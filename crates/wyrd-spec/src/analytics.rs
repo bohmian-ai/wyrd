@@ -74,7 +74,19 @@ impl AnalyticsAssetKind {
 }
 
 /// One exact immutable revision of one asset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssetRevisionRef {
@@ -146,7 +158,9 @@ pub enum ParameterBinding {
 }
 
 /// A variable name: a lowercase identifier of at most 63 characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct VariableName(#[schemars(regex(pattern = r"^[a-z][a-z0-9_]{0,62}$"))] String);
@@ -165,7 +179,10 @@ impl VariableName {
         if valid {
             Ok(Self(value))
         } else {
-            Err(DefinitionError::new("variable name", "must be a lowercase identifier"))
+            Err(DefinitionError::new(
+                "variable name",
+                "must be a lowercase identifier",
+            ))
         }
     }
 
@@ -377,10 +394,15 @@ impl RangeSpec {
     /// a malformed relative span.
     pub fn resolve(&self, now: DateTime<Utc>) -> Result<ResolvedRange, DefinitionError> {
         match self {
-            Self::Absolute { from, to } if from < to => Ok(ResolvedRange { from: *from, to: *to }),
+            Self::Absolute { from, to } if from < to => Ok(ResolvedRange {
+                from: *from,
+                to: *to,
+            }),
             Self::Absolute { .. } => Err(DefinitionError::new("range", "from must precede to")),
             Self::Relative { last } => {
-                let invalid = || DefinitionError::new("range.last", "must be 1-99999 of m, h or d, such as 6h");
+                let invalid = || {
+                    DefinitionError::new("range.last", "must be 1-99999 of m, h or d, such as 6h")
+                };
                 let (digits, unit) = last.split_at(last.len().saturating_sub(1));
                 let count: i64 = digits
                     .parse()
@@ -393,7 +415,10 @@ impl RangeSpec {
                     "d" => chrono::Duration::days(count),
                     _ => return Err(invalid()),
                 };
-                Ok(ResolvedRange { from: now - span, to: now })
+                Ok(ResolvedRange {
+                    from: now - span,
+                    to: now,
+                })
             }
         }
     }
@@ -486,7 +511,9 @@ impl AnalyticsDefinition {
 }
 
 /// Why one definition is structurally invalid.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[error("{field} {reason}")]
 pub struct DefinitionError {
@@ -548,7 +575,8 @@ pub fn highest_placeholder(sql: &str) -> usize {
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
                     index += 1;
                 }
                 index += 1;
@@ -597,7 +625,10 @@ impl QueryDefinition {
             return Err(DefinitionError::new("sql", "must be 1-65536 bytes of SQL"));
         }
         if self.parameters.len() > MAX_PARAMETERS {
-            return Err(DefinitionError::new("parameters", "declares more than 32 parameters"));
+            return Err(DefinitionError::new(
+                "parameters",
+                "declares more than 32 parameters",
+            ));
         }
         let highest = highest_placeholder(&self.sql);
         if highest != self.parameters.len() {
@@ -611,14 +642,25 @@ impl QueryDefinition {
         }
         let mut names = std::collections::BTreeSet::new();
         for (index, parameter) in self.parameters.iter().enumerate() {
-            if let ParameterBinding::Variable { name, value_type, default } = parameter {
+            if let ParameterBinding::Variable {
+                name,
+                value_type,
+                default,
+            } = parameter
+            {
                 let field = format!("parameters[{index}]");
                 VariableName::new(name.as_str()).map_err(|error| error.within(&field))?;
                 if !names.insert(name.as_str()) {
                     return Err(DefinitionError::new(field, "repeats a variable name"));
                 }
-                if default.as_ref().is_some_and(|value| !value_type.accepts(value)) {
-                    return Err(DefinitionError::new(format!("{field}.default"), "does not match value_type"));
+                if default
+                    .as_ref()
+                    .is_some_and(|value| !value_type.accepts(value))
+                {
+                    return Err(DefinitionError::new(
+                        format!("{field}.default"),
+                        "does not match value_type",
+                    ));
                 }
             }
         }
@@ -640,25 +682,48 @@ impl QueryDefinition {
                 let required = |value: Option<&str>, role: &str| {
                     value
                         .map(|value| QueryParam::String(value.to_owned()))
-                        .ok_or_else(|| DefinitionError::new(&field, format!("binds the {role} but none was selected")))
+                        .ok_or_else(|| {
+                            DefinitionError::new(
+                                &field,
+                                format!("binds the {role} but none was selected"),
+                            )
+                        })
                 };
                 match parameter {
-                    ParameterBinding::RangeStart => Ok(QueryParam::String(context.range.from.to_rfc3339())),
-                    ParameterBinding::RangeEnd => Ok(QueryParam::String(context.range.to.to_rfc3339())),
-                    ParameterBinding::Bucket => Ok(QueryParam::String(context.range.bucket().to_owned())),
+                    ParameterBinding::RangeStart => {
+                        Ok(QueryParam::String(context.range.from.to_rfc3339()))
+                    }
+                    ParameterBinding::RangeEnd => {
+                        Ok(QueryParam::String(context.range.to.to_rfc3339()))
+                    }
+                    ParameterBinding::Bucket => {
+                        Ok(QueryParam::String(context.range.bucket().to_owned()))
+                    }
                     ParameterBinding::Environment => required(context.environment, "environment"),
                     ParameterBinding::Service => required(context.service, "service"),
-                    ParameterBinding::Variable { name, value_type, default } => {
+                    ParameterBinding::Variable {
+                        name,
+                        value_type,
+                        default,
+                    } => {
                         let value = context
                             .variables
                             .get(name.as_str())
                             .or_else(|| context.defaults.get(name.as_str()).copied().flatten())
                             .or(default.as_ref())
-                            .ok_or_else(|| DefinitionError::new(&field, format!("variable {} has no value", name.as_str())))?;
+                            .ok_or_else(|| {
+                                DefinitionError::new(
+                                    &field,
+                                    format!("variable {} has no value", name.as_str()),
+                                )
+                            })?;
                         if value_type.accepts(value) {
                             Ok(value.clone())
                         } else {
-                            Err(DefinitionError::new(&field, format!("variable {} is not a {value_type:?}", name.as_str())))
+                            Err(DefinitionError::new(
+                                &field,
+                                format!("variable {} is not a {value_type:?}", name.as_str()),
+                            ))
                         }
                     }
                 }
@@ -690,19 +755,30 @@ impl ChartDefinition {
     /// or unit, or an invalid inline query.
     pub fn validate(&self) -> Result<(), DefinitionError> {
         match &self.visualization {
-            Visualization::Timeseries { y, .. } | Visualization::Bar { y, .. } if y.is_empty() || y.len() > 16 => {
-                return Err(DefinitionError::new("visualization.y", "must name 1-16 columns"));
+            Visualization::Timeseries { y, .. } | Visualization::Bar { y, .. }
+                if y.is_empty() || y.len() > 16 =>
+            {
+                return Err(DefinitionError::new(
+                    "visualization.y",
+                    "must name 1-16 columns",
+                ));
             }
             _ => {}
         }
         for name in self.visualization.columns() {
             column("visualization", name)?;
         }
-        if self.unit.as_deref().is_some_and(|unit| !bounded_text(unit, 32)) {
+        if self
+            .unit
+            .as_deref()
+            .is_some_and(|unit| !bounded_text(unit, 32))
+        {
             return Err(DefinitionError::new("unit", "must be 1-32 characters"));
         }
         match &self.query {
-            ChartQuery::Inline(query) => query.validate().map_err(|error| error.within("query.inline")),
+            ChartQuery::Inline(query) => query
+                .validate()
+                .map_err(|error| error.within("query.inline")),
             ChartQuery::Saved(_) => Ok(()),
         }
     }
@@ -723,7 +799,10 @@ impl DashboardDefinition {
             return Err(DefinitionError::new("panels", "places more than 24 panels"));
         }
         if self.variables.len() > MAX_DASHBOARD_VARIABLES {
-            return Err(DefinitionError::new("variables", "declares more than 16 variables"));
+            return Err(DefinitionError::new(
+                "variables",
+                "declares more than 16 variables",
+            ));
         }
         let mut names = std::collections::BTreeSet::new();
         for (index, variable) in self.variables.iter().enumerate() {
@@ -732,26 +811,48 @@ impl DashboardDefinition {
             if !names.insert(variable.name.as_str()) {
                 return Err(DefinitionError::new(field, "repeats a variable name"));
             }
-            if variable.default.as_ref().is_some_and(|value| !variable.value_type.accepts(value)) {
-                return Err(DefinitionError::new(format!("{field}.default"), "does not match value_type"));
+            if variable
+                .default
+                .as_ref()
+                .is_some_and(|value| !variable.value_type.accepts(value))
+            {
+                return Err(DefinitionError::new(
+                    format!("{field}.default"),
+                    "does not match value_type",
+                ));
             }
         }
         let mut ids = std::collections::BTreeSet::new();
         for (index, panel) in self.panels.iter().enumerate() {
             let field = format!("panels[{index}]");
             let valid_id = (1..=64).contains(&panel.id.len())
-                && panel
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-');
+                && panel.id.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'
+                        || byte == b'-'
+                });
             if !valid_id {
-                return Err(DefinitionError::new(format!("{field}.id"), "must be 1-64 of [a-z0-9_-]"));
+                return Err(DefinitionError::new(
+                    format!("{field}.id"),
+                    "must be 1-64 of [a-z0-9_-]",
+                ));
             }
             if !ids.insert(panel.id.as_str()) {
-                return Err(DefinitionError::new(format!("{field}.id"), "repeats a panel id"));
+                return Err(DefinitionError::new(
+                    format!("{field}.id"),
+                    "repeats a panel id",
+                ));
             }
-            if panel.title.as_deref().is_some_and(|title| !bounded_text(title, MAX_TITLE_CHARS)) {
-                return Err(DefinitionError::new(format!("{field}.title"), "must be 1-200 characters"));
+            if panel
+                .title
+                .as_deref()
+                .is_some_and(|title| !bounded_text(title, MAX_TITLE_CHARS))
+            {
+                return Err(DefinitionError::new(
+                    format!("{field}.title"),
+                    "must be 1-200 characters",
+                ));
             }
             let PanelLayout { x, y: _, w, h } = panel.layout;
             if x >= GRID_COLUMNS || w == 0 || x + w > GRID_COLUMNS || h == 0 || h > MAX_PANEL_ROWS {
@@ -761,7 +862,9 @@ impl DashboardDefinition {
                 ));
             }
             if let PanelChart::Inline(chart) = &panel.chart {
-                chart.validate().map_err(|error| error.within(&format!("{field}.chart.inline")))?;
+                chart
+                    .validate()
+                    .map_err(|error| error.within(&format!("{field}.chart.inline")))?;
             }
         }
         Ok(())
@@ -800,7 +903,9 @@ pub enum AssetProvenance {
 }
 
 /// What the caller may do with one asset, under current authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssetAccess {
@@ -999,7 +1104,19 @@ pub struct AssetReferenceList {
 }
 
 /// Definition access one grant confers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AccessLevel {
@@ -1281,10 +1398,9 @@ impl DeclaredChart {
     /// query reference, or an invalid chart.
     pub fn validate(&self) -> Result<(), DefinitionError> {
         let valid_name = (1..=64).contains(&self.name.len())
-            && self
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-');
+            && self.name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+            });
         if !valid_name {
             return Err(DefinitionError::new("name", "must be 1-64 of [a-z0-9_-]"));
         }
@@ -1292,7 +1408,10 @@ impl DeclaredChart {
             return Err(DefinitionError::new("title", "must be 1-200 characters"));
         }
         if matches!(self.chart.query, ChartQuery::Saved(_)) {
-            return Err(DefinitionError::new("chart.query", "must be inline in a Card declaration"));
+            return Err(DefinitionError::new(
+                "chart.query",
+                "must be inline in a Card declaration",
+            ));
         }
         self.chart.validate().map_err(|error| error.within("chart"))
     }
@@ -1308,7 +1427,10 @@ pub fn validate_text(title: &str, description: Option<&str>) -> Result<(), Defin
         return Err(DefinitionError::new("title", "must be 1-200 characters"));
     }
     if description.is_some_and(|text| text.chars().count() > MAX_DESCRIPTION_CHARS) {
-        return Err(DefinitionError::new("description", "must be at most 2000 characters"));
+        return Err(DefinitionError::new(
+            "description",
+            "must be at most 2000 characters",
+        ));
     }
     Ok(())
 }
@@ -1324,7 +1446,11 @@ mod tests {
         }
     }
 
-    fn variable(name: &str, value_type: ScalarType, default: Option<QueryParam>) -> ParameterBinding {
+    fn variable(
+        name: &str,
+        value_type: ScalarType,
+        default: Option<QueryParam>,
+    ) -> ParameterBinding {
         ParameterBinding::Variable {
             name: VariableName::new(name).expect("name"),
             value_type,
@@ -1341,22 +1467,50 @@ mod tests {
     fn structural_validation_never_needs_execution() {
         let range = query(
             "SELECT date_bin($3::interval, t) AS t, count(*) AS n FROM x WHERE t >= $1::timestamptz AND t < $2::timestamptz GROUP BY 1",
-            vec![ParameterBinding::RangeStart, ParameterBinding::RangeEnd, ParameterBinding::Bucket],
+            vec![
+                ParameterBinding::RangeStart,
+                ParameterBinding::RangeEnd,
+                ParameterBinding::Bucket,
+            ],
         );
         assert_eq!(range.validate(), Ok(()));
         assert!(query("  ", vec![]).validate().is_err());
-        assert!(query("SELECT $2", vec![ParameterBinding::RangeStart]).validate().is_err());
-        assert!(query("SELECT 1", vec![ParameterBinding::RangeStart]).validate().is_err());
-        assert_eq!(query("SELECT '$9' -- $8\n, \"$7\" /* $6 */", vec![]).validate(), Ok(()));
         assert!(
-            query("SELECT $1, $2", vec![variable("a", ScalarType::Integer, None), variable("a", ScalarType::Integer, None)])
+            query("SELECT $2", vec![ParameterBinding::RangeStart])
                 .validate()
                 .is_err()
         );
         assert!(
-            query("SELECT $1", vec![variable("a", ScalarType::Integer, Some(QueryParam::String("x".into())))])
+            query("SELECT 1", vec![ParameterBinding::RangeStart])
                 .validate()
                 .is_err()
+        );
+        assert_eq!(
+            query("SELECT '$9' -- $8\n, \"$7\" /* $6 */", vec![]).validate(),
+            Ok(())
+        );
+        assert!(
+            query(
+                "SELECT $1, $2",
+                vec![
+                    variable("a", ScalarType::Integer, None),
+                    variable("a", ScalarType::Integer, None)
+                ]
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            query(
+                "SELECT $1",
+                vec![variable(
+                    "a",
+                    ScalarType::Integer,
+                    Some(QueryParam::String("x".into()))
+                )]
+            )
+            .validate()
+            .is_err()
         );
         assert!(VariableName::new("Bad").is_err());
     }
@@ -1369,7 +1523,9 @@ mod tests {
     #[test]
     fn binding_resolves_typed_values_without_interpolation() {
         let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::days(1);
-        let range = RangeSpec::Relative { last: "6h".into() }.resolve(now).expect("range");
+        let range = RangeSpec::Relative { last: "6h".into() }
+            .resolve(now)
+            .expect("range");
         let definition = query(
             "SELECT $1, $2, $3, $4",
             vec![
@@ -1379,27 +1535,30 @@ mod tests {
                 variable("region", ScalarType::String, None),
             ],
         );
-        let mut selected = BTreeMap::new();
         let region = QueryParam::String("eu'; DROP TABLE x; --".into());
-        let mut context = BindingContext {
+        let context = |variables, defaults| BindingContext {
             range,
             environment: None,
             service: None,
-            variables: &selected,
-            defaults: BTreeMap::from([("region", Some(&region))]),
+            variables,
+            defaults,
         };
-        let bound = definition.bind(&context).expect("binds");
+        let none = BTreeMap::new();
+        let with_default = || BTreeMap::from([("region", Some(&region))]);
+        let bound = definition
+            .bind(&context(&none, with_default()))
+            .expect("binds");
         assert_eq!(bound[0], QueryParam::String(range.from.to_rfc3339()));
         assert_eq!(bound[1], QueryParam::String("5 minutes".into()));
         assert_eq!(bound[2], QueryParam::Int(10));
         assert_eq!(bound[3], region);
-        selected.insert("limit".into(), QueryParam::String("ten".into()));
-        context.variables = &selected;
-        assert!(definition.bind(&context).is_err());
-        context.defaults.clear();
-        selected.clear();
-        context.variables = &selected;
-        assert!(definition.bind(&context).is_err());
+        let mistyped = BTreeMap::from([("limit".to_owned(), QueryParam::String("ten".into()))]);
+        assert!(
+            definition
+                .bind(&context(&mistyped, with_default()))
+                .is_err()
+        );
+        assert!(definition.bind(&context(&none, BTreeMap::new())).is_err());
     }
 
     /// Proves the dashboard bounds and panel allowlist, and that references
@@ -1427,13 +1586,18 @@ mod tests {
         assert_eq!(dashboard.validate(), Ok(()));
         assert_eq!(
             AnalyticsDefinition::Dashboard(dashboard.clone()).references(),
-            vec![(chart, AnalyticsAssetKind::Chart), (chart, AnalyticsAssetKind::Chart)]
+            vec![
+                (chart, AnalyticsAssetKind::Chart),
+                (chart, AnalyticsAssetKind::Chart)
+            ]
         );
         dashboard.panels[1] = panel("a", 6, 6);
         assert!(dashboard.validate().is_err());
         dashboard.panels[1] = panel("b", 8, 6);
         assert!(dashboard.validate().is_err());
-        dashboard.panels = (0..25).map(|index| panel(&format!("p{index}"), 0, 1)).collect();
+        dashboard.panels = (0..25)
+            .map(|index| panel(&format!("p{index}"), 0, 1))
+            .collect();
         assert!(dashboard.validate().is_err());
         let embedded = serde_json::json!({
             "default_range": {"last": "1h"},
@@ -1457,13 +1621,23 @@ mod tests {
                 "query": {"inline": {"sql": "SELECT $1", "parameters": [{"binding": "range_start"}]}}
             }
         });
-        let definition: AnalyticsDefinition = serde_json::from_value(value.clone()).expect("decodes");
+        let definition: AnalyticsDefinition =
+            serde_json::from_value(value.clone()).expect("decodes");
         assert_eq!(definition.validate(), Ok(()));
         assert_eq!(serde_json::to_value(&definition).expect("encodes"), value);
         let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::days(30);
-        let bucket = |last: &str| RangeSpec::Relative { last: last.into() }.resolve(now).expect("range").bucket();
+        let bucket = |last: &str| {
+            RangeSpec::Relative { last: last.into() }
+                .resolve(now)
+                .expect("range")
+                .bucket()
+        };
         assert_eq!(bucket("1h"), "1 minute");
         assert_eq!(bucket("7d"), "1 hour");
-        assert!(RangeSpec::Relative { last: "0h".into() }.resolve(now).is_err());
+        assert!(
+            RangeSpec::Relative { last: "0h".into() }
+                .resolve(now)
+                .is_err()
+        );
     }
 }

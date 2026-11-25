@@ -1,6 +1,8 @@
 //! Feature-scoped HTTP adapter components.
 
 pub mod admin;
+/// Saved queries, charts and dashboards.
+pub mod analytics;
 pub mod auth;
 pub mod cards;
 pub mod gateway;

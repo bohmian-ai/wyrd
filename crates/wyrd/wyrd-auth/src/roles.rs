@@ -9,10 +9,10 @@ use wyrd_spec::auth::{
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_sql::TenantConn;
+use wyrd_sql::queries::analytics::analytics_asset_exists;
 use wyrd_sql::queries::auth::{
     SubjectColumns, advance_authorization_revision, insert_role_binding, role_by_name,
 };
-use wyrd_sql::queries::analytics::analytics_asset_exists;
 use wyrd_sql::queries::cards::card_scopes;
 use wyrd_sql::queries::github_installations::github_installation;
 

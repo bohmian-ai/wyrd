@@ -200,7 +200,7 @@ pub struct AuthorizedQueryContext {
     /// carries it, so forwarded leaders restrict the same scans. Omitted from
     /// the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    pub population: Option<Box<wyrd_spec::analytics::ResolvedPopulation>>,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -291,8 +291,11 @@ impl AuthorizedQueryContext {
     ///
     /// See [`Self::population`].
     #[must_use]
-    pub fn scoped_to(mut self, population: Option<wyrd_spec::analytics::ResolvedPopulation>) -> Self {
-        self.population = population;
+    pub fn scoped_to(
+        mut self,
+        population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    ) -> Self {
+        self.population = population.map(Box::new);
         self
     }
 }

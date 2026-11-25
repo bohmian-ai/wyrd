@@ -57,8 +57,10 @@ export interface ExecutionData {
   readonly invocations?: Part<CardTypes.InvocationPage>;
   /** Retained outputs, read only when the outputs or a step are selected. */
   readonly publications?: Part<CardTypes.PublicationPage>;
-  /** Completed records, read only when asked for. */
+  /** Completed records, read when asked for or when the report is selected. */
   readonly details?: Part<CardTypes.VerificationDetails>;
+  /** Feedback on the open finding, read only when the selected report holds it. */
+  readonly feedback?: Part<CardTypes.FindingFeedbackPage>;
   /** The selected publication's body or manifest. */
   readonly publication?: Part<CardTypes.Publication>;
   /** The selected file publication's text, when it is one file within the preview bound. */
@@ -184,8 +186,8 @@ async function readPublication(
  * that outcome and no further read. Otherwise the definition is read, the
  * invocation page only when the Verifier has steps, a step is selected or no
  * result is recorded yet, and the selection adds only what it names: the publication page for
- * the outputs or a step, completed details when asked for and the
- * execution has a result, one publication, one source slot's members, the
+ * the outputs or a step, completed details when asked for or the report is selected and the
+ * execution has a result, the open finding's feedback, one publication, one source slot's members, the
  * accepted inputs, one drift requirement's recorded context, or a pull
  * request execution's Repository Card name. The returned
  * input carries the selection actually shown.
@@ -218,7 +220,7 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
           (read): Part<CardTypes.PublicationPage> => (absent(read) ? { state: 'empty', reason: 'This execution ran directly and retains no outputs.' } : part<CardTypes.PublicationPage>(read))
         )
       : undefined,
-    !input.details
+    !input.details && type !== 'report'
       ? undefined
       : !state.result
         ? ({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
@@ -243,13 +245,26 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     // A pull request's status names its provider repository; the Card name its review sets are read by is on the retained input.
     state.pull_request ? one({ op: 'bifrost.query', sql: REPOSITORY, params: [id], max_rows: 1 }).then((read) => (read.ok ? text((read.value as QueryResult).rows[0]?.[0]) : null)) : undefined
   ]);
+  const feedback = type === 'report' && input.finding ? await readFeedback(id, details, input.finding, one) : undefined;
   return {
     input,
     result: {
       state: 'populated',
-      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
+      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(repository && { repository }) }
     }
   };
+}
+
+/**
+ * Feedback on `finding` of the report the server selected in `details`; none
+ * when details are unread or the report does not hold that finding, so an
+ * unknown finding never reads another's feedback.
+ */
+async function readFeedback(id: string, details: Part<CardTypes.VerificationDetails> | undefined, finding: string, one: (request: WireRequest) => Promise<WireResult>): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
+  const review = details?.state === 'populated' ? details.data.review : undefined;
+  if (review?.state !== 'selected' || !review.findings.some((each) => each.id === finding)) return undefined;
+  const { step, item } = review.source;
+  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding }));
 }
 
 /**

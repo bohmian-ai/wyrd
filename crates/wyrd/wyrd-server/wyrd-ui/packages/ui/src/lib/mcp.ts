@@ -17,6 +17,7 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
       return { name: 'github_connection.get', arguments: {} };
     case 'verification.get_execution':
     case 'verification.get_execution_details':
+    case 'verification.get_finding_feedback':
     case 'verification.list_invocations':
     case 'verification.list_publications':
     case 'verification.get_publication':

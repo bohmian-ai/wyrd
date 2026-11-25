@@ -171,6 +171,8 @@ import {
   driftReport,
   executionDetails,
   executionStatus,
+  reviewReport,
+  reviewedDetails,
   EXECUTIONS,
   invocations,
   facet,
@@ -204,6 +206,7 @@ import {
   verifiers
 } from '$lib/ui-fixtures';
 import { reactive } from '$lib/ui-fixtures.svelte';
+import { languageOf, languageOfPath, tokenize } from '../../packages/ui/src/lib/highlight';
 
 /** An executor answering each read with `answer` and recording every request and signal. */
 function recording(answer: (request: WireRequest) => WireResult | Promise<WireResult>) {
@@ -3033,6 +3036,180 @@ test('execution states mark the declared graph with recorded progress', () => {
   expect(fanned['step:classify']).toEqual({ value: 'succeeded', dim: true });
 });
 
+test('a code review report reads as findings with retained excerpts and GitHub placement, its severity apart from the verdict', async () => {
+  // Setup: `exec_reviewed` failed; its `review` step delivered a two-finding report the server selected, one finding placed inline with a suggestion and one refused as out of range.
+  const onaction = vi.fn();
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report' }, { executor: reads.executor })), onaction });
+  // The report opens on demand with completed details; no feedback is read until a finding is open.
+  expect(ops(reads.calls)).toContain('verification.get_execution_details');
+  expect(ops(reads.calls)).not.toContain('verification.get_finding_feedback');
+
+  const report = within(view.container).getByRole('region', { name: 'Code review report' });
+  expect(report).toHaveTextContent(reviewReport.summary);
+  expect([...report.querySelectorAll('[data-count]')].map((each) => [each.getAttribute('data-count'), each.querySelector('b')?.textContent])).toEqual([
+    ['critical', '0'],
+    ['high', '1'],
+    ['medium', '0'],
+    ['low', '1']
+  ]);
+  expect(report.querySelector('[data-coverage]')).toHaveAttribute('data-coverage', 'incomplete');
+  expect(report).toHaveTextContent('tests/ was not read');
+  expect(report).toHaveTextContent('steps.review.output · code_review v1');
+  // Severity is a finding's; the verdict stays the authored requirement's.
+  expect(view.container.querySelector('[data-verdict]')).toHaveAttribute('data-verdict', 'failed');
+
+  // A location excerpt is cut from the retained source the server placed it in: its line, two either side, the anchored line marked.
+  const found = report.querySelector('[data-finding="refund-window"]') as HTMLDetailsElement;
+  const location = found.querySelector('[data-anchor="location:src/refund.py:3"]') as HTMLElement;
+  expect([...location.querySelectorAll('.ln')].map((line) => [line.querySelector('.no')?.textContent, line.getAttribute('data-mark')])).toEqual([
+    ['1', null],
+    ['2', null],
+    ['3', 'hit'],
+    ['4', null],
+    ['5', null]
+  ]);
+  expect(location).toHaveTextContent('window = 31');
+  expect(location).toHaveTextContent('steps.read.output/files/src~1refund.py');
+  expect(location.querySelector('[data-language-label]')).toHaveTextContent('Python');
+  expect(location.querySelector('pre')).toHaveAttribute('data-language', 'python');
+  // The unapplied suggestion shows the current lines beside the replacement, and never claims it was applied.
+  const suggestion = found.querySelector('[data-suggestion]') as HTMLElement;
+  expect(suggestion).toHaveTextContent('Unapplied suggestion replaces src/refund.py:3');
+  expect(within(suggestion).getByLabelText('Current lines')).toHaveTextContent('window = 31');
+  expect(within(suggestion).getByLabelText('Suggested replacement')).toHaveTextContent('window = 30');
+  expect(found.querySelector('[data-on-github]')).toHaveAttribute('data-on-github', 'inline');
+  expect(found.querySelector('[data-on-github]')).toHaveTextContent('with the suggested replacement as a GitHub suggestion');
+
+  // A refused anchor keeps the server's reason and is never moved to another line.
+  const refused = report.querySelector('[data-finding="docstring"]') as HTMLElement;
+  expect(refused.querySelector('[data-no-excerpt]')).toHaveTextContent('anchor_out_of_range');
+  expect(refused.querySelector('.ln')).toBeNull();
+  expect(refused.querySelector('[data-on-github]')).toHaveAttribute('data-on-github', 'refused');
+
+  // Opening a finding puts it in the link; the producer step opens with the finding to return to.
+  found.open = true;
+  await fireEvent(found, new Event('toggle'));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'report', finding: 'refund-window' } });
+  await view.rerender({ ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: fixtureExecutor })), onaction });
+  await fireEvent.click(within(view.container).getByRole('button', { name: 'Producer step · review' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'step:review', finding: 'refund-window' } });
+  await view.rerender({ ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'step:review', finding: 'refund-window' }, { executor: fixtureExecutor })), onaction });
+  await fireEvent.click(within(view.container).getByRole('button', { name: 'Back to finding refund-window' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'execution.select', input: { node: 'report', finding: 'refund-window' } });
+});
+
+test('an unknown finding in the link opens nothing in its place and reads no feedback', async () => {
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'no-such-finding' }, { executor: reads.executor })) });
+  expect(ops(reads.calls)).not.toContain('verification.get_finding_feedback');
+  expect(view.container.querySelector('[data-finding-missing]')).toHaveTextContent('Finding no-such-finding is not in this report. No other finding was opened in its place.');
+  expect([...view.container.querySelectorAll('details[data-finding]')].filter((each) => (each as HTMLDetailsElement).open)).toHaveLength(0);
+});
+
+test('each review inspection state the server returns reads as itself, never as a report', async () => {
+  const states: [CardTypes.ReviewInspection | null, string][] = [
+    [null, 'none'],
+    [{ state: 'no_retained_envelope' }, 'no_retained_envelope'],
+    [{ state: 'invalid', source: { step: 'review', item: null }, reason: 'version_unsupported', message: 'version 2 is not supported.' }, 'invalid'],
+    [{ state: 'ambiguous', candidates: 2, sources: [{ step: 'review', item: 0 }, { step: 'review', item: 1 }] }, 'ambiguous'],
+    [{ state: 'unavailable', reason: 'definition_unavailable' }, 'unavailable'],
+    [{ state: 'selected', source: { step: 'gone', item: null }, findings: [] }, 'uncaptured']
+  ];
+  for (const [review, state] of states) {
+    const executor = fixtureRecording((request) => (request.op === 'verification.get_execution_details' ? { ok: true, value: { ...reviewedDetails, review } } : undefined)).executor;
+    const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report' }, { executor })) });
+    const report = within(view.container).getByRole('region', { name: 'Code review report' });
+    expect(report.querySelector('[data-report-state]')).toHaveAttribute('data-report-state', state);
+    expect(report.querySelector('[data-report-summary]')).toBeNull();
+    expect(view.container.querySelector('[data-verdict]')).toHaveAttribute('data-verdict', 'failed');
+    if (state === 'ambiguous') expect(within(report).getAllByRole('button').map((each) => each.textContent)).toEqual(['steps.review.output[0]', 'steps.review.output[1]']);
+    view.unmount();
+  }
+});
+
+test('finding feedback saves one assessment of the exact finding, refuses a stale or unpermitted save and keeps what was typed', async () => {
+  // Setup: the reader saved `correct` at revision 2 on `refund-window`; another reviewer found it not actionable.
+  const onaction = vi.fn();
+  const sent = () => onaction.mock.lastCall?.[0];
+  const actions = reactive<Record<string, ActionState>>({});
+  const reads = fixtureRecording();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: reads.executor })), onaction, actions });
+  expect(reads.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window' }
+  ]);
+  const feedback = view.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(feedback.querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  expect(feedback).toHaveTextContent('revision 2');
+  expect(feedback.querySelector('[data-feedback-note]')).toHaveTextContent('Policy doc says 30.');
+  expect(feedback.querySelector('[data-feedback-target]')).toHaveTextContent('exec_reviewed · steps.review.output · refund-window');
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('Not actionable');
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('user usr_lead · revision 1');
+
+  // Changing it sends the exact target, the choice, the trimmed note and the revision read.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Change feedback' }));
+  await fireEvent.click(within(feedback).getByRole('radio', { name: 'Incorrect' }));
+  await fireEvent.input(within(feedback).getByRole('textbox', { name: /Note/ }), { target: { value: '  31 is the grace day.  ' } });
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Submit feedback' }));
+  const intent = { name: 'finding.feedback', input: { execution_id: 'exec_reviewed', target: { step: 'review', finding: 'refund-window' }, assessment: 'incorrect', note: '31 is the grace day.', expected_revision: 2 } };
+  expect(sent()).toEqual(intent);
+  expect(validateIntent('VerificationExecution', sent())).toEqual(sent());
+  expect(catalog.components.VerificationExecution.emits.find((action) => action.name === 'finding.feedback')?.completion).toBe('host-action');
+  expect(validateIntent('VerificationExecution', { ...intent, input: { ...intent.input, assessment: 'maybe' } })).toHaveProperty('code');
+  expect(validateIntent('VerificationExecution', { ...intent, input: { ...intent.input, note: 'x'.repeat(2001) } })).toHaveProperty('code');
+
+  // While pending nothing is sent again; a stale refusal keeps the form and the typed note.
+  actions['finding.feedback'] = { state: 'pending' };
+  await tick();
+  expect(within(feedback).getByRole('button', { name: /Submitting feedback/ })).toBeDisabled();
+  const sends = onaction.mock.calls.length;
+  await fireEvent.submit(feedback.querySelector('form') as HTMLFormElement);
+  expect(onaction.mock.calls).toHaveLength(sends);
+  actions['finding.feedback'] = { state: 'error', problem: { code: 'WYRD_VERIFICATION_409_FEEDBACK_CONFLICT', title: 'Your feedback on this finding changed since you read it.' } };
+  await tick();
+  expect(within(feedback).getByRole('textbox', { name: /Note/ })).toHaveValue('  31 is the grace day.  ');
+  expect(within(feedback).getByRole('radio', { name: 'Incorrect' })).toBeChecked();
+  expect(feedback).toHaveTextContent('WYRD_VERIFICATION_409_FEEDBACK_CONFLICT');
+
+  // A save closes the form onto the stored assessment.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Submit feedback' }));
+  expect(sent()).toEqual(intent);
+  actions['finding.feedback'] = { state: 'pending' };
+  await tick();
+  actions['finding.feedback'] = { state: 'success', message: 'Feedback saved (revision 3). It is not sent to GitHub.' };
+  await tick();
+  await tick();
+  expect(feedback.querySelector('form')).toBeNull();
+  expect(feedback).toHaveTextContent('Feedback saved (revision 3)');
+
+  // Denied: the feedback stays readable and no control offers to save.
+  actions['finding.feedback'] = { state: 'denied', problem: denied };
+  await tick();
+  expect(within(feedback).queryByRole('button', { name: 'Change feedback' })).toBeNull();
+  expect(feedback.querySelector('[data-feedback-readonly]')).toHaveTextContent('saving feedback needs executions:write');
+  view.unmount();
+
+  // With no assessment of the reader's, a choice is required before anything is sent.
+  const fresh = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'docstring' }, { executor: fixtureExecutor })), onaction });
+  const form = fresh.container.querySelector('[data-finding="docstring"] [data-feedback-form]') as HTMLFormElement;
+  const before = onaction.mock.calls.length;
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.calls).toHaveLength(before);
+  expect(within(form).getByRole('alert')).toHaveTextContent('Choose an assessment before submitting.');
+  expect(within(form).getByRole('radio', { name: 'Correct' })).toHaveFocus();
+});
+
+test('the shared highlighter keeps source text exactly and falls back to plain lines', () => {
+  const source = 'def f(x):\n    return "a<b>" # c\n';
+  const lines = tokenize(source, 'python');
+  expect(lines.map((line) => line.map((token) => token.text).join('')).join('\n')).toBe(source);
+  expect(lines.flat().some((token) => token.role === 'keyword')).toBe(true);
+  expect(tokenize(source, 'text')).toEqual(source.split('\n').map((text) => [{ text, role: '' }]));
+  const long = 'x'.repeat(65_537);
+  expect(tokenize(long, 'python')).toEqual([[{ text: long, role: '' }]]);
+  expect([languageOfPath('src/refund.py'), languageOfPath('web/app.tsx'), languageOfPath('Makefile'), languageOf('YML'), languageOf('cobol')]).toEqual(['python', 'tsx', 'text', 'yaml', 'text']);
+});
+
 test('execution inspector shows recorded state, judgments and outputs as separate facts', async () => {
   const onaction = vi.fn();
   const load = (input: Parameters<typeof loadExecution>[0], executor: Executor = fixtureExecutor) => loadExecution(input, { executor });
@@ -4047,11 +4224,11 @@ test('a pull request shows its review sets, each member with its own status and 
   expect(rows.map((row) => row.getAttribute('aria-current'))).toEqual([null, null, 'true']);
   expect(page.getByRole('status')).toHaveTextContent('You are viewing earlier review set g1. This link stays on it. Latest set g3');
   // Each member keeps its own status, verdict and failed requirements.
-  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Status', 'Verdict', 'Failed requirements']);
+  expect(page.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['Execution', 'Verifier', 'Status', 'Verdict', 'Failed requirements', 'Review report']);
   const cells = page.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent?.trim()));
   expect(cells).toEqual([
-    ['e1', 'ci-gate@1.0.0', '⊘cancelled', 'none', '—'],
-    ['e2', 'code-review@2.1.0', '■completed', '✕failed', 'approves']
+    ['e1', 'ci-gate@1.0.0', '⊘cancelled', 'none', '—', 'Open review report'],
+    ['e2', 'code-review@2.1.0', '■completed', '✕failed', 'approves', 'Open review report']
   ]);
   expect(view.container).toHaveTextContent('Each Verifier records its own status and verdict. A review set has no combined verdict.');
 
@@ -4059,12 +4236,14 @@ test('a pull request shows its review sets, each member with its own status and 
   await fireEvent.click(page.getByRole('button', { name: 'Latest set g3' }));
   await fireEvent.click(rows[1]);
   await fireEvent.click(page.getByRole('button', { name: 'e2' }));
+  await fireEvent.click(page.getAllByRole('button', { name: 'Open review report' })[1]);
   await fireEvent.click(page.getByRole('button', { name: 'api' }));
   const intents = onaction.mock.calls.map(([intent]) => intent);
   expect(intents).toEqual([
     { name: 'review_set.open', input: {} },
     { name: 'review_set.open', input: { generation: 'g2' } },
     { name: 'record.open', input: { execution_id: 'e2' } },
+    { name: 'report.open', input: { execution_id: 'e2' } },
     { name: 'card.open', input: { card_ref: { kind: 'Repository', name: 'api', version: '1.0.0' } } }
   ]);
   for (const intent of intents) expect(validateIntent('ReviewSets', intent)).toEqual(intent);
@@ -4079,6 +4258,8 @@ test('a pull request shows its review sets, each member with its own status and 
   expect(links.map((link) => link.getAttribute('aria-current'))).toEqual([null, null, 'true']);
   expect(linked.getByRole('link', { name: 'Latest set g3' })).toHaveAttribute('href', '/to/review_set.open?');
   expect(linked.getByRole('link', { name: 'e2' })).toHaveAttribute('href', '/to/record.open?execution_id=e2');
+  // Each settled member opens its review report on its own execution page; the report is not read here.
+  expect(linked.getAllByRole('link', { name: 'Open review report' }).map((link) => link.getAttribute('href'))).toEqual(['/to/report.open?execution_id=e1', '/to/report.open?execution_id=e2']);
   expect(linked.getByRole('link', { name: 'api' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Repository', name: 'api', version: '1.0.0' }))}`);
   // A named Verifier links to its exact definition.
   expect(linked.getByRole('link', { name: 'code-review@2.1.0' })).toHaveAttribute('href', `/to/card.open?card_ref=${encodeURIComponent(JSON.stringify({ kind: 'Verifier', name: 'code-review', version: '2.1.0' }))}`);
@@ -4098,7 +4279,7 @@ test('a review set says when it is the latest pin, incomplete, cut short or not 
   const partial = render(ReviewSets, latest);
   expect(within(partial.container).getByRole('status')).toHaveTextContent('Pinned to g2, the latest set when this link was made. Follow the latest set');
   expect(partial.container).toHaveTextContent('1 of 2 member records are retained. This set is incomplete.');
-  expect([...partial.container.querySelectorAll('tbody tr:last-child td')].map((cell) => cell.textContent?.trim())).toEqual(['e4', '—', 'record not retained', 'none', '—']);
+  expect([...partial.container.querySelectorAll('tbody tr:last-child td')].map((cell) => cell.textContent?.trim())).toEqual(['e4', '—', 'record not retained', 'none', '—', '—']);
 
   // A pinned set that is not retained is reported; the latest is offered, never shown in its place.
   const gone = render(ReviewSets, await loadReviewSets({ ...PULL, generation: 'gone' }, { executor: reviewReads(history, []).executor }));

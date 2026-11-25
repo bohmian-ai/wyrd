@@ -2118,6 +2118,26 @@
           "completion": "host-navigation"
         },
         {
+          "name": "report.open",
+          "description": "Open one settled member execution with its code review report selected; the report is read there, not here.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "execution_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "execution_id"
+            ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
           "name": "card.open",
           "description": "Open this exact Card version.",
           "input": {
@@ -2391,6 +2411,11 @@
           "details": {
             "type": "boolean"
           },
+          "finding": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
           "invocations": {
             "type": "string",
             "minLength": 1,
@@ -2471,6 +2496,11 @@
               },
               "details": {
                 "type": "boolean"
+              },
+              "finding": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
               }
             },
             "additionalProperties": false
@@ -2583,6 +2613,68 @@
               "execution_id",
               "approval_id",
               "decision"
+            ],
+            "additionalProperties": false
+          },
+          "completion": "host-action"
+        },
+        {
+          "name": "finding.feedback",
+          "description": "Save the reader's own assessment of one finding of the selected report through the existing feedback operation; the host reports the saved revision or refusal and reads the feedback again. It never changes the report, verdict or GitHub delivery.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "execution_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "step": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "item": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "finding": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                },
+                "required": [
+                  "step",
+                  "finding"
+                ],
+                "additionalProperties": false
+              },
+              "assessment": {
+                "type": "string",
+                "enum": [
+                  "correct",
+                  "incorrect",
+                  "not_actionable"
+                ]
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "expected_revision": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "execution_id",
+              "target",
+              "assessment"
             ],
             "additionalProperties": false
           },

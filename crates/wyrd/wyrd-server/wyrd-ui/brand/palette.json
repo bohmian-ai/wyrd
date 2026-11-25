@@ -35,12 +35,18 @@
     "--danger":        { "group": "status", "light": "#e2484d", "dark": "#e2484d", "role": "Failure — the same red in both modes; always paired with a glyph or word." },
     "--danger-soft":   { "group": "status", "light": "#fbe9ea", "dark": "#2b1a22", "role": "Failure soft — red wash for a failure context field; ordinary ink on top." },
 
-    "--code-bg":       { "group": "code", "light": "#12141c", "dark": "#12141c", "role": "Code surface — code and terminal blocks: the dark panel field in both modes, lifted above the dark canvas." },
-    "--code-text":     { "group": "code", "light": "#e6e4da", "dark": "#e6e4da", "role": "Code ink — default code text." },
-    "--code-muted":    { "group": "code", "light": "#8f92a5", "dark": "#8f92a5", "role": "Code comment and punctuation ink. The code field is dark in both modes." },
-    "--code-keyword":  { "group": "code", "light": "#7a8cff", "dark": "#7a8cff", "role": "Code keyword and storage ink (declaration syntax)." },
-    "--code-string":   { "group": "code", "light": "#c5f23b", "dark": "#c5f23b", "role": "Code string and literal-value ink (lime, the evidence hue)." },
-    "--code-number":   { "group": "code", "light": "#f0a13c", "dark": "#f0a13c", "role": "Code number, constant, function-name, and control-keyword ink (amber)." },
+    "--code-bg":       { "group": "code", "light": "#ffffff", "dark": "#12141c", "role": "Code surface — code and terminal blocks: the panel surface in light mode, the dark panel field lifted above the dark canvas in dark mode." },
+    "--code-text":     { "group": "code", "light": "#101014", "dark": "#e6e4da", "role": "Code ink — default code text." },
+    "--code-muted":    { "group": "code", "light": "#62626d", "dark": "#8f92a5", "role": "Code comment and punctuation ink." },
+    "--code-keyword":  { "group": "code", "light": "#4452cf", "dark": "#7a8cff", "role": "Code keyword and storage ink (declaration syntax); light mode deepens the declaration hue toward ink." },
+    "--code-string":   { "group": "code", "light": "#5c6f21", "dark": "#c5f23b", "role": "Code string and literal-value ink (lime, the evidence hue); light mode deepens it toward ink." },
+    "--code-number":   { "group": "code", "light": "#845b29", "dark": "#f0a13c", "role": "Code number, constant, function-name, and control-keyword ink (amber); light mode deepens it toward ink." },
+    "--code-hit":      { "group": "code", "light": "#eceefe", "dark": "#21253c", "role": "Anchored code line — the lines a finding names inside an excerpt, with a --declare edge; every code ink stays readable on it." },
+
+    "--sev-critical":  { "group": "severity", "light": "#b91c1c", "dark": "#f87171", "role": "Critical finding — word, glyph and outline of its badge on --surface. Severity describes a finding, never a verdict or status." },
+    "--sev-high":      { "group": "severity", "light": "#c2410c", "dark": "#fb923c", "role": "High finding — word, glyph and outline of its badge on --surface." },
+    "--sev-medium":    { "group": "severity", "light": "#a16207", "dark": "#facc15", "role": "Medium finding — word, glyph and outline of its badge on --surface." },
+    "--sev-low":       { "group": "severity", "light": "#475569", "dark": "#94a3b8", "role": "Low finding — word, glyph and outline of its badge on --surface." },
 
     "--nav-surface":     { "group": "observe-canvas", "light": "#eef0f4", "dark": "#0e1017", "role": "Navigation surface — the primary navigation rail, set apart from the panel surface." },
     "--selected-border": { "group": "observe-canvas", "light": "#4d5ef0", "dark": "#3a4170", "role": "Selected/filter border — the one-pixel border of an applied WHERE, a pressed segment, an open filter control, and a zoom badge." },
@@ -75,7 +81,7 @@
     { "ink": "--evidence-ink", "fill": "--observe", "min": 4.5, "role": "label on an observe fill (lime is a fill, never text on a light field)" },
 
     { "ink": "--evidence-ink", "fill": "--evidence", "min": 4.5, "role": "label and outline on a retained-evidence fill" },
-    { "ink": "--evidence", "fill": "--code-bg", "min": 3.0, "role": "retained-evidence signal on a code/terminal block (non-text)" },
+    { "ink": "--code-string", "fill": "--code-bg", "min": 3.0, "role": "copied/captured signal on a code/terminal block (non-text); lime --evidence is a fill and fails on the light code field" },
 
     { "ink": "--text", "fill": "--danger-soft", "min": 7.0, "role": "text in a failure context field" },
 
@@ -88,6 +94,15 @@
     { "ink": "--code-keyword", "fill": "--code-bg", "min": 4.5, "role": "code keywords" },
     { "ink": "--code-string", "fill": "--code-bg", "min": 4.5, "role": "code strings" },
     { "ink": "--code-number", "fill": "--code-bg", "min": 4.5, "role": "code numbers, constants, and function names" },
+    { "ink": "--code-text", "fill": "--code-hit", "min": 7.0, "role": "code text on an anchored line" },
+    { "ink": "--code-muted", "fill": "--code-hit", "min": 4.5, "role": "code comments and line numbers on an anchored line" },
+    { "ink": "--code-keyword", "fill": "--code-hit", "min": 4.5, "role": "code keywords on an anchored line" },
+    { "ink": "--code-string", "fill": "--code-hit", "min": 4.5, "role": "code strings on an anchored line" },
+    { "ink": "--code-number", "fill": "--code-hit", "min": 4.5, "role": "code numbers on an anchored line" },
+    { "ink": "--sev-critical", "fill": "--surface", "min": 4.5, "role": "critical severity badge label" },
+    { "ink": "--sev-high", "fill": "--surface", "min": 4.5, "role": "high severity badge label" },
+    { "ink": "--sev-medium", "fill": "--surface", "min": 4.5, "role": "medium severity badge label" },
+    { "ink": "--sev-low", "fill": "--surface", "min": 4.5, "role": "low severity badge label" },
 
     { "ink": "--border", "fill": "--surface", "min": 1.2, "role": "structural rule on a panel — separation only; controls are also identified by label, fill, or --declare focus" },
     { "ink": "--border", "fill": "--bg", "min": 1.2, "role": "structural rule on canvas — separation only" }

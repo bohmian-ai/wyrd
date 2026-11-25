@@ -96,6 +96,10 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
       }
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();
+      case 'verification.get_finding_feedback': {
+        const { op: _, execution_id, ...query } = request;
+        return (await execution(execution_id)).findingFeedback(query);
+      }
       case 'verification.list_invocations':
         return (await execution(request.execution_id)).invocations({ cursor: request.cursor, limit: request.limit });
       case 'verification.list_publications':

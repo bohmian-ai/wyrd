@@ -474,7 +474,7 @@ function emptied(value: unknown): unknown {
 }
 
 /** Execution ids the fixtures answer: running, settled, a session judgment, a drift judgment, and one waiting for input and approvals. */
-export const EXECUTIONS = { running: 'exec_running', settled: 'exec_settled', session: 'exec_session', drift: 'exec_drift', approval: 'exec_approval' } as const;
+export const EXECUTIONS = { running: 'exec_running', settled: 'exec_settled', session: 'exec_session', drift: 'exec_drift', approval: 'exec_approval', reviewed: 'exec_reviewed' } as const;
 const produced = (step_id: string, attempt = 1, item_index: number | null = null, iteration_index: number | null = null) => ({ step_id, attempt, item_index, iteration_index });
 const judged = (id: string, outcome: CardTypes.RequirementOutcome, statement: string, extra: object = {}) => ({ id, outcome, statement, reason: outcome === 'passed' ? null : `${id} did not hold`, ...extra });
 /** The drift judgment `exec_drift` recorded: one drifted feature, one stable, one without a score. */
@@ -497,6 +497,7 @@ const settledRequirements = [
 export const executionStatus = {
   exec_running: { execution_id: 'exec_running', status: 'running', dispatches: [] },
   exec_settled: { execution_id: 'exec_settled', status: 'completed', dispatches: [], result: resultOf('exec_settled', VERIFIER, 'failed', settledRequirements) },
+  exec_reviewed: { execution_id: 'exec_reviewed', status: 'completed', dispatches: [], result: resultOf('exec_reviewed', VERIFIER, 'failed', settledRequirements) },
   exec_session: {
     execution_id: 'exec_session',
     status: 'completed',
@@ -563,6 +564,69 @@ export const executionDetails = {
     steps: [{ id: 'score', status: 'succeeded', attempts: 2, duration_ms: 1840 }, { id: 'classify', status: 'succeeded', attempts: 1, duration_ms: 920, provenance: { agent: AGENT } }]
   }
 } as unknown as CardTypes.VerificationDetails;
+const HEAD = '9f2c1ab'.padEnd(40, '0');
+const refundSource = ['def refund(order, days):', '    """Refund an order inside the policy window."""', '    window = 31', '    if days <= window:', '        return order.total', '    return 0', ''].join('\n');
+const at = (start_line: number, end_line = start_line, path = 'src/refund.py') => ({ path, commit: HEAD, start_line, end_line });
+/** The code review report `exec_reviewed` delivered from its `review` step: one finding placed inline with a suggestion, one whose anchor the server refused. */
+export const reviewReport = {
+  format: 'code_review',
+  version: 1,
+  summary: 'The refund window disagrees with the 30-day policy.',
+  coverage: { complete: false, limitations: ['tests/ was not read'] },
+  findings: [
+    {
+      id: 'refund-window',
+      title: 'Refund window is 31 days, policy says 30',
+      severity: 'high',
+      confidence: 'high',
+      explanation: 'The window constant admits refunds one day past the policy.',
+      locations: [at(3)],
+      evidence: [at(4, 5)],
+      remediation: { explanation: 'Use the policy value.', suggested_edit: { location: at(3), replacement: '    window = 30' } }
+    },
+    { id: 'docstring', title: 'Docstring omits the window', severity: 'low', confidence: 'medium', explanation: 'Readers cannot see the window length.', locations: [at(40, 41)], evidence: [], remediation: null }
+  ]
+};
+/** The completed records of `exec_reviewed`, with the review the server selected and placed. */
+export const reviewedDetails = {
+  ...resultOf('exec_reviewed', VERIFIER, 'failed', settledRequirements.map((each) => ({ ...each, check: { kind: 'assert', operator: 'is_non_empty' }, provenance: null, tool_calls: [] }))),
+  outcome: {
+    verdict: 'failed',
+    requirements: settledRequirements.map((each) => ({ ...each, check: { kind: 'assert', operator: 'is_non_empty' } })),
+    steps: [
+      { id: 'read', status: 'succeeded', attempts: 1, duration_ms: 120, output: { files: { 'src/refund.py': refundSource } } },
+      { id: 'review', status: 'succeeded', attempts: 1, duration_ms: 4200, output: reviewReport }
+    ]
+  },
+  review: {
+    state: 'selected',
+    source: { step: 'review', item: null },
+    findings: [
+      {
+        id: 'refund-window',
+        comment: { placement: 'inline', suggestion: true },
+        anchors: [
+          { index: 0, role: 'location', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } },
+          { index: 0, role: 'evidence', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } },
+          { index: 0, role: 'suggested_edit', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } }
+        ]
+      },
+      { id: 'docstring', comment: { placement: 'refused', reason: 'anchor_out_of_range' }, anchors: [{ index: 0, role: 'location', source: { state: 'refused', reason: 'anchor_out_of_range' } }] }
+    ]
+  }
+} as unknown as CardTypes.VerificationDetails;
+const feedbackOf = (assessment: CardTypes.FindingAssessment, principal_id: string, revision: number, note: string | null) => ({
+  assessment,
+  author: { principal_kind: 'user', principal_id },
+  created_at: '2026-10-20T12:01:00Z',
+  updated_at: '2026-10-20T12:05:00Z',
+  note,
+  result_id: 'res_reviewed',
+  revision,
+  target: { step: 'review', item: null, finding: 'refund-window' }
+});
+/** Feedback on `refund-window`: the reader's own, at revision 2, and one other reviewer's. */
+export const findingFeedback = { mine: feedbackOf('correct', 'usr_reader', 2, 'Policy doc says 30.'), others: [feedbackOf('not_actionable', 'usr_lead', 1, null)], next_cursor: null } as unknown as CardTypes.FindingFeedbackPage;
 /** One pull request's retained review sets: the latest after a push, and the earlier one it superseded. */
 export const REVIEW = { repository: 'payments-api', number: 482, latest: '01a1e7a0-5b1c-7d2e-9c41-0f6d2b7a9e11', earlier: '01a1e79f-2a40-7b93-8e15-6c0b1d4f7a22' } as const;
 const reviewSet = (generation: string, at: string, head: string, members: readonly string[], source: object) => [
@@ -717,7 +781,9 @@ export const fixtureExecutor: Executor = {
           case 'verification.list_publications':
             return { ok: true, value: { execution_id: request.execution_id, items: publications[request.execution_id] ?? [], next_cursor: null } };
           case 'verification.get_execution_details':
-            return request.execution_id === 'exec_settled' ? { ok: true, value: executionDetails } : { ok: false, problem: executionMissing };
+            return request.execution_id === 'exec_settled' ? { ok: true, value: executionDetails } : request.execution_id === 'exec_reviewed' ? { ok: true, value: reviewedDetails } : { ok: false, problem: executionMissing };
+          case 'verification.get_finding_feedback':
+            return request.execution_id === 'exec_reviewed' && request.finding === 'refund-window' ? { ok: true, value: findingFeedback } : { ok: true, value: { mine: null, others: [], next_cursor: null } };
           case 'verification.get_publication':
             return bodies[request.name]
               ? { ok: true, value: { ...bodies[request.name], name: request.name, producer: { step_id: request.step_id, attempt: request.attempt, item_index: request.item_index ?? null, iteration_index: request.iteration_index ?? null } } }

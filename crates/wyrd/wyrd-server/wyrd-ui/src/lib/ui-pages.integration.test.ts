@@ -19,7 +19,7 @@ import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, ve
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
+import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 
 vi.setConfig({ testTimeout: 300_000 });
@@ -239,7 +239,9 @@ test('authenticated traces and spans', async ({ ui }) => {
   // The rail links Observe and Verify; Traces is the default signal; the undelivered Ask stays visible and disabled.
   const rail = page.getByRole('navigation', { name: 'Destinations' });
   await rail.getByRole('link', { name: 'Observe' }).click();
-  await page.waitForURL(observe);
+  await page.waitForURL(`${observe}/overview`);
+  await page.getByTestId('observe-tabs').getByRole('link', { name: 'Traces' }).click();
+  await page.waitForURL((url) => url.pathname === new URL(observe).pathname);
   await expect.poll(() => signals.getByRole('link', { name: 'Traces' }).getAttribute('aria-current')).toBe('page');
   expect(await rail.getByRole('link', { name: 'Verify' }).getAttribute('href')).toBe(`/t/${TENANT}/verify`);
   expect(await page.getByRole('button', { name: /Find or ask/ }).isDisabled()).toBe(true);
@@ -734,6 +736,121 @@ const boxes = async (locator: ReturnType<Page['locator']>) =>
 /** One computed style property of every element `locator` matches. */
 const computed = (locator: ReturnType<Page['locator']>, property: string) =>
   locator.evaluateAll((elements, name) => elements.map((element) => getComputedStyle(element).getPropertyValue(name)), property);
+
+test('TASK-002: Observe Overview investigates one population and opens each signal with its context', async ({ server, ui }) => {
+  const tenant = 'ui-overview';
+  server.seedTenant(tenant);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-overview-admin');
+  await seedOverview(server, adminKey);
+  const page = await signIn(ui.browser, ui.base, tenant, adminKey);
+  const base = `/t/${tenant}`;
+  const range = `from=${encodeURIComponent(OVERVIEW_RANGE.from)}&to=${encodeURIComponent(OVERVIEW_RANGE.to)}`;
+  const overview = `${ui.base}${base}/observe/overview?${range}`;
+  const stat = (name: string) => page.getByTestId(`stat-${name}`).locator('.v');
+  const search = () => Object.fromEntries(new URL(page.url()).searchParams);
+
+  // S02a: the rail's Observe opens the Overview; the obsolete GenAI tab is gone.
+  const rail = page.getByRole('navigation', { name: 'Destinations' });
+  expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('href')).toBe(`${base}/observe/overview`);
+  await rail.getByRole('link', { name: 'Observe' }).click();
+  await page.waitForURL(`${ui.base}${base}/observe/overview`);
+  expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('aria-current')).toBe('page');
+  const tabs = page.getByTestId('observe-tabs');
+  expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces']);
+
+  // S01a/S01b: ten observed roots over the seeded range, pooled latency, and the population and sampling named.
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
+  expect(await stat('errors').textContent()).toBe('20%');
+  expect(await page.getByTestId('observe-population').textContent()).toMatch(/root spans.*sampled/s);
+  expect(await page.getByTestId('observe-population').textContent()).toContain('ledger and meter send no traces');
+  expect(await page.locator('tr[data-service="ledger"]').textContent()).toContain('No traces');
+
+  // Environment and Service selections live in the URL; reload and Back keep each step.
+  await page.getByLabel('Environment').selectOption('staging');
+  await page.waitForURL((url) => url.searchParams.get('environment') === 'staging');
+  await expect.poll(() => stat('requests').textContent()).toBe('1');
+  await page.reload();
+  await expect.poll(() => stat('requests').textContent()).toBe('1');
+  expect(await page.getByLabel('Environment').inputValue()).toBe('staging');
+  await page.goBack();
+  await page.waitForURL((url) => !url.searchParams.has('environment'));
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  await page.getByLabel('Service').selectOption('inventory');
+  await page.waitForURL((url) => url.searchParams.get('service') === 'inventory');
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.goBack();
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+
+  // A range preset changes every section's range and keeps the selection.
+  await page.getByLabel('Service').selectOption('checkout');
+  await page.waitForURL((url) => url.searchParams.get('service') === 'checkout');
+  await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7d' }).click();
+  await page.waitForURL((url) => url.searchParams.get('last') === '7d' && !url.searchParams.has('from'));
+  expect(search().service).toBe('checkout');
+  await page.goBack();
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+
+  // Each signal link opens the existing page over the same range, Service and environment.
+  const row = page.locator('tr[data-service="checkout"][data-env="production"]');
+  await row.getByTestId('open-traces').click();
+  await page.waitForURL((url) => url.pathname === `${base}/observe` && url.searchParams.has('where'));
+  expect(search()).toMatchObject({ from: OVERVIEW_RANGE.from, to: OVERVIEW_RANGE.to });
+  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'checkout' }, { column: 'deployment_environment', value: 'production' }]);
+  await expect.poll(() => page.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
+  const signals = page.getByRole('navigation', { name: 'Signal' });
+  expect(await signals.getByText('GenAI').count()).toBe(0);
+  // The signal page's Overview tab returns with the same context.
+  await signals.getByRole('link', { name: 'Overview' }).click();
+  await page.waitForURL((url) => url.pathname === `${base}/observe/overview`);
+  expect(search()).toMatchObject({ from: OVERVIEW_RANGE.from, to: OVERVIEW_RANGE.to, service: 'checkout', environment: 'production' });
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  await page.locator('tr[data-service="ledger"]').getByTestId('open-logs').click();
+  await page.waitForURL((url) => url.searchParams.get('signal') === 'logs');
+  await expect.poll(() => page.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain('ERROR');
+  await page.goBack();
+  await page.locator('tr[data-service="meter"]').getByTestId('open-metrics').click();
+  await page.waitForURL((url) => url.searchParams.get('signal') === 'metrics');
+  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'meter' }, { column: 'deployment_environment', value: 'production' }]);
+  await page.goBack();
+  // A recent failure opens its exact trace; a Service opens its exact Service Card version.
+  await page.getByTestId('failure-trace').first().click();
+  await page.waitForURL((url) => url.searchParams.get('trace') === `${'e'.repeat(30)}09`);
+  await expect.poll(() => page.getByRole('dialog').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
+  await page.goBack();
+  expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=v1.0.0`);
+
+  // S02b: a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
+  const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
+  // Scoped keys live in the fixture tenant, whose own signals sit outside the seeded Overview range.
+  await seedOverview(server, server.apiKey);
+  const reader = await signIn(ui.browser, ui.base, server.tenantSlug, server.scopedApiKey('ui-overview-traces', [tracesOnly]));
+  await reader.goto(`${ui.base}/t/${server.tenantSlug}/observe/overview?${range}`);
+  await expect.poll(() => reader.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
+  expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
+  const coverage = reader.getByTestId('observe-coverage');
+  expect(await coverage.locator('tr[data-signal="logs"]').textContent()).toContain('Not readable');
+  expect(await coverage.locator('tr[data-signal="metrics"]').textContent()).toContain('Not readable');
+  expect(await coverage.locator('tr[data-signal="traces"]').textContent()).toContain('3 of 3');
+  await reader.context().close();
+
+  // S04a: both modes at every agreed width keep the composition inside the viewport.
+  for (const mode of ['light', 'dark'] as const) {
+    await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: ui.base }]);
+    for (const width of [320, 390, 768, 1000, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(overview);
+      await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
+      expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${mode} ${width}`).toBeLessThanOrEqual(width);
+      for (const region of ['Services', 'Signal coverage']) expect(await page.getByRole('region', { name: region }).isVisible()).toBe(true);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.context().close();
+});
 
 test('observe boards match approved canvas', async ({ server, ui }) => {
   // Two recorded services on one gauge, so the Metrics board plots the first two series roles.

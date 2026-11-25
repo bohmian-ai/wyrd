@@ -1231,14 +1231,14 @@ const SERVICE_KEY = 'service_name, service_version, deployment_environment';
 /**
  * The selected roots, each root identity once: an export retried after a
  * lost answer stores its span twice, and a request is one root, not one row.
- * `binds` already holds the range and selection; its root clauses are applied.
+ * `where` already selects the roots of the range and selection.
  */
-function rootsOf(binds: Binds): string {
+function rootsOf(where: string): string {
   const spans = SIGNALS.spans;
   return (
     `SELECT trace_id, span_id, min(${spans.time}) AS ${spans.time}, max(duration_nano) AS duration_nano, ` +
     `max(CASE WHEN status_code = ${STATUS_ERROR} THEN 1 ELSE 0 END) AS failed, min(deployment_environment) AS deployment_environment ` +
-    `FROM ${spans.table} WHERE ${binds.sql} GROUP BY trace_id, span_id`
+    `FROM ${spans.table} WHERE ${where} GROUP BY trace_id, span_id`
   );
 }
 
@@ -1261,7 +1261,7 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
     const binds = Binds.over(spans.time, range);
     const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time})`;
     binds.where(where).roots(spans.table);
-    return { from: `(SELECT ${bin} AS at, ${ENVIRONMENT} AS environment, duration_nano, failed FROM (${rootsOf(binds)}) AS roots) AS scoped`, params: binds.params };
+    return { from: `(SELECT ${bin} AS at, ${ENVIRONMENT} AS environment, duration_nano, failed FROM (${rootsOf(binds.sql)}) AS roots) AS scoped`, params: binds.params };
   };
   const chart = (select: string, group: string) => {
     const { from, params } = bucketed();
@@ -1269,24 +1269,24 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
   };
   const rate = 'CAST(sum(failed) AS DOUBLE) * 100 / count(*) AS error_rate';
   const all = bucketed();
-  const ranged = () => Binds.over(spans.time, range).where(where);
-  const services = ranged();
-  const matching = services.sql;
-  services.roots(spans.table);
-  const failures = ranged().roots(spans.table);
-  const perService = (table: string, time: string, select: string) => {
-    const binds = Binds.over(time, range).where(where);
+  const failures = Binds.over(spans.time, range).where(where).roots(spans.table);
+  // Every signal row is keyed by Service and environment, the selection's own columns, so one read per table
+  // serves both the selection's figures and the choices: the selection becomes a predicate on the key, not a WHERE.
+  const keyed = (time: string) => {
+    const binds = Binds.over(time, range);
+    const window = binds.clauses[0];
+    const from = binds.clauses.length;
+    binds.where(where);
+    const chosen = binds.clauses.splice(from).join(' AND ') || 'TRUE';
+    return { binds, window, chosen };
+  };
+  const services = keyed(spans.time);
+  const perService = (table: string, time: string, select: (chosen: string) => string) => {
+    const { binds, chosen } = keyed(time);
     return {
       sql:
-        `SELECT grouping(service_name) AS whole, ${SERVICE_KEY}, ${select}, max(${time}) AS latest FROM ${table} WHERE ${binds.sql} ` +
+        `SELECT grouping(service_name) AS whole, ${SERVICE_KEY}, ${select(chosen)}, max(${time}) FILTER (WHERE ${chosen}) AS latest FROM ${table} WHERE ${binds.sql} ` +
         `GROUP BY GROUPING SETS ((${SERVICE_KEY}), ()) ORDER BY whole DESC, ${SERVICE_KEY} LIMIT ${OVERVIEW_SERVICES + 2}`,
-      params: binds.params
-    };
-  };
-  const choices = (table: string, time: string) => {
-    const binds = Binds.over(time, range);
-    return {
-      sql: `SELECT service_name, deployment_environment FROM ${table} WHERE ${binds.sql} GROUP BY service_name, deployment_environment ORDER BY service_name, deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
       params: binds.params
     };
   };
@@ -1304,26 +1304,23 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
     },
     services: {
       sql:
-        `SELECT p.service_name, p.service_version, p.deployment_environment, count(r.span_id) AS requests, sum(r.failed) AS errors, ` +
+        `SELECT max(p.selected) AS selected, p.service_name, p.service_version, p.deployment_environment, count(r.span_id) AS requests, sum(r.failed) AS errors, ` +
         `approx_percentile_cont(r.duration_nano, 0.95) / 1e6 AS p95_ms, max(p.latest) AS latest ` +
-        `FROM (SELECT trace_id, ${SERVICE_KEY}, max(${spans.time}) AS latest FROM ${spans.table} WHERE ${matching} GROUP BY trace_id, ${SERVICE_KEY}) AS p ` +
-        `LEFT JOIN (${rootsOf(services)}) AS r ON r.trace_id = p.trace_id ` +
-        `GROUP BY p.service_name, p.service_version, p.deployment_environment ORDER BY errors DESC NULLS LAST, p.service_name, p.service_version, p.deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
-      params: services.params
+        `FROM (SELECT trace_id, ${SERVICE_KEY}, CASE WHEN ${services.chosen} THEN 1 ELSE 0 END AS selected, max(${spans.time}) AS latest ` +
+        `FROM ${spans.table} WHERE ${services.binds.sql} GROUP BY trace_id, ${SERVICE_KEY}) AS p ` +
+        `LEFT JOIN (${rootsOf(`${services.window} AND ${ROOT}`)}) AS r ON r.trace_id = p.trace_id ` +
+        `GROUP BY p.service_name, p.service_version, p.deployment_environment ` +
+        `ORDER BY selected DESC, errors DESC NULLS LAST, p.service_name, p.service_version, p.deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
+      params: services.binds.params
     },
-    logs: perService(SIGNALS.logs.table, SIGNALS.logs.time, 'count(*) FILTER (WHERE severity_number >= 17) AS error_logs, count(*) AS records'),
-    metrics: perService(SIGNALS.metrics.table, SIGNALS.metrics.time, 'count(*) AS points'),
+    logs: perService(SIGNALS.logs.table, SIGNALS.logs.time, (chosen) => `count(*) FILTER (WHERE ${chosen} AND severity_number >= 17) AS error_logs, count(*) FILTER (WHERE ${chosen}) AS records`),
+    metrics: perService(SIGNALS.metrics.table, SIGNALS.metrics.time, (chosen) => `count(*) FILTER (WHERE ${chosen}) AS points`),
     failures: {
       sql:
         `SELECT DISTINCT encode(trace_id, 'hex') AS trace_id, encode(span_id, 'hex') AS span_id, name, service_name, deployment_environment, ` +
         `${spans.time}, duration_nano / 1e6 AS duration_ms, status_message FROM ${spans.table} WHERE ${failures.sql} AND status_code = ${STATUS_ERROR} ` +
         `ORDER BY ${spans.time} DESC LIMIT ${OVERVIEW_FAILURES}`,
       params: failures.params
-    },
-    choices: {
-      traces: choices(spans.table, spans.time),
-      logs: choices(SIGNALS.logs.table, SIGNALS.logs.time),
-      metrics: choices(SIGNALS.metrics.table, SIGNALS.metrics.time)
     }
   };
 }
@@ -1341,15 +1338,18 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
 }
 
 /**
- * Load the Observe Overview in one batch of independent reads, as the
- * context's principal: a refused or failed read stops only its own section.
+ * Load the Observe Overview in one batch of five independent reads, as the
+ * context's principal: the roots (every chart and the totals), the Services,
+ * the logs, the metrics and the failures. Each signal's choices come from its
+ * own per-Service read, never a read of their own. A refused or failed read
+ * stops only its own sections.
  */
 export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
-  const reads = [plans.roots, plans.services, plans.logs, plans.metrics, plans.failures, plans.choices.traces, plans.choices.logs, plans.choices.metrics];
-  const [roots, services, logs, metrics, failures, ...choices] = await context.executor.run(
+  const reads = [plans.roots, plans.services, plans.logs, plans.metrics, plans.failures];
+  const [roots, services, logs, metrics, failures] = await context.executor.run(
     reads.map((each) => query(each.sql, each.params)),
     context.signal
   );
@@ -1371,11 +1371,23 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
         const data = { ...whole, columns: whole.columns.map((column) => ({ ...column, name: { p50: 'p50_ms', p95: 'p95_ms' }[column.name] ?? column.name })) };
         return Number(data.rows[0]?.[0] ?? 0) ? { state: 'populated', data } : { state: 'empty', data, reason: none };
       })();
-  const grouped = (read: typeof logs, names: readonly string[], reason: string): [Loaded<QueryResult>, Loaded<QueryResult>] =>
-    read.ok ? [section(flagged(read.value, [0], [...SERVICE_KEY.split(', '), ...names, 'latest']), reason), section(flagged(read.value, [1], names), reason)] : [failed(read.problem), failed(read.problem)];
-  const [logRows, logTotals] = grouped(logs, ['error_logs', 'records'], 'No log record was observed for this selection in the range.');
-  const [metricRows] = grouped(metrics, ['points'], 'No metric point was observed for this selection in the range.');
+  const key = SERVICE_KEY.split(', ');
+  // A per-Service read's key rows are the choices; those the selection counts are its rows.
+  const grouped = (read: typeof logs, count: string, names: readonly string[], reason: string, everything: string) => {
+    if (!read.ok) return { rows: failed(read.problem), totals: failed(read.problem), choices: failed(read.problem) };
+    const keys = flagged(read.value, [0], [...key, ...names, 'latest']);
+    const counted = keys.columns.findIndex((column) => column.name === count);
+    const rows = keys.rows.filter((row) => Number(row[counted]) > 0);
+    return {
+      rows: section({ ...keys, rows, terminal: { ...keys.terminal, row_count: rows.length } }, reason),
+      totals: section(flagged(read.value, [1], names), reason),
+      choices: section(flagged(read.value, [0], ['service_name', 'deployment_environment']), everything)
+    };
+  };
+  const logRead = grouped(logs, 'records', ['error_logs', 'records'], 'No log record was observed for this selection in the range.', 'No log record in this range.');
+  const metricRead = grouped(metrics, 'points', ['points'], 'No metric point was observed for this selection in the range.', 'No metric point in this range.');
   const loaded = (read: typeof roots, reason: string) => (read.ok ? section(read.value, reason) : failed(read.problem));
+  const logTotals = logRead.totals;
   return {
     input,
     range,
@@ -1384,15 +1396,15 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
     errorRate: chart('errorRate', [0, 1], ['at', 'error_rate']),
     latency: chart('latency', [0, 1], ['at', 'p50', 'p95']),
     totals,
-    services: loaded(services, 'No span was observed for this selection in the range.'),
-    logs: logRows,
+    services: services.ok ? section(flagged(services.value, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.') : failed(services.problem),
+    logs: logRead.rows,
     logTotals: logTotals.state === 'populated' && !Number(logTotals.data.rows[0][1]) ? { state: 'empty', data: logTotals.data, reason: 'No log record was observed.' } : logTotals,
-    metrics: metricRows,
+    metrics: metricRead.rows,
     failures: loaded(failures, 'No failed root span in this range.'),
     choices: {
-      traces: loaded(choices[0], 'No span in this range.'),
-      logs: loaded(choices[1], 'No log record in this range.'),
-      metrics: loaded(choices[2], 'No metric point in this range.')
+      traces: services.ok ? section(flagged(services.value, [], ['service_name', 'deployment_environment']), 'No span in this range.') : failed(services.problem),
+      logs: logRead.choices,
+      metrics: metricRead.choices
     }
   };
 }

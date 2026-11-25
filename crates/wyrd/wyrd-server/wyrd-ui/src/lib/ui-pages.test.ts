@@ -1661,6 +1661,13 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
+  // One load is five reads in one batch: roots, Services, logs, metrics and failures; the choices ride on the per-Service reads.
+  const batches: WireRequest[][] = [];
+  const counted = overviewExecutor();
+  (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page.unmount();
+  expect(batches.map((batch) => batch.length)).toEqual([5]);
+  // Every read carries the resolved range, so Bifrost prunes to its partitions.
+  expect(batches[0].every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params.includes(RANGE.from))).toBe(true);
   // Logs refused and metrics failing leave every trace section working, each with its own state.
   const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
   const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;

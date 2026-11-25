@@ -720,11 +720,13 @@ test('TASK-002: Overview counts each observed root once and pools its latency', 
   expect(cells(staging.totals, 'requests', 'errors', 'p50_ms')).toEqual([[1, 1, 1000]]);
   expect(cells(staging.services, 'service_name', 'deployment_environment')).toEqual([['checkout', 'staging']]);
   expect(staging.logs.state).toBe('empty');
-  expect(cells(staging.choices.traces, 'service_name', 'deployment_environment')).toEqual([
+  expect(cells(staging.choices.traces, 'service_name', 'deployment_environment').sort()).toEqual([
     ['checkout', 'production'],
     ['checkout', 'staging'],
     ['inventory', 'production']
   ]);
+  expect(cells(staging.choices.logs, 'service_name')).toEqual([['ledger']]);
+  expect(cells(staging.choices.metrics, 'service_name')).toEqual([['meter']]);
   // A Service that only appears inside traces selects the roots of those traces.
   const inventory = await loadObserveOverview({ service: 'inventory' }, context);
   expect(cells(inventory.totals, 'requests', 'errors', 'p50_ms')).toEqual([[9, 1, 100]]);

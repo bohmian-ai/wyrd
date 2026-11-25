@@ -764,7 +764,7 @@ export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: 
         empty ? [[1, 1, null, null, 0, null, null, null, null]] : [[0, 0, at, 'production', 9, 1, 11.1, 100, 110], [0, 1, at, null, 9, 1, 11.1, 100, 110], [1, 1, null, null, 9, 1, 11.1, 100, 110]]
       );
     if (sql.includes('LEFT JOIN'))
-      return result([...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [['checkout', 'v1.0.0', 'production', 9, 1, 110, at], ['inventory', 'v3.2.0', 'production', 9, 1, 110, at]]);
+      return result([n('selected'), ...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [[1, 'checkout', 'v1.0.0', 'production', 9, 1, 110, at], [1, 'inventory', 'v3.2.0', 'production', 9, 1, 110, at]]);
     if (sql.includes('status_message'))
       return result(
         [col('trace_id'), col('span_id'), col('name'), col('service_name'), col('deployment_environment'), col('start_time_unix_nano', NS), f('duration_ms'), col('status_message')],
@@ -775,8 +775,7 @@ export function overviewExecutor(refuse: Partial<Record<OverviewSignal, { code: 
       return logs
         ? result([n('whole'), ...key, n('error_logs'), n('records'), col('latest', NS)], empty ? [[1, null, null, null, 0, 0, null]] : [[1, null, null, null, 1, 2, at], [0, 'ledger', 'v0.4.0', 'production', 1, 2, at]])
         : result([n('whole'), ...key, n('points'), col('latest', NS)], empty ? [[1, null, null, null, 0, null]] : [[1, null, null, null, 1, at], [0, 'meter', 'v2.0.0', 'production', 1, at]]);
-    const choices: Record<OverviewSignal, unknown[][]> = { traces: [['checkout', 'production'], ['inventory', 'production']], logs: [['ledger', 'production']], metrics: [['meter', 'production']] };
-    return result([col('service_name'), col('deployment_environment')], empty ? [] : choices[logs ? 'logs' : sql.includes('bifrost.metrics') ? 'metrics' : 'traces']);
+    throw new Error(`overviewExecutor has no answer for ${sql}`);
   };
   const signalOf = (sql: string): OverviewSignal => (sql.includes('bifrost.logs.records') ? 'logs' : sql.includes('bifrost.metrics') ? 'metrics' : 'traces');
   return {

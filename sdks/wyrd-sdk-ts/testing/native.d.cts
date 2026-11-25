@@ -200,6 +200,16 @@ export declare class NativeWyrdTestServer {
    */
   staleConsoleProof(): void
   /**
+   * Withdraw platform resource `resource` (for example
+   * `platform_telemetry`) from every platform administrator's grant, so a
+   * live console session is refused that capability on its next read.
+   *
+   * # Errors
+   *
+   * Returns a napi error when the harness is closed or the update fails.
+   */
+  withdrawPlatformPermission(resource: string): void
+  /**
    * The loopback GitHub App this server is configured against.
    *
    * # Errors

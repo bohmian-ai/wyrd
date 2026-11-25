@@ -3156,6 +3156,32 @@ impl WyrdTestServer {
         .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
     }
 
+    /// Remove platform resource `resource` from every platform principal's
+    /// grant, as if an administrator had withdrawn it.
+    ///
+    /// Test-support for journeys that must show a signed-in platform
+    /// administrator refused one platform capability: every administrator
+    /// is registered with the whole platform grant and no route narrows it.
+    /// The next authorization of a live session sees the narrower grant.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the update fails.
+    pub async fn withdraw_platform_permission(
+        &self,
+        resource: &str,
+    ) -> Result<(), WyrdTestServerError> {
+        sqlx::query(
+            "UPDATE platform.principal_grants SET permissions = \
+             (SELECT COALESCE(jsonb_agg(grant_), '[]'::jsonb) \
+              FROM jsonb_array_elements(permissions) grant_ WHERE grant_->>'resource' <> $1)",
+        )
+        .bind(resource)
+        .execute(self.operator_pool().pool())
+        .await
+        .map(drop)
+        .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
+    }
+
     /// Mint the session a registered administrator gets after federated login.
     ///
     /// Stands in for the provider round trip, not for anything the server

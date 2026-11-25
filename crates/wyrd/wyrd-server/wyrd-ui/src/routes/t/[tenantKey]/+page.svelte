@@ -53,6 +53,9 @@
     title: `${verdicts.passed} passed · ${verdicts.failed} failed · ${verdicts.inconclusive} inconclusive of ${verdicts.results} results`
   });
 
+  /** A per-minute rate with one decimal, or two significant digits when below one so a trickle never reads 0.0. */
+  const perMinute = (rate: number) => (rate >= 1 ? rate.toFixed(1) : rate.toPrecision(2));
+
   /** The Observe summary as spans per minute, error rate and p95, from the whole-range totals. */
   const observed = $derived.by(() => {
     if (home?.observe.state !== 'populated' && home?.observe.state !== 'empty') return undefined;
@@ -61,7 +64,7 @@
     const tallest = Math.max(1, ...buckets.map((bucket) => bucket.spans));
     return {
       vitals: [
-        { value: spans ? (spans / minutes).toFixed(1) : '—', sub: 'spans / min' },
+        { value: spans ? perMinute(spans / minutes) : '—', sub: 'spans / min' },
         { value: spans ? percent(errors, spans) : '—', sub: 'error rate', tone: errors ? ('danger' as const) : undefined },
         { value: p95 === null ? '—' : fmtDuration(Math.round(p95 / 1e6)), sub: 'p95' }
       ],
@@ -77,10 +80,9 @@
   <div class="greeting">
     <h1>{`${greeting}, ${data.session.subject.name}`}</h1>
     <p>
-      {data.tenant.key}{#if services}
-        · {services.families} {services.families === 1 ? 'Service' : 'Services'}{/if}{#if failing}
-        · <span class="danger">{failing} need attention</span>{/if}{#if home}
-        · last checked {fmtAgo(parseInstant(home.checked))}{/if}
+      {data.tenant.key}{#if services}{` · ${services.families} ${services.families === 1 ? 'Service' : 'Services'}`}{/if}{#if failing}{' · '}<span class="danger"
+          >{failing} need attention</span
+        >{/if}{#if home}{` · last checked ${fmtAgo(parseInstant(home.checked))}`}{/if}
     </p>
   </div>
   <a class="app-control primary" href="{base}/repositories">+ New Change Request</a>

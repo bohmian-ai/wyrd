@@ -36,7 +36,7 @@ export interface ActionItem extends Attention {
 export const load: PageServerLoad = async ({ locals, request }) => {
   const session = locals.browserSession;
   if (!session) return { home: undefined };
-  const context = { executor: nodeExecutor(session.client()), signal: request.signal };
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   const now = Date.now();
   const window = resolveRange({ last: HOME_WINDOW }, now);
   const observeWindow = resolveRange({ last: OBSERVE_WINDOW }, now);

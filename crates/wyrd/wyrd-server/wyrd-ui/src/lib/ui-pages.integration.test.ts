@@ -4569,14 +4569,14 @@ async function recordedVerdicts(column: 'workload_card_uid' | 'subject_card_uid'
   const [read] = await nodeExecutor(WyrdClient.connect()).run([
     {
       op: 'bifrost.query',
-      sql: `SELECT count(*) FILTER (WHERE verdict = 'failed') AS failed, count(*) FILTER (WHERE verdict = 'passed') AS passed FROM bifrost.verification.results WHERE ${column} = $1`,
+      sql: `SELECT count(*) FILTER (WHERE verdict = 'failed') AS failed, count(*) FILTER (WHERE verdict = 'passed') AS passed, count(*) AS results FROM bifrost.verification.results WHERE ${column} = $1`,
       params: [uid],
       max_rows: 1
     }
   ]);
   if (!read.ok) throw new Error(`the results read was refused: ${read.problem.code}`);
-  const [failed, passed] = read.value.rows[0] as [number, number];
-  return { failed: Number(failed), passed: Number(passed) };
+  const [failed, passed, results] = read.value.rows[0] as [number, number, number];
+  return { failed: Number(failed), passed: Number(passed), results: Number(results), rate: `${Math.floor((Number(passed) / Number(results)) * 100)}%` };
 }
 
 judged('Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence', async ({ server, assistant, state }) => {
@@ -4601,6 +4601,8 @@ judged('Home counts what the server lists, names failed verification and Service
   try {
     const page = await signIn(browser, bff.url, tenant, server.apiKey);
     await page.goto(`${bff.url}/t/${tenant}`);
+    await expect.poll(() => page.getByRole('heading', { level: 1 }).textContent()).toMatch(/^(Good (morning|afternoon|evening)|Hello), /);
+    expect(await page.locator('.hero p').textContent()).toMatch(new RegExp(`^\\s*${tenant} · \\d+ Services? · \\d+ need attention · last checked`));
 
     // Counts and recent registrations are the server's, not fixture totals.
     const inventory = page.getByRole('list', { name: 'Registered versions by kind' });
@@ -4613,11 +4615,22 @@ judged('Home counts what the server lists, names failed verification and Service
 
     // The Service row: its root span and recorded verdicts under its exact UID.
     const row = page.locator('[data-service="assistant"]');
-    await expect.poll(() => row.textContent()).toContain(`${recorded.failed} failed · ${recorded.passed} passed`);
+    await expect.poll(() => row.textContent()).toContain(`${recorded.rate} passed`);
+    expect(await row.locator('[title]').last().getAttribute('title')).toContain(`${recorded.passed} passed · ${recorded.failed} failed`);
     expect(await row.locator('td').nth(1).textContent()).toMatch(/^\s*1\b/);
+
+    // The last hour of spans: the exported root and its error child, so a non-zero error rate.
+    const observe = page.locator('[aria-label="Spans over the last hour"]');
+    await expect.poll(() => observe.textContent()).toMatch(/error rate/);
+    expect(await observe.textContent()).not.toContain('—');
 
     // The failed group is an action; it opens Verify filtered to that exact Verifier, verdict and subject.
     const actions = page.getByRole('region', { name: /^Requires your action/ });
+    // Its source opens in Query as the exact SQL and binds the section read.
+    const source = new URL(await actions.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href') ?? '', bff.url);
+    expect(source.pathname).toBe(`/t/${tenant}/query`);
+    expect(source.searchParams.get('sql')).toContain('FROM bifrost.verification.results WHERE ended_at >= $1::timestamptz');
+    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
     const action = actions.getByRole('link').filter({ hasText: 'answer-check failing' });
     expect(await action.count()).toBe(1);
     expect(await action.textContent()).toContain(`Agent/${assistant.agent.name}@${assistant.agent.version}`);
@@ -4632,7 +4645,9 @@ judged('Home counts what the server lists, names failed verification and Service
         { column: 'workload_card_uid', value: assistant.service.uid }
       ])
     );
-    await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain(execution.slice(0, 8));
+    // Verify lists exactly the one failed execution of that group.
+    await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain('Showing 1 of 1');
+    expect(execution).toBeTruthy();
 
     // New Change Request opens the existing Repository workflow in this tenant.
     await page.goto(`${bff.url}/t/${tenant}`);

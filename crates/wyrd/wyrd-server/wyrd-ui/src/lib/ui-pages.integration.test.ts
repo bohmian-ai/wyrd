@@ -4654,6 +4654,24 @@ judged('Home counts what the server lists, names failed verification and Service
     await page.getByRole('link', { name: '+ New Change Request' }).click();
     await page.waitForURL(`${bff.url}/t/${tenant}/repositories`);
     await expect.poll(() => page.locator('main').textContent()).toContain('Repositories');
+
+    // S04a: a reader of Cards only keeps the inventory and the results it may read; span reads are refused in place, never zero.
+    const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_home_cards_only', ['cards:read']));
+    await reader.goto(`${bff.url}/t/${tenant}`);
+    await expect.poll(() => reader.getByRole('list', { name: 'Registered versions by kind' }).getByRole('listitem').count()).toBe(byKind.size);
+    const observed = (await reader.getByRole('region', { name: /^Observe/ }).innerText()).replace(/\s+/g, ' ');
+    expect(observed).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
+    expect(observed).not.toMatch(/SPANS\/MIN|ERROR RATE/);
+    expect(await reader.getByRole('region', { name: /^Requires your action/ }).getByRole('link').filter({ hasText: 'answer-check failing' }).count()).toBe(1);
+    await reader.close();
+
+    // S04b: on a phone the action list comes before every other section.
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.goto(`${bff.url}/t/${tenant}`);
+    const top = async (name: RegExp) => (await page.getByRole('region', { name }).boundingBox())?.y ?? Number.NaN;
+    const first = await top(/^Requires your action/);
+    for (const name of [/^Services$/, /^Observe/, /^Cards/, /^Recently registered$/]) expect(first).toBeLessThan(await top(name));
+    await checkLayout(page, `${bff.url}/t/${tenant}`, 'home');
   } finally {
     await browser.close();
     bff.stop();

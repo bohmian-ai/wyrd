@@ -764,6 +764,35 @@ tenant, different-operator or break-glass proof cannot authorize the mutation.
 CLI/API credentials remain their separate authorization channel; the global key
 is never sent to Node or a browser. No platform refresh-token flow is added.
 
+### Platform telemetry
+
+Platform administrators read fleet metrics and the server's own sampled
+diagnostics under `platform_telemetry:read`, part of the built-in platform
+administrator set. It is a platform-plane permission: it grants no tenant
+read, Observe, Query or archival access, and no tenant token, tenant session or
+tenant grant reaches its routes. Each of the four routes (`GET
+/platform/telemetry/status`, `POST /platform/telemetry/metrics/query`, `POST
+/platform/telemetry/traces/search`, `GET /platform/telemetry/traces/{trace_id}`)
+authenticates a platform session, rechecks the live principal and grant, and
+stages its allow or deny decision before any backend call, so a withdrawn grant
+is refused even when the metric answer is cached.
+
+No request names an owner, table, SQL or PromQL. Metric panels are fixed
+server-owned queries against the deployment-configured Prometheus-compatible
+backend; its URL and bearer token are operator configuration that never reaches
+a response or a browser, and only closed dimensions (`replica`, `role` and each
+panel's declared labels) leave the adapter. Trace reads are fixed queries over
+the system owner's `bifrost.traces.spans` under a SYSTEM read authority whose
+only grant is that table, revalidated row by row through the closed diagnostic
+policy in `wyrd-spec`. Self-collected diagnostics are a closed projection built
+from registered static operations and trusted numeric and categorical fields;
+they never copy tenant identifiers, payloads, names, paths, SQL, exceptions,
+headers, baggage, trace state or credentials. Peer-submitted diagnostic frames
+are revalidated against the same policy before Scribe admits them under the
+system owner. Diagnostic reads and writes run inside trusted diagnostic work and
+are never themselves projected; no request header can select that exclusion.
+Platform trace policy is deployment configuration, never tenant-writable.
+
 ### Delegation and federation
 
 - Cross-service delegation uses RFC 8693 token exchange: the actor presents

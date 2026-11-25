@@ -1,0 +1,618 @@
+//! Saved analytics through the authenticated HTTP surface.
+//!
+//! Drives `/v1/analytics/*` against the in-process server and the
+//! repository-managed Postgres: queries, charts and dashboards saved as
+//! immutable pinned revisions, optimistic concurrency, explicit sharing that
+//! never publishes a private dependency, archive and maintainer recovery, and
+//! execution as the viewer with per-panel outcomes.
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
+
+/// Send one request as `jwt`, with `body` as JSON when given, and split the
+/// answer into status and JSON body.
+///
+/// # Panics
+/// Panics when the request cannot be built, the route fails to respond, or
+/// the body is not JSON.
+async fn send(
+    server: &WyrdTestServer,
+    jwt: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("request responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("response body reads");
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("response body is JSON"),
+    )
+}
+
+/// Bootstrap a user holding `roles` and return its id and access token.
+///
+/// # Panics
+/// Panics when bootstrapping fails or returns a machine principal.
+async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) -> (Uuid, String) {
+    match server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("user bootstraps")
+    {
+        Bootstrap::User { id, jwt } => (id.as_uuid(), jwt),
+        Bootstrap::Machine { .. } => panic!("user bootstrap returned a machine principal"),
+    }
+}
+
+/// One aggregate read of the traces table returning columns `t` and `n`.
+const SPANS: &str = "SELECT count(*) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.traces.spans";
+
+/// Start the server with its traces table provisioned.
+///
+/// # Panics
+/// Panics when the server or table cannot be provisioned.
+async fn start() -> WyrdTestServer {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    server
+}
+
+/// A query definition binding one integer variable `$1`.
+fn query(sql: &str) -> Value {
+    json!({
+        "kind": "query",
+        "spec": {
+            "sql": sql,
+            "parameters": [{"binding": "variable", "name": "n", "value_type": "integer", "default": 7}]
+        }
+    })
+}
+
+/// A timeseries chart over `query` drawing column `y`.
+fn chart(query: Value, y: &str) -> Value {
+    json!({
+        "kind": "chart",
+        "spec": {"visualization": {"type": "timeseries", "x": "t", "y": [y]}, "unit": "requests", "query": query}
+    })
+}
+
+/// A dashboard placing each saved chart revision as one panel.
+fn dashboard(charts: &[(&str, u64)]) -> Value {
+    let panels: Vec<Value> = charts
+        .iter()
+        .enumerate()
+        .map(|(index, (id, revision))| {
+            json!({
+                "id": format!("p{index}"),
+                "layout": {"x": 0, "y": index * 4, "w": 6, "h": 4},
+                "chart": {"saved": {"id": id, "revision": revision}}
+            })
+        })
+        .collect();
+    json!({"kind": "dashboard", "spec": {"default_range": {"last": "6h"}, "panels": panels}})
+}
+
+/// Create one asset as `jwt` and return the response.
+///
+/// # Panics
+/// Panics when the route cannot be reached.
+async fn create(
+    server: &WyrdTestServer,
+    jwt: &str,
+    title: &str,
+    definition: Value,
+) -> (StatusCode, Value) {
+    send(
+        server,
+        jwt,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({"title": title, "definition": definition})),
+    )
+    .await
+}
+
+/// Create one asset that must be accepted and return its id.
+///
+/// # Panics
+/// Panics when the server refuses it.
+async fn created(server: &WyrdTestServer, jwt: &str, title: &str, definition: Value) -> String {
+    let (status, body) = create(server, jwt, title, definition).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["summary"]["id"].as_str().expect("id").to_owned()
+}
+
+/// A saved query, a chart pinning its exact revision, and a dashboard
+/// pinning that chart persist as immutable revisions, reopen through another
+/// replica, and keep their pins when the query moves on. Two editors saving
+/// from one base produce one new revision and one conflict naming the current
+/// revision. Structural validation refuses a mismatched placeholder without
+/// running anything.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn saved_assets_persist_as_pinned_immutable_revisions() {
+    let server = start().await;
+    let (_, alice) = user(&server, "an-alice", &["editor"]).await;
+
+    let (status, invalid) = create(&server, &alice, "broken", query("SELECT $2 AS n")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
+    assert_eq!(invalid["details"]["field"], "parameters");
+
+    let q = created(&server, &alice, "requests", query(SPANS)).await;
+    let c = created(
+        &server,
+        &alice,
+        "requests chart",
+        chart(json!({"saved": {"id": q, "revision": 1}}), "n"),
+    )
+    .await;
+    let d = created(&server, &alice, "overview", dashboard(&[(&c, 1), (&c, 1)])).await;
+
+    let update = |base: u64| json!({"base_revision": base, "title": "requests v2", "definition": query(&format!("{SPANS} + 1"))});
+    let (status, saved) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{q}"),
+        Some(update(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 2);
+    let (status, stale) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{q}"),
+        Some(update(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["code"], "WYRD_ANALYTICS_409_REVISION_CONFLICT");
+    assert_eq!(stale["details"]["current_revision"], 2);
+
+    let replica = server
+        .start_replica(WyrdTestServerBuilder::default())
+        .await
+        .expect("replica starts");
+    let (status, first) = send(
+        &replica,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{q}/revisions/1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["title"], "requests");
+    assert_eq!(first["summary"]["revision"], 2);
+    let (status, revisions) = send(
+        &replica,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{q}/revisions"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revisions["revisions"].as_array().map(Vec::len), Some(2));
+    let (_, reopened) = send(
+        &replica,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{c}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reopened["definition"]["spec"]["query"]["saved"]["revision"],
+        1
+    );
+    let (_, board) = send(
+        &replica,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(board["definition"]["spec"]["panels"][1]["layout"]["y"], 4);
+    let (_, references) = send(
+        &replica,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{q}/references"),
+        None,
+    )
+    .await;
+    assert_eq!(references["references"][0]["pinned"]["revision"], 1);
+    assert_eq!(references["hidden"], 0);
+
+    let (status, listed) = send(
+        &server,
+        &alice,
+        Method::GET,
+        "/v1/analytics/assets?kind=query",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["assets"].as_array().map(Vec::len), Some(1));
+    assert!(
+        !listed.to_string().contains("rows"),
+        "a definition never stores results"
+    );
+
+    let (status, copy) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{c}/copy"),
+        Some(json!({"title": "mine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{copy}");
+    assert_eq!(copy["summary"]["provenance"]["copy"]["id"], c.as_str());
+    assert_ne!(copy["summary"]["id"], c.as_str());
+}
+
+/// Sharing a dashboard whose charts are private refuses and names them;
+/// granting with dependencies shares them explicitly. The recipient can read
+/// but not edit, runs it with their own data authority, and loses it when the
+/// grant is revoked. A user with neither definition nor data authority sees
+/// nothing and cannot enumerate it.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn sharing_never_publishes_a_private_dependency() {
+    let server = start().await;
+    let (_, alice) = user(&server, "sh-alice", &["editor"]).await;
+    let (bob, bob_jwt) = user(&server, "sh-bob", &["viewer"]).await;
+    let (_, eve) = user(&server, "sh-eve", &["approver"]).await;
+    let c = created(
+        &server,
+        &alice,
+        "c",
+        chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+    )
+    .await;
+    let d = created(&server, &alice, "d", dashboard(&[(&c, 1)])).await;
+
+    let (status, _) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let grant = |include: bool| json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": include});
+    let access = format!("/v1/analytics/assets/{d}/access");
+    let (status, refused) = send(&server, &alice, Method::POST, &access, Some(grant(false))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY");
+    assert_eq!(refused["details"]["dependencies"], json!([c]));
+    let (status, _) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a refused grant publishes nothing"
+    );
+
+    let (status, shared) = send(&server, &alice, Method::POST, &access, Some(grant(true))).await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let (status, read) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read["summary"]["access"],
+        json!({"read": true, "edit": false, "manage": false})
+    );
+    let (status, edit) = send(
+        &server,
+        &bob_jwt,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{d}"),
+        Some(json!({"base_revision": 1, "title": "mine", "definition": dashboard(&[(&c, 1)])})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(edit["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    let (status, run) = send(
+        &server,
+        &bob_jwt,
+        Method::POST,
+        &format!("/v1/analytics/dashboards/{d}/execute"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["panels"][0]["outcome"]["state"], "populated", "{run}");
+
+    let (status, eve_read) = send(
+        &server,
+        &eve,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(eve_read["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
+
+    let binding = shared["grants"][0]["binding_id"]
+        .as_str()
+        .expect("binding")
+        .to_owned();
+    let (status, _) = send(
+        &server,
+        &alice,
+        Method::DELETE,
+        &format!("{access}/{binding}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "revocation applies immediately"
+    );
+}
+
+/// Archiving a query blocks new placements while existing pins keep
+/// resolving. A tenant asset manager recovers maintenance without gaining
+/// any data authority: they cannot create or run analytics.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
+    let server = start().await;
+    let (_, alice) = user(&server, "ar-alice", &["editor"]).await;
+    let (carol, carol_jwt) = user(&server, "ar-carol", &["analytics_manager"]).await;
+    let q = created(&server, &alice, "q", query(SPANS)).await;
+    let c = created(
+        &server,
+        &alice,
+        "c",
+        chart(json!({"saved": {"id": q, "revision": 1}}), "n"),
+    )
+    .await;
+
+    let (status, archived) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{q}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(archived["archived_at"].is_string());
+    let (status, placed) = create(
+        &server,
+        &alice,
+        "late",
+        chart(json!({"saved": {"id": q, "revision": 1}}), "n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(placed["code"], "WYRD_ANALYTICS_409_ASSET_ARCHIVED");
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["outcome"]["state"], "populated", "{run}");
+
+    let (status, recovered) = send(
+        &server,
+        &carol_jwt,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{c}/maintainer"),
+        Some(json!({"maintainer": carol})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["maintainer"], carol.to_string());
+    let (status, denied) = send(
+        &server,
+        &carol_jwt,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["outcome"]["state"], "denied", "{denied}");
+    let (status, _) = create(&server, &carol_jwt, "nope", query(SPANS)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A dashboard runs each visible panel as the viewer: identical reads share
+/// one execution, a panel whose result lost its chart column reports schema
+/// drift without changing the stored definition, and a failing panel does
+/// not affect the others. Selections bind as typed values and never change
+/// the shared definition; an undeclared variable is refused.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn dashboard_panels_run_independently_as_the_viewer() {
+    let server = start().await;
+    let (_, alice) = user(&server, "ex-alice", &["editor"]).await;
+    let good = created(
+        &server,
+        &alice,
+        "good",
+        chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+    )
+    .await;
+    let drifted = created(
+        &server,
+        &alice,
+        "drift",
+        chart(json!({"inline": query(SPANS)["spec"]}), "p95"),
+    )
+    .await;
+    let failing = created(
+        &server,
+        &alice,
+        "fail",
+        chart(
+            json!({"inline": query("SELECT n FROM no_such_table WHERE n = $1")["spec"]}),
+            "n",
+        ),
+    )
+    .await;
+    let mut board = dashboard(&[
+        (&good, 1),
+        (&good, 1),
+        (&drifted, 1),
+        (&failing, 1),
+        (&good, 1),
+    ]);
+    board["spec"]["variables"] = json!([{"name": "n", "value_type": "integer", "default": 3}]);
+    let d = created(&server, &alice, "board", board).await;
+
+    let execute = format!("/v1/analytics/dashboards/{d}/execute");
+    let reads_before = server
+        .bifrost_read_decision_count()
+        .await
+        .expect("reads count");
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &execute,
+        Some(json!({"selections": {"range": {"last": "1h"}, "variables": {"n": 42}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["bucket"], "1 minute");
+    let states: Vec<&str> = run["panels"]
+        .as_array()
+        .expect("panels")
+        .iter()
+        .map(|panel| panel["outcome"]["state"].as_str().expect("state"))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "populated",
+            "populated",
+            "schema_mismatch",
+            "failed",
+            "populated"
+        ]
+    );
+    let reads = server
+        .bifrost_read_decision_count()
+        .await
+        .expect("reads count")
+        - reads_before;
+    // Four panels share one exact read and run it once; the fifth fails at
+    // planning, before any table read is decided.
+    assert_eq!(reads, 1, "identical panel reads run once");
+    assert_eq!(run["panels"][0]["executed"]["params"], json!([42]));
+    assert_eq!(
+        run["panels"][0]["outcome"]["result"]["rows"][0][1], 42,
+        "{run}"
+    );
+    assert_eq!(run["panels"][0]["outcome"], run["panels"][4]["outcome"]);
+
+    let (_, stored) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{drifted}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        stored["definition"]["spec"]["visualization"]["y"],
+        json!(["p95"])
+    );
+    let (_, board) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{d}"),
+        None,
+    )
+    .await;
+    assert_eq!(board["summary"]["revision"], 1, "selections never save");
+
+    let (status, partial) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &execute,
+        Some(json!({"panels": ["p1"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(partial["panels"].as_array().map(Vec::len), Some(1));
+    assert_eq!(partial["panels"][0]["executed"]["params"], json!([3]));
+    let (status, refused) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &execute,
+        Some(json!({"selections": {"variables": {"m": 1}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}

@@ -3,7 +3,8 @@
 //! Each journey appends rows of known logical size through the public ingest
 //! door, publishes them through the pod's own Scribe, records the published
 //! summaries through the background projector, and reads the tenant's usage
-//! through the public Rust client.
+//! through the public Rust client. Restart and an ambiguous publication
+//! restore and reconcile staged summaries without counting them twice.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,17 +21,28 @@ use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 
-use super::support::{append_batch, endpoint_client, tenant_key, unique_table};
+use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+
+use super::recovery::{await_wal_retired, wal_segments};
+use super::support::{
+    append_batch, await_persistence_drained, endpoint_client, published_rows, tenant_key,
+    unique_table,
+};
 
 /// Logical bytes of [`rows`]: three 8-byte integers and six UTF-8 bytes.
 const BYTES: u64 = 3 * 8 + 6;
 
 /// Registers a two-column custom table for `tenant` and returns its name.
 async fn register(server: &WyrdTestServer, tenant: DataTenantId) -> String {
-    let name = unique_table("usage");
+    register_named(server, tenant, &unique_table("usage")).await
+}
+
+/// Registers the two-column custom table `name` for `tenant` and returns its
+/// qualified name.
+async fn register_named(server: &WyrdTestServer, tenant: DataTenantId, name: &str) -> String {
     server
         .create_bifrost_table_for_test(CreateTableRequest {
-            table: TableRef::new(BifrostNamespace::Datasets, &name),
+            table: TableRef::new(BifrostNamespace::Datasets, name),
             user_fields: vec![
                 Field::new("value", DataType::Int64, false),
                 Field::new("label", DataType::Utf8, false),
@@ -149,6 +161,19 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         "nothing is recorded before projection"
     );
     assert!(before.provisional, "a range reaching now is provisional");
+    server.flush_bifrost().await.expect("accepted rows publish");
+    let backlog = read(&usage).await;
+    assert_eq!(
+        custom(&backlog),
+        (0, 0),
+        "a stalled projector records nothing while appends are acknowledged"
+    );
+    assert!(
+        backlog.freshness.pending_summaries >= 1 && backlog.freshness.oldest_pending_at.is_some(),
+        "the unrecorded summary is reported as backlog, not as zero: {:?}",
+        backlog.freshness
+    );
+    assert_eq!(backlog.freshness.last_projected_at, None);
 
     let report = project_until(&server, &usage, BYTES).await;
     assert_eq!(
@@ -286,6 +311,86 @@ async fn a_resent_or_taken_over_delivery_counts_once() {
         (BYTES, 3),
         "a resent and taken-over delivery records its rows once"
     );
+
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// Summaries staged with their rows survive a restart and an ambiguous
+/// publication, and count once.
+///
+/// Two batches are staged durably and the WAL that backed each is retired, so
+/// after the stop the staged records are the only copy of the rows and their
+/// summaries. The restarted pod's first publication commits while its caller
+/// is told it failed; the retry reconciles the identical publication, which
+/// records one contribution under its publication identity rather than two.
+///
+/// # Panics
+/// Panics when the pod cannot start or restart, the WAL is not retired, the
+/// armed fault does not fire, or the recorded totals differ from the rows
+/// accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let faults = PersistenceFaults::default();
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_persistence_faults_for_test(faults.clone())
+    };
+    let server = builder().start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("usage_staged");
+    faults.target_table_for_test(&name);
+    let table = register_named(&server, tenant, &name).await;
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let wal_root = server
+        .scribe_wal_root_for_test()
+        .expect("the pod composes a WAL")
+        .to_path_buf();
+    let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
+    for _ in 0..2 {
+        append_batch(&client, &table, Uuid::now_v7(), &rows())
+            .await
+            .expect("the rows are accepted");
+        let acknowledged = wal_segments(&wal_root);
+        scribe
+            .flush_writable_for_test()
+            .await
+            .expect("every writable bucket freezes");
+        await_persistence_drained(&scribe).await;
+        await_wal_retired(&acknowledged).await;
+    }
+    assert_eq!(published_rows(&server, tenant, &name).await, 0);
+    drop(scribe);
+
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("the pod restarts on its retained data root");
+    let usage = Usage::connect_with(&endpoint_client(
+        &server,
+        &tenant_key(&server, tenant).await,
+    ))
+    .await
+    .expect("usage connects");
+    faults.fail_next_post_commit_response();
+    let ambiguous = server
+        .flush_bifrost()
+        .await
+        .expect_err("the committed publication's lost response surfaces");
+    assert!(
+        ambiguous
+            .to_string()
+            .contains("test client lost the committed publication response"),
+        "the armed fault fired: {ambiguous:?}"
+    );
+    let report = project_until(&server, &usage, 2 * BYTES).await;
+    assert_eq!(
+        custom(&report),
+        (2 * BYTES, 6),
+        "restored and reconciled rows count once each"
+    );
+    assert_eq!(published_rows(&server, tenant, &name).await, 6);
 
     server.shutdown().await.expect("the pod stops");
 }

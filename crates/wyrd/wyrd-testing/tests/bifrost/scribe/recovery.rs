@@ -90,7 +90,7 @@ pub(super) async fn read_documents(
 /// # Panics
 ///
 /// Panics when the WAL tree cannot be read.
-fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub(super) fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut segments = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -115,7 +115,7 @@ fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// # Panics
 ///
 /// Panics when any segment remains after the case deadline.
-async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
+pub(super) async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let retained: Vec<_> = acknowledged.iter().filter(|path| path.exists()).collect();

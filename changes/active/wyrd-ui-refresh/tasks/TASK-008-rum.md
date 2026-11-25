@@ -72,7 +72,10 @@ Proof owner/tier: Public config/ingest/client → real WyrdTestServer/Postgres/B
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Rust SDK `wyrd_ai::Rum` → WyrdTestServer + Postgres + Bifrost.
+`rum::a_batch_lands_once_with_server_context` reads `bifrost.rum.events` directly. It shows `application_id`, `subject_card_uid` (the exact Service version) and `release` stamped by the server, plus timeline, sessions and error groups. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+RED observed: the first run failed at `rum.rs:182` (`retry ingests: WriterUnavailable { table: "bifrost.rum.events" }`). Scribe rejected the retry terminally because it restaged its fenced batch id with a fresh `ingested_at`. Fixed in 557fe3919: rows now carry the receipt's durable `accepted_at`. Then GREEN.
+Not yet covered: the Python and TypeScript (N-API) surfaces.
 
 ### S01b — Scope and duplicate input
 
@@ -85,7 +88,20 @@ Proof owner/tier: Public config/ingest/client → real WyrdTestServer/Postgres/B
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `rum::a_batch_lands_once_with_server_context` covers stable retries. A retried batch returns accepted 2 / duplicates 0. The same events under a new batch return 0 / 2. Bifrost holds exactly 2 rows.
+`rum::foreign_and_malformed_batches_are_refused` refuses each of these with `WYRD_RUM_400_INVALID_REQUEST`:
+- an unregistered release;
+- a foreign environment;
+- a UUIDv4 batch id;
+- a zero sample rate;
+- an empty batch.
+
+The same test asserts three more outcomes:
+- a reader without `bifrost_record:write` gets `WYRD_PERMISSION_403_DENIED_RBAC`;
+- another tenant gets `WYRD_RUM_404_NOT_FOUND` and lists no applications;
+- nothing is stored.
+
+`mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed. TDD: these tests were written after the implementation and passed on their first run, so no RED was observed.
 
 ### S02a — Browser collection
 
@@ -163,7 +179,11 @@ Proof owner/tier: Actual CI-tool/client → storage/inventory/index → resolver
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `rum::source_maps_resolve_privately_and_late`. A `rum_source:write`-only CI principal uploads a map through `Rum::upload_source`. The error then resolves to `webpack://src/math.ts:1:1` `add`. The minified frame and the original stack are preserved, and `sourcesContent` never appears in the response. Bounded parsing is covered by `components::rum::source_map::tests` (3).
+RED observed for the `sourceRoot` join: `resolves_minified_locations` failed, then GREEN after the fix. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+Limits:
+- debug-id artifacts are validated on upload but not used for resolution;
+- the CLI `wyrd rum sourcemaps` and a real-browser error are not yet built.
 
 ### S04b — Late and mismatched maps
 
@@ -176,7 +196,8 @@ Proof owner/tier: Actual CI-tool/client → storage/inventory/index → resolver
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the same journey uploads two mismatched maps, one for another release and one for another path, and the error stays `unmatched`. A late, correct map then resolves the already-stored error at read time. Resolution reads only uploaded private objects, keyed by release and URL path, and never fetches frame URLs. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+TDD: written after the implementation; no RED observed.
 
 ### S04c — Private source access
 
@@ -189,7 +210,12 @@ Proof owner/tier: Actual CI-tool/client → storage/inventory/index → resolver
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the same journey checks three principals:
+- An event-only reader (`cards:read` + `bifrost_query:read`) sees `status=resolved`, `source_access=false` and `frames=None`, and is refused `GET sources` with 403.
+- The CI uploader is refused both error reads and map listing with 403.
+- The administrator sees the frames.
+
+`mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed. TDD: written after the implementation; no RED observed.
 
 ### S05a — Configured expiry
 
@@ -202,7 +228,8 @@ Proof owner/tier: Real retention/storage/API/browser journey and full integrated
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (artifact half only): `rum::source_maps_resolve_privately_and_late` deletes the matching map with `Rum::delete_source`. The error's mapping becomes `unavailable`, the live list shrinks, and a repeat delete returns `WYRD_RUM_404_NOT_FOUND`. The object is deleted from storage and recorded as a `Deleted` `ObjectFact` (origin `rum_source`) in the tenant object inventory. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+AWAITING_DEPENDENCY: the event half needs TASK-009's tenant-expirable declaration (REQ-031). Usage-meter wiring needs TASK-004 (`UsageSource::OtherManaged`, `ObjectFact.intake_id`).
 
 ### S05b — Setup and presentation
 

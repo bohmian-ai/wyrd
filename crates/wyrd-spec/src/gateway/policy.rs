@@ -513,17 +513,21 @@ fn require_one_currency<'a>(
     }
 }
 
-/// Gateway-call capture mode.
+/// Gateway-call payload capture mode.
+///
+/// Non-content call metadata is recorded to `bifrost.gateway.calls` under
+/// every mode; the mode decides only whether request or response content is
+/// captured with it.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayCaptureMode {
-    /// Publish nothing to Bifrost.
+    /// Capture no content; call metadata is still recorded.
     #[default]
     Disabled,
-    /// Publish call metadata without request or response content.
+    /// Capture no content; call metadata is recorded.
     Metadata,
     /// Publish metadata plus the selected redacted payload fields.
     Payload,

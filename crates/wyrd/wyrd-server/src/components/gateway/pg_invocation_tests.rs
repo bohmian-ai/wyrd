@@ -3832,14 +3832,15 @@ async fn drain_gateway(state: &AppState) {
 }
 
 /// Proves capture follows the admitted policy without changing the call:
-/// `Disabled` submits nothing, `Metadata` writes one row plus one span per
-/// attempt, the row naming the admitting request, and a pod reaching no Scribe drops
-/// capture while the call still answers.
+/// `Disabled` still records its metadata row and attempt span, `Metadata`
+/// writes one row plus one span per attempt, the row naming the admitting
+/// request, and a pod reaching no Scribe drops capture while the call still
+/// answers.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_capture_follows_policy_and_never_affects_the_call() {
+async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
@@ -3851,12 +3852,18 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     let (disabled, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
     warm(&disabled, [tenant]).await;
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&disabled)
+    let response = GatewayInvocation::new(&disabled)
         .invoke(&caller, call())
         .await
         .expect("disabled call completes");
     drain_gateway(&disabled).await;
-    assert_eq!(scribe.attempts(), 0, "a disabled call submits nothing");
+    assert_eq!(
+        scribe.rows(),
+        2,
+        "a disabled call records its metadata row and attempt span"
+    );
+    let row = self::captured(&scribe, response.call_id);
+    assert!(row["usage"].is_array(), "the disabled row carries accounting");
 
     GatewayAdministration::new(&state)
         .put_capture(
@@ -3917,17 +3924,20 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     drain_gateway(&unavailable).await;
 }
 
-/// Proves a standalone capturing call waits for a Scribe outbox capture slot
-/// during admission instead of having its capture shed, while a bound
-/// verification call never waits for one.
+/// Proves a standalone payload-capturing call waits for a Scribe outbox
+/// capture slot during admission instead of having its capture shed, while a
+/// bound verification call, and any call recording metadata alone, never
+/// waits for one.
 ///
-/// While every reservable slot is held, a call with a short deadline is
-/// refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` after waiting out
-/// that deadline, before any provider sees it and with nothing captured. A
-/// call bound to its own deadline, as a verification lane's call is, is
+/// While every reservable slot is held, a payload-capturing call with a
+/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
+/// after waiting out that deadline, before any provider sees it. A call
+/// bound to its own deadline, as a verification lane's call is, is
 /// dispatched at once and answers well before that bound. A standalone call
 /// admitted while the slots are held waits, is admitted once they are
-/// released, answers, and its capture row is written.
+/// released, answers, and its capture row is written. Under the `Metadata`
+/// policy a call with the same short deadline answers at once while every
+/// slot is held, and its row is still written.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -3942,12 +3952,12 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
         .put_capture(
             &admin(tenant),
             GatewayCapturePolicyWrite {
-                mode: GatewayCaptureMode::Metadata,
-                payload_fields: BTreeSet::new(),
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
             },
         )
         .await
-        .expect("metadata policy stores");
+        .expect("payload policy stores");
     let caller = invoker(tenant, 1, [open_access()]);
     let reservable = crate::scribe_outbox::SCRIBE_CAPACITY * wyrd_runtime::outbox::RESERVED_SHARE.0
         / wyrd_runtime::outbox::RESERVED_SHARE.1;
@@ -4019,6 +4029,31 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     assert_eq!(answered.status, 200);
     drain_gateway(&state).await;
     captured(&scribe, answered.call_id);
+
+    capture_metadata(&state, tenant).await;
+    let held = state
+        .bifrost
+        .scribe_outbox()
+        .reserve(reservable)
+        .expect("every reservable slot is held again");
+    dispatch.push(Step::Return(completed(100, 50)));
+    let started = tokio::time::Instant::now();
+    let metadata = GatewayInvocation::new(&state)
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
+        )
+        .await
+        .expect("a metadata-only call reserves no capture slot");
+    assert_eq!(metadata.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "a metadata-only call waited {:?} for capture capacity",
+        started.elapsed()
+    );
+    drain_gateway(&state).await;
+    drop(held);
+    captured(&scribe, metadata.call_id);
 }
 
 /// Proves a call's Run and Card UID attribution is authorized before
@@ -4908,8 +4943,9 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
 }
 
 /// Proves capture follows the policy admitted with each call: disabling
-/// capture while a `Metadata` call is in flight still captures that call, and
-/// only calls admitted afterwards go uncaptured.
+/// capture while a `Metadata` call is in flight records that call under the
+/// `Metadata` version, and only calls admitted afterwards record the
+/// `Disabled` version, each still as a metadata row.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -4949,21 +4985,31 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
         .await
         .expect("disabled policy stores");
     dispatch.release.notify_one();
-    in_flight
+    let first = in_flight
         .await
         .expect("call task joins")
         .expect("the call admitted under Metadata completes");
 
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&state)
+    let second = GatewayInvocation::new(&state)
         .invoke(&caller, call())
         .await
         .expect("the call admitted under Disabled completes");
     drain_gateway(&state).await;
     assert_eq!(
         scribe.rows(),
-        2,
-        "only the Metadata admission delivers its call row and attempt span"
+        4,
+        "both admissions deliver their call row and attempt span"
+    );
+    let version = |call_id| self::captured(&scribe, call_id)["capture_policy_version"].clone();
+    let (metadata, disabled) = (version(first.call_id), version(second.call_id));
+    assert_ne!(
+        metadata, disabled,
+        "each row records the policy admitted with its call"
+    );
+    assert!(
+        metadata.as_u64().expect("a version") < disabled.as_u64().expect("a version"),
+        "the in-flight call keeps the earlier Metadata version"
     );
 }
 
@@ -5098,7 +5144,8 @@ impl<'a> MakeWriter<'a> for TraceBuffer {
 /// keeps the scrubbed content. An image encoding it as base64 in a value or
 /// member name keeps its caller bytes but publishes no row or object, and a
 /// non-JSON refusal holding it as plain base64 or a base64 `data:` URL relays
-/// only its status and persists neither. Disabled capture keeps the operational traces;
+/// only its status and persists neither. Disabled capture keeps the operational traces
+/// and still records metadata;
 /// metrics use only closed labels and the active-calls gauge returns to zero;
 /// one call's ingress, authorization, routing, admission, execution, attempt,
 /// translation, accounting, and capture spans share its `gateway.call` span.
@@ -5320,7 +5367,10 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             "Disabled capture keeps the {span} span: {disabled_traces}"
         );
     }
-    assert!(!disabled_traces.contains("gateway.capture"));
+    assert!(
+        disabled_traces.contains("gateway.capture"),
+        "Disabled capture still records the call's metadata"
+    );
 
     gateway
         .put_capture(

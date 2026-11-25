@@ -9,8 +9,9 @@
 //! The service accepts only the audit log, the two capture destinations, and
 //! the Verifier result and execution input tables, and the storage object
 //! inventory, whose rows carry the subject and actor
-//! Scribe stamps, and the reserved system tenant only for audit history,
-//! then submits through the same frame the in-process Scribe outbox route
+//! Scribe stamps, and the reserved system tenant only for audit history and
+//! for server diagnostic spans whose every row is inside the closed
+//! diagnostic projection, then submits through the same frame the in-process Scribe outbox route
 //! uses.
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use wyrd_tonic::wyrd::v1::scribe_capture_peer_service_server::{
 };
 use wyrd_tonic::wyrd::v1::{IngestCaptureRequest, IngestCaptureResponse};
 
+use crate::components::platform::telemetry::admits_diagnostic_frame;
 use crate::scribe_outbox::{FramePayload, ScribeBatch, ScribeTable};
 
 /// Private gRPC adapter writing peer-submitted capture into this pod's Scribe.
@@ -56,8 +58,8 @@ impl ScribeCapturePeerGrpc {
     /// # Errors
     ///
     /// Returns `InvalidArgument` for a malformed tenant, batch, or request id,
-    /// and `PermissionDenied` for the reserved
-    /// system tenant outside audit history or any table other than the seven
+    /// and `PermissionDenied` for the reserved system tenant outside audit
+    /// history and projected server diagnostics, or any table other than the seven
     /// server-internal destinations.
     fn batch(request: IngestCaptureRequest) -> Result<ScribeBatch, Status> {
         let tenant = request
@@ -70,10 +72,21 @@ impl ScribeCapturePeerGrpc {
                 request.table
             ))
         })?;
-        if tenant == DataTenantId::SYSTEM_OWNER && table != ScribeTable::AuditLog {
-            return Err(Status::permission_denied(
-                "only audit history writes the reserved system tenant",
-            ));
+        if tenant == DataTenantId::SYSTEM_OWNER {
+            match table {
+                ScribeTable::AuditLog => {}
+                ScribeTable::Spans if admits_diagnostic_frame(&request.arrow_ipc) => {}
+                ScribeTable::Spans => {
+                    return Err(Status::permission_denied(
+                        "a system-owner span frame holds a span outside the diagnostic projection",
+                    ));
+                }
+                _ => {
+                    return Err(Status::permission_denied(
+                        "only audit history and server diagnostics write the reserved system tenant",
+                    ));
+                }
+            }
         }
         let batch_id = request
             .batch_id
@@ -214,6 +227,97 @@ mod tests {
             let table = refused.table.clone();
             let status = ScribeCapturePeerGrpc::batch(refused).expect_err("refused");
             assert_eq!(status.code(), code, "{table}: {status}");
+        }
+    }
+
+    /// One canonical span frame of a single `request` span whose span
+    /// attributes are the closed diagnostic fields plus `extra`.
+    fn diagnostic_frame(extra: Option<(&str, &str)>) -> Bytes {
+        use wyrd_tonic::otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+        use wyrd_tonic::otlp::resource::v1::Resource;
+        use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
+        let text = |key: &str, value: &str| KeyValue {
+            key: key.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(value.to_owned())),
+            }),
+        };
+        let mut attributes = vec![
+            KeyValue {
+                key: "wyrd.diagnostic.projection_version".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::IntValue(1)),
+                }),
+            },
+            text("wyrd.diagnostic.subsystem", "http"),
+            text("wyrd.diagnostic.outcome", "ok"),
+        ];
+        attributes.extend(extra.map(|(key, value)| text(key, value)));
+        let spans = ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![
+                    text("service.name", "wyrd-server"),
+                    text("service.version", "0.1.0"),
+                    text(
+                        "service.instance.id",
+                        "0196a1b2-0000-7000-8000-000000000001",
+                    ),
+                    text("wyrd.server.role", "combined"),
+                ],
+                ..Resource::default()
+            }),
+            scope_spans: vec![ScopeSpans {
+                scope: Some(InstrumentationScope {
+                    name: "wyrd.server.diagnostics".to_owned(),
+                    ..InstrumentationScope::default()
+                }),
+                spans: vec![Span {
+                    trace_id: vec![7; 16],
+                    span_id: vec![9; 8],
+                    name: "request".to_owned(),
+                    kind: 2,
+                    start_time_unix_nano: 1_700_000_000_000_000_000,
+                    end_time_unix_nano: 1_700_000_000_100_000_000,
+                    attributes,
+                    ..Span::default()
+                }],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        };
+        let batch = crate::scribe_outbox::project_spans(&spans).expect("the span projects");
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())
+            .expect("the stream opens");
+        writer.write(&batch).expect("the batch writes");
+        Bytes::from(writer.into_inner().expect("the stream closes"))
+    }
+
+    /// Proves the system owner's span frames are admitted only when every
+    /// row is inside the closed diagnostic projection.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a safe frame is refused or an unsafe or empty one admitted.
+    #[test]
+    fn system_owner_spans_are_admitted_only_inside_the_projection() {
+        let owner = DataTenantId::SYSTEM_OWNER;
+        let safe = IngestCaptureRequest {
+            arrow_ipc: diagnostic_frame(None),
+            ..request(owner, "bifrost.traces.spans")
+        };
+        let batch = ScribeCapturePeerGrpc::batch(safe).expect("a projected diagnostic is admitted");
+        assert_eq!(batch.tenant, owner);
+        for frame in [
+            diagnostic_frame(Some(("db.statement", "SELECT secret FROM tenant"))),
+            diagnostic_frame(Some(("error.type", "sk-live-secret"))),
+            Bytes::new(),
+        ] {
+            let status = ScribeCapturePeerGrpc::batch(IngestCaptureRequest {
+                arrow_ipc: frame,
+                ..request(owner, "bifrost.traces.spans")
+            })
+            .expect_err("refused");
+            assert_eq!(status.code(), Code::PermissionDenied, "{status}");
         }
     }
 

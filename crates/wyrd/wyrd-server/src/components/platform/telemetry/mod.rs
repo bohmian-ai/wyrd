@@ -34,6 +34,7 @@ use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+pub(crate) use traces::admits_diagnostic_frame;
 pub(crate) use writer::DiagnosticWriter;
 pub use writer::PLATFORM_DIAGNOSTICS_DROPPED_TOTAL;
 

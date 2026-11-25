@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use arrow::array::{Array as _, AsArray as _};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value};
@@ -404,6 +405,39 @@ impl TraceReads {
         }
         Ok(rows)
     }
+}
+
+/// Whether every row of a peer-submitted diagnostic frame `ipc` is inside the
+/// closed projection: each decodes through [`DiagnosticPolicy`] and carries
+/// no trace state, status description, event or link.
+///
+/// The private peer ingress checks this before writing a frame under the
+/// system owner, so a pod without Scribe cannot widen what diagnostics hold.
+pub(crate) fn admits_diagnostic_frame(ipc: &[u8]) -> bool {
+    let Ok(reader) = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None)
+    else {
+        return false;
+    };
+    reader.into_iter().all(|batch| {
+        batch.is_ok_and(|batch| {
+            (0..batch.num_rows()).all(|row| {
+                let empty = |name: &str| {
+                    batch.column_by_name(name).is_some_and(|column| {
+                        column
+                            .as_list_opt::<i32>()
+                            .is_some_and(|list| list.is_null(row) || list.value_length(row) == 0)
+                    })
+                };
+                decode(&batch, row).is_some()
+                    && text(&batch, "trace_state", row)
+                        .is_ok_and(|v| v.unwrap_or_default().is_empty())
+                    && text(&batch, "status_message", row)
+                        .is_ok_and(|v| v.unwrap_or_default().is_empty())
+                    && empty("events")
+                    && empty("links")
+            })
+        })
+    })
 }
 
 /// The oldest start a platform read may see at `now`.

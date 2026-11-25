@@ -521,3 +521,280 @@ pub(crate) fn unavailable(cause: &'static str) -> WyrdError {
         details: serde_json::json!({ "source": "metrics", "cause": cause }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The adapter against a local Prometheus-compatible HTTP API.
+
+    use chrono::{TimeDelta, Utc};
+    use secrecy::SecretString;
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wyrd_spec::error::WyrdError;
+    use wyrd_spec::platform_telemetry::{Freshness, MetricPanel, MetricUnit, MetricsQueryRequest};
+
+    use super::{METRICS_CONCURRENCY, MetricsSource};
+
+    /// A request for `panel` over the default window.
+    fn request(panel: MetricPanel) -> MetricsQueryRequest {
+        MetricsQueryRequest {
+            panel,
+            from: None,
+            to: None,
+            replica: None,
+            step_seconds: None,
+        }
+    }
+
+    /// A source over `server` with a bearer token.
+    fn source(server: &MockServer) -> MetricsSource {
+        let base = reqwest::Url::parse(&format!("{}/prom/", server.uri())).expect("a URL");
+        MetricsSource::new(&base, Some(SecretString::from("backend-token"))).expect("builds")
+    }
+
+    /// A matrix answer of `result`.
+    fn matrix(result: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": { "resultType": "matrix", "result": result }
+        }))
+    }
+
+    /// The server sends its fixed panel query with the server-held token and
+    /// returns typed series with only the panel's closed labels: unexpected
+    /// labels are dropped, a series with an unbounded label value is left
+    /// out, and an unparseable value is a gap, not a zero.
+    #[tokio::test]
+    async fn a_panel_returns_typed_closed_series() {
+        let server = MockServer::start().await;
+        let now = Utc::now().timestamp();
+        Mock::given(method("POST"))
+            .and(path("/prom/api/v1/query_range"))
+            .and(header("authorization", "Bearer backend-token"))
+            .and(body_string_contains("wyrd_gateway_requests_total"))
+            .respond_with(matrix(json!([
+                {
+                    "metric": {"outcome": "ok", "replica": "wyrd-0", "tenant": "acme", "__name__": "x"},
+                    "values": [[now - 30, "1.5"], [now - 15, "NaN"], [now, "2"]]
+                },
+                {
+                    "metric": {"outcome": "Secret Tenant Value", "replica": "wyrd-1"},
+                    "values": [[now, "9"]]
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let answer = source(&server)
+            .query(&request(MetricPanel::GatewayRequests))
+            .await
+            .expect("answers");
+        assert_eq!(answer.unit, MetricUnit::PerSecond);
+        assert_eq!(
+            answer.series.len(),
+            1,
+            "the unbounded label value is left out"
+        );
+        let series = &answer.series[0];
+        assert_eq!(
+            series.labels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["outcome", "replica"]
+        );
+        assert_eq!(series.points.len(), 2, "NaN is a gap");
+        assert_eq!(answer.freshness, Freshness::Live);
+        assert!(!answer.truncated);
+        assert!(answer.to - answer.from <= TimeDelta::hours(1));
+    }
+
+    /// An identical safe query within the cache lifetime answers without a
+    /// second backend call.
+    #[tokio::test]
+    async fn identical_queries_share_one_backend_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let source = source(&server);
+        for _ in 0..3 {
+            let answer = source
+                .query(&request(MetricPanel::ProcessCpu))
+                .await
+                .expect("answers");
+            assert_eq!(
+                answer.freshness,
+                Freshness::NoData,
+                "absent CPU is no data, not zero"
+            );
+        }
+    }
+
+    /// Series past the panel bound are cut and reported as truncated.
+    #[tokio::test]
+    async fn series_are_bounded() {
+        let server = MockServer::start().await;
+        let now = Utc::now().timestamp();
+        let many: Vec<_> = (0..70)
+            .map(|i| json!({"metric": {"replica": format!("wyrd-{i}")}, "values": [[now, "1"]]}))
+            .collect();
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!(many)))
+            .mount(&server)
+            .await;
+        let answer = source(&server)
+            .query(&request(MetricPanel::FleetRequests))
+            .await
+            .expect("answers");
+        assert_eq!(answer.series.len(), 64);
+        assert!(answer.truncated);
+    }
+
+    /// A long window raises the step to fit the point bound; windows past
+    /// 30 days and replicas outside the bounded vocabulary are refused
+    /// before any backend call.
+    #[tokio::test]
+    async fn windows_are_normalized_and_bounded() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!([])))
+            .mount(&server)
+            .await;
+        let source = source(&server);
+        let now = Utc::now();
+        let month = source
+            .query(&MetricsQueryRequest {
+                from: Some(now - TimeDelta::days(30)),
+                to: Some(now),
+                step_seconds: Some(1),
+                ..request(MetricPanel::ManagedMemory)
+            })
+            .await
+            .expect("answers");
+        let points = (month.to - month.from).num_seconds() / i64::from(month.step_seconds);
+        assert!(points < 1_440, "{points} points");
+        for refused in [
+            MetricsQueryRequest {
+                from: Some(now - TimeDelta::days(31)),
+                ..request(MetricPanel::ManagedMemory)
+            },
+            MetricsQueryRequest {
+                replica: Some("wyrd-0\"} or vector(1) or up{x=\"".to_owned()),
+                ..request(MetricPanel::ManagedMemory)
+            },
+        ] {
+            assert!(matches!(
+                source.query(&refused).await,
+                Err(WyrdError::Validation { .. })
+            ));
+        }
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(1));
+    }
+
+    /// A failing backend, an error answer and a full call pool are one
+    /// retryable unavailable error that names no backend detail.
+    #[tokio::test]
+    async fn backend_failures_are_unavailable_without_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("db at 10.0.0.7 exploded"))
+            .mount(&server)
+            .await;
+        let source = source(&server);
+        let failed = source
+            .query(&request(MetricPanel::BifrostDuration))
+            .await
+            .expect_err("unavailable");
+        let text = format!("{failed:?}");
+        assert!(matches!(
+            failed,
+            WyrdError::PlatformTelemetryUnavailable { .. }
+        ));
+        assert!(
+            !text.contains("10.0.0.7") && !text.contains("/prom"),
+            "{text}"
+        );
+        let _held = source
+            .calls
+            .try_acquire_many(u32::try_from(METRICS_CONCURRENCY).expect("small"))
+            .expect("permits");
+        assert!(matches!(
+            source.query(&request(MetricPanel::BifrostRefusals)).await,
+            Err(WyrdError::PlatformTelemetryUnavailable { details, .. })
+                if details["cause"] == "busy"
+        ));
+    }
+
+    /// Every panel renders to a complete query with the replica matcher in
+    /// each selector, and no placeholder survives.
+    #[test]
+    fn every_panel_renders_a_complete_query() {
+        use MetricPanel as P;
+        for panel in [
+            P::FleetReplicas,
+            P::FleetRequests,
+            P::ManagedMemory,
+            P::ManagedMemoryCapacity,
+            P::MemoryPressure,
+            P::MemoryPools,
+            P::ProcessMemory,
+            P::ProcessCpu,
+            P::VerificationWork,
+            P::VerificationDuration,
+            P::VerificationAttempts,
+            P::VerificationFailures,
+            P::BifrostRequests,
+            P::BifrostRequestsByReplica,
+            P::BifrostDuration,
+            P::BifrostPublication,
+            P::BifrostMaintenance,
+            P::BifrostRefusals,
+            P::GatewayRequests,
+            P::GatewayRequestsByReplica,
+            P::GatewayDuration,
+            P::GatewayFailures,
+        ] {
+            let query = super::PanelQuery::of(panel);
+            for replica in [None, Some("wyrd-0")] {
+                let text = query.render(replica, 60);
+                assert!(!text.contains("__"), "{panel:?}: {text}");
+                assert_eq!(
+                    text.matches('{').count(),
+                    text.matches('}').count(),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.matches('(').count(),
+                    text.matches(')').count(),
+                    "{text}"
+                );
+                if let Some(replica) = replica {
+                    assert_eq!(
+                        text.matches(&format!("replica=\"{replica}\"")).count(),
+                        text.matches('{').count(),
+                        "{panel:?}: every selector filters the replica: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A recent view whose newest point is over a minute old is stale.
+    #[tokio::test]
+    async fn an_old_recent_sample_is_stale() {
+        let server = MockServer::start().await;
+        let old = Utc::now().timestamp() - 600;
+        Mock::given(method("POST"))
+            .respond_with(matrix(
+                json!([{"metric": {"replica": "wyrd-0"}, "values": [[old, "1"]]}]),
+            ))
+            .mount(&server)
+            .await;
+        let answer = source(&server)
+            .query(&request(MetricPanel::FleetReplicas))
+            .await
+            .expect("answers");
+        assert_eq!(answer.freshness, Freshness::Stale);
+    }
+}

@@ -410,13 +410,13 @@
       {/if}
     </div>
     <ActionNote state={openState} />
-    {#if query && !more}
+    {#if query && !more && onaction}
       <span class="query">
         <ActionButton
           variant="link"
           label="Open in Query"
           icon="↗"
-          state={onaction ? actions['record.open_in_query'] : { state: 'unavailable', reason: 'This host has no Query' }}
+          state={actions['record.open_in_query']}
           onclick={() => onaction?.({ name: 'record.open_in_query', input: query })}
         />
       </span>

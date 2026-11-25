@@ -304,9 +304,8 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(plot.getByRole('status')).toHaveTextContent('b: —');
   await fireEvent.keyDown(svg, { key: 'Home' });
   expect(plot.getByRole('status')).toHaveTextContent('a: 120 ms');
-  // Without a host, Open in Query is unavailable and says so.
-  expect(plot.getByRole('button', { name: 'Open in Query' })).toBeDisabled();
-  expect(plot.getByRole('alert')).toHaveTextContent('This host has no Query');
+  // Without a host handler, as on the Query page itself, there is no Open in Query.
+  expect(plot.queryByRole('button', { name: /Open in Query/ })).toBeNull();
   plot.unmount();
 
   // Up to twenty series keep their own line and a distinct dash and marker; past twenty, the smallest totals sum into "other".
@@ -1657,6 +1656,10 @@ test('TASK-004: Canonical signal interactions', async () => {
   await fireEvent.click(projected.getByRole('button', { name: /Open in Query/ }));
   expect(openAction).toHaveBeenLastCalledWith({ name: 'record.open_in_query', input: { sql: 'second', params: [] } });
   projected.unmount();
+  // Without a host handler, as on the Query page itself, there is no Open in Query.
+  const hostless = render(RecordTable, { ...read(['body_text'], 'first'), onaction: undefined } as never);
+  expect(hostless.queryByRole('button', { name: /Open in Query/ })).toBeNull();
+  hostless.unmount();
   // The footer states the returned extent, never an unread total; a service is a chip.
   const footed = render(RecordTable, { input: { signal: 'traces' }, result: populated });
   expect(footed.getByText(/^Showing 3\s+traces$/)).toBeInTheDocument();
@@ -2131,7 +2134,7 @@ test('Observe canvas colour roles and series composition', async () => {
 
   // With a host heading, the chart is two cards: the plot under the heading, then the selectable series summary.
   const heading = createRawSnippet(() => ({ render: () => '<h2>sim.latency</h2>' }));
-  const cards = render(Chart, { input: timeseries, result: { state: 'populated', data: series }, heading });
+  const cards = render(Chart, { input: timeseries, result: { state: 'populated', data: series }, heading, onaction: () => {} });
   const frames = cards.container.querySelectorAll('.chart > .frame');
   expect(frames).toHaveLength(2);
   expect(frames[0].querySelector('h2')).toHaveTextContent('sim.latency');

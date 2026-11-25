@@ -2,7 +2,8 @@
   One chart over read-only SQL: timeseries, bar, stat or table. A non-populated
   state renders EmptyState in place of the plot and never a value; a degraded
   terminal draws the plot with its partial notice. The footer names the exact
-  SQL and offers Open in Query with the executed binds. A timeseries lists its
+  SQL and, when the host handles it, offers Open in Query with the executed
+  binds; without a handler, such as on the Query page itself, there is no link. A timeseries lists its
   series with their latest, largest and mean plotted values; unticking a series
   hides its line, and the series keeps its style while hidden.
 
@@ -318,13 +319,13 @@
     {#if degraded && data}
       <span title={data.terminal.warnings.join(', ')}><StatusPill tone="warn" label="Partial result" /></span>
     {/if}
-    {#if !compact && !heading}
+    {#if !compact && !heading && onaction}
     <span class="open">
       <ActionButton
         variant="link"
         label="Open in Query"
         icon="↗"
-        state={onaction ? actions['chart.open_in_query'] : { state: 'unavailable', reason: 'This host has no Query' }}
+        state={actions['chart.open_in_query']}
         disabled={!executed}
         onclick={() => executed && onaction?.({ name: 'chart.open_in_query', input: executed })}
       />
@@ -484,11 +485,11 @@
             {lines.length} series{drawn.length < lines.length ? ` · ${drawn.length} shown` : ''}{identity ? ' · exact Latest, Max and Mean' : ''}
             <span class="actions">
               {#if drawn.length < lines.length}<button type="button" onclick={() => choose(new Set(lines.map((line) => line.key)))}>Show all</button>{/if}
-              {#if heading}
+              {#if heading && onaction}
                 <ActionButton
                   label="Open in Query"
                   icon="↗"
-                  state={onaction ? actions['chart.open_in_query'] : { state: 'unavailable', reason: 'This host has no Query' }}
+                  state={actions['chart.open_in_query']}
                   disabled={!executed}
                   onclick={() => executed && onaction?.({ name: 'chart.open_in_query', input: executed })}
                 />

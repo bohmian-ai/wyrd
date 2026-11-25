@@ -718,11 +718,22 @@ impl<'a> ExceptionPromotions<'a> {
     /// their text from it.
     #[must_use]
     pub fn from_attributes(attributes: impl Into<Attributes<'a>>) -> Self {
-        let attributes = attributes.into();
+        let [exception_type, message, stacktrace] = last_attributes(
+            attributes,
+            [
+                "exception.type",
+                "exception.message",
+                "exception.stacktrace",
+            ],
+        )
+        .map(|entry| match entry?.value {
+            ValueRef::String(text) => Some(text),
+            _ => None,
+        });
         Self {
-            exception_type: last_string_attribute(attributes, "exception.type"),
-            message: last_string_attribute(attributes, "exception.message"),
-            stacktrace: last_string_attribute(attributes, "exception.stacktrace"),
+            exception_type,
+            message,
+            stacktrace,
         }
     }
 
@@ -1161,6 +1172,32 @@ pub fn last_string_attribute<'a>(
     }
 }
 
+/// Find the last attribute entry carried by each of `keys`, in one pass.
+///
+/// Equivalent to calling [`last_attribute`] once per key: each slot holds that
+/// key's final occurrence whatever its value type, so a wrongly typed final
+/// entry still shadows an earlier string. The walk stops once every key is
+/// found.
+fn last_attributes<'a, const N: usize>(
+    attributes: impl Into<Attributes<'a>>,
+    keys: [&str; N],
+) -> [Option<Attribute<'a>>; N] {
+    let mut found = [None; N];
+    let mut missing = N;
+    for entry in attributes.into().iter().rev() {
+        if let Some(slot) = keys.iter().position(|key| *key == entry.key)
+            && found[slot].is_none()
+        {
+            found[slot] = Some(entry);
+            missing -= 1;
+            if missing == 0 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// Find the last attribute entry carried by `key`.
 #[must_use]
 pub fn last_attribute<'a>(
@@ -1231,8 +1268,9 @@ impl RecordCorrelation {
         attributes: impl Into<Attributes<'a>>,
         card_scope: Option<&[CardUid]>,
     ) -> Result<Self, &'static str> {
-        let attributes = attributes.into();
-        let card_uid = correlation_text(attributes, CARD_UID_ATTRIBUTE, CARD_UID_REJECTION)?
+        let [card_entry, run_entry] =
+            last_attributes(attributes, [CARD_UID_ATTRIBUTE, RUN_ID_ATTRIBUTE]);
+        let card_uid = entry_text(card_entry, CARD_UID_REJECTION)?
             .map(|text| {
                 let uid = CardUid::from_str(text).map_err(|_| CARD_UID_REJECTION)?;
                 if !card_scope.is_some_and(|scope| scope.contains(&uid)) {
@@ -1241,12 +1279,10 @@ impl RecordCorrelation {
                 Ok::<_, &'static str>(uid.to_string())
             })
             .transpose()?;
-        let run_id = correlation_text(attributes, RUN_ID_ATTRIBUTE, RUN_ID_REJECTION)?;
+        let run_id = entry_text(run_entry, RUN_ID_REJECTION)?;
         Ok(Self {
             card_uid,
-            run_id: run_id
-                .map(|text| RunId::from_string(text.to_owned()))
-                .map(|run| run.as_str().to_owned()),
+            run_id: run_id.map(|text| RunId::from_string(text.to_owned()).as_str().to_owned()),
         })
     }
 }
@@ -1274,7 +1310,20 @@ fn correlation_text<'a>(
     key: &str,
     wrong_type: &'static str,
 ) -> Result<Option<&'a str>, &'static str> {
-    match last_attribute(attributes, key) {
+    entry_text(last_attribute(attributes, key), wrong_type)
+}
+
+/// The text of one correlation entry, when present.
+///
+/// # Errors
+///
+/// Returns `wrong_type` when the entry carries any protocol value other than
+/// a string.
+fn entry_text<'a>(
+    entry: Option<Attribute<'a>>,
+    wrong_type: &'static str,
+) -> Result<Option<&'a str>, &'static str> {
+    match entry {
         None => Ok(None),
         Some(entry) => match entry.value {
             ValueRef::String(text) => Ok(Some(text)),
@@ -2158,5 +2207,68 @@ mod tests {
             last_string_attribute(&attributes, "service.name"),
             Some("last")
         );
+    }
+    /// Exception promotions take each key's final occurrence: a wrongly typed
+    /// final entry nulls an earlier string, and absent keys stay null.
+    #[test]
+    fn exception_promotions_read_each_final_occurrence() {
+        let attributes = vec![
+            attribute("exception.type", Value::StringValue("first".to_owned())),
+            attribute("exception.message", Value::StringValue("kept".to_owned())),
+            attribute("exception.type", Value::StringValue("last".to_owned())),
+            attribute(
+                "exception.stacktrace",
+                Value::StringValue("shadowed".to_owned()),
+            ),
+            attribute("exception.stacktrace", Value::IntValue(7)),
+        ];
+
+        let promotions = ExceptionPromotions::from_attributes(&attributes);
+
+        assert_eq!(
+            promotions,
+            ExceptionPromotions {
+                exception_type: Some("last"),
+                message: Some("kept"),
+                stacktrace: None,
+            }
+        );
+        assert_eq!(
+            ExceptionPromotions::from_attributes(&Vec::<KeyValue>::new()),
+            ExceptionPromotions::default()
+        );
+    }
+
+    /// A wrongly typed final Card UID is refused before the Run identifier is
+    /// read, and a wrongly typed final Run identifier shadows an earlier
+    /// string one.
+    #[test]
+    fn correlation_reads_final_occurrences_and_refuses_card_first() {
+        let both_wrong = vec![
+            attribute(RUN_ID_ATTRIBUTE, Value::IntValue(1)),
+            attribute(CARD_UID_ATTRIBUTE, Value::IntValue(2)),
+        ];
+        assert_eq!(
+            RecordCorrelation::extract(&both_wrong, None),
+            Err(CARD_UID_REJECTION)
+        );
+
+        let shadowed_run = vec![
+            attribute(RUN_ID_ATTRIBUTE, Value::StringValue("run-1".to_owned())),
+            attribute(RUN_ID_ATTRIBUTE, Value::BoolValue(true)),
+        ];
+        assert_eq!(
+            RecordCorrelation::extract(&shadowed_run, None),
+            Err(RUN_ID_REJECTION)
+        );
+
+        let final_run = vec![
+            attribute(RUN_ID_ATTRIBUTE, Value::BoolValue(true)),
+            attribute(RUN_ID_ATTRIBUTE, Value::StringValue("run-2".to_owned())),
+        ];
+        let correlation =
+            RecordCorrelation::extract(&final_run, None).expect("a final string run id");
+        assert_eq!(correlation.run_id.as_deref(), Some("run-2"));
+        assert_eq!(correlation.card_uid, None);
     }
 }

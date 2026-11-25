@@ -242,7 +242,10 @@ impl<'a> PricedModel<'a> {
         let Some(&(first, scale)) = candidates.first() else {
             return Rate::Missing;
         };
-        if candidates.iter().all(|(rate, _)| rate.min_input_tokens.is_none()) {
+        if candidates
+            .iter()
+            .all(|(rate, _)| rate.min_input_tokens.is_none())
+        {
             return Rate::Found(first, scale);
         }
         let Some(input) = input else {
@@ -593,7 +596,11 @@ fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
         rates.push(rate(dimension, price.get("base")?, None)?);
         for tier in price.get("tiers")?.as_array()? {
             let start = tier.get("start")?.as_u64()?;
-            rates.push(rate(dimension, tier.get("price")?, Some(start.checked_add(1)?))?);
+            rates.push(rate(
+                dimension,
+                tier.get("price")?,
+                Some(start.checked_add(1)?),
+            )?);
         }
     }
     (!rates.is_empty()).then_some(rates)
@@ -750,7 +757,10 @@ mod tests {
             Some("0.008")
         );
         // A tiered dimension with no input usage is unknown, never zero.
-        assert_eq!(cost(&[("output_tokens", "tokens", "1")]).as_deref(), Some("0.00001"));
+        assert_eq!(
+            cost(&[("output_tokens", "tokens", "1")]).as_deref(),
+            Some("0.00001")
+        );
         let tiered_output: Vec<GatewayPriceRate> = serde_json::from_value(json!([
             {"dimension": "output_tokens", "unit": "1m_tokens", "price": "1"},
             {"dimension": "output_tokens", "unit": "1m_tokens", "price": "2", "min_input_tokens": 10},
@@ -760,7 +770,10 @@ mod tests {
             rates: &tiered_output,
             ..price
         };
-        assert_eq!(tiered.cost(&usage(&[("output_tokens", "tokens", "5")])), None);
+        assert_eq!(
+            tiered.cost(&usage(&[("output_tokens", "tokens", "5")])),
+            None
+        );
     }
 
     /// The catalog prices adapters' models by match clause and start date,
@@ -787,9 +800,11 @@ mod tests {
                  "prices": {"input_mtok": {"base": 1.25, "tiers": [{"start": 200000, "price": 2.5}]}, "output_mtok": 10}}
             ]}
         ]);
-        let fetched = "2026-11-01T00:00:00Z".parse::<DateTime<Utc>>().expect("time");
-        let catalog = PriceCatalog::parse(document.to_string().as_bytes(), "abc", fetched)
-            .expect("catalog");
+        let fetched = "2026-11-01T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("time");
+        let catalog =
+            PriceCatalog::parse(document.to_string().as_bytes(), "abc", fetched).expect("catalog");
         assert_eq!(catalog.revision(), "abc");
         let at = |value: &str| value.parse::<DateTime<Utc>>().expect("timestamp");
         let now = at("2026-11-25T00:00:00Z");
@@ -808,7 +823,11 @@ mod tests {
             "2.5"
         );
         let before = catalog
-            .price(&ProviderAdapter::OpenAi, "gpt-4o-2024-08-06", at("2025-06-01T00:00:00Z"))
+            .price(
+                &ProviderAdapter::OpenAi,
+                "gpt-4o-2024-08-06",
+                at("2025-06-01T00:00:00Z"),
+            )
             .expect("earlier price");
         assert_eq!(
             before
@@ -819,10 +838,16 @@ mod tests {
             "5"
         );
         for unsupported in ["o-timed", "o-requests", "o-regex", "unknown"] {
-            assert_eq!(catalog.price(&ProviderAdapter::OpenAi, unsupported, now), None);
+            assert_eq!(
+                catalog.price(&ProviderAdapter::OpenAi, unsupported, now),
+                None
+            );
         }
         assert_eq!(catalog.price(&ProviderAdapter::Jev, "gpt-4o", now), None);
-        assert_eq!(catalog.price(&ProviderAdapter::Anthropic, "gpt-4o", now), None);
+        assert_eq!(
+            catalog.price(&ProviderAdapter::Anthropic, "gpt-4o", now),
+            None
+        );
 
         let gemini = catalog
             .price(&ProviderAdapter::Gemini, "gemini-2.5-pro", now)
@@ -846,7 +871,9 @@ mod tests {
             "pricing": [{"model": model, "version": "mine", "currency": "EUR", "effective_at": "2026-01-01T00:00:00Z",
                          "active": true, "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "1"}]}]
         }));
-        let empty = governance(json!({"limits": [], "budgets": [], "unknown_cost": "allow_unpriced", "pricing": []}));
+        let empty = governance(
+            json!({"limits": [], "budgets": [], "unknown_cost": "allow_unpriced", "pricing": []}),
+        );
         assert_eq!(
             PriceBook::new(&tenant, &deployments, Some(&catalog))
                 .select(&model, now)
@@ -859,7 +886,10 @@ mod tests {
                 .map(|price| price.version()),
             Some("catalog:abc")
         );
-        assert_eq!(PriceBook::new(&empty, &deployments, None).select(&model, now), None);
+        assert_eq!(
+            PriceBook::new(&empty, &deployments, None).select(&model, now),
+            None
+        );
 
         assert_eq!(
             PriceCatalog::parse(b"{}", "abc", fetched),

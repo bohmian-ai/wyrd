@@ -203,7 +203,10 @@ async fn serving(state: AppState) -> AppState {
 async fn replica(fixture: &PgFixture, dispatch: Arc<dyn ProviderDispatch>) -> AppState {
     serving(test_state(fixture).await.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -674,7 +677,10 @@ async fn managed_replica(
     let state = state.with_owners_for_test(|owners| owners.auth.kms = kms.clone());
     serving(state.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -1790,7 +1796,8 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         tenant,
         principal: &caller.principal,
         attribution: caller.attribution(),
-        governance: &snapshot.governance,
+        snapshot: &snapshot,
+        catalog: None,
         usage_bound: Some(&usage_bound),
         admitted_at,
         expires_at: admitted_at + TimeDelta::minutes(1),
@@ -1937,7 +1944,8 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             tenant,
             principal: &caller.principal,
             attribution: caller.attribution(),
-            governance: &snapshot.governance,
+            snapshot: &snapshot,
+            catalog: None,
             usage_bound: Some(&usage_bound),
             admitted_at,
             expires_at: admitted_at + TimeDelta::minutes(1),
@@ -2150,6 +2158,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -2919,6 +2928,7 @@ async fn http_replica(fixture: &PgFixture, tenant: DataTenantId, secret: &Path) 
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -3863,7 +3873,10 @@ async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_t
         "a disabled call records its metadata row and attempt span"
     );
     let row = self::captured(&scribe, response.call_id);
-    assert!(row["usage"].is_array(), "the disabled row carries accounting");
+    assert!(
+        row["usage"].is_array(),
+        "the disabled row carries accounting"
+    );
 
     GatewayAdministration::new(&state)
         .put_capture(
@@ -4193,9 +4206,10 @@ async fn gateway_correlation_is_authorized_before_dispatch_and_captured() {
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 2, "{refused:?}");
     assert!(
-        refused.iter().all(|row| row["error_code"]
-            == json!("WYRD_VALA_403_BIFROST_CARD_SCOPE")
-            && row["attempt_count"] == json!(0)),
+        refused.iter().all(
+            |row| row["error_code"] == json!("WYRD_VALA_403_BIFROST_CARD_SCOPE")
+                && row["attempt_count"] == json!(0)
+        ),
         "a refusal records its code and no attempt: {refused:?}"
     );
 }
@@ -4248,7 +4262,10 @@ async fn replica_with_fixture_catalog(
     let state = crate::test_support::test_app_state(postgres, storage, catalog)
         .with_owners_for_test(|owners| {
             owners.gateway = crate::components::gateway::Gateway::new(
-                crate::config::GatewayConfig::default(),
+                crate::config::GatewayConfig {
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                    ..crate::config::GatewayConfig::default()
+                },
                 GatewayEngine::new(
                     CredentialResolver::default(),
                     DeploymentHealth::default(),
@@ -5295,6 +5312,7 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             owners.gateway = crate::components::gateway::Gateway::new(
                 crate::config::GatewayConfig {
                     endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                     credential_bindings: std::collections::BTreeMap::from([(
                         wyrd_spec::ids::CredentialBindingName::new("canary-file").expect("binding"),
                         crate::config::GatewayCredentialBinding {

@@ -468,10 +468,7 @@ impl GatewayGovernancePolicy {
                 let field = format!("pricing[{index}].rates[{rate_index}]");
                 validate_text(&format!("{field}.dimension"), &rate.dimension)?;
                 validate_text(&format!("{field}.unit"), &rate.unit)?;
-                if !rates.insert((
-                    rate.dimension.as_str(),
-                    rate.min_input_tokens.unwrap_or(0),
-                )) {
+                if !rates.insert((rate.dimension.as_str(), rate.min_input_tokens.unwrap_or(0))) {
                     return Err(GatewayContractError::new(
                         field,
                         "duplicate dimension and input-token threshold",

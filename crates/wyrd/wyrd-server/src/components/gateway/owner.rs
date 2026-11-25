@@ -5,7 +5,7 @@
 //! execution engine every invocation entry shares, the per-tenant admission
 //! snapshot cache and its invalidation listener, the in-memory quota usage
 //! and its background persistence, the API-key exchange cache, per-tenant
-//! metadata recording health, and the tracker of in-flight call work that
+//! metadata recording health, the background price catalog, and the tracker of in-flight call work that
 //! shutdown drains.
 
 use std::sync::Arc;
@@ -16,7 +16,9 @@ use wyrd_gateway::GatewayEngine;
 use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
-use super::{GatewayApiKeys, GatewayRecorder, GatewaySnapshots, GatewayUsage};
+use super::{
+    GatewayApiKeys, GatewayPriceCatalogs, GatewayRecorder, GatewaySnapshots, GatewayUsage,
+};
 use crate::boot::ServerBootError;
 use crate::config::{DeploymentProfile, GatewayConfig};
 use crate::state::EngineWorker;
@@ -43,6 +45,9 @@ pub struct Gateway {
     api_keys: GatewayApiKeys,
     /// Per-tenant call metadata recording health on this replica.
     recorder: GatewayRecorder,
+    /// Price catalog revisions, refreshed by [`Self::refresh_worker`] and
+    /// shared with snapshot loads that resolve pinned revisions.
+    catalogs: Arc<GatewayPriceCatalogs>,
     /// In-flight call execution and accounting, including accounting that
     /// settles after a stream reached its caller.
     tasks: TaskTracker,
@@ -54,10 +59,12 @@ impl Gateway {
     /// `[kms]`, which leaves them unavailable).
     #[must_use]
     pub fn new(config: GatewayConfig, engine: GatewayEngine, kms: Option<Arc<WyrdKms>>) -> Self {
+        let catalogs = Arc::new(GatewayPriceCatalogs::new(config.price_catalog.clone()));
         Self {
             config: Arc::new(config),
             engine,
-            snapshots: Arc::new(GatewaySnapshots::new(kms)),
+            snapshots: Arc::new(GatewaySnapshots::new(kms, Arc::clone(&catalogs))),
+            catalogs,
             usage: Arc::default(),
             api_keys: GatewayApiKeys::default(),
             recorder: GatewayRecorder::default(),
@@ -142,6 +149,11 @@ impl Gateway {
         &self.recorder
     }
 
+    /// Price catalog revisions for analytics and pinned enforcement.
+    pub(crate) fn catalogs(&self) -> &GatewayPriceCatalogs {
+        &self.catalogs
+    }
+
     /// The API-key exchange cache of public gateway ingress.
     pub(crate) const fn api_keys(&self) -> &GatewayApiKeys {
         &self.api_keys
@@ -154,8 +166,8 @@ impl Gateway {
     }
 
     /// The gateway's background work over `postgres` until `shutdown`: the
-    /// snapshot invalidation listener, snapshot reloads, and quota usage
-    /// persistence and refresh. Snapshots serve only while the listener
+    /// snapshot invalidation listener, snapshot reloads, quota usage
+    /// persistence and refresh, and price catalog refresh. Snapshots serve only while the listener
     /// listens.
     pub(crate) fn refresh_worker(
         &self,
@@ -166,6 +178,7 @@ impl Gateway {
         let config = Arc::clone(&self.config);
         let snapshots = Arc::clone(&self.snapshots);
         let usage = Arc::clone(&self.usage);
+        let catalogs = Arc::clone(&self.catalogs);
         (
             "gateway_snapshot_cache",
             Box::pin(async move {
@@ -185,6 +198,7 @@ impl Gateway {
                     () = shutdown.cancelled() => {}
                     () = snapshots.watch(&postgres, shutdown.clone()) => {}
                     () = usage.run(&postgres, shutdown.clone()) => {}
+                    () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}
                 }
             }),

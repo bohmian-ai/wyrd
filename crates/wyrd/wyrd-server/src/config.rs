@@ -3043,6 +3043,63 @@ pub struct GatewayConfig {
     /// refuses any override at boot.
     #[serde(default)]
     pub endpoints: wyrd_gateway::BuiltinEndpoints,
+    /// Background price catalog source and refresh interval.
+    #[serde(default)]
+    pub price_catalog: GatewayPriceCatalogConfig,
+}
+
+/// `[gateway.price_catalog]`: where and how often the server refreshes the
+/// genai-prices catalog that prices models a tenant does not price itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPriceCatalogConfig {
+    /// Catalog document URL; the public genai-prices `data_slim.json` by
+    /// default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_url")]
+    pub url: Url,
+    /// Seconds between refreshes; hourly by default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_interval")]
+    pub refresh_interval_seconds: std::num::NonZeroU64,
+}
+
+impl GatewayPriceCatalogConfig {
+    /// The public genai-prices catalog.
+    fn default_url() -> Url {
+        Url::parse(
+            "https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/data_slim.json",
+        )
+        .expect("the default price catalog URL parses")
+    }
+
+    /// One hour.
+    const fn default_interval() -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(3_600).expect("3600 is non-zero")
+    }
+}
+
+impl GatewayPriceCatalogConfig {
+    /// A refresh aimed at an unreachable local address, so a test replica
+    /// that runs gateway background work never reaches the public catalog.
+    ///
+    /// # Panics
+    /// Never: the address is a literal URL.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offline_for_test() -> Self {
+        Self {
+            url: Url::parse("http://127.0.0.1:1/prices.json").expect("the literal URL parses"),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for GatewayPriceCatalogConfig {
+    fn default() -> Self {
+        Self {
+            url: Self::default_url(),
+            refresh_interval_seconds: Self::default_interval(),
+        }
+    }
 }
 
 /// One operator Environment binding and its assignment.

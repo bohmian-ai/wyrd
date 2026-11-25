@@ -802,7 +802,10 @@ impl GatewayCallPayloadV1 {
         }
         for (index, attempt) in self.attempts.iter().enumerate() {
             attempt.validate().map_err(|error| {
-                GatewayContractError::new(format!("attempts[{index}].{}", error.field), error.reason)
+                GatewayContractError::new(
+                    format!("attempts[{index}].{}", error.field),
+                    error.reason,
+                )
             })?;
         }
         validate_cost_pair(self.budget_cost.as_ref(), self.budget_currency.as_ref())
@@ -816,8 +819,9 @@ impl GatewayCallPayloadV1 {
             }
             return Ok(());
         }
-        validate_pricing_versions(self.budget_cost.as_ref(), &self.budget_pricing_versions)
-            .map_err(|error| GatewayContractError::new(format!("budget_{}", error.field), error.reason))
+        validate_pricing_versions(self.budget_cost.as_ref(), &self.budget_pricing_versions).map_err(
+            |error| GatewayContractError::new(format!("budget_{}", error.field), error.reason),
+        )
     }
 }
 
@@ -1146,7 +1150,8 @@ mod tests {
         value["attempts"] = json!([attempt.clone()]);
         assert_eq!(call_rejection(value), None);
         let mut value = call_payload();
-        value["attempts"] = Value::Array(vec![attempt.clone(); super::GATEWAY_CALL_ATTEMPTS_MAX + 1]);
+        value["attempts"] =
+            Value::Array(vec![attempt.clone(); super::GATEWAY_CALL_ATTEMPTS_MAX + 1]);
         assert_eq!(call_rejection(value).as_deref(), Some("attempts"));
         let mut invalid = attempt;
         invalid["cost"] = json!("1");
@@ -1155,9 +1160,15 @@ mod tests {
         assert_eq!(call_rejection(value).as_deref(), Some("attempts[0].cost"));
         let mut value = call_payload();
         value["budget_cost"] = json!("0.02");
-        assert_eq!(call_rejection(value.clone()).as_deref(), Some("budget_cost"));
+        assert_eq!(
+            call_rejection(value.clone()).as_deref(),
+            Some("budget_cost")
+        );
         value["budget_currency"] = json!("USD");
-        assert_eq!(call_rejection(value.clone()).as_deref(), Some("budget_pricing_versions"));
+        assert_eq!(
+            call_rejection(value.clone()).as_deref(),
+            Some("budget_pricing_versions")
+        );
         value["budget_pricing_versions"] = json!(["catalog:abc"]);
         assert_eq!(call_rejection(value), None);
     }

@@ -1365,7 +1365,10 @@ fn subset_pointers(wire: Wire) -> &'static [(&'static str, &'static [&'static st
                     "/input_tokens_details/cached_tokens",
                 ],
             ),
-            ("audio_input_tokens", &["/prompt_tokens_details/audio_tokens"]),
+            (
+                "audio_input_tokens",
+                &["/prompt_tokens_details/audio_tokens"],
+            ),
             (
                 "reasoning_output_tokens",
                 &[
@@ -1373,11 +1376,17 @@ fn subset_pointers(wire: Wire) -> &'static [(&'static str, &'static [&'static st
                     "/output_tokens_details/reasoning_tokens",
                 ],
             ),
-            ("audio_output_tokens", &["/completion_tokens_details/audio_tokens"]),
+            (
+                "audio_output_tokens",
+                &["/completion_tokens_details/audio_tokens"],
+            ),
         ],
         Wire::Anthropic => &[
             ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
-            ("cache_write_input_tokens", &["/cache_creation_input_tokens"]),
+            (
+                "cache_write_input_tokens",
+                &["/cache_creation_input_tokens"],
+            ),
         ],
         Wire::Google => &[
             (

@@ -324,11 +324,15 @@ fn tokens(input: u64, output: u64) -> Vec<GatewayUsageAmount> {
 /// Input and output totals followed by `(dimension, quantity)` subsets.
 fn tokens_with(input: u64, output: u64, subsets: &[(&str, u64)]) -> Vec<GatewayUsageAmount> {
     let mut amounts = tokens(input, output);
-    amounts.extend(subsets.iter().map(|(dimension, quantity)| GatewayUsageAmount {
-        dimension: (*dimension).to_owned(),
-        unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
-    }));
+    amounts.extend(
+        subsets
+            .iter()
+            .map(|(dimension, quantity)| GatewayUsageAmount {
+                dimension: (*dimension).to_owned(),
+                unit: "tokens".to_owned(),
+                quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+            }),
+    );
     amounts
 }
 
@@ -361,7 +365,10 @@ fn provider_usage_details_become_subset_dimensions() {
             tokens_with(
                 8,
                 5,
-                &[("cache_read_input_tokens", 2), ("reasoning_output_tokens", 4)],
+                &[
+                    ("cache_read_input_tokens", 2),
+                    ("reasoning_output_tokens", 4),
+                ],
             ),
         ),
         (
@@ -371,7 +378,10 @@ fn provider_usage_details_become_subset_dimensions() {
             tokens_with(
                 9,
                 2,
-                &[("cache_read_input_tokens", 3), ("cache_write_input_tokens", 5)],
+                &[
+                    ("cache_read_input_tokens", 3),
+                    ("cache_write_input_tokens", 5),
+                ],
             ),
         ),
         (
@@ -381,7 +391,10 @@ fn provider_usage_details_become_subset_dimensions() {
             tokens_with(
                 7,
                 3,
-                &[("cache_read_input_tokens", 6), ("reasoning_output_tokens", 1)],
+                &[
+                    ("cache_read_input_tokens", 6),
+                    ("reasoning_output_tokens", 1),
+                ],
             ),
         ),
         (
@@ -391,7 +404,11 @@ fn provider_usage_details_become_subset_dimensions() {
         ),
     ];
     for (wire, body, expected) in cases {
-        assert_eq!(super::usage(wire, &body).normalized, Some(expected), "{body}");
+        assert_eq!(
+            super::usage(wire, &body).normalized,
+            Some(expected),
+            "{body}"
+        );
     }
 }
 

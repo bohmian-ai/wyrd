@@ -12,16 +12,17 @@ mod api_keys;
 mod batches;
 mod caller;
 mod capture;
+mod catalog;
 pub(crate) mod ingress;
 mod invocation;
 mod ledger;
 mod multipart;
 mod owner;
-mod recorder;
 #[cfg(test)]
 mod pg_administration_tests;
 #[cfg(test)]
 mod pg_invocation_tests;
+mod recorder;
 pub(crate) mod routes;
 mod service;
 mod snapshots;
@@ -34,6 +35,7 @@ pub(crate) use caller::ServerWyrdGatewayCaller;
 pub use capture::CallCapture;
 #[cfg(test)]
 pub(crate) use capture::{recording, tests as capture_tests};
+pub use catalog::GatewayPriceCatalogs;
 pub use ingress::gateway_ingress_router;
 pub use invocation::{
     GatewayCallAttribution, GatewayCallContext, GatewayCallRequest, GatewayCallResponse,

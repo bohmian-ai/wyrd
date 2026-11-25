@@ -167,6 +167,9 @@ pub(crate) struct CallFacts {
     /// Ledger entries this call's accounting appended; empty when accounting
     /// failed, which leaves usage and cost unknown.
     pub(crate) entries: Vec<GatewayAccountingEntryV1>,
+    /// Budget-enforcement valuation, present only when it differs from the
+    /// analytics cost.
+    pub(crate) budget: Option<super::ledger::BudgetValuation>,
     /// Capture policy admitted with the call.
     pub(crate) policy: GatewayCapturePolicy,
     /// Authorized Run and Card attribution, its Card carrying the UID.
@@ -360,9 +363,12 @@ impl CallCapture {
             refused: facts.refused,
             timing: facts.timing,
             attempts,
-            budget_cost: None,
-            budget_currency: None,
-            budget_pricing_versions: std::collections::BTreeSet::new(),
+            budget_cost: facts.budget.as_ref().map(|budget| budget.cost.clone()),
+            budget_currency: facts.budget.as_ref().map(|budget| budget.currency.clone()),
+            budget_pricing_versions: facts
+                .budget
+                .map(|budget| budget.versions)
+                .unwrap_or_default(),
         };
         payload.validate().map_err(|_| CaptureDrop::Invalid)?;
         for (_, span) in &spans {
@@ -1385,6 +1391,7 @@ pub(crate) mod tests {
                 terminal_at: now,
             }],
             entries: Vec::new(),
+            budget: None,
             policy,
             subject: None,
             trace: None,
@@ -1839,7 +1846,10 @@ pub(crate) mod tests {
         let capture = CallCapture::from_facts(facts).expect("disabled capture keeps metadata");
         let attempts = &capture.payload.attempts;
         assert_eq!(
-            attempts.iter().map(|attempt| attempt.kind).collect::<Vec<_>>(),
+            attempts
+                .iter()
+                .map(|attempt| attempt.kind)
+                .collect::<Vec<_>>(),
             [
                 GatewayAttemptKind::Initial,
                 GatewayAttemptKind::Retry,
@@ -1948,7 +1958,11 @@ pub(crate) mod tests {
             ));
             facts.response = Ok(Some(response.clone()));
             let kept = CallCapture::from_facts(facts).expect("metadata is kept");
-            assert_eq!(kept.payload_drop(), Some(CaptureDrop::Payload), "{response}");
+            assert_eq!(
+                kept.payload_drop(),
+                Some(CaptureDrop::Payload),
+                "{response}"
+            );
             assert_eq!(kept.response, None, "{response}");
             assert!(kept.payload.payload_object_refs.is_empty(), "{response}");
         }

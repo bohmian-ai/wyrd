@@ -97,6 +97,7 @@ fn gateway_config(tenant: DataTenantId) -> GatewayConfig {
     };
     GatewayConfig {
         endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+        price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
         credential_bindings: BTreeMap::from([
             (
                 CredentialBindingName::new("openai-env").expect("binding name"),
@@ -619,6 +620,9 @@ async fn gateway_managed_secret_renewal_keeps_the_key_and_loses_races() {
         &gateway_config(tenant),
         tenant,
         Some(&kms),
+        &super::GatewayPriceCatalogs::new(
+            crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+        ),
     )
     .await
     .expect("a fresh load opens the stored envelope");
@@ -653,6 +657,9 @@ async fn gateway_managed_secret_renewal_keeps_the_key_and_loses_races() {
         &gateway_config(tenant),
         tenant,
         Some(&kms),
+        &super::GatewayPriceCatalogs::new(
+            crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+        ),
     )
     .await
     .expect("a fresh load opens the stored envelope");

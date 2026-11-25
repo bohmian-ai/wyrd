@@ -250,6 +250,8 @@ struct AdmittedCall {
     request_id: RequestId,
     /// Immutable admitted configuration, shared with the tenant snapshot cache.
     snapshot: Arc<GatewayTenantSnapshot>,
+    /// Price catalog revision active for analytics at admission.
+    catalog: Option<Arc<wyrd_gateway::PriceCatalog>>,
     /// Operation request body.
     body: RequestJson,
     /// Route and uploaded files of an Images or Audio call.
@@ -321,7 +323,8 @@ impl AdmittedCall {
             tenant: self.tenant,
             principal: &self.principal,
             attribution: self.attribution,
-            governance: &self.snapshot.governance,
+            snapshot: &self.snapshot,
+            catalog: self.catalog.as_deref(),
             usage_bound: self.usage_bound.as_deref(),
             admitted_at: self.admitted_at,
             expires_at: self.expires_at,
@@ -795,6 +798,7 @@ impl<'a> GatewayInvocation<'a> {
             attribution: caller.attribution(),
             request_id: caller.request_id.clone(),
             snapshot,
+            catalog: self.state.gateway.catalogs().active(),
             body: request.body,
             media: request.media,
             batch: request.batch,
@@ -1253,6 +1257,7 @@ impl<'a> GatewayInvocation<'a> {
             timing,
             attempts: execution.attempts.clone(),
             entries: entries.map(<[_]>::to_vec).unwrap_or_default(),
+            budget: None,
             policy: policy.clone(),
             subject: call.subject.clone(),
             trace: call.trace.clone(),
@@ -1278,7 +1283,12 @@ impl<'a> GatewayInvocation<'a> {
     /// unreserved, and the outbox owns encoding and delivery. `body` is the
     /// call's request body, moved in so capture redacts and encodes it
     /// without a copy.
-    async fn capture(state: &AppState, call: &AdmittedCall, body: RequestJson, mut facts: CallFacts) {
+    async fn capture(
+        state: &AppState,
+        call: &AdmittedCall,
+        body: RequestJson,
+        mut facts: CallFacts,
+    ) {
         let tenant = call.tenant;
         let work = async {
             let mut unavailable = None;
@@ -1372,6 +1382,7 @@ impl<'a> GatewayInvocation<'a> {
             },
             attempts: Vec::new(),
             entries: Vec::new(),
+            budget: None,
             policy: snapshot.capture.clone(),
             subject: None,
             trace: wyrd_telemetry::continued_context(),
@@ -1387,7 +1398,12 @@ impl<'a> GatewayInvocation<'a> {
                 Err(CaptureDrop::Shed)
             }
         });
-        record(self.state.gateway.recorder(), tenant, refusal.call_id, result);
+        record(
+            self.state.gateway.recorder(),
+            tenant,
+            refusal.call_id,
+            result,
+        );
     }
 
     /// Records the terminal request, attempt, routing, usage, and cost
@@ -1639,6 +1655,10 @@ impl CallTask {
             None,
             timing,
         );
+        facts.budget = accounted
+            .as_ref()
+            .ok()
+            .and_then(|accounted| accounted.budget.clone());
         let outcome = match &accounted {
             Ok(_) => execution.outcome,
             Err(error) => {
@@ -1732,9 +1752,8 @@ impl CallTask {
             last.terminal_at = end.terminal_at;
             last.usage = end.usage;
         }
-        let since_receipt = |at: std::time::Instant| {
-            millis(at.saturating_duration_since(self.received.into_std()))
-        };
+        let since_receipt =
+            |at: std::time::Instant| millis(at.saturating_duration_since(self.received.into_std()));
         let call_timing = GatewayCallTimingV1 {
             admission_ms: Some(millis(self.spawned.duration_since(self.received))),
             provider_wait_ms: Some(millis(timing.until_last_byte(end.last_byte))),
@@ -1781,7 +1800,7 @@ impl CallTask {
             }
         }
         let entries = priced.as_ref().ok().map(|priced| priced.entries.as_slice());
-        let facts = GatewayInvocation::facts(
+        let mut facts = GatewayInvocation::facts(
             &self.call,
             operation,
             self.ingress,
@@ -1791,6 +1810,10 @@ impl CallTask {
             custody,
             call_timing,
         );
+        facts.budget = priced
+            .as_ref()
+            .ok()
+            .and_then(|priced| priced.budget.clone());
         GatewayInvocation::observe(operation, self.received, end.outcome, &accounted, entries);
         let started = std::time::Instant::now();
         let body = std::mem::take(&mut self.call.body);

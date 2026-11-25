@@ -703,6 +703,12 @@ enum Next {
 }
 
 impl GatewayEngine {
+    /// Replica-local deployment health, whose cooldown status reports.
+    #[must_use]
+    pub const fn health(&self) -> &DeploymentHealth {
+        &self.health
+    }
+
     /// Composes the engine from its resolver, health map, and dispatch seam.
     #[must_use]
     pub fn new(
@@ -1219,6 +1225,7 @@ mod tests {
                 json!({"mode": "disabled", "payload_fields": [], "version": 1}),
             )
             .expect("capture"),
+            enforcement_prices: None,
         }
     }
 

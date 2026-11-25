@@ -392,15 +392,15 @@ fn has_content(wire: Wire, event: &Value) -> bool {
                         .any(|member| present(choice.pointer(&format!("/delta/{member}"))))
                 })
         }
-        Wire::Anthropic => {
-            event.get("type") == Some(&Value::from("content_block_delta"))
-        }
+        Wire::Anthropic => event.get("type") == Some(&Value::from("content_block_delta")),
         Wire::Google => array(event.get("candidates")).iter().any(|candidate| {
-            array(candidate.pointer("/content/parts")).iter().any(|part| {
-                present(part.get("text"))
-                    || present(part.get("functionCall"))
-                    || present(part.get("function_call"))
-            })
+            array(candidate.pointer("/content/parts"))
+                .iter()
+                .any(|part| {
+                    present(part.get("text"))
+                        || present(part.get("functionCall"))
+                        || present(part.get("function_call"))
+                })
         }),
     }
 }
@@ -1146,21 +1146,60 @@ mod tests {
     #[test]
     fn first_content_is_an_answer_delta_not_a_lifecycle_event() {
         let content = [
-            (Wire::OpenAi, json!({"choices": [{"delta": {"content": "Hi"}}]})),
-            (Wire::OpenAi, json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]})),
-            (Wire::OpenAi, json!({"type": "response.output_text.delta", "delta": "Hi"})),
-            (Wire::Anthropic, json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}})),
-            (Wire::Google, json!({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]})),
-            (Wire::Google, json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "f"}}]}}]})),
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"content": "Hi"}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.output_text.delta", "delta": "Hi"}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "f"}}]}}]}),
+            ),
         ];
         let lifecycle = [
-            (Wire::OpenAi, json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]})),
-            (Wire::OpenAi, json!({"choices": [], "usage": {"prompt_tokens": 1}})),
-            (Wire::OpenAi, json!({"type": "response.created", "response": {}})),
-            (Wire::OpenAi, json!({"type": "response.output_text.delta", "delta": ""})),
-            (Wire::Anthropic, json!({"type": "message_start", "message": {}})),
-            (Wire::Anthropic, json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}})),
-            (Wire::Google, json!({"candidates": [{"content": {"parts": [{"text": ""}]}}]})),
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [], "usage": {"prompt_tokens": 1}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.created", "response": {}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.output_text.delta", "delta": ""}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "message_start", "message": {}}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": ""}]}}]}),
+            ),
             (Wire::Jev, json!({"answer": "Hi"})),
         ];
         for (wire, event) in content {

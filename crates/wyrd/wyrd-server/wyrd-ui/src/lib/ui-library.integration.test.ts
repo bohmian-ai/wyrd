@@ -3052,3 +3052,113 @@ deferred('TASK-007: refused, recovered and superseded GitHub deliveries read as 
   // Reading started no execution, judged nothing again and sent GitHub nothing: no retry of the refusal, no update of the waiting one's Check.
   expect(await counted()).toEqual(recorded);
 });
+
+deferred('TASK-007: a pinned earlier review set and its member keep their recorded GitHub delivery through every host after the queue row is removed and the pull request moves on', async ({ server }) => {
+  // Setup: `acme/api` runs `ci-gate` on pull request 7. Head A is reviewed and waits; head B supersedes it before it starts and passes once CI publishes.
+  const github = server.githubApp;
+  const admin = await connectGithub(server);
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  const connection = await GithubConnection.connect({ client: admin });
+  await cards.declareFromPath(fixture('cards/deferred_evidence/repository.yaml'));
+  const api = (await declarePolicy(cards, github.host, 'acme/api', 'gated')).name;
+  const review = (key: string) => connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, key);
+  github.setPullRequest(1, 7, 'b1'.repeat(20), REVIEW_HEAD);
+  const earlier = await review('task-007-pinned');
+  github.setPullRequest(1, 7, 'b1'.repeat(20), 'b3'.repeat(20));
+  const later = await review('task-007-newer');
+  const [member] = earlier.executions;
+  const newer = await verify.Execution.connect(later.executions[0], { client: admin });
+  await vi.waitFor(async () => expect((await newer.status()).waiting).toContain('ci'), { timeout: 30_000, interval: 200 });
+  await (await verify.Evidence.connect({ client: admin })).publish('ci', { status: 'green' }, { repository: 'acme/api', commit: 'b3'.repeat(20) });
+  expect((await newer.wait({ timeoutMs: 30_000 })).outcome.verdict).toBe('passed');
+  const before = await (await verify.Execution.connect(member, { client: admin })).status();
+  expect([before.status, before.github_delivery, before.pull_request?.generation]).toEqual(['cancelled', { status: 'pending' }, earlier.generation]);
+
+  // Action: the member's scheduling row is removed, then the pull request receives a new head while the pinned link is open.
+  server.removeSettledExecutionRow(member);
+  github.setPullRequest(1, 7, 'b1'.repeat(20), 'c4'.repeat(20));
+  expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
+  const PINNED = { repository: api, number: 7, generation: earlier.generation };
+  const MEMBER = { executionId: member, node: 'none' };
+  const range = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
+
+  // A viewer of the `api` family only, with no Verifier or GitHub configuration grant, and a viewer of `web` alone.
+  const viewer = async (name: string, family: string) =>
+    WyrdClient.connect({ credential: (await principals.createServicePrincipal({ name, assignments: [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: family } } } }] })).credential });
+  const reader = await viewer('pinned-reader', api);
+  const outsider = await viewer('pinned-outsider', 'web');
+  const mcp = await mcpOver(server.baseUrl, reader);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(reader)], ['mcp', mcp.executor]] as const) {
+      // Read twice, as a refresh would: the pinned set stays the earlier one while the plain link has moved on, and its member keeps its own recorded delivery.
+      for (const read of ['first', 'refresh']) {
+        const sets = await vi.waitFor(
+          async () => {
+            server.flushBifrost();
+            const loaded = await loadReviewSets(PINNED, { executor, range });
+            if (loaded.result.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(loaded.result)}`);
+            expect(loaded.result.data.sets, `${host} ${read}`).toHaveLength(3);
+            return loaded.result.data;
+          },
+          { timeout: 30_000, interval: 500 }
+        );
+        expect(sets.current, `${host} ${read}`).not.toBe(earlier.generation);
+        expect(sets.selected?.generation, `${host} ${read}`).toBe(earlier.generation);
+        expect(sets.selected?.members.map(({ execution_id, status }) => [execution_id, status]), `${host} ${read}`).toEqual([[member, 'cancelled']]);
+        const shown = data(await loadExecution(MEMBER, { executor }), `${host} ${read}`);
+        for (const field of ['status', 'pull_request', 'result', 'github_delivery'] as const) expect(shown.status[field], `${host} ${read} ${field}`).toEqual(before[field]);
+      }
+    }
+  } finally {
+    await mcp.close();
+  }
+
+  // A custom app's server reads the same pinned set and member with its own key, and never returns the key.
+  for (const [component, input] of [['ReviewSets', PINNED], ['VerificationExecution', MEMBER]] as const) {
+    const answer = await loadExamplePanel({ request: new Request('http://app.test/view/load', { method: 'POST', body: JSON.stringify({ component, input, range }) }) } as never);
+    const text = await answer.text();
+    expect(text).not.toContain(server.apiKey);
+    expect(JSON.parse(text), component).toMatchObject(
+      component === 'ReviewSets'
+        ? { result: { state: 'populated', data: { selected: { generation: earlier.generation, members: [{ execution_id: member }] } } } }
+        : { result: { state: 'populated', data: { status: { status: 'cancelled', github_delivery: { status: 'pending' }, pull_request: { generation: earlier.generation } } } } }
+    );
+  }
+
+  // The built `ui://wyrd/view` artifact draws the pinned set and the member's pending delivery through host tools/call alone, answered by the real MCP server as the reader.
+  const artifactHost = new Client({ name: 'wyrd-ui-artifact-host', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
+  await artifactHost.connect(new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { fetch: reader.httpAuth }));
+  try {
+    const doc = {
+      version: 'wyrd.view/v1',
+      catalogId: 'wyrd.ui/v1',
+      range,
+      panels: [
+        { id: 'sets', component: 'ReviewSets', input: PINNED },
+        { id: 'member', component: 'VerificationExecution', input: MEMBER }
+      ]
+    };
+    const built = await appBridgeView(doc, async (name, args) => ((await artifactHost.callTool({ name, arguments: args })).structuredContent ?? {}) as object);
+    const panel = (id: string) => built.document.querySelector(`[data-panel="${id}"]`) as Element;
+    await vi.waitFor(() => expect(panel('member').querySelector('[data-github-delivery]')).toHaveAttribute('data-github-delivery', 'pending'));
+    await vi.waitFor(() => expect(panel('sets').querySelectorAll('.outs tbody tr')).toHaveLength(1));
+    expect(panel('sets').querySelector('.setrow[aria-current="true"]')?.textContent).toContain(earlier.generation.slice(0, 8));
+    expect(panel('member').querySelector('[data-github-delivery]')).not.toHaveTextContent('queued');
+    // Every MCP tool it called is a read tool.
+    const reads = ['verification.get_execution', 'cards.get', 'bifrost.query', 'verification.list_invocations'];
+    expect(built.calls.map((call) => call.name).filter((name) => !reads.includes(name))).toEqual([]);
+  } finally {
+    await artifactHost.close();
+  }
+
+  // A reader without the `api` grant finds neither the member nor the pinned set, and reads no provider detail.
+  const refused = await loadExecution(MEMBER, { executor: nodeExecutor(outsider) });
+  expect(refused.result).toMatchObject({ state: 'error', problem: { code: 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND' } });
+  const unseen = await loadReviewSets(PINNED, { executor: nodeExecutor(outsider), range });
+  // The pinned set reads exactly as a pull request that was never reviewed.
+  const neverReviewed = await loadReviewSets({ repository: api, number: 99 }, { executor: nodeExecutor(admin), range });
+  expect(unseen.result).toEqual(neverReviewed.result);
+  expect(unseen.result.state).toBe('empty');
+  for (const answer of [refused, unseen]) expect(JSON.stringify(answer.result)).not.toMatch(/github_delivery|acme\/api|b1b1b1/);
+});

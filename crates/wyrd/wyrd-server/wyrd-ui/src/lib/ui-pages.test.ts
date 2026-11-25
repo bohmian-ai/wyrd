@@ -1709,6 +1709,8 @@ test('Query state round-trips through the URL, and an example binds its range', 
   const handed = readQuery(new URL(`http://ui.test/t/acme/query?sql=SELECT+%241&params=${encodeURIComponent('[42]')}&back=%2Ft%2Facme%2Fobserve&view=profile&request=${REQUEST}&limit=100`), now);
   expect(handed).toMatchObject({ sql: 'SELECT $1', params: [42], ranged: false, back: '/t/acme/observe', view: 'profile', request: REQUEST, limit: 100 });
   expect(readQuery(new URL(`http://ui.test/t/acme/query?${writeQuery(handed)}`), now)).toEqual(handed);
+  // Handed-off range binds are the range the picker shows.
+  expect(readQuery(new URL(`http://ui.test/t/acme/query?sql=SELECT+%241%2C%242&params=${encodeURIComponent('["2026-10-19T00:00:00.000Z","2026-10-19T12:00:00.000Z"]')}`), now).range).toEqual({ from: '2026-10-19T00:00:00.000Z', to: '2026-10-19T12:00:00.000Z' });
   // A foreign back link, an unknown limit, view or request id fall back to the defaults.
   expect(readQuery(new URL('http://ui.test/t/acme/query?back=https%3A%2F%2Fevil.test&limit=7&view=x&request=nope'), now)).toMatchObject({ back: undefined, limit: 1000, view: 'table', request: undefined });
 });

@@ -139,6 +139,9 @@ export function rangeBinds(sql: string, params: readonly QueryParam[], range: Pi
   return next;
 }
 
+/** An ISO-8601 UTC instant, as range binds are written. */
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
 /** Read the workbench state from `url`; anything malformed falls back to its default. */
 export function readQuery(url: URL, now = Date.now()): QueryState {
   const search = url.searchParams;
@@ -161,6 +164,9 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   } catch {
     // Malformed binds fall back to the range's.
   }
+  // Handed-off binds carry their own range as $1/$2; the picker shows that range, not a default it never applied.
+  const [lower, upper] = params ?? [];
+  const bound = !search.has('from') && !search.has('last') && typeof lower === 'string' && typeof upper === 'string' && ISO.test(lower) && ISO.test(upper) && Date.parse(lower) < Date.parse(upper);
   const limit = LIMITS.find((each) => String(each) === search.get('limit')) ?? 1000;
   const view = VIEWS.find((each) => each === search.get('view')) ?? 'table';
   const request = search.get('request') ?? undefined;
@@ -170,7 +176,7 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
     example,
     params: params ?? rangeBinds(sql, [], range, now),
     ranged: params === undefined,
-    range,
+    range: bound ? { from: lower, to: upper } : range,
     limit,
     view,
     request: request && UUID.test(request) ? request : undefined,

@@ -10,7 +10,7 @@
   import { enhance, deserialize } from '$app/forms';
   import { replaceState } from '$app/navigation';
   import { EmptyState, RecordTable, type Problem, type QueryParam, type QueryResult } from 'wyrd-ai-ui';
-  import { rowsCsv } from 'wyrd-ai-ui/loaders';
+  import { rowsCsv, wyrdProblem } from 'wyrd-ai-ui/loaders';
   import TimePicker, { type PickedRange, type Zone } from '$lib/TimePicker.svelte';
   import {
     EXAMPLES,
@@ -124,7 +124,7 @@
     try {
       const answer = deserialize(await (await fetch('?/describe', { method: 'POST', body, headers: { accept: 'application/json', 'x-sveltekit-action': 'true' } })).text());
       const value = (answer.type === 'success' || answer.type === 'failure' ? answer.data : undefined) as { described?: unknown; problem?: Problem } | undefined;
-      described[key] = value?.problem ?? (value?.described ? describedColumns(value.described as never) : { code: 'WYRD_UI_DESCRIBE_FAILED', title: 'The table could not be described' });
+      described[key] = value?.problem ?? (value?.described ? describedColumns(value.described as never) : wyrdProblem('upstream', `${key} could not be described`));
     } catch {
       delete described[key];
     }

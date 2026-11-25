@@ -160,13 +160,15 @@ Give each implementer this instruction with concrete paths and identities:
 
 > Work only in `<task-worktree>` on `<task-branch>` using `$wyrd-implement`
 > (and `$wyrd-ui` for UI). Implement `changes/active/wyrd-ui-refresh/tasks/<task>.md`
-> against its approved SPEC-wyrd-ui-refresh revision (revision-3 amendment
-> requires maintainer approval before execution). You own this task's complete
+> against its approved SPEC-wyrd-ui-refresh revision. Apply the maintainer hard
+> rules below (mock fidelity; UI Bifrost query audit) to every page and route you
+> add or touch. You own this task's complete
 > capability and its evidence. Other implementers are working in separate worktrees;
 > do not revert their changes. Follow the orchestrator's shared-file ownership and
-> real dependency handoffs. Run the task's ordered scenarios test-first and update
-> their evidence in place. Reuse current owners. Return IMPLEMENTED with immutable
-> diff/candidate reference, proof, TDD status and limits; do not review yourself or
+> real dependency handoffs. Implement in cohesive increments under the current
+> `$wyrd-implement`, covering every scenario, and update their evidence in place.
+> Bug fixes start from a failing regression test where practical. Reuse current owners. Return IMPLEMENTED with immutable
+> diff/candidate reference, proof and limits; do not review yourself or
 > launch reviewers. On a supplied validated remediation, fix it in this worktree
 > with `$wyrd-implement`, preserving previously satisfied behavior.
 
@@ -189,6 +191,12 @@ Supply the reviewer:
 - Exact task base and candidate commits, actual cumulative diff and scenario evidence.
 - Integrated predecessor identities and any prior review/finding/remediation paths.
 - Applicable authority and scoped owners; no requested verdict.
+- The maintainer hard rules below as review criteria. An unjustified mock difference
+  is a finding. For every UI route that reads Bifrost, the reviewer independently
+  counts the actual queries per page load and interaction from the load functions and
+  BFF routes. It reports fan-out, repeated reads, missing tenant/time pruning
+  predicates, aggregation outside SQL, inexact aggregates or a missing query-count
+  regression test.
 
 Use an immutable review checkout/detached worktree where practical; the task source
 must not change during review. Reports/remediation files go under a new packet
@@ -217,8 +225,8 @@ selection and omission reasons belong in the verdict as the skill requires.
 
 After two unsuccessful remediation reviews, report the unresolved cause and
 convergence options under the review skill before attempting another redesign.
-Do not auto-pass or endlessly restart a full audit. Behavioral acceptance and TDD
-compliance are reported separately; later green tests do not invent historical RED.
+Do not auto-pass or endlessly restart a full audit. Review assesses required behavioral proof,
+not per-scenario TDD order; records never invent historical RED.
 No worker or reviewer may weaken assertions, ignore tests or add policy scope to
 force acceptance.
 
@@ -366,3 +374,72 @@ version ranges are allocated per task (wyrd-sql and vala-sql).
 - 2026-11-25, TASK-004→TASK-008 seam: `usage_source` matches BifrostNamespace
   exhaustively. Whichever of 004/008 integrates second adds
   `BifrostNamespace::Rum => UsageSource::OtherManaged`.
+- 2026-11-25, maintainer: API-key sign-in returns 500 "role … is corrupt" for a
+  hyphenated role name seeded by `scopedApiKey`. Workarounds are rejected; TASK-002
+  fixes the root cause at the shared auth owner, test-first. The fix is either
+  read-side acceptance or a stable create-time refusal, as the authority decides.
+
+### Maintainer hard rules — 2026-11-25
+
+These are implementation and review rules for every task in this packet. Implementers
+apply them (see Implementer invocation), and each Codex task review checks them
+(see Codex task review). They are packet rules, not repository skill changes:
+
+1. **The mock is the source of truth for implemented UIs.** Production pages are held
+   against `design/mock/`. Mock elements are not dropped or simplified for convenience.
+   Shared components are extended to match. A deviation needs a contradicting spec or
+   security rule cited in evidence. Reviews treat an unjustified mock gap as a finding.
+2. **Every UI route that queries Bifrost is audited for correctness and speed.** Each
+   task enumerates the per-page-load and per-interaction queries of every route it adds
+   or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
+   runs independent reads concurrently, and proves partition-pruning predicates and
+   exact aggregates. It adds a query-count regression test and records a
+   page → queries table in evidence. At integration the orchestrator audits the
+   remaining UI Bifrost routes that no task touched.
+- 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant
+  admin Settings page, "Data expiration", in the existing Secrets list pattern: a row
+  per expirable table with policy, effective horizon and inline set/clear. This ruling
+  is its reference in place of a mock. TASK-009 Forge selection reads the live
+  Iceberg snapshot's manifests, pruned by manifest-list partition summaries. It does
+  not read vala.file_list, because rewrite outputs have no file_list rows.
+- 2026-11-25, maintainer, TASK-004 Usage: the page shows the spec's 8 server sources in
+  the mock's layout; the UI never regroups them into the mock's 4 groups. The Retained
+  storage card shows "Stored, compressed" from a server-owned measure. "Accepted data
+  it holds" and "Compression" show "Not measured". Stored bytes come from the live
+  Iceberg snapshot's data files plus the tenant object inventory, never from summing
+  vala.file_list.
+- 2026-11-25, TASK-007: requested query profiles are recorded by the Oracle through a
+  `QueryProfileRecorder` on `OracleBuildConfig`, at the terminal settle and on
+  pre-stream failures, so timeouts before the first batch still reach history.
+  Integration with TASK-003 checks the shared seams in oracle/mod.rs and query_stream.rs.
+- 2026-11-25, maintainer, TASK-002 Overview: the Service description line is shown as
+  the mock does. `CardSummary` gains `description: Option<String>`, projected from
+  `ServiceSpec.description` for Service Cards only and None for every other kind. It is
+  filled in the same list read and carried through every SDK and wyrd-design.md.
+- 2026-11-25, maintainer, mock deviations (standing rule): implementations follow the
+  mock. A deviation is allowed only where the mock shows data the server does not
+  surface or have, or where the spec forbids the element. Accepted for TASK-001: no
+  "NEEDS ATTENTION" header pill (REQ-003); no artifact Download link and no "space"
+  metadata row; no Model "verified by" for Service-bound Verifiers (the Drift section
+  names them); p95 not threshold-coloured; the Drift note reads "last 30d".
+- 2026-11-25, maintainer: Change Requests no longer exist in Wyrd. Remove the Service
+  page's Change Requests section; it is not built as an empty state.
+- 2026-11-25, maintainer: spec revision 4 removes Change Requests (REQ-002 action and
+  New Change Request button, REQ-003 Service section, verification table). TASK-001
+  drops S01c and the Change Request links in S02b; its implementer edits the task file
+  on its branch.
+- 2026-11-25, maintainer: the revised `$wyrd-spec`, `$wyrd-plan`, `$wyrd-implement` and
+  `$wyrd-task-review` skills (and TESTING.md, changes/implementation-execution.md,
+  changes/spec-driven-development.md) govern the remaining work. Scenarios define
+  coverage, not execution order. Increments are cohesive, and native artifacts are
+  built once and reused. Review judges behavioral proof, not a per-scenario TDD
+  verdict. Earlier "strictly test-first" notes in this plan are superseded.
+- 2026-11-25, maintainer: spec revision 4 approval confirmed. Process for TASK-002–009:
+  (1) each implementer sends a midpoint check-in before finishing a page or route: its
+  page → queries plan and its list of mock differences; (2) before invoking Codex, the
+  orchestrator checks that every spec-named surface (HTTP, CLI, each SDK, MCP where
+  shipped, UI) exists, that changed Rust items have rustdoc and `# Errors`, that
+  candidate-bound records of the scoped checks exist, that the query-count regression
+  test exists and that mock differences are listed with rulings, and returns gaps to
+  the implementer without review; (3) no rule changes reach in-flight tasks unless the
+  maintainer asks.

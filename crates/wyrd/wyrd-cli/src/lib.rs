@@ -28,6 +28,7 @@ mod operator_connection;
 mod platform;
 mod principal;
 pub mod query;
+mod rum;
 /// `wyrd server`: verified installation of official server releases.
 pub mod server;
 #[cfg(unix)]

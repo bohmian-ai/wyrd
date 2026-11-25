@@ -19,6 +19,8 @@ mod operator_journey;
 mod principal_journey;
 #[path = "query_server_journey.rs"]
 mod query_server_journey;
+#[path = "rum_journey.rs"]
+mod rum_journey;
 #[path = "secret_sources.rs"]
 mod secret_sources;
 /// `wyrd server install` against a mock release service.

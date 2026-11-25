@@ -1,7 +1,8 @@
 # Wyrd UI refresh: orchestrator implementation plan
 
-Status: proposed execution plan. Contract: [SPEC-wyrd-ui-refresh revision 2](spec.md),
-approved by the maintainer on 2026-11-25. Exactly eight implementation tasks.
+Status: proposed execution plan. Contract: [SPEC-wyrd-ui-refresh revision 3](spec.md),
+approved by the maintainer on 2026-11-25 (revision 2 approved earlier that day);
+the 2026-11-25 maintainer amendment adds TASK-009. Exactly nine implementation tasks.
 This document schedules and coordinates those tasks; the spec alone defines
 behavior and each task owns its acceptance/evidence entries.
 
@@ -14,26 +15,27 @@ Git commits/pushes. At execution launch establish caller authorization for local
 worktree/branch/candidate-commit/integration operations once. Never infer permission
 to push, publish, deploy or delete existing worktrees from task approval.
 
-## Eight tasks and their actual dependencies
+## Nine tasks and their actual dependencies
 
 | Task | Complete outcome | Start | Inputs needed before full task review |
 |---|---|---|---|
 | [TASK-001](tasks/TASK-001-core-pages.md) | Home; exact Service, Model and Data overview pages and actions | Existing baseline | None |
 | [TASK-002](tasks/TASK-002-observe.md) | Observe Overview, signal drill-downs, GenAI removal and Save as dashboard | Existing telemetry | TASK-003 dashboard creation for the copy journey |
 | [TASK-003](tasks/TASK-003-saved-analytics.md) | Durable definitions/revisions/sharing, common execution, Service Charts and Observe Dashboards | Existing contracts/Oracle/view engine | TASK-001 Service host/exact selection |
-| [TASK-004](tasks/TASK-004-usage.md) | Meter/recovery/shared object path, aggregate delivery/read clients and Usage UI | Existing Scribe/storage | None |
+| [TASK-004](tasks/TASK-004-usage.md) | Meter/recovery/shared object path, aggregate delivery/read clients and Usage UI | Existing Scribe/storage | TASK-009 for S05b physical-expiry proof only |
 | [TASK-005](tasks/TASK-005-gateway.md) | Gateway metadata, pricing/pinned budgets, controls, quota presentation and Secrets-linked UI | Existing Gateway/Secrets | None |
-| [TASK-006](tasks/TASK-006-platform-performance.md) | Safe native server traces, platform metrics/read APIs and Performance/trace UI | Existing tracing/auth/outbox | None |
-| [TASK-007](tasks/TASK-007-query.md) | Query workbench, actual executed profiles/history, chart/query saving | Existing Oracle/query page | TASK-003 definitions/save APIs and Service population handoff |
-| [TASK-008](tasks/TASK-008-rum.md) | Browser SDK/relay ingestion, source-map tooling, tenant analysis/explorer | Existing auth/storage/signals | TASK-003 shared analytics and TASK-004 event/source-artifact accounting |
+| [TASK-006](tasks/TASK-006-platform-performance.md) | Safe native server traces, platform metrics/read APIs and Performance/trace UI | Existing tracing/auth/outbox | TASK-009 for S01b physical-expiry proof only |
+| [TASK-007](tasks/TASK-007-query.md) | Query workbench, actual executed profiles/history, chart/query saving | Existing Oracle/query page | TASK-003 definitions/save APIs and Service population handoff; TASK-009 for S02b physical-expiry proof only |
+| [TASK-008](tasks/TASK-008-rum.md) | Browser SDK/relay ingestion, source-map tooling, tenant analysis/explorer | Existing auth/storage/signals | TASK-003 shared analytics and TASK-004 event/source-artifact accounting; TASK-009 for S05a event physical-expiry proof only |
+| [TASK-009](tasks/TASK-009-expiration.md) | Tenant-configured generic background table expiration: HTTP policy API, CLI, tenant-admin Settings panel and Forge integration | Existing catalog/Forge/SQL | None; consumers supply their own table wiring proof |
 
 Each task includes the server, contract, migrations, generated/client projections,
 UI and tests its outcome requires. Internal scenario ordering is not another
-set of tasks. Do not split these eight into separate backend/frontend/foundation
+set of tasks. Do not split these nine into separate backend/frontend/foundation
 work items without a new maintainer instruction. Review-produced remediation
 records repair the original task; they are not additional feature tracks.
 
-All eight may begin independent scenarios concurrently, subject to machine capacity
+All nine may begin independent scenarios concurrently, subject to machine capacity
 and shared-file ownership. Before a consumer's dependent scenario runs, integrate
 the real producer output into the change branch and update that consumer worktree.
 Publish contract changes early for coordination, but fixture contracts and an
@@ -47,7 +49,12 @@ flowchart LR
   T3 --> T2[002 Observe]
   T3 --> T7[007 Query]
   T3 --> T8[008 RUM]
-  T4[004 Usage] --> T8
+  T9[009 Expiration] --> T4[004 Usage]
+  T9 --> T6[006 Platform]
+  T9 --> T7
+  T9 --> T8
+  T9 --> C[Integrated closeout]
+  T4 --> T8
   T4 --> C[Integrated closeout]
   T5[005 Gateway] --> C
   T6[006 Platform] --> C
@@ -67,9 +74,20 @@ requires TASK-004 before full task review: event/source-artifact accounting proo
 cannot be deferred to closeout. SDK, ingestion and source-map work may still start
 independently; closeout rechecks the integrated seam after task PASS.
 
+TASK-009 has no start/review predecessor. Its generic mechanism is proved through
+existing catalog/Forge fixtures, without waiting for consumer task review.
+TASK-004 S05b, TASK-006 S01b, TASK-007 S02b and TASK-008 S05a wait for its reviewed
+output only for physical-expiry proof; their other scenarios remain independent.
+This keeps TASK-004 → TASK-008 acyclic. Read-time visibility stays in TASK-006/007;
+source-artifact cleanup stays with TASK-008's object inventory/storage owner.
+Revision 3 is approved, so TASK-009 executes;
+existing revision-2 execution identities/evidence are preserved. TASK-004/006/007/008
+retain `spec_revision: 2` as their original execution base; their amended physical-
+expiry scenarios additionally require TASK-009 output.
+
 ## Orchestrator responsibilities
 
-1. Read the approved spec, finalized design, eight tasks and repository workflow.
+1. Read the approved spec, finalized design, nine tasks and repository workflow.
    Confirm the spec revision and preserve all existing packet/mock/local changes.
    The current baseline is `24b19868e`, including PR #244. Fetching newer main or
    changing that baseline is a caller decision, not a requirement of this plan.
@@ -106,20 +124,21 @@ Do not create a new product readiness or approval process.
 
 Worktrees isolate edits, not domain semantics, test services or build resources.
 Each implementer owns its task's feature files. The orchestrator coordinates the
-following collision points rather than creating a ninth implementation task:
+following collision points without creating further implementation tasks:
 
 | Shared owner | Coordination |
 |---|---|
 | Card detail route | TASK-001 owns overview composition; TASK-003 integrates its Charts placement after the host lands. Do not replace each other's page. |
 | Query route | TASK-003 first adds minimal structured Service-context handoff; TASK-007 consumes/preserves it when completing the workbench. Serialize edits to this route. |
 | Observe layout | TASK-002 owns Overview/nav removal; TASK-003 owns dashboard destination; TASK-008 owns RUM destination. Integrate small navigation changes sequentially through existing layout. |
-| Tenant Settings and platform shell | TASK-004 adds Usage, TASK-005 Gateway and TASK-006 platform Performance to the merged shell owners. Never copy the mock shell into production. |
+| Tenant Settings and platform shell | TASK-004 adds Usage, TASK-005 Gateway and TASK-006 platform Performance and TASK-009 the tenant-admin expiration panel to the merged shell owners. Never copy the mock shell into production. |
 | Oracle and query protocol | TASK-003 owns Service population restrictions; TASK-007 owns executed profiling. Coordinate shared entry-point/codec changes before editing; compose both on the updated baseline. |
 | ScribeOutbox/peer/catalog/boot | TASK-004 aggregate delivery, TASK-005 metadata, TASK-006 private diagnostics and TASK-007/TASK-008 recording reuse the same owners. Serialize overlapping hunks; no parallel pipeline or common-file overwrite. |
-| SQL migrations | Allocate unique ordered migration identities before authoring; each task owns its migration. Never edit an applied migration or renumber a reviewed migration without rechecking affected setup. |
+| Forge and expiration policy | TASK-009 owns the new generic expiration strategy, durable tenant/table policy, declaration validation and shared API/client contract. TASK-004/006/007/008 own their table eligibility/configuration inputs; coordinate catalog/boot/Forge/vala-sql roots before edits. No caller-specific expiry job or hot-path policy lookup. |
+| SQL migrations | Allocate unique ordered migration identities before authoring; each task owns its migration. TASK-009 reserves `20261125009000`–`20261125009999` in the owning SQL trees. Never edit an applied migration or renumber a reviewed migration without rechecking affected setup. |
 | Spec/auth/catalog/generated roots | Domain types live in their own modules; registration, permissions, generated exports/error catalogs and schema roots are integrated sequentially. Regenerate from canonical sources after integration, never hand-merge generated content. |
 | Architecture and docs | Domain tasks own their relevant sections; serialize overlapping sections and keep one authoritative contract. The approved narrow SYSTEM_OWNER extension is explicit, not an inferred tenant-access exception. |
-| Shared browser/test fixtures | Extend existing fixtures at their owner; avoid eight competing changes to the same support file. Reserve an integration window for shared harness updates. |
+| Shared browser/test fixtures | Extend existing fixtures at their owner; avoid nine competing changes to the same support file. Reserve an integration window for shared harness updates. |
 
 Before conflicting edits, the worker tells the orchestrator the shared file and
 needed change. The orchestrator assigns the edit window/owner and communicates the
@@ -133,7 +152,7 @@ serialize all Cargo-backed commands against it as TESTING.md requires. Separate
 outputs can run concurrently only within available RAM/CPU/disk. Serialize any
 repository service lifecycle commands that would stop/reset another worker's
 Postgres/identity/storage fixtures; preserve isolated per-test databases. Do not
-run eight broad gate jobs or synthetic load generators on the same host.
+run nine broad gate jobs or synthetic load generators on the same host.
 
 ## Implementer invocation
 
@@ -141,7 +160,9 @@ Give each implementer this instruction with concrete paths and identities:
 
 > Work only in `<task-worktree>` on `<task-branch>` using `$wyrd-implement`
 > (and `$wyrd-ui` for UI). Implement `changes/active/wyrd-ui-refresh/tasks/<task>.md`
-> against approved SPEC-wyrd-ui-refresh revision 2. You own this task's complete
+> against its approved SPEC-wyrd-ui-refresh revision. Apply the maintainer hard
+> rules below (mock fidelity; UI Bifrost query audit) to every page and route you
+> add or touch. You own this task's complete
 > capability and its evidence. Other implementers are working in separate worktrees;
 > do not revert their changes. Follow the orchestrator's shared-file ownership and
 > real dependency handoffs. Run the task's ordered scenarios test-first and update
@@ -165,10 +186,16 @@ or a single unvalidated reviewer summary for that skill.
 
 Supply the reviewer:
 
-- Repository/task review worktree and original task path, approved spec revision 2.
+- Repository/task review worktree and original task path and applicable approved spec revision.
 - Exact task base and candidate commits, actual cumulative diff and scenario evidence.
 - Integrated predecessor identities and any prior review/finding/remediation paths.
 - Applicable authority and scoped owners; no requested verdict.
+- The maintainer hard rules below as review criteria. An unjustified mock difference
+  is a finding. For every UI route that reads Bifrost, the reviewer independently
+  counts the actual queries per page load and interaction from the load functions and
+  BFF routes. It reports fan-out, repeated reads, missing tenant/time pruning
+  predicates, aggregation outside SQL, inexact aggregates or a missing query-count
+  regression test.
 
 Use an immutable review checkout/detached worktree where practical; the task source
 must not change during review. Reports/remediation files go under a new packet
@@ -229,10 +256,16 @@ At integration, exercise actual connections:
   remain eventually visible; TASK-006 fleet views use closed existing registries.
 - TASK-008 browser trace correlation remains tenant-authorized; TASK-006 platform
   navigation has no path into tenant Observe, Query or RUM data.
+- TASK-009 policy API → Forge expiration → existing snapshot/object cleanup;
+  TASK-004 usage, TASK-006 private traces, TASK-007 query profiles and TASK-008
+  RUM consume declared eligibility and the correct tenant/deployment policy.
+  Prove their actual stored files leave live snapshots only when eligible while
+  concurrent ingest and query retain their existing paths; visibility windows,
+  usage accounting custody and other tenants remain protected.
 
 These seams instantiate existing spec obligations; they add no feature contract.
 They supplement completed task proof, not defer TASK-008 accounting beyond its review.
-The final candidate must retain all eight task verdicts and proof tied to its
+The final candidate must retain all nine task verdicts and proof tied to its
 integrated contents, including corrected mock comparisons for approved pages.
 
 ## Verification runners and evidence discipline
@@ -282,7 +315,7 @@ to the maintainer for that instruction. Keep all packets and mocks intact.
 
 ## Enterprise handoff
 
-There are eight OSS tasks, not a ninth enterprise feature task. Approved SaaS
+There are nine OSS tasks; TASK-009 is generic expiration, not an enterprise feature task. Approved SaaS
 billing mock/policy ownership remains in wyrd-enterprise. TASK-004 exports the
 stable core consumption/freshness/cutoff contract; preserve the enterprise mock
 and packets and hand that contract to the enterprise owner. Do not implement SaaS
@@ -298,9 +331,73 @@ or history authority AND current source permissions. Bundled acceptance entries
 are divided into smaller ordered cycles inside the same tasks. These changes
 correct scheduling/proof without adding product requirements.
 
+## Maintainer amendment — 2026-11-25
+
+Revision 3 (approved 2026-11-25) adds REQ-031 and TASK-009 for generic background expiration. This
+supersedes the earlier eight-task count and the execution decision that no new
+expiry owner was in scope. Customer retention policy is configured by tenant
+admins; deployment-owned system policy stays deployment-configured. Forge owns
+physical table expiry; existing snapshot/GC safeguards and TASK-006/007 read-time
+windows remain. TASK-009 is assigned to impl-009.
+The original eight execution rows and historical decisions below are retained.
+
 ## Execution record
 
-Not started. No worktrees, task commits, implementation agents or task reviewers
-have been launched by writing this plan. At launch, record actual assignments,
-base/candidate/integration hashes, dependency outputs and verdict/remediation links
-here. Detailed RED/GREEN/proof remains in each task's acceptance entries.
+Launched 2026-11-25. Caller authorized local branches, worktrees, candidate
+commits and sequential local merges into `change/wyrd-ui-refresh`; no push.
+Change snapshot `e262ec5d7` (baseline `24b19868e` + committed packet). All eight
+implementers run concurrently with worktree-local Cargo targets. Migration
+version ranges are allocated per task (wyrd-sql and vala-sql).
+
+| Task | Implementer | Worktree | Branch | Base | Candidate | Status | Migration range | Review |
+|---|---|---|---|---|---|---|---|---|
+| TASK-001 | impl-001 | `../wyrd-ui-refresh-TASK-001` | `task/wyrd-ui-refresh/TASK-001` | `e262ec5d7` | — | in_progress | `20261125001000`–`20261125001999` | — |
+| TASK-002 | impl-002 | `../wyrd-ui-refresh-TASK-002` | `task/wyrd-ui-refresh/TASK-002` | `e262ec5d7` | — | in_progress | `20261125002000`–`20261125002999` | — |
+| TASK-003 | impl-003 | `../wyrd-ui-refresh-TASK-003` | `task/wyrd-ui-refresh/TASK-003` | `e262ec5d7` | — | in_progress | `20261125003000`–`20261125003999` | — |
+| TASK-004 | impl-004 | `../wyrd-ui-refresh-TASK-004` | `task/wyrd-ui-refresh/TASK-004` | `e262ec5d7` | — | in_progress | `20261125004000`–`20261125004999` | — |
+| TASK-005 | impl-005 | `../wyrd-ui-refresh-TASK-005` | `task/wyrd-ui-refresh/TASK-005` | `e262ec5d7` | — | in_progress | `20261125005000`–`20261125005999` | — |
+| TASK-006 | impl-006 | `../wyrd-ui-refresh-TASK-006` | `task/wyrd-ui-refresh/TASK-006` | `e262ec5d7` | — | in_progress | `20261125006000`–`20261125006999` | — |
+| TASK-007 | impl-007 | `../wyrd-ui-refresh-TASK-007` | `task/wyrd-ui-refresh/TASK-007` | `e262ec5d7` | — | in_progress | `20261125007000`–`20261125007999` | — |
+| TASK-008 | impl-008 | `../wyrd-ui-refresh-TASK-008` | `task/wyrd-ui-refresh/TASK-008` | `e262ec5d7` | — | in_progress | `20261125008000`–`20261125008999` | — |
+| TASK-009 | impl-009 | `../wyrd-ui-refresh-TASK-009` | `task/wyrd-ui-refresh/TASK-009` | `52851447b` | — | in_progress | `20261125009000`–`20261125009999` | — |
+
+### Orchestrator decisions
+
+- 2026-11-25, TASK-008 S05a: no Bifrost row/partition expiry owner exists; Forge
+  expires only snapshots and orphans. Per REQ-028 ("existing policies… do not invent
+  a hidden RUM default") and bifrost-design ("without an established retention
+  horizon, retain"), `bifrost.rum.events` follows the existing Bifrost retention.
+  Artifact expiry uses object storage/inventory. No new expiry owner is in scope;
+  the limit is recorded in evidence. TASK-004/006/007 were told to raise any
+  physical-expiry mechanism with the orchestrator before building one.
+- 2026-11-25, TASK-004→TASK-008 seam: `usage_source` matches BifrostNamespace
+  exhaustively. Whichever of 004/008 integrates second adds
+  `BifrostNamespace::Rum => UsageSource::OtherManaged`.
+- 2026-11-25, maintainer: API-key sign-in returns 500 "role … is corrupt" for a
+  hyphenated role name seeded by `scopedApiKey`. Workarounds are rejected; TASK-002
+  fixes the root cause at the shared auth owner, test-first. The fix is either
+  read-side acceptance or a stable create-time refusal, as the authority decides.
+
+### Maintainer hard rules — 2026-11-25
+
+These are implementation and review rules for every task in this packet. Implementers
+apply them (see Implementer invocation), and each Codex task review checks them
+(see Codex task review). They are packet rules, not repository skill changes:
+
+1. **The mock is the source of truth for implemented UIs.** Production pages are held
+   against `design/mock/`. Mock elements are not dropped or simplified for convenience.
+   Shared components are extended to match. A deviation needs a contradicting spec or
+   security rule cited in evidence. Reviews treat an unjustified mock gap as a finding.
+2. **Every UI route that queries Bifrost is audited for correctness and speed.** Each
+   task enumerates the per-page-load and per-interaction queries of every route it adds
+   or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
+   runs independent reads concurrently, and proves partition-pruning predicates and
+   exact aggregates. It adds a query-count regression test and records a
+   page → queries table in evidence. At integration the orchestrator audits the
+   remaining UI Bifrost routes that no task touched.
+- 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant
+  admin Settings page, "Data expiration", in the existing Secrets list pattern: a row
+  per expirable table with policy, effective horizon and inline set/clear. This ruling
+  is its reference in place of a mock. TASK-009 Forge selection reads the live
+  Iceberg snapshot's manifests, pruned by manifest-list partition summaries. It does
+  not read vala.file_list, because rewrite outputs have no file_list rows.

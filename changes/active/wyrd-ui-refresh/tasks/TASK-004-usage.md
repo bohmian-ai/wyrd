@@ -5,7 +5,7 @@ spec: SPEC-wyrd-ui-refresh
 spec_revision: 2
 obligations: [REQ-001, REQ-012, REQ-013, REQ-014, REQ-015, REQ-016, REQ-030]
 start_after: []
-review_after: []
+review_after: [TASK-009]
 ---
 
 # Background ingress accounting and tenant Usage
@@ -228,7 +228,7 @@ Evidence: pending implementation.
 
 Maps: REQ-001, REQ-016.
 
-Exercise accounting cutoff, legacy staged records, late original-hour projection and configured history retention. Assert no fabricated backfill and the specified late-hour/expiry behavior.
+Exercise accounting cutoff, legacy staged records, late original-hour projection and configured history retention. Assert no fabricated backfill and the specified late-hour/expiry behavior. TASK-009 owns physical expiry under REQ-031; this scenario consumes its reviewed Forge/policy output with the explicit 13-calendar-month default/minimum and longer configurable accounting retention.
 
 Proof owner/tier: Real read API/client/browser journey, retention/SQL integration and matched light/dark responsive Usage mock;
 

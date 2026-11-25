@@ -81,6 +81,7 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::usage::{UsageQuery, UsageReport};
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
     BifrostTableDescription, BifrostTableEntry, CancelRunningQueryRequest,
@@ -348,6 +349,8 @@ fn contracts() -> Value {
         GithubConnectionView,
         GithubPullRequestReviewRequest,
         GithubPullRequestReviewResponse,
+        UsageQuery,
+        UsageReport,
         SpanRecord,
     )
     .into_iter()

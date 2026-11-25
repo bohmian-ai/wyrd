@@ -321,7 +321,7 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
             add_lengths(out, valid, |row| array.as_string_view().value(row).len());
         }
         DataType::Binary => {
-            add_lengths(out, valid, |row| array.as_binary::<i32>().value(row).len())
+            add_lengths(out, valid, |row| array.as_binary::<i32>().value(row).len());
         }
         DataType::LargeBinary => {
             add_lengths(out, valid, |row| array.as_binary::<i64>().value(row).len());
@@ -329,7 +329,13 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
         DataType::BinaryView => {
             add_lengths(out, valid, |row| array.as_binary_view().value(row).len());
         }
-        DataType::FixedSizeBinary(width) => add_fixed(array, *width as u64, out),
+        DataType::FixedSizeBinary(width) => {
+            add_fixed(
+                array,
+                u64::try_from(*width).map_err(|error| error.to_string())?,
+                out,
+            );
+        }
         DataType::List(child) => add_list(array.as_list::<i32>(), child, out)?,
         DataType::LargeList(child) => add_list(array.as_list::<i64>(), child, out)?,
         DataType::FixedSizeList(child, width) => {
@@ -364,8 +370,10 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
             let offsets = map.value_offsets();
             for (row, size) in out.iter_mut().enumerate() {
                 if map.is_valid(row) {
-                    let range = offsets[row] as usize..offsets[row + 1] as usize;
-                    *size += values[range].iter().sum::<u64>();
+                    let start = usize::try_from(offsets[row]).map_err(|error| error.to_string())?;
+                    let end =
+                        usize::try_from(offsets[row + 1]).map_err(|error| error.to_string())?;
+                    *size += values[start..end].iter().sum::<u64>();
                 }
             }
         }

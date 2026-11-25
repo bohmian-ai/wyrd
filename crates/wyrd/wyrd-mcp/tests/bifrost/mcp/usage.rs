@@ -1,0 +1,110 @@
+//! Tier-1 journey: an agent reads its tenant's usage over `/mcp`.
+//!
+//! An administrator reads the tenant's hourly usage through `usage.read` on a
+//! real `rmcp` client and gets the same report contract HTTP and the SDKs
+//! serve; a caller without `usage:read` and an over-long range are refused
+//! with their stable codes.
+
+/// The Postgres-backed half of the usage journey.
+mod pg_tests {
+    use crate::connectivity::{McpJourneyError, discover, problem, structured, transport};
+
+    use chrono::{TimeDelta, Utc};
+    use rmcp::ClientServiceExt as _;
+    use rmcp::model::CallToolRequestParams;
+    use secrecy::ExposeSecret as _;
+    use serde_json::{Value as JsonValue, json};
+    use wyrd_client::transport::credential::ResolvedCredential;
+    use wyrd_testing::WyrdTestServer;
+
+    /// The `usage.read` call over `hours` hours ending now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the arguments are not an object.
+    fn read(hours: i64) -> Result<CallToolRequestParams, McpJourneyError> {
+        let now = Utc::now();
+        let arguments = json!({
+            "from": (now - TimeDelta::hours(hours)).to_rfc3339(),
+            "to": now.to_rfc3339(),
+            "granularity": "hour",
+        });
+        Ok(CallToolRequestParams::new("usage.read")
+            .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
+    }
+
+    /// An administrator reads a provisional hourly report covering every
+    /// source; an editor is refused for lacking `usage:read`, and an hourly
+    /// range beyond 31 days is refused as invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns server startup, bootstrap, MCP transport, or tool-call failures.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_agent_reads_its_tenant_usage() -> Result<(), McpJourneyError> {
+        let server = WyrdTestServer::start_bound().await?;
+        let key =
+            |bootstrap: &wyrd_testing::Bootstrap| -> Result<ResolvedCredential, McpJourneyError> {
+                Ok(ResolvedCredential::ApiKey(
+                    bootstrap
+                        .api_key()
+                        .ok_or("a service bootstraps with a machine key")?
+                        .expose_secret()
+                        .to_owned()
+                        .into(),
+                ))
+            };
+        let admin = server
+            .bootstrap_service("mcp-usage-admin", &["admin"])
+            .await?;
+        let agent =
+            ().serve_with_lifecycle(transport(&server, key(&admin)?, None)?, discover())
+                .await?;
+
+        let report = structured(agent.call_tool(read(2)?).await?)?;
+        assert_eq!(report["meter_version"], 1);
+        assert_eq!(report["granularity"], "hour");
+        assert_eq!(report["provisional"], true, "a range reaching now may grow");
+        let sources: Vec<&str> = report["totals"]
+            .as_array()
+            .ok_or("totals is an array")?
+            .iter()
+            .filter_map(|total| total["source"].as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                "traces",
+                "logs",
+                "metrics",
+                "verification",
+                "gateway",
+                "custom_data",
+                "object_content",
+                "other_managed"
+            ]
+        );
+        assert!(report["freshness"].get("pending_summaries").is_some());
+
+        let invalid = problem(agent.call_tool(read(24 * 40)?).await?)?;
+        assert_eq!(invalid["code"], JsonValue::from("WYRD_SPEC_400_VALIDATION"));
+
+        let editor = server
+            .bootstrap_service("mcp-usage-editor", &["editor"])
+            .await?;
+        let refused =
+            ().serve_with_lifecycle(transport(&server, key(&editor)?, None)?, discover())
+                .await?
+                .call_tool(read(2)?)
+                .await?;
+        assert_eq!(
+            problem(refused)?["code"],
+            JsonValue::from("WYRD_PERMISSION_403_DENIED_RBAC")
+        );
+
+        agent.cancel().await?;
+        server.shutdown().await?;
+        Ok(())
+    }
+}

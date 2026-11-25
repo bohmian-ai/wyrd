@@ -297,6 +297,7 @@ mod pg_tests {
                 "gateway.get_capture_policy",
                 "gateway.get_provider_credential",
                 "gateway.get_provider_deployment",
+                "usage.read",
                 "wyrd.guide",
                 "principals.revoke_credential",
                 "principals.set_workload_restriction",

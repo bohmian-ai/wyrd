@@ -39,6 +39,30 @@ pub enum BifrostError {
     )]
     RunningQueryNotFound,
 
+    /// No executed profile is retained for the authenticated tenant and
+    /// request: the query was not profiled, its recording was lost, or it
+    /// aged past the deployment's profile retention.
+    #[error("query profile not found")]
+    #[wyrd_error(
+        code = "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND",
+        status = 404,
+        title = "Query profile not found",
+        remediation = "Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails."
+    )]
+    QueryProfileNotFound,
+
+    /// The caller may not reopen this executed profile: it neither created
+    /// the query nor holds query-history authority, or it no longer holds
+    /// every source permission the query relied on.
+    #[error("query profile forbidden")]
+    #[wyrd_error(
+        code = "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN",
+        status = 403,
+        title = "Query profile forbidden",
+        remediation = "Reopen a profile you created, or ask for audit:read history authority; either way you must still hold read access to every table, Card, and payload the query read."
+    )]
+    QueryProfileForbidden,
+
     /// Current Oracle owners reported contradictory lifecycle authority.
     #[error("running query ownership conflict")]
     #[wyrd_error(

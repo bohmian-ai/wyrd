@@ -12,6 +12,7 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
     SubjectColumns, advance_authorization_revision, insert_role_binding, role_by_name,
 };
+use wyrd_sql::queries::analytics::analytics_asset_exists;
 use wyrd_sql::queries::cards::card_scopes;
 use wyrd_sql::queries::github_installations::github_installation;
 
@@ -74,7 +75,7 @@ pub async fn validate_assignments(
 /// An exact Card version must be a registered UID of the scope's kind and
 /// name, deleted versions included, so retained history stays grantable; a
 /// Bifrost table must be registered under the scope's catalog and schema;
-/// a GitHub connection must be the tenant's own. Tenant-wide, family,
+/// a GitHub connection and an analytics asset must be the tenant's own. Tenant-wide, family,
 /// schema, gateway and tool scopes name no stored object and always pass,
 /// so a family grant keeps covering future versions.
 ///
@@ -106,6 +107,9 @@ async fn target_exists(
             .await
             .map_err(store_error)?
             .is_some_and(|slot| slot.connection_id == id.as_uuid()),
+        PermissionScope::Analytics(id) => analytics_asset_exists(conn, id.as_uuid())
+            .await
+            .map_err(store_error)?,
         PermissionScope::All
         | PermissionScope::Card(CardPermissionScope::Family { .. })
         | PermissionScope::Bifrost(BifrostPermissionScope::Schema(_))

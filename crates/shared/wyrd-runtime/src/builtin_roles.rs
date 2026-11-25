@@ -94,6 +94,25 @@ const APPROVER: &[Operation] = &[
 /// Explicit tenant audit-history read; nothing else.
 const AUDITOR: &[Operation] = &[op(Resource::Audit, Action::Read)];
 
+/// Read one shared analytics definition. Bound at one asset's scope to share
+/// it; reading never confers the telemetry the definition queries.
+const ANALYTICS_READER: &[Operation] = &[op(Resource::Analytics, Action::Read)];
+
+/// [`ANALYTICS_READER`] plus saving revisions and archiving.
+const ANALYTICS_EDITOR: &[Operation] = &[
+    op(Resource::Analytics, Action::Read),
+    op(Resource::Analytics, Action::Write),
+];
+
+/// [`ANALYTICS_EDITOR`] plus granting access and reassigning maintenance.
+/// Bound tenant-wide, it is tenant asset management: recovering orphaned
+/// assets without any Bifrost or Card authority.
+const ANALYTICS_MANAGER: &[Operation] = &[
+    op(Resource::Analytics, Action::Read),
+    op(Resource::Analytics, Action::Write),
+    op(Resource::Analytics, Action::ManageAccess),
+];
+
 /// Source of truth for Wyrd's per-tenant builtin roles.
 ///
 /// Bundles, not a ladder. Only `admin` (through `*`, tenant scope only)
@@ -131,6 +150,21 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
         description: "Read the audit log",
         operations: AUDITOR,
     },
+    BuiltinRole {
+        name: "analytics_reader",
+        description: "Read a shared saved query, chart or dashboard",
+        operations: ANALYTICS_READER,
+    },
+    BuiltinRole {
+        name: "analytics_editor",
+        description: "Read and save a shared saved query, chart or dashboard",
+        operations: ANALYTICS_EDITOR,
+    },
+    BuiltinRole {
+        name: "analytics_manager",
+        description: "Read, save and manage access to saved analytics",
+        operations: ANALYTICS_MANAGER,
+    },
 ];
 
 /// Deterministic UUID for a tenant-scoped builtin role row.
@@ -150,7 +184,7 @@ mod tests {
     use wyrd_spec::envelope::CardKind;
     use wyrd_spec::ids::CardName;
 
-    use super::{BUILTIN_ROLES, builtin_role_uuid};
+    use super::{Action, BUILTIN_ROLES, Resource, builtin_role_uuid};
     use crate::{Permission, PermissionSet};
 
     fn operations(name: &str) -> &'static [Operation] {
@@ -174,7 +208,7 @@ mod tests {
         ))
     }
 
-    /// Proves the six agreed bundles exist and every operation round-trips.
+    /// Proves the agreed bundles exist and every operation round-trips.
     ///
     /// # Panics
     /// Panics when the name set differs or an operation fails to decode.
@@ -187,7 +221,15 @@ mod tests {
         assert_eq!(
             names,
             BTreeSet::from([
-                "admin", "approver", "auditor", "editor", "viewer", "workload"
+                "admin",
+                "analytics_editor",
+                "analytics_manager",
+                "analytics_reader",
+                "approver",
+                "auditor",
+                "editor",
+                "viewer",
+                "workload"
             ])
         );
         for role in BUILTIN_ROLES {
@@ -230,6 +272,19 @@ mod tests {
         assert!(!at("workload", &all).contains(&Permission::card_write()));
         assert!(at("editor", &all).contains(&Permission::card_write()));
         assert!(at("viewer", &all).contains(&Permission::executions_read_any()));
+        let analytics_read = Permission {
+            resource: Resource::Analytics,
+            action: Action::Read,
+            scope: all.clone(),
+        };
+        for name in ["viewer", "workload", "editor", "approver", "auditor"] {
+            assert!(!at(name, &all).contains(&analytics_read), "{name} reads every asset");
+        }
+        for name in ["analytics_reader", "analytics_editor", "analytics_manager"] {
+            let held = at(name, &all);
+            assert!(!held.contains(&Permission::card_read()), "{name} reads Cards");
+            assert!(!held.contains(&Permission::bifrost_query_read()), "{name} queries");
+        }
         for required in [
             Permission::service_accounts_write(),
             Permission::identity_connections_write(),

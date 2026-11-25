@@ -4184,6 +4184,90 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A saved analytics asset or revision does not exist, or the caller may not read its definition.
+    #[error("[WYRD_ANALYTICS_404_ASSET_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+        status = 404,
+        title = "Analytics asset not found",
+        remediation = "Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible."
+    )]
+    AnalyticsAssetNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A save named a base revision that is no longer the asset's current revision.
+    #[error("[WYRD_ANALYTICS_409_REVISION_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_REVISION_CONFLICT",
+        status = 409,
+        title = "Analytics asset revision conflict",
+        remediation = "Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy."
+    )]
+    AnalyticsRevisionConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A saved query, chart, or dashboard definition is structurally invalid; nothing was executed or saved.
+    #[error("[WYRD_ANALYTICS_400_INVALID_DEFINITION] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_400_INVALID_DEFINITION",
+        status = 400,
+        title = "Invalid analytics definition",
+        remediation = "Fix the field named in details.field so the definition matches the published analytics schema, then retry."
+    )]
+    AnalyticsInvalidDefinition {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// Sharing or placing an asset would expose a referenced asset the recipient cannot read.
+    #[error("[WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY",
+        status = 409,
+        title = "Analytics asset has a private dependency",
+        remediation = "Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted."
+    )]
+    AnalyticsPrivateDependency {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// An archived asset cannot be newly placed, referenced, or edited.
+    #[error("[WYRD_ANALYTICS_409_ASSET_ARCHIVED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_ASSET_ARCHIVED",
+        status = 409,
+        title = "Analytics asset is archived",
+        remediation = "Existing references keep working. Copy the archived revision to a new asset and reference the copy instead."
+    )]
+    AnalyticsAssetArchived {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A Service-scoped execution reads a table that carries no Service population column.
+    #[error("[WYRD_ANALYTICS_400_UNSUPPORTED_POPULATION] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_400_UNSUPPORTED_POPULATION",
+        status = 400,
+        title = "Query cannot be scoped to the Service",
+        remediation = "Read only tables with workload_card_uid or subject_card_uid columns in a Service-scoped execution, or run the query without Service scope."
+    )]
+    AnalyticsUnsupportedPopulation {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
 }
 
 impl WyrdError {
@@ -4486,7 +4570,13 @@ impl WyrdError {
             | Self::ClientRowDeserialization { message, details }
             | Self::ClientQueueFull { message, details }
             | Self::ClientTransportDown { message, details }
-            | Self::ClientFlushTimeout { message, details } => {
+            | Self::ClientFlushTimeout { message, details }
+            | Self::AnalyticsAssetNotFound { message, details }
+            | Self::AnalyticsRevisionConflict { message, details }
+            | Self::AnalyticsInvalidDefinition { message, details }
+            | Self::AnalyticsPrivateDependency { message, details }
+            | Self::AnalyticsAssetArchived { message, details }
+            | Self::AnalyticsUnsupportedPopulation { message, details } => {
                 (Cow::Borrowed(message.as_str()), details.clone())
             }
             Self::Storage { error } => (

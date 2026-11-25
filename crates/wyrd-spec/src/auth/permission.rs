@@ -185,6 +185,13 @@ pub enum Resource {
     /// is checked separately against those resources, and holding them never
     /// implies this one.
     Tool,
+    /// Saved analytics definitions: queries, charts, and dashboards, scoped
+    /// to one asset.
+    ///
+    /// Definition authority only. Executing a definition always checks the
+    /// viewer's own Bifrost and Card authority, so holding this resource
+    /// never confers telemetry access.
+    Analytics,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -226,6 +233,12 @@ pub enum Action {
     /// platform plane act on a tenant's administration is distinguishable in a
     /// grant and in audit, rather than hiding inside a general write.
     Recover,
+    /// Grant and revoke others' access to an object, and reassign who
+    /// maintains it.
+    ///
+    /// Distinct from [`Self::Write`] so editing a definition never confers
+    /// deciding who else may read it.
+    ManageAccess,
     /// One of several actions.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Action`; the variant still references it by name.
@@ -299,6 +312,7 @@ impl Resource {
             Self::Gateway => "gateway",
             Self::GatewayPayload => "gateway_payload",
             Self::Tool => "tool",
+            Self::Analytics => "analytics",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -342,6 +356,7 @@ impl Action {
             Self::Approve => "approve",
             Self::Suspend => "suspend",
             Self::Recover => "recover",
+            Self::ManageAccess => "manage_access",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -377,6 +392,7 @@ impl Permission {
     ///   `bifrost_record:write`.
     /// - Gateway deployment/model scope: `gateway:invoke`.
     /// - Tool scope: `tool:invoke`.
+    /// - Analytics asset scope: `analytics:read|write|manage_access`.
     /// - GitHub connection scope: `github_connections:read` and `:write`.
     /// - Card family/version scope: `cards:read|write|delete`,
     ///   `executions:read`, `artifacts:read|write` on any registrable kind;
@@ -419,6 +435,9 @@ impl Permission {
                 &[Action::Read, Action::Write, Action::Delete]
             }
             (PermissionScope::Card(_), Resource::Artifacts) => &[Action::Read, Action::Write],
+            (PermissionScope::Analytics(_), Resource::Analytics) => {
+                &[Action::Read, Action::Write, Action::ManageAccess]
+            }
             (PermissionScope::Card(card), Resource::Verifier) => {
                 if *card.kind() != crate::envelope::CardKind::Verifier {
                     return refuse("scope", Some(card.kind().wire_name()));
@@ -1047,6 +1066,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "gateway" => Resource::Gateway,
         "gateway_payload" => Resource::GatewayPayload,
         "tool" => Resource::Tool,
+        "analytics" => Resource::Analytics,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1062,6 +1082,7 @@ fn parse_action(value: &str) -> Result<Action, PermissionParseError> {
         "lock" => Action::Lock,
         "run" => Action::Run,
         "approve" => Action::Approve,
+        "manage_access" => Action::ManageAccess,
         "wildcard" => Action::Wildcard,
         _ => return Err(PermissionParseError),
     })

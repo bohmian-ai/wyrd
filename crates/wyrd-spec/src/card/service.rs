@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::analytics::DeclaredChart;
 use crate::card::common::{CredentialRef, NonSecretValue};
 use crate::card::verifier::VerificationBinding;
 use crate::reference::{CardRef, Ref};
@@ -31,6 +32,13 @@ pub struct ServiceSpec {
     /// the Service becomes active; removing the Service never drops them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<ServiceTable>,
+    /// Portable charts versioned with this Service.
+    ///
+    /// Registration validates their structure without executing them; each
+    /// query is inline. Viewing one still reads with the viewer's own data
+    /// authority, restricted to the selected exact version's population.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<DeclaredChart>,
     /// Entry point descriptor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_point: Option<String>,
@@ -55,6 +63,32 @@ pub struct ServiceSpec {
     /// Free-form metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, NonSecretValue>,
+}
+
+impl ServiceSpec {
+    /// Validate declared charts without executing them: each is structurally
+    /// valid, its query inline, and its name unique within the Service.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::WyrdError::RegistryInvalidCardSpec`] naming the
+    /// first invalid chart field.
+    pub fn validate_charts(&self) -> Result<(), crate::error::WyrdError> {
+        let mut names = std::collections::BTreeSet::new();
+        for (index, chart) in self.charts.iter().enumerate() {
+            chart.validate().map_err(|error| {
+                crate::error::WyrdError::registry_invalid_card_spec(format!(
+                    "spec.charts[{index}].{error}"
+                ))
+            })?;
+            if !names.insert(chart.name.as_str()) {
+                return Err(crate::error::WyrdError::registry_invalid_card_spec(format!(
+                    "spec.charts[{index}].name repeats {:?}",
+                    chart.name
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One Bifrost dataset table a Service declares.

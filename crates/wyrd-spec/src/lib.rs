@@ -9,6 +9,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod actor;
+pub mod analytics;
 pub mod api_version;
 pub mod auth;
 pub mod card;

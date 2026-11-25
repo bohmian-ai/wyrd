@@ -437,6 +437,12 @@ uuid7_id_type!(
     AccessGroupId
 );
 
+uuid7_id_type!(
+    /// Durable identity of one saved analytics asset: a saved query, chart,
+    /// or dashboard. Revisions share it; a copy gets a new one.
+    AnalyticsAssetId
+);
+
 /// Generate a UUIDv7 string for Wyrd-owned identifiers.
 #[must_use]
 pub fn uuid7() -> String {

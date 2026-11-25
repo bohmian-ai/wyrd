@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::card::agent::BuiltinTool;
 use crate::envelope::CardKind;
-use crate::ids::{CardName, CardUid, GithubConnectionId, ModelId, ProviderDeploymentName};
+use crate::ids::{
+    AnalyticsAssetId, CardName, CardUid, GithubConnectionId, ModelId, ProviderDeploymentName,
+};
 
 /// Longest accepted catalog or schema identifier segment.
 const MAX_IDENTIFIER_LEN: usize = 63;
@@ -62,6 +64,8 @@ pub enum PermissionScope {
     GithubConnection(GithubConnectionId),
     /// One exact built-in Agent tool, never a prefix or path.
     Tool(BuiltinTool),
+    /// One saved analytics asset, every revision of it.
+    Analytics(AnalyticsAssetId),
 }
 
 /// The Card objects one grant reaches.
@@ -270,12 +274,14 @@ impl PermissionScope {
                 granted == required
             }
             (Self::Tool(granted), Self::Tool(required)) => granted == required,
+            (Self::Analytics(granted), Self::Analytics(required)) => granted == required,
             (
                 Self::Bifrost(_)
                 | Self::Gateway(_)
                 | Self::Card(_)
                 | Self::GithubConnection(_)
-                | Self::Tool(_),
+                | Self::Tool(_)
+                | Self::Analytics(_),
                 _,
             ) => false,
         }
@@ -314,7 +320,11 @@ impl PermissionScope {
     /// and UID identities are validated when their typed ids decode.
     pub fn validate(&self) -> Result<(), PermissionScopeError> {
         match self {
-            Self::All | Self::Gateway(_) | Self::GithubConnection(_) | Self::Tool(_) => Ok(()),
+            Self::All
+            | Self::Gateway(_)
+            | Self::GithubConnection(_)
+            | Self::Tool(_)
+            | Self::Analytics(_) => Ok(()),
             Self::Bifrost(scope) => scope.validate(),
             Self::Card(scope) => scope.validate(),
         }

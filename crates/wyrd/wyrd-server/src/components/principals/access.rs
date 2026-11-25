@@ -152,7 +152,7 @@ pub(crate) async fn put_access_role(
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     let mut conn = administer(&state, &caller, "auth.role.put", &format!("role:{role}")).await?;
     let refused = |message: &str| invalid(message, json!({ "role": role }));
-    RoleRef::new(&role).map_err(|_| refused("role name is not valid"))?;
+    let name = RoleRef::new(&role).map_err(|_| refused("role name is not valid"))?;
     if is_builtin(&role) {
         return Err(refused("built-in roles are read-only"));
     }
@@ -174,7 +174,7 @@ pub(crate) async fn put_access_role(
     insert_role(
         &mut conn,
         id,
-        &role,
+        &name,
         &serde_json::to_value(&request.operations).map_err(internal)?,
         false,
     )

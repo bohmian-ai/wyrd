@@ -879,7 +879,8 @@ mod pg_tests {
             insert_role(
                 &mut conn,
                 Uuid::now_v7(),
-                "connection_tester",
+                &wyrd_runtime::RoleRef::new("connection_tester")
+                    .expect("the tester role name is valid"),
                 &serde_json::to_value([wyrd_spec::auth::Operation::of(
                     &Permission::identity_connections_write(),
                 )])
@@ -954,7 +955,7 @@ mod pg_tests {
         insert_role(
             &mut conn,
             Uuid::now_v7(),
-            name,
+            &wyrd_runtime::RoleRef::new(name).expect("a seeded role name is valid"),
             &serde_json::to_value([wyrd_spec::auth::Operation::of(&Permission::card_read())])
                 .expect("operation encodes"),
             false,

@@ -17,6 +17,7 @@ pg = [
     "dep:url",
     "dep:uuid",
     "dep:vala-sql",
+    "dep:wyrd-runtime",
     "dep:wyrd-sql",
     "dep:wyrd-spec",
 ]
@@ -32,6 +33,7 @@ tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thr
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true, features = ["v7"] }
 vala-sql = { path = "../../vala/vala-sql", version = "0.4.2", optional = true }
+wyrd-runtime = { workspace = true, optional = true }
 wyrd-sql = { path = "../../wyrd/wyrd-sql", version = "0.4.2", optional = true }
 wyrd-spec = { workspace = true, optional = true }
 

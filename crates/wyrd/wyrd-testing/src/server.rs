@@ -3775,14 +3775,19 @@ impl WyrdTestServer {
     ///
     /// # Errors
     ///
-    /// Returns an error when the permissions cannot be serialized, name an
-    /// unparseable scope, the name collides with a builtin role, or the
-    /// tenant write fails.
+    /// Returns an error when the name breaks the role-name rule, the
+    /// permissions cannot be serialized or name an unparseable scope, the
+    /// name collides with a builtin role, or the tenant write fails.
     pub async fn seed_role<P: serde::Serialize>(
         &self,
         name: &str,
         permissions: &[P],
     ) -> Result<(), WyrdTestServerError> {
+        let valid = |role: &str| {
+            wyrd_runtime::RoleRef::new(role)
+                .map_err(|error| WyrdTestServerError::Io(format!("role {role}: {error}")))
+        };
+        valid(name)?;
         let mut payload = serde_json::to_value(permissions)
             .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
         let mut groups = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
@@ -3822,7 +3827,7 @@ impl WyrdTestServer {
                     &wyrd_runtime::builtin_roles::NS_BUILTIN_ROLE,
                     format!("{}:{role}", self.data_tenant_id()).as_bytes(),
                 ),
-                role,
+                &valid(role)?,
                 operations,
                 false,
             )

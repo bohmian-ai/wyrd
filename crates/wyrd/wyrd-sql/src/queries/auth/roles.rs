@@ -6,6 +6,7 @@
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::types::Uuid;
+use wyrd_runtime::principal::RoleRef;
 
 use crate::TenantConn;
 use crate::queries::auth::principal_directory::assignable_principals_union;
@@ -138,6 +139,9 @@ DELETE FROM wyrd.auth_roles
 
 /// Insert or update a role's permission payload.
 ///
+/// `name` is a validated [`RoleRef`], so no caller can store a name the
+/// authority compiler later reads back as a corrupt binding.
+///
 /// Uses an upsert so callers can call this idempotently during seeding or
 /// operator-driven role management. The builtin-immutability trigger fires
 /// for builtin role names and returns a database error.
@@ -148,14 +152,14 @@ DELETE FROM wyrd.auth_roles
 pub async fn insert_role(
     conn: &mut TenantConn<'_>,
     id: Uuid,
-    name: &str,
+    name: &RoleRef,
     permissions: &serde_json::Value,
     builtin: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(INSERT_ROLE_SQL)
         .bind(id)
         .bind(conn.data_tenant_id().as_uuid())
-        .bind(name)
+        .bind(name.as_str())
         .bind(permissions)
         .bind(builtin)
         .execute(&mut **conn.transaction())

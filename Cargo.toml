@@ -321,26 +321,26 @@ datafusion-pruning = { git = "https://github.com/bohmian-ai/datafusion", rev = "
 # validation in variant_get, and shred_variant residuals reserved from their input
 # rows and referencing untouched input values, and a strict cast entry that refuses
 # fractional truncation to integers; it replaces the DataFusion fork's own Arrow pin.
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-arith = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-cmp = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-csv = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-flight = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-ord = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-row = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-select = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-arrow-string = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-bohmian-parquet-variant = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-bohmian-parquet-variant-compute = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
-bohmian-parquet-variant-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "a5c1d8aba0c74e5a316ed62646443afb374f5eb9" }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-arith = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-cmp = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-csv = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-flight = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-ord = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-row = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-select = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+arrow-string = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+bohmian-parquet-variant = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+bohmian-parquet-variant-compute = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
+bohmian-parquet-variant-json = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "53ec40ef76b8f674732363ae0c6455c36d2cf3ce" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

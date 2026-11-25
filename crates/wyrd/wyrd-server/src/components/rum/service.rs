@@ -970,11 +970,13 @@ impl<'s> Rum<'s> {
             &format!("rum_application:{name}"),
         )
         .is_ok();
-        let stack = match &event.event.body {
-            RumEventBody::Error { error } => error.stack.as_deref().map(parse_stack),
-            _ => None,
-        }
-        .unwrap_or_default();
+        let (stack, debug_ids) = match &event.event.body {
+            RumEventBody::Error { error } => (
+                error.stack.as_deref().map(parse_stack).unwrap_or_default(),
+                error.debug_ids.clone(),
+            ),
+            _ => (Vec::new(), BTreeMap::new()),
+        };
         let mapping = if stack.is_empty() {
             RumStackMapping {
                 status: RumMappingStatus::NotApplicable,
@@ -983,7 +985,13 @@ impl<'s> Rum<'s> {
             }
         } else {
             let (status, frames) = self
-                .resolve(caller, application.application_id, &event.release, &stack)
+                .resolve(
+                    caller,
+                    application.application_id,
+                    &event.release,
+                    &stack,
+                    &debug_ids,
+                )
                 .await?;
             RumStackMapping {
                 status,
@@ -994,39 +1002,84 @@ impl<'s> Rum<'s> {
         Ok(RumErrorDetail { event, mapping })
     }
 
-    /// Resolves `stack` against `application_id`'s artifacts for `release`.
+    /// The mapping of `stack` against application `application_id`'s
+    /// artifacts: a frame whose file names a build debug id in `debug_ids`
+    /// resolves through the artifact uploaded under that debug id, and any
+    /// other frame through the live artifact of `release` and its URL path.
+    /// Only uploaded private objects are read; a frame URL is never fetched.
+    ///
+    /// # Errors
+    /// Returns storage unavailability.
     async fn resolve(
         &self,
         caller: &Caller,
         application_id: Uuid,
         release: &str,
         stack: &[wyrd_spec::rum::RumStackFrame],
+        debug_ids: &BTreeMap<String, Uuid>,
     ) -> Result<(RumMappingStatus, Vec<RumResolvedFrame>), WyrdError> {
+        /// Which artifact identity a frame resolves through.
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Identity {
+            /// The build debug id the frame's file registered.
+            Debug(Uuid),
+            /// The release's minified asset path.
+            Path(String),
+        }
+        let identity = |frame: &wyrd_spec::rum::RumStackFrame| {
+            debug_ids.get(&frame.file).map_or_else(
+                || Identity::Path(url_path(&frame.file)),
+                |id| Identity::Debug(*id),
+            )
+        };
+        let wanted: BTreeSet<Uuid> = stack
+            .iter()
+            .filter_map(|frame| debug_ids.get(&frame.file).copied())
+            .collect();
         let paths: Vec<String> = stack
             .iter()
             .map(|frame| url_path(&frame.file))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let wanted: Vec<Uuid> = wanted.into_iter().collect();
         let mut conn = self.conn(caller).await?;
         let rows =
-            rum::rum_source_artifacts_matching(&mut conn, application_id, release, &paths, &[])
+            rum::rum_source_artifacts_matching(&mut conn, application_id, release, &paths, &wanted)
                 .await
                 .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
-        // Newest first, so the first row per path is its current state.
-        let mut current: HashMap<String, RumSourceArtifactRow> = HashMap::new();
+        // Newest first, so the first row per identity is its current state.
+        let mut current: HashMap<Identity, RumSourceArtifactRow> = HashMap::new();
         for row in rows {
-            if let Some(path) = row.minified_path.clone() {
-                current.entry(path).or_insert(row);
+            if let Some(id) = row.debug_id.filter(|id| wanted.contains(id)) {
+                current
+                    .entry(Identity::Debug(id))
+                    .or_insert_with(|| row.clone());
+            }
+            if let Some(path) = row.minified_path.clone().filter(|_| row.release == release) {
+                current.entry(Identity::Path(path)).or_insert(row);
             }
         }
-        if current.is_empty() {
+        // A frame with a debug id but no debug-id artifact falls back to its path.
+        let used = |frame: &wyrd_spec::rum::RumStackFrame| {
+            let exact = identity(frame);
+            if current.contains_key(&exact) {
+                exact
+            } else {
+                Identity::Path(url_path(&frame.file))
+            }
+        };
+        let keys: Vec<Identity> = stack.iter().map(used).collect();
+        if !keys.iter().any(|key| current.contains_key(key)) {
             return Ok((RumMappingStatus::Unmatched, Vec::new()));
         }
-        let mut maps: BTreeMap<String, SourceMap> = BTreeMap::new();
-        for (path, row) in &current {
-            if row.deleted_at.is_some() {
+        let mut maps: HashMap<Uuid, SourceMap> = HashMap::new();
+        for key in &keys {
+            let Some(row) = current.get(key) else {
+                continue;
+            };
+            if row.deleted_at.is_some() || maps.contains_key(&row.artifact_id) {
                 continue;
             }
             let object =
@@ -1038,7 +1091,7 @@ impl<'s> Rum<'s> {
                 .await
                 .map_err(unavailable)?;
             if let Ok(map) = SourceMap::parse(&bytes) {
-                maps.insert(path.clone(), map);
+                maps.insert(row.artifact_id, map);
             }
         }
         if maps.is_empty() {
@@ -1046,10 +1099,12 @@ impl<'s> Rum<'s> {
         }
         let frames = stack
             .iter()
-            .map(|frame| RumResolvedFrame {
+            .zip(&keys)
+            .map(|(frame, key)| RumResolvedFrame {
                 minified: frame.clone(),
-                original: maps
-                    .get(&url_path(&frame.file))
+                original: current
+                    .get(key)
+                    .and_then(|row| maps.get(&row.artifact_id))
                     .and_then(|map| map.lookup(frame.line, frame.column)),
             })
             .collect::<Vec<_>>();

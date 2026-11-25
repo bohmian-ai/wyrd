@@ -20,7 +20,7 @@
 //! [`RumSourceArtifact`]. Reading a resolved stack requires the separate
 //! `rum_source:read` permission, so event read alone never exposes source.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,9 @@ pub const MAX_NAME: usize = 512;
 pub const MAX_MESSAGE: usize = 2048;
 /// Longest raw error stack.
 pub const MAX_STACK: usize = 16 * 1024;
+
+/// Most stack files one error may name a build debug id for.
+pub const MAX_DEBUG_IDS: usize = 64;
 /// Longest minified asset path of a source artifact.
 pub const MAX_PATH: usize = 1024;
 
@@ -308,6 +311,11 @@ pub struct RumError {
     /// Raw minified stack, preserved as received.
     #[serde(default)]
     pub stack: Option<String>,
+    /// Build debug id of each stack file URL that registered one, at most
+    /// [`MAX_DEBUG_IDS`]; resolution prefers a debug-id artifact over the
+    /// release and path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub debug_ids: BTreeMap<String, Uuid>,
 }
 
 /// One explicit named action.
@@ -520,6 +528,16 @@ impl RumEvent {
             RumEventBody::Error { error } => {
                 text(&at("error.type"), &error.error_type, MAX_NAME)?;
                 bounded(&at("error.message"), &error.message, MAX_MESSAGE)?;
+                if error.debug_ids.len() > MAX_DEBUG_IDS
+                    || error.debug_ids.keys().any(|file| file.len() > MAX_NAME)
+                {
+                    return Err(RumContractError::new(
+                        at("error.debug_ids"),
+                        format!(
+                            "must name at most {MAX_DEBUG_IDS} files of at most {MAX_NAME} bytes"
+                        ),
+                    ));
+                }
                 error.stack.as_deref().map_or(Ok(()), |stack| {
                     bounded(&at("error.stack"), stack, MAX_STACK)
                 })
@@ -980,6 +998,48 @@ mod tests {
     fn parse(value: serde_json::Value) -> Result<(), String> {
         let batch: RumBatch = serde_json::from_value(value).map_err(|error| error.to_string())?;
         batch.validate().map_err(|error| error.field)
+    }
+
+    /// Proves an error names the build debug id of each stack file, bounded
+    /// in count, and decodes without them.
+    ///
+    /// # Panics
+    /// Panics when debug ids decode or bound differently.
+    #[test]
+    fn error_debug_ids_are_bounded() {
+        let error = |debug_ids: serde_json::Value| {
+            let mut value = batch();
+            value["events"][1] = json!({
+                "event_id": "01938f3e-0000-7000-8000-000000000006",
+                "session_id": "01938f3e-0000-7000-8000-000000000003",
+                "sequence": 3,
+                "client_time": "2026-11-25T12:00:02Z",
+                "kind": "error",
+                "error": { "source": "error", "type": "TypeError", "message": "x",
+                           "stack": "at f (https://shop.example/app.js:1:2)",
+                           "debug_ids": debug_ids }
+            });
+            value
+        };
+        assert_eq!(
+            parse(error(
+                json!({ "https://shop.example/app.js": "01938f3e-0000-7000-8000-0000000000aa" })
+            )),
+            Ok(())
+        );
+        let many: serde_json::Map<String, serde_json::Value> = (0..=MAX_DEBUG_IDS)
+            .map(|n| (format!("https://shop.example/{n}.js"), json!(Uuid::nil())))
+            .collect();
+        assert_eq!(
+            parse(error(serde_json::Value::Object(many))),
+            Err("events[1].error.debug_ids".to_owned())
+        );
+        let mut absent = error(json!({}));
+        absent["events"][1]["error"]
+            .as_object_mut()
+            .expect("error object")
+            .remove("debug_ids");
+        assert_eq!(parse(absent), Ok(()));
     }
 
     /// Proves a well-formed browser batch decodes and validates.

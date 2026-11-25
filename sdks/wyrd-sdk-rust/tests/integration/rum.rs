@@ -3,7 +3,7 @@
 //! CI uploads private source maps that resolve minified error stacks only for
 //! callers who may read source.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -77,6 +77,11 @@ fn view() -> RumEventBody {
 
 /// An uncaught `TypeError` thrown at [`ASSET`] line 1, column 11.
 fn type_error() -> RumEventBody {
+    type_error_in(BTreeMap::new())
+}
+
+/// [`type_error`] from a bundle whose files registered `debug_ids`.
+fn type_error_in(debug_ids: BTreeMap<String, Uuid>) -> RumEventBody {
     RumEventBody::Error {
         error: RumError {
             source: RumErrorSource::Error,
@@ -85,6 +90,7 @@ fn type_error() -> RumEventBody {
             stack: Some(format!(
                 "TypeError: b is undefined\n    at add ({ASSET}:1:11)"
             )),
+            debug_ids,
         },
     }
 }
@@ -435,6 +441,68 @@ async fn ingest_is_scoped_to_the_application_service() {
             .expect_err("a rootless family account is refused")
             .code(),
         "WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED"
+    );
+    deployment.shutdown().await;
+}
+
+/// A bundle injected with a build debug id resolves through the map uploaded
+/// under that id alone, whatever path or release the asset is served from;
+/// a map whose debugId differs from the declared one is refused on upload.
+///
+/// # Panics
+/// Panics when the upload or mapping outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn debug_id_maps_resolve_by_build_identity() {
+    let (deployment, rum, release) = registered().await;
+    let debug_id = Uuid::now_v7();
+    let error = event(
+        Uuid::now_v7(),
+        1,
+        Utc::now(),
+        type_error_in(BTreeMap::from([(ASSET.to_owned(), debug_id)])),
+    );
+    let event_id = error.event_id;
+    rum.ingest(&storefront(), &batch(&release, vec![error]))
+        .await
+        .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let map = MAP.replacen('{', &format!("{{\"debugId\":\"{debug_id}\","), 1);
+    let identity = |debug_id: Uuid| RumSourceArtifactIdentity {
+        release: "build-only".to_owned(),
+        minified_path: None,
+        debug_id: Some(debug_id),
+    };
+    assert_eq!(
+        rum.upload_source(
+            &storefront(),
+            &identity(Uuid::now_v7()),
+            map.clone().into_bytes()
+        )
+        .await
+        .expect_err("a debug id the map does not declare is refused")
+        .code(),
+        "WYRD_RUM_400_INVALID_REQUEST"
+    );
+    rum.upload_source(&storefront(), &identity(debug_id), map.into_bytes())
+        .await
+        .expect("debug-id map uploads");
+
+    let detail = rum
+        .error(&storefront(), event_id, &now_range())
+        .await
+        .expect("error reads");
+    assert_eq!(detail.mapping.status, RumMappingStatus::Resolved);
+    assert_eq!(
+        detail.mapping.frames.expect("frames")[0]
+            .original
+            .as_ref()
+            .map(|frame| frame.file.as_str()),
+        Some("webpack://src/math.ts")
     );
     deployment.shutdown().await;
 }

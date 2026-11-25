@@ -7516,6 +7516,12 @@ export interface RumBatchReceipt {
  */
 export interface RumError {
   /**
+   * Build debug id of each stack file URL that registered one, at most
+   * [`MAX_DEBUG_IDS`]; resolution prefers a debug-id artifact over the
+   * release and path.
+   */
+  readonly debug_ids?: Readonly<Record<string, string>>;
+  /**
    * Error message.
    */
   readonly message: string;

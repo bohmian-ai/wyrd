@@ -316,3 +316,22 @@ test("the queue and batch sizes are bounded", async () => {
 test("a cross-origin endpoint is refused", () => {
   expect(() => initBrowserRum({ ...base, endpoint: "https://collector.example.net/rum" })).toThrow(TypeError);
 });
+
+test("an error names the build debug id each injected bundle in its stack registered", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  vi.stubGlobal("__wyrdDebugIds", {
+    "Error\n    at https://shop.example.com/assets/app.js:1:120": "01938f3e-0000-7000-8000-0000000000aa",
+    "Error\n    at https://cdn.example.com/vendor.js:9:4": "01938f3e-0000-7000-8000-0000000000bb",
+  });
+  const rum = initBrowserRum(base);
+  const thrown = new TypeError("b is undefined");
+  thrown.stack = "TypeError: b is undefined\n    at add (https://shop.example.com/assets/app.js:1:11)";
+  rum.addError(thrown);
+  rum.addError(new Error("no stack file"));
+  await vi.advanceTimersByTimeAsync(5_000);
+  const errors = batches()[0].events.filter((event) => event.kind === "error");
+  expect(errors.map((event) => event.kind === "error" && event.error.debug_ids)).toEqual([
+    { "https://shop.example.com/assets/app.js": "01938f3e-0000-7000-8000-0000000000aa" },
+    undefined,
+  ]);
+});

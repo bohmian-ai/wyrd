@@ -234,14 +234,58 @@ type Session = { id: string; startedAt: number; lastActivity: number; sampled: b
 /** One batch being delivered. */
 type InFlight = { readonly batch: RumBatch; readonly body: string; attempts: number };
 
-/** The error `value` names: its type, message and stack. */
+/** Most stack files one error names a debug id for, as the server bounds it. */
+const MAX_DEBUG_IDS = 64;
+
+/** A stack frame's file URL, before its `:line:column`. */
+const FRAME_FILE = /((?:https?|file):\/\/[^\s()@]+?):\d+:\d+/g;
+
+/**
+ * File URL → build debug id, read from the `globalThis.__wyrdDebugIds`
+ * registrations `wyrd rum sourcemaps inject` adds to each bundle: each key is
+ * the stack of an error created in that bundle, whose first frame names it.
+ */
+const debugIdFiles = new Map<string, string>();
+
+/** The registrations already read into {@link debugIdFiles}. */
+let debugIdsRead = 0;
+
+/** The build debug id of each injected bundle `stack` runs in, when any registered one. */
+function debugIdsOf(stack: string): Record<string, string> | undefined {
+  const registry = (globalThis as { __wyrdDebugIds?: Record<string, string> }).__wyrdDebugIds;
+  if (registry !== null && typeof registry === "object") {
+    const registrations = Object.entries(registry);
+    for (const [registration, id] of registrations.slice(debugIdsRead)) {
+      const file = [...registration.matchAll(FRAME_FILE)][0]?.[1];
+      if (file !== undefined && typeof id === "string") {
+        debugIdFiles.set(file, id);
+      }
+    }
+    debugIdsRead = registrations.length;
+  }
+  const found: Record<string, string> = {};
+  let count = 0;
+  for (const [, file] of stack.matchAll(FRAME_FILE)) {
+    const id = file === undefined ? undefined : debugIdFiles.get(file);
+    if (file !== undefined && id !== undefined && !(file in found) && count < MAX_DEBUG_IDS) {
+      found[file] = id;
+      count += 1;
+    }
+  }
+  return count === 0 ? undefined : found;
+}
+
+/** The error `value` names: its type, message, stack and the stack's build debug ids. */
 function describe(value: unknown, source: RumError["source"]): RumError {
   if (value instanceof Error) {
+    const stack = typeof value.stack === "string" ? truncate(value.stack, MAX_STACK) : null;
+    const debugIds = stack === null ? undefined : debugIdsOf(stack);
     return {
       source,
       type: truncate(value.name || "Error", MAX_NAME),
       message: truncate(value.message, MAX_MESSAGE),
-      stack: typeof value.stack === "string" ? truncate(value.stack, MAX_STACK) : null,
+      stack,
+      ...(debugIds === undefined ? {} : { debug_ids: debugIds }),
     };
   }
   return { source, type: "Error", message: truncate(String(value), MAX_MESSAGE), stack: null };

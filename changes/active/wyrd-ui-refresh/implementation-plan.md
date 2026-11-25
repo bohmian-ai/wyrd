@@ -395,3 +395,9 @@ apply them (see Implementer invocation), and each Codex task review checks them
    exact aggregates. It adds a query-count regression test and records a
    page → queries table in evidence. At integration the orchestrator audits the
    remaining UI Bifrost routes that no task touched.
+- 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant
+  admin Settings page, "Data expiration", in the existing Secrets list pattern: a row
+  per expirable table with policy, effective horizon and inline set/clear. This ruling
+  is its reference in place of a mock. TASK-009 Forge selection reads the live
+  Iceberg snapshot's manifests, pruned by manifest-list partition summaries. It does
+  not read vala.file_list, because rewrite outputs have no file_list rows.

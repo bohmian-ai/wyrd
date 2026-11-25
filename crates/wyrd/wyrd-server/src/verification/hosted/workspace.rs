@@ -43,8 +43,10 @@ use skald_tool::ToolError;
 use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReferences, tool_error};
 use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, units, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
+use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
+use wyrd_spec::registry::ArtifactFileRef;
 use wyrd_spec::verification::execution::{
     Citation, CollectionEntry, InputDeclaration, Locator, Producer, PublicationContent,
 };
@@ -738,6 +740,9 @@ pub struct Workspace {
     free: Option<FreeRoots>,
     /// Evidence views of `fs.extract` outputs by `/work` path.
     views: std::sync::Mutex<BTreeMap<String, ExtractedView>>,
+    /// The Artifact original each `artifacts.download` placed by `/work`
+    /// path, with the digest it was written with.
+    downloads: std::sync::Mutex<BTreeMap<String, (Sha256Hex, ArtifactFileRef)>>,
     /// Process memory the evidence references this attempt issued hold,
     /// returned with the workspace when the attempt ends.
     issued: std::sync::Mutex<Option<ByteCharge>>,
@@ -809,6 +814,7 @@ impl Workspace {
             memory: None,
             free: None,
             views: std::sync::Mutex::default(),
+            downloads: std::sync::Mutex::default(),
             issued: std::sync::Mutex::default(),
         }
     }
@@ -1914,30 +1920,7 @@ impl Workspace {
                     "a PDF, DOCX, PPTX, XLSX, HTML, or other extractable document",
                 )
             })?;
-        let new_path = |message: String| {
-            invalid(
-                "output_path",
-                "output_path",
-                output_path,
-                message,
-                "a new file path under /work",
-            )
-        };
-        let exists = || {
-            invalid(
-                "output_exists",
-                "output_path",
-                output_path,
-                format!("{output_path} already exists"),
-                "a /work path that does not exist yet",
-            )
-        };
-        let rest = relative(output_path, "/work/")
-            .ok_or_else(|| new_path(format!("{output_path} is not a new file path under /work")))?;
-        let target = self.work_dir().join(rest);
-        if target.symlink_metadata().is_ok() {
-            return Err(exists());
-        }
+        let target = self.new_target(output_path, "output_path")?;
         let size = std::fs::metadata(&host).map_err(failed)?.len();
         let mut held = self.charge_memory(size)?;
         let bytes = std::fs::read(&host).map_err(failed)?;
@@ -1977,17 +1960,7 @@ impl Workspace {
                 ));
             }
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(failed)?;
-            let confined = parent
-                .canonicalize()
-                .ok()
-                .zip(self.work_dir().canonicalize().ok())
-                .is_some_and(|(parent, work)| parent.starts_with(work));
-            if !confined {
-                return Err(new_path(format!("{output_path} escapes /work")));
-            }
-        }
+        self.confine_parent(&target, output_path, "output_path")?;
         let mut staged = tempfile::NamedTempFile::new_in(&self.root).map_err(failed)?;
         let digest = {
             let mut writer = Hashing {
@@ -2020,13 +1993,9 @@ impl Workspace {
                 })
             })
             .transpose()?;
-        staged.persist_noclobber(&target).map_err(|error| {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                exists()
-            } else {
-                failed(error.error)
-            }
-        })?;
+        staged
+            .persist_noclobber(&target)
+            .map_err(|error| placed(error.error, output_path, "output_path"))?;
         let evidence = view.is_some();
         if let Some(view) = view {
             self.views
@@ -2040,6 +2009,132 @@ impl Workspace {
             "extractor_version": EXTRACT_VERSION,
             "evidence": evidence,
         }))
+    }
+
+    /// The host path of `path`, a file path under `/work` that does not
+    /// exist yet, named by argument `field`.
+    ///
+    /// # Errors
+    /// Returns an [`invalid`] refusal: `output_path` for a path outside
+    /// `/work` and `output_exists` for a path that exists.
+    fn new_target(&self, path: &str, field: &str) -> Result<PathBuf, ToolError> {
+        let rest = relative(path, "/work/").ok_or_else(|| {
+            new_path(
+                path,
+                field,
+                format!("{path} is not a new file path under /work"),
+            )
+        })?;
+        let target = self.work_dir().join(rest);
+        if target.symlink_metadata().is_ok() {
+            return Err(exists(path, field));
+        }
+        Ok(target)
+    }
+
+    /// Create the missing parents of `target`, the host path of new `/work`
+    /// file `path`, refusing a parent that resolves outside `/work`.
+    ///
+    /// # Errors
+    /// Returns an `output_path` [`invalid`] refusal for a parent that escapes
+    /// `/work` and an [`invocation`] failure for local IO.
+    fn confine_parent(&self, target: &Path, path: &str, field: &str) -> Result<(), ToolError> {
+        let Some(parent) = target.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(parent).map_err(failed)?;
+        let confined = parent
+            .canonicalize()
+            .ok()
+            .zip(self.work_dir().canonicalize().ok())
+            .is_some_and(|(parent, work)| parent.starts_with(work));
+        if confined {
+            Ok(())
+        } else {
+            Err(new_path(path, field, format!("{path} escapes /work")))
+        }
+    }
+
+    /// Begin `artifacts.download` of `size` bytes to new `/work` file
+    /// `destination`: admit the write, create its parents, and return its
+    /// host path beside a staging path outside every mount, which is removed
+    /// when dropped unplaced.
+    ///
+    /// Call it while holding [`Self::writer`], and hold it until
+    /// [`Self::place_download`], so the admitted charge covers the staged
+    /// bytes.
+    ///
+    /// # Errors
+    /// Returns [`Self::new_target`]'s refusals, a `work_budget` [`invalid`]
+    /// refusal past the `/work` budget, a busy host stop when process scratch
+    /// cannot hold the file now, and an [`invocation`] failure for local IO.
+    pub fn begin_download(
+        &self,
+        destination: &str,
+        size: u64,
+    ) -> Result<(PathBuf, tempfile::TempPath), ToolError> {
+        let target = self.new_target(destination, "destination")?;
+        match self.admit_write(size) {
+            Ok(()) => {}
+            Err(WriteRefusal::Scratch) => {
+                return Err(host_stop(BlockError::Busy {
+                    reason: WriteRefusal::Scratch.to_string(),
+                }));
+            }
+            Err(refusal @ WriteRefusal::Limit) => {
+                return Err(invalid(
+                    "work_budget",
+                    "destination",
+                    destination,
+                    format!("{destination} cannot be written: {refusal}"),
+                    "fewer or smaller /work files",
+                ));
+            }
+        }
+        self.confine_parent(&target, destination, "destination")?;
+        let staged = tempfile::Builder::new()
+            .prefix("download-")
+            .make_in(&self.root, |path| Ok(path.to_owned()))
+            .map_err(failed)?
+            .into_temp_path();
+        Ok((target, staged))
+    }
+
+    /// Finish a download: rename the verified `staged` file to `target`,
+    /// the host path of `destination`, never replacing a file, and remember
+    /// `original` as the source of bytes with digest `sha256`.
+    ///
+    /// # Errors
+    /// Returns an `output_exists` [`invalid`] refusal when `destination`
+    /// appeared meanwhile and an [`invocation`] failure for local IO; either
+    /// way the staged file is removed.
+    pub fn place_download(
+        &self,
+        staged: tempfile::TempPath,
+        target: &Path,
+        destination: &str,
+        sha256: Sha256Hex,
+        original: ArtifactFileRef,
+    ) -> Result<(), ToolError> {
+        staged
+            .persist_noclobber(target)
+            .map_err(|error| placed(error.error, destination, "destination"))?;
+        self.downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(destination.to_owned(), (sha256, original));
+        Ok(())
+    }
+
+    /// The Artifact original `artifacts.download` placed at `/work` file
+    /// `path`, if the file still holds bytes with digest `sha256`.
+    pub fn downloaded(&self, path: &str, sha256: &Sha256Hex) -> Option<ArtifactFileRef> {
+        self.downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .filter(|(written, _)| written == sha256)
+            .map(|(_, original)| original.clone())
     }
 
     /// `fs.write`: create or replace the regular `/work` file `path` with
@@ -2647,6 +2742,39 @@ fn outside(path: &str) -> ToolError {
         format!("{path} is not under /inputs or /work"),
         "a path under /inputs or /work without empty, . or .. segments",
     )
+}
+
+/// The refusal of `path`, named by `field`, as a new `/work` file path,
+/// saying why in `message`.
+fn new_path(path: &str, field: &str, message: String) -> ToolError {
+    invalid(
+        "output_path",
+        field,
+        path,
+        message,
+        "a new file path under /work",
+    )
+}
+
+/// The refusal of new `/work` file `path`, named by `field`, that exists.
+fn exists(path: &str, field: &str) -> ToolError {
+    invalid(
+        "output_exists",
+        field,
+        path,
+        format!("{path} already exists"),
+        "a /work path that does not exist yet",
+    )
+}
+
+/// The refusal of a no-clobber rename into new `/work` file `path` that
+/// failed with `error`.
+fn placed(error: std::io::Error, path: &str, field: &str) -> ToolError {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        exists(path, field)
+    } else {
+        failed(error)
+    }
 }
 
 /// A workspace path naming no file or directory.

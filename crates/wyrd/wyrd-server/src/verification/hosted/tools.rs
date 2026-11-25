@@ -8,7 +8,7 @@
 //! Every call first authorizes and audits `tool:invoke` on the exact built-in
 //! through the shared [`audit::authorize`] boundary, then dispatches to the
 //! existing authorized owner: the Card read operations, the Bifrost catalog
-//! service, [`BoundedQuery`], the [`Workspace`], the [`Sandbox`], or the
+//! service, Experiment [`Tracking`] reads, [`BoundedQuery`], the [`Workspace`], the [`Sandbox`], or the
 //! execution's [`Publications`], keyed by the provider's tool call so a
 //! repeated call returns its original receipt. Those
 //! owners still enforce their own permissions, so a tool grant never implies
@@ -17,8 +17,9 @@
 //! bound as each attempt opens its tools, and every call first authorizes and
 //! audits `tool:invoke` on the exact Card UID and upstream tool, then goes
 //! through [`crate::mcp::external::ExternalMcp`], which still enforces the
-//! registration and its destination. Card and Bifrost descriptions and argument schemas are the
-//! MCP catalog's, so both surfaces advertise one contract.
+//! registration and its destination. Card, Bifrost, and Experiment read
+//! descriptions and argument schemas are the MCP catalog's, so both surfaces
+//! advertise one contract.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -45,11 +46,13 @@ use wyrd_runtime::Permission;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::experiment::{RunArtifactsQuery, RunQuery};
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    ArtifactFile, ArtifactFileRef, ArtifactSource, ListArtifactFilesRequest,
-    ListArtifactFilesResponse, ListCardsRequest, OpenArtifactRequest, OpenArtifactResult, ReadKind,
+    ArtifactFile, ArtifactFileRef, ArtifactSource, DownloadArtifactRequest, DownloadedArtifact,
+    ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest, OpenArtifactRequest,
+    OpenArtifactResult, ReadKind,
 };
 use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::execution::Producer;
@@ -66,8 +69,10 @@ use crate::audit;
 use crate::bifrost::service;
 use crate::components::auth::Caller;
 use crate::components::cards::routes::list_cards_for;
+use crate::components::experiments::service::Tracking;
 use crate::mcp::bifrost::{DescribeTableArguments, compact_entry};
 use crate::mcp::cards::GetCardArgs;
+use crate::mcp::experiments::for_run;
 use crate::query::collect::{BoundedQuery, QueryArguments};
 use crate::verification::state::RunState;
 use crate::verification::telemetry::{Envelope, Envelopes};
@@ -417,9 +422,29 @@ impl Invocation {
         let value = match tool {
             BuiltinTool::ArtifactsOpen => return self.open(parse(args)?).await,
             BuiltinTool::ArtifactsListFiles => self.list_files(parse(args)?).await,
-            BuiltinTool::ArtifactsDownload => Err(invocation(
-                "artifacts.download is not available yet".to_owned(),
-            )),
+            BuiltinTool::ArtifactsDownload => self.download(parse(args)?).await,
+            BuiltinTool::ExperimentsSearchRuns => {
+                let query: RunQuery = parse(args)?;
+                to_value(
+                    Tracking::new(&self.state, &self.caller)
+                        .search(&query)
+                        .await,
+                )
+            }
+            BuiltinTool::ExperimentsListArtifacts => {
+                let Value::Object(args) = args else {
+                    return Err(ToolError::InvalidInput(
+                        "tool arguments must be one JSON object".to_owned(),
+                    ));
+                };
+                let (run_id, query): (_, RunArtifactsQuery) =
+                    for_run(Some(args), tool.as_str()).map_err(|error| tool_error(&error))?;
+                to_value(
+                    Tracking::new(&self.state, &self.caller)
+                        .artifacts(&run_id, &query)
+                        .await,
+                )
+            }
             BuiltinTool::CardsList => {
                 let request: ListCardsRequest = parse(args)?;
                 to_value(list_cards_for(&self.state, &self.caller, request).await)
@@ -565,14 +590,64 @@ impl Invocation {
         to_value(Ok(ListArtifactFilesResponse { files, next_cursor }))
     }
 
+    /// `artifacts.download`: copy one exact Artifact file into new `/work`
+    /// file `destination` as its verified original.
+    ///
+    /// The file's size is admitted to the `/work` budget under
+    /// [`Workspace::writer`], held until the copy is placed; its bytes stream
+    /// through [`TenantEvidence`] into a staging file outside every mount,
+    /// checked against the stored size and digest, and are renamed into
+    /// place only then, so a failed transfer leaves nothing at
+    /// `destination`.
+    ///
+    /// # Errors
+    /// Returns the Card read refusal, a path the Artifact lacks,
+    /// `destination` refusals, the `/work` budget refusal, and transfer
+    /// failures.
+    async fn download(&self, request: DownloadArtifactRequest) -> Result<Value, ToolError> {
+        let (original, stored) = self.original(&request.card, &request.path).await?;
+        let workspace = Arc::clone(self.workspace()?);
+        let _writer = workspace.writer().await;
+        let (target, staged) = {
+            let (workspace, destination) = (Arc::clone(&workspace), request.destination.clone());
+            self.blocking(None, move || {
+                workspace.begin_download(&destination, stored.size)
+            })
+            .await??
+        };
+        self.evidence
+            .stage(&stored, None, &staged)
+            .await
+            .map_err(blocked)?;
+        let placed = DownloadedArtifact {
+            path: request.destination.clone(),
+            card: original.card.clone(),
+            artifact_path: original.path.clone(),
+            size_bytes: stored.size,
+            sha256: stored.sha256,
+        };
+        self.blocking(None, move || {
+            workspace.place_download(
+                staged,
+                &target,
+                &request.destination,
+                stored.sha256,
+                original,
+            )
+        })
+        .await??;
+        to_value(Ok(placed))
+    }
+
     /// `artifacts.open`: one bounded selection of an Artifact file or a
     /// workspace file, with the source's digest and, when the bytes are an
     /// exact Artifact file's, that original; an image's pixels are media.
     ///
     /// An Artifact source is read through [`TenantEvidence`], verified
-    /// against its stored size and digest. A workspace `/inputs` file
-    /// reports its mounted Artifact original only after a fresh audited
-    /// `card:read` and only while its bytes still match that original.
+    /// against its stored size and digest. A workspace `/inputs` file, or a
+    /// `/work` file `artifacts.download` placed, reports its Artifact
+    /// original only after a fresh audited `card:read` and only while its
+    /// bytes still match that original.
     ///
     /// # Errors
     /// Returns the Card read refusal, workspace path refusals, and the
@@ -597,12 +672,21 @@ impl Invocation {
                         invocation(format!("the workspace file cannot be read: {error}"))
                     })?;
                 let sha256 = Sha256Hex::digest(&bytes);
-                let original = match slot.and_then(|slot| self.evidence.declared(&slot)) {
-                    Some(InputDeclaration::Artifact {
-                        artifact,
-                        path: Some(file),
-                    }) => {
+                let declared = slot.and_then(|slot| self.evidence.declared(&slot));
+                let original = match (declared, self.workspace()?.downloaded(path, &sha256)) {
+                    (
+                        Some(InputDeclaration::Artifact {
+                            artifact,
+                            path: Some(file),
+                        }),
+                        _,
+                    ) => {
                         let (original, stored) = self.original(&artifact, &file).await?;
+                        (stored.sha256 == sha256).then_some(original)
+                    }
+                    (_, Some(downloaded)) => {
+                        let (original, stored) =
+                            self.original(&downloaded.card, &downloaded.path).await?;
                         (stored.sha256 == sha256).then_some(original)
                     }
                     _ => None,
@@ -1171,11 +1255,11 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<V
     Value::deserialize(deserializer).map(Some)
 }
 
-/// The description and argument schema of `tool`; Card and Bifrost tools
-/// reuse the MCP catalog's.
+/// The description and argument schema of `tool`; Card, Bifrost, and
+/// Experiment read tools reuse the MCP catalog's.
 ///
 /// # Panics
-/// Panics when the MCP catalog lacks a Card or Bifrost built-in, an
+/// Panics when the MCP catalog lacks a Card, Bifrost, or Experiment built-in, an
 /// invariant the catalog's own tests hold.
 fn descriptor(tool: BuiltinTool) -> (String, Value) {
     let path =
@@ -1277,8 +1361,18 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
             }, "required": ["card"], "additionalProperties": false}),
         ),
         BuiltinTool::ArtifactsDownload => (
-            "Copy one verified Artifact original into /work.",
-            json!({"type": "object"}),
+            "Copy one file of an exact Artifact `card`, at its `path`, into `destination`, a \
+             new file path under /work, as its verified original; an existing destination is \
+             refused, never replaced. The bytes are checked against the stored size and \
+             digest before they appear, and count against the /work budget. Returns the \
+             `/work` `path`, the exact `card` with its UID, `artifact_path`, `size_bytes`, \
+             and `sha256`. artifacts.open on the returned path reports this original while \
+             the file is unchanged.",
+            json!({"type": "object", "properties": {
+                "card": card_ref(),
+                "path": {"type": "string", "description": "Card-relative file path artifacts.list_files reports."},
+                "destination": {"type": "string", "description": "New file path under /work."}
+            }, "required": ["card", "path", "destination"], "additionalProperties": false}),
         ),
         BuiltinTool::ArtifactsOpen => (
             "Open a bounded selection of one file and see it: `source` is exactly one of \
@@ -1320,6 +1414,7 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
             return crate::mcp::cards::descriptors()
                 .into_iter()
                 .chain(crate::mcp::bifrost::descriptors())
+                .chain(crate::mcp::experiments::descriptors_unscoped())
                 .find(|descriptor| descriptor.name == tool.as_str())
                 .map(|descriptor| {
                     (
@@ -1327,7 +1422,7 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
                         Value::Object((*descriptor.input_schema).clone()),
                     )
                 })
-                .expect("every Card and Bifrost built-in has an MCP descriptor");
+                .expect("every Card, Bifrost, and Experiment built-in has an MCP descriptor");
         }
     };
     (description.to_owned(), schema)

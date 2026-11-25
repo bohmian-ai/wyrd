@@ -425,6 +425,8 @@ BuiltinTool: TypeAlias = Literal[
     "artifacts.list_files",
     "artifacts.download",
     "artifacts.open",
+    "experiments.search_runs",
+    "experiments.list_artifacts",
 ]
 
 class ExternalTool(TypedDict):

@@ -764,7 +764,7 @@ export type BlockSource = string | MediaSource;
  * may be scoped to. Registration and authorization share this one
  * vocabulary, so a name is either a built-in everywhere or nowhere.
  */
-export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish" | "artifacts.list_files" | "artifacts.download" | "artifacts.open";
+export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish" | "artifacts.list_files" | "artifacts.download" | "artifacts.open" | "experiments.search_runs" | "experiments.list_artifacts";
 
 /**
  * What executed one Agent, code, extract, or drift block.

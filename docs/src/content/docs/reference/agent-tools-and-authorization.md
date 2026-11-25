@@ -26,6 +26,11 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names` or sel
 | `fs.write` | Creates or replaces one UTF-8 file under `/work`, creating its parent directories, and returns `path` and `bytes` | Workspace only |
 | `code.run` | Runs sandboxed Python against the workspace, which can call the Agent's other declared tools except `fs.write` and `publish` | Workspace only; each call from Python needs that tool's grants |
 | `publish` | Retains one `/work` file or directory, or one JSON value, under a logical `name` for the steps that read this step's publications; returns `{name, kind}` | Step Agents only |
+| `experiments.search_runs` | Finds Experiment Runs by status, labels, parameters, metrics, Cards, and source, latest finished first; same query and result as the MCP tool | `cards:read` |
+| `experiments.list_artifacts` | Pages the exact Artifact Cards a Run recorded as outputs, by logical `path` | `cards:read` |
+| `artifacts.list_files` | Pages an exact Artifact's stored files in path order, each with `path`, `size_bytes`, `sha256`, `format`, and the `read_kinds` `artifacts.open` can select, without reading a byte | `cards:read` on the Artifact |
+| `artifacts.download` | Copies one Artifact file to a new `/work` `destination` as its verified original and returns `path`, the exact `card`, `artifact_path`, `size_bytes`, and `sha256` | `cards:read` on the Artifact; counts against `/work` |
+| `artifacts.open` | Opens a bounded `image` (optional `crop`) or CSV `table` (optional `columns`, `limit`, or a `cursor`) selection of an Artifact file or a workspace file; image pixels reach the model as an image, and the result names the source's `sha256`, its exact Artifact `original` while the bytes are one, `next_cursor`, and `limitations` | `cards:read` on an Artifact source or original |
 
 Arguments are capped by `WYRD_VERIFICATION_TOOL_ARGUMENT_MAX_KIB`, results by `WYRD_VERIFICATION_TOOL_RESULT_MAX_KIB`, and one Agent step or check, across its retries, makes at most `WYRD_VERIFICATION_AGENT_TOOL_MAX_CALLS` calls, direct and from Python together ([limits](/reference/verification-runtime-limits/)).
 
@@ -62,7 +67,9 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 
 ## Rules
 
-- `fs.write`, `code.run`, and `publish` get private `/work` scratch without a `workspace`. `fs.list`, `fs.read`, `fs.search`, and `fs.extract` need a `workspace` or one of `fs.write` and `code.run` beside them. A `workspace` needs a tool that uses it.
+- `fs.write`, `code.run`, `publish`, `artifacts.download`, and `artifacts.open` get private `/work` scratch without a `workspace`. `fs.list`, `fs.read`, `fs.search`, and `fs.extract` need a `workspace` or one of `fs.write` and `code.run` beside them. A `workspace` needs a tool that uses it.
+- `artifacts.download` stages the bytes outside every mount and checks them against the stored size and digest before renaming them into place, so a failed transfer leaves nothing at `destination`. An existing `destination` is refused, never replaced. `artifacts.open` on the returned path reports the Artifact `original` only while the file still holds those bytes; once `fs.write` or `code.run` changes it, `original` is `null`.
+- Cursors from `artifacts.list_files` and `artifacts.open` continue only the exact Artifact, prefix, or file digest that issued them; an `experiments.search_runs` cursor continues its own query, so a Run finishing later never enters it. Search again to see that Run.
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
 - Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
@@ -91,7 +98,7 @@ Publications belong to queued executions. Registration marks a Verifier `queue_o
 
 ## Failed tool calls
 
-A failed call does not end the step. The model, or the program for a call from Python, receives `code`, `error`, and, for a call it can repair, `details`, then may call again; the call's `tool_calls` record keeps the `error`. An `fs.*` or `publish` call that breaks one of the rules below returns `WYRD_SPEC_400_VALIDATION` with `details` naming the `rule`, the argument `field`, its `value`, and what was `expected`. A local IO failure returns `SKALD_TOOL_500_CALL` without `details`.
+A failed call does not end the step. The model, or the program for a call from Python, receives `code`, `error`, and, for a call it can repair, `details`, then may call again; the call's `tool_calls` record keeps the `error`. An `fs.*`, `artifacts.*`, or `publish` call that breaks one of the rules below returns `WYRD_SPEC_400_VALIDATION` with `details` naming the `rule`, the argument `field`, its `value`, and what was `expected`. A local IO failure returns `SKALD_TOOL_500_CALL` without `details`.
 
 | Rule | Cause |
 | --- | --- |
@@ -105,11 +112,19 @@ A failed call does not end the step. The model, or the program for a call from P
 | `search_glob` | `glob` is not a relative glob without `..` segments |
 | `extractable_document` | `fs.extract` names a file that is not an extractable document |
 | `extraction_refused` | `fs.extract` names a malformed document or one over the extraction limits |
-| `output_path` | `output_path` is not a new file path under `/work` |
-| `output_exists` | `output_path` already exists |
+| `output_path` | `output_path` or `destination` is not a new file path under `/work` |
+| `output_exists` | `output_path` or `destination` already exists |
 | `work_budget` | The file, the written content, or the extraction exceeds the `/work` write budget |
 | `write_path` | `fs.write` names `/inputs`, `/work` itself, or a path outside `/work` or with an empty, `.`, or `..` segment |
 | `write_parent` | An `fs.write` parent is a file or a link |
+| `artifact_read` | The Artifact has no such file, or its stored bytes do not match their size or digest |
+| `selection_kind` | The `selection` kind cannot read the file's format; use a `read_kinds` value `artifacts.list_files` reports |
+| `source_format` | The file's bytes do not read as its format |
+| `image_crop` | The `crop` lies outside the image |
+| `image_budget` | The image cannot fit the tool result limit even downscaled; select a smaller `crop` |
+| `table_selection` | A projected column is not in the table's header |
+| `table_cursor` | A table `cursor` came with `columns` or `limit`, or continues another file or version |
+| `cursor` | The `cursor` was not issued by this tool, or continues another Artifact or prefix |
 | `publication_path` | `publish` names a `path` outside `/work` |
 | `publication_source` | `publish` has both or neither of `path` and `value` |
 | `publication_name` | The `name` was already published in this step attempt |

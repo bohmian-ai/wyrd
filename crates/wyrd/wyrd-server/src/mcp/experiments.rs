@@ -102,7 +102,7 @@ struct MetricHistoryArgs {
 /// # Errors
 /// Returns [`WyrdError::Validation`] when `run_id` is absent or malformed or
 /// the remaining members are not a valid `T`.
-fn for_run<T: DeserializeOwned>(
+pub(crate) fn for_run<T: DeserializeOwned>(
     arguments: Option<JsonMap<String, JsonValue>>,
     tool: &str,
 ) -> Result<(RunId, T), WyrdError> {
@@ -116,9 +116,11 @@ fn for_run<T: DeserializeOwned>(
     Ok((run.run_id, parse_args(Some(arguments), tool)?))
 }
 
-/// The read tools every authenticated caller may be shown.
+/// The read tools every authenticated caller may be shown; hosted Agents
+/// declare `experiments.search_runs` and `experiments.list_artifacts` with
+/// these same descriptions and schemas.
 #[must_use]
-pub(super) fn descriptors_unscoped() -> Vec<Tool> {
+pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
     vec![
         tool::<RunArgs, RunRecord>(
             GET_RUN,

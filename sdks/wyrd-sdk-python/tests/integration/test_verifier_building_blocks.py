@@ -58,6 +58,7 @@ from wyrd.auth import Principals
 from wyrd.bifrost import Bifrost
 from wyrd.cards import CardKind, CardRef, Cards, VersionBump
 from wyrd.client import WyrdClient
+from wyrd.experiment import search_runs, start_run
 from wyrd.otel import span_exporter
 from wyrd.prompt import Prompt
 from wyrd.state import WyrdState
@@ -2315,7 +2316,8 @@ def png(width: int, height: int, pixels: Sequence[tuple[int, int, int]]) -> byte
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
     rows = b"".join(
-        b"\x00" + bytes(channel for pixel in pixels[y * width : (y + 1) * width] for channel in pixel)
+        b"\x00"
+        + bytes(channel for pixel in pixels[y * width : (y + 1) * width] for channel in pixel)
         for y in range(height)
     )
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
@@ -2345,7 +2347,10 @@ def png_pixels(data: bytes) -> tuple[int, int, list[tuple[int, ...]]]:
     stride = width * channels
     raw, previous, out = zlib.decompress(idat), bytearray(stride), []
     for y in range(height):
-        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        kind, line = (
+            raw[y * (stride + 1)],
+            bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]),
+        )
         for x in range(stride):
             left = line[x - channels] if x >= channels else 0
             up, corner = previous[x], previous[x - channels] if x >= channels else 0
@@ -2368,7 +2373,16 @@ def png_pixels(data: bytes) -> tuple[int, int, list[tuple[int, ...]]]:
     return width, height, out
 
 
-PLOT_PIXELS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (9, 9, 9), (1, 2, 3), (4, 5, 6), (7, 8, 9), (250, 250, 250)]
+PLOT_PIXELS = [
+    (255, 0, 0),
+    (0, 255, 0),
+    (0, 0, 255),
+    (9, 9, 9),
+    (1, 2, 3),
+    (4, 5, 6),
+    (7, 8, 9),
+    (250, 250, 250),
+]
 """A 4 × 2 plot's pixels in row order, each distinct so a crop is checkable."""
 
 PREDICTIONS = "id,label,score\n1,churn,0.91\n2,stay,0.12\n3,churn,0.77\n"
@@ -2385,7 +2399,11 @@ def sent_images(bodies: Sequence[dict[str, Any]]) -> list[bytes]:
         for message in body["messages"]:
             content = message.get("content")
             for part in content if isinstance(content, list) else []:
-                url = part.get("image_url", {}).get("url", "") if part.get("type") == "image_url" else ""
+                url = (
+                    part.get("image_url", {}).get("url", "")
+                    if part.get("type") == "image_url"
+                    else ""
+                )
                 if url.startswith("data:image/png;base64,"):
                     image = base64.b64decode(url.split(",", 1)[1])
                     if image not in found:
@@ -2397,7 +2415,9 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
 ) -> None:
     plot = png(4, 2, PLOT_PIXELS)
-    source = tree(tmp_path / "source", {"plots/roc.png": plot, "tables/predictions.csv": PREDICTIONS})
+    source = tree(
+        tmp_path / "source", {"plots/roc.png": plot, "tables/predictions.csv": PREDICTIONS}
+    )
     cards.upload_artifact(source, pinned_upload("trial-outputs"))
     probe = Probe(cards, wyrd_server, tmp_path / "probe", "outputs-desk")
     plot_file = {"artifact": {"card": TRIAL_OUTPUTS, "path": "plots/roc.png"}}
@@ -2416,7 +2436,10 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
         ),
         (
             "artifacts.open",
-            {"source": table_file, "selection": {"table": {"columns": ["id", "score"], "limit": 2}}},
+            {
+                "source": table_file,
+                "selection": {"table": {"columns": ["id", "score"], "limit": 2}},
+            },
         ),
     )[0]
     bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
@@ -2447,7 +2470,11 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     # The model receives the original plot's actual pixels, then the cropped region's.
     [original, region] = sent_images(bodies)
     assert original == plot
-    assert png_pixels(region) == (2, 2, [PLOT_PIXELS[1], PLOT_PIXELS[2], PLOT_PIXELS[5], PLOT_PIXELS[6]])
+    assert png_pixels(region) == (
+        2,
+        2,
+        [PLOT_PIXELS[1], PLOT_PIXELS[2], PLOT_PIXELS[5], PLOT_PIXELS[6]],
+    )
     uid = whole["original"]["card"]["uid"]
     exact = {**TRIAL_OUTPUTS, "uid": uid}
     assert whole["original"] == {"card": exact, "path": "plots/roc.png"}
@@ -2471,8 +2498,112 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     assert rows["next_cursor"]
     assert "0.91" in json.dumps(bodies[-1]["messages"]), "the model was sent the cells"
     [rest] = probe.play(
-        ("artifacts.open", {"source": table_file, "selection": {"table": {"cursor": rows["next_cursor"]}}})
+        (
+            "artifacts.open",
+            {"source": table_file, "selection": {"table": {"cursor": rows["next_cursor"]}}},
+        )
     )[0]
     assert rest["content"]["table"]["columns"] == ["id", "score"]
     assert rest["content"]["table"]["rows"] == [{"row": 4, "cells": ["3", "0.77"]}]
     assert rest["next_cursor"] is None
+
+
+def visible_runs(query: dict[str, object], count: int) -> None:
+    """Wait until ``query`` finds ``count`` recording-complete Runs, as a reviewer's search would."""
+    deadline = time.monotonic() + 60
+    while len(search_runs(query).items) < count:
+        assert time.monotonic() < deadline, f"{count} Runs never became searchable"
+        time.sleep(0.25)
+
+
+def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    experiment = f"churn-review-{secrets.token_hex(4)}"
+    plot = png(4, 2, PLOT_PIXELS)
+    finished: dict[str, object] = {
+        "experiment": experiment,
+        "statuses": ["finished"],
+        "include_pending": False,
+    }
+
+    def produce(name: str, table: str) -> str:
+        outputs = tree(tmp_path / name, {"plots/roc.png": plot, "tables/predictions.csv": table})
+        with start_run(experiment, run_name=name, source={"uri": f"jobs/{name}.py"}) as run:
+            run.log_artifact(outputs, path="outputs")
+        return run.run_id
+
+    baseline = produce("baseline", "id,label,score\n1,stay,0.40\n")
+    candidate = produce("candidate", PREDICTIONS)
+    visible_runs(finished, 2)
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "review-desk")
+
+    # The reviewer, given no prebound output, finds the latest finished Run and its outputs.
+    [first, outputs, unmatched] = probe.play(
+        ("experiments.search_runs", {**finished, "limit": 1}),
+        ("experiments.list_artifacts", {"run_id": candidate}),
+        ("experiments.search_runs", {**finished, "labels": {"commit": "absent"}}),
+    )[0]
+    [latest] = first["items"]
+    assert (latest["run_id"], latest["recording"]) == (candidate, "complete")
+    assert latest["source"] == {"uri": "jobs/candidate.py"}, "the producing source is kept"
+    assert unmatched["items"] == [], "no Run matches, so none is selected"
+    [output] = outputs["items"]
+    assert output["path"] == "outputs" and output["current"] is True
+    produced = output["card"]
+    assert produced["kind"] == "Artifact" and produced["uid"]
+
+    # A Run finishing later never retargets the continuation; a new search selects it.
+    late = produce("late", PREDICTIONS)
+    visible_runs(finished, 3)
+    [rest, fresh] = probe.play(
+        ("experiments.search_runs", {**finished, "limit": 1, "cursor": first["next_cursor"]}),
+        ("experiments.search_runs", {**finished, "limit": 1}),
+    )[0]
+    assert [run["run_id"] for run in rest["items"]] == [baseline]
+    assert [run["run_id"] for run in fresh["items"]] == [late]
+
+    # It lists the exact output's files, downloads originals into /work, and opens those copies.
+    table = "/work/candidate/predictions.csv"
+    [listed, downloaded, image, opened, again, written, changed] = probe.play(
+        ("artifacts.list_files", {"card": produced}),
+        (
+            "artifacts.download",
+            {"card": produced, "path": "tables/predictions.csv", "destination": table},
+        ),
+        (
+            "artifacts.download",
+            {"card": produced, "path": "plots/roc.png", "destination": "/work/roc.png"},
+        ),
+        (
+            "artifacts.open",
+            {"source": {"workspace": {"path": table}}, "selection": {"table": {"limit": 2}}},
+        ),
+        ("artifacts.download", {"card": produced, "path": "plots/roc.png", "destination": table}),
+        ("fs.write", {"path": table, "content": "id,label,score\n9,stay,0.5\n"}),
+        ("artifacts.open", {"source": {"workspace": {"path": table}}, "selection": {"table": {}}}),
+    )[0]
+    bodies = [each.body for each in receiver.to("/v1/chat/completions")]
+
+    assert [each["path"] for each in listed["files"]] == ["plots/roc.png", "tables/predictions.csv"]
+    digest = hashlib.sha256(PREDICTIONS.encode()).hexdigest()
+    assert downloaded == {
+        "path": table,
+        "card": produced,
+        "artifact_path": "tables/predictions.csv",
+        "size_bytes": len(PREDICTIONS),
+        "sha256": digest,
+    }
+    assert image["sha256"] == hashlib.sha256(plot).hexdigest()
+    assert opened["original"] == {"card": produced, "path": "tables/predictions.csv"}
+    assert opened["sha256"] == digest
+    assert opened["content"]["table"]["rows"] == [
+        {"row": 2, "cells": ["1", "churn", "0.91"]},
+        {"row": 3, "cells": ["2", "stay", "0.12"]},
+    ]
+    assert "0.91" in json.dumps(bodies[-1]["messages"]), "the model was sent the downloaded cells"
+    assert tool_refusal(again) == (VALIDATION, "output_exists"), "a download never overwrites"
+    assert written["path"] == table
+    assert changed["original"] is None, "a modified copy is no longer the original"
+    assert changed["sha256"] != digest
+    assert changed["content"]["table"]["rows"] == [{"row": 2, "cells": ["9", "stay", "0.5"]}]

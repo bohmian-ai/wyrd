@@ -95,6 +95,51 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    Another Run finishing cannot retarget continuation; an explicit new search can
    select it. No-match/ambiguous provenance cannot become candidate-code validation.
    Tier 1 registered verification flow using real query/download/workspace readers.
+   - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_verifier_building_blocks.py::test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output`
+     (fixtures `fixtures/cards/artifact_workspaces/{run-reviewer,review-desk-check,review-desk}.yaml`).
+     Two Runs publish a plot and a CSV through `start_run` and `log_artifact`.
+     The reviewer has no workspace and no prebound output. It calls
+     `experiments.search_runs` (finished, recording complete, limit 1) and
+     `experiments.list_artifacts`, then lists, downloads and opens the exact
+     output Card it found. The assertions check:
+     - the latest Run's id, its `recording` and its producing `source`;
+     - that a search no Run matches selects nothing;
+     - that a third Run finishing later does not enter the first query's
+       continuation, which returns the older Run, while a new search returns
+       the third Run first;
+     - the download receipt `{path, card (with UID), artifact_path,
+       size_bytes, sha256}`;
+     - that opening the `/work` copy reports the original Card and path, the
+       digest and the actual source-row cells, and that the cells reach the
+       model request;
+     - that a second download to the same destination is refused with
+       `output_exists`;
+     - that after `fs.write` modifies the copy, `original` is `null` and the
+       digest differs.
+
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output'`
+     after `mise run py:setup`. RED: the step failed at `:2509` with
+     "experiments.search_runs is not a built-in tool". GREEN: 1 passed. The
+     whole file passes: 50 passed.
+   - Implementation:
+     - `experiments.search_runs` and `experiments.list_artifacts` are hosted
+       built-ins over the same `Tracking` handlers and MCP descriptors.
+     - `artifacts.download` admits the size to the `/work` budget under the
+       writer lock and streams through `TenantEvidence::stage`, which verifies
+       length and digest, into a staging path outside the mounts. It is then
+       placed by a no-clobber rename.
+     - `Workspace` remembers the placed original by path and digest, and
+       `artifacts.open` reports it only after a fresh `card:read` and while
+       the digest matches.
+   - Limitations:
+     - Search continuation relies on TASK-003A's keyset cursor; this task adds
+       no snapshot.
+     - The "no-match/ambiguous provenance" case is shown as an empty search,
+       not as a candidate-code validation surface, which this task does not
+       own.
+     - Metric history and `get_run` are not hosted built-ins; `search_runs`
+       already returns `recording` and `source`.
+     - Transfer faults are left to scenario 5.
 3. **Consume the required CI publication** (REQ-015–016; existing deferred-input
    authority). Start a registered review with a declared delayed input and existing
    independent work. Publish matching CI artifacts through the existing public

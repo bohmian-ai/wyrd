@@ -66,7 +66,7 @@ impl Mcp {
 
 pub(crate) mod bifrost;
 pub(crate) mod cards;
-mod experiments;
+pub(crate) mod experiments;
 pub mod external;
 mod gateway;
 /// Tenant GitHub connection over MCP.

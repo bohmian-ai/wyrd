@@ -15,9 +15,9 @@ pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
 pub use inspection::{
     ArtifactFile, ArtifactFileRef, ArtifactSelection, ArtifactSource, Crop, DEFAULT_PAGE,
-    ImageSelection, ListArtifactFilesRequest, ListArtifactFilesResponse, MAX_PAGE,
-    OpenArtifactRequest, OpenArtifactResult, OpenedContent, OpenedImage, OpenedTable, ReadKind,
-    TableRow, TableSelection,
+    DownloadArtifactRequest, DownloadedArtifact, ImageSelection, ListArtifactFilesRequest,
+    ListArtifactFilesResponse, MAX_PAGE, OpenArtifactRequest, OpenArtifactResult, OpenedContent,
+    OpenedImage, OpenedTable, ReadKind, TableRow, TableSelection,
 };
 pub use reads::{
     ArtifactInventoryResponse, CardLocator, CardSummary, DeleteCardResponse, GetCardResponse,

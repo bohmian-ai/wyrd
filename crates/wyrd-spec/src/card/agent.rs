@@ -107,6 +107,13 @@ pub enum BuiltinTool {
     /// workspace file, with its identity and digest.
     #[serde(rename = "artifacts.open")]
     ArtifactsOpen,
+    /// Find Experiment Runs by status, labels, parameters, metrics, Cards,
+    /// and source.
+    #[serde(rename = "experiments.search_runs")]
+    ExperimentsSearchRuns,
+    /// Page the exact Artifact Cards a Run recorded as outputs.
+    #[serde(rename = "experiments.list_artifacts")]
+    ExperimentsListArtifacts,
 }
 
 /// One tool of a registered external MCP server.
@@ -176,7 +183,7 @@ impl std::fmt::Display for ToolId {
 
 impl BuiltinTool {
     /// Every built-in, in catalog order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::CardsList,
         Self::CardsGet,
         Self::BifrostListTables,
@@ -192,6 +199,8 @@ impl BuiltinTool {
         Self::ArtifactsListFiles,
         Self::ArtifactsDownload,
         Self::ArtifactsOpen,
+        Self::ExperimentsSearchRuns,
+        Self::ExperimentsListArtifacts,
     ];
 
     /// The wire name, identical to the serde spelling.
@@ -213,6 +222,8 @@ impl BuiltinTool {
             Self::ArtifactsListFiles => "artifacts.list_files",
             Self::ArtifactsDownload => "artifacts.download",
             Self::ArtifactsOpen => "artifacts.open",
+            Self::ExperimentsSearchRuns => "experiments.search_runs",
+            Self::ExperimentsListArtifacts => "experiments.list_artifacts",
         }
     }
 

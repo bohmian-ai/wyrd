@@ -112,6 +112,42 @@ pub struct ArtifactFileRef {
     pub path: String,
 }
 
+/// `artifacts.download`: copy one exact Artifact file into the invocation's
+/// `/work`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DownloadArtifactRequest {
+    /// Exact Artifact Card reference.
+    pub card: CardRef,
+    /// Card-relative file path.
+    pub path: String,
+    /// New file path under `/work`; an existing path is refused.
+    pub destination: String,
+}
+
+/// A verified original placed in `/work` by `artifacts.download`.
+///
+/// The copy is staged, checked against the stored size and digest, then
+/// renamed into place, so `path` either holds exactly `sha256` or does not
+/// exist. An `artifacts.open` of `path` reports this original only while the
+/// file still holds those bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DownloadedArtifact {
+    /// The `/work` path written.
+    pub path: String,
+    /// Exact Artifact Card the bytes came from, with its UID.
+    pub card: CardRef,
+    /// Card-relative path of the original.
+    pub artifact_path: String,
+    /// Bytes written.
+    pub size_bytes: u64,
+    /// SHA-256 of the bytes written, equal to the stored digest.
+    pub sha256: Sha256Hex,
+}
+
 /// What `artifacts.open` reads: exactly one source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

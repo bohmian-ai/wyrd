@@ -34,9 +34,9 @@ use wyrd_spec::vala::WYRD_INGESTED_AT;
 use crate::catalog::TableRef;
 use crate::namespaces::BifrostNamespace;
 use crate::tables::DomainTable as _;
+use crate::tables::UsageHourlyTable;
 use crate::tables::managed_columns::MANAGED_COLUMNS;
 use crate::tables::storage::{ObjectState, ObjectsTable};
-use crate::tables::UsageHourlyTable;
 
 /// Microseconds in one UTC hour.
 const HOUR_MICROS: i64 = 3_600_000_000;
@@ -320,7 +320,9 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
         DataType::Utf8View => {
             add_lengths(out, valid, |row| array.as_string_view().value(row).len());
         }
-        DataType::Binary => add_lengths(out, valid, |row| array.as_binary::<i32>().value(row).len()),
+        DataType::Binary => {
+            add_lengths(out, valid, |row| array.as_binary::<i32>().value(row).len())
+        }
         DataType::LargeBinary => {
             add_lengths(out, valid, |row| array.as_binary::<i64>().value(row).len());
         }
@@ -355,7 +357,10 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
         }
         DataType::Map(entries, _) => {
             let map = array.as_map();
-            let values = child_sizes(entries, &(std::sync::Arc::new(map.entries().clone()) as ArrayRef))?;
+            let values = child_sizes(
+                entries,
+                &(std::sync::Arc::new(map.entries().clone()) as ArrayRef),
+            )?;
             let offsets = map.value_offsets();
             for (row, size) in out.iter_mut().enumerate() {
                 if map.is_valid(row) {
@@ -377,7 +382,10 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
             }
         }
         DataType::RunEndEncoded(run_ends, values) => {
-            let value_field = values.as_ref().clone().with_metadata(field.metadata().clone());
+            let value_field = values
+                .as_ref()
+                .clone()
+                .with_metadata(field.metadata().clone());
             match run_ends.data_type() {
                 DataType::Int16 => add_runs(array.as_run::<Int16Type>(), &value_field, out)?,
                 DataType::Int32 => add_runs(array.as_run::<Int32Type>(), &value_field, out)?,
@@ -389,9 +397,7 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
             return Err(array.data_type().to_string());
         }
         fixed => {
-            let width = fixed
-                .primitive_width()
-                .ok_or_else(|| fixed.to_string())?;
+            let width = fixed.primitive_width().ok_or_else(|| fixed.to_string())?;
             add_fixed(array, width as u64, out);
         }
     }

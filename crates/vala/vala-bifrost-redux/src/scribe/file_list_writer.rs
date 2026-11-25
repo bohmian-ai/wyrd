@@ -550,16 +550,14 @@ async fn record_usage_contribution(
     let Some(usage) = usage.filter(|usage| !usage.is_empty()) else {
         return Ok(());
     };
-    let entries = serde_json::to_value(&usage.entries).map_err(|error| {
-        SqlError::InvariantViolation {
+    let entries =
+        serde_json::to_value(&usage.entries).map_err(|error| SqlError::InvariantViolation {
             detail: format!("usage contribution does not encode: {error}"),
-        }
-    })?;
-    let meter_version = i16::try_from(usage.meter_version).map_err(|_| {
-        SqlError::InvariantViolation {
+        })?;
+    let meter_version =
+        i16::try_from(usage.meter_version).map_err(|_| SqlError::InvariantViolation {
             detail: "usage meter version exceeds its stored width".to_owned(),
-        }
-    })?;
+        })?;
     if fresh {
         sqlx::query(
             "INSERT INTO vala.usage_contributions \

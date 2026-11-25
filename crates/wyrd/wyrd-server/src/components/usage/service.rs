@@ -1,0 +1,386 @@
+//! The authorized tenant usage read shared by HTTP and MCP.
+//!
+//! A read authorizes `usage:read`, stages the decision on the audit outbox,
+//! then sums the caller tenant's recorded hourly deltas through Oracle under
+//! the tenant SYSTEM principal granted only the usage table. The SQL binds its
+//! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
+//! caller tenant's own custody rows on an RLS-bound connection, so a caller
+//! never sees another tenant's totals or queues.
+
+use std::collections::BTreeMap;
+
+use arrow::array::{Array as _, AsArray as _, RecordBatch};
+use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+use chrono::{DateTime, Datelike as _, Months, NaiveDate, Utc};
+use tokio_util::sync::CancellationToken;
+use vala_bifrost_redux::catalog::TableRef;
+use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
+use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
+use wyrd_runtime::Permission;
+use wyrd_runtime::principal::PrincipalId;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::usage::{
+    DEFAULT_USAGE_RETENTION_MONTHS, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket,
+    UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
+};
+use wyrd_spec::vala::BifrostError;
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
+use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+
+use crate::audit;
+use crate::components::auth::Caller;
+use crate::query::scheduled::ScheduledQueryCaller;
+use crate::state::AppState;
+use crate::verification::authority::SystemReadAuthority;
+use crate::verification::inputs::TABLE_NOT_FOUND;
+
+/// Audit operation of a usage read.
+const READ: &str = "usage.read";
+
+/// Summed bytes, rows, and objects of one bucket and source.
+type Sums = (u64, u64, u64);
+
+/// The tenant usage read.
+pub(crate) struct UsageReports<'s> {
+    /// Server state providing authorization, Oracle, and Postgres.
+    state: &'s AppState,
+}
+
+impl<'s> UsageReports<'s> {
+    /// The usage reads of `state`.
+    pub(crate) const fn new(state: &'s AppState) -> Self {
+        Self { state }
+    }
+
+    /// The caller tenant's accepted ingress over `query`'s range.
+    ///
+    /// Hours before the configured history retention are not served, and the
+    /// report is provisional while any of the tenant's summaries await
+    /// recording or the range reaches past now.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `usage:read`,
+    /// `WYRD_SPEC_400_VALIDATION` for an empty, reversed, or over-long range,
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the accounting state
+    /// or the usage table cannot be read, and the query's own error when
+    /// Oracle fails it.
+    pub(crate) async fn read(
+        &self,
+        caller: &Caller,
+        query: UsageQuery,
+    ) -> Result<UsageReport, WyrdError> {
+        audit::authorize(self.state, caller, &Permission::usage_read(), READ, "usage")?;
+        let query = query
+            .normalized()
+            .map_err(|message| WyrdError::Validation {
+                message,
+                details: serde_json::json!({ "location": "query" }),
+            })?;
+        let tenant = caller.data_tenant_id;
+        let custody = UsageCustody::new(
+            self.state
+                .postgres
+                .operator_pool()
+                .ok_or_else(|| unavailable(&"no operator pool"))?,
+        );
+        let accounting_start = custody
+            .accounting_start()
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let backlog = self.backlog(tenant).await?;
+        let now = Utc::now();
+        let retained_from = retained_from(now, DEFAULT_USAGE_RETENTION_MONTHS);
+        let batches = self
+            .rows(
+                tenant,
+                query.granularity,
+                query.from.max(retained_from),
+                query.to,
+            )
+            .await?;
+        let sums = fold(&batches)?;
+        let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
+        let buckets = sums
+            .into_iter()
+            .map(|((start, source), (bytes, rows, objects))| {
+                let total = totals.entry(source).or_default();
+                *total = (total.0 + bytes, total.1 + rows, total.2 + objects);
+                UsageBucket {
+                    start,
+                    source,
+                    bytes,
+                    rows,
+                    objects,
+                }
+            })
+            .collect();
+        let totals: Vec<UsageSourceTotal> = UsageSource::ALL
+            .into_iter()
+            .map(|source| {
+                let (bytes, rows, objects) = totals.get(&source).copied().unwrap_or_default();
+                UsageSourceTotal {
+                    source,
+                    bytes,
+                    rows,
+                    objects,
+                }
+            })
+            .collect();
+        let pending_summaries = u64::try_from(backlog.pending).unwrap_or(0);
+        Ok(UsageReport {
+            meter_version: USAGE_METER_VERSION,
+            accounting_start,
+            retained_from,
+            granularity: query.granularity,
+            from: query.from,
+            to: query.to,
+            total_bytes: totals.iter().map(|total| total.bytes).sum(),
+            buckets,
+            totals,
+            provisional: pending_summaries > 0 || query.to > now,
+            freshness: UsageFreshness {
+                last_projected_at: backlog.last_projected_at,
+                pending_summaries,
+                oldest_pending_at: backlog.oldest_pending_at,
+            },
+        })
+    }
+
+    /// `tenant`'s recording backlog, read on its own RLS-bound connection.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
+    /// read.
+    async fn backlog(&self, tenant: DataTenantId) -> Result<UsageBacklog, WyrdError> {
+        let mut conn = self
+            .state
+            .postgres
+            .vala()
+            .tenant_conn(tenant)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let backlog = UsageCustody::freshness(&mut conn, tenant)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        conn.commit().await.map_err(|error| unavailable(&error))?;
+        Ok(backlog)
+    }
+
+    /// `tenant`'s sums per `granularity` bucket and source over the hours in
+    /// `[from, to)`, aggregated by one grouped query whose `hour_start`
+    /// range prunes the table's daily partitions, under the tenant SYSTEM
+    /// principal granted only the usage table. A table the tenant never wrote
+    /// reads as no rows.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
+    /// principal or read authority is unavailable, and the query's own error
+    /// when it fails.
+    async fn rows(
+        &self,
+        tenant: DataTenantId,
+        granularity: UsageGranularity,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let mut batches = Vec::new();
+        if from >= to {
+            return Ok(batches);
+        }
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let system = system_principal_id(&mut conn)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        conn.commit().await.map_err(|error| unavailable(&error))?;
+        let table = [TableRef::new(
+            BifrostNamespace::Audit,
+            UsageHourlyTable::NAME,
+        )];
+        let read =
+            SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
+                .await
+                .map_err(|error| unavailable(&error))?;
+        let query = ScheduledQueryCaller::new(
+            self.state.clone(),
+            read.into_context(),
+            CancellationToken::new(),
+        );
+        let instant = |at: DateTime<Utc>| {
+            QueryParam::String(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+        };
+        let unit = match granularity {
+            UsageGranularity::Hour => "hour",
+            UsageGranularity::Day => "day",
+        };
+        let budget = self.state.settings.limits.timeout / 2;
+        let run = query.run_with(
+            BifrostQueryRequest {
+                sql: format!(
+                    "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
+                     sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
+                     sum(object_count_delta) AS objects \
+                     FROM {USAGE_HOURLY_TABLE} \
+                     WHERE meter_version = {USAGE_METER_VERSION} \
+                     AND hour_start >= $1 AND hour_start < $2 \
+                     GROUP BY 1, source"
+                ),
+                params: vec![instant(from), instant(to)],
+                deadline_ms: Some(i64::try_from(budget.as_millis()).unwrap_or(i64::MAX)),
+            },
+            |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+        );
+        match run.await {
+            Err(error) if error.code() == TABLE_NOT_FOUND => {}
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        Ok(batches)
+    }
+}
+
+/// The unavailable-read error, logged with its cause.
+fn unavailable(error: &dyn std::fmt::Display) -> WyrdError {
+    tracing::warn!(%error, "tenant usage cannot be read");
+    WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+}
+
+/// The first hour the configured history retention serves at `now`: the
+/// start of the UTC calendar month `months` before the current one.
+fn retained_from(now: DateTime<Utc>, months: u32) -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
+        .and_then(|first| first.checked_sub_months(Months::new(months)))
+        .and_then(|first| first.and_hms_opt(0, 0, 0))
+        .map_or(DateTime::<Utc>::MIN_UTC, |first| first.and_utc())
+}
+
+/// Collect bucket rows by start, then source.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is
+/// malformed, names a source outside the closed set, holds a negative sum,
+/// or repeats a bucket and source.
+fn fold(
+    batches: &[RecordBatch],
+) -> Result<BTreeMap<(DateTime<Utc>, UsageSource), Sums>, WyrdError> {
+    let invalid = |what: &str| unavailable(&format!("a usage row is malformed: {what}"));
+    let mut sums: BTreeMap<(DateTime<Utc>, UsageSource), Sums> = BTreeMap::new();
+    for batch in batches {
+        let count = |name: &str| {
+            batch
+                .column_by_name(name)
+                .and_then(|column| column.as_primitive_opt::<Int64Type>())
+                .ok_or_else(|| invalid(name))
+        };
+        let (bytes, rows, objects) = (count("bytes")?, count("row_count")?, count("objects")?);
+        let starts = batch
+            .column_by_name("bucket")
+            .and_then(|column| column.as_primitive_opt::<TimestampMicrosecondType>())
+            .ok_or_else(|| invalid("bucket"))?;
+        let sources = batch
+            .column_by_name("source")
+            .and_then(|column| column.as_string_opt::<i32>())
+            .ok_or_else(|| invalid("source"))?;
+        for row in 0..batch.num_rows() {
+            if starts.is_null(row) || sources.is_null(row) {
+                return Err(invalid("null key"));
+            }
+            let start = DateTime::from_timestamp_micros(starts.value(row))
+                .ok_or_else(|| invalid("bucket"))?;
+            let source = UsageSource::parse(sources.value(row)).ok_or_else(|| invalid("source"))?;
+            let value = |column: &arrow::array::Int64Array| {
+                u64::try_from(column.value(row)).map_err(|_| invalid("negative sum"))
+            };
+            let sums_row = (value(bytes)?, value(rows)?, value(objects)?);
+            if sums.insert((start, source), sums_row).is_some() {
+                return Err(invalid("repeated bucket"));
+            }
+        }
+    }
+    Ok(sums)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("test instant parses")
+            .with_timezone(&Utc)
+    }
+
+    /// Retention serves whole calendar months back from the current one.
+    ///
+    /// # Panics
+    /// Panics when the first retained hour is wrong.
+    #[test]
+    fn retention_starts_at_a_calendar_month() {
+        assert_eq!(
+            retained_from(at("2026-11-25T10:15:00Z"), 13),
+            at("2025-10-01T00:00:00Z")
+        );
+        assert_eq!(
+            retained_from(at("2026-01-01T00:00:00Z"), 13),
+            at("2024-12-01T00:00:00Z")
+        );
+    }
+
+    /// Grouped bucket rows collect in start then source order; a source
+    /// outside the closed set or a repeated key is refused, never dropped.
+    ///
+    /// # Panics
+    /// Panics when the rows collect wrongly or an invalid row is accepted.
+    #[test]
+    fn bucket_rows_collect_in_order_and_refuse_invalid_keys() {
+        let batch = |sources: Vec<&str>, days: [&str; 2]| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new(
+                        "bucket",
+                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                        false,
+                    ),
+                    Field::new("source", DataType::Utf8, false),
+                    Field::new("bytes", DataType::Int64, false),
+                    Field::new("row_count", DataType::Int64, false),
+                    Field::new("objects", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(
+                        TimestampMicrosecondArray::from(
+                            days.map(|day| at(day).timestamp_micros()).to_vec(),
+                        )
+                        .with_timezone("UTC"),
+                    ),
+                    Arc::new(StringArray::from(sources)),
+                    Arc::new(Int64Array::from(vec![7, 15])),
+                    Arc::new(Int64Array::from(vec![1, 3])),
+                    Arc::new(Int64Array::from(vec![1, 0])),
+                ],
+            )
+            .expect("test batch builds")
+        };
+        let (late, early) = ("2026-11-25T00:00:00Z", "2026-11-24T00:00:00Z");
+        let rows =
+            fold(&[batch(vec!["object_content", "traces"], [late, early])]).expect("rows collect");
+        assert_eq!(
+            rows.into_iter().collect::<Vec<_>>(),
+            vec![
+                ((at(early), UsageSource::Traces), (15, 3, 0)),
+                ((at(late), UsageSource::ObjectContent), (7, 1, 1)),
+            ]
+        );
+        assert!(fold(&[batch(vec!["traces", "requests"], [late, early])]).is_err());
+        assert!(fold(&[batch(vec!["traces", "traces"], [late, late])]).is_err());
+    }
+}

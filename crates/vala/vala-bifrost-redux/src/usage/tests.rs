@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-    Float64Array, Int32Array, Int64Array, LargeStringArray, ListArray, MapBuilder, NullArray,
-    RecordBatch, RunArray, StringArray, StringBuilder, StringViewArray, StructArray,
-    Int64Builder, TimestampMicrosecondArray,
+    Float64Array, Int32Array, Int64Array, Int64Builder, LargeStringArray, ListArray, MapBuilder,
+    NullArray, RecordBatch, RunArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
 use wyrd_spec::DataTenantId;
@@ -22,7 +22,8 @@ use crate::namespaces::BifrostNamespace;
 const TEN: i64 = 1_764_064_800_000_000;
 
 fn tenant() -> DataTenantId {
-    static TENANT: std::sync::LazyLock<DataTenantId> = std::sync::LazyLock::new(DataTenantId::new_v7);
+    static TENANT: std::sync::LazyLock<DataTenantId> =
+        std::sync::LazyLock::new(DataTenantId::new_v7);
     *TENANT
 }
 
@@ -47,9 +48,13 @@ fn batch(columns: Vec<(Field, ArrayRef)>, ingested: &[i64]) -> RecordBatch {
 /// The single entry's bytes of a one-hour dataset meter.
 fn bytes_of(field: Field, array: ArrayRef) -> u64 {
     let rows = array.len();
-    let summary = meter_rows(tenant(), &dataset(), &[batch(vec![(field, array)], &vec![TEN; rows])])
-        .expect("metered")
-        .expect("datasets are metered");
+    let summary = meter_rows(
+        tenant(),
+        &dataset(),
+        &[batch(vec![(field, array)], &vec![TEN; rows])],
+    )
+    .expect("metered")
+    .expect("datasets are metered");
     assert_eq!(summary.entries.len(), 1, "one hour and source");
     summary.entries[0].bytes
 }
@@ -138,7 +143,11 @@ fn scalars_count_declared_widths_and_content_lengths() {
         &dataset(),
         &[batch(
             vec![(
-                Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    false,
+                ),
                 Arc::new(TimestampMicrosecondArray::from(vec![1, 2, 3])) as ArrayRef,
             )],
             &[TEN, TEN, TEN],
@@ -163,7 +172,13 @@ fn scalars_count_declared_widths_and_content_lengths() {
 /// dictionaries, run-end encoding, and slices — count the same expanded bytes.
 #[test]
 fn encodings_and_slices_count_their_expanded_logical_values() {
-    let values = vec![Some("alpha"), None, Some("alpha"), Some("be"), Some("alpha")];
+    let values = vec![
+        Some("alpha"),
+        None,
+        Some("alpha"),
+        Some("be"),
+        Some("alpha"),
+    ];
     let plain = bytes_of(
         Field::new("s", DataType::Utf8, true),
         Arc::new(StringArray::from(values.clone())),
@@ -204,11 +219,17 @@ fn encodings_and_slices_count_their_expanded_logical_values() {
     .expect("runs");
     let runs: ArrayRef = Arc::new(runs);
     assert_eq!(
-        bytes_of(Field::new("s", runs.data_type().clone(), true), Arc::clone(&runs)),
+        bytes_of(
+            Field::new("s", runs.data_type().clone(), true),
+            Arc::clone(&runs)
+        ),
         14
     );
     assert_eq!(
-        bytes_of(Field::new("s", runs.data_type().clone(), true), runs.slice(1, 3)),
+        bytes_of(
+            Field::new("s", runs.data_type().clone(), true),
+            runs.slice(1, 3)
+        ),
         7,
         "a sliced run array counts its visible logical rows"
     );
@@ -231,7 +252,10 @@ fn containers_recurse_over_visible_values_and_keys() {
         Some(vec![]),
     ]);
     assert_eq!(
-        bytes_of(Field::new("l", DataType::List(item), true), Arc::new(list.clone())),
+        bytes_of(
+            Field::new("l", DataType::List(item), true),
+            Arc::new(list.clone())
+        ),
         16
     );
     let sliced: ArrayRef = Arc::new(list.slice(1, 2));
@@ -270,7 +294,10 @@ fn containers_recurse_over_visible_values_and_keys() {
     map.append(false).expect("null map");
     let map = map.finish();
     assert_eq!(
-        bytes_of(Field::new("m", map.data_type().clone(), true), Arc::new(map)),
+        bytes_of(
+            Field::new("m", map.data_type().clone(), true),
+            Arc::new(map)
+        ),
         11,
         "keys count their length and values their width"
     );

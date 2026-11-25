@@ -38,7 +38,16 @@ pub const MAX_DAILY_RANGE_DAYS: i64 = 400;
 /// The category derives from the trusted identity of the table the data was
 /// accepted into, never from caller-supplied attributes.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
     schemars::JsonSchema,
 )]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -94,7 +103,9 @@ impl UsageSource {
     /// Parse a stored spelling; `None` for any other text.
     #[must_use]
     pub fn parse(stored: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|source| source.as_str() == stored)
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str() == stored)
     }
 }
 
@@ -326,26 +337,46 @@ mod tests {
     #[test]
     fn an_invalid_range_is_refused() {
         let same = "2026-11-25T10:00:00Z";
-        assert!(query(same, same, UsageGranularity::Hour).normalized().is_err());
         assert!(
-            query("2026-11-25T10:00:00Z", "2026-11-24T10:00:00Z", UsageGranularity::Day)
+            query(same, same, UsageGranularity::Hour)
                 .normalized()
                 .is_err()
         );
         assert!(
-            query("2026-10-01T00:00:00Z", "2026-11-02T00:00:00Z", UsageGranularity::Hour)
-                .normalized()
-                .is_err()
+            query(
+                "2026-11-25T10:00:00Z",
+                "2026-11-24T10:00:00Z",
+                UsageGranularity::Day
+            )
+            .normalized()
+            .is_err()
         );
         assert!(
-            query("2025-01-01T00:00:00Z", "2026-11-25T00:00:00Z", UsageGranularity::Day)
-                .normalized()
-                .is_err()
+            query(
+                "2026-10-01T00:00:00Z",
+                "2026-11-02T00:00:00Z",
+                UsageGranularity::Hour
+            )
+            .normalized()
+            .is_err()
         );
         assert!(
-            query("2026-10-25T00:00:00Z", "2026-11-25T00:00:00Z", UsageGranularity::Hour)
-                .normalized()
-                .is_ok()
+            query(
+                "2025-01-01T00:00:00Z",
+                "2026-11-25T00:00:00Z",
+                UsageGranularity::Day
+            )
+            .normalized()
+            .is_err()
+        );
+        assert!(
+            query(
+                "2026-10-25T00:00:00Z",
+                "2026-11-25T00:00:00Z",
+                UsageGranularity::Hour
+            )
+            .normalized()
+            .is_ok()
         );
     }
 }

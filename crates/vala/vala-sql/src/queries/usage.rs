@@ -175,11 +175,10 @@ impl UsageCustody {
         .map_err(SqlError::from)?;
         if let Some((delivery_id, body)) = lapsed {
             transaction.commit().await.map_err(SqlError::from)?;
-            let rows = serde_json::from_value(body).map_err(|error| {
-                SqlError::InvariantViolation {
+            let rows =
+                serde_json::from_value(body).map_err(|error| SqlError::InvariantViolation {
                     detail: format!("usage delivery {delivery_id} body does not decode: {error}"),
-                }
-            })?;
+                })?;
             return Ok(Some(UsageDelivery {
                 tenant,
                 delivery_id,
@@ -215,11 +214,10 @@ impl UsageCustody {
         let mut encoded = 2_usize;
         let mut members = Vec::new();
         for (node_id, writer_epoch, lsn_min, lsn_max, meter_version, entries) in pending {
-            let entries: Vec<Entry> = serde_json::from_value(entries).map_err(|error| {
-                SqlError::InvariantViolation {
+            let entries: Vec<Entry> =
+                serde_json::from_value(entries).map_err(|error| SqlError::InvariantViolation {
                     detail: format!("usage contribution entries do not decode: {error}"),
-                }
-            })?;
+                })?;
             let mut added = BTreeMap::new();
             for entry in &entries {
                 let key = (entry.hour_start_micros, entry.source.clone(), meter_version);

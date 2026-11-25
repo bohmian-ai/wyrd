@@ -4510,3 +4510,118 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
     bff.stop();
   }
 });
+
+/** A loopback hop between a BFF and the server that records each request as `METHOD /path?query` and passes it through untouched. */
+async function recordingHop(target: string) {
+  const seen: string[] = [];
+  const hop = createHttpServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  const { port } = hop.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, seen, stop: () => hop.close() };
+}
+
+/**
+ * Settings → Data expiration (maintainer-approved layout, no mock): the
+ * administrator sets and clears a dataset's horizon inline, each load reads
+ * the tenant's tables once and runs no Bifrost query, refusals change
+ * nothing, and a principal without tenant-admin authority is refused.
+ */
+test('an administrator sets and clears a table horizon in Settings, and refusals change nothing', async ({ server, ui }) => {
+  const tenantKey = 'ui-expiration';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-expiration-admin');
+  const readerKey = server.bootstrapServiceInTenant(tenant, [], 'ui-expiration-reader');
+  const api = await tenantApi(ui.serverUrl, adminKey);
+  const name = 'ui_events';
+  const registered = await api('POST', '/bifrost/tables', { namespace: 'bifrost.datasets', name, fields: [{ name: 'value', data_type: 'Int64' }] });
+  expect(registered.status, JSON.stringify(registered.body)).toBe(200);
+  const policy = async () => ((await api('GET', `/bifrost/tables/bifrost.datasets/${name}/expiration`)).body as { policy: { horizon: unknown } | null }).policy;
+
+  const hop = await recordingHop(ui.serverUrl);
+  const bff = await startBff(hop.url);
+  const page = await signIn(ui.browser, bff.url, tenantKey, adminKey);
+  const settings = `${bff.url}/t/${tenantKey}/settings`;
+  const expiration = `${settings}/expiration`;
+  const formPost = { origin: bff.url, accept: 'text/html' };
+  const notice = page.getByRole('status').filter({ hasText: '✓' });
+  const row = () => page.getByRole('region', { name: 'Data expiration' }).getByRole('row').filter({ hasText: `bifrost.datasets.${name}` });
+  /** The Bifrost requests the BFF sent while `run` ran. */
+  const bifrost = async (run: () => Promise<unknown>) => {
+    const from = hop.seen.length;
+    await run();
+    return hop.seen.slice(from).filter((request) => /\/v1\/(bifrost|query)/.test(request));
+  };
+  try {
+    // The section is in the Settings list, and one load is one read of the tenant's tables and no query.
+    await page.goto(`${settings}/integrations`);
+    expect(
+      await bifrost(async () => {
+        await page.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: 'Data expiration' }).click();
+        await page.waitForURL(expiration);
+        await row().waitFor();
+      })
+    ).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await bifrost(() => page.goto(expiration))).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await row().textContent()).toContain('Kept');
+
+    // Set inline: the server stores the horizon and the row shows it in force.
+    await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('30');
+    await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');
+    await row().getByRole('button', { name: 'Set' }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
+    expect(await policy()).toEqual({ horizon: { amount: 30, unit: 'days' }, updated_at: expect.any(String) });
+    await page.goto(expiration);
+    expect(await row().textContent()).toContain('30 days');
+
+    // Refusals render the server's stable problem and change nothing.
+    for (const [form, code] of [
+      [{ namespace: 'bifrost.datasets', name, amount: '0', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_HORIZON_INVALID'],
+      [{ namespace: 'bifrost.traces', name: 'spans', amount: '7', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED'],
+      [{ namespace: 'bifrost.datasets', name: 'not_registered', amount: '7', unit: 'days' }, 'WYRD_SPEC_404_NOT_FOUND']
+    ] as const) {
+      const refused = await page.request.post(`${expiration}?/set`, { headers: formPost, form });
+      expect(refused.status(), code).toBeGreaterThanOrEqual(400);
+      const text = await refused.text();
+      expect(text, code).toContain(code);
+      expect(text, code).toContain('Nothing was changed.');
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Light and dark at the Settings widths, and the populated table scrolls inside its region on a phone.
+    await captureAdmin(page, settings, ['expiration'], 'expiration');
+    await page.goto(expiration);
+    await expectScrollRegion(page, 'Data expiration');
+
+    // A principal without tenant-admin authority is refused the page and a direct post.
+    const reader = await signIn(ui.browser, bff.url, tenantKey, readerKey);
+    try {
+      await reader.goto(expiration);
+      expect(await reader.locator('.app-problem').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+      expect(await reader.getByRole('region', { name: 'Data expiration' }).count()).toBe(0);
+      const denied = await reader.request.post(`${expiration}?/clear`, { headers: formPost, form: { namespace: 'bifrost.datasets', name } });
+      expect(denied.status()).toBe(403);
+      expect(await denied.text()).not.toContain('has no policy now');
+    } finally {
+      await reader.context().close();
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Clear removes the policy; the table keeps everything again.
+    await page.goto(expiration);
+    await row().getByRole('button', { name: `Clear the policy for bifrost.datasets.${name}` }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} has no policy now.`);
+    expect(await policy()).toBeNull();
+  } finally {
+    await page.context().close();
+    bff.stop();
+    hop.stop();
+  }
+});

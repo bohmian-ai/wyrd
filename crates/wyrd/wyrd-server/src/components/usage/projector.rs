@@ -50,29 +50,57 @@ const BOUNDS: DeliveryBounds = DeliveryBounds {
     lease: Duration::from_secs(120),
 };
 
-/// Drain usage custody into `bifrost.system.usage_hourly` until `shutdown`.
-pub(crate) async fn run(state: AppState, operator: OperatorPool, shutdown: CancellationToken) {
-    let custody = UsageCustody::new(operator);
-    let mut ticks = tokio::time::interval(INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = ticks.tick() => {}
+/// The background projector of one server process.
+pub struct UsageProjector {
+    /// Server state providing the Scribe outbox.
+    state: AppState,
+    /// The durable custody it drains.
+    custody: UsageCustody,
+}
+
+impl UsageProjector {
+    /// The projector of `state`, claiming through `operator`.
+    #[must_use]
+    pub const fn new(state: AppState, operator: OperatorPool) -> Self {
+        Self {
+            state,
+            custody: UsageCustody::new(operator),
         }
-        let tenants = match custody.due_tenants(TENANTS_PER_TICK).await {
+    }
+
+    /// Run [`Self::tick`] every [`INTERVAL`] until `shutdown`.
+    pub(crate) async fn run(self, shutdown: CancellationToken) {
+        let mut ticks = tokio::time::interval(INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = ticks.tick() => {}
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = self.tick() => {}
+            }
+        }
+    }
+
+    /// One pass: claim, send, and resolve the due tenants' deliveries,
+    /// returning how many were acknowledged and resolved.
+    ///
+    /// Every failure is logged and leaves its delivery persisted for a
+    /// later pass; a failing tenant yields its turn to the next.
+    pub async fn tick(&self) -> usize {
+        let tenants = match self.custody.due_tenants(TENANTS_PER_TICK).await {
             Ok(tenants) => tenants,
             Err(error) => {
                 tracing::warn!(%error, "usage projection could not list due tenants");
-                continue;
+                return 0;
             }
         };
+        let mut resolved = 0;
         for tenant in tenants {
             for _ in 0..DELIVERIES_PER_TENANT {
-                if shutdown.is_cancelled() {
-                    return;
-                }
-                let delivery = match custody.claim(tenant, BOUNDS).await {
+                let delivery = match self.custody.claim(tenant, BOUNDS).await {
                     Ok(Some(delivery)) => delivery,
                     Ok(None) => break,
                     Err(error) => {
@@ -81,56 +109,61 @@ pub(crate) async fn run(state: AppState, operator: OperatorPool, shutdown: Cance
                     }
                 };
                 let delivery_id = delivery.delivery_id;
-                if !send(&state, delivery).await {
+                if !self.deliver(delivery).await {
                     break;
                 }
-                if let Err(error) = custody.complete(tenant, delivery_id).await {
+                if let Err(error) = self.custody.complete(tenant, delivery_id).await {
                     // The acknowledged rows are recorded; a later takeover
                     // resends them under the same id and Scribe absorbs it.
                     tracing::warn!(%tenant, %delivery_id, %error, "a usage delivery could not be resolved");
                     break;
                 }
+                resolved += 1;
             }
         }
+        resolved
     }
-}
 
-/// Send `delivery` as one frame and report whether Scribe acknowledged it
-/// within [`SEND_BUDGET`].
-async fn send(state: &AppState, delivery: UsageDelivery) -> bool {
-    let (tenant, delivery_id) = (delivery.tenant, delivery.delivery_id);
-    let rows = match rows(&delivery) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::error!(%tenant, %delivery_id, %error, "a usage delivery does not project");
-            return false;
-        }
-    };
-    let deadline = Instant::now() + SEND_BUDGET;
-    let outbox = state.bifrost.scribe_outbox();
-    let slot = match outbox.reserve_until(1, deadline.into_std()).await {
-        Ok(slot) => slot,
-        Err(full) => {
-            tracing::warn!(%tenant, %delivery_id, admitted = full.admitted, limit = full.limit,
-                "a usage delivery got no outbox slot");
-            return false;
-        }
-    };
-    let (sender, acked) = oneshot::channel();
-    slot.stage(
-        tenant,
-        ScribeWrite::UsageDelivery {
-            delivery: delivery_id,
-            rows,
-            acked: Mutex::new(Some(sender)),
-        },
-    );
-    match tokio::time::timeout_at(deadline, acked).await {
-        Ok(Ok(())) => true,
-        outcome => {
-            tracing::warn!(%tenant, %delivery_id, timed_out = outcome.is_err(),
-                "a usage delivery was not acknowledged");
-            false
+    /// Send persisted `delivery` as one frame keyed by its id and report
+    /// whether Scribe acknowledged it within [`SEND_BUDGET`].
+    ///
+    /// Sending the same persisted delivery again, after a lost
+    /// acknowledgement or by another projector, records its rows once.
+    pub async fn deliver(&self, delivery: UsageDelivery) -> bool {
+        let (tenant, delivery_id) = (delivery.tenant, delivery.delivery_id);
+        let rows = match rows(&delivery) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::error!(%tenant, %delivery_id, %error, "a usage delivery does not project");
+                return false;
+            }
+        };
+        let deadline = Instant::now() + SEND_BUDGET;
+        let outbox = self.state.bifrost.scribe_outbox();
+        let slot = match outbox.reserve_until(1, deadline.into_std()).await {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::warn!(%tenant, %delivery_id, admitted = full.admitted, limit = full.limit,
+                    "a usage delivery got no outbox slot");
+                return false;
+            }
+        };
+        let (sender, acked) = oneshot::channel();
+        slot.stage(
+            tenant,
+            ScribeWrite::UsageDelivery {
+                delivery: delivery_id,
+                rows,
+                acked: Mutex::new(Some(sender)),
+            },
+        );
+        match tokio::time::timeout_at(deadline, acked).await {
+            Ok(Ok(())) => true,
+            outcome => {
+                tracing::warn!(%tenant, %delivery_id, timed_out = outcome.is_err(),
+                    "a usage delivery was not acknowledged");
+                false
+            }
         }
     }
 }

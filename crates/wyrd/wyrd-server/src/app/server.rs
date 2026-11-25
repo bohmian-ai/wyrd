@@ -686,11 +686,11 @@ impl BoundServer {
         {
             set.spawn(worker_task(
                 TaskId::Worker("usage_projector"),
-                crate::components::usage::projector::run(
+                crate::components::usage::projector::UsageProjector::new(
                     self.state.clone(),
                     operator.clone(),
-                    shutdown.clone(),
-                ),
+                )
+                .run(shutdown.clone()),
             ));
             set.spawn(worker_task(
                 TaskId::Worker("card_reconciler"),

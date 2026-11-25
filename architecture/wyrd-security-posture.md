@@ -938,6 +938,10 @@ PermissionScope is a closed domain-tagged union:
 - `GithubConnection(GithubConnectionId)` addresses connection configuration.
 - `Tool(BuiltinTool)` addresses one exact built-in tool.
 
+`usage:read` is `All`-scoped within the verified tenant and reads only that
+tenant's accepted-ingress totals, freshness and stored bytes. Each check is
+audited; it never reads another tenant's usage or the delivery queues.
+
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
 never promote missing or incompatible scope to All. Resource, action and scope

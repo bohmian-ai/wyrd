@@ -1198,6 +1198,44 @@ publishes nothing: staged members below their object target stay staged, and
 the next process on that staging volume restores and publishes them. Unsettled work retains exact replay evidence. Shutdown
 never deletes WAL or staged files merely to meet a deadline.
 
+### Ingress accounting
+
+The persistence CPU lane meters each frozen generation before encoding: meter
+version 1 counts logical bytes of accepted values (declared widths, content
+lengths, expanded encodings, compact canonical Variant JSON) by UTC
+`wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
+table itself are excluded. Object completion meters accepted content length
+through the same outbox → memtable path. The append path gains no traversal,
+lock, send, WAL field, SQL or wait.
+
+The summary is stored in the staged record (`usage`, absent for records staged
+before metering, which add no backfill) and so survives WAL retirement and
+restart. A claim combines its members' summaries once. The publication
+transaction inserts one `vala.usage_contributions` row keyed by tenant, node,
+writer epoch and WAL LSN range; a reconciled or recovered replay inserts
+nothing and only checks that a still-pending contribution is identical.
+Compaction and other rewrites never write contributions.
+
+The background `UsageProjector` takes due tenants oldest first and claims one
+leased delivery per tenant (at most 4,096 grouped rows and 1 MiB, an oversized
+contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
+into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
+the custody rows after the write is acknowledged. A lapsed lease is taken over
+with the identical id and rows, and the read deduplicates by delivery id, so a
+resend or takeover counts once. One tenant's retry never blocks another. Receipt
+cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
+land in their original hour.
+
+`UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
+over `usage_hourly`. The query is bounded by the requested range and the
+retained-from bound (13 calendar months). Its time and tenant predicates are
+bound as parameters. It reads accounting start and the tenant's backlog
+freshness on an RLS tenant connection. In parallel, it measures stored bytes:
+the alive data files of each table's current Iceberg snapshot, plus completed,
+undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
+as pending backlog, never as zero. Physical expiry of `usage_hourly` belongs to
+Forge background expiration.
+
 ## Query: Oracle
 
 ### Immutable planning and source authority

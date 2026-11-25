@@ -400,6 +400,16 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
+Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+`usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
+TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
+server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
+closed source, the meter version, accounting start, retained-from bound,
+recording freshness and provisional status, and the tenant's stored bytes now,
+reported apart from ingress. The caller needs `usage:read`. No surface
+regroups sources, infers compression, or owns a billing cap; mechanics are in
+`architecture/bifrost-design.md` § Ingress accounting.
+
 ---
 
 ## Kind catalog

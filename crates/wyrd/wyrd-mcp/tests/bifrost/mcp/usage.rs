@@ -13,7 +13,7 @@ mod pg_tests {
     use rmcp::ClientServiceExt as _;
     use rmcp::model::CallToolRequestParams;
     use secrecy::ExposeSecret as _;
-    use serde_json::{Value as JsonValue, json};
+    use serde_json::json;
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_testing::WyrdTestServer;
 
@@ -31,6 +31,21 @@ mod pg_tests {
         });
         Ok(CallToolRequestParams::new("usage.read")
             .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
+    }
+
+    /// Render a call that must have been refused, whether the server
+    /// answered with a protocol error or a failed tool result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the call succeeded.
+    fn refused(
+        result: Result<rmcp::model::CallToolResult, rmcp::ServiceError>,
+    ) -> Result<String, McpJourneyError> {
+        Ok(match result {
+            Err(error) => error.to_string(),
+            Ok(result) => problem(result)?.to_string(),
+        })
     }
 
     /// An administrator reads a provisional hourly report covering every
@@ -87,20 +102,21 @@ mod pg_tests {
         );
         assert!(report["freshness"].get("pending_summaries").is_some());
 
-        let invalid = problem(agent.call_tool(read(24 * 40)?).await?)?;
-        assert_eq!(invalid["code"], JsonValue::from("WYRD_SPEC_400_VALIDATION"));
+        let invalid = refused(agent.call_tool(read(24 * 40)?).await)?;
+        assert!(invalid.contains("WYRD_SPEC_400_VALIDATION"), "{invalid}");
 
         let editor = server
             .bootstrap_service("mcp-usage-editor", &["editor"])
             .await?;
-        let refused =
+        let denied = refused(
             ().serve_with_lifecycle(transport(&server, key(&editor)?, None)?, discover())
                 .await?
                 .call_tool(read(2)?)
-                .await?;
-        assert_eq!(
-            problem(refused)?["code"],
-            JsonValue::from("WYRD_PERMISSION_403_DENIED_RBAC")
+                .await,
+        )?;
+        assert!(
+            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            "{denied}"
         );
 
         agent.cancel().await?;

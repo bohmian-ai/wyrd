@@ -1,12 +1,18 @@
 """A tenant administrator reads the tenant's accepted ingress from Python."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 from wyrd import WyrdError
 from wyrd.client import WyrdClient
 from wyrd.testing import WyrdTestServer
-from wyrd.usage import Usage, UsageQuery
+from wyrd.usage import Usage
+
+if TYPE_CHECKING:
+    from wyrd.usage import UsageQuery
 
 pytestmark = pytest.mark.integration
 

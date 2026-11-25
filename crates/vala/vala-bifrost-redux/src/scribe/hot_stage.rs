@@ -417,7 +417,7 @@ impl StagedHotSourceRecordV1 {
                 self.table_fqn
             ))
         })?;
-        if self.tenant == DataTenantId::SYSTEM_OWNER && !AuditLogTable::admits_system_owner(&table)
+        if self.tenant == DataTenantId::SYSTEM_OWNER && !table.system_owned()
         {
             return Err(invalid(format!(
                 "the system owner cannot stage `{}`",

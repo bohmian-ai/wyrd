@@ -1140,7 +1140,9 @@ where
         for assignment in &request.assignments {
             if assignment.scan_id.is_empty()
                 || assignment.schema_fingerprint.is_empty()
-                || assignment.binding.tenant_id == DataTenantId::SYSTEM_OWNER
+                || (assignment.binding.tenant_id == DataTenantId::SYSTEM_OWNER
+                    && (assignment.binding.namespace != "bifrost.traces"
+                        || assignment.binding.table != "spans"))
                 || assignment.binding.tenant_id != authenticated.tenant_id
                 || assignment.binding.namespace.trim().is_empty()
                 || assignment.binding.table.trim().is_empty()

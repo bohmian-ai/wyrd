@@ -24,20 +24,6 @@ use wyrd_spec::vala::managed_columns::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID, WYRD_
 /// rather than by when Scribe received it.
 pub struct AuditLogTable;
 
-impl AuditLogTable {
-    /// Whether `table` is the one table the system owner may physically own.
-    ///
-    /// System-attributed security decisions (unverified peer and tail
-    /// rejections) stage under `DataTenantId::SYSTEM_OWNER` and must reach
-    /// retained history like any tenant's. Every other table keeps rejecting
-    /// the system owner, and Gate refuses caller writes into the audit namespace,
-    /// so only the server's internal audit write can use this exception.
-    #[must_use]
-    pub fn admits_system_owner(table: &TableRef) -> bool {
-        table.namespace == BifrostNamespace::Audit && table.name == Self::NAME
-    }
-}
-
 /// The content column holding the decision's structured detail as a Variant.
 ///
 /// The value decodes to exactly the decision's canonical detail JSON.

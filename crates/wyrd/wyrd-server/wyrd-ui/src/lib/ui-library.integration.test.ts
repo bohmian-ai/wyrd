@@ -697,6 +697,11 @@ test('TASK-002: Overview counts each observed root once and pools its latency', 
   ]);
   expect(cells(all.errorRate.result, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['11.11', '100.00']);
   expect(cells(all.latency.result, 'p50', 'p95')).toEqual([[100, expect.any(Number)], [1000, 1000]]);
+  // Each chart's own SQL, which Open in Query and a saved copy rerun, reproduces exactly what it plots.
+  for (const chart of [all.requests, all.errorRate, all.latency]) {
+    const [rerun] = await context.executor.run([{ op: 'bifrost.query', sql: chart.executed!.sql, params: [...chart.executed!.params] }]);
+    expect(rerun.ok && rerun.value.rows, chart.executed!.sql).toEqual(chart.result.state === 'populated' && chart.result.data.rows);
+  }
   // Each Service counts the roots of the traces it took part in; inventory never sends a root.
   expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
     ['checkout', 'v1.0.0', 'production', 9, 1],

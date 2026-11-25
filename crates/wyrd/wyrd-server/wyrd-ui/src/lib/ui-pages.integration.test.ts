@@ -765,6 +765,29 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await page.getByTestId('observe-population').textContent()).toContain('ledger and meter send no traces');
   expect(await page.locator('tr[data-service="ledger"]').textContent()).toContain('No traces');
 
+  // A chart opens its own SQL and binds in Query, and Back returns to the Overview.
+  const requestsChart = page.getByRole('region', { name: 'Requests', exact: true });
+  await page.getByRole('link', { name: 'Open Requests in Query' }).click();
+  await page.waitForURL(/\/query\?/);
+  expect(await page.locator('pre').textContent()).toContain('parent_span_id IS NULL');
+  expect(await page.locator('.binds').textContent()).toContain(JSON.stringify(OVERVIEW_RANGE.from));
+  await page.getByRole('button', { name: 'Run again' }).click();
+  await expect.poll(() => page.getByRole('status').textContent()).toMatch(/success · 2 rows/);
+  await page.getByRole('link', { name: /Back to/ }).click();
+  await page.waitForURL(overview);
+  // Brushing a chart narrows every section to the brushed range, in the URL.
+  const plot = requestsChart.locator('svg.plot').first();
+  await expect.poll(() => plot.count(), { timeout: 30_000 }).toBe(1);
+  const box = (await plot.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(() => new URL(page.url()).searchParams.get('from')).not.toBe(OVERVIEW_RANGE.from);
+  expect(new URL(page.url()).pathname).toBe(`${base}/observe/overview`);
+  await page.goBack();
+  await page.waitForURL(overview);
+
   // Environment and Service selections live in the URL; reload and Back keep each step.
   await page.getByLabel('Environment', { exact: true }).selectOption('staging');
   await page.waitForURL((url) => url.searchParams.get('environment') === 'staging');

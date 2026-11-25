@@ -1167,7 +1167,9 @@ export interface ObserveOverviewInput {
  * read one population: the deduplicated root spans of the range whose trace
  * holds a span of the selection. `totals` is `requests, errors, error_rate,
  * p50_ms, p95_ms` over that whole population, pooled, never a mean of bucket
- * figures; it is `empty` when no root was observed. `services` is one row per
+ * figures; it is `empty` when no root was observed. Each chart's `executed` is its own
+ * portable SQL, which reproduces exactly what the chart plots, so Open in
+ * Query and a saved copy rerun the chart rather than the shared read. `services` is one row per
  * `service_name, service_version, deployment_environment` whose spans the
  * selection holds: the roots of the traces it took part in, `requests,
  * errors, p95_ms`, and `latest`, its newest span, most errors first. `logs` and `metrics` are the
@@ -1358,7 +1360,7 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
   };
   const chart = (name: keyof typeof charts, flags: readonly number[], names: readonly string[]): ChartProps => ({
     input: charts[name],
-    executed: plans.roots,
+    executed: plans.charts[name],
     result: roots.ok ? shapeChart(charts[name], flagged(roots.value, flags, names)) : failed(roots.problem)
   });
   const none = 'No root span was observed for this selection in the range.';

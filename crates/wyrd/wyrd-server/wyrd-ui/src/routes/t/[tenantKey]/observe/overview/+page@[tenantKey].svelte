@@ -9,7 +9,9 @@
 <script lang="ts">
   import '$lib/console.css';
   import { goto } from '$app/navigation';
-  import { Chart, fmtDuration, fmtInstant, fmtNumber, parseInstant, type Loaded, type QueryResult } from 'wyrd-ai-ui';
+  import { page } from '$app/state';
+  import { Chart, fmtDuration, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
+  import { validateIntent } from 'wyrd-ai-ui/loaders';
   import { OVERVIEW_PRESETS, fromOverview, writeOverview, writeState, type HostFilter, type ObserveState, type OverviewState } from '$lib/observe-host';
   import type { PageProps } from './$types';
 
@@ -82,6 +84,16 @@
   const pct = (value: unknown) => `${fmtNumber(Math.round(Number(value) * 10) / 10)}%`;
   const ms = (value: unknown) => fmtDuration(Math.round(Number(value)));
   const clock = (value: string) => fmtInstant(Date.parse(value));
+  /** A brushed range narrows every section, keeping the preset a range change returns to. */
+  const onaction = (intent: ActionIntent) => {
+    const valid = validateIntent('Chart', intent);
+    if ('code' in valid || valid.name !== 'chart.range') return;
+    const { from, to } = valid.input as { from: string; to: string };
+    void goto(here({ from, to }), { keepFocus: true, noScroll: true });
+  };
+  /** The Query inspector over a chart's own SQL and binds, returning here. */
+  const inQuery = (chart: ChartProps) =>
+    `${base}/query?${new URLSearchParams({ sql: chart.executed?.sql ?? '', params: JSON.stringify(chart.executed?.params ?? []), back: `${page.url.pathname}${page.url.search}` })}`;
 </script>
 
 <svelte:head><title>Observe · {data.tenant.name} · Wyrd</title></svelte:head>
@@ -173,9 +185,12 @@
 
       {#if totals}
         <div class="grid3">
-          <Chart {...ov.requests} compact note="Root spans per {ov.bucket}{sel.environment ? '' : ', by environment'}" />
-          <Chart {...ov.errorRate} compact note="Share of root spans with status Error" />
-          <Chart {...ov.latency} compact note="Root-span duration, p50 and p95" />
+          {#each [{ chart: ov.requests, note: `Root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` }, { chart: ov.errorRate, note: 'Share of root spans with status Error' }, { chart: ov.latency, note: 'Root-span duration, p50 and p95' }] as tile (tile.chart.input.title)}
+            <div class="tile">
+              <Chart {...tile.chart} compact note={tile.note} {onaction} />
+              <a class="inquery" href={inQuery(tile.chart)} aria-label="Open {tile.chart.input.title} in Query">Open in Query</a>
+            </div>
+          {/each}
         </div>
       {/if}
 
@@ -289,7 +304,8 @@
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; margin-bottom: 24px; }
   .grid2 > .card { margin-bottom: 0; min-width: 0; }
-  .grid3 > :global(*) { min-width: 0; }
+  .tile { display: grid; gap: 6px; min-width: 0; }
+  .inquery { justify-self: end; font-size: 12px; color: var(--declare); }
   .svc a { font-weight: var(--weight-strong); }
   .svc > span { display: block; white-space: nowrap; }
   .pair { align-items: start; }

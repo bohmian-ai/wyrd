@@ -38,7 +38,7 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::AuditLogTable;
+pub use audit::{AuditLogTable, QueryProfilesTable};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
@@ -1271,8 +1271,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fourteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
+/// The single canonical list of fifteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1285,13 +1285,14 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 14] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
     &BUILTIN_TABLES
 }
 
@@ -1303,7 +1304,7 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the fourteen built-in logical FQNs in canonical order.
+/// Return the fifteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1527,9 +1528,12 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
+                    ("system", "query_profiles") => {
+                        ("recorded_at", PartitionTransformWire::Day, &["wyrd_request_id"])
+                    }
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
-            let audit = definition.name == "audit_log";
+            let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
             assert_eq!(

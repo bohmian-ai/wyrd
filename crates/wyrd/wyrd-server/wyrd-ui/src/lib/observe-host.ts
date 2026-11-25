@@ -302,3 +302,32 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
       return { unavailable: `Observe does not offer ${intent.name} yet` };
   }
 }
+
+/** The Overview's selection, as its URL holds it. */
+export interface OverviewState {
+  readonly last: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly service?: string;
+  readonly environment?: string;
+}
+
+/** Read the Overview's selection. */
+export function readOverview(_params: Params): OverviewState {
+  return { last: '1h' };
+}
+
+/** Write the Overview's selection. */
+export function writeOverview(_state: OverviewState): URLSearchParams {
+  return new URLSearchParams();
+}
+
+/** The signal page the Overview opens. */
+export function fromOverview(_state: OverviewState, _range: { from: string; to: string }, signal: ObserveState['signal'], _where: readonly HostFilter[] = []): ObserveState {
+  return { ...readState(new URLSearchParams()), signal };
+}
+
+/** The Overview a signal page returns to. */
+export function toOverview(_state: ObserveState): OverviewState {
+  return { last: '1h' };
+}

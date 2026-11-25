@@ -1619,3 +1619,92 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   expect(region).toHaveAttribute('tabindex', '0');
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
 });
+
+import { overviewExecutor } from '$lib/ui-fixtures';
+import { fromOverview, readOverview, toOverview, writeOverview } from '$lib/observe-host';
+import { load as loadOverview } from '../routes/t/[tenantKey]/observe/overview/+page.server';
+import OverviewPage from '../routes/t/[tenantKey]/observe/overview/+page@[tenantKey].svelte';
+
+test('TASK-002: the Overview selection lives in the URL and opens each signal over the same population', () => {
+  // The default is the last 24 hours, all Services and environments; defaults stay out of the URL.
+  expect(readOverview(new URLSearchParams())).toEqual({ last: '24h' });
+  expect(writeOverview({ last: '24h' }).toString()).toBe('');
+  const chosen = readOverview(new URLSearchParams('last=1h&service=checkout&environment=staging'));
+  expect(chosen).toEqual({ last: '1h', service: 'checkout', environment: 'staging' });
+  expect(Object.fromEntries(writeOverview(chosen))).toEqual({ last: '1h', service: 'checkout', environment: 'staging' });
+  // An unknown preset falls back; an absolute range needs both bounds.
+  expect(readOverview(new URLSearchParams('last=90d&from=2026-10-20T00:00:00Z'))).toEqual({ last: '24h' });
+  expect(readOverview(new URLSearchParams(`from=${RANGE.from}&to=${RANGE.to}`))).toEqual({ last: '24h', from: RANGE.from, to: RANGE.to });
+
+  // A signal opens over the resolved range with the selection as its WHERE, plus the link's own clauses; Reset returns to the preset.
+  const traces = fromOverview(chosen, RANGE, 'traces', [{ column: 'status_code', value: 2 }]);
+  expect(traces).toMatchObject({
+    signal: 'traces',
+    last: '1h',
+    from: RANGE.from,
+    to: RANGE.to,
+    where: [{ column: 'service_name', value: 'checkout' }, { column: 'deployment_environment', value: 'staging' }, { column: 'status_code', value: 2 }]
+  });
+  expect(readState(writeState(traces))).toEqual(traces);
+  // Back to the Overview from a signal keeps its range and its Service and environment clauses.
+  expect(toOverview(traces)).toEqual({ last: '1h', from: RANGE.from, to: RANGE.to, service: 'checkout', environment: 'staging' });
+  expect(toOverview(readState(new URLSearchParams('signal=logs&last=6h')))).toEqual({ last: '6h' });
+  expect(toOverview(readState(new URLSearchParams('last=5m')))).toEqual({ last: '24h' });
+});
+
+test('TASK-002: each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
+  const open = async (executor: Executor, search = `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`) => {
+    host.executor = executor;
+    const data = await loadOverview(asSession(`observe/overview?${search}`));
+    return { data, page: render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never) };
+  };
+  const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
+  const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
+
+  // Logs refused and metrics failing leave every trace section working, each with its own state.
+  const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
+  const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;
+  expect([overview.totals.state, overview.services.state, overview.failures.state, overview.logs.state, overview.logTotals.state, overview.metrics.state]).toEqual([
+    'populated', 'populated', 'populated', 'denied', 'denied', 'error'
+  ]);
+  const page = partial.page;
+  expect(page.getByTestId('stat-requests')).toHaveTextContent('9');
+  expect(page.getByTestId('stat-logs')).toHaveTextContent(/not readable/i);
+  expect(page.getByTestId('stat-logs')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
+  expect(page.getByRole('region', { name: 'Requests' })).toBeInTheDocument();
+  const checkout = page.container.querySelector('tr[data-service="checkout"]');
+  expect(checkout).toHaveTextContent('9');
+  expect(within(checkout as HTMLElement).getByText('Not readable')).toBeInTheDocument();
+  const coverage = within(page.getByTestId('observe-coverage'));
+  expect(coverage.getByText('Logs').closest('tr')).toHaveTextContent(/Not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/);
+  expect(coverage.getByText('Metrics').closest('tr')).toHaveTextContent(/Unavailable.*WYRD_SERVER_503_SERVICE_UNAVAILABLE/);
+  expect(page.getByTestId('observe-failures')).toHaveTextContent('failed POST /checkout');
+  page.unmount();
+
+  // A Service that sends no traces reads "No traces", never 0; the population names it.
+  const whole = (await open(overviewExecutor())).page;
+  const ledger = whole.container.querySelector('tr[data-service="ledger"]') as HTMLElement;
+  expect(within(ledger).getByText('No traces')).toBeInTheDocument();
+  expect(within(whole.container.querySelector('tr[data-service="meter"]') as HTMLElement).getByText('No logs')).toBeInTheDocument();
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/root spans/);
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/sampled/);
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/ledger and meter send no traces/);
+  expect(whole.getByTestId('stat-services')).toHaveTextContent('4');
+  whole.unmount();
+
+  // Nothing readable at all is the unauthorized state; nothing sent is the empty state, not zeros.
+  const none = (await open(overviewExecutor({ traces: denied, logs: denied, metrics: denied }))).page;
+  expect(none.getByTestId('observe-denied')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
+  expect(none.queryByTestId('observe-stats')).toBeNull();
+  none.unmount();
+  const empty = (await open(overviewExecutor({}, true))).page;
+  expect(empty.getByTestId('observe-empty')).toBeInTheDocument();
+  expect(empty.queryByTestId('observe-stats')).toBeNull();
+  empty.unmount();
+
+  // A malformed range is refused with its stable problem and reads nothing.
+  const reads: WireRequest[] = [];
+  host.executor = { run: (batch) => (reads.push(...batch), Promise.resolve([]) as never) };
+  expect(await loadOverview(asSession('observe/overview?from=2026-10-20T00:00:00Z&to=yesterday'))).toMatchObject({ problem: { code: 'WYRD_SPEC_400_VALIDATION' } });
+  expect(reads).toEqual([]);
+});

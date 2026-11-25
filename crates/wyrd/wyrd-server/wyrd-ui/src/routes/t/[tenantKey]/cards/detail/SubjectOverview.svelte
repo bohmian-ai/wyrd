@@ -71,13 +71,15 @@
     };
   }
 
+  /** A record count, or "—" when that source recorded nothing: an absent source is not a zero. */
+  const recorded = (count: number) => (count ? fmtNumber(count) : '—');
   const telemetryVitals = $derived(
     telemetry?.state === 'populated'
       ? [
-          { label: 'Spans', value: fmtNumber(telemetry.data.spans), sub: `${fmtNumber(telemetry.data.errors)} status_code ERROR` },
+          { label: 'Spans', value: recorded(telemetry.data.spans), sub: telemetry.data.spans ? `${fmtNumber(telemetry.data.errors)} status_code ERROR` : 'traces.spans' },
           { label: 'p95', value: telemetry.data.p95 === null ? '—' : fmtDuration(Math.round(telemetry.data.p95 / 1e6)), sub: 'span duration_nano' },
-          { label: 'Logs', value: fmtNumber(telemetry.data.logs), sub: 'logs.records' },
-          { label: 'Metric points', value: fmtNumber(telemetry.data.metrics), sub: 'metrics.points' }
+          { label: 'Logs', value: recorded(telemetry.data.logs), sub: 'logs.records' },
+          { label: 'Metric points', value: recorded(telemetry.data.metrics), sub: 'metrics.points' }
         ]
       : []
   );
@@ -137,6 +139,8 @@
   </Panel>
 {:else if data}
   <Panel title="Schema" note="spec.schema · drift from the latest window of each Verifier that uses this Data as baseline">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
+    <div class="scroll" role="region" aria-label="Column drift" tabindex="0">
     <table>
       <thead><tr><th>Column</th><th>dtype</th><th>Drift check</th><th>Latest</th></tr></thead>
       <tbody>
@@ -157,6 +161,7 @@
         {/each}
       </tbody>
     </table>
+    </div>
     {#if drift?.state !== 'populated'}{@render driftAbsent()}{/if}
     {#if drift}{@render source('verification.results JOIN execution_outputs WHERE verifier_card_uid IN this Data\'s baseline Verifiers', drift.query)}{/if}
   </Panel>
@@ -290,6 +295,15 @@
   }
   .drift + .drift {
     border-top: 1px solid var(--border-soft);
+  }
+  @media (max-width: 767px) {
+    .drift {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .drift .vital {
+      border-right: 0;
+      border-bottom: 1px solid var(--border-soft);
+    }
   }
   .vital {
     display: flex;

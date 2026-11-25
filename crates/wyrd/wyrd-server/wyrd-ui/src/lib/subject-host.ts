@@ -6,7 +6,7 @@
  * is the viewer's own, so one refusal is only its section's state.
  */
 import { resolveRange, type AbsoluteRange, type CardRef, type RegisteredCard } from 'wyrd-ai-ui/loaders';
-import { readDrift, readSubjectTelemetry, type DriftWindow, type ReadContext, type Sourced, type SubjectTelemetry } from '$lib/overview';
+import { nameVerifiers, readDrift, readSubjectTelemetry, type DriftWindow, type ReadContext, type Sourced, type SubjectTelemetry } from '$lib/overview';
 
 /** How far back a Model's telemetry reads. */
 export const TELEMETRY_WINDOW = '6h';
@@ -17,7 +17,10 @@ export const DRIFT_WINDOW = '30d';
 export interface SubjectSections {
   readonly drift: Sourced<readonly DriftWindow[]>;
   readonly driftWindow: AbsoluteRange;
-  /** Each Verifier a drift report may name, by UID, from the Card's relationships. */
+  /**
+   * Each Verifier a drift report names, by UID: from the Card's relationships,
+   * then one Verifier listing for those bound elsewhere, such as through a Service.
+   */
   readonly verifiers: Readonly<Record<string, CardRef>>;
   /** Spans, log records and metric points whose `subject_card_uid` is this Model; absent on Data. */
   readonly telemetry: Sourced<SubjectTelemetry> | undefined;
@@ -33,12 +36,14 @@ export async function loadSubjectSections(context: ReadContext, card: Registered
   if ((card.kind !== 'Model' && card.kind !== 'Data') || !uid) return undefined;
   const driftWindow = resolveRange({ last: DRIFT_WINDOW });
   const edges = [...(card.relationships?.outbound_refs ?? []), ...(card.relationships?.inbound_refs ?? [])];
-  const verifiers = Object.fromEntries(edges.flatMap((edge) => (edge.ref.kind === 'Verifier' && edge.ref.uid ? [[edge.ref.uid, edge.ref]] : [])));
+  const verifiers: Record<string, CardRef> = Object.fromEntries(edges.flatMap((edge) => (edge.ref.kind === 'Verifier' && edge.ref.uid ? [[edge.ref.uid, edge.ref]] : [])));
   const baselines = card.kind === 'Data' ? (card.relationships?.inbound_refs ?? []).flatMap((edge) => (edge.ref.kind === 'Verifier' && edge.ref.uid ? [edge.ref.uid] : [])) : [];
   const telemetryWindow = resolveRange({ last: TELEMETRY_WINDOW });
   const [drift, telemetry] = await Promise.all([
     card.kind === 'Model' ? readDrift(context, driftWindow, { column: 'subject_card_uid', uids: [uid] }) : readDrift(context, driftWindow, { column: 'verifier_card_uid', uids: baselines }),
     card.kind === 'Model' ? readSubjectTelemetry(context, telemetryWindow, uid) : undefined
   ]);
+  const unnamed = drift.state === 'populated' ? [...new Set(drift.data.map((window) => window.verifier_card_uid))].filter((each) => !verifiers[each]) : [];
+  if (unnamed.length) for (const [each, ref] of await nameVerifiers(context, unnamed)) verifiers[each] = ref;
   return { drift, driftWindow, verifiers, telemetry, telemetryWindow };
 }

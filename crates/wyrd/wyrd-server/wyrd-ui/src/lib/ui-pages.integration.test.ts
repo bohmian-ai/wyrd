@@ -4672,8 +4672,14 @@ async function checkLayout(page: Page, url: string, name: string) {
     for (const mode of ['light', 'dark'] as const) {
       await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url }]);
       await page.goto(url, { waitUntil: 'networkidle' });
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-      expect(overflow, `${name} at ${width}px ${mode} scrolls sideways`).toBeLessThanOrEqual(0);
+      const { overflow, widest } = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        widest: [...document.querySelectorAll('body *')]
+          .filter((element) => element.getBoundingClientRect().right > window.innerWidth + 1)
+          .slice(-3)
+          .map((element) => `${element.tagName.toLowerCase()}.${element.className} "${element.textContent?.trim().slice(0, 40)}"`)
+      }));
+      expect(overflow, `${name} at ${width}px ${mode} scrolls sideways past ${widest.join(', ')}`).toBeLessThanOrEqual(0);
       if (shots) await page.screenshot({ path: join(shots, `core-${name}-${mode}-${width}.png`), fullPage: true });
     }
   }
@@ -4795,6 +4801,138 @@ judged('a Service page binds one exact release and its own components, and each 
     await reader.close();
 
     await checkLayout(page, detail('1.0.0'), 'service');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+judged('Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
+  const data = await cards.get({ kind: 'Data', name: 'latency-baseline', version: '1.0.0' });
+  const modelUid = model.metadata.uid as string;
+  const latency = (await cards.get({ kind: 'Verifier', name: 'latency-drift', version: '1.0.0' })).metadata.uid as string;
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const detail = (kind: 'Model' | 'Data', name: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind, name, version: '1.0.0' })}`;
+    const text = async (name: string | RegExp) => (await page.getByRole('region', { name }).innerText()).replace(/\s+/g, ' ');
+
+    // S03b absence: before any observation, neither page draws a score or a zero; each says nothing was recorded.
+    await page.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => page.getByRole('region', { name: /^Drift/ }).textContent()).toContain('No drift reported');
+    const quiet = page.getByRole('region', { name: /^Telemetry attributed to this Card/ });
+    expect(await quiet.textContent()).toContain('Nothing recorded for this Model');
+    expect(await quiet.textContent()).toContain(`state.run(card_uid="${modelUid}")`);
+    await page.goto(detail('Data', 'latency-baseline'));
+    await expect.poll(() => page.getByRole('region', { name: /^Schema/ }).textContent()).toContain('No drift reported');
+    expect(await page.locator('tr[data-column="latency"]').textContent()).toContain('no drift report names this column');
+    expect(await page.locator('.chart[data-feature]').count()).toBe(0);
+
+    // A scheduled drift window far from the fitted baseline.
+    server.waitForBaseline(latency, 90_000);
+    await state.startBifrost();
+    for (let sample = 0; sample < 100; sample += 1) await state.run('model').observe.submit('latency-drift', { latency: 99 });
+    await state.shutdown();
+    server.flushBifrost();
+    const token = await WyrdClient.connect().accessToken();
+    let schedule: string | undefined;
+    for (const id of (await cards.get(assistant.service)).status?.verification?.binding_ids ?? []) {
+      const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${id}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+      if (((await response.json()) as Record<string, unknown>).next_run_at) schedule = id;
+    }
+    if (!schedule) throw new Error('assistant has no scheduled binding');
+    server.makeBindingDue(schedule);
+    const drifted = (await scheduledResult(server, schedule, 90_000)).execution_id;
+    server.flushBifrost();
+    // The source: the score the Drift engine recorded for that execution.
+    const [output] = await nodeExecutor(WyrdClient.connect()).run([
+      { op: 'bifrost.query', sql: 'SELECT to_json(output) FROM bifrost.verification.execution_outputs WHERE execution_id = $1', params: [drifted], max_rows: 1 }
+    ]);
+    if (!output.ok) throw new Error(`the output read was refused: ${output.problem.code}`);
+    const raw = output.value.rows[0][0];
+    const recorded = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { requirements: { detail: { drift: { verdict: string; features: Record<string, { score: number; threshold: number; verdict: string }> } } }[] };
+    const feature = recorded.requirements[0].detail.drift.features.latency;
+    // One exported trace whose child span names the Model, so its telemetry is the spans carrying its UID.
+    await exportServiceTrace(server, assistant.key, assistant.service.uid, modelUid);
+    server.flushBifrost();
+    const [spans] = await nodeExecutor(WyrdClient.connect()).run([
+      {
+        op: 'bifrost.query',
+        sql: "SELECT count(*) AS spans, count(*) FILTER (WHERE status_code = 2) AS errors FROM bifrost.traces.spans WHERE subject_card_uid = $1",
+        params: [modelUid],
+        max_rows: 1
+      }
+    ]);
+    if (!spans.ok) throw new Error(`the spans read was refused: ${spans.problem.code}`);
+    const [spanCount, errorCount] = (spans.value.rows[0] as [number, number]).map(Number);
+    expect(spanCount).toBeGreaterThan(0);
+
+    // S03a: the Model's declared interface, artifacts, recorded drift and its source.
+    await page.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => page.locator('[data-feature="latency"]').count()).toBe(1);
+    const drift = (await page.locator('[data-feature="latency"]').innerText()).replace(/\s+/g, ' ');
+    expect(drift).toContain(feature.score.toFixed(3));
+    expect(drift).toContain(`threshold ${feature.threshold.toFixed(3)}`);
+    expect(drift).toContain(feature.verdict);
+    expect(drift).toContain('latency-drift');
+    const source = new URL((await page.getByRole('region', { name: /^Drift/ }).getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(source.searchParams.get('sql')).toContain('r.subject_card_uid IN ($3)');
+    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(modelUid);
+    const signature = (await page.getByRole('region', { name: 'Signature' }).innerText()).replace(/\s+/g, ' ');
+    expect(signature).toMatch(/INPUTS · 1 latency float64 assistant\.LatencyModel loader_module · loader_class OUTPUTS · 1 score float64/i);
+    expect(await text(/^Interface/)).toContain('Custom 0.1.0 · task Other');
+    const artifacts = page.getByRole('region', { name: /^Artifacts/ });
+    expect((await artifacts.locator('tbody tr').innerText()).replace(/\s+/g, ' ')).toMatch(/^latency-model\.bin application\/octet-stream sha256 \S+ ⧉ /);
+    expect(await artifacts.getByRole('button', { name: 'Copy sha256 of latency-model.bin' }).count()).toBe(1);
+    expect(await text(/^Telemetry attributed/)).toMatch(new RegExp(`SPANS ${spanCount} ${errorCount} status_code ERROR P95 \\S+ span duration_nano LOGS — logs\\.records METRIC POINTS — metrics\\.points`));
+    const aside = page.locator('aside').last();
+    expect(await aside.getByRole('button', { name: /^component of Service\/assistant@1\.0\.0/ }).count()).toBe(1);
+    expect((await aside.innerText()).replace(/\s+/g, ' ')).toContain('interface Custom 0.1.0 task Other');
+
+    // S03b: the Data page shows the same report against its column, as the baseline its Verifier reads.
+    await page.goto(detail('Data', 'latency-baseline'));
+    await expect.poll(() => page.locator('tr[data-column="latency"]').textContent()).toContain(feature.score.toFixed(3));
+    expect((await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toMatch(new RegExp(`^latency float64 latency-drift · Psi · threshold ${feature.threshold.toFixed(3)} .*Psi ${feature.score.toFixed(3)} · ${feature.verdict}`));
+    expect(await page.locator('tr[data-column="tier"]').textContent()).toContain('no drift report names this column');
+    expect(await page.locator('.chart[data-feature="latency"]').count()).toBe(1);
+    expect(await text('Declared')).toContain('none declared · Parquet');
+    expect(await page.locator('aside').last().getByRole('button', { name: /^baseline for Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
+    expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toContain(`interface Parquet rows 100 · spec.stats columns 2 · spec.stats bytes 1,213 · spec.stats sha256 ${(data.spec as { stats: { sha256: string } }).stats.sha256}`);
+
+    // Versions and YAML stay on this exact Data version.
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: /^Versions/ }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('1.0.0');
+    await page.goto(detail('Data', 'latency-baseline'));
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('name: latency-baseline');
+
+    await checkLayout(page, detail('Model', 'latency-model'), 'model');
+    await checkLayout(page, detail('Data', 'latency-baseline'), 'data');
+
+    // S04a: a reader of Cards only, and a reader of Bifrost only.
+    const cardsOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_cards_only', ['cards:read']));
+    await cardsOnly.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => cardsOnly.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('latency-model.bin');
+    // Telemetry is refused in place; the declaration, artifacts and the results of Cards it reads stand.
+    const refused = (await cardsOnly.getByRole('region', { name: /^Telemetry attributed/ }).innerText()).replace(/\s+/g, ' ');
+    expect(refused).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
+    expect(refused).not.toMatch(/SPANS|Nothing recorded/);
+    expect(await cardsOnly.getByRole('region', { name: 'Signature' }).textContent()).toContain('assistant.LatencyModel');
+    expect(await cardsOnly.locator('[data-feature="latency"]').textContent()).toContain(feature.score.toFixed(3));
+    await cardsOnly.close();
+    const queryOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_query_only', ['bifrost_query:read']));
+    await queryOnly.goto(detail('Model', 'latency-model'));
+    // Without Cards read the page names the refusal and draws nothing of the Card.
+    await expect.poll(() => queryOnly.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await queryOnly.locator('[data-feature], tr[data-column]').count()).toBe(0);
+    expect(await queryOnly.getByRole('region', { name: /^Artifacts/ }).count()).toBe(0);
+    await queryOnly.close();
   } finally {
     await browser.close();
     bff.stop();

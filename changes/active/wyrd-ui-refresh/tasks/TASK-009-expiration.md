@@ -143,7 +143,46 @@ Proof owner/tier: Forge tier-2 Iceberg/file-list integration and tier-1 Forge qu
 RED target: no generic live-file expiration strategy or incorrect partition/time-bound selection;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- Mechanical deviation (coordinator-approved 2026-11-25): selection reads the
+  live promotion-branch snapshot's manifests, not `vala.file_list`. Managed
+  rewrite outputs get no `file_list` row (`forge/live_replace.rs`), and
+  compaction already plans from manifests, so `file_list` cannot name every live
+  file. The manifest list is pruned by its partition field summaries before any
+  manifest opens (`forge/expiration.rs::manifest_may_expire`). The rule prunes on
+  the manifest's **lower** time-partition bound: a manifest is skipped only when
+  its earliest partition ends after the cutoff. Pruning on the upper bound, as
+  first worded, would skip a manifest that mixes old and new partitions and miss
+  its expired files; the lower-bound rule still opens zero manifests on an
+  all-new table. A file is eligible when its whole time partition (resolved from
+  its own spec id, so every retained spec version applies) ends at or before
+  the cutoff: every row is then older than the cutoff.
+- Commit: one `overwrite` snapshot on `main` that only deletes data files
+  (`Forge::commit_partition_expiry`), `check_file_existence` on, delete-filter
+  manager off. The worker re-reads the policy and declaration under the claim
+  and applies the earlier of the planned and current cutoffs, so a cleared or
+  lengthened policy narrows or cancels the removal. The terminal transaction
+  settles the task and announces the table's cut change together.
+- Tier-2 tests: `crates/vala/vala-bifrost-redux/tests/integration/forge/partition_expiry.rs`
+  `daily_expiry_removes_only_complete_partitions_before_the_cutoff` (daily, two
+  spec versions with an identity dimension, a second tenant's same-named
+  table; no-policy pass retains; asserts the exact surviving partition set,
+  `Operation::Overwrite`, zero added data and delete files, the exact deleted
+  count, and the other tenant unchanged) and
+  `hourly_expiry_keeps_the_straddling_hour` (hourly + identity; the hour the
+  cutoff falls inside stays even though its rows are older than the cutoff).
+- Command: `CARGO_BUILD_JOBS=8 scripts/postgres/with-test-postgres.sh -- mise exec -- cargo nextest run --locked -p vala-bifrost-redux -P journey --run-ignored=all -E 'test(/partition_expiry::/)'`
+- RED (strategy admitted to validation as unsupported, no pass): daily failed at
+  `partition_expiry.rs:260` with all eight partitions still live (expected four);
+  hourly failed at `:318` with the two expired hours still live.
+- GREEN: 2 passed.
+- Prune unit test: `forge::expiration::tests::manifest_prune_opens_only_manifests_that_may_hold_expired_days`
+  (an all-new table opens zero manifests; a mixed manifest and one without a
+  summary are opened; a delete manifest is not). Command:
+  `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=forge::expiration::tests::manifest_prune_opens_only_manifests_that_may_hold_expired_days)'`.
+  TDD: written with the prune function, not before it (process violation).
+  Mutation check: forcing the prune to open every manifest fails the test.
 
 ### S02b — Protected roots and reclamation
 

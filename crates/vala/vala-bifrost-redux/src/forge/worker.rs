@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::metrics::ForgeActiveTask;
+use chrono::{DateTime, Utc};
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
 use serde_json::{Map, Value};
@@ -23,7 +24,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_sql::queries::forge_tasks::{ForgeClaimLimits, ForgeTasks};
-use vala_sql::queries::oracle_reader_authority::ExclusiveTableAuthority;
+use vala_sql::queries::oracle_reader_authority::{
+    BifrostTableMaintenanceAuthority, CutTableRef, ExclusiveTableAuthority,
+};
 use vala_sql::row_types::forge_operations::ForgeOperationFamily;
 use vala_sql::row_types::forge_operations::{ForgeClaimTable, ForgeExpirationAuthority};
 use vala_sql::row_types::forge_tasks::{
@@ -650,6 +653,9 @@ enum ForgeTerminal {
     },
     /// A committed manifest rewrite's audited success.
     ManifestRewritten,
+    /// A partition expiry's success, which also announces the table's cut
+    /// change so warm readers drop the removed files.
+    PartitionsExpired,
     /// A bounded orphan pass: checkpoint its frontier, then release for retry.
     OrphanPassBounded {
         /// Registered table the cleanup authority is bound to.
@@ -4645,6 +4651,10 @@ impl ForgeWorker {
                 super::gc::MANIFEST_REWRITE_PARAMETER_KIND,
                 ForgeExecutionStage::ManifestRewrite,
             ),
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => (
+                super::expiration::PARTITION_EXPIRY_PARAMETER_KIND,
+                ForgeExecutionStage::PartitionExpiry,
+            ),
             ForgeClaimStrategy::Known(
                 ForgeTaskStrategy::ExpiredCleanup | ForgeTaskStrategy::OrphanCleanup,
             )
@@ -4682,6 +4692,11 @@ impl ForgeWorker {
                     && parameters.len()
                         == 1 + usize::from(compaction_type.is_some())
                             + usize::from(dispatch.is_some())
+            }
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => {
+                parameters.get("kind").and_then(Value::as_str) == Some(expected_kind)
+                    && Self::partition_expiry_cutoff(parameters).is_some()
+                    && parameters.len() == 2
             }
             _ => {
                 parameters.get("kind").and_then(Value::as_str) == Some(expected_kind)
@@ -5460,6 +5475,29 @@ impl ForgeWorker {
                 .await?;
                 Ok(ForgeTaskResult::Succeeded)
             }
+            ForgeTerminal::PartitionsExpired => {
+                let mut terminal = lease
+                    .begin_fenced(&self.forge.core.vala, claim.data_tenant_id)
+                    .await?;
+                self.tasks
+                    .terminal_success(
+                        &mut terminal,
+                        running_success,
+                        &claim.table_ref,
+                        TaskProgressEffect::Progressed,
+                    )
+                    .await
+                    .map_err(ForgeError::Sql)?;
+                BifrostTableMaintenanceAuthority::new(&mut terminal)
+                    .announce_cut_change(CutTableRef {
+                        namespace_name: &claim.table_ref.namespace,
+                        table_name: &claim.table_ref.table,
+                    })
+                    .await
+                    .map_err(ForgeError::Sql)?;
+                terminal.commit().await?;
+                Ok(ForgeTaskResult::Succeeded)
+            }
             ForgeTerminal::OrphanPassBounded { table, frontier } => {
                 if let Some(frontier) = frontier.as_deref() {
                     self.tasks
@@ -5502,8 +5540,8 @@ impl ForgeWorker {
     /// Reports whether a strategy stays valid when the table has moved past
     /// its planning base.
     ///
-    /// Maintenance, manifest rewrite, and expired cleanup are defined against
-    /// the table's own history rather than against one exact input set, so an intervening
+    /// Maintenance, manifest rewrite, partition expiry, and expired cleanup
+    /// are defined against the table's own history rather than against one exact input set, so an intervening
     /// writer does not supersede them: refusing them on base drift would make
     /// them unrunnable on any table that is still being written to.
     fn tolerates_base_drift(strategy: &ForgeClaimStrategy) -> bool {
@@ -5514,6 +5552,7 @@ impl ForgeWorker {
                     | ForgeTaskStrategy::ExpiredCleanup
                     | ForgeTaskStrategy::OrphanCleanup
                     | ForgeTaskStrategy::ManifestRewrite
+                    | ForgeTaskStrategy::PartitionExpiry
             )
         )
     }
@@ -5739,6 +5778,10 @@ impl ForgeWorker {
             }
             ForgeClaimStrategy::Known(ForgeTaskStrategy::ManifestRewrite) => {
                 self.dispatch_manifest_rewrite(claim, binding, lease, stop)
+                    .await
+            }
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => {
+                self.dispatch_partition_expiry(claim, binding, lease, stop)
                     .await
             }
             _ => Err(ForgeError::Invariant {
@@ -7768,6 +7811,60 @@ impl ForgeWorker {
         ))
     }
 
+    /// Reads a partition-expiry plan's planned cutoff from its parameters.
+    fn partition_expiry_cutoff(parameters: &Map<String, Value>) -> Option<DateTime<Utc>> {
+        parameters
+            .get(super::expiration::PARTITION_EXPIRY_CUTOFF_PARAMETER)
+            .and_then(Value::as_i64)
+            .and_then(DateTime::from_timestamp_millis)
+    }
+
+    /// Commits one claimed partition expiry and decides its success from Running.
+    ///
+    /// The plan's inputs are the data files the leader selected and its
+    /// parameters the planned cutoff. The commit revalidates both against the
+    /// reloaded table and the policy in force now, so it removes only files
+    /// still live and still expired, possibly none. The claim is fenced
+    /// immediately before the catalog commit. Removal adds no file and leaves
+    /// no output to reconcile, so a commit whose settlement is lost needs no
+    /// recovery: the next pass plans from the changed head and finds nothing
+    /// left to remove.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Shutdown`] when `stop` is cancelled before the
+    /// commit, [`ForgeError::FenceLost`] when the claim lapsed, an invariant
+    /// error for a plan without a cutoff, and the policy-read, catalog and
+    /// timeout failures of the commit.
+    async fn dispatch_partition_expiry(
+        &self,
+        claim: &ForgeTaskClaim,
+        binding: &TenantTableBinding,
+        lease: &mut ForgeLease,
+        stop: &CancellationToken,
+    ) -> Result<ForgeDispatchResult, ForgeError> {
+        if stop.is_cancelled() {
+            return Err(ForgeError::Shutdown);
+        }
+        let cutoff = claim
+            .plan
+            .parameters
+            .as_object()
+            .and_then(Self::partition_expiry_cutoff)
+            .ok_or_else(|| ForgeError::Invariant {
+                detail: "partition expiry plan carries no cutoff".to_owned(),
+            })?;
+        lease.require_fence().await?;
+        let removed = self
+            .forge
+            .commit_partition_expiry(binding, &claim.plan.inputs, cutoff)
+            .await?;
+        tracing::info!(task_id = %claim.task_id, removed, "Forge partition expiry committed");
+        Ok(ForgeDispatchResult::Terminal(
+            ForgeTerminal::PartitionsExpired,
+        ))
+    }
+
     /// Runs one claimed expired-cleanup task to its drained frontier.
     ///
     /// The immutable payload is the whole work: it names the succeeded
@@ -9413,6 +9510,8 @@ pub(super) enum ForgeExecutionStage {
     OrphanGc,
     /// Merge fragmented data manifests without changing table data.
     ManifestRewrite,
+    /// Remove whole expired time-partition files from the live snapshot.
+    PartitionExpiry,
 }
 
 /// Reports the exact volume one accepted small-file rewrite moved.

@@ -195,7 +195,36 @@ Proof owner/tier: Forge/Scribe/SQL recovery integration plus real Forge reader j
 RED target: expiration bypassing existing roots/fences or failing to hand off safely to existing cleanup;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- Tier-2 tests in `crates/vala/vala-bifrost-redux/tests/integration/forge/partition_expiry.rs`
+  (command as S02a):
+  - `expiry_respects_custody_roots_then_hands_off_to_reclamation`: a seeded
+    running Forge attempt on the table admits no expiry (live set unchanged);
+    once resolved, the expired promoted file leaves the live snapshot while the
+    six-hour snapshot retention window (Bifrost's reader root, see
+    `reader_expiry_ordering.rs`) keeps its object; an unpromoted Scribe file
+    sealed into an expired day keeps its uncompacted `vala.file_list` row and
+    object; after the window, the existing snapshot expiry and expired cleanup
+    delete exactly the expired object and its `file_list` row, and every live
+    object remains.
+  - `expiry_revalidates_the_policy_before_its_commit`: a production worker runs
+    a recorded plan naming every live file with cutoff now; with no policy it
+    removes nothing, with a three-day policy it removes only the file that
+    policy expires; both attempts settle `succeeded`.
+- Retry/takeover: the commit is delete-only with `check_file_existence`, and
+  the worker re-selects from plan inputs still live, so a replayed or
+  successor attempt can only remove files still live and still expired; a
+  lost settlement leaves nothing to reconcile (`dispatch_partition_expiry`
+  rustdoc). Newly retained inputs (policy lengthened or cleared) are proven by
+  the revalidation test.
+- RED: not observed. Both tests passed on first run because S02a already
+  implemented the claim-time revalidation and delegated reclamation (TDD
+  process violation for those pieces). Mutation check: applying the planned
+  cutoff without re-reading the policy fails
+  `expiry_revalidates_the_policy_before_its_commit` at "no policy in force:
+  nothing is removed".
+- GREEN: passed under the S02a command.
 
 ### S03a — Tenant admin expiration journey with concurrent ingest
 
@@ -221,7 +250,34 @@ Proof owner/tier: Forge scheduling/SQL integration using existing registered tab
 RED target: caller-specific dispatch, a hidden tenant horizon or expiration discovery requiring foreground writes;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+
+- `expiry_discovers_quiet_tables_after_leader_turnover_and_late_promotion`
+  (same file and command as S02a): a policy is stored on a quiet table, the
+  promoting leader resigns before any maintenance, and a successor with empty
+  volatile maintenance sets and no fresh write removes the expired file and,
+  because the table rejoins its maintenance sets, reclaims its object. A file
+  Scribe promotes later into an expired day is removed by the next pass.
+  Discovery reads `vala.bifrost_tables` + `vala.table_expiration_policies` in
+  one operator statement every pass (`list_expiration_candidates_for_operator`,
+  proven in `crates/vala/vala-sql/tests/integration/pg_table_expiration.rs::policies_are_tenant_scoped_and_listed_for_forge`).
+- RED: not observed for discovery (implemented in S02a; TDD process
+  violation). Mutation check: dropping the post-expiry membership refresh
+  fails the test at "the expired table rejoined maintenance and its object was
+  reclaimed".
+- Normal timer: the production `maintain` loop (`forge/scheduler.rs`) calls
+  `run_maintenance`, whose first step is `expire_partitions`
+  (`forge/gc.rs`). Tests drive the same loop through its trigger; the fixture's
+  quiet mode defers the periodic tick by design, so the periodic tick itself
+  is source-cited, not timed.
+- Consumer declarations through the shared owner:
+  `wyrd-spec::vala::expiration::tests::{tenant_writes_follow_the_declaration, effective_horizon_resolves_policy_default_and_minimum, cutoff_counts_calendar_months_and_days}`
+  (absent RUM-style `TENANT` policy retains; a 13-calendar-month
+  default/minimum applies, accepts longer and refuses shorter; deployment
+  declarations refuse tenant writes and clears) and
+  `vala-bifrost-redux::tables::tests::table_expiration_resolves_declarations`
+  (built-in const, dataset default, retained otherwise). Consumer table
+  bindings are those tasks' proof.
 
 ## Verification and handoff
 

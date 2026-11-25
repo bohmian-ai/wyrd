@@ -112,6 +112,23 @@ WIRE_ROOTS = [
     "PublishEvidenceResponse",
     "ApprovalDecision",
     "ApprovalReceipt",
+    # Saved analytics.
+    "AnalyticsAsset",
+    "AnalyticsAssetList",
+    "AnalyticsAssetSummary",
+    "AnalyticsExecution",
+    "AssetAccessList",
+    "AssetReferenceList",
+    "AssetRevisionList",
+    "CopyAnalyticsAssetRequest",
+    "CreateAnalyticsAssetRequest",
+    "DashboardExecution",
+    "ExecuteAnalyticsRequest",
+    "ExecuteDashboardRequest",
+    "GrantAssetAccessRequest",
+    "ListAnalyticsAssetsQuery",
+    "SetMaintainerRequest",
+    "UpdateAnalyticsAssetRequest",
 ]
 
 # Wire roots the SDK sends. Every definition reachable from one of these or
@@ -140,7 +157,17 @@ REQUEST_ROOTS = {
 # one whose modes differ keeps its output-mode node and gains an input-mode
 # `<Name>Input` copy that the request side references, so a defaulted request
 # field stays optional without loosening the response.
-SPLIT_REQUEST_ROOTS = {"AlterTableRequest"}
+SPLIT_REQUEST_ROOTS = {
+    "AlterTableRequest",
+    "CopyAnalyticsAssetRequest",
+    "CreateAnalyticsAssetRequest",
+    "ExecuteAnalyticsRequest",
+    "ExecuteDashboardRequest",
+    "GrantAssetAccessRequest",
+    "ListAnalyticsAssetsQuery",
+    "SetMaintainerRequest",
+    "UpdateAnalyticsAssetRequest",
+}
 
 # Property extension carrying the schema of the value an omitted-when-`None`
 # field holds whenever it is serialized (`wyrd_spec::schema::skipped_option`).

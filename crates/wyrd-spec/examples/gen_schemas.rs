@@ -12,6 +12,12 @@ use std::path::Path;
 
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
+use wyrd_spec::analytics::{
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
+    AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardRequest, GrantAssetAccessRequest,
+    ListAnalyticsAssetsQuery, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+};
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
@@ -349,6 +355,22 @@ fn contracts() -> Value {
         GithubPullRequestReviewRequest,
         GithubPullRequestReviewResponse,
         SpanRecord,
+        AnalyticsAsset,
+        AnalyticsAssetList,
+        AnalyticsAssetSummary,
+        AnalyticsExecution,
+        AssetAccessList,
+        AssetReferenceList,
+        AssetRevisionList,
+        CopyAnalyticsAssetRequest,
+        CreateAnalyticsAssetRequest,
+        DashboardExecution,
+        ExecuteAnalyticsRequest,
+        ExecuteDashboardRequest,
+        GrantAssetAccessRequest,
+        ListAnalyticsAssetsQuery,
+        SetMaintainerRequest,
+        UpdateAnalyticsAssetRequest,
     )
     .into_iter()
     .collect();

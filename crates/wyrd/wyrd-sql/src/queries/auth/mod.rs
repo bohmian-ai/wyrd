@@ -68,7 +68,8 @@ pub use login_state::{
     insert_github_login_state, insert_login_state, insert_social_login_state,
 };
 pub use principal_directory::{
-    AssignablePrincipalRow, PrincipalFilter, assignable_principal, list_assignable_principals,
+    AssignablePrincipalRow, PrincipalFilter, PrincipalStatusCountsRow, assignable_principal,
+    count_assignable_principals, list_assignable_principals,
 };
 pub use refresh_tokens::{
     consume_active_refresh, insert_human_refresh_token, lock_refresh_family, refresh_by_hash,
@@ -83,7 +84,8 @@ pub use role_bindings::{
     replace_idp_user_bindings,
 };
 pub use roles::{
-    RoleRow, delete_role, insert_role, list_roles, role_by_id, role_by_name, roles_by_name,
+    RoleListRow, RoleRow, delete_role, insert_role, list_roles, role_by_id, role_by_name,
+    roles_by_name, set_role_description,
 };
 pub use service_accounts::{
     ApiKeyLookupRow, ApiKeyOwner, ApiKeyStatus, ServiceAccountPrincipalRow, api_key_by_prefix,
@@ -102,9 +104,9 @@ pub use user_identities::{
     user_id_by_identity,
 };
 pub use users::{
-    LocalCredentialRow, UserRow, delete_user, first_local_user, insert_local_user, insert_user,
-    local_credential_by_username, local_credential_for_update, local_username, set_password_hash,
-    user_by_id,
+    LocalCredentialRow, UserProfileRow, UserRow, delete_user, first_local_user, insert_local_user,
+    insert_user, local_credential_by_username, local_credential_for_update, local_username,
+    refresh_display_name, set_password_hash, user_by_id, user_profile,
 };
 pub use workload_bindings::{
     WorkloadBindingWrite, delete_workload_binding, delete_workload_bindings_for_issuer,

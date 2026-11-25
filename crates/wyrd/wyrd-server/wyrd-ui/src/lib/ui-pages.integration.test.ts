@@ -921,6 +921,23 @@ async function captureLifecycle(page: Page, name: string) {
   await page.evaluate(() => delete (document.querySelector('.app-root') as HTMLElement).dataset.mode);
 }
 
+/** The console pages under `root` compared with the approved mock, as `<prefix>-<state>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
+async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin') {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  if (!shots) return;
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const state of states) {
+      for (const mode of ['light', 'dark'] as const) {
+        // The mode is the reader's stored choice, so a hydrated page keeps it.
+        await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: root }]);
+        await page.goto(state ? `${root}/${state}` : root, { waitUntil: 'networkidle' });
+        await page.screenshot({ path: join(shots, `${[prefix, state.replace(/[^a-z0-9]+/g, '-')].filter(Boolean).join('-')}-${mode}-${width}.png`), fullPage: true });
+      }
+    }
+  }
+}
+
 /**
  * Live on `board` (`observe` or `verify`) at `search`, in a new page of
  * `page`'s session on a fake clock. Its support is held through two more tick
@@ -1195,14 +1212,13 @@ test('local signup and personal settings', async ({ server, ui }) => {
     await page.waitForURL(`${ui.base}/t/${tenantKey}`);
     expect(page.url()).not.toContain(code);
 
-    // The sidebar names the person by username, and the identity menu leads to personal Settings, which an editor without SSO administration may open.
-    expect(await page.locator('details.identity .who > span').first().textContent()).toBe('ui-person');
-    await page.locator('details.identity summary').click();
-    await page.getByRole('link', { name: 'Account' }).click();
+    // The sidebar names the person by username, and the name block leads to their own account page, which an editor without SSO administration may open.
+    expect(await page.locator('.me .who b').textContent()).toBe('ui-person');
+    await page.locator('.me .who').click();
     const account = `${ui.base}/t/${tenantKey}/settings/account`;
     await page.waitForURL(account);
-    await expect.poll(() => page.locator('dl').textContent()).toContain('ui-person');
-    expect(await page.locator('dl').textContent()).toContain('Username and password');
+    await expect.poll(() => page.getByTestId('profile').textContent()).toContain('ui-person');
+    expect(await page.getByTestId('profile').textContent()).toContain('Password');
     await expect.poll(() => page.getByText('No keys yet').count()).toBe(1);
     expect(await page.getByLabel('Expires after (days)').inputValue()).toBe('30');
     expect(await page.locator('input[name=permission]:checked').count()).toBe(0);
@@ -1226,13 +1242,13 @@ test('local signup and personal settings', async ({ server, ui }) => {
     expect(await page.content()).not.toContain(secret);
     expect(await serverHtml(page, account)).not.toContain(secret);
     const row = page.locator('tbody tr', { hasText: 'laptop' });
-    expect(await row.textContent()).toContain('✓ active');
+    expect(await row.textContent()).toContain('Active');
     expect(await row.textContent()).toContain('cards:read');
 
     // Revoke reports success and the key stops working.
     await row.getByRole('button', { name: 'Revoke laptop' }).click();
     await expect.poll(() => page.getByText('Key revoked.').count()).toBe(1);
-    expect(await page.locator('tbody tr', { hasText: 'laptop' }).textContent()).toContain('⊘ revoked');
+    expect(await page.locator('tbody tr', { hasText: 'laptop' }).textContent()).toContain('Revoked');
     await expect(meWith(ui.serverUrl, secret)).rejects.toMatchObject({ code: 'WYRD_AUTH_401_API_KEY_INVALID' });
 
     // A password change ends the session; only the new password signs in.
@@ -2300,7 +2316,7 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.waitForURL('http://127.0.0.1:3000/t/dev');
     await page.goto('http://127.0.0.1:3000/t/dev/settings/account');
-    await expect.poll(() => page.locator('dl').textContent()).toContain('Username and password');
+    await expect.poll(() => page.getByTestId('profile').textContent()).toContain('Password');
 
     // One command runs the batch to terminal evidence and reports usable URLs.
     await vi.waitFor(() => expect(output()).toMatch(/batch {8}(passed|FAILED)/), { timeout: 1_500_000, interval: 1_000 });
@@ -2364,7 +2380,7 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
     await expect.poll(() => page.getByRole('region', { name: 'Graph', exact: true }).locator('[data-node]').count()).toBeGreaterThan(0);
 
     // Sign-out ends the session.
-    await page.locator('details.identity summary').click();
+    await page.locator('.me .who').click();
     await page.getByRole('button', { name: 'Sign out' }).click();
     await page.waitForURL(/\/login$/);
   } finally {
@@ -2724,10 +2740,26 @@ async function connectGithub(page: Page, base: string) {
 
 /** Choose `role` at the `kind`/`name` Card family in the grant fields inside `form`. */
 async function chooseFamilyGrant(form: ReturnType<Page['locator']>, role: string, kind: string, name: string) {
-  await form.getByLabel('Role').selectOption(role);
-  await form.getByLabel('Scope', { exact: true }).selectOption('card_family');
+  // The invitation lists Roles as choices; the account drawer offers one select.
+  if (await form.getByRole('radio').count()) await form.getByRole('radio', { name: new RegExp(`^${role}\\b`) }).check();
+  else await form.getByLabel('Role').selectOption(role);
+  await form.getByLabel('Applies to').selectOption('card_family');
   await form.getByLabel('Card kind').selectOption(kind);
   await form.getByLabel('Card name').fill(name);
+}
+
+/** Open one account's drawer from its Settings list, by the name the list shows. */
+async function openAccount(page: Page, name: string) {
+  await page.getByRole('link', { name: new RegExp(`^${name}\\b`) }).first().click();
+  const drawer = page.getByRole('dialog', { name });
+  await drawer.waitFor();
+  return drawer;
+}
+
+/** Open the invitation drawer on Settings → People. */
+async function openInvite(page: Page) {
+  await page.getByRole('link', { name: 'Invite people' }).click();
+  return page.getByRole('form', { name: 'Invite people' });
 }
 
 reviewing('Alice is given payments in Settings and sees only payments in her browser, CLI and SDK, then gains and loses ledger without signing in again', async ({ server }) => {
@@ -2764,21 +2796,25 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'opened')).toBe(202);
     expect(github.deliverPullRequest(server.baseUrl, 101, 2, 9, 'opened')).toBe(202);
 
-    // Settings leads to Access. The administrator invites a user with viewer at the payments family: no IdP, no tenant-wide default.
+    // Settings leads to People. The administrator invites a user with viewer at the payments family: no IdP, no tenant-wide default.
     await page.goto(`${base}/settings`);
-    await page.getByRole('link', { name: 'Access', exact: true }).click();
-    await page.waitForURL(`${base}/settings/access`);
-    const invite = page.getByRole('form', { name: 'Invite users' });
+    await page.getByRole('link', { name: /^People\b/ }).click();
+    await page.waitForURL(`${base}/settings/people`);
+    const invite = await openInvite(page);
     await invite.getByLabel('Email addresses').fill('alice@example.test\ncarol@example.test');
     await chooseFamilyGrant(invite, 'viewer', 'Repository', 'payments');
-    await invite.getByRole('button', { name: 'Create invitations' }).click();
+    await page.getByRole('button', { name: 'Send invitations' }).click();
     const links = page.locator('[data-secret]');
     await expect.poll(() => links.count()).toBe(2);
     await expect.poll(() => page.getByText('Wyrd does not email invitations until an operator configures a mail relay.').count()).toBe(1);
     const aliceLink = (await links.first().textContent()) ?? '';
     expect(aliceLink.startsWith(`${base}/signup#invitation=`)).toBe(true);
+    // The drawer keeps the links until the administrator closes it.
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: 'Invite people' }).waitFor({ state: 'detached' });
+    await page.getByRole('group', { name: 'Filter' }).getByRole('link', { name: /^Invited/ }).click();
     const pending = page.getByRole('region', { name: 'Pending invitations' });
-    await expect.poll(() => pending.getByRole('row', { name: /carol@example\.test/ }).textContent()).toContain('not emailed');
+    await expect.poll(() => pending.getByRole('row', { name: /carol@example\.test/ }).textContent()).toContain('Not emailed');
 
     // Alice opens her copied link and sets her own password; the server created her account and exactly the invited binding.
     const password = strongPassword();
@@ -2796,20 +2832,19 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
       { subject: { principal: { id: account.principal_id, kind: 'user' } }, role: 'viewer', scope: payments, source: 'direct' }
     ]);
 
-    // Access shows the same account, role, scope and source the server holds.
-    await page.goto(`${base}/settings/access`);
-    await page.getByRole('link', { name: 'Access for alice' }).click();
-    const grants = page.getByRole('region', { name: 'Access for alice' }).locator('tbody tr');
+    // People shows the same account, role and scope the server holds, removable because it is direct.
+    await page.goto(`${base}/settings/people`);
+    const grants = (await openAccount(page, 'alice')).locator('[data-binding]');
     await expect.poll(() => grants.count()).toBe(1);
     const row = (await grants.first().textContent()) ?? '';
-    for (const text of ['viewer', 'Repository/payments', 'every version, including future ones', 'Direct', 'cards:read', 'executions:read']) expect(row).toContain(text);
+    for (const text of ['viewer', 'Repository/payments', 'every version, including future ones', 'Remove']) expect(row).toContain(text);
 
-    // The tenant's own administrative account is not offered in Access, and a direct request to remove its admin binding is refused.
+    // The tenant's own administrative account is not offered in People, and a direct request to remove its admin binding is refused.
     server.tenantAdminKey();
     const admins = (await principals.bindings({ role: 'admin' })).bindings;
     const listed = new Set((await principals.list({})).principals.map((principal) => principal.principal_id));
     const [held] = admins.filter((binding) => 'principal' in binding.subject && !listed.has(binding.subject.principal.id));
-    const refused = await page.request.post(`${base}/settings/access?/unbind`, { form: { bindingId: held.id }, headers: { origin: bff.url } });
+    const refused = await page.request.post(`${base}/settings/people?/unbind`, { form: { bindingId: held.id }, headers: { origin: bff.url } });
     expect(await refused.json()).toMatchObject({ type: 'failure', status: 400 });
     expect((await principals.bindings({ role: 'admin' })).bindings.map((binding) => binding.id)).toContain(held.id);
 
@@ -2826,13 +2861,13 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     expect(await index.textContent()).toContain('payments');
     expect(await her.locator('main').textContent()).not.toContain('ledger');
 
-    // The ledger Repository she was not granted reads as no such Card, and GitHub setup and Access administration are refused.
+    // The ledger Repository she was not granted reads as no such Card, and GitHub setup and People administration are refused.
     await her.goto(`${base}/repositories/ledger?version=${ledger.version}`);
     expect(await her.locator('main').textContent()).toContain('WYRD_REGISTRY_404_CARD_NOT_FOUND');
     await her.goto(`${base}/settings/integrations/github`);
     expect(await her.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
-    await her.goto(`${base}/settings/access`);
-    expect(await her.locator('main').textContent()).toContain("You can't administer access for this tenant");
+    await her.goto(`${base}/settings/people`);
+    expect(await her.locator('main').textContent()).toContain("You can't administer people in this workspace");
     expect(await her.getByRole('form').count()).toBe(0);
 
     // She starts a CLI login in a terminal and approves its code in the browser she is signed in to: no provider is involved.
@@ -3046,9 +3081,9 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
     await her.goto(`${base}/repositories/ledger/pulls/9`);
     await expect.poll(() => her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr').count(), { timeout: 30_000 }).toBe(1);
 
-    // The administrator removes that binding in Access. Alice loses ledger everywhere and keeps payments.
-    await page.goto(`${base}/settings/access`);
-    await page.getByRole('link', { name: 'Access for alice' }).click();
+    // The administrator removes that binding in People. Alice loses ledger everywhere and keeps payments.
+    await page.goto(`${base}/settings/people`);
+    await openAccount(page, 'alice');
     await page.getByRole('button', { name: 'Remove viewer at Repository/ledger · every version, including future ones from alice' }).click();
     await expect.poll(() => grants.count()).toBe(1);
     await expect.poll(ledgerInBrowser, { timeout: 30_000 }).toBe(false);
@@ -3097,6 +3132,10 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
 
     // Her browser holds no credential a script can read.
     expect(await her.evaluate(() => `${document.cookie} ${JSON.stringify(localStorage)} ${JSON.stringify(sessionStorage)}`)).not.toMatch(/wyrd_session|eyJ|wyrd_[a-z]+_[A-Za-z0-9]{16}/);
+    // An administrator signed in with the tenant's API key is named as that, never by its principal id.
+    expect(await page.locator('.me .who b').textContent()).toBe('API key');
+    await captureAdmin(page, `${base}/settings`, ['people', 'people?filter=invited', 'people?drawer=invite', 'service-accounts', 'roles', 'roles?open=viewer', 'sign-in', 'sign-in?setup=1', 'secrets', 'integrations']);
+    await captureAdmin(her, `${base}/settings`, ['account'], 'user');
   } finally {
     vi.unstubAllEnvs();
     await browser.close();
@@ -3283,7 +3322,7 @@ reviewing('a pinned earlier review set member keeps its recorded GitHub delivery
   }
 });
 
-test('an administrator manages direct, group and custom-role grants in Access, and a refused grant saves nothing', async ({ server, ui }) => {
+test('an administrator manages direct and custom-role grants in People and Roles, sees group grants, and a refused grant saves nothing', async ({ server, ui }) => {
   const tenantKey = 'ui-access';
   const tenant = server.seedTenant(tenantKey);
   const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-access-admin');
@@ -3296,19 +3335,19 @@ test('an administrator manages direct, group and custom-role grants in Access, a
   const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
   const context = await ui.browser.newContext();
   try {
-    /** Post one Access form action directly, as a request that skipped the page's own controls. */
+    /** Post one access form action directly, as a request that skipped the page's own controls. */
     const post = async (action: string, form: Record<string, string>) =>
-      ((await (await page.request.post(`${base}/settings/access?/${action}`, { form, headers: { origin: ui.base } })).json()) as { type: string; status: number });
-    await page.goto(`${base}/settings/access`);
+      ((await (await page.request.post(`${base}/settings/people?/${action}`, { form, headers: { origin: ui.base } })).json()) as { type: string; status: number });
+    await page.goto(`${base}/settings/people`);
 
     // An invitation that names no scope is refused: nobody is enrolled with a tenant-wide default.
     expect(await post('invite', { recipients: 'bob@example.test', role: 'viewer' })).toMatchObject({ type: 'failure', status: 400 });
 
     // Bob is invited as viewer of the ask-prompt family and sets his own password.
-    const invite = page.getByRole('form', { name: 'Invite users' });
+    const invite = await openInvite(page);
     await invite.getByLabel('Email addresses').fill('bob@example.test');
     await chooseFamilyGrant(invite, 'viewer', 'Prompt', 'ask-prompt');
-    await invite.getByRole('button', { name: 'Create invitations' }).click();
+    await page.getByRole('button', { name: 'Send invitations' }).click();
     const link = page.locator('[data-secret]');
     await expect.poll(() => link.count()).toBe(1);
     const signup = await context.newPage();
@@ -3323,24 +3362,25 @@ test('an administrator manages direct, group and custom-role grants in Access, a
     const exact = `viewer ${JSON.stringify({ card: { version: { kind: 'Prompt', name: 'ask-prompt', uid } } })}`;
     expect(await saved()).toEqual([family]);
 
-    // On Bob's Access page the administrator adds one exact version; the page tells it apart from the family grant.
-    await page.goto(`${base}/settings/access`);
-    await page.getByRole('link', { name: 'Access for bob' }).click();
+    // In Bob's drawer the administrator adds one exact version; the drawer tells it apart from the family grant.
+    await page.goto(`${base}/settings/people`);
+    const drawer = await openAccount(page, 'bob');
+    await drawer.getByRole('button', { name: 'Add role' }).click();
     const grant = page.getByRole('form', { name: 'Grant access to bob' });
-    const rows = page.getByRole('region', { name: 'Bindings of bob' }).locator('tbody tr');
+    const rows = drawer.locator('[data-binding]');
     const refuse = async (role: string, scopeType: string, fill: () => Promise<void>) => {
       await grant.getByLabel('Role').selectOption(role);
-      await grant.getByLabel('Scope', { exact: true }).selectOption(scopeType);
+      await grant.getByLabel('Applies to').selectOption(scopeType);
       await fill();
-      await grant.getByRole('button', { name: 'Save binding' }).click();
+      await grant.getByRole('button', { name: 'Save role' }).click();
       await expect.poll(() => page.getByRole('alert').textContent()).toContain('Nothing was changed');
     };
     await grant.getByLabel('Role').selectOption('viewer');
-    await grant.getByLabel('Scope', { exact: true }).selectOption('card_version');
+    await grant.getByLabel('Applies to').selectOption('card_version');
     await grant.getByLabel('Card kind').selectOption('Prompt');
     await grant.getByLabel('Card name').fill('ask-prompt');
     await grant.getByLabel('Card UID').fill(uid);
-    await grant.getByRole('button', { name: 'Save binding' }).click();
+    await grant.getByRole('button', { name: 'Save role' }).click();
     await expect.poll(() => rows.count()).toBe(2);
     expect(await rows.allTextContents()).toEqual([expect.stringContaining('every version, including future ones'), expect.stringContaining(`exact version ${uid}`)]);
     expect((await saved()).sort()).toEqual([family, exact].sort());
@@ -3362,39 +3402,32 @@ test('an administrator manages direct, group and custom-role grants in Access, a
     expect((await saved()).sort()).toEqual([family, exact].sort());
 
     // Built-in roles offer no edit, and a direct request to change one is refused. A custom role is created from operations.
-    await page.getByRole('link', { name: 'Roles', exact: true }).click();
-    await expect.poll(() => page.locator('[data-role="viewer"]').textContent()).toContain('built-in · read-only');
-    expect(await page.getByRole('form', { name: 'Edit role viewer' }).count()).toBe(0);
+    await page.goto(`${base}/settings/roles`);
+    await expect.poll(() => page.locator('[data-role="viewer"]').textContent()).toContain('built-in');
+    expect(await page.getByRole('link', { name: 'Edit viewer' }).count()).toBe(0);
     expect(await post('putRole', { role: 'viewer', operation: 'cards:write' })).toMatchObject({ type: 'failure', status: 400 });
+    await page.getByRole('link', { name: 'New role' }).click();
     const create = page.getByRole('form', { name: 'Create a custom role' });
-    await create.getByLabel('Role name').fill('prompt_reader');
+    await create.getByLabel('Name', { exact: true }).fill('prompt_reader');
     await create.getByRole('group', { name: 'cards' }).getByLabel('read').check();
-    await create.getByRole('button', { name: 'Create role' }).click();
+    await page.getByRole('button', { name: 'Create role' }).click();
     await expect.poll(() => page.locator('[data-role="prompt_reader"]').count()).toBe(1);
     expect((await principals.roles()).roles.find((role) => role.name === 'prompt_reader')).toMatchObject({ builtin: false, operations: [{ resource: 'cards', action: 'read' }] });
 
-    // A group holds Bob and the custom role at the family; Bob's page names the group as that grant's source.
-    await page.getByRole('link', { name: 'Groups', exact: true }).click();
-    const group = page.getByRole('form', { name: 'Create a group' });
-    await group.getByLabel('Group name').fill('reviewers');
-    await group.getByRole('button', { name: 'Create group' }).click();
-    const member = page.getByRole('form', { name: 'Add a member to reviewers' });
-    await member.getByLabel('Account').selectOption(bob);
-    await member.getByRole('button', { name: 'Add member' }).click();
-    await expect.poll(() => page.locator('[data-group="reviewers"] .members').textContent()).toContain('bob');
-    await page.getByText('Grant access to reviewers', { exact: true }).click();
-    await chooseFamilyGrant(page.getByRole('form', { name: 'Grant access to reviewers' }), 'prompt_reader', 'Prompt', 'ask-prompt');
-    await page.getByRole('form', { name: 'Grant access to reviewers' }).getByRole('button', { name: 'Save binding' }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Bindings of reviewers' }).locator('tbody tr').count()).toBe(1);
-    await page.getByRole('link', { name: 'Users', exact: true }).click();
-    await page.getByRole('link', { name: 'Access for bob' }).click();
+    // Groups are administered through the SDK. A group holds Bob and the custom role at the family; Bob's drawer names the group as that grant's source and offers no Remove for it.
+    const reviewers = await principals.createGroup({ name: 'reviewers' });
+    await principals.addGroupMember(reviewers.id, bob);
+    await principals.bind({ subject: { group: { id: reviewers.id } }, role: 'prompt_reader', scope: { card: { family: { kind: 'Prompt', name: 'ask-prompt' } } } });
+    await page.goto(`${base}/settings/people`);
+    await openAccount(page, 'bob');
     await expect.poll(() => rows.count()).toBe(3);
-    expect((await rows.allTextContents()).filter((row) => row.includes('Group reviewers'))).toEqual([expect.stringContaining('prompt_reader')]);
+    expect((await rows.allTextContents()).filter((row) => row.includes('Through group reviewers'))).toEqual([expect.stringContaining('prompt_reader')]);
+    expect(await drawer.getByRole('button', { name: /^Remove prompt_reader/ }).count()).toBe(0);
 
     // Removing Bob's direct family grant leaves the group's: the page still shows it, and the server still grants the family read.
     await page.getByRole('button', { name: 'Remove viewer at Prompt/ask-prompt · every version, including future ones from bob' }).click();
     await expect.poll(() => rows.count()).toBe(2);
-    expect(await page.locator('[data-combined]').textContent()).toContain('cards:read at Prompt/ask-prompt · every version, including future ones');
+    expect((await rows.allTextContents()).filter((row) => row.includes('Prompt/ask-prompt · every version, including future ones'))).toEqual([expect.stringContaining('Through group reviewers')]);
     expect((await principals.access(bob)).grants.map((held) => `${held.role} ${held.source.kind}`).sort()).toEqual(['prompt_reader group', 'viewer direct']);
   } finally {
     await context.close();
@@ -3402,7 +3435,7 @@ test('an administrator manages direct, group and custom-role grants in Access, a
   }
 });
 
-test('an administrator suspends a User and a Service account in Access, and their sessions and keys stop working', async ({ server, ui }) => {
+test('an administrator suspends a User and a Service account in Settings, and their sessions and keys stop working', async ({ server, ui }) => {
   const tenantKey = 'ui-suspend';
   const tenant = server.seedTenant(tenantKey);
   const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-suspend-admin');
@@ -3430,7 +3463,7 @@ test('an administrator suspends a User and a Service account in Access, and thei
     await asService();
 
     // A signed-in viewer posts the action directly: the server refuses it and the account stays active.
-    const direct = await bystander.request.post(`${base}/settings/access?/suspend`, {
+    const direct = await bystander.request.post(`${base}/settings/service-accounts?/suspend`, {
       form: { principalId: service.principal_id, principalKind: 'service', reason: 'not mine to stop' },
       headers: { origin: ui.base }
     });
@@ -3440,15 +3473,14 @@ test('an administrator suspends a User and a Service account in Access, and thei
     expect(await state(service.principal_id)).toEqual(before.service);
 
     // The administrator opens the Service account. A reason the server will not record is refused: the page shows the server's problem and the account stays active.
-    await page.goto(`${base}/settings/access?tab=services`);
-    await page.getByRole('link', { name: 'Access for ui-suspend-runner' }).click();
-    const account = page.getByRole('region', { name: 'Access for ui-suspend-runner' });
+    await page.goto(`${base}/settings/service-accounts`);
+    const account = await openAccount(page, 'ui-suspend-runner');
     const suspend = page.getByRole('form', { name: 'Suspend ui-suspend-runner' });
     await suspend.getByLabel('Reason').fill('password=hunter2 was pasted in chat');
-    await suspend.getByRole('button', { name: 'Suspend account' }).click();
+    await suspend.getByRole('button', { name: 'Suspend', exact: true }).click();
     await expect.poll(() => page.getByRole('alert').textContent()).toContain('Nothing was changed');
     expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_400_VALIDATION');
-    expect(await account.textContent()).toContain('✓ active');
+    expect(await account.textContent()).toContain('✓Active');
     expect(await state(service.principal_id)).toEqual(before.service);
 
     // The control fits a phone in dark mode, and the keyboard alone reaches it with a visible focus ring and submits it.
@@ -3461,7 +3493,7 @@ test('an administrator suspends a User and a Service account in Access, and thei
       const style = getComputedStyle(document.activeElement as Element);
       return { text: document.activeElement?.textContent, style: style.outlineStyle, width: parseFloat(style.outlineWidth) };
     });
-    expect(ring.text).toBe('Suspend account');
+    expect(ring.text).toBe('Suspend');
     expect(ring.style).not.toBe('none');
     expect(ring.width).toBeGreaterThan(0);
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -3470,23 +3502,23 @@ test('an administrator suspends a User and a Service account in Access, and thei
     // Suspended from the keyboard: the page reads the server's state back, the account and its bindings stay, and its key is refused.
     await suspend.getByLabel('Reason').fill('runner host decommissioned');
     await page.keyboard.press('Enter');
-    await expect.poll(() => account.textContent()).toContain('⊘ suspended');
+    await expect.poll(() => account.textContent()).toContain('–Suspended');
     expect(await page.getByRole('status').textContent()).toContain('Account suspended');
     expect(await suspend.count()).toBe(0);
     // A suspended Service account keeps its keys on the page, says they are refused and offers no new one.
     expect(await account.textContent()).toContain('Its keys are refused');
-    expect(await account.getByRole('region', { name: `Keys of ${service.name}` }).locator('tbody tr').count()).toBe(1);
+    expect(await account.getByRole('region', { name: `Keys of ${service.name}` }).locator('[data-key]').count()).toBe(1);
     expect(await page.getByRole('button', { name: 'Issue key' }).count()).toBe(0);
     expect(await state(service.principal_id)).toEqual({ ...before.service, status: 'suspended' });
     await expect.poll(() => asService().then(() => 'read', (error: { code?: string }) => error.code), { timeout: 30_000 }).toBe('WYRD_AUTH_401_API_KEY_INVALID');
 
     // The User is suspended the same way: her signed-in browser is sent back to sign in, and her account and binding stay.
-    const name = user.name!;
-    await page.goto(`${base}/settings/access`);
-    await page.getByRole('link', { name: `Access for ${name}` }).click();
+    const name = user.display_name ?? user.name!;
+    await page.goto(`${base}/settings/people`);
+    const drawer = await openAccount(page, name);
     await page.getByRole('form', { name: `Suspend ${name}` }).getByLabel('Reason').fill('left the team');
-    await page.getByRole('form', { name: `Suspend ${name}` }).getByRole('button', { name: 'Suspend account' }).click();
-    await expect.poll(() => page.getByRole('region', { name: `Access for ${name}` }).textContent()).toContain('⊘ suspended');
+    await page.getByRole('form', { name: `Suspend ${name}` }).getByRole('button', { name: 'Suspend', exact: true }).click();
+    await expect.poll(() => drawer.textContent()).toContain('–Suspended');
     expect(await state(user.principal_id)).toEqual({ ...before.user, status: 'suspended' });
     await expect
       .poll(
@@ -3502,7 +3534,7 @@ test('an administrator suspends a User and a Service account in Access, and thei
   }
 });
 
-test('an administrator creates a runtime Service account in Access, and its one key runs two releases of the family', async ({ server, ui }) => {
+test('an administrator creates a runtime Service account in Settings, and its one key runs two releases of the family', async ({ server, ui }) => {
   const tenantKey = 'ui-runtime';
   const tenant = server.seedTenant(tenantKey);
   const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-runtime-admin');
@@ -3525,45 +3557,50 @@ test('an administrator creates a runtime Service account in Access, and its one 
   const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
   try {
     // The form asks for the Service family only: no release version or UID, and no operation.
-    await page.goto(`${base}/settings/access?tab=services`);
+    await page.goto(`${base}/settings/service-accounts`);
+    await page.getByRole('link', { name: 'New service account' }).click();
     const create = page.getByRole('form', { name: 'Create a Service account' });
+    await create.waitFor();
     expect(await create.getByRole('textbox').evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).name))).toEqual(['name', 'description', 'family']);
     await create.getByLabel('Name').fill('checkout-runtime');
     await create.getByLabel('Runtime family').fill('observed-service');
-    await create.getByRole('button', { name: 'Create Service account' }).click();
+    await page.getByRole('button', { name: 'Create service account' }).click();
     const secret = page.locator('[data-secret]');
     await expect.poll(() => secret.count()).toBe(1);
     const key = (await secret.textContent()) ?? '';
+    // The drawer keeps the one-time key until the administrator closes it.
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: 'New service account' }).waitFor({ state: 'detached' });
 
     // The server holds one account restricted to the family and granting nothing yet.
     const [account] = (await principals.list({ kind: 'service', name: 'checkout-runtime' })).principals;
     expect(account.workload_restriction).toEqual({ mode: 'family', kind: 'Service', name: 'observed-service' });
     expect((await principals.access(account.principal_id)).grants).toEqual([]);
 
-    // Its page shows the family apart from its bindings, says it grants nothing, and never shows the key again.
-    await page.getByRole('link', { name: 'Access for checkout-runtime' }).click();
-    const detail = page.getByRole('region', { name: 'Access for checkout-runtime' });
+    // Its drawer shows the family apart from its roles, says it grants nothing, and never shows the key again.
+    const detail = await openAccount(page, 'checkout-runtime');
     await expect.poll(() => detail.locator('[data-runtime-family]').textContent()).toBe('Service/observed-service · every release');
-    expect(await detail.textContent()).toContain('The runtime family grants no operation and no access to the Service\'s dependencies');
-    expect(await detail.textContent()).toContain('– No access');
+    expect(await detail.textContent()).toContain('No roles. This account can sign in but can do nothing.');
     expect(await serverHtml(page, page.url())).not.toContain(key);
     await page.reload();
     expect(await secret.count()).toBe(0);
 
-    // Operations are separate bindings saved through the same grant form: workload at the Service family and at the drift schema it records to, and table definitions tenant-wide.
-    await chooseFamilyGrant(page.getByRole('form', { name: 'Grant access to checkout-runtime' }), 'workload', 'Service', 'observed-service');
-    await page.getByRole('form', { name: 'Grant access to checkout-runtime' }).getByRole('button', { name: 'Save binding' }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(1);
+    // Operations are separate roles saved through the same grant form: workload at the Service family and at the drift schema it records to, and table definitions workspace-wide.
+    await detail.getByRole('button', { name: 'Add role' }).click();
     const grant = page.getByRole('form', { name: 'Grant access to checkout-runtime' });
+    const held = detail.locator('[data-binding]');
+    await chooseFamilyGrant(grant, 'workload', 'Service', 'observed-service');
+    await grant.getByRole('button', { name: 'Save role' }).click();
+    await expect.poll(() => held.count()).toBe(1);
     await grant.getByLabel('Role').selectOption('workload');
-    await grant.getByLabel('Scope', { exact: true }).selectOption('bifrost_schema');
+    await grant.getByLabel('Applies to').selectOption('bifrost_schema');
     await grant.getByLabel('Schema').fill('drift');
-    await grant.getByRole('button', { name: 'Save binding' }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(2);
+    await grant.getByRole('button', { name: 'Save role' }).click();
+    await expect.poll(() => held.count()).toBe(2);
     await grant.getByLabel('Role').selectOption('runtime_tables');
-    await grant.getByLabel('Scope', { exact: true }).selectOption('all');
-    await grant.getByRole('button', { name: 'Save binding' }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Bindings of checkout-runtime' }).locator('tbody tr').count()).toBe(3);
+    await grant.getByLabel('Applies to').selectOption('all');
+    await grant.getByRole('button', { name: 'Save role' }).click();
+    await expect.poll(() => held.count()).toBe(3);
     expect((await principals.access(account.principal_id)).grants.map((held) => [held.role, held.scope, held.source.kind])).toEqual(
       expect.arrayContaining([
         ['workload', { card: { family: { kind: 'Service', name: 'observed-service' } } }, 'direct'],
@@ -3612,14 +3649,14 @@ test('an administrator creates a runtime Service account in Access, and its one 
     expect(next).not.toBe(key);
     const [first] = (await principals.listCredentials(account.principal_id)).credentials.filter((credential) => key.startsWith(credential.prefix));
     await page.getByRole('button', { name: `Revoke key ${first.prefix}` }).click();
-    await expect.poll(() => page.getByRole('region', { name: 'Keys of checkout-runtime' }).textContent()).toContain('⊘ revoked');
+    await expect.poll(() => page.getByRole('region', { name: 'Keys of checkout-runtime' }).textContent()).toContain('revoked');
     await expect(WyrdClient.connect({ serverUrl: ui.serverUrl, credential: key }).accessToken()).rejects.toMatchObject({ code: 'WYRD_AUTH_401_API_KEY_INVALID' });
     expect(await WyrdClient.connect({ serverUrl: ui.serverUrl, credential: next }).accessToken()).toBeTruthy();
 
-    // An account created through the SDK reads the same way in Access.
+    // An account created through the SDK reads the same way in Service accounts.
     await principals.createServicePrincipal({ name: 'spare-runtime', workload_restriction: { mode: 'family', kind: 'Service', name: 'spare-service' } });
-    await page.goto(`${base}/settings/access?tab=services`);
-    const listed = page.getByRole('region', { name: 'Service account list' }).locator('tbody tr');
+    await page.goto(`${base}/settings/service-accounts`);
+    const listed = page.getByRole('region', { name: 'Service accounts', exact: true }).locator('tbody tr');
     expect((await listed.allTextContents()).find((row) => row.includes('spare-runtime'))).toContain('Service/spare-service');
   } finally {
     await reader.shutdown();
@@ -3627,7 +3664,7 @@ test('an administrator creates a runtime Service account in Access, and its one 
   }
 });
 
-test('Access tells an unavailable server apart from a refusal', async ({ ui }) => {
+test('People tells an unavailable server apart from a refusal', async ({ ui }) => {
   // A loopback hop to the server whose access reads fail while `down`, as an unreachable dependency does.
   let down = false;
   const hop = createHttpServer((req, res) => {
@@ -3649,26 +3686,26 @@ test('Access tells an unavailable server apart from a refusal', async ({ ui }) =
     contexts.push(admin);
     const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
     contexts.push(reader);
-    const access = `${bff.url}/t/${TENANT}/settings/access`;
+    const access = `${bff.url}/t/${TENANT}/settings/people`;
     // A person without administration is refused, and offered a request to copy.
     await reader.goto(access);
-    expect(await reader.locator('main').textContent()).toContain("⊘ You can't administer access for this tenant");
+    expect(await reader.locator('main').textContent()).toContain("⊘ You can't administer people in this workspace");
     expect(await reader.getByRole('button', { name: 'Copy access request' }).count()).toBe(1);
 
     // The administrator, while the server cannot answer, is told it is unavailable: no refusal, no request to copy, no form.
     down = true;
     await admin.goto(access);
     const unavailable = (await admin.locator('main').textContent()) ?? '';
-    expect(unavailable).toContain('✕ Access administration is unavailable');
+    expect(unavailable).toContain('✕ This section is unavailable');
     expect(unavailable).toContain('WYRD_SPEC_502_UPSTREAM_FAILURE');
-    expect(unavailable).not.toContain("You can't administer access");
+    expect(unavailable).not.toContain("You can't administer people");
     expect(await admin.getByRole('button', { name: 'Copy access request' }).count()).toBe(0);
     expect(await admin.getByRole('form').count()).toBe(0);
 
     // Once it answers again the same session administers access.
     down = false;
     await admin.reload();
-    expect(await admin.getByRole('form', { name: 'Invite users' }).count()).toBe(1);
+    expect(await admin.getByRole('link', { name: 'Invite people' }).count()).toBe(1);
   } finally {
     for (const page of contexts) await page.context().close();
     bff.stop();
@@ -3676,10 +3713,10 @@ test('Access tells an unavailable server apart from a refusal', async ({ ui }) =
   }
 });
 
-test('Access works from the keyboard and fits a phone and a desktop in light and dark', async ({ ui }) => {
+test('People and Service accounts work from the keyboard and fit a phone and a desktop in light and dark', async ({ ui }) => {
   const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
   try {
-    await page.goto(`${ui.base}/t/${TENANT}/settings/access`);
+    await page.goto(`${ui.base}/t/${TENANT}/settings/people`);
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 900 });
       for (const mode of ['light', 'dark'] as const) {
@@ -3690,11 +3727,11 @@ test('Access works from the keyboard and fits a phone and a desktop in light and
       }
     }
 
-    // The keyboard alone opens another tab, and the control it lands on next shows a focus ring.
-    await page.getByRole('link', { name: 'Service accounts', exact: true }).focus();
+    // The keyboard alone opens another section, and the control it lands on next shows a focus ring.
+    await page.getByRole('link', { name: /^Service accounts\b/ }).focus();
     await page.keyboard.press('Enter');
-    await page.waitForURL(/tab=services/);
-    await page.getByLabel('Name', { exact: true }).focus();
+    await page.waitForURL(/\/settings\/service-accounts/);
+    await page.getByRole('link', { name: 'New service account' }).focus();
     await page.keyboard.press('Tab');
     const ring = await page.evaluate(() => {
       const style = getComputedStyle(document.activeElement as Element);
@@ -3703,6 +3740,238 @@ test('Access works from the keyboard and fits a phone and a desktop in light and
     expect(ring.inMain).toBe(true);
     expect(ring.style).not.toBe('none');
     expect(ring.width).toBeGreaterThan(0);
+  } finally {
+    await page.context().close();
+  }
+});
+
+
+/** The tenant API as `apiKey`: JSON calls that answer status and body. */
+async function tenantApi(serverUrl: string, apiKey: string) {
+  const token = await WyrdClient.connect({ serverUrl, credential: apiKey }).accessToken();
+  return async (method: string, path: string, body?: unknown) => {
+    const response = await fetch(`${serverUrl}/v1${path}`, {
+      method,
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const text = await response.text();
+    return { status: response.status, body: (text ? JSON.parse(text) : null) as unknown };
+  };
+}
+
+/** The open overlay named `name` is modal: focus starts inside it, and Shift+Tab and Tab never leave it. */
+async function expectModal(page: Page, name: string) {
+  await page.getByRole('dialog', { name }).waitFor();
+  const inside = () => page.evaluate(() => Boolean(document.querySelector('dialog[open]')?.contains(document.activeElement)));
+  expect(await inside()).toBe(true);
+  for (const key of ['Shift+Tab', 'Shift+Tab', ...Array<string>(10).fill('Tab')]) {
+    await page.keyboard.press(key);
+    expect(await inside(), key).toBe(true);
+  }
+}
+
+/**
+ * At 390px in light and dark, the table region named `name` takes keyboard
+ * focus and scrolls its overflowing columns inside itself, never the page.
+ */
+async function expectScrollRegion(page: Page, name: string) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+    const region = page.getByRole('region', { name, exact: true });
+    await region.evaluate((node) => (node.scrollLeft = 0));
+    await region.focus();
+    expect(await region.evaluate((node) => node === document.activeElement), `${name} ${mode}`).toBe(true);
+    expect(await region.evaluate((node) => node.scrollWidth > node.clientWidth), `${name} ${mode} overflows`).toBe(true);
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => region.evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
+/**
+ * The administrator manages every owner's secret from Settings → Secrets:
+ * a provider key is added, replaced, renewed and revoked; each Operator
+ * connection's secret shape is replaced; each owner renews. Values go in once
+ * and no page ever carries one; cancelling writes nothing; a reader's direct
+ * post, another workspace's session and an owner's refusal change nothing
+ * and never report success.
+ */
+test('an administrator manages each owner\'s secrets in Settings, and cancels, refusals and failures change nothing', async ({ server, ui }) => {
+  const tenantKey = 'ui-secrets';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-secrets-admin');
+  const readerKey = server.bootstrapServiceInTenant(tenant, [], 'ui-secrets-reader');
+  const api = await tenantApi(ui.serverUrl, adminKey);
+  const values = ['xoxb-ui-seed', 'basic-ui-seed', 'header-ui-seed', 'issuer-ui-seed', 'human-ui-seed'];
+  for (const [path, body] of [
+    ['/operator-connections', { provider: 'slack', name: 'ops-slack', workspace_id: 'T0001', bot_token: values[0] }],
+    ['/operator-connections', { provider: 'http', name: 'ops-basic', origin: 'https://hooks.example.test', auth: { scheme: 'basic', username: 'ops', password: values[1] } }],
+    ['/operator-connections', { provider: 'http', name: 'ops-header', origin: 'https://hooks.example.test', auth: { scheme: 'header', name: 'X-Api-Key', value: values[2] } }],
+    ['/admin/trusted-issuers', { issuer: google.issuer, expected_audience: 'wyrd', client_id: 'workload-client', client_auth: 'SecretPost', client_secret: values[3], claim_mapping: { subject: 'sub' }, principal_kind: 'workload' }]
+  ] as const) {
+    const created = await api('POST', path, body);
+    expect(created.status, `${path} ${JSON.stringify(created.body)}`).toBeLessThan(300);
+  }
+  const staged = await api('PUT', '/identity/oidc/candidate', {
+    issuer: google.issuer, client_id: 'human-client', client_auth: 'SecretPost', client_secret: values[4],
+    claim_mapping: { subject: 'sub', email: 'email' }, group_role_map: {}
+  });
+  expect(staged.status, JSON.stringify(staged.body)).toBeLessThan(300);
+  const connections = async () => (await api('GET', '/operator-connections')).body as { connection_id: string; name: string; updated_at: string }[];
+  const updated = async (name: string) => (await connections()).find((view) => view.name === name)?.updated_at;
+  const credentials = async () => (await api('GET', '/admin/gateway/provider-credentials')).body as { name: string; state: string; rotated_at: string | null }[];
+
+  const page = await signIn(ui.browser, ui.base, tenantKey, adminKey);
+  const secrets = `${ui.base}/t/${tenantKey}/settings/secrets`;
+  /** A plain HTML form post, as a browser without script sends one. */
+  const formPost = { origin: ui.base, accept: 'text/html' };
+  const notice = page.getByRole('status').filter({ hasText: '✓' });
+  const row = (name: string) => page.getByRole('region', { name: 'Secrets' }).getByRole('row').filter({ hasText: name });
+  const renew = async (name: string) => {
+    const target = row(name);
+    await target.locator('summary').click();
+    await target.getByRole('button', { name: /Renew encryption/ }).click();
+    await expect.poll(() => notice.textContent()).toContain('Encryption renewed. The value is unchanged.');
+  };
+  try {
+    // Every owner's secret is listed from its owner, and the stored values are nowhere in the page.
+    await page.goto(secrets);
+    for (const [name, kind] of [['ops-slack', 'Operator connection · Slack'], ['ops-basic', 'Operator connection · HTTP'], ['ops-header', 'Operator connection · HTTP']])
+      expect(await row(name).textContent()).toContain(kind);
+    const host = new URL(google.issuer).host;
+    expect(await row('Trusted issuer client secret').textContent()).toContain(host);
+    expect(await row('Company SSO client secret').textContent()).toContain('Not on yet');
+
+    // Add provider key is a modal drawer; Escape and Cancel close it and store nothing.
+    const add = page.getByRole('link', { name: 'Add provider key' });
+    await add.click();
+    await expectModal(page, 'Add provider key');
+    await page.getByLabel('Name').fill('openai-main');
+    await page.getByLabel('API key').fill('sk-ui-cancelled');
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', { name: 'Add provider key' }).waitFor({ state: 'detached' });
+    expect(page.url()).toBe(secrets);
+    await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? '')).toContain('Add provider key');
+    await add.click();
+    await page.getByRole('dialog', { name: 'Add provider key' }).getByRole('link', { name: 'Cancel' }).click();
+    await page.getByRole('dialog', { name: 'Add provider key' }).waitFor({ state: 'detached' });
+    expect(await credentials()).toEqual([]);
+
+    // Saved, it is Active from the owner, and no page carries its value.
+    await add.click();
+    await page.getByLabel('Name').fill('openai-main');
+    await page.getByLabel('Provider', { exact: true }).selectOption('openai');
+    await page.getByLabel('API key').fill('sk-ui-first');
+    await page.getByRole('button', { name: 'Save key' }).click();
+    await expect.poll(() => notice.textContent()).toContain('openai-main saved.');
+    const [first] = await credentials();
+    expect(first).toMatchObject({ name: 'openai-main', state: 'active' });
+    await page.goto(secrets);
+    expect(await row('openai-main').textContent()).toContain('Active');
+
+    // A distinct value replaces it in place; the owner records the rotation.
+    await row('openai-main').getByRole('link', { name: 'Replace' }).click();
+    await page.getByLabel('API key').fill('sk-ui-second');
+    await page.getByRole('dialog', { name: 'Replace openai-main' }).getByRole('button', { name: 'Replace' }).click();
+    await expect.poll(() => notice.textContent()).toContain('Secret replaced. The new value is in use.');
+    const [second] = await credentials();
+    expect(second.rotated_at).not.toBeNull();
+    expect(second.rotated_at).not.toBe(first.rotated_at);
+
+    // Each Operator secret shape is replaced through its owner: a Slack token, HTTP basic and a named header.
+    for (const [name, fill] of [
+      ['ops-slack', async () => page.getByLabel('Bot token').fill('xoxb-ui-next')],
+      ['ops-basic', async () => { await page.getByLabel('Username').fill('ops-next'); await page.getByLabel('Password').fill('basic-ui-next'); }],
+      ['ops-header', async () => page.getByLabel('Value of X-Api-Key').fill('header-ui-next')]
+    ] as const) {
+      const before = await updated(name);
+      await page.goto(secrets);
+      await row(name).getByRole('link', { name: 'Replace' }).click();
+      await fill();
+      await page.getByRole('dialog', { name: `Replace ${name}` }).getByRole('button', { name: 'Replace' }).click();
+      await expect.poll(() => notice.textContent()).toContain('Secret replaced. The new value is in use.');
+      expect(await updated(name), name).not.toBe(before);
+    }
+    // The trusted issuer's client secret is replaced the same way.
+    await page.goto(secrets);
+    await row('Trusted issuer client secret').getByRole('link', { name: 'Replace' }).click();
+    await page.getByLabel('Client secret').fill('issuer-ui-next');
+    await page.getByRole('dialog', { name: /^Replace / }).getByRole('button', { name: 'Replace' }).click();
+    await expect.poll(() => notice.textContent()).toContain('Secret replaced. The new value is in use.');
+
+    // Every owner renews its encryption; the company SSO secret is replaced by staging, so it links to Sign-in.
+    for (const name of ['openai-main', 'ops-slack', 'Trusted issuer client secret', 'Company SSO client secret']) {
+      await page.goto(secrets);
+      await renew(name);
+    }
+    expect(await row('Company SSO client secret').getByRole('link', { name: 'Replace' }).getAttribute('href')).toBe(`/t/${tenantKey}/settings/sign-in?setup=2`);
+
+    // Revoke confirms first: its dialog is modal, Cancel keeps the key Active, and confirming ends it.
+    await page.goto(secrets);
+    await row('openai-main').locator('summary').click();
+    await row('openai-main').getByRole('link', { name: 'Revoke…' }).click();
+    await expectModal(page, 'Revoke openai-main?');
+    await page.getByRole('dialog', { name: 'Revoke openai-main?' }).getByRole('link', { name: 'Cancel' }).click();
+    await page.getByRole('dialog', { name: 'Revoke openai-main?' }).waitFor({ state: 'detached' });
+    expect((await credentials())[0].state).toBe('active');
+    await page.goto(secrets);
+    await row('openai-main').locator('summary').click();
+    await row('openai-main').getByRole('link', { name: 'Revoke…' }).click();
+    await page.getByRole('button', { name: 'Revoke key' }).click();
+    await expect.poll(() => notice.textContent()).toContain('openai-main revoked.');
+    expect((await credentials())[0].state).toBe('revoked');
+    await page.goto(secrets);
+    expect(await row('openai-main').textContent()).toContain('Revoked');
+    expect(await row('openai-main').getByRole('link', { name: 'Replace' }).count()).toBe(0);
+
+    // The owner refuses replacing a revoked key: the page shows its safe problem, never success.
+    const [revoked] = await credentials();
+    const refused = await page.request.post(`${secrets}?/replace`, {
+      headers: formPost,
+      form: { owner: 'provider', key: 'openai-main', provider: 'openai', value: 'sk-ui-refused' }
+    });
+    expect(refused.status()).toBeGreaterThanOrEqual(400);
+    expect(refused.status()).toBeLessThan(500);
+    const refusal = await refused.text();
+    expect(refusal).toContain('Nothing was changed.');
+    expect(refusal).not.toContain('Secret replaced');
+    expect((await credentials())[0]).toEqual(revoked);
+
+    // No page this journey rendered carries a value it stored.
+    const rendered = await serverHtml(page, secrets);
+    for (const value of [...values, 'sk-ui-first', 'sk-ui-second', 'xoxb-ui-next', 'basic-ui-next', 'header-ui-next', 'issuer-ui-next', 'sk-ui-cancelled', 'sk-ui-refused'])
+      expect(rendered).not.toContain(value);
+
+    // The populated inventory scrolls inside its own region on a phone, in light and dark.
+    await expectScrollRegion(page, 'Secrets');
+
+    // A reader's direct post and another workspace's session change nothing.
+    const slack = await updated('ops-slack');
+    const slackId = (await connections()).find((view) => view.name === 'ops-slack')!.connection_id;
+    const reader = await signIn(ui.browser, ui.base, tenantKey, readerKey);
+    const foreign = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+    try {
+      const denied = await reader.request.post(`${secrets}?/renew`, { headers: formPost, form: { owner: 'operator', key: slackId } });
+      expect(denied.status()).toBe(403);
+      expect(await denied.text()).not.toContain('Encryption renewed');
+      const replaced = await reader.request.post(`${secrets}?/replace`, { headers: formPost, form: { owner: 'issuer', key: google.issuer, value: 'issuer-ui-reader' } });
+      expect(replaced.status()).toBe(403);
+      const crossed = await foreign.request.post(`${secrets}?/revoke`, { headers: formPost, form: { key: 'openai-main' }, maxRedirects: 0 });
+      expect(crossed.status()).toBeGreaterThanOrEqual(300);
+      expect(crossed.status()).toBeLessThan(500);
+      // Its own workspace's owner does not know this one's connection id.
+      const own = await foreign.request.post(`${ui.base}/t/${TENANT}/settings/secrets?/renew`, { headers: formPost, form: { owner: 'operator', key: slackId } });
+      expect(own.status()).toBeGreaterThanOrEqual(400);
+      expect(own.status()).toBeLessThan(500);
+      expect(await own.text()).not.toContain('Encryption renewed');
+      expect(await updated('ops-slack')).toBe(slack);
+    } finally {
+      await reader.context().close();
+      await foreign.context().close();
+    }
   } finally {
     await page.context().close();
   }
@@ -3749,7 +4018,10 @@ async function enableGoogle(serverUrl: string, rootCredential: string): Promise<
  * the invited access; after signing out they continue with Google to the
  * same account; a second link opened with the same Google account is told
  * to sign in instead; and a Google account with no invitation is told it has
- * no account.
+ * no account. Throughout, the shell, Your account and People name her by
+ * Google's name over her own email: a changed name shows after her next
+ * sign-in, an omitted one keeps the stored name, a nameless account falls
+ * back to its email, and another workspace's named User never shows.
  */
 withGoogle('an invited person joins with Google and returns with Google', async ({ server }) => {
   await enableGoogle(server.baseUrl, server.initializePlatformRoot());
@@ -3763,19 +4035,39 @@ withGoogle('an invited person joins with Google and returns with Google', async 
     const base = `${bff.url}/t/${tenant}`;
     const page = await signIn(browser, bff.url, tenant, adminKey);
     const inviteOne = async (address: string) => {
-      await page.goto(`${base}/settings/access`);
-      const invite = page.getByRole('form', { name: 'Invite users' });
+      await page.goto(`${base}/settings/people`);
+      const invite = await openInvite(page);
       await invite.getByLabel('Email addresses').fill(address);
       await chooseFamilyGrant(invite, 'viewer', 'Prompt', 'payments');
-      await invite.getByRole('button', { name: 'Create invitations' }).click();
+      await page.getByRole('button', { name: 'Send invitations' }).click();
       const links = page.locator('[data-secret]');
       await expect.poll(() => links.count()).toBe(1);
       return (await links.first().textContent()) ?? '';
     };
 
+    /** `person`'s shell and Your account, and the administrator's People row, name them `name` over `email`. */
+    const named = async (person: Page, name: string, email: string) => {
+      await person.goto(base);
+      expect(await person.locator('.me .who b').textContent()).toBe(name);
+      expect(await person.locator('.me .who span').textContent()).toBe(email);
+      await person.goto(`${base}/settings/account`);
+      const profile = await person.getByTestId('profile').textContent();
+      expect(profile).toContain(name);
+      expect(profile).toContain(email);
+      await page.goto(`${base}/settings/people`);
+      const row = page.getByRole('row').filter({ hasText: email });
+      expect(await row.count()).toBe(1);
+      expect(await row.locator('td b').first().textContent()).toBe(name);
+    };
+    const signOut = async (person: Page) => {
+      await person.goto(`${base}/settings/account`);
+      await person.getByRole('button', { name: 'Sign out' }).click();
+      await person.waitForURL(/\/login$/);
+    };
+
     // Ana opens her link and joins with a Google account whose email is not the invited one.
     const link = await inviteOne('ana@example.test');
-    google.account = { sub: 'google-ana', email: 'ana.personal@gmail.test' };
+    google.account = { sub: 'google-ana', email: 'ana.personal@gmail.test', name: 'Ana Lima' };
     const ana = await (await browser.newContext()).newPage();
     await ana.goto(link);
     await ana.getByRole('button', { name: 'Join with Google' }).click();
@@ -3787,14 +4079,26 @@ withGoogle('an invited person joins with Google and returns with Google', async 
       { role: 'viewer', scope: payments, source: 'direct' }
     ]);
 
-    // She signs out and continues with Google to the same account.
-    await ana.locator('details.identity summary').click();
+    await named(ana, 'Ana Lima', 'ana.personal@gmail.test');
+
+    // She signs out and continues with Google to the same account; Google now sends a
+    // changed name, which every consumer shows.
+    await ana.locator('.me .who').click();
     await ana.getByRole('button', { name: 'Sign out' }).click();
     await ana.waitForURL(/\/login$/);
+    google.account = { sub: 'google-ana', email: 'ana.personal@gmail.test', name: 'Ana Souza' };
     await ana.getByRole('button', { name: 'Continue with Google' }).click();
     await ana.waitForURL(base);
     const users = (await principals.list({ kind: 'user' })).principals;
     expect(users.filter((principal) => principal.email === 'ana.personal@gmail.test')).toHaveLength(1);
+    await named(ana, 'Ana Souza', 'ana.personal@gmail.test');
+
+    // A sign-in whose token omits the name keeps the stored one.
+    await signOut(ana);
+    google.account = { sub: 'google-ana', email: 'ana.personal@gmail.test' };
+    await ana.getByRole('button', { name: 'Continue with Google' }).click();
+    await ana.waitForURL(base);
+    await named(ana, 'Ana Souza', 'ana.personal@gmail.test');
 
     // A second link opened with the same Google account is told to sign in, and the link stays live.
     const second = await inviteOne('ana.again@example.test');
@@ -3812,6 +4116,29 @@ withGoogle('an invited person joins with Google and returns with Google', async 
     await stranger.waitForURL(`${base}/login?login=no_account`);
     await expect.poll(() => stranger.getByText(`No account in ${tenant} uses that sign-in.`, { exact: false }).count()).toBe(1);
     expect((await principals.list({ kind: 'user' })).principals).toHaveLength(users.length);
+
+    // A Google account that sends no name is named by its email.
+    const nameless = await inviteOne('bo@example.test');
+    google.account = { sub: 'google-bo', email: 'bo@gmail.test' };
+    const bo = await (await browser.newContext()).newPage();
+    await bo.goto(nameless);
+    await bo.getByRole('button', { name: 'Join with Google' }).click();
+    await bo.waitForURL(base);
+    await named(bo, 'bo@gmail.test', 'bo@gmail.test');
+
+    // Another workspace's named Google User never shows in this one's People.
+    const foreign = server.seedTenant('ui-google-foreign');
+    const foreignKey = server.bootstrapServiceInTenant(foreign, ['admin'], 'google_ui_foreign_admin');
+    const elsewhere = `${bff.url}/t/ui-google-foreign`;
+    google.account = { sub: 'google-foreign', email: 'foreign@gmail.test', name: 'Faye Foreign' };
+    const faye = await (await browser.newContext()).newPage();
+    await faye.goto(`${elsewhere}/signup#invitation=${await invitation(server.baseUrl, foreignKey, 'viewer')}`);
+    await faye.getByRole('button', { name: 'Join with Google' }).click();
+    await faye.waitForURL(elsewhere);
+    expect(await faye.locator('.me .who b').textContent()).toBe('Faye Foreign');
+    await page.goto(`${base}/settings/people`);
+    expect(await page.getByText('Faye Foreign').count()).toBe(0);
+    expect(await page.getByText('foreign@gmail.test').count()).toBe(0);
   } finally {
     await browser.close();
     bff.stop();
@@ -3929,15 +4256,20 @@ withConsole('a platform operator signs in to the console with a password', async
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.waitForURL(`${bff.url}/platform/ui`);
     expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Overview');
-    const header = page.locator('header');
-    expect(await header.textContent()).toContain('Platform admin');
-    expect(await page.getByTestId('operator').textContent()).toBe('ops-oncall');
-    const facts = page.getByRole('region', { name: 'This session' });
-    expect(await facts.textContent()).toContain('Platform password');
-    expect(await page.getByTestId('recent').textContent()).toContain('yes');
+    expect(await page.locator('.me .who').textContent()).toContain('Platform admin');
+    expect(await page.locator('.me .who b').textContent()).toBe('ops-oncall');
+    expect((await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets']);
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Workspaces' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/workspaces`);
     expect(await page.getByRole('table').textContent()).toContain(server.tenantSlug);
-    expect(await page.getByTestId(`status-${server.tenantSlug}`).textContent()).toContain('active');
-    expect(await page.getByRole('navigation', { name: 'Console' }).getByRole('link').allTextContents()).toEqual(['Overview', 'Social sign-in', 'Mail relay', 'Signup']);
+    expect(await page.getByTestId(`status-${server.tenantSlug}`).textContent()).toContain('Active');
+    await expectScrollRegion(page, 'Workspaces');
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Admins' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/admins`);
+    await expectScrollRegion(page, 'Admins');
+    const you = page.getByRole('row').filter({ hasText: '(you)' });
+    expect(await you.getByTestId('operator').textContent()).toBe('ops-oncall');
+    expect(await you.textContent()).toContain('Password');
 
     // Rust's cookie is host-only on /platform, HttpOnly and SameSite=Lax; no page carries it, a token or the root key.
     const cookie = (await page.context().cookies()).find((each) => each.name === 'wyrd_platform_session');
@@ -3951,8 +4283,8 @@ withConsole('a platform operator signs in to the console with a password', async
     expect(platformCalls.length).toBeGreaterThan(0);
     for (const call of platformCalls) for (const name of call.cookies) expect(['wyrd_platform_session', 'wyrd_platform_login']).toContain(name);
 
-    // Signing out ends the session at Rust: the old cookie opens nothing again.
-    await page.getByRole('button', { name: 'Sign out' }).click();
+    // Signing out from the operator's own Admins row ends the session at Rust: the old cookie opens nothing again.
+    await you.getByRole('button', { name: 'Sign out' }).click();
     await page.waitForURL(`${bff.url}/platform?ended=1`);
     expect(await page.getByRole('status').textContent()).toContain('Your console session ended. Sign in again.');
     await page.context().addCookies([{ ...cookie!, expires: -1 }]);
@@ -3995,8 +4327,7 @@ withConsole('a stale console session confirms the operator before suspending a w
     const page = await browser.newPage();
     await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
     server.staleConsoleProof();
-    await page.reload();
-    expect(await page.getByTestId('recent').textContent()).toContain('no');
+    await page.goto(`${bff.url}/platform/ui/workspaces`);
 
     const dialog = page.getByRole('dialog', { name: 'Confirm it is you' });
     // The platform's own wyrd-system workspace is listed but offers no Suspend.
@@ -4039,7 +4370,7 @@ withConsole('a stale console session confirms the operator before suspending a w
     await page.waitForLoadState('networkidle');
     expect(await status()).toBe('active');
     expect(await dialog.count()).toBe(0);
-    expect(await page.getByTestId(`status-${slug}`).textContent()).toContain('active');
+    expect(await page.getByTestId(`status-${slug}`).textContent()).toContain('Active');
     await page.unroute('**/platform/ui/reauth');
 
     // The operator's own password applies the suspension it was asked for.
@@ -4047,14 +4378,13 @@ withConsole('a stale console session confirms the operator before suspending a w
     await row.getByRole('button', { name: 'Suspend' }).click();
     await dialog.getByLabel('Your password').fill(OPERATOR_PASSWORD);
     await dialog.getByRole('button', { name: 'Confirm' }).click();
-    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('suspended');
+    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('Suspended');
     expect(await status()).toBe('suspended');
     expect(await page.getByRole('status').textContent()).toContain(`${slug} is suspended.`);
-    expect(await page.getByTestId('recent').textContent()).toContain('yes');
 
     // Fresh proof applies Resume at once, without asking again.
     await row.getByRole('button', { name: 'Resume' }).click();
-    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('active');
+    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('Active');
     expect(await dialog.count()).toBe(0);
     expect(await status()).toBe('active');
   } finally {
@@ -4094,12 +4424,13 @@ withConsole('a platform SSO operator confirms a suspension at the identity provi
     await page.reload();
     await sso.click();
     await page.waitForURL(`${bff.url}/platform/ui`);
-    expect(await page.getByTestId('operator').textContent()).toBe('ops-lead');
-    expect(await page.getByRole('region', { name: 'This session' }).textContent()).toContain('Platform SSO');
+    expect(await page.locator('.me .who b').textContent()).toBe('ops-lead');
+    await page.goto(`${bff.url}/platform/ui/admins`);
+    expect(await page.getByRole('row').filter({ hasText: '(you)' }).textContent()).toContain('Platform SSO');
     expect((await page.context().cookies()).find((cookie) => cookie.name === 'wyrd_platform_session')).toMatchObject({ path: '/platform', httpOnly: true });
 
     server.staleConsoleProof();
-    await page.reload();
+    await page.goto(`${bff.url}/platform/ui/workspaces`);
     const dialog = page.getByRole('dialog', { name: 'Confirm it is you' });
     const row = page.getByRole('row').filter({ hasText: slug });
     await row.getByRole('button', { name: 'Suspend' }).click();
@@ -4113,17 +4444,20 @@ withConsole('a platform SSO operator confirms a suspension at the identity provi
     await (await refused).waitForEvent('close');
     await expect.poll(() => dialog.getByRole('alert').textContent()).toContain('WYRD_AUTH_401_UNAUTHENTICATED');
     expect(await status()).toBe('active');
-    expect(await page.getByTestId('operator').textContent()).toBe('ops-lead');
+    expect(await page.locator('.me .who b').textContent()).toBe('ops-lead');
 
     // The same operator's fresh IdP sign-in applies the suspension.
     google.account = { sub: 'idp-lead', email: 'lead@ops.test' };
     const confirmed = page.waitForEvent('popup');
     await dialog.getByRole('button', { name: 'Continue with platform SSO' }).click();
     await (await confirmed).waitForEvent('close');
-    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('suspended');
+    await expect.poll(() => page.getByTestId(`status-${slug}`).textContent()).toContain('Suspended');
     expect(await status()).toBe('suspended');
     expect(await dialog.count()).toBe(0);
-    expect(await page.getByTestId('recent').textContent()).toContain('yes');
+    // The proof is fresh now, so Resume applies without asking again.
+    await row.getByRole('button', { name: 'Resume' }).click();
+    await expect.poll(status).toBe('active');
+    expect(await dialog.count()).toBe(0);
   } finally {
     await browser.close();
     bff.stop();
@@ -4149,26 +4483,30 @@ withConsole('the console tests a provider revision before enabling it', async ({
     const context = await browser.newContext();
     const page = await context.newPage();
     await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
-    await page.getByRole('navigation', { name: 'Console' }).getByRole('link', { name: 'Social sign-in' }).click();
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Sign-in providers' }).click();
     await page.waitForURL(`${bff.url}/platform/ui/providers`);
-    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Social sign-in');
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Sign-in providers');
     const googleCard = page.getByTestId('provider-google');
     const state = page.getByTestId('state-google');
-    expect(await state.textContent()).toBe('– not configured');
+    expect(await state.textContent()).toContain('Not set up');
     expect(await googleCard.textContent()).toContain('/auth/social/google/callback');
     const notice = page.getByRole('status');
     const save = async (clientId: string, secret: string) => {
+      if (await googleCard.getByRole('button', { name: 'Replace' }).count()) await googleCard.getByRole('button', { name: 'Replace' }).click();
       await googleCard.getByLabel('Client ID').fill(clientId);
       await googleCard.getByLabel('Client secret').fill(secret);
       await googleCard.getByRole('button', { name: 'Save client' }).click();
     };
 
     await save('wyrd-google', 'google-secret-one');
-    await expect.poll(() => state.textContent()).toBe('◌ untested · not offered');
+    await expect.poll(() => state.textContent()).toContain('Untested');
     expect(await notice.textContent()).toContain('Google revision 1 saved. It is untested and not offered.');
-    expect(await googleCard.getByRole('button', { name: 'Enable' }).isDisabled()).toBe(true);
-    expect(await googleCard.textContent()).toContain('Test revision 1 before enabling it.');
+    expect(await googleCard.getByRole('button', { name: 'Turn on' }).isDisabled()).toBe(true);
+    expect(await googleCard.textContent()).toContain('Test revision 1 before turning it on.');
+    // A saved client shows its id; Replace opens an empty form for the next one.
+    await googleCard.getByRole('button', { name: 'Replace' }).click();
     expect(await googleCard.getByLabel('Client secret').inputValue()).toBe('');
+    await googleCard.getByRole('button', { name: 'Cancel' }).click();
     expect(await serverHtml(page, `${bff.url}/platform/ui/providers`)).not.toContain('google-secret-one');
 
     // A test of revision 1 that finishes after revision 2 is saved proves nothing about revision 2.
@@ -4185,12 +4523,12 @@ withConsole('the console tests a provider revision before enabling it', async ({
     await googleCard.getByRole('button', { name: 'Test sign-in' }).click();
     await atProvider;
     await save('wyrd-google-2', 'google-secret-two');
-    await expect.poll(() => googleCard.textContent()).toContain('Test revision 2 before enabling it.');
+    await expect.poll(() => googleCard.textContent()).toContain('Test revision 2 before turning it on.');
     release();
     await (await stale).waitForEvent('close');
     // The console has finished with that test once its button reads Test sign-in again.
     await googleCard.getByRole('button', { name: 'Test sign-in' }).waitFor();
-    expect(await state.textContent()).toBe('◌ untested · not offered');
+    expect(await state.textContent()).toContain('Untested');
     expect(await notice.textContent()).not.toContain('is tested');
     await context.unroute(`${google.issuer}/authorize**`);
 
@@ -4198,23 +4536,23 @@ withConsole('the console tests a provider revision before enabling it', async ({
     const current = page.waitForEvent('popup');
     await googleCard.getByRole('button', { name: 'Test sign-in' }).click();
     await (await current).waitForEvent('close');
-    await expect.poll(() => state.textContent()).toBe('◐ tested · not offered');
+    await expect.poll(() => state.textContent()).toContain('Tested · off');
     expect(await notice.textContent()).toContain('Signed in at Google. Revision 2 is tested; enable it to offer it.');
 
     // A revision saved behind the page makes Enable refuse as a changed provider.
     expect((await api('PUT', '/platform/social/providers/google', { client_id: 'wyrd-google-3', client_secret: 'google-secret-three' })).status).toBe(200);
-    await googleCard.getByRole('button', { name: 'Enable' }).click();
+    await googleCard.getByRole('button', { name: 'Turn on' }).click();
     await expect.poll(() => page.getByRole('alert').textContent()).toContain('This provider changed');
     expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_409_CONFLICT');
     await page.reload();
-    expect(await state.textContent()).toBe('◌ untested · not offered');
+    expect(await state.textContent()).toContain('Untested');
 
     const third = page.waitForEvent('popup');
     await googleCard.getByRole('button', { name: 'Test sign-in' }).click();
     await (await third).waitForEvent('close');
-    await expect.poll(() => state.textContent()).toBe('◐ tested · not offered');
-    await googleCard.getByRole('button', { name: 'Enable' }).click();
-    await expect.poll(() => state.textContent()).toBe('✓ enabled · offered');
+    await expect.poll(() => state.textContent()).toContain('Tested · off');
+    await googleCard.getByRole('button', { name: 'Turn on' }).click();
+    await expect.poll(() => state.textContent()).toContain('On');
     expect(await notice.textContent()).toContain('Google is offered on sign-in and signup pages.');
     const html = await serverHtml(page, `${bff.url}/platform/ui/providers`);
     for (const secret of ['google-secret-one', 'google-secret-two', 'google-secret-three']) expect(html).not.toContain(secret);
@@ -4242,9 +4580,9 @@ withConsole('the console keeps a relay password unless the operator removes it',
   try {
     const page = await browser.newPage();
     await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
-    await page.getByRole('navigation', { name: 'Console' }).getByRole('link', { name: 'Mail relay' }).click();
+    await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Mail' }).click();
     await page.waitForURL(`${bff.url}/platform/ui/mail`);
-    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Mail relay');
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Mail');
     expect(await page.getByTestId('no-relay').textContent()).toContain('– No relay. Wyrd emails nothing');
     expect(await page.getByRole('button', { name: 'Send test' }).count()).toBe(0);
     const relay = page.getByTestId('relay');
@@ -4310,29 +4648,28 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
   try {
     const page = await browser.newPage();
     await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
-    await page.getByRole('navigation', { name: 'Console' }).getByRole('link', { name: 'Signup' }).click();
-    await page.waitForURL(`${bff.url}/platform/ui/signup`);
-    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Signup');
-    expect(await page.getByLabel('Password sign-in for workspaces').isChecked()).toBe(true);
-    expect(await page.getByLabel('Public workspace signup').isChecked()).toBe(false);
-    expect(await page.getByLabel('Workspaces one identity may create').inputValue()).toBe('3');
+    // Sign-up settings live on the overview.
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Overview');
+    expect(await page.getByLabel('Password sign-in').isChecked()).toBe(true);
+    expect(await page.getByLabel('Allow new workspaces').isChecked()).toBe(false);
+    expect(await page.getByLabel('Workspaces per person').inputValue()).toBe('3');
     const notice = page.getByRole('status');
 
-    await page.getByLabel('Public workspace signup').check();
-    await page.getByLabel('Workspaces one identity may create').fill('2');
-    await page.getByLabel('Require a challenge for browser workspace creation').check();
+    await page.getByLabel('Allow new workspaces').check();
+    await page.getByLabel('Workspaces per person').fill('2');
+    await page.getByLabel('Human challenge').check();
     await page.getByLabel('Site key').fill('turnstile-site-key');
     await page.getByLabel('Secret key').fill('turnstile-secret-value');
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect.poll(() => notice.textContent()).toContain('Login and signup settings saved.');
     expect(await settings()).toMatchObject({ password_enabled: true, signup_enabled: true, signup_workspace_cap: 2, signup_challenge: { site_key: 'turnstile-site-key' } });
     expect(await page.getByLabel('Secret key').inputValue()).toBe('');
-    expect(await serverHtml(page, `${bff.url}/platform/ui/signup`)).not.toContain('turnstile-secret-value');
+    expect(await serverHtml(page, `${bff.url}/platform/ui`)).not.toContain('turnstile-secret-value');
 
     // A stale session confirms first; a blank secret keeps the stored one.
     server.staleConsoleProof();
     await page.reload();
-    await page.getByLabel('Workspaces one identity may create').fill('4');
+    await page.getByLabel('Workspaces per person').fill('4');
     await page.getByRole('button', { name: 'Save settings' }).click();
     const dialog = page.getByRole('dialog', { name: 'Confirm it is you' });
     expect(await dialog.textContent()).toContain('Changing login and signup settings is a destructive platform change.');
@@ -4343,9 +4680,10 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
     expect((await settings()).signup_challenge).toEqual({ site_key: 'turnstile-site-key' });
 
     // Turning the challenge off removes it.
-    await page.getByLabel('Require a challenge for browser workspace creation').uncheck();
+    await page.getByLabel('Human challenge').uncheck();
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect.poll(async () => (await settings()).signup_challenge ?? null).toBeNull();
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['', 'workspaces', 'providers', 'mail', 'admins', 'secrets'], 'platform');
   } finally {
     await browser.close();
     bff.stop();

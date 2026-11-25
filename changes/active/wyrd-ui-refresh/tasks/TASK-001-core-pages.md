@@ -2,7 +2,7 @@
 id: TASK-001
 status: proposed
 spec: SPEC-wyrd-ui-refresh
-spec_revision: 2
+spec_revision: 4
 obligations: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-030]
 start_after: []
 review_after: []
@@ -94,18 +94,9 @@ Evidence:
 
 All results are bounded with `LIMIT` or by grouping; independent reads run in `Promise.all`; no per-row reads (names come from one listing and fall back to per-UID reads only past a truncated listing).
 
-### S01c — New Change Request
+### S01c — removed
 
-Maps: REQ-002.
-
-With the existing repository workflow configured, invoke New Change Request from Home. Assert it opens that real workflow in the current tenant.
-
-Proof owner/tier: Browser journey in `wyrd-ui/src/lib/ui-pages.integration.test.ts`, backed by actual server data; component tests for display states.
-
-RED target: the missing behavior asserted above through this actual consumer path;
-record the exact failing assertion/command before implementing it.
-
-Evidence: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Home counts what the server lists'` → GREEN. `+ New Change Request` navigates to `/t/test-tenant-1/repositories` and renders Repositories. RED: shared with S01a.
+Removed by spec revision 4 (Change Requests no longer exist in Wyrd); Home's `+ New Change Request` action and its journey assertion are deleted.
 
 ### S02a — Exact Service navigation
 
@@ -122,11 +113,11 @@ Evidence:
 - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service page binds one exact release'` → GREEN, 1 passed. Release 1.0.0 graph shows `agent` and `model` nodes. Their hrefs are exact `kind/name/version/uid`. Versions lists 2.0.0 and YAML shows `version: "1.0.0"`. Release 2.0.0 (declared in-test with only the Model component, a description and `entry_point: POST /answer`) shows one node, its description and entry point, and `wyrd.card_uid=` for its own UID and the Model's.
 - RED: RED ran the same selector with the detail route (`cards/detail/+page.server.ts`, `+page.svelte`) and `src/lib/cards-host.ts` checked out from task base `e262ec5d7`, then restored: `expected +0 to be 2` (no Component graph).
 
-### S02b — Service evidence and changes
+### S02b — Service evidence
 
 Maps: REQ-003.
 
-Add real verification, telemetry and repository changes to those Services/components. Open the overview and follow evidence/Change Request links. Assert each component shows its own evidence, current permissions and declared-versus-observed meaning.
+Add real verification and telemetry to those Services/components. Open the overview and follow evidence links. Assert each component shows its own evidence, current permissions and declared-versus-observed meaning.
 
 Proof owner/tier: Card/Service SDK journey plus production browser journey;
 
@@ -134,7 +125,7 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence:
-- `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service page binds one exact release'` → GREEN. Agent node `✕ 0%`; Model `no results`. Signals `REQUESTS 1 root spans … ERRORS 50.0%`, with Open in Query binding the Service UID. The By component rows are agent `1 100.0%`, model `no records carry this card_uid` and no component `1 0.0%`. The Verification row shows the recorded rate and `Agent component · agent`. Telemetry correlation shows `receiving`, or `nothing in 6h` for 2.0.0. Change Requests says `No Change Request names this Service` and opens Repositories. Needs attention opens Verify filtered to subject and workload.
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service page binds one exact release'` → GREEN. Agent node `✕ 0%`; Model `no results`. Signals `REQUESTS 1 root spans … ERRORS 50.0%`, with Open in Query binding the Service UID. The By component rows are agent `1 100.0%`, model `no records carry this card_uid` and no component `1 0.0%`. The Verification row shows the recorded rate and `Agent component · agent`. Telemetry correlation shows `receiving`, or `nothing in 6h` for 2.0.0. Needs attention opens Verify filtered to subject and workload.
 - Permissions: a `cards:read`-only key keeps the graph, Needs attention and Verification rate; Signals and By component show the refusal and never `0.0%` or `REQUESTS 0`.
 - RED: shared with S02a.
 
@@ -208,7 +199,6 @@ Evidence:
   - Greeting used the principal UID; it now uses the sidebar name.
 - Deviations (spec or security over mock):
   - No header `NEEDS ATTENTION` pill (REQ-003: the UI makes no health judgment).
-  - Change Requests are an explicit empty state (no server association of Change Requests to Services exists).
   - No artifact `Download` (no download route for Card artifacts in the UI host).
   - No `space` metadata (not a server field).
   - Model relationships lack `verified by` for a Verifier bound through a Service (relationships are server-derived; the drift Verifier is named in the Drift section instead).

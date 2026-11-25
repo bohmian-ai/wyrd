@@ -192,15 +192,6 @@
   {/if}
 </Panel>
 
-<Panel title="Change Requests" note="open changes to this Service">
-  <EmptyState
-    state="empty"
-    title="No Change Request names this Service"
-    detail="Pull request verification records its Repository Card as the subject; no server record associates a Change Request with a Service."
-  />
-  <a class="more" href="{base}/repositories">Open Repositories →</a>
-</Panel>
-
 {#snippet node(component: ServiceSelection['components'][number])}
   <a class="node" href="{base}/cards/detail{writeDetail(component.ref)}" data-component={component.alias}>
     <span class="top"><span class="kind">{component.ref.kind}</span>{@render badge(component.uid)}</span>
@@ -329,10 +320,5 @@
   .edge {
     color: var(--muted);
     text-align: center;
-  }
-  .more {
-    display: inline-block;
-    margin-top: 8px;
-    font-size: 12px;
   }
 </style>

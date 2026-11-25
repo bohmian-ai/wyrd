@@ -94,7 +94,6 @@
         >{/if}{#if home}{` · last checked ${fmtAgo(parseInstant(home.checked))}`}{/if}
     </p>
   </div>
-  <a class="app-control primary" href="{base}/repositories">+ New Change Request</a>
 </section>
 
 {#if home}

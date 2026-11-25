@@ -4649,12 +4649,6 @@ judged('Home counts what the server lists, names failed verification and Service
     await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain('Showing 1 of 1');
     expect(execution).toBeTruthy();
 
-    // New Change Request opens the existing Repository workflow in this tenant.
-    await page.goto(`${bff.url}/t/${tenant}`);
-    await page.getByRole('link', { name: '+ New Change Request' }).click();
-    await page.waitForURL(`${bff.url}/t/${tenant}/repositories`);
-    await expect.poll(() => page.locator('main').textContent()).toContain('Repositories');
-
     // S04a: a reader of Cards only keeps the inventory and the results it may read; span reads are refused in place, never zero.
     const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_home_cards_only', ['cards:read']));
     await reader.goto(`${bff.url}/t/${tenant}`);
@@ -4768,11 +4762,6 @@ judged('a Service page binds one exact release and its own components, and each 
     expect(await check.textContent()).toContain('Agent component · agent');
     expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('receiving');
     expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${agentUid}`);
-    // Declared versus observed: nothing associates a Change Request with a Service, and that is said.
-    const changes = page.getByRole('region', { name: 'Change Requests' });
-    expect(await changes.textContent()).toContain('No Change Request names this Service');
-    await changes.getByRole('link', { name: 'Open Repositories →' }).click();
-    await page.waitForURL(`${bff.url}/t/${tenant}/repositories`);
 
     // The failed group opens Verify on the agent's exact result.
     await page.goto(detail('1.0.0'));

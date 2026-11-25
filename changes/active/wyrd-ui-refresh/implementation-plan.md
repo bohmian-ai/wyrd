@@ -165,9 +165,10 @@ Give each implementer this instruction with concrete paths and identities:
 > add or touch. You own this task's complete
 > capability and its evidence. Other implementers are working in separate worktrees;
 > do not revert their changes. Follow the orchestrator's shared-file ownership and
-> real dependency handoffs. Run the task's ordered scenarios test-first and update
-> their evidence in place. Reuse current owners. Return IMPLEMENTED with immutable
-> diff/candidate reference, proof, TDD status and limits; do not review yourself or
+> real dependency handoffs. Implement in cohesive increments under the current
+> `$wyrd-implement`, covering every scenario, and update their evidence in place.
+> Bug fixes start from a failing regression test where practical. Reuse current owners. Return IMPLEMENTED with immutable
+> diff/candidate reference, proof and limits; do not review yourself or
 > launch reviewers. On a supplied validated remediation, fix it in this worktree
 > with `$wyrd-implement`, preserving previously satisfied behavior.
 
@@ -224,8 +225,8 @@ selection and omission reasons belong in the verdict as the skill requires.
 
 After two unsuccessful remediation reviews, report the unresolved cause and
 convergence options under the review skill before attempting another redesign.
-Do not auto-pass or endlessly restart a full audit. Behavioral acceptance and TDD
-compliance are reported separately; later green tests do not invent historical RED.
+Do not auto-pass or endlessly restart a full audit. Review assesses required behavioral proof,
+not per-scenario TDD order; records never invent historical RED.
 No worker or reviewer may weaken assertions, ignore tests or add policy scope to
 force acceptance.
 
@@ -427,3 +428,9 @@ apply them (see Implementer invocation), and each Codex task review checks them
   New Change Request button, REQ-003 Service section, verification table). TASK-001
   drops S01c and the Change Request links in S02b; its implementer edits the task file
   on its branch.
+- 2026-11-25, maintainer: the revised `$wyrd-spec`, `$wyrd-plan`, `$wyrd-implement` and
+  `$wyrd-task-review` skills (and TESTING.md, changes/implementation-execution.md,
+  changes/spec-driven-development.md) govern the remaining work. Scenarios define
+  coverage, not execution order. Increments are cohesive, and native artifacts are
+  built once and reused. Review judges behavioral proof, not a per-scenario TDD
+  verdict. Earlier "strictly test-first" notes in this plan are superseded.

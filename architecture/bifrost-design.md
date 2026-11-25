@@ -928,12 +928,10 @@ validate and split by canonical physical partition
 A shard commits admitted requests in groups, with at most two groups
 dispatched at once. Each group writes every SLICE record, appends each
 complete batch's COMMIT record, and makes both durable with one sync over every
-segment it touched before it records the batch fences. One group appends to the
-WAL at a time, and only the older group fences, inserts, publishes or
-acknowledges, so the younger group converts and appends while the older one
-syncs, and syncs while the older one awaits PostgreSQL, and groups settle in
-dispatch order. When the older group's sync fails, the younger group is refused
-with it, because its appends preceded that sync. A group's ACK never waits on the next group's
+segment it touched before it records the batch fences. One group writes the WAL
+at a time, and only the older group fences, inserts, publishes or acknowledges,
+so the younger group writes and syncs while the older one awaits PostgreSQL, and
+groups settle in dispatch order. A group's ACK never waits on the next group's
 IO. Beside a dispatched group, the free slot waits for new arrivals until it
 holds 32 eligible requests or until 1 ms after its first eligible request; that
 deadline never resets, and the predecessor's completion ends the wait. The 32

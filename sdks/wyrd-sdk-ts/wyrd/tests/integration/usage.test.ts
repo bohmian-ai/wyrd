@@ -34,7 +34,9 @@ test("an administrator reads a provisional report of every source", async ({ ser
 });
 
 test("an over-long hourly range is refused", async ({ server: _ }) => {
-  await expect((await Usage.connect()).read(hours(24 * 40))).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+  await expect((await Usage.connect()).read(hours(24 * 40))).rejects.toMatchObject({
+    code: "WYRD_SPEC_400_VALIDATION",
+  });
 });
 
 test("a caller without usage:read is refused", async ({ server }) => {

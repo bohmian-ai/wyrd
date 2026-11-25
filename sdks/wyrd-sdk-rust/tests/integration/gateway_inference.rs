@@ -30,6 +30,8 @@ use wyrd_ai::state::WyrdState;
 
 use crate::support::{Deployment, ancestry, declare, declared, pull, runtime_account};
 
+mod pricing;
+
 /// The provider key the operator submits; only the upstream may see it.
 const PROVIDER_KEY: &str = "sk-native-upstream";
 
@@ -51,6 +53,14 @@ impl Inference {
     /// # Panics
     /// Panics when a setup step fails.
     async fn start() -> Self {
+        Self::start_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::start`] on a server `builder` configures further.
+    ///
+    /// # Panics
+    /// Panics when a setup step fails.
+    async fn start_with(builder: wyrd_testing::server::WyrdTestServerBuilder) -> Self {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -68,11 +78,9 @@ impl Inference {
             })))
             .mount(&upstream)
             .await;
-        let deployment = Deployment::start_with(
-            WyrdTestServer::builder().with_gateway_provider_root_for_test(
-                upstream.uri().parse().expect("upstream URL parses"),
-            ),
-        )
+        let deployment = Deployment::start_with(builder.with_gateway_provider_root_for_test(
+            upstream.uri().parse().expect("upstream URL parses"),
+        ))
         .await;
         put_openai(&deployment, "openai", PROVIDER_KEY, DeploymentAccess::Open).await;
         Gateway::connect_with(&deployment.admin())

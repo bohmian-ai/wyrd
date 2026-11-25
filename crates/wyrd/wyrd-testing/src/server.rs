@@ -4882,7 +4882,8 @@ impl WyrdTestServerBuilder {
     }
 
     /// Refresh the gateway's price catalog from `url`, such as a local mock
-    /// serving a genai-prices document.
+    /// serving a genai-prices document, every second, so a journey sees a
+    /// changed document activate without waiting for the hourly default.
     ///
     /// Default off: the refresh targets an unreachable local address, so a
     /// server boots without any catalog revision, its status reports the
@@ -5719,6 +5720,7 @@ impl WyrdTestServerBuilder {
         }
         if let Some(url) = &self.gateway_price_catalog {
             config.gateway.price_catalog.url = url.clone();
+            config.gateway.price_catalog.refresh_interval_seconds = std::num::NonZeroU64::MIN;
         }
         if let Some(social) = &self.social {
             config.social = social.clone();

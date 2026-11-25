@@ -34,6 +34,8 @@ use crate::resources::ScribeClaimScratch;
 use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::wal::ScribeAppendMeta;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
 
 /// Target rows for one whole-batch file candidate.
 const FILE_CANDIDATE_TARGET_ROWS: usize = 100 * 1024;
@@ -604,6 +606,31 @@ struct OpenArtifact {
     rows: usize,
 }
 
+/// Zstandard level of every Parquet object Scribe writes, staged or final.
+///
+/// Scribe encodes each row twice before Forge sees it (staged run, then the
+/// assembled claim) on the write path's CPU, so it trades some object size for
+/// cheaper compression; Forge rewrites keep the shared recipe's level.
+const SCRIBE_PARQUET_ZSTD_LEVEL: i32 = 1;
+
+/// The shared Bifrost writer recipe at [`SCRIBE_PARQUET_ZSTD_LEVEL`].
+///
+/// Only the compression level differs from the shared recipe: schema
+/// metadata, dictionaries, statistics, Bloom filters and row-group sizing are
+/// unchanged, so Scribe objects read exactly like Forge objects.
+///
+/// # Panics
+///
+/// Panics only if the compile-time constant level stops being valid.
+fn scribe_writer_properties(time_column: &str, bloom_columns: &[String]) -> WriterProperties {
+    bifrost_writer_properties_with_metadata(Vec::new(), time_column, bloom_columns)
+        .into_builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(SCRIBE_PARQUET_ZSTD_LEVEL).expect("zstd level 1 is valid"),
+        ))
+        .build()
+}
+
 /// Appends ordered batches to one artifact and rolls at the object target.
 ///
 /// Row groups are shaped by parquet-rs under the shared writer recipe's soft
@@ -850,8 +877,7 @@ impl<'a> RollingArtifactWriter<'a> {
         let writer = ArrowWriter::try_new(
             BufWriter::new(SyncingFile::new(file)),
             physical,
-            Some(bifrost_writer_properties_with_metadata(
-                Vec::new(),
+            Some(scribe_writer_properties(
                 self.plan.layout.time_column(),
                 self.plan.layout.bloom_columns(),
             )),
@@ -1180,6 +1206,36 @@ fn extract_row_group_time_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scribe objects differ from the shared recipe only in their Zstandard
+    /// level.
+    #[test]
+    fn scribe_objects_use_their_zstd_level_and_otherwise_the_shared_recipe() {
+        use parquet::schema::types::ColumnPath;
+        let scribe = scribe_writer_properties("event_time", &[]);
+        let shared = bifrost_writer_properties_with_metadata(Vec::new(), "event_time", &[]);
+        for column in ["event_time", "body"] {
+            let column = ColumnPath::from(column);
+            assert_eq!(
+                scribe.compression(&column),
+                Compression::ZSTD(ZstdLevel::try_new(1).expect("level 1"))
+            );
+            assert_eq!(
+                scribe.dictionary_enabled(&column),
+                shared.dictionary_enabled(&column)
+            );
+            assert_eq!(
+                scribe.statistics_enabled(&column),
+                shared.statistics_enabled(&column)
+            );
+            assert_eq!(scribe.encoding(&column), shared.encoding(&column));
+        }
+        assert_eq!(scribe.max_row_group_bytes(), shared.max_row_group_bytes());
+        assert_eq!(
+            scribe.dictionary_page_size_limit(),
+            shared.dictionary_page_size_limit()
+        );
+    }
     use arrow::array::AsArray;
     use arrow::array::{NullArray, RecordBatch, StringArray, TimestampMicrosecondArray};
     use arrow::compute::concat_batches;

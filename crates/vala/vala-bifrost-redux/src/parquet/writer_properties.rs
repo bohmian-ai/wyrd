@@ -138,7 +138,9 @@ pub fn bifrost_rewrite_writer_properties(
 ///
 /// Extracted so the rewrite writer cannot drift from the ingest writer: a
 /// producer that encoded differently would make an otherwise-identical file
-/// obsolete on the next selection pass for no semantic reason.
+/// obsolete on the next selection pass for no semantic reason. Scribe's own
+/// staged and final objects override only the Zstandard level, which no
+/// selection reads.
 ///
 /// Bloom columns set only enablement and [`BLOOM_FPP`]; parquet-rs sizes each
 /// filter's distinct-value capacity from the writer's row-group row maximum

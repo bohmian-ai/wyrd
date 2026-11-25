@@ -322,6 +322,13 @@ pub struct GatewayPriceRate {
     pub unit: String,
     /// Non-negative price per unit.
     pub price: GatewayDecimal,
+    /// Lowest call input-token count this rate applies from, for tiered
+    /// prices whose rate changes for every token once the input crosses a
+    /// threshold. Of a dimension's rates, the one with the greatest threshold
+    /// not above the call's `input_tokens` applies; absent means zero. A
+    /// tiered dimension is unpriced when input usage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_input_tokens: Option<u64>,
 }
 
 /// One immutable pricing version for a model.
@@ -376,6 +383,15 @@ pub struct GatewayGovernancePolicy {
     pub pricing: Vec<GatewayModelPricing>,
     /// Unknown-cost admission.
     pub unknown_cost: UnknownCostPolicy,
+    /// Price catalog revision enforcement values budgets and unknown-cost
+    /// refusal against, next to the tenant's own prices. Server-managed:
+    /// every replacement pins the catalog revision active at that moment
+    /// when the policy has a budget or rejects unknown cost, and clears it
+    /// otherwise, so a later catalog refresh changes analytics but never
+    /// enforcement until the policy changes. A submitted value is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub catalog_revision: Option<String>,
 }
 
 impl GatewayGovernancePolicy {
@@ -447,10 +463,20 @@ impl GatewayGovernancePolicy {
                     "must not be empty",
                 ));
             }
+            let mut rates = HashSet::new();
             for (rate_index, rate) in entry.rates.iter().enumerate() {
                 let field = format!("pricing[{index}].rates[{rate_index}]");
                 validate_text(&format!("{field}.dimension"), &rate.dimension)?;
                 validate_text(&format!("{field}.unit"), &rate.unit)?;
+                if !rates.insert((
+                    rate.dimension.as_str(),
+                    rate.min_input_tokens.unwrap_or(0),
+                )) {
+                    return Err(GatewayContractError::new(
+                        field,
+                        "duplicate dimension and input-token threshold",
+                    ));
+                }
             }
             if entry.active {
                 require_one_currency(

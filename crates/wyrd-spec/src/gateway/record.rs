@@ -130,6 +130,22 @@ impl GatewayUsageAmount {
     }
 }
 
+/// Normalized usage dimensions that count a part of another dimension.
+///
+/// Each pair is `(subset, parent)`: the subset's quantity is already included
+/// in its parent's, so the two are never added together. Adapters emit a
+/// subset only when the provider reported it; an unreported subset stays
+/// absent (unknown) rather than zero. Pricing charges a subset at its own
+/// rate only when the price names one, removing that quantity from its
+/// parent; otherwise the parent's rate already covers it.
+pub const GATEWAY_USAGE_SUBSETS: [(&str, &str); 5] = [
+    ("cache_read_input_tokens", "input_tokens"),
+    ("cache_write_input_tokens", "input_tokens"),
+    ("audio_input_tokens", "input_tokens"),
+    ("reasoning_output_tokens", "output_tokens"),
+    ("audio_output_tokens", "output_tokens"),
+];
+
 /// One append-only, tenant-scoped accounting ledger entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -605,13 +621,160 @@ pub struct GatewayCallPayloadV1 {
     /// serialized before captured objects existed still round-trips.
     #[serde(default)]
     pub payload_object_refs: Vec<GatewayPayloadObjectRefV1>,
+    /// Whether tenant policy refused the call before any provider saw it: an
+    /// authenticated authorization, routing, limit, or budget refusal. A
+    /// refused row has outcome `failed`, its stable refusal `error_code`, and
+    /// no attempts. Additive; absent decodes as `false`.
+    #[serde(default)]
+    pub refused: bool,
+    /// Bounded per-call timing summary; each unmeasured value is null.
+    #[serde(default)]
+    pub timing: GatewayCallTimingV1,
+    /// Structured summary of each upstream attempt in ordinal order, at most
+    /// [`GATEWAY_CALL_ATTEMPTS_MAX`] of them; `attempt_count` stays the full
+    /// count. Attempt costs are the parts of the call's `cost`, never added
+    /// to it. Additive; absent decodes as empty.
+    #[serde(default)]
+    pub attempts: Vec<GatewayCallAttemptV1>,
+    /// Budget-enforcement valuation of the call, present only when it differs
+    /// from the analytics `cost`: enforcement prices against the revision its
+    /// monetary policy pinned, analytics against the active catalog. It is an
+    /// estimate, not a provider invoice.
+    #[serde(default)]
+    pub budget_cost: Option<GatewayDecimal>,
+    /// Currency of `budget_cost`, present exactly when it is.
+    #[serde(default)]
+    pub budget_currency: Option<CurrencyCode>,
+    /// Pricing versions of `budget_cost`; empty when it is absent.
+    #[serde(default)]
+    #[schemars(inner(length(min = 1, max = 128)))]
+    pub budget_pricing_versions: BTreeSet<String>,
+}
+
+/// Most attempt summaries one call row carries.
+pub const GATEWAY_CALL_ATTEMPTS_MAX: usize = 32;
+
+/// Bounded non-content timing of one call, in whole milliseconds.
+///
+/// `admission_ms` runs from receipt of the request to the start of
+/// execution, the time Wyrd spent before any provider work.
+/// `provider_wait_ms` is time spent waiting on provider exchanges across
+/// every attempt, through the last body byte. `first_content_ms` runs from
+/// receipt to the first upstream stream event that carries actual output
+/// content (text, a tool call, audio, or reasoning), never headers, role-only
+/// or empty chunks. `generation_ms` runs from that first content to the last
+/// upstream byte. A buffered call, or a stream that produced no content, has
+/// null first-content and generation values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GatewayCallTimingV1 {
+    /// Receipt to execution start.
+    pub admission_ms: Option<u64>,
+    /// Provider wait across every attempt.
+    pub provider_wait_ms: Option<u64>,
+    /// Receipt to the first actual streamed content.
+    pub first_content_ms: Option<u64>,
+    /// First streamed content to the last upstream byte.
+    pub generation_ms: Option<u64>,
+}
+
+/// How one attempt relates to the call's requested model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayAttemptKind {
+    /// The first attempt.
+    Initial,
+    /// A later attempt of the requested model.
+    Retry,
+    /// A later attempt of a fallback model.
+    Fallback,
+}
+
+/// Closed failure category of one failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayAttemptFailure {
+    /// The provider never received the request.
+    BeforeDispatch,
+    /// The provider may have received it and failed retryably.
+    Upstream,
+    /// The provider rejected it.
+    Rejected,
+    /// Output already reached the caller.
+    AfterOutput,
+    /// The deployment's managed secret awaited preparation.
+    CredentialPending,
+}
+
+/// Compact summary of one upstream attempt inside a call row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GatewayCallAttemptV1 {
+    /// One-based attempt ordinal.
+    #[cfg_attr(feature = "server", schema(value_type = u32, minimum = 1))]
+    pub ordinal: NonZeroU32,
+    /// Initial, retry, or fallback.
+    pub kind: GatewayAttemptKind,
+    /// Deployment attempted.
+    pub deployment: ProviderDeploymentName,
+    /// Model attempted.
+    pub model: ModelRef,
+    /// GenAI provider name of the deployment's adapter.
+    #[schemars(length(min = 1, max = 128))]
+    pub provider: String,
+    /// Attempt outcome.
+    pub outcome: GatewayCallOutcome,
+    /// Stable Wyrd error code when the attempt did not succeed.
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^WYRD_[A-Z0-9_]+$"))]
+    pub error_code: Option<String>,
+    /// Failure category of a failed attempt.
+    pub failure: Option<GatewayAttemptFailure>,
+    /// Attempt start.
+    pub started_at: DateTime<Utc>,
+    /// Attempt duration in whole milliseconds.
+    pub duration_ms: u64,
+    /// Whether the provider may have received and billed the request.
+    pub billable: bool,
+    /// Normalized usage, or null when unknown.
+    pub usage: Option<Vec<GatewayUsageAmount>>,
+    /// Analytics cost, or null when unknown.
+    pub cost: Option<GatewayDecimal>,
+    /// Currency, present exactly when cost is.
+    pub currency: Option<CurrencyCode>,
+    /// Pricing version, present exactly when cost is.
+    #[schemars(length(min = 1, max = 128))]
+    pub pricing_version: Option<String>,
+}
+
+impl GatewayCallAttemptV1 {
+    /// Rejects an invalid provider, error code, usage amount, or billing group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayContractError`] naming the first offending field.
+    pub fn validate(&self) -> Result<(), GatewayContractError> {
+        super::validate_text("provider", &self.provider)?;
+        validate_error_code(self.error_code.as_deref())?;
+        validate_usage("usage", self.usage.as_deref())?;
+        validate_attempt_billing(
+            self.cost.as_ref(),
+            self.currency.as_ref(),
+            self.pricing_version.as_deref(),
+        )
+    }
 }
 
 impl GatewayCallPayloadV1 {
     /// Rejects a schema version other than 1, an invalid dialect, error code,
     /// usage amount, or pricing-version set, an inconsistent cost/currency
-    /// pair, non-canonical or over-bound payload JSON, and an invalid,
-    /// unsorted, or duplicated captured-object reference.
+    /// pair, non-canonical or over-bound payload JSON, an invalid,
+    /// unsorted, or duplicated captured-object reference, more than
+    /// [`GATEWAY_CALL_ATTEMPTS_MAX`] or an invalid attempt summary, and an
+    /// inconsistent budget valuation group.
     ///
     /// # Errors
     ///
@@ -630,7 +793,31 @@ impl GatewayCallPayloadV1 {
             "response_payload_json",
             self.response_payload_json.as_deref(),
         )?;
-        validate_payload_object_refs(&self.payload_object_refs)
+        validate_payload_object_refs(&self.payload_object_refs)?;
+        if self.attempts.len() > GATEWAY_CALL_ATTEMPTS_MAX {
+            return Err(GatewayContractError::new(
+                "attempts",
+                "must hold at most 32 attempts",
+            ));
+        }
+        for (index, attempt) in self.attempts.iter().enumerate() {
+            attempt.validate().map_err(|error| {
+                GatewayContractError::new(format!("attempts[{index}].{}", error.field), error.reason)
+            })?;
+        }
+        validate_cost_pair(self.budget_cost.as_ref(), self.budget_currency.as_ref())
+            .map_err(|error| GatewayContractError::new("budget_cost", error.reason))?;
+        if self.budget_cost.is_none() {
+            if !self.budget_pricing_versions.is_empty() {
+                return Err(GatewayContractError::new(
+                    "budget_pricing_versions",
+                    "must be non-empty exactly when budget_cost is present",
+                ));
+            }
+            return Ok(());
+        }
+        validate_pricing_versions(self.budget_cost.as_ref(), &self.budget_pricing_versions)
+            .map_err(|error| GatewayContractError::new(format!("budget_{}", error.field), error.reason))
     }
 }
 
@@ -936,6 +1123,43 @@ mod tests {
             Some("request_payload_json"),
             "a value under the character bound but over the byte ceiling is rejected"
         );
+    }
+
+    /// Proves the additive metadata fields decode absent as their empty
+    /// values and reject an over-long attempt list, an invalid attempt, and a
+    /// partial budget valuation.
+    #[test]
+    fn call_metadata_fields_are_additive_and_bounded() {
+        let decoded = serde_json::from_value::<GatewayCallPayloadV1>(call_payload())
+            .expect("an older payload decodes");
+        assert!(!decoded.refused);
+        assert!(decoded.attempts.is_empty());
+        assert_eq!(decoded.timing, super::GatewayCallTimingV1::default());
+        let attempt = json!({
+            "ordinal": 1, "kind": "initial", "deployment": "openai",
+            "model": {"deployment": "openai", "model": "gpt-4o"}, "provider": "openai",
+            "outcome": "failed", "error_code": "WYRD_GATEWAY_502_UPSTREAM", "failure": "upstream",
+            "started_at": "2026-09-13T00:00:00Z", "duration_ms": 3, "billable": true,
+            "usage": null, "cost": null, "currency": null, "pricing_version": null,
+        });
+        let mut value = call_payload();
+        value["attempts"] = json!([attempt.clone()]);
+        assert_eq!(call_rejection(value), None);
+        let mut value = call_payload();
+        value["attempts"] = Value::Array(vec![attempt.clone(); super::GATEWAY_CALL_ATTEMPTS_MAX + 1]);
+        assert_eq!(call_rejection(value).as_deref(), Some("attempts"));
+        let mut invalid = attempt;
+        invalid["cost"] = json!("1");
+        let mut value = call_payload();
+        value["attempts"] = json!([invalid]);
+        assert_eq!(call_rejection(value).as_deref(), Some("attempts[0].cost"));
+        let mut value = call_payload();
+        value["budget_cost"] = json!("0.02");
+        assert_eq!(call_rejection(value).as_deref(), Some("budget_cost"));
+        value["budget_currency"] = json!("USD");
+        assert_eq!(call_rejection(value.clone()).as_deref(), Some("budget_pricing_versions"));
+        value["budget_pricing_versions"] = json!(["catalog:abc"]);
+        assert_eq!(call_rejection(value), None);
     }
 
     /// Proves attempt spans validate usage JSON, billing triples, and codes.

@@ -126,6 +126,64 @@ pub async fn query_cards(
     Ok(build_page(rows, cursor))
 }
 
+/// The readable Card inventory of a tenant: version counts per kind and the
+/// newest registrations.
+#[derive(Debug, Clone)]
+pub struct CardInventory {
+    /// Non-deleted versions per stored kind name, prereleases included, in
+    /// kind name order; a kind with no readable version is absent.
+    pub counts: Vec<(String, i64)>,
+    /// The `recent` most recently registered readable versions, newest first.
+    pub recent: Vec<CardRow>,
+}
+
+/// Count the readable versions per kind and read the `recent` newest ones,
+/// with the same lifecycle and visibility predicates the inventory list
+/// uses: deleted rows are absent, prereleases present, and `visible` limits
+/// a scoped reader to its granted families and exact versions.
+///
+/// # Errors
+/// Returns list-limit errors when `recent` is zero or above
+/// [`MAX_LIST_LIMIT`], and `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` on
+/// database errors.
+#[tracing::instrument(skip(conn, visible), fields(tenant_id = %conn.data_tenant_id(), recent, scoped = visible.is_some()))]
+pub async fn card_inventory(
+    conn: &mut TenantConn<'_>,
+    visible: Option<Vec<CardPermissionScope>>,
+    recent: u32,
+) -> Result<CardInventory, WyrdError> {
+    validate_cursor(&ListCursor {
+        after_created_at: None,
+        after_uid: None,
+        limit: recent,
+    })?;
+    let query = CardQuery {
+        include_prerelease: true,
+        visible,
+        ..CardQuery::default()
+    };
+    let mut counted: QueryBuilder<Postgres> =
+        QueryBuilder::new("SELECT kind, count(*) FROM wyrd.cards WHERE TRUE");
+    push_card_filters(&mut counted, &query)?;
+    counted.push(" GROUP BY kind ORDER BY kind");
+    let counts = counted
+        .build_query_as::<(String, i64)>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)?;
+    let mut newest: QueryBuilder<Postgres> =
+        QueryBuilder::new(format!("SELECT {CARD_ROW_COLUMNS} FROM wyrd.cards WHERE TRUE"));
+    push_card_filters(&mut newest, &query)?;
+    newest.push(" ORDER BY created_at DESC, card_uid DESC LIMIT ");
+    newest.push_bind(i64::from(recent));
+    let recent = newest
+        .build_query_as::<CardRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)?;
+    Ok(CardInventory { counts, recent })
+}
+
 /// Find an active card in a line whose spec hash matches.
 ///
 /// Used during auto/scope registration to detect content-identical re-submits

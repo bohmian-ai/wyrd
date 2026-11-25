@@ -94,6 +94,11 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         if (!response.ok) throw new Refused(await refusal(response));
         return ((await response.json()) as { card: unknown }).card;
       }
+      case 'cards.inventory': {
+        const response = await get('/cards/inventory');
+        if (!response.ok) throw new Refused(await refusal(response));
+        return response.json();
+      }
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();
       case 'verification.list_invocations':

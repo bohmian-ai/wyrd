@@ -18,8 +18,8 @@ use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{CardName, CardUid, IdempotencyKey};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
-    GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    CardDeclarationOutcome, CardInventoryResponse, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
 };
 use wyrd_spec::storage::IDEMPOTENCY_KEY_HEADER;
 use wyrd_spec::vala::api::AuditOutcome;
@@ -39,6 +39,7 @@ use utoipa_axum::routes;
 pub fn cards_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_cards_http, declare_card_http))
+        .routes(routes!(card_inventory_http))
         .routes(routes!(get_card_http, delete_card_http))
         .routes(routes!(get_card_by_ref_http, delete_card_by_ref_http))
         .routes(routes!(get_latest_card_http))
@@ -396,6 +397,36 @@ pub(crate) async fn list_cards_for(
 ) -> Result<ListCardsResponse, WyrdError> {
     let objects = authorize_card_objects(state, caller, "card.read.list", "cards")?;
     service::list_cards(state, caller, request, objects).await
+}
+
+/// Count the caller's readable Card versions per kind and return the newest.
+#[utoipa::path(
+    get,
+    path = "/cards/inventory",
+    responses(
+        (status = 200, description = "Readable versions per kind and the newest registrations", body = CardInventoryResponse),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.inventory"))]
+async fn card_inventory_http(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<CardInventoryResponse>, WyrdErrorResponse> {
+    let objects = authorize_card_objects(&state, &caller, "card.read.inventory", "cards")?;
+    Ok(Json(
+        service::card_inventory_for(&state, &caller, objects).await?,
+    ))
 }
 
 /// List server-authoritative stored artifacts for one Card.

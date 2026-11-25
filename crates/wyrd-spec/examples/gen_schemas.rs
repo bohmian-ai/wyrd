@@ -68,7 +68,8 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardInventoryResponse,
+    CardLifecycleStatus,
     CardLocator, CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan,
     DeclarationOperationId, DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed,
     DeclareCardRequest, DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest,
@@ -251,6 +252,7 @@ fn contracts() -> Value {
         CardSummary,
         ListCardsRequest,
         ListCardsResponse,
+        CardInventoryResponse,
         ListVersionsResponse,
         CardLocator,
         ArtifactInventoryResponse,

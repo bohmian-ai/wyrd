@@ -3104,6 +3104,184 @@ reviewing('Alice is given payments in Settings and sees only payments in her bro
   }
 });
 
+reviewing('a pinned earlier review set member keeps its recorded GitHub delivery in the browser through reload, copy link and Back while the pull request moves on', async ({ server }) => {
+  // Setup: a Repository with a long name runs `ci-gate` on pull request 7. Head A is reviewed; head B supersedes it before it starts and passes once CI publishes.
+  const github = server.githubApp;
+  const FULL_NAME = 'acme/settlement-reconciliation-and-refund-eligibility';
+  github.addInstallation(101, [{ id: 1, fullName: FULL_NAME }]);
+  github.addUser('octo', [101]);
+  github.signIn('octo');
+  github.installTarget(101);
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'pinned_delivery_admin');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const principals = await Principals.connect({ client: admin });
+  // A loopback hop to the server whose read of one execution can answer as an unavailable or failing server would.
+  let fault: { path: string; status: number; code: string; title: string } | undefined;
+  const hop = createHttpServer((req, res) => {
+    if (fault && req.method === 'GET' && req.url?.split('?')[0] === fault.path)
+      return void res.writeHead(fault.status, { 'content-type': 'application/problem+json' }).end(JSON.stringify({ type: 'about:blank', title: fault.title, status: fault.status, code: fault.code, detail: fault.title }));
+    const upstream = httpRequest(new URL(req.url ?? '/', server.baseUrl), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => upstream.end(Buffer.concat(chunks)));
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  buildUi();
+  const bff = await startBff(`http://127.0.0.1:${(hop.address() as { port: number }).port}`);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    await connectGithub(page, base);
+    await cards.declareFromPath(fixture('cards/deferred_evidence/ci-gate.yaml'));
+    const repository = (await declarePolicy(cards, github.host, FULL_NAME, 'gated')).name;
+    const connection = await GithubConnection.connect({ client: admin });
+    const review = (key: string) => connection.reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, key);
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'a1'.repeat(20));
+    const earlier = await review('pinned-earlier');
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'b3'.repeat(20));
+    const later = await review('pinned-later');
+    const [member] = earlier.executions;
+    const newer = await verify.Execution.connect(later.executions[0], { client: admin });
+    await vi.waitFor(async () => expect((await newer.status()).waiting).toContain('ci'), { timeout: 30_000, interval: 200 });
+    await (await verify.Evidence.connect({ client: admin })).publish('ci', { status: 'green' }, { repository: FULL_NAME, commit: 'b3'.repeat(20) });
+    expect((await newer.wait({ timeoutMs: 30_000 })).outcome.verdict).toBe('passed');
+    await vi.waitFor(async () => expect((await newer.status()).github_delivery).toEqual({ status: 'delivered' }), { timeout: 30_000, interval: 200 });
+    const before = await (await verify.Execution.connect(member, { client: admin })).status();
+    expect([before.status, before.github_delivery]).toEqual(['cancelled', { status: 'pending' }]);
+
+    // The member's scheduling row is removed. A reader holds viewer on this Repository's family only: no Verifier or GitHub configuration grant.
+    server.removeSettledExecutionRow(member);
+    server.flushBifrost();
+    const viewerKey = async (name: string, family: string) =>
+      (await principals.createServicePrincipal({ name, assignments: [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: family } } } }] })).credential;
+    const her = await signIn(browser, bff.url, tenant, await viewerKey('pinned-reader', repository));
+    await her.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const pull = `${base}/repositories/${repository}/pulls/7`;
+    const pinned = `${pull}?set=${earlier.generation}`;
+    const memberPage = `${base}/verify/executions/${member}`;
+    const setRows = her.getByRole('navigation', { name: 'Review sets of #7' }).getByRole('link');
+    const members = her.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    const delivery = her.locator('[data-github-delivery]');
+    /** The member page shows the execution's own recorded status and delivery: cancelled, pending, never queued. */
+    const showsRecorded = async (on: Page = her) => {
+      await expect.poll(() => on.locator('[data-execution-status]').getAttribute('data-execution-status'), { timeout: 30_000 }).toBe('cancelled');
+      expect(await on.locator('[data-github-delivery]').getAttribute('data-github-delivery')).toBe('pending');
+      expect(await on.locator('[data-github-delivery]').textContent()).not.toContain('queued');
+      expect(await on.locator('main').textContent()).toContain(`${repository}#7`);
+    };
+
+    // She opens the pull request: the latest set is current. She selects the earlier set, then its member.
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          await her.goto(pull);
+          return setRows.count();
+        },
+        { timeout: 30_000, interval: 500 }
+      )
+      .toBe(2);
+    expect(await setRows.first().getAttribute('aria-current')).toBe('true');
+    await setRows.nth(1).click();
+    await her.waitForURL(pinned);
+    await expect.poll(() => her.getByRole('status').textContent()).toContain('You are viewing earlier review set');
+    await expect.poll(() => members.count()).toBe(1);
+    await captureRepositories(her, 'pull-pinned-delivery');
+    await members.first().getByRole('link').first().click();
+    await her.waitForURL(memberPage);
+    await showsRecorded();
+    await captureRepositories(her, 'execution-pinned-delivery');
+
+    // While her page is open the pull request receives a new head. Refresh, reload and a copied link all keep the same execution and delivery.
+    github.setPullRequest(1, 7, 'b1'.repeat(20), 'c4'.repeat(20));
+    expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, 'synchronize')).toBe(202);
+    await her.getByRole('button', { name: 'Refresh' }).click();
+    await showsRecorded();
+    await her.reload();
+    await showsRecorded();
+    await her.getByRole('button', { name: 'Copy link' }).click();
+    const copied = await her.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toBe(memberPage);
+    const another = await her.context().newPage();
+    await another.goto(copied);
+    await showsRecorded(another);
+    await another.close();
+    // Back returns to the earlier set, still pinned, though the plain link now follows the newest head.
+    await her.goBack();
+    await her.waitForURL(pinned);
+    await expect.poll(() => setRows.count(), { timeout: 30_000 }).toBe(3);
+    await expect.poll(() => setRows.nth(2).getAttribute('aria-current')).toBe('true');
+    await expect.poll(() => members.count()).toBe(1);
+
+    // From the keyboard alone: the member link opens on Enter, the pull request link on the page returns to its own pinned set.
+    await members.first().getByRole('link').first().focus();
+    await her.keyboard.press('Enter');
+    await her.waitForURL(memberPage);
+    await showsRecorded();
+    await her.getByRole('button', { name: `${repository}#7` }).focus();
+    await her.keyboard.press('Enter');
+    await her.waitForURL(pinned);
+
+    // On a phone by touch: the same pinned set and member, with nothing pushed off the side of the screen.
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await phone.addCookies(await her.context().cookies());
+    const touch = await phone.newPage();
+    await touch.goto(pinned);
+    const touchMembers = touch.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    await expect.poll(() => touchMembers.count(), { timeout: 30_000 }).toBe(1);
+    await touchMembers.first().getByRole('link').first().tap();
+    await touch.waitForURL(memberPage);
+    await showsRecorded(touch);
+    expect(await touch.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    await phone.close();
+
+    // While the server cannot show the execution's retained records, the page says so with its problem and shows no delivery; a failing server likewise. Neither is a provider outcome.
+    for (const [state, status, code, title] of [
+      ['unavailable', 503, 'WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE', 'Query visibility unavailable'],
+      ['error', 500, 'WYRD_SPEC_500_INTERNAL', 'Internal error']
+    ] as const) {
+      fault = { path: `/v1/verification/executions/${member}`, status, code, title };
+      await her.goto(memberPage);
+      await expect.poll(() => her.locator('main').textContent(), { timeout: 30_000 }).toContain(code);
+      expect(await delivery.count(), state).toBe(0);
+      expect(await her.locator('main').textContent(), state).not.toMatch(/GitHub delivery|failed|queued/);
+      await captureRepositories(her, `execution-pinned-${state}`);
+    }
+    fault = undefined;
+    await her.reload();
+    await showsRecorded();
+
+    // The newer, delivered execution, for comparison with the approved mock.
+    await her.goto(`${base}/verify/executions/${later.executions[0]}`);
+    await expect.poll(() => delivery.getAttribute('data-github-delivery'), { timeout: 30_000 }).toBe('delivered');
+    await captureRepositories(her, 'execution-delivered');
+
+    // A reader of another Repository family reads the member and the pinned set exactly as ones that never existed, with no provider detail.
+    const outsider = await signIn(browser, bff.url, tenant, await viewerKey('pinned-outsider', 'web'));
+    const opened = async (id: string) => {
+      await outsider.goto(`${base}/verify/executions/${id}`);
+      await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND');
+      return ((await outsider.locator('main').textContent()) ?? '').replaceAll(id, '');
+    };
+    expect(await opened(member)).toBe(await opened(`${member.slice(0, -4)}0000`));
+    expect(await outsider.locator('[data-github-delivery]').count()).toBe(0);
+    await outsider.goto(pinned);
+    await expect.poll(() => outsider.locator('main').textContent(), { timeout: 30_000 }).toContain('No review set is retained for this pull request.');
+    expect(await outsider.locator('main').textContent()).not.toMatch(/GitHub delivery|b1b1b1|a1a1a1/);
+  } finally {
+    await browser.close();
+    bff.stop();
+    hop.close();
+  }
+});
+
 test('an administrator manages direct, group and custom-role grants in Access, and a refused grant saves nothing', async ({ server, ui }) => {
   const tenantKey = 'ui-access';
   const tenant = server.seedTenant(tenantKey);

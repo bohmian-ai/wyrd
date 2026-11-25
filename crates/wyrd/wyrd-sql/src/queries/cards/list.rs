@@ -171,8 +171,9 @@ pub async fn card_inventory(
         .fetch_all(&mut **conn.transaction())
         .await
         .map_err(registry_db_error)?;
-    let mut newest: QueryBuilder<Postgres> =
-        QueryBuilder::new(format!("SELECT {CARD_ROW_COLUMNS} FROM wyrd.cards WHERE TRUE"));
+    let mut newest: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "SELECT {CARD_ROW_COLUMNS} FROM wyrd.cards WHERE TRUE"
+    ));
     push_card_filters(&mut newest, &query)?;
     newest.push(" ORDER BY created_at DESC, card_uid DESC LIMIT ");
     newest.push_bind(i64::from(recent));

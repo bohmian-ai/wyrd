@@ -35,10 +35,11 @@ use wyrd_spec::ids::{CardName, CardUid, RepositoryId, SlotName};
 use wyrd_spec::metadata::{Annotations, Labels};
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, scope_child_card_refs};
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardInventoryResponse,
-    CardKindCount, CardLifecycleStatus, CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId,
-    DeclarationOutcomeKind, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
+    CardInventoryResponse, CardKindCount, CardLifecycleStatus, CardSubmission, CardSummary,
+    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
+    GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
     RelativeArtifactPath, StoredArtifactEntry, canonical_artifact_manifest_hash,
     validate_artifact_manifest,
 };
@@ -53,8 +54,8 @@ use wyrd_sql::queries::cards::{
     CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, NewCardRow,
     NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
     RECONCILE_KIND_FINALIZATION, RepositorySelection, Resolution, SubmittedCardIdentity,
-    activate_card, card_inventory, commit_declaration_operation, declaration_request_hash, fail_card,
-    find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
+    activate_card, card_inventory, commit_declaration_operation, declaration_request_hash,
+    fail_card, find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
     get_card_for_reconciliation as sql_get_card_for_reconciliation, get_latest_card_by_range,
     hold_pending_member, inbound_relationships, insert_artifact_manifest_rows, insert_card_row,
     insert_declaration_operation, list_versions, lock_card_reconciliation_lease,
@@ -4036,8 +4037,11 @@ mod pg_tests {
             let state = test_state().await;
             let caller = test_caller([]);
             let id = Uuid::now_v7().simple();
-            let (repo, service, exact) =
-                (format!("inv-repo-{id}"), format!("inv-svc-{id}"), format!("inv-exact-{id}"));
+            let (repo, service, exact) = (
+                format!("inv-repo-{id}"),
+                format!("inv-svc-{id}"),
+                format!("inv-exact-{id}"),
+            );
             let repo_uids = [
                 registered(&state, &caller, "Repository", &repo, "1.0.0").await,
                 registered(&state, &caller, "Repository", &repo, "1.1.0").await,
@@ -4075,14 +4079,24 @@ mod pg_tests {
 
             let counts: Vec<_> = inventory
                 .counts
-                .iter()
+                .into_iter()
                 .map(|count| (count.kind, count.count))
                 .collect();
             assert_eq!(counts, [(CardKind::Repository, 3), (CardKind::Service, 2)]);
-            let recent: Vec<_> = inventory.recent.iter().map(|card| card.card_uid.clone()).collect();
+            let recent: Vec<_> = inventory
+                .recent
+                .iter()
+                .map(|card| card.card_uid.clone())
+                .collect();
             assert_eq!(
                 recent,
-                [granted, kept, repo_uids[2].clone(), repo_uids[1].clone(), repo_uids[0].clone()]
+                [
+                    granted,
+                    kept,
+                    repo_uids[2].clone(),
+                    repo_uids[1].clone(),
+                    repo_uids[0].clone()
+                ]
             );
             let none = super::card_inventory_for(&state, &caller, Some(Vec::new()))
                 .await

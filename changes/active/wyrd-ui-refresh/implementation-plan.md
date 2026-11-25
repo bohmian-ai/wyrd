@@ -411,3 +411,6 @@ apply them (see Implementer invocation), and each Codex task review checks them
   `QueryProfileRecorder` on `OracleBuildConfig`, at the terminal settle and on
   pre-stream failures, so timeouts before the first batch still reach history.
   Integration with TASK-003 checks the shared seams in oracle/mod.rs and query_stream.rs.
+- 2026-11-25, maintainer, TASK-002 Overview: the mock's Service description line is an
+  accepted deviation. Production shows the version only, because CardSummary has no
+  description field and this change does not add one.

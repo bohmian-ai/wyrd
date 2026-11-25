@@ -1001,6 +1001,16 @@ export declare class NativeGateway {
    * failures are returned in the result.
    */
   capturePolicy(): Promise<NativeLifecycleResult>
+  /**
+   * Reads the tenant's Gateway status: catalog freshness, prices in
+   * force, quota consumption, deployment cooldown, and recording health.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the status cannot be serialized; server
+   * failures are returned in the result.
+   */
+  status(): Promise<NativeLifecycleResult>
 }
 
 /** Tenant-scoped GitHub connection handle over the shared `wyrd_client` handle. */

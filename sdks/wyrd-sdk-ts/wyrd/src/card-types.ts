@@ -3053,7 +3053,11 @@ export interface GatewayBudget {
 export type GatewayBudgetPeriod = "calendar_day_utc" | "calendar_month_utc";
 
 /**
- * Gateway-call capture mode.
+ * Gateway-call payload capture mode.
+ *
+ * Non-content call metadata is recorded to `bifrost.gateway.calls` under
+ * every mode; the mode decides only whether request or response content is
+ * captured with it.
  */
 export type GatewayCaptureMode = "disabled" | "metadata" | "payload";
 
@@ -3090,6 +3094,11 @@ export interface GatewayCapturePolicyWrite {
 }
 
 /**
+ * Freshness of the background price catalog.
+ */
+export type GatewayCatalogState = "current" | "stale" | "unavailable";
+
+/**
  * Non-negative decimal amount carried as canonical text.
  *
  * V1 performs no arithmetic in the contract layer, so the value stays an
@@ -3098,6 +3107,21 @@ export interface GatewayCapturePolicyWrite {
  * and `1.5` are the same amount and compare equal.
  */
 export type GatewayDecimal = string;
+
+/**
+ * One deployment's cooldown on the answering replica.
+ */
+export interface GatewayDeploymentHealthView {
+  /**
+   * Whether this replica's breaker is cooling the deployment down, so it
+   * is tried after healthy candidates.
+   */
+  readonly cooling_down: boolean;
+  /**
+   * Deployment.
+   */
+  readonly deployment: ProviderDeploymentName;
+}
 
 /**
  * Tenant fallback policy; at most one rule per scope, rules never merge.
@@ -3124,6 +3148,15 @@ export interface GatewayGovernancePolicy {
    * Spending budgets.
    */
   readonly budgets: readonly GatewayBudget[];
+  /**
+   * Price catalog revision enforcement values budgets and unknown-cost
+   * refusal against, next to the tenant's own prices. Server-managed:
+   * every replacement pins the catalog revision active at that moment
+   * when the policy has a budget or rejects unknown cost, and clears it
+   * otherwise, so a later catalog refresh changes analytics but never
+   * enforcement until the policy changes. A submitted value is ignored.
+   */
+  readonly catalog_revision?: string | null;
   /**
    * Rate and concurrency limits.
    */
@@ -3181,6 +3214,24 @@ export interface GatewayLimitSubjectPrincipalPrincipal {
    * Principal identity.
    */
   readonly principal_id: PrincipalId;
+}
+
+/**
+ * Analytics and enforcement prices of one model; null is unpriced.
+ */
+export interface GatewayModelPriceView {
+  /**
+   * Price analytics records new calls at.
+   */
+  readonly analytics?: GatewayPriceInForce | null;
+  /**
+   * Price budgets and unknown-cost refusal value new calls at.
+   */
+  readonly enforcement?: GatewayPriceInForce | null;
+  /**
+   * Model.
+   */
+  readonly model: ModelRef;
 }
 
 /**
@@ -3290,6 +3341,63 @@ export interface GatewayPolicyTargetModelModel {
 }
 
 /**
+ * Source, revision, and age of the active price catalog.
+ */
+export interface GatewayPriceCatalogStatus {
+  /**
+   * When the revision in force was fetched.
+   */
+  readonly fetched_at?: string | null;
+  /**
+   * When this replica last attempted a refresh.
+   */
+  readonly last_attempt_at?: string | null;
+  /**
+   * Closed reason the last attempt failed, or null after success.
+   */
+  readonly last_error?: string | null;
+  /**
+   * Background refresh interval in seconds.
+   */
+  readonly refresh_interval_seconds: number;
+  /**
+   * Content revision in force for analytics, or null when none loaded.
+   */
+  readonly revision?: string | null;
+  /**
+   * Catalog source name, `genai-prices`.
+   */
+  readonly source: string;
+  /**
+   * Freshness of the revision in force.
+   */
+  readonly state: GatewayCatalogState;
+}
+
+/**
+ * The price one valuation uses for a model now.
+ */
+export interface GatewayPriceInForce {
+  /**
+   * Price currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+  /**
+   * Tenant override or catalog.
+   */
+  readonly source: GatewayPriceSource;
+  /**
+   * Pricing version calls record: the tenant version, or
+   * `catalog:<revision>`.
+   */
+  readonly version: string;
+}
+
+/**
  * Price for one provider billing dimension.
  */
 export interface GatewayPriceRate {
@@ -3298,6 +3406,14 @@ export interface GatewayPriceRate {
    */
   readonly dimension: string;
   /**
+   * Lowest call input-token count this rate applies from, for tiered
+   * prices whose rate changes for every token once the input crosses a
+   * threshold. Of a dimension's rates, the one with the greatest threshold
+   * not above the call's `input_tokens` applies; absent means zero. A
+   * tiered dimension is unpriced when input usage is unknown.
+   */
+  readonly min_input_tokens?: number | null;
+  /**
    * Non-negative price per unit.
    */
   readonly price: GatewayDecimal;
@@ -3305,6 +3421,164 @@ export interface GatewayPriceRate {
    * Billing unit, such as `1m_tokens`.
    */
   readonly unit: string;
+}
+
+/**
+ * Where a price in force comes from.
+ */
+export type GatewayPriceSource = "tenant" | "catalog";
+
+/**
+ * The quantity a quota entry measures.
+ */
+export type GatewayQuotaMeasure = "requests_per_minute" | "tokens_per_minute" | "concurrent_calls" | "spend";
+
+/**
+ * Which configured policy a quota entry reports.
+ */
+export type GatewayQuotaScope = GatewayQuotaScopeLimit | GatewayQuotaScopeBudget;
+
+/**
+ * A spending budget.
+ */
+export interface GatewayQuotaScopeBudget {
+  readonly budget: GatewayQuotaScopeBudgetBudget;
+}
+
+export interface GatewayQuotaScopeBudgetBudget {
+  /**
+   * Accounting period.
+   */
+  readonly period: GatewayBudgetPeriod;
+  /**
+   * Budgeted principals.
+   */
+  readonly subject: GatewayPolicySubject;
+}
+
+/**
+ * A rate or concurrency limit.
+ */
+export interface GatewayQuotaScopeLimit {
+  readonly limit: GatewayQuotaScopeLimitLimit;
+}
+
+export interface GatewayQuotaScopeLimitLimit {
+  /**
+   * Limited principals.
+   */
+  readonly subject: GatewayLimitSubject;
+  /**
+   * Limited calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * Configured limit, consumption, remaining allowance, and reset of one
+ * quota, with the refusal a covered call meets once it is exhausted.
+ */
+export interface GatewayQuotaView {
+  /**
+   * Always true: replicas see each other's usage only after refresh.
+   */
+  readonly approximate: boolean;
+  /**
+   * Current consumption, or null when this replica holds no usable view.
+   */
+  readonly consumed?: GatewayDecimal | null;
+  /**
+   * Budget currency; null for limits.
+   */
+  readonly currency?: CurrencyCode | null;
+  /**
+   * Configured limit.
+   */
+  readonly limit: GatewayDecimal;
+  /**
+   * Measured quantity.
+   */
+  readonly measure: GatewayQuotaMeasure;
+  /**
+   * When the shared view of other replicas was last refreshed, or null
+   * when it is not loaded; consumption older than 30 seconds is refused
+   * by enforcement as unhealthy.
+   */
+  readonly refreshed_at?: string | null;
+  /**
+   * Stable error code a covered call is refused with when exhausted.
+   */
+  readonly refusal_code: string;
+  /**
+   * Limit minus consumption floored at zero, or null when unknown.
+   */
+  readonly remaining?: GatewayDecimal | null;
+  /**
+   * When the window or period resets; null for concurrency.
+   */
+  readonly resets_at?: string | null;
+  /**
+   * Configured policy.
+   */
+  readonly scope: GatewayQuotaScope;
+}
+
+/**
+ * One replica's call metadata recording counts for the tenant since start.
+ */
+export interface GatewayRecordingHealth {
+  /**
+   * Call rows lost before staging, or shed by a full outbox.
+   */
+  readonly dropped: number;
+  /**
+   * Closed reason of the last loss.
+   */
+  readonly last_drop_reason?: string | null;
+  /**
+   * When a row was last lost.
+   */
+  readonly last_dropped_at?: string | null;
+  /**
+   * When a row was last staged.
+   */
+  readonly last_staged_at?: string | null;
+  /**
+   * Call rows staged for Bifrost.
+   */
+  readonly staged: number;
+}
+
+/**
+ * Tenant Gateway status as one replica's enforcement owners hold it.
+ */
+export interface GatewayStatusView {
+  /**
+   * Background price catalog state.
+   */
+  readonly catalog: GatewayPriceCatalogStatus;
+  /**
+   * Replica-local cooldown of each deployment.
+   */
+  readonly deployments: readonly GatewayDeploymentHealthView[];
+  /**
+   * Catalog revision the tenant's monetary policy pinned for enforcement,
+   * or null when enforcement uses only tenant prices.
+   */
+  readonly enforcement_catalog_revision?: string | null;
+  /**
+   * Prices in force for each model the tenant prices or explicitly
+   * serves, for analytics and for enforcement.
+   */
+  readonly prices: readonly GatewayModelPriceView[];
+  /**
+   * One entry per configured limit measure and budget.
+   */
+  readonly quotas: readonly GatewayQuotaView[];
+  /**
+   * This replica's call metadata recording counts for the tenant.
+   */
+  readonly recording: GatewayRecordingHealth;
 }
 
 /**

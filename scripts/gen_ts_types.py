@@ -88,6 +88,7 @@ WIRE_ROOTS = [
     "GatewayCapturePolicyWrite",
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
+    "GatewayStatusView",
     "ProviderCredentialView",
     "ProviderDeployment",
     # Verification and Operator connections.

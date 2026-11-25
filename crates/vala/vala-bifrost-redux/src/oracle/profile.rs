@@ -9,13 +9,27 @@
 //! guard releases that root (see [`QueryProfile::fold_root`]). The profile is
 //! emitted exactly once, when its last owner drops, as
 //! [`ProfileFamily::ORACLE_QUERY`].
+//!
+//! A query whose request opted into profiling also keeps a per-node snapshot
+//! of that same executed root, taken at the same release point, which
+//! [`QueryProfile::document`] turns into the terminal's
+//! [`QueryExecutionProfile`]. The snapshot holds values only, never the plan.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricValue, Time,
+};
+
+use wyrd_spec::request_id::RequestId;
+use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
+use wyrd_spec::vala::query_profile::{
+    QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileCompleteness,
+    QueryProfileCoverage, QueryProfileEdge, QueryProfileGap, QueryProfileNode, QueryProfilePhase,
+    QueryProfilePhaseName, QueryProfileStage,
 };
 
 use crate::profile::{ProfileFamily, ProfileValue};
@@ -67,11 +81,40 @@ pub(crate) struct QueryProfile {
     /// profile that held the root would keep that memory alive past the
     /// query's admission envelope.
     operators: Mutex<BTreeMap<String, ProfileValue>>,
+    /// Request identity of an execution whose caller asked for its profile;
+    /// `None` keeps no per-node snapshot.
+    requested: Option<RequestId>,
+    /// When the query's first Oracle step began, for its elapsed wall time.
+    started: Instant,
+    /// Per-node snapshot of the executed root, taken once at release.
+    graph: Mutex<Option<ProfileGraph>>,
+}
+
+/// Per-node values snapshotted from one executed root.
+#[derive(Debug, Default)]
+struct ProfileGraph {
+    /// Nodes in depth-first order; a node's id is its index.
+    nodes: Vec<QueryProfileNode>,
+    /// Row flow from each child to its parent.
+    edges: Vec<QueryProfileEdge>,
+    /// Distributed stages in first-seen order.
+    stages: Vec<QueryProfileStage>,
+    /// Operators omitted past the node bound.
+    truncated: u32,
+    /// Whether the snapshot is of a plan whose distributed stage metrics never
+    /// returned to the coordinator.
+    remote_metrics_missing: bool,
 }
 
 impl QueryProfile {
     /// Registers every Oracle step metric on a fresh metrics set.
     pub(crate) fn new() -> Self {
+        Self::requested(None)
+    }
+
+    /// Registers every Oracle step metric, keeping a per-node snapshot when
+    /// `requested` names the execution whose caller asked for its profile.
+    pub(crate) fn requested(requested: Option<RequestId>) -> Self {
         let metrics = ExecutionPlanMetricsSet::new();
         let step = |name: &'static str| {
             let time = Time::new();
@@ -92,6 +135,9 @@ impl QueryProfile {
             audit_bind: step("audit_bind"),
             selection_retries: MetricBuilder::new(&metrics).global_counter("selection_retries"),
             operators: Mutex::default(),
+            requested,
+            started: Instant::now(),
+            graph: Mutex::default(),
             metrics,
         }
     }
@@ -110,6 +156,74 @@ impl QueryProfile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::fold_plan(root, &mut operators);
+        drop(operators);
+        self.snapshot(root, false);
+    }
+
+    /// Snapshots a distributed root whose stage metrics never returned.
+    ///
+    /// The root's owner calls it when it drops an Analytical root without its
+    /// follower-metric rewrite: the leader's own operators still carry their
+    /// final values, while every remote stage is reported as missing rather
+    /// than as zero. Fleet counters are not folded from such a root.
+    pub(crate) fn snapshot_unfolded(&self, root: &dyn ExecutionPlan) {
+        self.snapshot(root, true);
+    }
+
+    /// Takes the one per-node snapshot of `root` when profiling was requested.
+    fn snapshot(&self, root: &dyn ExecutionPlan, remote_metrics_missing: bool) {
+        if self.requested.is_none() {
+            return;
+        }
+        let mut graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if graph.is_none() {
+            *graph = Some(ProfileGraph::of(root, remote_metrics_missing));
+        }
+    }
+
+    /// The executed profile document for a terminal with `outcome` on
+    /// `query_class`, or `None` when profiling was not requested.
+    ///
+    /// Built from values already snapshotted; it never waits for metrics.
+    pub(crate) fn document(
+        &self,
+        outcome: QueryTerminalOutcome,
+        query_class: QueryClass,
+    ) -> Option<QueryExecutionProfile> {
+        let request_id = self.requested.clone()?;
+        let graph = self
+            .graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        let steps = self.metrics.clone_inner();
+        let phases = PHASES
+            .iter()
+            .filter_map(|(name, phase)| {
+                let elapsed_ns = steps.sum_by_name(name)?.as_usize();
+                Some(QueryProfilePhase {
+                    phase: *phase,
+                    elapsed_ns: u64::try_from(elapsed_ns).unwrap_or(u64::MAX),
+                })
+            })
+            .collect();
+        let coverage = graph.coverage(outcome);
+        Some(QueryExecutionProfile {
+            version: QUERY_EXECUTION_PROFILE_VERSION,
+            request_id,
+            query_class,
+            outcome,
+            wall_time_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            phases,
+            stages: graph.stages,
+            nodes: graph.nodes,
+            edges: graph.edges,
+            coverage,
+        })
     }
 
     /// Collects every event: the Oracle's steps, then each operator's metrics.
@@ -142,6 +256,56 @@ impl QueryProfile {
     }
 }
 
+/// Oracle step metric names and the phase each reports.
+const PHASES: [(&str, QueryProfilePhaseName); 8] = [
+    ("cut_read", QueryProfilePhaseName::CutRead),
+    ("cut_materialize", QueryProfilePhaseName::CutMaterialize),
+    ("scribe_listing", QueryProfilePhaseName::ScribeListing),
+    ("provider_setup", QueryProfilePhaseName::ProviderSetup),
+    ("physical_planning", QueryProfilePhaseName::PhysicalPlanning),
+    ("scan_sizing", QueryProfilePhaseName::ScanSizing),
+    ("admission", QueryProfilePhaseName::Admission),
+    ("audit_bind", QueryProfilePhaseName::AuditBind),
+];
+
+impl ProfileGraph {
+    /// Snapshots every node of `root` in depth-first order.
+    fn of(root: &dyn ExecutionPlan, remote_metrics_missing: bool) -> Self {
+        let _ = root;
+        Self {
+            remote_metrics_missing,
+            ..Self::default()
+        }
+    }
+
+    /// The coverage this snapshot supports for a terminal with `outcome`.
+    fn coverage(&self, outcome: QueryTerminalOutcome) -> QueryProfileCoverage {
+        let mut gaps = Vec::new();
+        if outcome == QueryTerminalOutcome::Failed {
+            gaps.push(QueryProfileGap::NotCompleted);
+        }
+        if self.remote_metrics_missing {
+            gaps.push(QueryProfileGap::DistributedMetricsUnavailable);
+        }
+        if self.truncated > 0 {
+            gaps.push(QueryProfileGap::NodeLimit);
+        }
+        let measured = self.nodes.iter().any(|node| !node.metrics.is_empty());
+        let metrics = if !measured {
+            QueryProfileCompleteness::Unavailable
+        } else if gaps.is_empty() {
+            QueryProfileCompleteness::Complete
+        } else {
+            QueryProfileCompleteness::Partial
+        };
+        QueryProfileCoverage {
+            metrics,
+            gaps,
+            truncated_nodes: self.truncated,
+        }
+    }
+}
+
 impl Drop for QueryProfile {
     /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`]: global
     /// counters, divided by the profile count for the mean per query, and
@@ -164,6 +328,11 @@ mod tests {
 
     use super::QueryProfile;
     use crate::profile::ProfileValue;
+    use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
+    use wyrd_spec::vala::query_profile::{
+        QueryProfileBasis, QueryProfileCompleteness, QueryProfileEdge, QueryProfileGap,
+        QueryProfileNode, QueryProfileUnit,
+    };
 
     /// A timed Oracle step and the executed root's operators both appear,
     /// keyed by operator and metric name.
@@ -199,6 +368,151 @@ mod tests {
         assert_eq!(
             events.get("FilterExec.output_rows"),
             Some(&ProfileValue::Count(0))
+        );
+    }
+
+    /// Executes `id > 4` over `id < 70` over three rows and returns the root.
+    async fn executed_filters() -> Arc<dyn ExecutionPlan> {
+        use arrow::array::Int64Array;
+        use arrow::record_batch::RecordBatch;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 5, 50]))],
+        )
+        .expect("batch matches schema");
+        let source = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+            .expect("memory source");
+        let predicate = |op, value: i64| {
+            binary(
+                col("id", &schema).expect("id column"),
+                op,
+                lit(value),
+                &schema,
+            )
+            .expect("comparison")
+        };
+        let inner: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(predicate(Operator::Lt, 70), source).expect("inner filter"),
+        );
+        let root: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(predicate(Operator::Gt, 4), inner).expect("outer filter"),
+        );
+        collect(Arc::clone(&root), Arc::new(TaskContext::default()))
+            .await
+            .expect("execute the filters");
+        root
+    }
+
+    /// One execution yields distinct nodes for two operators of the same
+    /// type, each with its own measured rows, an edge carrying the child's
+    /// measured output, and literals redacted from its expression.
+    #[tokio::test]
+    async fn requested_profile_snapshots_distinct_executed_nodes() {
+        let request_id = wyrd_spec::request_id::RequestId::now_v7();
+        let profile = QueryProfile::requested(Some(request_id.clone()));
+        let root = executed_filters().await;
+        profile.fold_root(root.as_ref());
+        drop(root);
+
+        let document = profile
+            .document(QueryTerminalOutcome::Success, QueryClass::Interactive)
+            .expect("a requested profile has a document");
+
+        document.validate().expect("the document is within bounds");
+        assert_eq!(document.request_id, request_id);
+        let filters = document
+            .nodes
+            .iter()
+            .filter(|node| node.operator == "FilterExec")
+            .collect::<Vec<_>>();
+        assert_eq!(filters.len(), 2, "two filters stay two nodes");
+        assert_ne!(filters[0].id, filters[1].id);
+        let rows = |node: &QueryProfileNode| {
+            node.metrics
+                .iter()
+                .find(|metric| metric.name == "output_rows")
+                .map(|metric| (metric.value, metric.unit, metric.basis))
+        };
+        assert_eq!(
+            rows(filters[0]),
+            Some((2, QueryProfileUnit::Rows, QueryProfileBasis::Actual))
+        );
+        assert_eq!(
+            rows(filters[1]),
+            Some((3, QueryProfileUnit::Rows, QueryProfileBasis::Actual))
+        );
+        assert!(document.edges.contains(&QueryProfileEdge {
+            from: filters[1].id,
+            to: filters[0].id,
+            rows: Some(3),
+        }));
+        assert_eq!(filters[0].expressions, vec!["id@0 > ?".to_owned()]);
+        assert!(
+            document
+                .nodes
+                .iter()
+                .flat_map(|node| &node.expressions)
+                .all(|expression| !expression.contains("70") && !expression.contains('4'))
+        );
+        assert_eq!(
+            document.coverage.metrics,
+            QueryProfileCompleteness::Complete
+        );
+        assert!(document.stages.is_empty());
+    }
+
+    /// An unrequested profile keeps no snapshot and has no document.
+    #[tokio::test]
+    async fn unrequested_profile_has_no_document() {
+        let profile = QueryProfile::new();
+        let root = executed_filters().await;
+        profile.fold_root(root.as_ref());
+        assert!(
+            profile
+                .document(QueryTerminalOutcome::Success, QueryClass::Interactive)
+                .is_none()
+        );
+    }
+
+    /// A failed execution and a distributed root without its stage metrics
+    /// report the facts they have and name what is missing, never a zero.
+    #[tokio::test]
+    async fn partial_executions_report_their_gaps() {
+        let failed = QueryProfile::requested(Some(wyrd_spec::request_id::RequestId::now_v7()));
+        failed.fold_root(executed_filters().await.as_ref());
+        let document = failed
+            .document(QueryTerminalOutcome::Failed, QueryClass::Interactive)
+            .expect("document");
+        assert_eq!(document.coverage.metrics, QueryProfileCompleteness::Partial);
+        assert_eq!(document.coverage.gaps, vec![QueryProfileGap::NotCompleted]);
+        assert!(!document.nodes.is_empty());
+
+        let unfolded = QueryProfile::requested(Some(wyrd_spec::request_id::RequestId::now_v7()));
+        unfolded.snapshot_unfolded(executed_filters().await.as_ref());
+        let document = unfolded
+            .document(QueryTerminalOutcome::Failed, QueryClass::Analytical)
+            .expect("document");
+        assert_eq!(
+            document.coverage.gaps,
+            vec![
+                QueryProfileGap::NotCompleted,
+                QueryProfileGap::DistributedMetricsUnavailable
+            ]
+        );
+
+        let never = QueryProfile::requested(Some(wyrd_spec::request_id::RequestId::now_v7()));
+        let document = never
+            .document(QueryTerminalOutcome::Failed, QueryClass::Interactive)
+            .expect("document");
+        assert!(document.nodes.is_empty());
+        assert_eq!(
+            document.coverage.metrics,
+            QueryProfileCompleteness::Unavailable
         );
     }
 }

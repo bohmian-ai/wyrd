@@ -168,7 +168,7 @@ impl VerificationControl<'_> {
             caller
                 .delegation_chain
                 .iter()
-                .map(|step| step.audit_projection())
+                .map(wyrd_runtime::DelegationStep::audit_projection)
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| WyrdError::internal(format!("delegation does not encode: {error}")))?;

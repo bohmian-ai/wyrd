@@ -408,17 +408,16 @@ impl Permission {
         let actions: &[Action] = match (&self.scope, &self.resource) {
             (PermissionScope::All, _) => return Ok(()),
             (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
-            (PermissionScope::Card(_), Resource::Executions) => &[Action::Read, Action::Write],
             (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
             (PermissionScope::Gateway(_), Resource::Gateway)
             | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
-            (PermissionScope::GithubConnection(_), Resource::GithubConnections) => {
-                &[Action::Read, Action::Write]
-            }
             (PermissionScope::Card(_), Resource::Cards) => {
                 &[Action::Read, Action::Write, Action::Delete]
             }
-            (PermissionScope::Card(_), Resource::Artifacts) => &[Action::Read, Action::Write],
+            (PermissionScope::GithubConnection(_), Resource::GithubConnections)
+            | (PermissionScope::Card(_), Resource::Artifacts | Resource::Executions) => {
+                &[Action::Read, Action::Write]
+            }
             (PermissionScope::Card(card), Resource::Verifier) => {
                 if *card.kind() != crate::envelope::CardKind::Verifier {
                     return refuse("scope", Some(card.kind().wire_name()));

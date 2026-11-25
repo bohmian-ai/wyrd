@@ -491,7 +491,10 @@ pub async fn receipt_streams(
 /// candidate replaced by a later acceptance of the same identity elsewhere is
 /// never removed. Its cost is one index walk of `history.newest` entries per
 /// table plus the shard's receipts, and does not depend on table statistics.
-/// Deleting a receipt removes no accepted row and no other custody.
+/// Deleting a receipt removes no accepted row and no other custody. The
+/// receipt of an unresolved usage delivery is never a candidate: a retry or
+/// takeover resends that delivery under the same batch id, and only its
+/// receipt makes the resend a duplicate rather than a second count.
 ///
 /// # Errors
 ///
@@ -531,6 +534,9 @@ pub async fn delete_handed_off(
               AND (receipt.ingested_at < $8 - ($5 * interval '1 second') \
                    OR (receipt.ingested_at, receipt.batch_id) \
                       <= (horizon.ingested_at, horizon.batch_id)) \
+              AND NOT EXISTS (SELECT 1 FROM vala.usage_deliveries AS pending \
+                               WHERE pending.data_tenant_id = receipt.data_tenant_id \
+                                 AND pending.delivery_id = receipt.batch_id) \
             LIMIT $7) \
          DELETE FROM vala.scribe_batch_commits AS receipt USING due \
           WHERE receipt.logical_table_fqn = due.logical_table_fqn \

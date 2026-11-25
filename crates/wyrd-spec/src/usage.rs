@@ -114,9 +114,10 @@ pub enum UsageGranularity {
 
 /// Query of one tenant usage read or export.
 ///
-/// `from` and `to` bound a half-open UTC range and are truncated to the
-/// granularity's boundary. An hourly range covers at most
-/// [`MAX_HOURLY_RANGE_DAYS`] days and a daily one [`MAX_DAILY_RANGE_DAYS`].
+/// `from` and `to` bound a half-open UTC range; `from` rounds down and `to`
+/// up to the granularity's boundary, so a partial bucket is included whole.
+/// An hourly range covers at most [`MAX_HOURLY_RANGE_DAYS`] days and a daily
+/// one [`MAX_DAILY_RANGE_DAYS`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -128,6 +129,42 @@ pub struct UsageQuery {
     /// Bucket period; daily when omitted.
     #[serde(default)]
     pub granularity: UsageGranularity,
+}
+
+impl UsageQuery {
+    /// This query with its range widened to whole buckets.
+    ///
+    /// # Errors
+    /// Returns the reason when `from` is not before `to`, or the widened
+    /// range is longer than the granularity allows.
+    pub fn normalized(self) -> Result<Self, String> {
+        if self.from >= self.to {
+            return Err("usage range `from` must be before `to`".to_owned());
+        }
+        let (bucket, max_days) = match self.granularity {
+            UsageGranularity::Hour => (3_600_i64, MAX_HOURLY_RANGE_DAYS),
+            UsageGranularity::Day => (86_400_i64, MAX_DAILY_RANGE_DAYS),
+        };
+        let down = |at: DateTime<Utc>| {
+            DateTime::from_timestamp(at.timestamp().div_euclid(bucket) * bucket, 0)
+        };
+        let from = down(self.from);
+        let to = down(self.to - chrono::TimeDelta::microseconds(1))
+            .and_then(|at| at.checked_add_signed(chrono::TimeDelta::seconds(bucket)));
+        let (Some(from), Some(to)) = (from, to) else {
+            return Err("usage range is outside the supported time range".to_owned());
+        };
+        if to - from > chrono::TimeDelta::days(max_days) {
+            return Err(format!(
+                "usage range covers more than {max_days} days at this granularity"
+            ));
+        }
+        Ok(Self {
+            from,
+            to,
+            granularity: self.granularity,
+        })
+    }
 }
 
 /// Accepted ingress of one source in one bucket.
@@ -235,5 +272,80 @@ mod tests {
             );
         }
         assert_eq!(UsageSource::parse("request"), None);
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("test instant parses")
+            .with_timezone(&Utc)
+    }
+
+    fn query(from: &str, to: &str, granularity: UsageGranularity) -> UsageQuery {
+        UsageQuery {
+            from: at(from),
+            to: at(to),
+            granularity,
+        }
+    }
+
+    /// A range widens outward to whole buckets, so the current partial hour
+    /// or day is included rather than dropped.
+    ///
+    /// # Panics
+    /// Panics when a valid range is refused or rounds wrongly.
+    #[test]
+    fn a_range_widens_to_whole_buckets() {
+        let hourly = query(
+            "2026-11-25T10:15:00Z",
+            "2026-11-25T12:00:01Z",
+            UsageGranularity::Hour,
+        )
+        .normalized()
+        .expect("an hourly range is valid");
+        assert_eq!(
+            (hourly.from, hourly.to),
+            (at("2026-11-25T10:00:00Z"), at("2026-11-25T13:00:00Z"))
+        );
+        let daily = query(
+            "2026-11-01T00:00:00Z",
+            "2026-11-25T09:30:00Z",
+            UsageGranularity::Day,
+        )
+        .normalized()
+        .expect("a daily range is valid");
+        assert_eq!(
+            (daily.from, daily.to),
+            (at("2026-11-01T00:00:00Z"), at("2026-11-26T00:00:00Z"))
+        );
+    }
+
+    /// An empty, reversed, or over-long range is refused with its reason.
+    ///
+    /// # Panics
+    /// Panics when an invalid range is accepted.
+    #[test]
+    fn an_invalid_range_is_refused() {
+        let same = "2026-11-25T10:00:00Z";
+        assert!(query(same, same, UsageGranularity::Hour).normalized().is_err());
+        assert!(
+            query("2026-11-25T10:00:00Z", "2026-11-24T10:00:00Z", UsageGranularity::Day)
+                .normalized()
+                .is_err()
+        );
+        assert!(
+            query("2026-10-01T00:00:00Z", "2026-11-02T00:00:00Z", UsageGranularity::Hour)
+                .normalized()
+                .is_err()
+        );
+        assert!(
+            query("2025-01-01T00:00:00Z", "2026-11-25T00:00:00Z", UsageGranularity::Day)
+                .normalized()
+                .is_err()
+        );
+        assert!(
+            query("2026-10-25T00:00:00Z", "2026-11-25T00:00:00Z", UsageGranularity::Hour)
+                .normalized()
+                .is_ok()
+        );
     }
 }

@@ -2895,9 +2895,14 @@ impl Oracle {
         let config = shape
             .session_config()
             .with_extension(Arc::new(OracleExecutionLock::new()));
-        let planning = SessionContext::new_with_state(
-            session::OracleSessionTemplate::shared().session(config),
-        );
+        let state = session::OracleSessionTemplate::shared().session(config);
+        // One session plans the query from its logical plan to its physical
+        // root, so the logical optimizer runs once, under the settings of the
+        // planner that builds the root.
+        let planning = SessionContext::new_with_state(match self.analytical.as_ref() {
+            Some(handle) => handle.planning_state(state)?,
+            None => state,
+        });
         let providers = planned.profile.provider_setup.timer();
         let registered = self
             .register_cut_providers(&planning, context, cuts)
@@ -2962,10 +2967,9 @@ impl Oracle {
         let oracles = roster.oracles();
         #[cfg(feature = "test-support")]
         record_physical_build(&roster.fingerprint());
-        let planning = match self.analytical.as_ref() {
-            Some(handle) => handle.planning_session(&planning, oracles)?,
-            None => planning,
-        };
+        if let Some(handle) = self.analytical.as_ref() {
+            handle.bind_planning_workers(&planning, oracles)?;
+        }
         #[cfg(feature = "test-support")]
         if self.take_analytical_plan_failure() {
             return Err(BifrostError::QueryExecutionFailed);

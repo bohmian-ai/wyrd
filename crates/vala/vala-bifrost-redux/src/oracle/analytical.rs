@@ -3007,6 +3007,60 @@ fn install_graph_runtime(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A query's planning session optimizes its logical plan under the
+    /// distributed planner's own settings, so an uncorrelated scalar subquery
+    /// is already a join when the distributed planner builds the root.
+    ///
+    /// The distributed planner disables physical uncorrelated scalar
+    /// subqueries; a logical plan optimized under any other setting keeps the
+    /// subquery, and the planner then refuses to build it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the logical plan keeps the subquery or the root does not
+    /// build.
+    #[tokio::test]
+    async fn the_planning_session_rewrites_scalar_subqueries_before_the_distributed_build() {
+        let fixture = GraphFixture::new(Utc::now());
+        let handle = fixture.execution_handle();
+        let planning = SessionContext::new_with_state(
+            handle
+                .planning_state(SessionContext::new().state())
+                .expect("the planning state composes"),
+        );
+        let (schema, batch) = fixture_batch();
+        planning
+            .register_table(
+                "events",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+                        .expect("the table builds"),
+                ),
+            )
+            .expect("the table registers");
+        let logical = planning
+            .sql("SELECT value FROM events WHERE value = (SELECT max(value) FROM events)")
+            .await
+            .expect("the statement plans")
+            .into_optimized_plan()
+            .expect("the plan optimizes");
+        assert!(
+            !logical.display_indent().to_string().contains("<subquery>"),
+            "{}",
+            logical.display_indent()
+        );
+
+        handle
+            .bind_planning_workers(&planning, &[])
+            .expect("no remote workers bind");
+        let state = planning.state();
+        state
+            .query_planner()
+            .create_physical_plan(&logical, &state)
+            .await
+            .expect("the distributed planner builds the root");
+    }
+
     /// Distributed rewrites retain executable ordering and distribution
     /// requirements, including the per-task scans hidden behind leaf variants.
     ///
@@ -6769,15 +6823,21 @@ impl AnalyticalExecutionHandle {
         ))
     }
 
-    /// Composes the planning-only session the pinned distributed build runs in.
+    /// Makes `state` the planning-only session the pinned distributed build
+    /// runs in, from its first logical step to its physical root.
     ///
     /// This session exists so a candidate plan can be *proposed* before this
-    /// query owns anything Analytical. It reuses the admitted query's own
-    /// state — catalog, registered providers, runtime, and grant-derived
-    /// config — and adds exactly what the pinned planner consults while it
-    /// transforms: the frozen worker set, the union and live-leaf placement
-    /// rules, and the configured scan bytes per task. Task counts, leaf
-    /// splitting, and the plan's encoding are upstream's own. It deliberately installs no channel
+    /// query owns anything Analytical. It keeps the admitted query's own
+    /// state, catalog, runtime, and grant-derived config, and adds what the
+    /// pinned planner consults: its own planner and optimizer settings, the
+    /// union and live-leaf placement rules, and the configured scan bytes per
+    /// task. The logical optimizer runs in this session too, so it rewrites
+    /// the plan under the settings the distributed planner expects; the
+    /// planner disables physical uncorrelated scalar subqueries, for one,
+    /// and relies on the optimizer having turned each into a join. The frozen
+    /// worker set is bound later by [`Self::bind_planning_workers`], once live
+    /// discovery has fixed the roster. Task counts, leaf splitting, and the
+    /// plan's encoding are upstream's own. It deliberately installs no channel
     /// resolver: channels are resolved from the execution `TaskContext`, which
     /// only the authoritative leader session supplies, so nothing built here
     /// can dial a peer.
@@ -6787,20 +6847,15 @@ impl AnalyticalExecutionHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`BifrostError::Internal`] when a participant endpoint in the
-    /// frozen cut is not a valid URL.
-    pub(super) fn planning_session(
-        &self,
-        local: &SessionContext,
-        oracles: &[OracleQueryParticipant],
-    ) -> Result<SessionContext, BifrostError> {
-        let urls = self
-            .remote_participants(oracles)?
-            .into_iter()
-            .map(|(url, _)| url)
-            .collect::<Vec<_>>();
-        let mut config = local.copied_config();
-        config.set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
+    /// Returns [`BifrostError::QueryExecutionFailed`] when a distributed
+    /// planner option is refused.
+    pub(super) fn planning_state(&self, state: SessionState) -> Result<SessionState, BifrostError> {
+        let mut state = super::live::LiveUnionBoundary::install(
+            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state),
+        )
+        .with_distributed_planner()
+        .build();
+        let config = state.config_mut();
         // Bifrost's scan is one union of this table's source kinds —
         // published Iceberg, leader hot files, and the leader-owned live
         // Scribe leaf. Upstream's isolator would give that union one task per child
@@ -6815,15 +6870,33 @@ impl AnalyticalExecutionHandle {
                 .set_distributed_file_scan_config_bytes_per_partition(bytes)
                 .map_err(|_| BifrostError::QueryExecutionFailed)?;
         }
-        let state = super::live::LiveUnionBoundary::install(
-            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
-                local.state(),
-            )
-            .with_config(config),
-        )
-        .with_distributed_planner()
-        .build();
-        Ok(SessionContext::new_with_state(state))
+        Ok(state)
+    }
+
+    /// Binds the frozen roster's remote Oracles as the workers of `planning`,
+    /// a session [`Self::planning_state`] composed, before its physical root
+    /// is built.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::Internal`] when a participant endpoint in the
+    /// frozen cut is not a valid URL.
+    pub(super) fn bind_planning_workers(
+        &self,
+        planning: &SessionContext,
+        oracles: &[OracleQueryParticipant],
+    ) -> Result<(), BifrostError> {
+        let urls = self
+            .remote_participants(oracles)?
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect::<Vec<_>>();
+        planning
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
+        Ok(())
     }
 
     /// Moves one query's running-registry owner onto its already-registered graph.

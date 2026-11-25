@@ -35,16 +35,18 @@ pub use attribution::Attribution;
 pub use browser::{
     BrowserApiKeyRequest, BrowserCredential, BrowserLoginRequest, BrowserLoginResponse,
     BrowserLogoutRequest, BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse,
-    ContactRequest, ContactVerifyRequest, LocalCredentials, PasswordChangeRequest,
-    PasswordLoginRequest, PasswordResetRequest, PasswordSignupRequest, ProofStatus,
-    ProofStatusResponse, SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse,
-    SignupVerifyRequest,
+    ContactRequest, ContactVerifyRequest, DiscoveredWorkspace, DiscoveryPage, DiscoveryQuery,
+    DiscoveryRequest, DiscoveryVerifyRequest, LocalCredentials, PasswordChangeRequest,
+    PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
+    ProofStatus, ProofStatusResponse, SignupBeginRequest, SignupCompleteRequest,
+    SignupCompleteResponse, SignupProofMethod, SignupProofResponse, SignupVerifyRequest,
 };
 pub use device::{DeviceAuthorization, DeviceAuthorizationRequest, TokenRevocationRequest};
 pub use human_connection::{
     ConnectionActivate, ConnectionInput, ConnectionTestRequest, ConnectionTestResponse,
     HUMAN_SUBJECT_CLAIM, HumanClientAuth, HumanConnectionState, HumanConnectionView,
-    HumanConnectionsResponse, refuse_human_trusted_issuer,
+    HumanConnectionsResponse, LoginPolicyChange, LoginPolicyConnection, LoginPolicyView,
+    refuse_human_trusted_issuer,
 };
 pub use oidc::{
     AbsoluteUrl, CallbackQuery, ConnectionTester, IssuerUrl, LoginInitResponse, LoginInitiation,
@@ -58,10 +60,12 @@ pub use permission_scope::{
     GatewayAccess, PermissionScope, PermissionScopeError,
 };
 pub use platform_identity::{
-    ConfigurePlatformOidcRequest, IssuePlatformCredentialRequest, PlatformCallbackRequest,
-    PlatformClientAuth, PlatformLoginRequest, PlatformOidcConnectionView,
-    PlatformPrincipalListResponse, PlatformPrincipalSummary, RegisterPlatformAdminRequest,
-    RegisterPlatformAdminResponse, SetPlatformPrincipalStatusRequest,
+    ConfigurePlatformOidcRequest, IssuePlatformCredentialRequest, PlatformBrowserMethod,
+    PlatformBrowserSessionView, PlatformCallbackRequest, PlatformClientAuth, PlatformLoginRequest,
+    PlatformOidcConnectionView, PlatformPasswordLoginRequest, PlatformPasswordReauthRequest,
+    PlatformPrincipalListResponse, PlatformPrincipalSummary, PlatformSignInMethods,
+    RegisterPlatformAdminRequest, RegisterPlatformAdminResponse, SetPlatformPasswordRequest,
+    SetPlatformPrincipalStatusRequest,
 };
 pub use principal_id::{PLATFORM_AUDIT_PRINCIPAL, PrincipalId};
 pub use principal_kind::PrincipalKindTag;
@@ -86,8 +90,8 @@ pub use tenant_principals::{
     CredentialListQuery, CredentialListResponse, CredentialMetadata, CredentialRevoked,
     CurrentUserArgs, CurrentUserProfile, INVITATION_RECIPIENTS_MAX, InvitationDelivery,
     IssuedCredential, IssuedUserInvitation, IssuedUserInvitations, IssuedUserPasswordReset,
-    ListCredentialsArgs, PrincipalPage, PrincipalQuery, PrincipalStatus, PrincipalSummary,
-    RevokeCredentialArgs, RoleSource, SetWorkloadRestrictionArgs,
+    ListCredentialsArgs, PrincipalPage, PrincipalQuery, PrincipalStatus, PrincipalStatusCounts,
+    PrincipalSummary, RevokeCredentialArgs, RoleSource, SetWorkloadRestrictionArgs,
     USER_CREDENTIAL_MAX_LIFETIME_SECONDS, USER_CREDENTIAL_NAME_MAX_CHARS, UserInvitationList,
     UserInvitationView, UserPasswordResetView,
 };

@@ -16,7 +16,8 @@ deterministic and discoverable.
 - Stable names; typed inputs and outputs from `wyrd-spec`; stable codes from
   the `WyrdError` catalog; concise descriptions; examples where useful; tests
   for schema and behavior.
-- Read tools are always available; write tools require explicit scopes. A
+- Not every capability ships MCP; its approved spec names its surfaces. Where
+  it does, read tools are always available; write tools require explicit scopes. A
   write scope never bypasses the owning domain's authorization check.
 - Tenant and principal identity come from the server, never from tool input.
 - Bound request size, result size, pagination, concurrency, deadlines, and

@@ -5,7 +5,7 @@ spec: SPEC-wyrd-ui-refresh
 spec_revision: 2
 obligations: [REQ-001, REQ-027, REQ-028, REQ-029, REQ-030]
 start_after: []
-review_after: [TASK-003, TASK-004]
+review_after: [TASK-003, TASK-004, TASK-009]
 ---
 
 # Browser RUM, source-map tooling and analysis
@@ -195,7 +195,7 @@ Evidence: pending implementation.
 
 Maps: REQ-001, REQ-028, REQ-029.
 
-Configure tenant event/map retention and expire via actual owners. Assert cleanup and unavailable mapping after early artifact expiry without hidden copies or an imposed RUM default.
+Configure tenant event/map retention and expire via actual owners. TASK-009 owns event-table physical expiry under REQ-031; this scenario consumes its reviewed Forge/policy output. Source artifacts remain with the existing object inventory/storage cleanup owner. Assert cleanup and unavailable mapping after early artifact expiry without hidden copies or an imposed RUM default; no tenant event policy means retain.
 
 Proof owner/tier: Real retention/storage/API/browser journey and full integrated meter seam; no imposed 30-day or consent gate, no new benchmark/framework requirement.
 

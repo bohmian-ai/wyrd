@@ -414,6 +414,10 @@ impl ClaimPublisher {
             )
             .await?;
         validate_promotion_records(&rows, &verified)?;
+        // Each member's summary is combined exactly once, from the records
+        // this claim just moved; recovery reads the same total back from the
+        // manifest rather than recombining.
+        let usage = combined_usage(&records)?;
         // The manifest records the stream that produced the rows, not the pod
         // writing it. They are the same stream for a publication this pod also
         // ingested, and they differ for members a replacement pod restored from
@@ -429,10 +433,11 @@ impl ClaimPublisher {
                 ),
                 &rows,
                 &claims,
+                usage.as_ref(),
             )
             .await?;
         self.mark_publication(&request, true)?;
-        let (outcome, ambiguity) = match self.reconciler.publish(&rows).await {
+        let (outcome, ambiguity) = match self.reconciler.publish(&rows, usage.as_ref()).await {
             ScribePublicationOutcome::Committed(outcome) => (outcome, None),
             ScribePublicationOutcome::KnownNotCommitted(error) => {
                 self.mark_publication(&request, false)?;
@@ -448,7 +453,7 @@ impl ClaimPublisher {
                 // rows, so running it once more settles the fact rather than
                 // guessing it. The caller still learns the publication was
                 // uncertain; only the pod's own state stops being uncertain.
-                match self.reconciler.publish(&rows).await {
+                match self.reconciler.publish(&rows, usage.as_ref()).await {
                     ScribePublicationOutcome::Committed(outcome) => {
                         (outcome, Some(error.to_string()))
                     }
@@ -934,6 +939,30 @@ impl std::fmt::Debug for ClaimPublisher {
             .field("stage", &self.stage.root())
             .finish_non_exhaustive()
     }
+}
+
+/// The claim's metered ingress: its members' summaries combined once, or
+/// `None` when no member was metered.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when members were metered under
+/// different meter versions, which one contribution never mixes.
+fn combined_usage(
+    records: &[StagedHotSourceRecordV1],
+) -> Result<Option<crate::usage::UsageSummary>, ScribeError> {
+    let mut metered = records
+        .iter()
+        .filter_map(StagedHotSourceRecordV1::usage)
+        .peekable();
+    if metered.peek().is_none() {
+        return Ok(None);
+    }
+    crate::usage::UsageSummary::combine(metered)
+        .map(Some)
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("combine the claim's usage summaries: {error}"),
+        })
 }
 
 /// Derives the publication operation identity a claim's members record when

@@ -1612,6 +1612,7 @@ impl ScribeStageMover {
         actor_stream: StreamIdentity,
         rows: &[file_list_writer::FileListArtifactInsert],
         claims: &[StagedArtifactClaim],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> Result<(), ScribeError> {
         self.staging
             .persist_publication(
@@ -1619,6 +1620,7 @@ impl ScribeStageMover {
                 actor_stream,
                 rows,
                 claims,
+                usage,
             )
             .await
     }
@@ -1769,7 +1771,10 @@ impl ScribeStageMover {
                 detail: format!("recovered staged upload failed: {error}"),
             })?;
         }
-        match reconciler.publish(&publication.rows).await {
+        match reconciler
+            .publish(&publication.rows, publication.usage.as_ref())
+            .await
+        {
             ScribePublicationOutcome::Committed(_) => {
                 self.cleanup_published(&publication.claims).await
             }
@@ -1944,13 +1949,15 @@ impl ScribePublicationReconciler {
             .map_err(ScribeError::from)
     }
 
-    /// Attempts or reconciles one exact full-set publication.
+    /// Attempts or reconciles one exact full-set publication and its usage
+    /// contribution.
     ///
     /// Any error is conservatively unknown because the SQL owner crosses the
     /// COMMIT boundary internally; callers retain objects and WAL authority.
     pub(crate) async fn publish(
         &self,
         rows: &[file_list_writer::FileListArtifactInsert],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> ScribePublicationOutcome {
         #[cfg(any(test, feature = "test-support"))]
         let publication_barrier = self.faults.take_publication_barrier(rows);
@@ -1962,6 +1969,7 @@ impl ScribePublicationReconciler {
             &self.operator_pool,
             self.actor_stream,
             rows,
+            usage,
         )
         .await
         {
@@ -3629,7 +3637,7 @@ mod tests {
                 ),
             }];
             staging
-                .persist_publication(generation, self.actor, &rows, &[claim])
+                .persist_publication(generation, self.actor, &rows, &[claim], None)
                 .await
                 .expect("publication manifest");
         }

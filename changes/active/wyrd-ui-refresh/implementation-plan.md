@@ -423,3 +423,7 @@ apply them (see Implementer invocation), and each Codex task review checks them
   names them); p95 not threshold-coloured; the Drift note reads "last 30d".
 - 2026-11-25, maintainer: Change Requests no longer exist in Wyrd. Remove the Service
   page's Change Requests section; it is not built as an empty state.
+- 2026-11-25, maintainer: spec revision 4 removes Change Requests (REQ-002 action and
+  New Change Request button, REQ-003 Service section, verification table). TASK-001
+  drops S01c and the Change Request links in S02b; its implementer edits the task file
+  on its branch.

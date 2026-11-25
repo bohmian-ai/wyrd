@@ -1154,6 +1154,35 @@ export async function loadTraceOverview(input: { readonly where?: readonly Filte
   return { spans: chart('spans', spans, reads.spans), errors: chart('errors', spans, reads.spans), duration: chart('duration', roots, reads.roots), totals };
 }
 
+/** The Observe Overview's selection: one range, and optionally one Service and one environment. */
+export interface ObserveOverviewInput {
+  readonly service?: string;
+  readonly environment?: string;
+  readonly range?: Range;
+}
+
+/** Props of the Observe Overview: each section loads, fails or is refused on its own. */
+export interface ObserveOverviewProps {
+  readonly input: ObserveOverviewInput;
+  readonly requests: ChartProps;
+  readonly errorRate: ChartProps;
+  readonly latency: ChartProps;
+  readonly totals: Loaded<QueryResult>;
+  readonly services: Loaded<QueryResult>;
+  readonly logs: Loaded<QueryResult>;
+  readonly logTotals: Loaded<QueryResult>;
+  readonly metrics: Loaded<QueryResult>;
+  readonly failures: Loaded<QueryResult>;
+  readonly choices: { readonly traces: Loaded<QueryResult>; readonly logs: Loaded<QueryResult>; readonly metrics: Loaded<QueryResult> };
+}
+
+/** Load the Observe Overview. */
+export async function loadObserveOverview(input: ObserveOverviewInput, _context: LoadContext): Promise<ObserveOverviewProps> {
+  const loading = { state: 'loading' } as const;
+  const chart = { input: { type: 'timeseries', sql: '-', x: 'at', y: ['requests'] }, result: loading } as const;
+  return { input, requests: chart, errorRate: chart, latency: chart, totals: loading, services: loading, logs: loading, logTotals: loading, metrics: loading, failures: loading, choices: { traces: loading, logs: loading, metrics: loading } };
+}
+
 /** Log levels by OTLP severity number: 17 and up error, 13 and up warn, 9 and up info, 1 and up debug (TRACE and DEBUG), else unset. */
 const LEVEL = "CASE WHEN severity_number >= 17 THEN 'error' WHEN severity_number >= 13 THEN 'warn' WHEN severity_number >= 9 THEN 'info' WHEN severity_number >= 1 THEN 'debug' ELSE 'unset' END";
 

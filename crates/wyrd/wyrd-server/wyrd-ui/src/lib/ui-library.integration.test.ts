@@ -39,6 +39,7 @@ import {
   loadChart,
   loadFacetRail,
   loadMetric,
+  loadObserveOverview,
   loadRecordDetail,
   loadRecordTable,
   loadStatStrip,
@@ -59,7 +60,7 @@ import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { env } from '$env/dynamic/private';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, series, summary, timeseries } from '$lib/ui-fixtures';
-import { declarePolicy, exportOtlp, nanos, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
+import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
 import { POST as loadPanel } from '../routes/t/[tenantKey]/ui/load/+server';
 import { POST as cancelExecution } from '../routes/t/[tenantKey]/verify/executions/[executionId]/cancel/+server';
 import { POST as decideApproval } from '../routes/t/[tenantKey]/verify/executions/[executionId]/approvals/[approvalId]/+server';
@@ -674,6 +675,58 @@ metered('gateway usage stats count tokens apart from calls and never add currenc
   const view = render(StatStrip, loaded);
   expect([...view.container.querySelectorAll('.value')].map((each) => each.textContent)).toEqual(['24', '4', '0.000017 EUR', '0.000068 USD']);
   view.unmount();
+});
+
+test('TASK-002: Overview counts each observed root once and pools its latency', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview'), ['admin'], 'ui-overview-admin');
+  await seedOverview(server, key);
+  const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: OVERVIEW_RANGE };
+  const cells = (result: { state: string; data?: QueryResult }, ...names: string[]) => {
+    expect(result.state, JSON.stringify(result)).toBe('populated');
+    const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
+    return result.data!.rows.map((row) => index.map((at) => row[at]));
+  };
+  // S01a: ten observed roots, not the 29 spans their traces hold nor the retried export's duplicate row.
+  await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[10]]), { timeout: 30_000 });
+  const all = await loadObserveOverview({}, context);
+  // S01b: errors and latency come from the same roots; pooled p50 is the 100 ms most roots took, never a mean of medians.
+  expect(cells(all.totals, 'requests', 'errors', 'error_rate', 'p50_ms')).toEqual([[10, 2, 20, 100]]);
+  expect(cells(all.requests.result, 'at', 'environment', 'requests')).toEqual([
+    [expect.stringMatching(/^2026-10-20T01:00:00/), 'production', 9],
+    [expect.stringMatching(/^2026-10-20T03:00:00/), 'staging', 1]
+  ]);
+  expect(cells(all.errorRate.result, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['11.11', '100.00']);
+  expect(cells(all.latency.result, 'p50', 'p95')).toEqual([[100, expect.any(Number)], [1000, 1000]]);
+  // Each Service counts the roots of the traces it took part in; inventory never sends a root.
+  expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
+    ['checkout', 'v1.0.0', 'production', 9, 1],
+    ['checkout', 'v1.1.0', 'staging', 1, 1],
+    ['inventory', 'v3.2.0', 'production', 9, 1]
+  ]);
+  expect(cells(all.logs, 'service_name', 'error_logs', 'records')).toEqual([['ledger', 1, 2]]);
+  expect(cells(all.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
+  expect(cells(all.metrics, 'service_name', 'deployment_environment')).toEqual([['meter', 'production']]);
+  expect(cells(all.failures, 'trace_id', 'service_name', 'status_message')).toEqual([
+    [`${'e'.repeat(30)}09`, 'checkout', 'failed POST /checkout'],
+    [`${'e'.repeat(30)}08`, 'checkout', 'failed POST /checkout']
+  ]);
+  // The choices stay the whole range's, whatever the selection.
+  const staging = await loadObserveOverview({ environment: 'staging' }, context);
+  expect(cells(staging.totals, 'requests', 'errors', 'p50_ms')).toEqual([[1, 1, 1000]]);
+  expect(cells(staging.services, 'service_name', 'deployment_environment')).toEqual([['checkout', 'staging']]);
+  expect(staging.logs.state).toBe('empty');
+  expect(cells(staging.choices.traces, 'service_name', 'deployment_environment')).toEqual([
+    ['checkout', 'production'],
+    ['checkout', 'staging'],
+    ['inventory', 'production']
+  ]);
+  // A Service that only appears inside traces selects the roots of those traces.
+  const inventory = await loadObserveOverview({ service: 'inventory' }, context);
+  expect(cells(inventory.totals, 'requests', 'errors', 'p50_ms')).toEqual([[9, 1, 100]]);
+  // Another tenant's principal reads none of it.
+  const other = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-other'), ['admin'], 'ui-overview-other-admin');
+  const foreign = await loadObserveOverview({}, { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: other })) });
+  expect([foreign.totals.state, foreign.services.state, foreign.logs.state, foreign.metrics.state, foreign.failures.state]).toEqual(['empty', 'empty', 'empty', 'empty', 'empty']);
 });
 
 test('TASK-004: Metric windows count every recorded value', async ({ server }) => {

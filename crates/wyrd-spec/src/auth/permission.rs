@@ -185,6 +185,12 @@ pub enum Resource {
     /// is checked separately against those resources, and holding them never
     /// implies this one.
     Tool,
+    /// The tenant's accepted-ingress accounting: hourly and daily usage
+    /// totals, their sources, and recording freshness.
+    ///
+    /// Reading it reveals how much data the tenant sent, never the data
+    /// itself. The built-in `admin` role reaches it through its wildcard.
+    Usage,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -299,6 +305,7 @@ impl Resource {
             Self::Gateway => "gateway",
             Self::GatewayPayload => "gateway_payload",
             Self::Tool => "tool",
+            Self::Usage => "usage",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -972,6 +979,16 @@ impl Permission {
         }
     }
 
+    /// Read the tenant's accepted-ingress usage totals and freshness.
+    #[must_use]
+    pub const fn usage_read() -> Self {
+        Self {
+            resource: Resource::Usage,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// All permissions.
     #[must_use]
     pub const fn wildcard() -> Self {
@@ -1047,6 +1064,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "gateway" => Resource::Gateway,
         "gateway_payload" => Resource::GatewayPayload,
         "tool" => Resource::Tool,
+        "usage" => Resource::Usage,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })

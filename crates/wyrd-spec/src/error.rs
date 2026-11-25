@@ -4254,20 +4254,6 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
-    /// A Service-scoped execution reads a table that carries no Service population column.
-    #[error("[WYRD_ANALYTICS_400_UNSUPPORTED_POPULATION] {message}")]
-    #[wyrd_error(
-        code = "WYRD_ANALYTICS_400_UNSUPPORTED_POPULATION",
-        status = 400,
-        title = "Query cannot be scoped to the Service",
-        remediation = "Read only tables with workload_card_uid or subject_card_uid columns in a Service-scoped execution, or run the query without Service scope."
-    )]
-    AnalyticsUnsupportedPopulation {
-        /// Human-readable error message.
-        message: String,
-        /// Structured detail payload.
-        details: serde_json::Value,
-    },
 }
 
 impl WyrdError {
@@ -4575,8 +4561,7 @@ impl WyrdError {
             | Self::AnalyticsRevisionConflict { message, details }
             | Self::AnalyticsInvalidDefinition { message, details }
             | Self::AnalyticsPrivateDependency { message, details }
-            | Self::AnalyticsAssetArchived { message, details }
-            | Self::AnalyticsUnsupportedPopulation { message, details } => {
+            | Self::AnalyticsAssetArchived { message, details } => {
                 (Cow::Borrowed(message.as_str()), details.clone())
             }
             Self::Storage { error } => (

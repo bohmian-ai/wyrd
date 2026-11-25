@@ -125,6 +125,10 @@ pub(crate) struct QueryArguments {
     /// Serialized JSON byte ceiling for the complete result.
     #[serde(default = "default_max_bytes")]
     pub(crate) max_bytes: usize,
+    /// Exact Service population the server resolved for a Service-scoped
+    /// read; never accepted from tool arguments.
+    #[serde(skip)]
+    pub(crate) population: Option<wyrd_spec::analytics::ResolvedPopulation>,
 }
 
 /// Default row ceiling for an omitted `max_rows`.
@@ -237,11 +241,12 @@ impl BoundedQuery {
         let tenant = caller.data_tenant_id;
         let request_id = caller.request_id.clone();
         let stream = {
-            let open = pin!(super::service::stream_query(
+            let open = pin!(super::service::stream_scoped_query(
                 self.state.clone(),
                 caller,
                 arguments.to_request(),
                 None,
+                arguments.population.clone(),
             ));
             controls
                 .open_cancellable(

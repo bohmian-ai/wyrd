@@ -2536,6 +2536,7 @@ mod tests {
             delegation_chain: auth.delegation_chain,
             served_subject: None,
             executed_by: None,
+            population: None,
         }
     }
 

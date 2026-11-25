@@ -191,6 +191,16 @@ pub struct AuthorizedQueryContext {
     /// when absent, so forwarded peers record the same actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_by: Option<wyrd_spec::auth::PrincipalId>,
+    /// The exact Service population every scan is restricted to, when the
+    /// read is Service-scoped.
+    ///
+    /// Restriction only: it narrows rows the principal may already read and
+    /// never widens table authority. The server resolves it from the
+    /// Service Card the caller may read; the signed forwarding envelope
+    /// carries it, so forwarded leaders restrict the same scans. Omitted from
+    /// the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub population: Option<wyrd_spec::analytics::ResolvedPopulation>,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -242,6 +252,7 @@ impl AuthorizedQueryContext {
             delegation_chain: Vec::new(),
             served_subject: None,
             executed_by: None,
+            population: None,
         })
     }
 
@@ -273,6 +284,15 @@ impl AuthorizedQueryContext {
     #[must_use]
     pub const fn executed_by(mut self, actor: Option<wyrd_spec::auth::PrincipalId>) -> Self {
         self.executed_by = actor;
+        self
+    }
+
+    /// Restricts every scan of this read to `population`, when present.
+    ///
+    /// See [`Self::population`].
+    #[must_use]
+    pub fn scoped_to(mut self, population: Option<wyrd_spec::analytics::ResolvedPopulation>) -> Self {
+        self.population = population;
         self
     }
 }
@@ -3274,7 +3294,9 @@ impl Oracle {
     /// returned, so a projection or filter reaching `bifrost.gateway.calls`
     /// payload content without payload-read authority never becomes
     /// executable. Before optimization, [`restrict_verification_rows`]
-    /// limits every managed verification scan to the reader's visible rows.
+    /// limits every managed verification scan to the reader's visible rows
+    /// and [`restrict_service_population`] limits every scan of a
+    /// Service-scoped read to that Service's population.
     async fn plan_logical(
         session: &SessionContext,
         context: &AuthorizedQueryContext,
@@ -3287,6 +3309,7 @@ impl Oracle {
             .await
             .map_err(|error| map_sql_planning_error(&error))?;
         let plan = restrict_verification_rows(context, plan)?;
+        let plan = restrict_service_population(context, plan)?;
         let frame = session
             .execute_logical_plan(plan)
             .await
@@ -4037,6 +4060,77 @@ pub(super) fn restrict_verification_rows(
     })
     .map(|transformed| transformed.data)
     .map_err(|error| map_datafusion_error(&error))
+}
+
+/// Limits every scan of a Service-scoped read to the selected exact
+/// Service's population, before joins and aggregation.
+///
+/// A scan whose table carries `workload_card_uid` keeps only rows of the
+/// exact Service UID; otherwise one carrying `subject_card_uid` keeps only
+/// rows of the Service's directly declared exact component UIDs. A scan of a
+/// table with neither column cannot be scoped, so the whole read is refused
+/// rather than returning unscoped rows. The filter sits directly on each
+/// scan, including scans inside views, joins and subqueries, and only
+/// narrows what table authority and [`restrict_verification_rows`] already
+/// admit. A read without a population is unchanged.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryPopulationUnsupported`] for a scan with no
+/// population column, and the mapped planning error when the plan cannot be
+/// rewritten.
+pub(super) fn restrict_service_population(
+    context: &AuthorizedQueryContext,
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Result<datafusion::logical_expr::LogicalPlan, BifrostError> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::common::{Column, DataFusionError};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, lit};
+    use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+    let Some(population) = &context.population else {
+        return Ok(plan);
+    };
+    let mut unsupported = false;
+    let restricted = plan.transform_up_with_subqueries(|node| {
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = scan.source.schema();
+        let column = |name: &str| Expr::Column(Column::new(Some(scan.table_name.clone()), name));
+        let filter = if schema.field_with_name(WORKLOAD_CARD_UID).is_ok() {
+            column(WORKLOAD_CARD_UID).eq(lit(population.service_uid.as_str()))
+        } else if schema.field_with_name(SUBJECT_CARD_UID).is_ok() {
+            column(SUBJECT_CARD_UID).in_list(
+                population
+                    .component_uids
+                    .iter()
+                    .map(|uid| lit(uid.as_str()))
+                    .collect(),
+                false,
+            )
+        } else {
+            unsupported = true;
+            return Err(DataFusionError::Plan(
+                "scan has no Service population column".to_owned(),
+            ));
+        };
+        LogicalPlanBuilder::from(node)
+            .filter(filter)?
+            .build()
+            .map(Transformed::yes)
+    });
+    match restricted {
+        Ok(transformed) => Ok(transformed.data),
+        Err(_) if unsupported => {
+            tracing::info!(
+                request_id = %context.request_id,
+                "Oracle refused a Service-scoped query over a table without a population column"
+            );
+            Err(BifrostError::QueryPopulationUnsupported)
+        }
+        Err(error) => Err(map_datafusion_error(&error)),
+    }
 }
 
 /// Refuses a plan reaching `bifrost.gateway.calls` payload content without the

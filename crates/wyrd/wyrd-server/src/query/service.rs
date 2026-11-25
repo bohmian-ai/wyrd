@@ -206,9 +206,30 @@ pub async fn stream_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
 ) -> Result<OracleQueryStream, WyrdError> {
+    stream_scoped_query(state, caller, request, edge_timer, None).await
+}
+
+/// [`stream_query`] restricted to one exact Service population.
+///
+/// `population`, resolved by the caller from a Service Card the caller may
+/// read, rides on the Oracle context so every scan is restricted before
+/// joins and aggregation; `None` is exactly [`stream_query`].
+///
+/// # Errors
+///
+/// Every error of [`stream_query`], and
+/// `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` when a scanned table cannot
+/// be restricted to the population.
+pub async fn stream_scoped_query(
+    state: AppState,
+    caller: Caller,
+    request: BifrostQueryRequest,
+    edge_timer: Option<&EdgeTimer>,
+    population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+) -> Result<OracleQueryStream, WyrdError> {
     let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
-    let context = oracle_context(&caller)?;
+    let context = oracle_context(&caller)?.scoped_to(population);
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }

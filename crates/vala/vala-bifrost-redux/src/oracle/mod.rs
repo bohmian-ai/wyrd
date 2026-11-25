@@ -1666,7 +1666,7 @@ impl Oracle {
         absolute_deadline_ms: i64,
     ) -> Result<OracleQueryStream, BifrostError> {
         let (roster, planned) = self
-            .prepare_query_attempt(&context, parsed, absolute_deadline_ms)
+            .prepare_query_attempt(&context, parsed, absolute_deadline_ms, request.profile)
             .await?;
         self.run_sql_query(context, request, roster, planned).await
     }
@@ -1738,7 +1738,7 @@ impl Oracle {
         let deadline_ms = self.capture_query_deadline(&request)?;
         let (request, parsed) = self.parse_query(&context, request, deadline_ms).await?;
         let (roster, prepared) = self
-            .prepare_query_attempt(&context, parsed, deadline_ms)
+            .prepare_query_attempt(&context, parsed, deadline_ms, request.profile)
             .await?;
         let deadline = instant_deadline(roster.deadline())?;
         let ClassifiedAttempt {
@@ -1815,6 +1815,9 @@ impl Oracle {
     /// class exists yet: the roster is finalized into a signed participant cut
     /// only once the physical root has been built.
     ///
+    /// The attempt's profile keeps a per-node snapshot of its executed root
+    /// only when `profiled`, the request's explicit opt-in.
+    ///
     /// # Errors
     ///
     /// Returns the same stable validation, readiness, catalog, membership, and
@@ -1824,6 +1827,7 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         ParsedQuery { statement, tables }: ParsedQuery,
         absolute_deadline_ms: i64,
+        profiled: bool,
     ) -> Result<(OracleQueryAttemptRoster, PlannedSqlCut), BifrostError> {
         if !self.is_ready() {
             return Err(BifrostError::OracleRoleUnavailable);
@@ -1852,7 +1856,9 @@ impl Oracle {
                 (statement, &tables),
                 deadline,
                 &self.catalog,
-                Arc::new(profile::QueryProfile::new()),
+                Arc::new(profile::QueryProfile::requested(
+                    profiled.then(|| context.request_id.clone()),
+                )),
             )
             .await?;
         #[cfg(feature = "test-support")]

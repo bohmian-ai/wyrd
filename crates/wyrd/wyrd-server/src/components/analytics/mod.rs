@@ -4,4 +4,6 @@
 pub mod routes;
 mod service;
 
+pub(crate) use service::Analytics;
+
 pub use routes::analytics_router;

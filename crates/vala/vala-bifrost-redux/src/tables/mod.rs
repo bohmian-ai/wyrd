@@ -34,6 +34,7 @@ pub mod managed_columns;
 pub mod metrics;
 pub mod signal;
 pub mod staged;
+pub mod rum;
 pub mod storage;
 pub mod traces;
 pub mod verification;
@@ -42,6 +43,7 @@ pub use audit::AuditLogTable;
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
+pub use rum::EventsTable as RumEventsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
 pub use storage::ObjectsTable;
@@ -1271,8 +1273,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fourteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
+/// The single canonical list of fifteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1287,11 +1289,12 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
     definition::<AuditLogTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
+    definition::<RumEventsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 14] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
     &BUILTIN_TABLES
 }
 
@@ -1303,7 +1306,7 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the fourteen built-in logical FQNs in canonical order.
+/// Return the fifteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES

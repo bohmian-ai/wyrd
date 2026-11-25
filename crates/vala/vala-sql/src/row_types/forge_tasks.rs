@@ -109,6 +109,7 @@ impl ForgeTaskTableIdentity {
             "bifrost.datasets",
             "bifrost.gateway",
             "bifrost.storage",
+            "bifrost.rum",
         ];
         let value = Self {
             catalog: catalog.into(),

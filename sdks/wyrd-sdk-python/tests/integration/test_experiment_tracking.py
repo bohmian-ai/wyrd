@@ -500,6 +500,7 @@ def test_a_trial_publishes_outputs_and_links_cards(
             ("precise", column([2**53 + 1], pa.int64()), double),
             ("scaled", column([Decimal("1.555")], mills), scaled),
             ("timed", column([1001], nanos), micros),
+            ("payloads", column(["nan(1-2)"], pa.string()), double),
         ):
             with pytest.raises(pa.ArrowInvalid):
                 lossy_table.cast(schema)
@@ -532,11 +533,25 @@ def test_a_trial_publishes_outputs_and_links_cards(
             "precise": (column([2**53, None], pa.int64()), double),
             "scaled": (column([Decimal("1.550"), None], mills), scaled),
             "timed": (column([2000, None], nanos), micros),
+            "tenths": (
+                column([Decimal("0.3"), None, Decimal("9007199254740993.1")], pa.decimal128(17, 1)),
+                double,
+            ),
         }
         cast_outputs = {
             name: cast.log_table(table, name=name, schema=schema)
             for name, (table, schema) in exact.items()
         }
+        payloads = cast.log_table(
+            column(["nan(123)", None, "-nan(abc_9)", "1.5"], pa.string()),
+            name="payloads",
+            schema=double,
+        )
+    landed = bifrost.sql(
+        f"SELECT value FROM {payloads.table_name} WHERE run_id = $1", [cast_id]
+    ).to_arrow()
+    parsed = sorted(map(str, landed.column("value").to_pylist()))
+    assert parsed == ["1.5", "None", "nan", "nan"]
     for name, (table, schema) in exact.items():
         landed = bifrost.sql(
             f"SELECT value FROM {cast_outputs[name].table_name} WHERE run_id = $1", [cast_id]

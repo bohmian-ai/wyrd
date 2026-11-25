@@ -645,6 +645,53 @@ mod tests {
             vec![2]
         );
 
+        // A decimal converts to the float Arrow C++ computes, and a NaN
+        // payload parses as NaN while other text is refused.
+        let to_float = Field::new("f", DataType::Float64, true);
+        let tenths = Arc::new(
+            Decimal128Array::from(vec![Some(3), None, Some(90_071_992_547_409_931)])
+                .with_precision_and_scale(17, 1)
+                .expect("decimals build"),
+        ) as ArrayRef;
+        let (tenths, target) = record("f", to_float.clone(), tenths);
+        let tenths = cast_batch(&tenths, &target).expect("decimals convert to float64");
+        assert_eq!(
+            tenths
+                .column(0)
+                .as_primitive::<arrow::datatypes::Float64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![
+                Some(0.300_000_000_000_000_04),
+                None,
+                Some(9_007_199_254_740_992.0)
+            ]
+        );
+        let text = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
+        let (payloads, target) = record(
+            "f",
+            to_float.clone(),
+            text(vec![
+                Some("nan(123)"),
+                None,
+                Some("-nan(abc_9)"),
+                Some("1.5"),
+            ]),
+        );
+        let payloads = cast_batch(&payloads, &target).expect("NaN payloads parse");
+        let payloads = payloads
+            .column(0)
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .iter()
+            .collect::<Vec<_>>();
+        assert!(payloads[0].is_some_and(f64::is_nan));
+        assert_eq!(payloads[1], None);
+        assert!(payloads[2].is_some_and(f64::is_nan));
+        assert_eq!(payloads[3], Some(1.5));
+        let (malformed, target) = record("f", to_float, text(vec![Some("nan(1-2)")]));
+        let refused = cast_batch(&malformed, &target).expect_err("nan(1-2) is not a float64");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
         let widened = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Float64,

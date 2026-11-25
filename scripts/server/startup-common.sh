@@ -36,6 +36,11 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # The container superuser plays the DBA; Wyrd never receives its credential.
 psql_owner() { docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -qAt -U wyrd_owner -d wyrd "$@"; }
+# `wyrd-server setup` for tenant acme with its first human administrator, whose password comes from stdin.
+setup_acme() {
+  printf 'acme-admin-local\n' \
+    | docker exec -i "$app" wyrd-server setup --tenant acme --admin-username acme-admin --admin-password-stdin
+}
 
 serving_mounts=(-v "$volume:/var/lib/wyrd" -v "$keys:/run/wyrd:ro")
 
@@ -75,7 +80,7 @@ ui_sign_in() {
 # answers.
 platform_console_routes() {
   local path answer
-  curl -fsS -H 'accept: text/html' "$http/platform" | grep '<h1>Platform admin</h1>' >/dev/null \
+  curl -fsS -H 'accept: text/html' "$http/platform" | grep -E '<h1[^>]*>Platform admin</h1>' >/dev/null \
     || fail "platform entry page through nginx"
   for path in /platform/ui /platform/ui/providers /platform/ui/callback; do
     answer="$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' -H 'accept: text/html' "$http$path")"

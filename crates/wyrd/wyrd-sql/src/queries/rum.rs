@@ -170,12 +170,14 @@ pub async fn delete_rum_application(conn: &mut TenantConn<'_>, name: &str) -> Re
     Ok(deleted.rows_affected() == 1)
 }
 
-/// Claims `event_ids` for `batch_id` and returns the ids this batch owns.
+/// Claims `event_ids` for `batch_id` and returns the ids this batch owns,
+/// each with the instant it was first accepted.
 ///
 /// Purges receipts older than `window_seconds`, then inserts one receipt per
 /// unclaimed event. An event already claimed by this same batch is returned
-/// again, so a retried batch re-selects exactly its own events; an event a
-/// different batch claimed is omitted. The deadline is derived in SQL.
+/// again with its original acceptance instant, so a retried batch re-selects
+/// exactly its own events and restages identical rows; an event a different
+/// batch claimed is omitted. The deadline is derived in SQL.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
@@ -185,7 +187,7 @@ pub async fn claim_rum_events(
     batch_id: Uuid,
     event_ids: &[Uuid],
     window_seconds: i64,
-) -> Result<Vec<Uuid>, Error> {
+) -> Result<Vec<(Uuid, DateTime<Utc>)>, Error> {
     sqlx::query(
         "DELETE FROM wyrd.rum_event_receipts
           WHERE accepted_at < statement_timestamp() - make_interval(secs => $1)",
@@ -204,8 +206,8 @@ pub async fn claim_rum_events(
     .bind(event_ids)
     .execute(&mut **conn.transaction())
     .await?;
-    sqlx::query_scalar(
-        "SELECT event_id FROM wyrd.rum_event_receipts
+    sqlx::query_as(
+        "SELECT event_id, accepted_at FROM wyrd.rum_event_receipts
           WHERE application_id = $1 AND batch_id = $2 AND event_id = ANY($3)",
     )
     .bind(application_id)

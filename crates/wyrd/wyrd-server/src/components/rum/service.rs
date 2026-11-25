@@ -338,8 +338,9 @@ impl<'s> Rum<'s> {
     /// and its release as an exact version of the application's Service;
     /// claims its events once per application; and stages the newly claimed
     /// events, waiting for Scribe's acknowledgement. A retry of the same
-    /// batch re-stages its own claimed events under the same fence, so it
-    /// stores nothing twice; events a different batch already claimed are
+    /// batch re-stages its own claimed events, stamped with their original
+    /// acceptance instant, under the same fence, so Scribe sees identical
+    /// content and it stores nothing twice; events a different batch already claimed are
     /// counted as duplicates.
     ///
     /// # Errors
@@ -387,7 +388,7 @@ impl<'s> Rum<'s> {
             .ok_or_else(release_refused)?;
         let ids: Vec<Uuid> = batch.events.iter().map(|event| event.event_id).collect();
         let window = i64::try_from(DEDUP_WINDOW.as_secs()).unwrap_or(i64::MAX);
-        let claimed: BTreeSet<Uuid> = rum::claim_rum_events(
+        let claimed: HashMap<Uuid, DateTime<Utc>> = rum::claim_rum_events(
             &mut conn,
             application.application_id,
             batch.batch_id,
@@ -405,13 +406,14 @@ impl<'s> Rum<'s> {
             application: &application,
             batch: &batch,
             card_uid: card.card_uid.as_str(),
-            ingested_at: micros(Utc::now()),
         };
         let rows = batch
             .events
             .iter()
-            .filter(|event| claimed.contains(&event.event_id))
-            .map(|event| context.row(event))
+            .filter_map(|event| {
+                let accepted_at = claimed.get(&event.event_id)?;
+                Some(context.row(event, micros(*accepted_at)))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if !rows.is_empty() {
             let key = Uuid::new_v5(&application.application_id, batch.batch_id.as_bytes());
@@ -1147,13 +1149,12 @@ struct RowContext<'a> {
     batch: &'a RumBatch,
     /// The exact Service Card version the release names.
     card_uid: &'a str,
-    /// Ingestion instant in microseconds.
-    ingested_at: i64,
 }
 
 impl RowContext<'_> {
-    /// The staged `bifrost.rum.events` row of `event`.
-    fn row(&self, event: &RumEvent) -> Result<StagedRow, WyrdError> {
+    /// The staged `bifrost.rum.events` row of `event`, accepted at
+    /// `ingested_at` microseconds.
+    fn row(&self, event: &RumEvent, ingested_at: i64) -> Result<StagedRow, WyrdError> {
         let projection =
             |error: &dyn std::fmt::Display| WyrdError::internal(format!("RUM row: {error}"));
         let document = serde_json::to_value(event).map_err(|error| projection(&error))?;
@@ -1229,7 +1230,7 @@ impl RowContext<'_> {
                 "sequence" => Cell::Int(Some(i64::try_from(event.sequence).unwrap_or(i64::MAX))),
                 "kind" => Cell::text(Some(event.body.kind())),
                 "client_time" => Cell::Micros(Some(micros(event.client_time))),
-                "ingested_at" => Cell::Micros(Some(self.ingested_at)),
+                "ingested_at" => Cell::Micros(Some(ingested_at)),
                 "release" | "service_version" | "subject_version" => {
                     Cell::text(Some(self.batch.release.as_str()))
                 }

@@ -739,8 +739,7 @@ const computed = (locator: ReturnType<Page['locator']>, property: string) =>
 
 test('TASK-002: Observe Overview investigates one population and opens each signal with its context', async ({ server, ui }) => {
   const tenant = 'ui-overview';
-  server.seedTenant(tenant);
-  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-overview-admin');
+  const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
   await seedOverview(server, adminKey);
   const page = await signIn(ui.browser, ui.base, tenant, adminKey);
   const base = `/t/${tenant}`;

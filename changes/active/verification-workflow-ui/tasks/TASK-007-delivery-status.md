@@ -302,30 +302,63 @@ fixtures alone cannot establish queue-free retained projection.
    distinguished by asserting `current ≠ A` beside `selected = A`. No loader
    mutation was run, because `observe.ts` holds another task's uncommitted
    changes.
-   **Not done (BLOCKED on a maintainer decision):** the production BFF browser
-   flow (PR page → earlier-set link → member link, copy link, reload, Back,
-   desktop 1440/mobile 390, light/dark, keyboard/touch, long names, error and
-   `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE`). It also supplies the
-   production AC-009 captures. Its owner is `ui-pages.integration.test.ts`
-   (TASK-005's payments journey, `:2753`–`:3110`), which carries uncommitted
-   changes outside this task.
-   **AC-009:** mock captured with `selfcheck.mjs --shots` (`errors: []`,
-   `escaped: []`): `exec-pr` and `pull-482` at 1440 in both themes and
-   `pull-482` at 390. Production captures are pending the decision above.
-   Differences known from source and the integration renders, each awaiting a
-   ruling:
-   (1) The mock's execution header (`exec-pr`) has no GitHub delivery element.
-   Production adds a "GitHub delivery" fact (status mark, reason, anchor
-   problems) to the inspector.
-   (2) The mock shows delivery nowhere on the PR page's member table
-   (`pull-482`), and neither does production. Confirm the table should stay
-   without it.
-   (3) The mock has no reason or anchor-problem wording for delivery.
-   Production's words (`github_refused`, `superseded`, `access_removed`,
-   anchor problems) are display mappings in `VerificationExecution.svelte`.
-   (4) Pending delivery has no mock state. Production shows `pending`, never
-   "queued", even when it stays pending indefinitely.
-   Remaining visual differences need the side-by-side production captures.
+   Production browser, GREEN (commit `ac4a2f867`; maintainer approved adding
+   it to `ui-pages.integration.test.ts`; only this hunk was staged, so the
+   file's other uncommitted hunks stay unstaged):
+   "a pinned earlier review set member keeps its recorded GitHub delivery in the
+   browser through reload, copy link and Back while the pull request moves on"
+   (`:3125`). Long Repository name
+   `settlement-reconciliation-and-refund-eligibility`. The BFF runs behind a
+   loopback hop (the Access unavailable pattern). A Repository-family reader
+   opens the PR, selects the earlier set (`?set=`, "You are viewing earlier
+   review set") and its member: `cancelled`, delivery `pending`, never
+   "queued". The PR then receives head C. Refresh, reload and Copy link (the
+   clipboard holds the exact member URL, opened in a new page) keep the same
+   execution and delivery. Back returns to the pinned set, which still has the
+   `aria-current` row among three (`:3238`). Keyboard: Enter on the member link,
+   then Enter on the member's `<repo>#7` button, returns to the pinned set
+   (`:3248`). Touch: a 390px `isMobile`/`hasTouch` context taps through with no
+   sideways scroll. The hop answers the member read with
+   `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` and then with
+   `WYRD_SPEC_500_INTERNAL`. Each page shows its code, with no delivery fact and
+   no "failed" or "queued" (`:3270`); once the hop stops, the page reads
+   `pending` again. A reader of another family gets the member as
+   `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`, identical to a nonexistent id
+   (`:3291`), and the pinned PR as "No review set is retained", with no
+   delivery or SHA. `captureRepositories` asserts no sideways scroll and
+   captures 1440 and 390 in both themes.
+   Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.integration.test.ts -t 'a pinned earlier review set member keeps'"`,
+   with `wyrd-ai-ui` built first (`buildUi()` builds only the app). No
+   behavioral RED: it passed on the first run, because TASK-005 and scenario 1
+   supplied the wiring. Assertion strength: dropping `generation` from the
+   inspector's `pull_request.open` input fails at `:3248`; restored and
+   rebuilt. `ui:check` passes (121 tests, svelte-check 0 errors).
+   **AC-009 side-by-side** (mock `selfcheck.mjs --shots`: `exec-pr`, `pull-482`
+   at 1440 light/dark and `pull-482` at 390; production: `repositories-{pull-pinned-delivery,execution-pinned-delivery,execution-delivered,execution-pinned-unavailable,execution-pinned-error}-{light,dark}-{1440,390}.png`).
+   Differences, each awaiting the maintainer's ruling; none was restyled:
+   (1) The mock execution page has no GitHub delivery element. Production adds
+   a "GitHub delivery" fact (status mark, reason, anchor problems) to the
+   facts row, after Pull request.
+   (2) On the cancelled member, the execution error ("✕
+   pull_request_superseded: a newer source…", red) renders directly under the
+   GitHub delivery fact at 390. It can read as a delivery failure, though it
+   is the execution's status error.
+   (3) The mock has no wording for delivery reasons or anchor problems.
+   Production maps `github_refused`, `superseded`, `access_removed` and anchor
+   problems in `VerificationExecution.svelte`.
+   (4) The mock has no pending state. Production shows "○ pending" and keeps it
+   indefinitely for work superseded before any attempt.
+   (5) Neither the mock's nor production's PR member table shows delivery.
+   Confirm it stays out.
+   (6) Out of TASK-007's scope, reported only (owned by TASK-002/TASK-005):
+   - Mock execution header: Verifier `name@version` title and description, an
+     inline facts line (PR title, review set link, started, triggered by), and
+     Copy link/← Verify/Cancel buttons with a PR-context banner. Production
+     instead has a boxed facts grid and Refresh/Copy link in the breadcrumb
+     bar, with no review-set id or PR title in the facts.
+   - Mock set ids are `rs-482-3`; production shows truncated generation UUIDs.
+   - A reader without the Verifier grant sees a truncated Verifier UID in the
+     member table where the mock shows a `name@version` link.
 
 
 ## Verification and handoff

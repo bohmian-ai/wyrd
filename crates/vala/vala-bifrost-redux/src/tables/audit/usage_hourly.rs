@@ -1,0 +1,63 @@
+//! `bifrost.system.usage_hourly` — append-only hourly ingress deltas.
+
+use arrow::datatypes::Field;
+
+use crate::tables::fields::{int32, int64, ts_us_utc, utf8};
+use crate::tables::{DomainTable, PayloadClass, daily_layout, sort_asc};
+use wyrd_spec::vala::api::PhysicalLayoutWire;
+
+/// Stable delivery identity a row was recorded under.
+pub const DELIVERY_ID: &str = "delivery_id";
+/// Meter version the delta was computed under.
+pub const METER_VERSION: &str = "meter_version";
+/// UTC start of the ingestion hour the delta belongs to; the time column.
+pub const HOUR_START: &str = "hour_start";
+/// Closed [`wyrd_spec::usage::UsageSource`] spelling.
+pub const SOURCE: &str = "source";
+/// Logical bytes the delta adds.
+pub const BYTES_DELTA: &str = "bytes_delta";
+/// Rows the delta adds.
+pub const ROWS_DELTA: &str = "rows_delta";
+/// Opaque objects the delta adds.
+pub const OBJECT_COUNT_DELTA: &str = "object_count_delta";
+
+/// `bifrost.system.usage_hourly` — one row per delivered tenant, hour,
+/// source, and meter-version key.
+///
+/// Rows are deltas, never cumulative snapshots: an hour's total is the sum of
+/// every row naming it, and a late delivery adds to its original hour. One
+/// delivery holds at most one row per key, and `delivery_id` is the
+/// delivery's persisted identity, so a retried or taken-over delivery offers
+/// identical rows under its identity and Scribe's batch fence keeps them
+/// once. Only the server's background usage projector writes it, as the
+/// tenant's internal accounting writer; it lives in the system namespace, so
+/// Gate refuses caller appends, and the meter never counts it.
+pub struct UsageHourlyTable;
+
+impl DomainTable for UsageHourlyTable {
+    const NAMESPACE: &'static str = "system";
+    const NAME: &'static str = "usage_hourly";
+    const PAYLOAD_CLASS: PayloadClass = PayloadClass::Standard;
+
+    /// Authored columns in order; managed columns are appended by the catalog.
+    fn arrow_fields() -> Vec<Field> {
+        vec![
+            utf8(DELIVERY_ID, false),
+            int32(METER_VERSION, false),
+            ts_us_utc(HOUR_START, false),
+            utf8(SOURCE, false),
+            int64(BYTES_DELTA, false),
+            int64(ROWS_DELTA, false),
+            int64(OBJECT_COUNT_DELTA, false),
+        ]
+    }
+
+    /// Daily partitions on `hour_start`, hour-then-source sorted.
+    fn physical_layout() -> PhysicalLayoutWire {
+        daily_layout(
+            HOUR_START,
+            vec![sort_asc(HOUR_START), sort_asc(SOURCE)],
+            &[DELIVERY_ID],
+        )
+    }
+}

@@ -1,0 +1,494 @@
+//! Meter version 1 unit tests: logical widths, recursion, encodings, Variant
+//! canonical JSON, inclusion, and summary combination.
+
+use std::sync::Arc;
+
+use arrow::array::{
+    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
+    Float64Array, Int32Array, Int64Array, LargeStringArray, ListArray, MapBuilder, NullArray,
+    RecordBatch, RunArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    Int64Builder, TimestampMicrosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
+use wyrd_spec::DataTenantId;
+use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
+use wyrd_spec::vala::{RUN_ID, WYRD_INGESTED_AT};
+
+use super::*;
+use crate::catalog::TableRef;
+use crate::namespaces::BifrostNamespace;
+
+/// 2025-11-25T10:00:00Z, an hour boundary, in microseconds.
+const TEN: i64 = 1_764_064_800_000_000;
+
+fn tenant() -> DataTenantId {
+    static TENANT: std::sync::LazyLock<DataTenantId> = std::sync::LazyLock::new(DataTenantId::new_v7);
+    *TENANT
+}
+
+fn dataset() -> TableRef {
+    TableRef::new(BifrostNamespace::Datasets, "events")
+}
+
+/// One batch of `columns` plus the managed ingestion time `ingested`.
+fn batch(columns: Vec<(Field, ArrayRef)>, ingested: &[i64]) -> RecordBatch {
+    let (mut fields, mut arrays): (Vec<Field>, Vec<ArrayRef>) = columns.into_iter().unzip();
+    fields.push(Field::new(
+        WYRD_INGESTED_AT,
+        DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+        false,
+    ));
+    arrays.push(Arc::new(
+        TimestampMicrosecondArray::from(ingested.to_vec()).with_timezone("+00:00"),
+    ));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("fixture batch")
+}
+
+/// The single entry's bytes of a one-hour dataset meter.
+fn bytes_of(field: Field, array: ArrayRef) -> u64 {
+    let rows = array.len();
+    let summary = meter_rows(tenant(), &dataset(), &[batch(vec![(field, array)], &vec![TEN; rows])])
+        .expect("metered")
+        .expect("datasets are metered");
+    assert_eq!(summary.entries.len(), 1, "one hour and source");
+    summary.entries[0].bytes
+}
+
+/// Scalars count declared widths and content lengths; nulls count zero; units
+/// are exact integer bytes.
+#[test]
+fn scalars_count_declared_widths_and_content_lengths() {
+    assert_eq!(
+        bytes_of(
+            Field::new("b", DataType::Boolean, true),
+            Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)]))
+        ),
+        2
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("i", DataType::Int64, true),
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)]))
+        ),
+        16
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("i", DataType::Int32, false),
+            Arc::new(Int32Array::from(vec![1, 2]))
+        ),
+        8
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("f", DataType::Float64, false),
+            Arc::new(Float64Array::from(vec![1.5]))
+        ),
+        8
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("d", DataType::Decimal128(10, 2), true),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1), None])
+                    .with_precision_and_scale(10, 2)
+                    .expect("decimal")
+            )
+        ),
+        16
+    );
+    // "héllo" is six UTF-8 bytes; the empty string counts zero but is not null.
+    assert_eq!(
+        bytes_of(
+            Field::new("s", DataType::Utf8, true),
+            Arc::new(StringArray::from(vec![Some("héllo"), Some(""), None]))
+        ),
+        6
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("bin", DataType::Binary, true),
+            Arc::new(BinaryArray::from(vec![Some(&b"\x00\x01\x02"[..]), None]))
+        ),
+        3
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("id", DataType::FixedSizeBinary(16), true),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    vec![Some([0_u8; 16]), None].into_iter(),
+                    16
+                )
+                .expect("fixed")
+            )
+        ),
+        16
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("n", DataType::Null, true),
+            Arc::new(NullArray::new(4))
+        ),
+        0
+    );
+    // The row count and timestamps are counted alongside the bytes.
+    let summary = meter_rows(
+        tenant(),
+        &dataset(),
+        &[batch(
+            vec![(
+                Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+                Arc::new(TimestampMicrosecondArray::from(vec![1, 2, 3])) as ArrayRef,
+            )],
+            &[TEN, TEN, TEN],
+        )],
+    )
+    .expect("metered")
+    .expect("metered table");
+    assert_eq!(summary.meter_version, USAGE_METER_VERSION);
+    assert_eq!(
+        summary.entries,
+        vec![UsageEntry {
+            hour_start_micros: TEN,
+            source: UsageSource::CustomData,
+            bytes: 24,
+            rows: 3,
+            objects: 0,
+        }]
+    );
+}
+
+/// Equivalent transport representations — string spellings, views,
+/// dictionaries, run-end encoding, and slices — count the same expanded bytes.
+#[test]
+fn encodings_and_slices_count_their_expanded_logical_values() {
+    let values = vec![Some("alpha"), None, Some("alpha"), Some("be"), Some("alpha")];
+    let plain = bytes_of(
+        Field::new("s", DataType::Utf8, true),
+        Arc::new(StringArray::from(values.clone())),
+    );
+    assert_eq!(plain, 17);
+    assert_eq!(
+        bytes_of(
+            Field::new("s", DataType::LargeUtf8, true),
+            Arc::new(LargeStringArray::from(values.clone()))
+        ),
+        plain
+    );
+    assert_eq!(
+        bytes_of(
+            Field::new("s", DataType::Utf8View, true),
+            Arc::new(StringViewArray::from(values.clone()))
+        ),
+        plain
+    );
+    let dictionary: DictionaryArray<Int32Type> = values.iter().copied().collect();
+    assert_eq!(
+        bytes_of(
+            Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true
+            ),
+            Arc::new(dictionary)
+        ),
+        plain,
+        "a dictionary counts each row's value, not its shared dictionary"
+    );
+    // Runs expand to [alpha, alpha, null, be, be] = 5 + 5 + 2 + 2.
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![2, 3, 5]),
+        &StringArray::from(vec![Some("alpha"), None, Some("be")]),
+    )
+    .expect("runs");
+    let runs: ArrayRef = Arc::new(runs);
+    assert_eq!(
+        bytes_of(Field::new("s", runs.data_type().clone(), true), Arc::clone(&runs)),
+        14
+    );
+    assert_eq!(
+        bytes_of(Field::new("s", runs.data_type().clone(), true), runs.slice(1, 3)),
+        7,
+        "a sliced run array counts its visible logical rows"
+    );
+    let sliced: ArrayRef = Arc::new(StringArray::from(values)).slice(2, 3);
+    assert_eq!(
+        bytes_of(Field::new("s", DataType::Utf8, true), sliced),
+        12,
+        "a slice counts only its visible rows"
+    );
+}
+
+/// Lists, structs, and maps recurse over visible values and keys; a null
+/// container hides its children.
+#[test]
+fn containers_recurse_over_visible_values_and_keys() {
+    let item = Arc::new(Field::new("item", DataType::Int64, true));
+    let list = ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(vec![
+        Some(vec![Some(1), None, Some(3)]),
+        None,
+        Some(vec![]),
+    ]);
+    assert_eq!(
+        bytes_of(Field::new("l", DataType::List(item), true), Arc::new(list.clone())),
+        16
+    );
+    let sliced: ArrayRef = Arc::new(list).slice(1, 2);
+    assert_eq!(
+        bytes_of(Field::new("l", sliced.data_type().clone(), true), sliced),
+        0,
+        "a sliced list counts only the elements its visible rows reach"
+    );
+    let fields = vec![
+        Arc::new(Field::new("a", DataType::Utf8, true)),
+        Arc::new(Field::new("b", DataType::Int32, true)),
+    ];
+    let structs = StructArray::try_new(
+        fields.clone().into(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("xyz"), Some("hidden")])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+        ],
+        Some(vec![true, false].into()),
+    )
+    .expect("struct");
+    assert_eq!(
+        bytes_of(
+            Field::new("s", DataType::Struct(fields.into()), true),
+            Arc::new(structs)
+        ),
+        7,
+        "a null struct row hides its children"
+    );
+    let mut map = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    map.keys().append_value("ab");
+    map.values().append_value(1);
+    map.keys().append_value("c");
+    map.values().append_null();
+    map.append(true).expect("entry");
+    map.append(false).expect("null map");
+    let map = map.finish();
+    assert_eq!(
+        bytes_of(Field::new("m", map.data_type().clone(), true), Arc::new(map)),
+        11,
+        "keys count their length and values their width"
+    );
+}
+
+/// A Variant counts its compact canonical JSON, sorted keys and array order
+/// preserved, independent of how its object was spelled.
+#[test]
+fn variants_count_compact_canonical_json() {
+    let variant = |json: Vec<Option<&str>>| -> ArrayRef {
+        let text: ArrayRef = Arc::new(StringArray::from(json));
+        let variant: ArrayRef = parquet_variant_compute::json_to_variant(&text)
+            .expect("JSON encodes")
+            .into();
+        arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+            .expect("Variant storage casts to the stored shape")
+    };
+    let field = || wyrd_types::variant::variant_field("v", true);
+    let spaced = variant(vec![Some(r#"{ "b" : [1, 2],  "a" : "x" }"#), None]);
+    let compact = variant(vec![Some(r#"{"a":"x","b":[1,2]}"#), None]);
+    // {"a":"x","b":[1,2]} is 19 bytes; the null row counts zero.
+    assert_eq!(bytes_of(field(), spaced), 19);
+    assert_eq!(bytes_of(field(), compact), 19);
+}
+
+/// Managed bookkeeping columns count zero; generated evidence is tenant
+/// intake; the usage table and the system owner are never metered; sources
+/// derive only from table identity and stay within the closed set.
+#[test]
+fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
+    let rows = batch(
+        vec![
+            (
+                Field::new("s", DataType::Utf8, false),
+                Arc::new(StringArray::from(vec!["abc"])) as ArrayRef,
+            ),
+            (
+                Field::new(RUN_ID, DataType::Utf8, true),
+                Arc::new(StringArray::from(vec!["run-identity-not-counted"])),
+            ),
+        ],
+        &[TEN],
+    );
+    let metered = |table: TableRef| {
+        meter_rows(tenant(), &table, std::slice::from_ref(&rows)).expect("metered")
+    };
+    let evidence = metered(TableRef::new(BifrostNamespace::Verification, "evidence"))
+        .expect("generated evidence is tenant intake");
+    assert_eq!(evidence.entries[0].source, UsageSource::Verification);
+    assert_eq!(evidence.entries[0].bytes, 3, "managed run_id counts zero");
+    assert_eq!(
+        metered(TableRef::new(BifrostNamespace::Audit, "usage_hourly")),
+        None,
+        "metering never meters its own output"
+    );
+    assert_eq!(
+        meter_rows(
+            DataTenantId::SYSTEM_OWNER,
+            &TableRef::new(BifrostNamespace::Audit, "audit_log"),
+            std::slice::from_ref(&rows)
+        )
+        .expect("decided"),
+        None,
+        "platform bookkeeping is not tenant ingress"
+    );
+    let cases = [
+        (BifrostNamespace::Traces, UsageSource::Traces),
+        (BifrostNamespace::Logs, UsageSource::Logs),
+        (BifrostNamespace::Metrics, UsageSource::Metrics),
+        (BifrostNamespace::Drift, UsageSource::Verification),
+        (BifrostNamespace::Gateway, UsageSource::Gateway),
+        (BifrostNamespace::Datasets, UsageSource::CustomData),
+        (BifrostNamespace::Storage, UsageSource::OtherManaged),
+        (BifrostNamespace::Audit, UsageSource::OtherManaged),
+    ];
+    for (namespace, source) in cases {
+        assert_eq!(
+            usage_source(tenant(), &TableRef::new(namespace, "any_table")),
+            Some(source)
+        );
+    }
+}
+
+/// Rows split by their own ingestion hour, never by event time.
+#[test]
+fn a_generation_splits_by_ingestion_hour() {
+    let hour = 3_600_000_000;
+    let summary = meter_rows(
+        tenant(),
+        &dataset(),
+        &[batch(
+            vec![(
+                Field::new("s", DataType::Utf8, false),
+                Arc::new(StringArray::from(vec!["a", "bb", "ccc"])) as ArrayRef,
+            )],
+            &[TEN + hour - 1, TEN + hour, TEN + 2 * hour + 5],
+        )],
+    )
+    .expect("metered")
+    .expect("metered table");
+    let hours: Vec<(i64, u64)> = summary
+        .entries
+        .iter()
+        .map(|entry| (entry.hour_start_micros, entry.bytes))
+        .collect();
+    assert_eq!(hours, vec![(TEN, 1), (TEN + hour, 2), (TEN + 2 * hour, 3)]);
+}
+
+/// Inventory rows count their metadata as other managed data, and only an
+/// intake row adds its object's accepted length under object content.
+#[test]
+fn object_intake_counts_content_once_apart_from_metadata() {
+    let objects = TableRef::new(BifrostNamespace::Storage, "objects");
+    let rows = batch(
+        vec![
+            (
+                Field::new("size_bytes", DataType::Int64, false),
+                Arc::new(Int64Array::from(vec![1_000_000, 1_000_000, 0])) as ArrayRef,
+            ),
+            (
+                Field::new("state", DataType::Utf8, false),
+                Arc::new(StringArray::from(vec!["completed", "completed", "deleted"])),
+            ),
+            (
+                Field::new(crate::tables::storage::INTAKE_ID, DataType::Utf8, true),
+                Arc::new(StringArray::from(vec![Some("upload-1"), None, None])),
+            ),
+        ],
+        &[TEN, TEN, TEN],
+    );
+    let summary = meter_rows(tenant(), &objects, &[rows])
+        .expect("metered")
+        .expect("inventory is metered");
+    assert_eq!(
+        summary.entries,
+        vec![
+            UsageEntry {
+                hour_start_micros: TEN,
+                source: UsageSource::ObjectContent,
+                bytes: 1_000_000,
+                rows: 0,
+                objects: 1,
+            },
+            UsageEntry {
+                hour_start_micros: TEN,
+                source: UsageSource::OtherManaged,
+                // Three Int64 widths, the state spellings, and one intake id.
+                bytes: 24 + 9 + 9 + 7 + 8,
+                rows: 3,
+                objects: 0,
+            },
+        ]
+    );
+}
+
+/// Combining adds matching keys and refuses mixed meter versions.
+#[test]
+fn summaries_combine_by_key_and_never_mix_versions() {
+    let entry = |hour, source, bytes| UsageEntry {
+        hour_start_micros: hour,
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    let left = UsageSummary {
+        meter_version: 1,
+        entries: vec![entry(TEN, UsageSource::Logs, 5)],
+    };
+    let right = UsageSummary {
+        meter_version: 1,
+        entries: vec![
+            entry(TEN, UsageSource::Logs, 7),
+            entry(TEN, UsageSource::Traces, 1),
+        ],
+    };
+    let combined = UsageSummary::combine([&left, &right]).expect("same version");
+    assert_eq!(
+        combined.entries,
+        vec![
+            entry(TEN, UsageSource::Traces, 1),
+            UsageEntry {
+                rows: 2,
+                ..entry(TEN, UsageSource::Logs, 12)
+            },
+        ],
+        "entries sort by hour, then source declaration order"
+    );
+    let other = UsageSummary {
+        meter_version: 2,
+        entries: Vec::new(),
+    };
+    assert!(UsageSummary::combine([&left, &other]).is_err());
+}
+
+/// A type the meter has no rule for is refused, never approximated.
+#[test]
+fn an_unsupported_type_is_refused() {
+    let union = arrow::array::UnionArray::try_new(
+        vec![(0_i8, Arc::new(Field::new("a", DataType::Int32, false)))]
+            .into_iter()
+            .collect(),
+        vec![0_i8].into(),
+        None,
+        vec![Arc::new(Int32Array::from(vec![1])) as ArrayRef],
+    )
+    .expect("union");
+    let refused = meter_rows(
+        tenant(),
+        &dataset(),
+        &[batch(
+            vec![(
+                Field::new("u", union.data_type().clone(), false),
+                Arc::new(union) as ArrayRef,
+            )],
+            &[TEN],
+        )],
+    )
+    .expect_err("unsupported");
+    assert!(matches!(refused, UsageMeterError::UnsupportedType { .. }));
+}

@@ -15,7 +15,7 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -4505,6 +4505,169 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect.poll(async () => (await settings()).signup_challenge ?? null).toBeNull();
     await captureAdmin(page, `${bff.url}/platform/ui`, ['', 'workspaces', 'providers', 'mail', 'admins', 'secrets'], 'platform');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/** One Chat Completions answer from the local provider, using 100k input and 50k output tokens. */
+const COMPLETION = {
+  id: 'chatcmpl-ui',
+  object: 'chat.completion',
+  created: 1,
+  model: 'gpt-4o',
+  choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+  usage: { prompt_tokens: 100_000, completion_tokens: 50_000, total_tokens: 150_000 }
+};
+/** A server whose Gateway upstream is a local provider answering every call with `COMPLETION`. */
+const routed = serverTest({ perTest: true, provider: () => ({ status: 200, body: COMPLETION }) });
+
+/** Draw the Gateway page at `url` at desktop and phone width in both themes; with a capture directory set, keep each as a full-page screenshot. */
+async function captureGateway(page: Page, url: string, name: string) {
+  await page.goto(url);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    // The page never scrolls sideways once charts have measured the new width; wide tables scroll inside their own region.
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), `${name} at ${width}`).toBeLessThanOrEqual(1);
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `gateway-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.evaluate(() => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = 'light'));
+}
+
+/**
+ * An administrator reads real Gateway calls in Settings → LLM Gateway: the
+ * Overview's totals, tokens and cost come from the recorded
+ * `bifrost.gateway.calls` rows, unpriced calls stay unknown until a
+ * negotiated price applies, Controls saves limits and budgets each on its
+ * own, a deployment's key opens in Secrets and Secrets links back, and a
+ * removed price stops applying. A non-administrator sees the refusal and
+ * their direct post changes nothing.
+ */
+routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'gateway_ui_admin');
+  const readerKey = server.bootstrapService([], 'gateway_ui_reader');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  for (const [path, body] of [
+    ['/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } }],
+    ['/admin/gateway/provider-deployments/openai', { name: 'openai', adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['gpt-4o'] }],
+    ['/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] }]
+  ] as const) {
+    const put = await api('PUT', path, body);
+    expect(put.status, `${path} ${JSON.stringify(put.body)}`).toBeLessThan(300);
+  }
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  /** One Chat Completions call to `openai/gpt-4o` through the Gateway, as an OpenAI client sends it. */
+  const ask = async () => {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(200);
+  };
+  const governance = async () => (await api('GET', '/admin/gateway/governance-policy')).body as CardTypes.GatewayGovernancePolicy;
+  await ask();
+  await ask();
+  server.flushBifrost();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const gateway = `${bff.url}/t/${tenant}/settings/gateway`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const stats = page.getByTestId('gateway-stats');
+    const usage = page.getByRole('region', { name: 'Usage by deployment and model' }).locator('tr[data-model="gpt-4o"]');
+
+    // No catalog answers, so the two calls are counted and their tokens summed, and their cost stays unknown.
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('2Requests');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await stats.textContent()).not.toContain('Known cost');
+    expect(await usage.textContent()).toContain('200k100k');
+    expect(await usage.getByTestId('cost').textContent()).toContain('Unknown');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview-unpriced');
+
+    // The deployment's key opens in Secrets, which links back to the deployment.
+    await page.goto(`${gateway}?tab=deployments`);
+    const deployment = page.getByRole('region', { name: 'Deployments' }).getByRole('row').filter({ hasText: 'openai-key' });
+    expect(await deployment.textContent()).toContain('Admitting calls');
+    await deployment.getByRole('link', { name: 'openai-key' }).click();
+    await page.waitForURL(`${bff.url}/t/${tenant}/settings/secrets?key=openai-key`);
+    const key = page.locator('tr[data-secret="openai-key"]');
+    expect(await key.getAttribute('class')).toContain('selected');
+    await key.getByRole('link', { name: 'Gateway: openai' }).click();
+    await page.waitForURL(`${gateway}?tab=deployments&d=openai`);
+    expect(await page.getByTestId('deployment-detail').textContent()).toContain('openai-key');
+    await captureGateway(page, `${gateway}?tab=deployments&d=openai`, 'deployments');
+
+    // A negotiated price makes new calls known cost; the two earlier calls stay unpriced.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    const priced = page.getByRole('region', { name: 'Prices in force' }).locator('tr[data-model="openai/gpt-4o"]');
+    expect(await priced.textContent()).toContain('No price: calls unpriced');
+    await page.getByTestId('override-start').click();
+    await page.getByLabel('Input, per million tokens', { exact: true }).fill('2.50');
+    await page.getByLabel('Output, per million tokens', { exact: true }).fill('10');
+    await page.getByTestId('override-form').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => priced.textContent()).toContain('Tenant override');
+    expect(await priced.getByTestId('price-input').textContent()).toBe('$2.50');
+    expect((await governance()).pricing).toMatchObject([{ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', active: true }]);
+    await captureGateway(page, `${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`, 'pricing');
+    await ask();
+    server.flushBifrost();
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('3Requests');
+    expect(await stats.textContent()).toContain('$0.75Known cost, USD');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await usage.getByTestId('cost').textContent()).toContain('+ unknown');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview');
+
+    // Limits and budgets each save on their own and keep the other sections as stored.
+    await page.goto(`${gateway}?tab=controls`);
+    const limits = page.getByTestId('limits');
+    await limits.getByRole('button', { name: 'Add limit' }).click();
+    await limits.getByLabel('Requests per minute').fill('100');
+    await page.getByTestId('save-limits').click();
+    await expect.poll(() => page.getByTestId('status-limits').textContent()).toContain('Saved at');
+    expect((await governance()).limits).toEqual([{ subject: 'tenant', target: 'all', requests_per_minute: 100, tokens_per_minute: null, concurrent_calls: null }]);
+    const budgets = page.getByTestId('budgets');
+    await budgets.getByRole('button', { name: 'Add budget' }).click();
+    await budgets.getByLabel('Amount in USD').fill('50');
+    await page.getByTestId('save-budgets').click();
+    await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    const stored = await governance();
+    expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
+    expect(stored.limits).toHaveLength(1);
+    expect(stored.pricing).toHaveLength(1);
+    await page.reload();
+    expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
+    await captureGateway(page, `${gateway}?tab=controls`, 'controls');
+
+    // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    await page.getByRole('button', { name: 'Remove override' }).click();
+    await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect((await governance()).pricing).toMatchObject([{ active: false }]);
+
+    // Someone without Gateway access sees the refusal, and their direct post changes nothing.
+    const reader = await signIn(browser, bff.url, tenant, readerKey);
+    await reader.goto(`${gateway}?tab=controls`);
+    expect(await reader.locator('main').textContent()).toContain("You can't manage the llm gateway in this workspace");
+    const before = await governance();
+    const refused = await reader.request.post(`${gateway}?/limits`, {
+      headers: { origin: bff.url, accept: 'text/html' },
+      form: { limits: JSON.stringify([]) }
+    });
+    expect(refused.status()).toBeGreaterThanOrEqual(400);
+    expect(refused.status()).toBeLessThan(500);
+    expect(await governance()).toEqual(before);
   } finally {
     await browser.close();
     bff.stop();

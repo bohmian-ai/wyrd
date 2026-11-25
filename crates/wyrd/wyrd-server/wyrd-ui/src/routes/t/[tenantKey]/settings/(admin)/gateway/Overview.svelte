@@ -145,4 +145,9 @@
   .cardfoot a.inline {
     margin-left: 0;
   }
+  /* The deployment filter sits beside the range at its own width, as in the approved mock. */
+  .toolbar select.app-input {
+    width: auto;
+    margin-left: 0;
+  }
 </style>

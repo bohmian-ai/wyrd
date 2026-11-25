@@ -22,8 +22,8 @@ import { safeProblem, type WyrdProblem } from '$lib/server/problem';
 import type { Actions, PageServerLoad } from './$types';
 
 /** The four tabs, in the URL as `?tab=`; Overview has no parameter. */
-export const TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
-export type Tab = (typeof TABS)[number];
+const TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
+type Tab = (typeof TABS)[number];
 
 const GOVERNANCE = '/admin/gateway/governance-policy';
 const FALLBACK = '/admin/gateway/fallback-policy';

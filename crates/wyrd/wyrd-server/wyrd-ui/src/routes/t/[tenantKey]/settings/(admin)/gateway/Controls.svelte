@@ -330,8 +330,10 @@
     vertical-align: top;
     padding: 10px 12px;
   }
+  /* Real principal and role names can be long; a select never grows past one column's share. */
   .form select {
     min-width: 160px;
+    max-width: 280px;
   }
   .short {
     width: 116px;

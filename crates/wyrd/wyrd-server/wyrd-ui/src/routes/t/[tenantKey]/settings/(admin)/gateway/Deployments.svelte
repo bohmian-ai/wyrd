@@ -97,6 +97,11 @@
 {/if}
 
 <style>
+  /* As the mock: a credential is a link to Secrets, in the link colour. */
+  a.mono {
+    color: var(--declare);
+    text-decoration: none;
+  }
   .detail {
     margin-top: 16px;
   }

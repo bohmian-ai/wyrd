@@ -88,13 +88,18 @@ export function overviewReads(range: RangeKey, window: Window, deployment: strin
   ];
 }
 
-/** The read counting this UTC month's calls that had no usable price, for the Budgets card. */
+/**
+ * The read counting this UTC month's calls that had no usable price, for the
+ * Budgets card. Only the time range is a scan predicate; the unpriced test is
+ * an aggregate filter, as in the Overview, because Bifrost cannot push a
+ * `usage IS NOT NULL` list-column predicate into its table scan.
+ */
 export function unpricedMonthRead(now: number): WireRequest {
   const day = new Date(now);
   const from = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), 1)).toISOString();
   return {
     op: 'bifrost.query',
-    sql: `SELECT count(*) AS unpriced FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz AND ${UNPRICED}`,
+    sql: `SELECT count(*) FILTER (WHERE ${UNPRICED}) AS unpriced FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz`,
     params: [from, new Date(now).toISOString()],
     max_rows: 1
   };

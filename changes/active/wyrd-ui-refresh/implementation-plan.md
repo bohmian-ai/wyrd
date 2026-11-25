@@ -401,3 +401,13 @@ apply them (see Implementer invocation), and each Codex task review checks them
   is its reference in place of a mock. TASK-009 Forge selection reads the live
   Iceberg snapshot's manifests, pruned by manifest-list partition summaries. It does
   not read vala.file_list, because rewrite outputs have no file_list rows.
+- 2026-11-25, maintainer, TASK-004 Usage: the page shows the spec's 8 server sources in
+  the mock's layout; the UI never regroups them into the mock's 4 groups. The Retained
+  storage card shows "Stored, compressed" from a server-owned measure. "Accepted data
+  it holds" and "Compression" show "Not measured". Stored bytes come from the live
+  Iceberg snapshot's data files plus the tenant object inventory, never from summing
+  vala.file_list.
+- 2026-11-25, TASK-007: requested query profiles are recorded by the Oracle through a
+  `QueryProfileRecorder` on `OracleBuildConfig`, at the terminal settle and on
+  pre-stream failures, so timeouts before the first batch still reach history.
+  Integration with TASK-003 checks the shared seams in oracle/mod.rs and query_stream.rs.

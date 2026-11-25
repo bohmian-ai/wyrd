@@ -131,7 +131,9 @@ pub async fn query_cards(
 #[derive(Debug, Clone)]
 pub struct CardInventory {
     /// Non-deleted versions per stored kind name, prereleases included, in
-    /// kind name order; a kind with no readable version is absent.
+    /// inventory display order: Verifier, Service, Agent, Prompt, Model and
+    /// Data, then any other kind by name. A kind with no readable version is
+    /// absent.
     pub counts: Vec<(String, i64)>,
     /// The `recent` most recently registered readable versions, newest first.
     pub recent: Vec<CardRow>,
@@ -165,7 +167,11 @@ pub async fn card_inventory(
     let mut counted: QueryBuilder<Postgres> =
         QueryBuilder::new("SELECT kind, count(*) FROM wyrd.cards WHERE TRUE");
     push_card_filters(&mut counted, &query)?;
-    counted.push(" GROUP BY kind ORDER BY kind");
+    counted.push(
+        " GROUP BY kind ORDER BY array_position(\
+         ARRAY['Verifier', 'Service', 'Agent', 'Prompt', 'Model', 'Data']::text[], kind) \
+         NULLS LAST, kind",
+    );
     let counts = counted
         .build_query_as::<(String, i64)>()
         .fetch_all(&mut **conn.transaction())

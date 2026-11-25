@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from wyrd import WyrdError, verify
 from wyrd.auth import Principals
 from wyrd.bifrost import Bifrost
-from wyrd.cards import CardRef, Cards
+from wyrd.cards import CardKind, CardRef, Cards
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
@@ -431,6 +431,48 @@ def test_a_family_bound_viewer_reads_only_that_family(server: WyrdTestServer) ->
     with pytest.raises(WyrdError) as hidden:
         own.get(other)
     assert hidden.value.code == "WYRD_REGISTRY_404_CARD_NOT_FOUND"
+
+
+def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer) -> None:
+    cards = Cards(client_of(server))
+    one = declare(cards, "cards/repository_declaration/code-review.yaml")["code-review"]
+    other = declare(cards, "cards/repository_declaration/unrelated.yaml")["unrelated-check"]
+    two = declare(cards, "cards/repository_declaration/code-review-2.yaml")["code-review"]
+    family = server.scoped_api_key(
+        "inventory_family",
+        [{"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}}}],
+    )
+    version = server.scoped_api_key(
+        "inventory_version",
+        [
+            {
+                "resource": "cards",
+                "action": "read",
+                "scope": {"card": {"version": {"kind": "Verifier", "name": "code-review", "uid": str(one.uid)}}},
+            }
+        ],
+    )
+
+    by_family = Cards(client_of(server, family)).inventory()
+    assert by_family.counts == [(CardKind.Verifier, 2)]
+    assert [summary.uid for summary in by_family.recent] == [str(two.uid), str(one.uid)]
+    by_version = Cards(client_of(server, version)).inventory()
+    assert by_version.counts == [(CardKind.Verifier, 1)]
+    assert [summary.uid for summary in by_version.recent] == [str(one.uid)]
+    admin = cards.inventory()
+    listed = cards.list(kind="Verifier", include_prerelease=True, limit=200)
+    assert [count for kind, count in admin.counts if kind == CardKind.Verifier] == [len(listed.items)]
+    ours = [str(two.uid), str(other.uid), str(one.uid)]
+    assert [summary.uid for summary in admin.recent if summary.uid in ours] == ours
+
+    with pytest.raises(WyrdError) as refused:
+        Cards(client_of(server, server.scoped_api_key("inventory_no_cards", ["executions:read"]))).inventory()
+    assert refused.value.code == DENIED
+    outsider = Cards(
+        client_of(server, server.bootstrap_service_in_tenant(server.seed_tenant("inventory-other"), ["admin"]))
+    ).inventory()
+    assert all(kind != CardKind.Verifier for kind, _ in outsider.counts)
+    assert not {summary.uid for summary in outsider.recent} & set(ours)
 
 
 def test_a_release_grants_nothing_and_its_account_holds_only_its_grants(

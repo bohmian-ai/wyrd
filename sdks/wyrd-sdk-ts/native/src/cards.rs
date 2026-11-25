@@ -332,6 +332,24 @@ impl NativeCards {
         })
     }
 
+    /// Counts the caller's readable Card versions per kind and returns the
+    /// newest registrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the inventory cannot be serialized; an
+    /// authorization or registry failure is returned in the result.
+    #[napi]
+    pub fn inventory<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            NativeLifecycleResult::outcome(cards.inventory().await)
+        })
+    }
+
     /// Lists the server inventory of one Card by exact reference.
     ///
     /// # Errors

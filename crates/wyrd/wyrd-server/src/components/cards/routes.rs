@@ -400,6 +400,15 @@ pub(crate) async fn list_cards_for(
 }
 
 /// Count the caller's readable Card versions per kind and return the newest.
+///
+/// Serves Home's inventory: the caller's `cards:read` grants (family or exact
+/// version) decide which versions in the caller's tenant are counted, and the
+/// counts arrive in the server-owned display order.
+///
+/// # Errors
+/// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the principal holds no Card
+/// read grant, the authentication errors of the [`Caller`] extractor, and
+/// `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the registry read fails.
 #[utoipa::path(
     get,
     path = "/cards/inventory",

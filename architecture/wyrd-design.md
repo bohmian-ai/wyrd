@@ -3175,7 +3175,9 @@ audit event: reconciliation evaluates no principal permission.
 
 `GET /v1/cards/inventory` returns `CardInventoryResponse`: one count per
 kind holding a readable version, and the newest registrations, newest
-first. It covers exactly the versions a Card listing returns to the same
+first. Counts come in a fixed display order: Verifier, Service, Agent,
+Prompt, Model, Data, then any other kind by kind name; clients render that
+order rather than re-sorting. It covers exactly the versions a Card listing returns to the same
 caller under its `cards:read` grants: deleted versions are absent and
 prereleases are present. Both are read in one PostgreSQL transaction in
 the caller's tenant and are authorized and audited as

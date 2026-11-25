@@ -150,7 +150,9 @@ pub struct CardKindCount {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct CardInventoryResponse {
-    /// One count per kind holding at least one readable version, by kind name.
+    /// One count per kind holding at least one readable version, in display
+    /// order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+    /// kind by kind name.
     pub counts: Vec<CardKindCount>,
     /// The most recently registered readable versions, newest first.
     pub recent: Vec<CardSummary>,

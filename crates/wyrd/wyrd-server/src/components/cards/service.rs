@@ -4082,7 +4082,7 @@ mod pg_tests {
                 .into_iter()
                 .map(|count| (count.kind, count.count))
                 .collect();
-            assert_eq!(counts, [(CardKind::Repository, 3), (CardKind::Service, 2)]);
+            assert_eq!(counts, [(CardKind::Service, 2), (CardKind::Repository, 3)]);
             let recent: Vec<_> = inventory
                 .recent
                 .iter()

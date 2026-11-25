@@ -1,4 +1,4 @@
-//! The four read-only Bifrost capabilities Wyrd advertises over MCP.
+//! The five read-only Bifrost capabilities Wyrd advertises over MCP.
 //!
 //! The adapter owns exactly three things: parsing a closed request, projecting
 //! the answer an agent can act on, and translating failure onto the protocol.
@@ -34,11 +34,14 @@ pub(super) const VALIDATE_PREDICATE: &str = "bifrost.validate_predicate";
 /// Wire name of the bounded read-only query.
 pub(super) const QUERY: &str = crate::query::collect::QUERY;
 
+/// Wire name of the executed-profile reopen from query history.
+pub(super) const QUERY_PROFILE: &str = "bifrost.query_profile";
+
 /// The exact catalog every ordinary Wyrd server advertises.
 ///
 /// Order is part of the contract an agent reads: discovery, then description,
 /// then the query those two exist to make writable, then the predicate check
-/// a query filter can be held to.
+/// a query filter can be held to, then the reopen of a profiled query.
 #[must_use]
 pub(crate) fn descriptors() -> Vec<Tool> {
     vec![
@@ -46,6 +49,7 @@ pub(crate) fn descriptors() -> Vec<Tool> {
         describe_table_tool(),
         query_tool(),
         validate_predicate_tool(),
+        query_profile_tool(),
     ]
 }
 
@@ -151,6 +155,29 @@ fn validate_predicate_tool() -> Tool {
                 }
             },
             "required": ["namespace", "name", "expression"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+/// Descriptor for the executed-profile reopen.
+fn query_profile_tool() -> Tool {
+    read_tool(
+        QUERY_PROFILE,
+        "Reopen a query profile",
+        "Return the executed profile a bifrost.query run with profile=true recorded, by its \
+         request_id, without running the query again. Only its creator or a holder of \
+         audit:read may reopen it, and only while still holding read access to every table, \
+         Card, and payload the query read.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "request_id": {
+                    "type": "string",
+                    "description": "The profiled run's request_id, as terminal.profile.request_id reports it."
+                }
+            },
+            "required": ["request_id"],
             "additionalProperties": false
         }),
     )
@@ -282,6 +309,37 @@ impl WyrdMcpHandler {
         )
     }
 
+    /// Reopen one executed profile through the query service.
+    ///
+    /// # Errors
+    ///
+    /// Returns MCP invalid params for malformed arguments. Not-found,
+    /// authorization, and availability failures become canonical structured
+    /// tool errors.
+    pub(super) async fn query_profile(
+        &self,
+        caller: Caller,
+        arguments: Option<serde_json::Map<String, JsonValue>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let arguments: wyrd_spec::vala::query_profile::GetQueryProfileRequest =
+            parse_arguments(QUERY_PROFILE, arguments)?;
+        let result = async {
+            let entry =
+                crate::query::service::get_query_profile(&self.state, &caller, arguments.request_id)
+                    .await?;
+            serde_json::to_value(&entry)
+                .map(CallToolResult::structured)
+                .map_err(|error| WyrdError::Internal {
+                    message: format!("{QUERY_PROFILE} could not serialize its profile: {error}"),
+                    details: serde_json::json!({"tool": QUERY_PROFILE}),
+                })
+        }
+        .await;
+        Ok(result.unwrap_or_else(|error: WyrdError| {
+            CallToolResult::structured_error(error.as_problem_json())
+        }))
+    }
+
     /// Run a bounded query through the authenticated service and collect its result.
     ///
     /// Protocol cancellation awaits Oracle stream cancellation before returning;
@@ -350,8 +408,8 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["deadline_ms", "max_bytes", "max_rows", "params", "sql"],
-            "the query input is exactly the five closed fields"
+            vec!["deadline_ms", "max_bytes", "max_rows", "params", "profile", "sql"],
+            "the query input is exactly the six closed fields"
         );
         assert_eq!(
             properties["params"]["items"]["type"],

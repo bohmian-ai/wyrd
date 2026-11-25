@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read as _, Seek as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -95,6 +95,13 @@ const READY_TIMEOUT: Duration = Duration::from_mins(2);
 /// shutdown drain budget. A benchmark that bounds its own lifetime reserves
 /// this much per replica for [`LocalServer::stop`].
 pub const STOP_GRACE: Duration = Duration::from_secs(45);
+
+/// Username of the human administrator `setup` creates for each bench tenant.
+const BENCH_ADMIN_USERNAME: &str = "bench-admin";
+
+/// Password of each bench tenant's human administrator. The benchmark never
+/// signs in with it; `setup` requires one.
+const BENCH_ADMIN_PASSWORD: &str = "wyrd bench administrator";
 
 /// Why starting, observing, or stopping the release server failed.
 #[derive(Debug, thiserror::Error)]
@@ -188,6 +195,7 @@ impl LocalServer {
         OperatorRun::spawn(
             operator(binary, &workdir, &storage_url, env).arg("migrate"),
             &workdir.join("migrate.stderr"),
+            None,
         )?
         .finish()
         .await?;
@@ -197,14 +205,24 @@ impl LocalServer {
 
         for slug in tenants {
             let mut setup = operator(binary);
-            setup.args(["setup", "--tenant", slug]);
+            setup.args([
+                "setup",
+                "--tenant",
+                slug,
+                "--admin-username",
+                BENCH_ADMIN_USERNAME,
+                "--admin-password-stdin",
+            ]);
             if let Some(credential) = &server.platform {
                 setup.env("WYRD_PLATFORM_CREDENTIAL", credential.expose_secret());
             }
-            let printed =
-                OperatorRun::spawn(&mut setup, &workdir.join(format!("setup-{slug}.stderr")))?
-                    .finish()
-                    .await?;
+            let printed = OperatorRun::spawn(
+                &mut setup,
+                &workdir.join(format!("setup-{slug}.stderr")),
+                Some(BENCH_ADMIN_PASSWORD),
+            )?
+            .finish()
+            .await?;
             let field = |name: &str| {
                 printed
                     .lines()
@@ -778,20 +796,26 @@ struct OperatorRun {
 
 impl OperatorRun {
     /// Spawns `command` with stdout to an unlinked file and stderr to
-    /// `stderr`.
+    /// `stderr`, writing `input` as its one line of stdin when given and
+    /// closing stdin otherwise.
     ///
     /// # Errors
     ///
-    /// Returns an error when either file cannot be created or the command
-    /// cannot spawn.
-    fn spawn(command: &mut Command, stderr: &Path) -> Result<Self> {
+    /// Returns an error when either file cannot be created, the command
+    /// cannot spawn, or `input` cannot be written.
+    fn spawn(command: &mut Command, stderr: &Path, input: Option<&str>) -> Result<Self> {
         let stdout = tempfile::tempfile()?;
-        let child = command
-            .stdin(Stdio::null())
+        let mut child = command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(stdout.try_clone()?)
             .stderr(File::create(stderr)?)
             .spawn()?;
-        Ok(Self {
+        let pipe = child.stdin.take();
+        let run = Self {
             child: Some(child),
             command: std::iter::once(command.get_program())
                 .chain(command.get_args())
@@ -800,7 +824,12 @@ impl OperatorRun {
                 .join(" "),
             stdout,
             stderr: stderr.to_path_buf(),
-        })
+        };
+        // Owned before the write, so a failed write kills and reaps the child.
+        if let (Some(input), Some(mut pipe)) = (input, pipe) {
+            writeln!(pipe, "{input}")?;
+        }
+        Ok(run)
     }
 
     /// Waits for the child to exit, polling so the future yields, and

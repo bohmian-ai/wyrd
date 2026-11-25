@@ -415,3 +415,11 @@ apply them (see Implementer invocation), and each Codex task review checks them
   the mock does. `CardSummary` gains `description: Option<String>`, projected from
   `ServiceSpec.description` for Service Cards only and None for every other kind. It is
   filled in the same list read and carried through every SDK and wyrd-design.md.
+- 2026-11-25, maintainer, mock deviations (standing rule): implementations follow the
+  mock. A deviation is allowed only where the mock shows data the server does not
+  surface or have, or where the spec forbids the element. Accepted for TASK-001: no
+  "NEEDS ATTENTION" header pill (REQ-003); no artifact Download link and no "space"
+  metadata row; no Model "verified by" for Service-bound Verifiers (the Drift section
+  names them); p95 not threshold-coloured; the Drift note reads "last 30d".
+- 2026-11-25, maintainer: Change Requests no longer exist in Wyrd. Remove the Service
+  page's Change Requests section; it is not built as an empty state.

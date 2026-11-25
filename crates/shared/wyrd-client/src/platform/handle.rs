@@ -17,6 +17,11 @@ use wyrd_spec::auth::{
     SetTenantStatusRequest, TenantListResponse,
 };
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::platform_telemetry::{
+    MetricsQueryRequest, MetricsQueryResponse, ServerTraceDetail, TelemetryStatus,
+    TraceSearchRequest, TraceSearchResponse,
+};
+use wyrd_spec::vala::ids::TraceId;
 
 use crate::auth::{AuthMiddleware, TokenExchange};
 use crate::client::WyrdClient;
@@ -447,6 +452,81 @@ impl Platform {
             .call::<(), _>(Method::POST, "/platform/benchmark/scribe/publish", None)
             .await?;
         Ok(published.claims_published)
+    }
+
+    /// Report each platform telemetry source's configuration and this
+    /// server's diagnostic collection health.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the caller lacks platform telemetry reading
+    /// or the read fails.
+    pub async fn telemetry_status(&self) -> Result<TelemetryStatus, WyrdError> {
+        self.call::<(), _>(Method::GET, "/platform/telemetry/status", None)
+            .await
+    }
+
+    /// Read one registered fleet metric panel over a bounded window.
+    ///
+    /// # Arguments
+    /// * `request` - The panel, window, optional step and optional replica.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the caller lacks platform telemetry reading,
+    /// the window or replica is invalid, or the metrics backend is
+    /// unconfigured, busy, slow or failing.
+    pub async fn query_metrics(
+        &self,
+        request: &MetricsQueryRequest,
+    ) -> Result<MetricsQueryResponse, WyrdError> {
+        self.call(
+            Method::POST,
+            "/platform/telemetry/metrics/query",
+            Some(request),
+        )
+        .await
+    }
+
+    /// Search retained server traces by their entry spans, newest first.
+    ///
+    /// # Arguments
+    /// * `request` - The window, filters, limit and the previous page's cursor.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the caller lacks platform telemetry reading,
+    /// a filter, cursor or limit is invalid, or the read is refused for load.
+    pub async fn search_traces(
+        &self,
+        request: &TraceSearchRequest,
+    ) -> Result<TraceSearchResponse, WyrdError> {
+        self.call(
+            Method::POST,
+            "/platform/telemetry/traces/search",
+            Some(request),
+        )
+        .await
+    }
+
+    /// Read one page of a retained server trace's safe spans, oldest first.
+    ///
+    /// # Arguments
+    /// * `trace_id` - The trace to read.
+    /// * `cursor` - The previous page's `next_cursor`, or `None` for the first.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the caller lacks platform telemetry reading,
+    /// the cursor is invalid, no retained span has the id, or the read is
+    /// refused for load.
+    pub async fn server_trace(
+        &self,
+        trace_id: &TraceId,
+        cursor: Option<&str>,
+    ) -> Result<ServerTraceDetail, WyrdError> {
+        let mut path = format!("/platform/telemetry/traces/{trace_id}");
+        if let Some(cursor) = cursor {
+            path.push_str("?cursor=");
+            path.push_str(&urlencoding::encode(cursor));
+        }
+        self.call::<(), _>(Method::GET, &path, None).await
     }
 
     /// Send one authenticated platform request expecting a JSON body.

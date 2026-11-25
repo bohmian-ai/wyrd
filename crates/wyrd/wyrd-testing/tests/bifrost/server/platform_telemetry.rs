@@ -21,7 +21,7 @@ use wyrd_client::platform::{
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
-    OPERATIONS, RETENTION_DAYS, SERVER_SERVICE_NAME, SourceState, Subsystem,
+    OPERATIONS, RETENTION_DAYS, SERVER_SERVICE_NAME, SourceState, Subsystem, TraceOrder,
 };
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_testing::WyrdTestServer;
@@ -250,6 +250,40 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         [first.traces.as_slice(), second.traces.as_slice()].concat(),
         recent.traces[..2],
         "pages continue the newest-first order without gaps or repeats"
+    );
+    let slowest = platform
+        .search_traces(&TraceSearchRequest {
+            order: Some(TraceOrder::Slowest),
+            limit: Some(3),
+            ..window.clone()
+        })
+        .await?;
+    let mut by_duration = recent.traces.clone();
+    by_duration.sort_by_key(|trace| std::cmp::Reverse(trace.duration_ns));
+    assert_eq!(
+        slowest
+            .traces
+            .iter()
+            .map(|trace| trace.duration_ns)
+            .collect::<Vec<_>>(),
+        by_duration
+            .iter()
+            .take(3)
+            .map(|trace| trace.duration_ns)
+            .collect::<Vec<_>>(),
+        "slowest first is the longest entry spans of the window"
+    );
+    assert!(slowest.next_cursor.is_none(), "slowest first is one page");
+    let refused = platform
+        .search_traces(&TraceSearchRequest {
+            order: Some(TraceOrder::Slowest),
+            cursor: first.next_cursor.clone(),
+            ..window.clone()
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(WyrdError::Validation { .. })),
+        "a slowest-first search takes no cursor: {refused:?}"
     );
     let mut trace_ids: Vec<_> = recent
         .traces

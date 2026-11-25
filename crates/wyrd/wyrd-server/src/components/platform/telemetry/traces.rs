@@ -36,7 +36,7 @@ use wyrd_spec::platform_telemetry::{
     RECORD_BYTES, RESOURCE_ROLE, RESPONSE_MAX_BYTES, RETENTION_DAYS, SERVER_ROLES,
     SERVER_SERVICE_NAME, ServerSpan, ServerTraceDetail, ServerTraceSummary, SpanOutcome,
     TRACE_DETAIL_MAX_SPANS, TRACE_SEARCH_DEFAULT_LIMIT, TRACE_SEARCH_DEFAULT_MINUTES,
-    TRACE_SEARCH_MAX_HOURS, TRACE_SEARCH_MAX_LIMIT, TraceCoverage, TraceSearchRequest,
+    TRACE_SEARCH_MAX_HOURS, TRACE_SEARCH_MAX_LIMIT, TraceCoverage, TraceOrder, TraceSearchRequest,
     TraceSearchResponse,
 };
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
@@ -122,10 +122,12 @@ impl Cursor {
 }
 
 impl TraceReads {
-    /// Search entry spans of retained server traces, newest first.
+    /// Search entry spans of retained server traces, newest first by default
+    /// or slowest first in one page.
     ///
     /// # Errors
     /// Returns a validation error for a bad window, cursor, limit or replica,
+    /// or a cursor on a slowest-first search,
     /// and `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` when the read is
     /// refused for load, times out or fails.
     pub(crate) async fn search(
@@ -218,6 +220,10 @@ impl TraceReads {
             let nanos = i64::try_from(min).unwrap_or(i64::MAX / 1_000_000) * 1_000_000;
             bind(&mut sql, " AND duration_nano >= ?", QueryParam::Int(nanos));
         }
+        let slowest = request.order == Some(TraceOrder::Slowest);
+        if slowest && request.cursor.is_some() {
+            return Err(invalid("a slowest-first search has no cursor", "cursor"));
+        }
         if let Some(cursor) = &request.cursor {
             let cursor = Cursor::parse(cursor, 32)?;
             let start = cursor.start_param();
@@ -233,14 +239,20 @@ impl TraceReads {
             };
         }
         {
+            let order = if slowest {
+                "duration_nano DESC, trace_id DESC"
+            } else {
+                "start_time_unix_nano DESC, trace_id DESC"
+            };
+            // A newest-first page reads one row past the limit to know more follow.
             let _ = write!(
                 sql,
-                " ORDER BY start_time_unix_nano DESC, trace_id DESC LIMIT {}",
-                limit + 1
+                " ORDER BY {order} LIMIT {}",
+                limit + u32::from(!slowest)
             );
         };
         let rows = self.read(state, caller, sql, params).await?;
-        let more = rows.len() > limit as usize;
+        let more = !slowest && rows.len() > limit as usize;
         let mut seen = HashSet::new();
         let traces: Vec<ServerTraceSummary> = rows
             .into_iter()

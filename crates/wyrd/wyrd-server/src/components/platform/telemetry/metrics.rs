@@ -49,6 +49,9 @@ struct PanelQuery {
     promql: &'static str,
     /// Label keys kept from each series besides `replica` and `role`.
     labels: &'static [&'static str],
+    /// Whether the panel answers one total over the whole window, at its
+    /// end, rather than a series across it.
+    total: bool,
 }
 
 /// `histogram_quantile` of `$m` at p50, p95 and p99 per replica.
@@ -91,8 +94,8 @@ impl PanelQuery {
             ),
             P::ManagedMemory => (
                 U::Bytes,
-                "sum by (replica, kind) (bifrost_resource_memory_bytes{kind!=\"managed\",__M__})",
-                &["kind"],
+                "max by (replica) (bifrost_resource_memory_bytes{kind=\"governed_used\",__M__})",
+                &[],
             ),
             P::ManagedMemoryCapacity => (
                 U::Bytes,
@@ -101,17 +104,19 @@ impl PanelQuery {
             ),
             P::MemoryPressure => (
                 U::PerSecond,
-                "sum by (role, result) (rate(bifrost_resource_acquisitions_total{__M__}[__W__s]))",
+                "sum by (result) (rate(bifrost_resource_acquisitions_total{result=\"refused\",__M__}[__W__s]))",
                 &["result"],
             ),
             P::MemoryPools => (
                 U::Bytes,
-                "label_replace(sum by (replica) (bifrost_scribe_active_memtable_bytes{__M__}), \
+                "label_replace(sum(bifrost_scribe_active_memtable_bytes{__M__}), \
                  \"pool\", \"memtable\", \"\", \"\") or \
-                 label_replace(sum by (replica) (bifrost_scribe_immutable_memtable_bytes{__M__}), \
+                 label_replace(sum(bifrost_scribe_immutable_memtable_bytes{__M__}), \
                  \"pool\", \"immutable_memtable\", \"\", \"\") or \
-                 label_replace(sum by (replica) (bifrost_scribe_staging_live_bytes{__M__}), \
-                 \"pool\", \"staging\", \"\", \"\")",
+                 label_replace(sum(bifrost_scribe_staging_live_bytes{__M__}), \
+                 \"pool\", \"staging\", \"\", \"\") or \
+                 label_replace(sum(bifrost_resource_current_bytes{resource=\"memory\",__M__}), \
+                 \"pool\", \"resources\", \"\", \"\")",
                 &["pool"],
             ),
             P::ProcessMemory => (
@@ -126,9 +131,11 @@ impl PanelQuery {
             ),
             P::VerificationWork => (
                 U::Count,
-                "max by (queue, status) (wyrd_verification_queue_depth{__M__}) or \
+                "label_replace(sum(max by (queue, status) \
+                 (wyrd_verification_queue_depth{status!=\"running\",__M__})), \
+                 \"status\", \"queued\", \"\", \"\") or \
                  sum by (replica) (wyrd_verification_active_runs{__M__})",
-                &["queue", "status"],
+                &["status"],
             ),
             P::VerificationDuration => (
                 U::Seconds,
@@ -137,8 +144,8 @@ impl PanelQuery {
             ),
             P::VerificationAttempts => (
                 U::PerSecond,
-                "sum by (mode) (rate(wyrd_verification_run_attempts_total{__M__}[__W__s]))",
-                &["mode"],
+                "sum(rate(wyrd_verification_run_attempts_total{__M__}[__W__s]))",
+                &[],
             ),
             P::VerificationFailures => (
                 U::Count,
@@ -147,8 +154,8 @@ impl PanelQuery {
             ),
             P::BifrostRequests => (
                 U::PerSecond,
-                "sum by (operation, outcome) (rate(bifrost_gate_requests_total{__M__}[__W__s]))",
-                &["operation", "outcome"],
+                "sum by (operation) (rate(bifrost_gate_requests_total{__M__}[__W__s]))",
+                &["operation"],
             ),
             P::BifrostRequestsByReplica => (
                 U::PerSecond,
@@ -165,11 +172,7 @@ impl PanelQuery {
                 quantiles!("bifrost_scribe_persistence_publication_seconds"),
                 &["quantile"],
             ),
-            P::BifrostMaintenance => (
-                U::Count,
-                "sum by (task_type) (bifrost_forge_active_tasks{__M__})",
-                &["task_type"],
-            ),
+            P::BifrostMaintenance => (U::Count, "sum(bifrost_forge_active_tasks{__M__})", &[]),
             P::BifrostRefusals => (
                 U::Count,
                 "sum by (reason) (increase(bifrost_gate_rejections_total{__M__}[__W__s])) or \
@@ -189,7 +192,7 @@ impl PanelQuery {
             ),
             P::GatewayDuration => (
                 U::Seconds,
-                quantiles!("wyrd_gateway_duration_seconds"),
+                quantiles!("wyrd_gateway_request_duration_seconds"),
                 &["quantile"],
             ),
             P::GatewayFailures => (
@@ -200,10 +203,15 @@ impl PanelQuery {
                 &["class"],
             ),
         };
+        let total = matches!(
+            panel,
+            P::VerificationFailures | P::BifrostRefusals | P::GatewayFailures
+        );
         Self {
             unit,
             promql,
             labels,
+            total,
         }
     }
 
@@ -372,9 +380,16 @@ impl MetricsSource {
         }
         let _call = self.calls.try_acquire().map_err(|_| unavailable("busy"))?;
         let panel = PanelQuery::of(window.panel);
-        let rate_window = window.step.max(4 * SCRAPE_INTERVAL_SECONDS);
+        // A total counts the whole window once, evaluated at its end; a series
+        // rates over at least four scrapes at each step.
+        let (rate_window, start) = if panel.total {
+            let span = (window.to - window.from).num_seconds();
+            (u32::try_from(span).unwrap_or(u32::MAX), window.to)
+        } else {
+            (window.step.max(4 * SCRAPE_INTERVAL_SECONDS), window.from)
+        };
         let query = panel.render(window.replica.as_deref(), rate_window);
-        let answer = tokio::time::timeout(METRICS_DEADLINE, self.fetch(&query, &window))
+        let answer = tokio::time::timeout(METRICS_DEADLINE, self.fetch(&query, start, &window))
             .await
             .map_err(|_| unavailable("deadline"))??;
         let response = Arc::new(closed(&panel, &window, answer, now)?);
@@ -401,16 +416,22 @@ impl MetricsSource {
         cache.insert(window, (Instant::now(), response));
     }
 
-    /// Run `query` over `window` and decode a bounded body.
+    /// Run `query` from `start` to the end of `window` and decode a bounded
+    /// body.
     ///
     /// # Errors
     /// Returns the unavailable error for a transport failure, a non-success
     /// status or answer, a body over [`RESPONSE_MAX_BYTES`] or one that does
     /// not decode.
-    async fn fetch(&self, query: &str, window: &Window) -> Result<Matrix, WyrdError> {
+    async fn fetch(
+        &self,
+        query: &str,
+        start: DateTime<Utc>,
+        window: &Window,
+    ) -> Result<Matrix, WyrdError> {
         let mut call = self.client.post(self.endpoint.clone()).form(&[
             ("query", query.to_owned()),
-            ("start", window.from.timestamp().to_string()),
+            ("start", start.timestamp().to_string()),
             ("end", window.to.timestamp().to_string()),
             ("step", window.step.to_string()),
         ]);
@@ -779,6 +800,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An in-range panel asks for one total over the whole window, evaluated
+    /// once at its end, so the page reads the count rather than adding up
+    /// overlapping rate windows.
+    #[tokio::test]
+    async fn an_in_range_total_counts_the_whole_window_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!([])))
+            .mount(&server)
+            .await;
+        let now = Utc::now();
+        let answer = source(&server)
+            .query(&MetricsQueryRequest {
+                from: Some(now - TimeDelta::hours(6)),
+                to: Some(now),
+                step_seconds: Some(600),
+                ..request(MetricPanel::VerificationFailures)
+            })
+            .await
+            .expect("answers");
+        let span = (answer.to - answer.from).num_seconds();
+        let received = server.received_requests().await.expect("recorded");
+        let form: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(&received[0].body)
+                .into_owned()
+                .collect();
+        assert_eq!(form["start"], form["end"], "one evaluation at the end");
+        assert_eq!(form["end"], answer.to.timestamp().to_string());
+        assert!(
+            form["query"].contains(&format!("[{span}s]")),
+            "the whole window: {}",
+            form["query"]
+        );
     }
 
     /// A recent view whose newest point is over a minute old is stale.

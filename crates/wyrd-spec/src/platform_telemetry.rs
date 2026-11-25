@@ -375,6 +375,21 @@ pub const TRACE_DETAIL_MAX_SPANS: u32 = 2_000;
 /// Most decoded bytes per metric panel or trace-detail response.
 pub const RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// The order of a trace search.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TraceOrder {
+    /// Newest entry span first, by start time then trace id; pages by cursor.
+    #[default]
+    Newest,
+    /// Longest entry span first, by duration then trace id; one page, with
+    /// no cursor.
+    Slowest,
+}
+
 /// `POST /platform/telemetry/traces/search`: bounded safe filters only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -401,15 +416,18 @@ pub struct TraceSearchRequest {
     /// Only traces whose earliest span lasted at least this long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_duration_ms: Option<u64>,
-    /// Continuation from a previous page.
+    /// Continuation from a previous page; only a newest-first search has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Newest first when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<TraceOrder>,
     /// Page size, 1–200; defaults to 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
-/// Answer of a trace search, newest first by start time then trace id.
+/// Answer of a trace search, in the requested order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct TraceSearchResponse {

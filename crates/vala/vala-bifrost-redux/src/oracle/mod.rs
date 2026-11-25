@@ -5612,6 +5612,158 @@ mod tests {
         );
     }
 
+    /// Proves a Service-scoped read sees only the selected population in every
+    /// scan: `workload_card_uid` tables keep the selected Service's rows,
+    /// `subject_card_uid` tables keep its declared components' rows, through
+    /// CTEs, joins, subqueries and aggregation; an unscoped read sees every
+    /// row; and a scan with neither column is refused rather than unscoped.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a scoped read returns a row outside the population or an
+    /// unsupported scan is admitted.
+    #[tokio::test]
+    async fn service_scoped_reads_see_only_the_selected_population() {
+        use datafusion::arrow::array::{Array, AsArray, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::catalog::{
+            CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
+        };
+        use wyrd_spec::analytics::ResolvedPopulation;
+        use wyrd_spec::ids::CardUid;
+        use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+        const SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a1";
+        const OTHER_SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a2";
+        const COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b1";
+        const OTHER_COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b2";
+        let provider = MemorySchemaProvider::new();
+        for (name, column, values) in [
+            (
+                "spans",
+                WORKLOAD_CARD_UID,
+                vec![SERVICE, OTHER_SERVICE, SERVICE],
+            ),
+            (
+                "events",
+                SUBJECT_CARD_UID,
+                vec![COMPONENT, OTHER_COMPONENT, COMPONENT],
+            ),
+            ("plain", "id_copy", vec!["x", "y", "z"]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new(column, DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["1", "2", "3"])),
+                    Arc::new(StringArray::from(values)),
+                ],
+            )
+            .expect("fixture batch builds");
+            let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+                .expect("fixture table builds");
+            provider
+                .register_table(name.to_owned(), Arc::new(table))
+                .expect("table registers");
+        }
+        let catalog = MemoryCatalogProvider::new();
+        catalog
+            .register_schema("bifrost", Arc::new(provider))
+            .expect("schema registers");
+        let session = SessionContext::new();
+        session.register_catalog("bifrost", Arc::new(catalog));
+
+        let population = ResolvedPopulation {
+            service: serde_json::from_value(serde_json::json!({
+                "kind": "Service", "name": "checkout", "version": "1.0.0"
+            }))
+            .expect("service reference"),
+            service_uid: CardUid::new(SERVICE).expect("uid"),
+            component_uids: vec![CardUid::new(COMPONENT).expect("uid")],
+        };
+        let scoped = || {
+            payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(population.clone()))
+        };
+        let rows = |context: AuthorizedQueryContext, sql: &'static str| {
+            let session = &session;
+            async move {
+                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[])
+                    .await
+                    .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
+                let batches = session
+                    .execute_logical_plan(plan)
+                    .await
+                    .expect("plan executes")
+                    .collect()
+                    .await
+                    .expect("plan collects");
+                let mut values = Vec::new();
+                for batch in &batches {
+                    let column = batch.column(0);
+                    for index in 0..column.len() {
+                        values.push(match column.as_string_opt::<i32>() {
+                            Some(text) => text.value(index).to_owned(),
+                            None => column.as_primitive::<Int64Type>().value(index).to_string(),
+                        });
+                    }
+                }
+                values.sort();
+                values
+            }
+        };
+
+        for (sql, expected) in [
+            ("SELECT id FROM bifrost.bifrost.spans", vec!["1", "3"]),
+            ("SELECT id FROM bifrost.bifrost.events", vec!["1", "3"]),
+            ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
+            (
+                "SELECT id FROM bifrost.bifrost.spans WHERE workload_card_uid <> '01927b4c-0000-7000-8000-0000000000a1'",
+                vec![],
+            ),
+            (
+                "WITH recent AS (SELECT id FROM bifrost.bifrost.spans) SELECT id FROM recent",
+                vec!["1", "3"],
+            ),
+            (
+                "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.events e ON s.id = e.id",
+                vec!["1", "3"],
+            ),
+            (
+                "SELECT id FROM bifrost.bifrost.events WHERE id IN (SELECT id FROM bifrost.bifrost.spans)",
+                vec!["1", "3"],
+            ),
+        ] {
+            assert_eq!(rows(scoped(), sql).await, expected, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                payload_context(&[Permission::bifrost_query_read()]),
+                "SELECT id FROM bifrost.bifrost.spans"
+            )
+            .await,
+            vec!["1", "2", "3"],
+            "an unscoped read keeps every row"
+        );
+        for sql in [
+            "SELECT id FROM bifrost.bifrost.plain",
+            "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.plain p ON s.id = p.id",
+        ] {
+            assert!(
+                matches!(
+                    Oracle::plan_logical(&session, &scoped(), &statement(sql), &[]).await,
+                    Err(OracleExecutionError::Public(
+                        BifrostError::QueryPopulationUnsupported
+                    ))
+                ),
+                "{sql} must be refused, not unscoped"
+            );
+        }
+    }
+
     /// Builds one Bifrost table scope for the supplied schema and UID.
     fn table_scope(schema: &str, uid: uuid::Uuid) -> PermissionScope {
         PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {

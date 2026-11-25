@@ -403,12 +403,12 @@ async fn retained_profile(
         - chrono::Duration::from_std(state.settings.query_profile_retention)
             .unwrap_or(chrono::TimeDelta::MAX);
     let mut rows = Vec::new();
-    let run = crate::query::scheduled::ScheduledQueryCaller::new(
+    let caller = crate::query::scheduled::ScheduledQueryCaller::new(
         state.clone(),
         read.into_context(),
         tokio_util::sync::CancellationToken::new(),
-    )
-    .run_with(
+    );
+    let run = caller.run_with(
         BifrostQueryRequest {
             sql: format!(
                 "SELECT profile_json, recorded_at, {SUB_PRINCIPAL_ID} \

@@ -1106,6 +1106,17 @@ description = "Run the focused real-server Python Card registry journey with its
 dir = "sdks/wyrd-sdk-python"
 run = "uv run python -m pytest -q -m integration tests/integration/cards/test_cards_crud.py"
 
+[tasks."py:test:rum:journey"]
+description = "Run the real-server Python browser RUM ingest, read, and source-map journeys"
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run py:test:rum:journey:inner'"
+
+[tasks."py:test:rum:journey:inner"]
+hide = true
+description = "Run the real-server Python RUM journeys with their lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+run = "uv run python -m pytest -q -m integration tests/integration/test_rum.py"
+
 [tasks."py:test:wyrdstate:integration"]
 hide = true
 description = "Run the real-server Python-to-offline typed WyrdState journey"

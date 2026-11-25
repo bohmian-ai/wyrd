@@ -2,8 +2,6 @@ use arrow::datatypes::Field;
 
 use wyrd_types::variant::variant_field;
 
-use crate::catalog::TableRef;
-use crate::namespaces::BifrostNamespace;
 use crate::tables::fields::{ts_us_utc, utf8};
 use crate::tables::{DomainTable, PayloadClass, daily_layout, sort_desc, with_shared_dimensions};
 use wyrd_spec::vala::api::PhysicalLayoutWire;

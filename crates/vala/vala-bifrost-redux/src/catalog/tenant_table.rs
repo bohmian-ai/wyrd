@@ -396,11 +396,14 @@ mod tests {
         );
     }
 
-    /// The system owner may bind only the audit-log table.
+    /// The system owner may not bind an ordinary tenant table.
     #[test]
-    fn tenant_table_binding_rejects_system_owner_outside_audit_log() {
+    fn tenant_table_binding_rejects_system_owner_outside_system_tables() {
         assert_eq!(
-            TenantTableBinding::resolve((DataTenantId::SYSTEM_OWNER, table())),
+            TenantTableBinding::resolve((
+                DataTenantId::SYSTEM_OWNER,
+                TableRef::new(BifrostNamespace::Bifrost, "events"),
+            )),
             Err(TenantTableBindingError::InvalidTenant)
         );
     }

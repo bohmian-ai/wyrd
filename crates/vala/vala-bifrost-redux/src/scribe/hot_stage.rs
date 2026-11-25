@@ -48,7 +48,6 @@ use crate::scribe::assembly::{
     ReadyMember, RecoveredMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId,
 };
 use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
-use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
 
 /// Only staged-record version this server reads or writes.
@@ -1247,6 +1246,7 @@ mod tests {
     use super::*;
     use crate::catalog::layout::{TimeGranularity, TimePartition};
     use crate::namespaces::BifrostNamespace;
+    use crate::tables::AuditLogTable;
     use crate::tables::DomainTable as _;
 
     /// Builds one assembly key for the staged-namespace fixtures.

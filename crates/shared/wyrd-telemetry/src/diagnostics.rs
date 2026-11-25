@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use opentelemetry::trace::{
-    SpanContext, SpanId, Status, TraceContextExt as _, TraceId, TraceState,
+    Span as _, SpanContext, SpanId, Status, TraceId, TraceState,
 };
 use opentelemetry::{Context, InstrumentationScope, KeyValue, Value};
 use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
@@ -157,8 +157,16 @@ pub(crate) fn diagnostic_copy(span: SpanData) -> Option<SpanData> {
             (ATTR_HTTP_METHOD, Value::String(value)) => {
                 method = HTTP_METHODS.iter().find(|known| **known == value.as_str());
             }
-            (ATTR_HTTP_STATUS, Value::I64(value)) if (100..=599).contains(value) => {
-                status_code = Some(*value);
+            // `tracing` records an unsigned field through its debug form.
+            (ATTR_HTTP_STATUS, Value::I64(value)) => {
+                status_code = Some(*value).filter(|code| (100..=599).contains(code));
+            }
+            (ATTR_HTTP_STATUS, Value::String(value)) => {
+                status_code = value
+                    .as_str()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|code| (100..=599).contains(code));
             }
             (ATTR_ERROR_CODE, Value::String(value))
                 if DiagnosticPolicy::stable_error_code(value.as_str()) =>

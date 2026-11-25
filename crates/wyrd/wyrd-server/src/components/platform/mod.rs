@@ -22,6 +22,9 @@
 //! `stored_secrets` runs the explicit wrapping-key maintenance pass over
 //! every recoverable stored secret.
 //!
+//! `telemetry` serves fleet metrics and the deployment's own sampled server
+//! diagnostics to platform administrators, never tenant telemetry.
+//!
 //! `builtins` gives every tenant the canonical Bifrost built-in tables at
 //! provisioning and reconciles them for active tenants at startup.
 
@@ -36,6 +39,7 @@ pub mod recovery;
 pub mod routes;
 pub mod social;
 pub mod stored_secrets;
+pub mod telemetry;
 
 pub use console::platform_console_router;
 pub use credentials::platform_credentials_router;

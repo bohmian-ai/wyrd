@@ -354,6 +354,20 @@ fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
     }
 }
 
+/// Every namespace a tenant can write meters under a closed source: a new
+/// namespace must name its category in `usage_source`'s exhaustive match, so
+/// none is silently dropped.
+#[test]
+fn every_namespace_meters_under_a_closed_source() {
+    for namespace in BifrostNamespace::ALL {
+        let source = usage_source(tenant(), &TableRef::new(namespace, "any_table"));
+        assert!(
+            source.is_some_and(|source| UsageSource::ALL.contains(&source)),
+            "{namespace:?} must meter under a closed source"
+        );
+    }
+}
+
 /// Rows split by their own ingestion hour, never by event time.
 #[test]
 fn a_generation_splits_by_ingestion_hour() {

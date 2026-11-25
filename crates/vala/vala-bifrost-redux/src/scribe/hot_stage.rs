@@ -319,6 +319,11 @@ pub struct StagedHotSourceRecordV1 {
     ready_at: DateTime<Utc>,
     /// Current lifecycle position.
     state: StagedMemberState,
+    /// The member's accepted ingress by ingestion hour and source, computed
+    /// before encoding; `None` for a table the meter excludes and for a record
+    /// staged before metering began, which contributes no backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl StagedHotSourceRecordV1 {
@@ -351,7 +356,22 @@ impl StagedHotSourceRecordV1 {
             raw_bytes,
             ready_at,
             state: StagedMemberState::Ready,
+            usage: None,
         }
+    }
+
+    /// Attaches the member's metered ingress, which recovery restores with
+    /// the record so a crash never recounts or loses it.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<crate::usage::UsageSummary>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Returns the member's metered ingress, if it was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
     }
 
     /// Returns the member's immutable identity.

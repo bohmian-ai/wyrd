@@ -159,7 +159,10 @@ impl Keyed {
 ///
 /// The decision reads only the trusted tenant and table identity. The usage
 /// table itself is excluded so metering never meters its own output, and the
-/// system owner's rows are platform bookkeeping, not tenant ingress.
+/// system owner's rows are platform bookkeeping, not tenant ingress. The match
+/// is exhaustive over [`BifrostNamespace`], so a new namespace cannot compile
+/// until it names its category; one outside the closed set's named categories
+/// is [`UsageSource::OtherManaged`].
 #[must_use]
 pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSource> {
     if tenant == DataTenantId::SYSTEM_OWNER {

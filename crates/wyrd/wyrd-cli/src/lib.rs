@@ -16,6 +16,7 @@ pub mod declaration;
 pub mod error;
 mod evidence;
 mod execution;
+mod expiration;
 pub mod gateway;
 /// `wyrd github`: connect, check and release the tenant's GitHub App connection.
 mod github;

@@ -11,6 +11,7 @@ mod pg_cards_declare;
 /// Code-review cache metadata: pointer publication, collection claims and context expiry.
 mod pg_code_review_cache;
 mod pg_drift_baselines;
+mod pg_gateway_prices;
 mod pg_gateway_usage;
 /// Tenant GitHub installation slots, revision fences and login state.
 mod pg_github_installations;

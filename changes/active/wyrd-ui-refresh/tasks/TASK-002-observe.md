@@ -162,7 +162,7 @@ Evidence:
 - The journey asserts the Requests plot box is 140px tall with its unit and key, and that Open in Query → Run again → Back works.
 - Side-by-side screenshots (production `WYRD_UI_CAPTURE_DIR`, mock `node selfcheck.mjs --shots`, `observe-populated`/`observe-partial`) were taken at the mock's 1440/390 breakpoints in both modes. Production matches the mock's composition: toolbar; five stats; population label; three trend cards with title + muted subtitle, unit, axes and latest-value key; Services table with blue Service links, version line, Last signal ages and signal links; Recent failures with the operation in bold; Signal coverage with `HH:MM UTC`.
 - Remaining differences:
-  - The Service description ("Claims classifier ·") is not shown. Card list summaries carry no description, and adding one is a cross-SDK `CardSummary` contract change (see limits).
+  - Ruled mock difference (maintainer, 2026-11-25): the Service description ("Claims classifier ·") is not shown. Card list summaries carry no description, and the maintainer accepted the line as a deviation rather than a `CardSummary` contract change; rows show the version only.
   - The mock-only "Sample telemetry" tag is omitted; the REQ-005 sampling label is present in `observe-population`.
   - Ages use the shared `fmtAgo` spelling ("36d ago").
   - The error-rate key reads the column name `error_rate`.

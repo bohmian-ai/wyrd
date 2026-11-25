@@ -37,6 +37,7 @@ use wyrd_spec::vala::api::{
     RegisterTableResponse, RunningQuerySummary,
 };
 use wyrd_spec::vala::ids::TraceId;
+use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
 use wyrd_spec::vala::trace::SpanRecord;
 
 #[cfg(feature = "internal")]
@@ -890,7 +891,57 @@ impl Bifrost {
         query: &str,
         params: &[QueryParam],
     ) -> Result<QueryResult, BifrostClientError> {
-        let mut stream = self.stream(query, params, None).await?;
+        self.collect(query, params, false).await
+    }
+
+    /// Run one SQL SELECT with execution profiling and buffer the full result.
+    ///
+    /// The same query, authorization, and limits as [`Self::sql`]; the
+    /// returned terminal's `profile` additionally holds the executed profile
+    /// of this one run: its operators, stages, row flow, and measured metrics,
+    /// with expressions redacted. The query is not run twice. The server also
+    /// records the profile in query history for [`Self::profile`]; a lost
+    /// recording never fails this query.
+    ///
+    /// # Arguments
+    /// * `query` - The SQL SELECT text.
+    /// * `params` - Positional bind values; `params[i]` binds `$(i + 1)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sql`].
+    ///
+    /// # Cancellation
+    ///
+    /// As [`Self::sql`]; a cancelled run records a partial profile.
+    pub async fn sql_profiled(
+        &self,
+        query: &str,
+        params: &[QueryParam],
+    ) -> Result<QueryResult, BifrostClientError> {
+        self.collect(query, params, true).await
+    }
+
+    /// Runs one query, optionally profiled, and buffers its full result.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sql`].
+    async fn collect(
+        &self,
+        query: &str,
+        params: &[QueryParam],
+        profile: bool,
+    ) -> Result<QueryResult, BifrostClientError> {
+        let mut stream = self
+            .query
+            .query(&BifrostQueryRequest {
+                params: params.to_vec(),
+                sql: query.to_owned(),
+                deadline_ms: None,
+                profile,
+            })
+            .await?;
         let mut batches = Vec::new();
         while let Some(batch) = stream.next_batch().await? {
             batches.push(batch);
@@ -1121,6 +1172,33 @@ impl Bifrost {
         request_id: &RequestId,
     ) -> Result<RunningQuerySummary, BifrostClientError> {
         self.query.status(request_id).await
+    }
+
+    /// Reopen one profiled query's executed profile from query history.
+    ///
+    /// The profile was recorded when the query finished with profiling
+    /// requested; reopening never runs the query again. Only its creator or a
+    /// holder of `audit:read` history authority may reopen it, and only while
+    /// still holding read access to everything the query read.
+    ///
+    /// # Arguments
+    /// * `request_id` - The id of the profiled query.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` when no profile is
+    /// retained (never profiled, recording lost, or past retention),
+    /// `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` when the caller may not reopen
+    /// it, and stable authentication, availability, or protocol errors.
+    ///
+    /// # Cancellation
+    ///
+    /// Abandoning the future leaves no server state behind; reopening is a read.
+    pub async fn profile(
+        &self,
+        request_id: &RequestId,
+    ) -> Result<QueryProfileHistoryEntry, BifrostClientError> {
+        self.query.profile(request_id).await
     }
 
     /// Request server-side cancellation of one active query.

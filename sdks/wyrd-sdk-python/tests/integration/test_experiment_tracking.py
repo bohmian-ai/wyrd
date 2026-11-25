@@ -469,8 +469,15 @@ def test_a_trial_publishes_outputs_and_links_cards(
     # before anything of that call lands; after an accepted chunk the refusal
     # leaves the Run unable to finish.
     # Numeric leaves inside lists and structs, decimals and dictionary-encoded
-    # floats follow the same rule, and each outcome matches PyArrow's safe cast.
+    # floats follow the same rule, an unused dictionary value is not cast, and
+    # lost integer precision, decimal scale and temporal precision are refused:
+    # each outcome matches PyArrow's safe cast.
     integer = pa.schema([("value", pa.int64())])
+    double = pa.schema([("value", pa.float64())])
+    scaled = pa.schema([("value", pa.decimal128(10, 2))])
+    micros = pa.schema([("value", pa.timestamp("us"))])
+    mills = pa.decimal128(10, 3)
+    nanos = pa.timestamp("ns")
     listed = pa.schema([("value", pa.list_(pa.int64()))])
     nested = pa.schema([("value", pa.struct([("x", pa.int64())]))])
     float_list = pa.list_(pa.float64())
@@ -489,6 +496,9 @@ def test_a_trial_publishes_outputs_and_links_cards(
             ("structs", column([{"x": 1.5}], float_struct), nested),
             ("decimals", column([Decimal("1.50")], cents), integer),
             ("encoded", column([1.5], encoded), integer),
+            ("precise", column([2**53 + 1], pa.int64()), double),
+            ("scaled", column([Decimal("1.555")], mills), scaled),
+            ("timed", column([1001], nanos), micros),
         ):
             with pytest.raises(pa.ArrowInvalid):
                 lossy_table.cast(schema)
@@ -501,6 +511,19 @@ def test_a_trial_publishes_outputs_and_links_cards(
             "structs": (column([{"x": 4.0}, {"x": None}], float_struct), nested),
             "decimals": (column([Decimal("2.00"), None], cents), integer),
             "encoded": (column([2.0, None, -0.0], encoded), integer),
+            "unused": (
+                pa.table(
+                    {
+                        "value": pa.DictionaryArray.from_arrays(
+                            pa.array([1], pa.int8()), pa.array([1.5, 2.0])
+                        )
+                    }
+                ),
+                integer,
+            ),
+            "precise": (column([2**53, None], pa.int64()), double),
+            "scaled": (column([Decimal("1.550"), None], mills), scaled),
+            "timed": (column([2000, None], nanos), micros),
         }
         cast_outputs = {
             name: cast.log_table(table, name=name, schema=schema)

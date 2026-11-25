@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use arrow::compute::{CastOptions, cast_without_fractional_truncation};
+use arrow::compute::{ConversionOptions, cast_with_conversion_options};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::json::ReaderBuilder;
 use arrow::record_batch::RecordBatch;
@@ -209,17 +209,19 @@ pub(super) fn cast_schema(source: &Schema, target: &Schema) -> Result<(), WyrdEr
     }
 }
 
-/// `batch` under `schema`, each column cast with Arrow's own cast kernel; a
-/// batch already of `schema` is returned unchanged, sharing its buffers.
+/// `batch` under `schema`, each column cast as the Arrow C++ 24.0.0 safe cast
+/// does; a batch already of `schema` is returned unchanged, sharing its
+/// buffers.
 ///
-/// A float or decimal with a fraction does not convert to an integer type,
-/// wherever it sits in the column, as Arrow's
-/// [`cast_without_fractional_truncation`] refuses it.
+/// [`cast_with_conversion_options`] under [`ConversionOptions::SAFE`] refuses
+/// any value the cast would alter, such as a truncated fraction, an integer
+/// beyond a float's precision, a decimal that loses scale or a timestamp that
+/// loses precision, wherever it sits in the column.
 ///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when `schema` names other
-/// columns, a value does not convert, a fractional value would be truncated
-/// to an integer, or a non-nullable column holds a null.
+/// columns, the cast is unsupported, a value does not convert unaltered, or a
+/// non-nullable column holds a null.
 pub(super) fn cast_batch(
     batch: &RecordBatch,
     schema: &SchemaRef,
@@ -228,16 +230,12 @@ pub(super) fn cast_batch(
         return Ok(batch.clone());
     }
     cast_schema(batch.schema_ref(), schema)?;
-    let options = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
     let columns = batch
         .columns()
         .iter()
         .zip(schema.fields())
         .map(|(column, field)| {
-            cast_without_fractional_truncation(column, field.data_type(), &options)
+            cast_with_conversion_options(column, field.data_type(), &ConversionOptions::SAFE)
                 .map_err(|error| invalid(format!("column {}: {error}", field.name())))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -255,10 +253,10 @@ mod tests {
 
     use arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, DictionaryArray, Float64Array,
-        Int8Array, Int64Array, ListArray, StringArray, StructArray,
+        Int8Array, Int64Array, ListArray, StringArray, StructArray, TimestampMillisecondArray,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
-    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit, TimestampSecondType};
     use serde_json::{Value, json};
 
     use super::{RecordBatch, TableData, cast_batch};
@@ -405,10 +403,11 @@ mod tests {
         }
     }
 
-    /// An explicit integer schema converts exact fractional values and keeps
-    /// nulls, but refuses a value it would truncate; other casts are untouched.
+    /// An explicit schema converts as the Arrow C++ 24.0.0 safe cast does:
+    /// exact values, nulls and -0.0 convert, wherever they sit in the column,
+    /// and a value the reference would alter is refused.
     #[test]
-    fn a_cast_refuses_fractional_truncation() {
+    fn a_cast_follows_the_arrow_cpp_safe_cast() {
         let integer = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Int64,
@@ -554,7 +553,7 @@ mod tests {
         assert_eq!(lossy.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
         let (exact, target) = record(
             "d",
-            plain,
+            plain.clone(),
             encoded(vec![Some(1), None, Some(0)], vec![Some(-0.0), Some(2.0)]),
         );
         let exact = cast_batch(&exact, &target).expect("encoded whole values convert");
@@ -565,6 +564,51 @@ mod tests {
                 .iter()
                 .collect::<Vec<_>>(),
             vec![Some(2), None, Some(0)]
+        );
+        // An unused dictionary value does not refuse the cast.
+        let (unused, target) = record(
+            "d",
+            plain,
+            encoded(vec![Some(1)], vec![Some(1.5), Some(2.0)]),
+        );
+        let unused = cast_batch(&unused, &target).expect("only used values convert");
+        assert_eq!(
+            unused
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec(),
+            vec![2]
+        );
+
+        // Lost integer precision, decimal scale and temporal precision are refused.
+        let to_float = Field::new("p", DataType::Float64, true);
+        let (precise, target) = record(
+            "p",
+            to_float,
+            Arc::new(Int64Array::from(vec![(1 << 53) + 1])) as ArrayRef,
+        );
+        let refused = cast_batch(&precise, &target).expect_err("2^53 + 1 is not a float64");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let to_scale = Field::new("d", DataType::Decimal128(5, 1), true);
+        let (scaled, target) = record("d", to_scale, decimals(vec![Some(155)]));
+        let refused = cast_batch(&scaled, &target).expect_err("1.55 does not rescale to 1 digit");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let to_seconds = Field::new("t", DataType::Timestamp(TimeUnit::Second, None), true);
+        let millis =
+            |values: Vec<i64>| Arc::new(TimestampMillisecondArray::from(values)) as ArrayRef;
+        let (truncated, target) = record("t", to_seconds.clone(), millis(vec![1001]));
+        let refused = cast_batch(&truncated, &target).expect_err("1001 ms is not whole seconds");
+        assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
+        let (whole, target) = record("t", to_seconds, millis(vec![2000]));
+        let whole = cast_batch(&whole, &target).expect("2000 ms is 2 s");
+        assert_eq!(
+            whole
+                .column(0)
+                .as_primitive::<TimestampSecondType>()
+                .values()
+                .to_vec(),
+            vec![2]
         );
 
         let widened = Arc::new(Schema::new(vec![Field::new(

@@ -74,7 +74,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: HTTP journey `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions` saves, lists and gets assets, then reopens them through `start_replica`. Unit: `cargo nextest run --locked -p wyrd-spec --lib -E 'test(/^analytics::tests::/)'`. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`. GREEN: 4/4. TDD: RED not observed. Cargo was gated while the server was written, so the journey was added after the implementation and was GREEN on its first passing run. The only earlier failures were fixture problems (table-less SELECT, read count). Limits: HTTP surface only. Rust/Python/TS SDK, MCP and CLI journeys are not shipped yet.
 
 ### S01b — Structural validation
 
@@ -87,7 +87,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions` asserts that `SELECT $2` with one parameter gives 400 `WYRD_ANALYTICS_400_INVALID_DEFINITION` (field `parameters`) and that nothing executes. Unit: `analytics::tests::structural_validation_never_needs_execution`. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S01c — Inline chart
 
@@ -100,7 +100,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::sharing_never_publishes_a_private_dependency` and `dashboard_panels_run_independently_as_the_viewer` execute inline-query charts against `bifrost.traces.spans`, asserting the populated result and the unit/column mapping. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S01d — Referenced chart
 
@@ -113,7 +113,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions`: the chart pins query revision 1 and reopens on a replica still pinned; `/references` reports the pin. Tenant isolation: RLS migration 20261125003000 plus `mise run check:tenant-isolation` (passed). Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S01e — Dashboard persistence
 
@@ -126,7 +126,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey: a dashboard with two placements of the chart reopens on a replica with its layout and pins intact. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S01f — Preview schema drift
 
@@ -139,7 +139,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI journeys against WyrdTestServer/Postgres as s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::dashboard_panels_run_independently_as_the_viewer`: a chart mapping `y: p95` over a result without it reports `schema_mismatch` and its stored definition is unchanged. Unit: `components::analytics::service::tests::schema_drift_is_reported_without_touching_the_definition`. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S02a — Concurrent edit
 
@@ -152,7 +152,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `saved_assets_persist_as_pinned_immutable_revisions`: two saves from base 1 give revision 2 and then 409 `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision = 2`. Browser draft retention: pending (UI).
 
 ### S02b — Pinned update and copy
 
@@ -165,7 +165,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey: the chart stays pinned to query revision 1 after the query moves to revision 2, and `POST /copy` creates an independent asset with `provenance.copy`. Per-placement update in the browser: pending (UI).
 
 ### S02c — Private dependencies
 
@@ -178,7 +178,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::sharing_never_publishes_a_private_dependency`: a dashboard grant gives 409 `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` naming the private chart, and the recipient still gets 404. With `include_dependencies` the chart is shared explicitly. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'"`.
 
 ### S02d — Viewer authorization
 
@@ -191,7 +191,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey: the recipient reads but gets 403 on edit, executes with their own data authority, and gets 404 immediately after revocation. A user without authority gets the non-enumerating 404. `archive_blocks_new_placements_and_recovery_grants_no_data` shows that a definition-only reader's execution outcome is `denied`, so the author's credentials are never used.
 
 ### S02e — Archive and creator lifetime
 
@@ -204,7 +204,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::archive_blocks_new_placements_and_recovery_grants_no_data`: placing an archived query gives 409 `WYRD_ANALYTICS_409_ASSET_ARCHIVED`, while the existing pinned chart still executes. `created_by`/`maintainer` have no foreign key to the account tables (migration), so deactivation neither deletes nor publishes. An explicit creator-deactivation journey is pending.
 
 ### S02f — Asset recovery
 
@@ -217,7 +217,7 @@ Proof owner/tier: Real Postgres/authorization journeys plus browser editing;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey: a tenant-wide `analytics_manager` reassigns the maintainer, while that user's execution is `denied` and their create is 403, so they gain no source rights. Unit: `builtin_roles` boundary asserts.
 
 ### S03a — Service family placement
 
@@ -295,7 +295,7 @@ Proof owner/tier: Browser → shared analytics/executor → real Oracle journey,
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_analytics::dashboard_panels_run_independently_as_the_viewer`: the `1h` range resolves once (bucket `1 minute`), variable `n=42` binds as typed `params: [42]`, and the default applies when none is selected. The definition revision is unchanged by selections, and an undeclared variable gives 400. Unit: `analytics::tests::binding_resolves_typed_values_without_interpolation`.
 
 ### S04c — Bounded scheduling
 
@@ -308,7 +308,7 @@ Proof owner/tier: Browser → shared analytics/executor → real Oracle journey,
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey, query-count guard: 5 panels give exactly 1 Bifrost read decision (`bifrost_read_decision_count` delta). Four panels share one exact read, and the fifth fails at planning. Concurrency is capped at `MAX_CONCURRENT_PANEL_READS = 4` via `buffer_unordered`, and deduplication is request-local, keyed by the exact `ExecutedQuery` (SQL, params, population) and run as the viewer. The 4-concurrent cap has no deterministic test yet.
 
 ### S04d — Failure and cancellation
 
@@ -321,7 +321,7 @@ Proof owner/tier: Browser → shared analytics/executor → real Oracle journey,
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: Same journey: a failing panel is `failed` while the others stay `populated`. Cancellation uses a request-scoped `CancellationToken` drop guard, so a superseded request (dropped connection) cancels its reads. A browser range-change cancellation journey is pending (UI).
 
 ### S05a — Consumer and visual closure
 

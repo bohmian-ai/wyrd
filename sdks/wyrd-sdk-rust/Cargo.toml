@@ -75,6 +75,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The event, session, and batch identities the RUM story mints.
+uuid = { workspace = true, features = ["v7"] }
 # Local judge, model upstream, and Operator hook the stories call through the
 # server.
 wiremock = { workspace = true }

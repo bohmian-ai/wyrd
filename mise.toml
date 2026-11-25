@@ -197,6 +197,15 @@ run = [
   "cargo nextest run --locked -p wyrd-cli --test cli -E 'test(/^github_journey::pg_tests::/)'",
 ]
 
+[tasks."test:rum:journey"]
+description = "Run the real-server Rust SDK browser RUM ingest, read, and source-map journeys"
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:rum:journey:inner'"
+
+[tasks."test:rum:journey:inner"]
+hide = true
+description = "Run the real-server Rust SDK RUM journeys with their lifecycle already provisioned"
+run = "cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'"
+
 [tasks."test:gateway:native"]
 description = "Run the real-server native Anthropic and Gemini gateway ingress journeys (Rust HTTP and official Python clients)"
 depends = ["py:setup"]

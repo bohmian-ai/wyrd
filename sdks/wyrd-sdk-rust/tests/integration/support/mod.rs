@@ -141,6 +141,12 @@ impl Deployment {
             .for_workload(root.uid.clone().expect("a registered root carries a uid"))
     }
 
+    /// The administrator's own fixture Service root, a registered exact
+    /// Service version.
+    pub fn admin_root(&self) -> &CardRef {
+        &self.admin_root
+    }
+
     /// The administrator's client run as its own fixture Service root.
     pub fn rooted_admin(&self) -> WyrdClient {
         self.rooted(&self.admin_key, &self.admin_root)

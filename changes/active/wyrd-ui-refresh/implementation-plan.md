@@ -160,8 +160,9 @@ Give each implementer this instruction with concrete paths and identities:
 
 > Work only in `<task-worktree>` on `<task-branch>` using `$wyrd-implement`
 > (and `$wyrd-ui` for UI). Implement `changes/active/wyrd-ui-refresh/tasks/<task>.md`
-> against its approved SPEC-wyrd-ui-refresh revision (revision-3 amendment
-> requires maintainer approval before execution). You own this task's complete
+> against its approved SPEC-wyrd-ui-refresh revision. Apply the maintainer hard
+> rules below (mock fidelity; UI Bifrost query audit) to every page and route you
+> add or touch. You own this task's complete
 > capability and its evidence. Other implementers are working in separate worktrees;
 > do not revert their changes. Follow the orchestrator's shared-file ownership and
 > real dependency handoffs. Run the task's ordered scenarios test-first and update
@@ -189,6 +190,12 @@ Supply the reviewer:
 - Exact task base and candidate commits, actual cumulative diff and scenario evidence.
 - Integrated predecessor identities and any prior review/finding/remediation paths.
 - Applicable authority and scoped owners; no requested verdict.
+- The maintainer hard rules below as review criteria. An unjustified mock difference
+  is a finding. For every UI route that reads Bifrost, the reviewer independently
+  counts the actual queries per page load and interaction from the load functions and
+  BFF routes. It reports fan-out, repeated reads, missing tenant/time pruning
+  predicates, aggregation outside SQL, inexact aggregates or a missing query-count
+  regression test.
 
 Use an immutable review checkout/detached worktree where practical; the task source
 must not change during review. Reports/remediation files go under a new packet
@@ -373,7 +380,9 @@ version ranges are allocated per task (wyrd-sql and vala-sql).
 
 ### Maintainer hard rules — 2026-11-25
 
-These bind every implementer and task review in this packet:
+These are implementation and review rules for every task in this packet. Implementers
+apply them (see Implementer invocation), and each Codex task review checks them
+(see Codex task review). They are packet rules, not repository skill changes:
 
 1. **The mock is the source of truth for implemented UIs.** Production pages are held
    against `design/mock/`. Mock elements are not dropped or simplified for convenience.

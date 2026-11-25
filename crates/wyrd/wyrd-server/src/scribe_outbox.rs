@@ -90,7 +90,7 @@ use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
+    ApprovalsTable, AuditLogTable, DomainTable, QueryProfilesTable, EvidenceTable, ExecutionEventsTable,
     ExecutionInputsTable, ExecutionOutputsTable, ResultsTable, SpansTable,
 };
 use wyrd_queue::variant::EncodedVariant;
@@ -224,6 +224,12 @@ pub enum ScribeWrite {
     /// pays for the projection; `None` when the decision could not be
     /// projected, which the sink counts lost.
     Audit(Option<StagedRow>),
+    /// One profiled query's executed profile, staged as its
+    /// `bifrost.system.query_profiles` row carrying the query's subject,
+    /// actor, and request; `None` when the profile could not be projected,
+    /// which the sink counts lost. Nothing awaits it: a lost profile leaves
+    /// the query's result unchanged and its reopen reports it not recorded.
+    QueryProfile(Option<StagedRow>),
     /// One gateway call's validated analytical record, its objects already
     /// persisted.
     Capture(Box<CallCapture>),
@@ -505,6 +511,11 @@ impl ScribeWrite {
                 attribution: Attribution::unresolved(),
                 part: Part::Row(row.clone().ok_or("projection")?),
             }]),
+            Self::QueryProfile(row) => Ok(vec![Rows {
+                table: ScribeTable::QueryProfiles,
+                attribution: Attribution::unresolved(),
+                part: Part::Row(row.clone().ok_or("projection")?),
+            }]),
             // Captures are projected in bulk by `ScribeSink::frames`, never
             // one call at a time.
             Self::Capture(_) => Ok(Vec::new()),
@@ -655,6 +666,7 @@ impl ScribeWrite {
                 .find(|row| ScribeTable::from_fqn(row.table) == Some(ScribeTable::Results))
                 .map(|row| &row.row)?,
             Self::Audit(_)
+            | Self::QueryProfile(_)
             | Self::Capture(_)
             | Self::ServerSpans { .. }
             | Self::Object { .. }
@@ -675,13 +687,16 @@ impl ScribeWrite {
     }
 }
 
-/// The destinations the Scribe outbox writes: retained audit history, the two
+/// The destinations the Scribe outbox writes: retained audit history and
+/// executed query profiles, the two
 /// gateway capture tables, the four Verifier tables, and the storage object
 /// inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeTable {
     /// `bifrost.system.audit_log`, one row per authorization decision.
     AuditLog,
+    /// `bifrost.system.query_profiles`, one row per profiled query.
+    QueryProfiles,
     /// `bifrost.gateway.calls`, one row per captured call.
     Calls,
     /// `bifrost.traces.spans`, one span per captured attempt or server span.
@@ -708,8 +723,9 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::AuditLog,
+        Self::QueryProfiles,
         Self::Calls,
         Self::Spans,
         Self::Results,
@@ -726,6 +742,7 @@ impl ScribeTable {
     pub const fn fqn(self) -> &'static str {
         match self {
             Self::AuditLog => "bifrost.system.audit_log",
+            Self::QueryProfiles => "bifrost.system.query_profiles",
             Self::Calls => "bifrost.gateway.calls",
             Self::Spans => "bifrost.traces.spans",
             Self::Results => "bifrost.verification.results",
@@ -753,6 +770,9 @@ impl ScribeTable {
     fn table_ref(self) -> TableRef {
         match self {
             Self::AuditLog => TableRef::new(BifrostNamespace::Audit, AuditLogTable::NAME),
+            Self::QueryProfiles => {
+                TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME)
+            }
             Self::Calls => TableRef::new(BifrostNamespace::Gateway, CallsTable::NAME),
             Self::Spans => TableRef::new(BifrostNamespace::Traces, SpansTable::NAME),
             Self::Results => TableRef::new(BifrostNamespace::Verification, ResultsTable::NAME),
@@ -1760,7 +1780,7 @@ impl Chunk {
     ) -> Result<Vec<(ScribeBatch, BTreeSet<usize>)>, arrow::error::ArrowError> {
         let rows = Part::dense(self.rows())?;
         let rows = match self.table {
-            ScribeTable::AuditLog => rows,
+            ScribeTable::AuditLog | ScribeTable::QueryProfiles => rows,
             _ => self.attributed(&rows)?,
         };
         let mut ranges = Vec::new();
@@ -2175,7 +2195,9 @@ impl OutboxSink for ScribeSink {
         let execution;
         let key = match item {
             ScribeWrite::Capture(capture) => Some(capture.request_id()),
-            ScribeWrite::Audit(Some(row)) => row.text(WYRD_REQUEST_ID),
+            ScribeWrite::Audit(Some(row)) | ScribeWrite::QueryProfile(Some(row)) => {
+                row.text(WYRD_REQUEST_ID)
+            }
             ScribeWrite::Result { payload, .. } => payload
                 .rows()
                 .first()
@@ -2196,6 +2218,7 @@ impl OutboxSink for ScribeSink {
             }
             ScribeWrite::Status { row: Some(row), .. } => row.text("execution_id"),
             ScribeWrite::Audit(None)
+            | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
             | ScribeWrite::ServerSpans { .. } => None,
         };
@@ -2212,7 +2235,9 @@ impl OutboxSink for ScribeSink {
     /// [`StagedRow::owned_bytes`].
     fn weight(item: &ScribeWrite) -> usize {
         match item {
-            ScribeWrite::Audit(row) | ScribeWrite::Status { row, .. } => {
+            ScribeWrite::Audit(row)
+            | ScribeWrite::QueryProfile(row)
+            | ScribeWrite::Status { row, .. } => {
                 row.as_ref().map_or(0, StagedRow::owned_bytes)
             }
             ScribeWrite::Capture(capture) => capture.content_bytes(),

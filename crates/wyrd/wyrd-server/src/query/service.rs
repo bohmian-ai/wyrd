@@ -213,7 +213,10 @@ pub async fn stream_query(
         edge_timer.hand_off();
     }
     match state.bifrost.query_sql(context, request).await {
-        Ok(stream) => revalidated(&state, caller, stream).await,
+        Ok(stream) => {
+            let stream = recorded(&state, &caller, stream);
+            revalidated(&state, caller, stream).await
+        }
         // Oracle took the authoritative object decision against its resolved
         // scan set. The tenant and principal are verified here, so the refusal
         // is recorded on the same audited boundary as a coarse route denial.
@@ -222,6 +225,38 @@ pub async fn stream_query(
         }
         Err(other) => Err(other.into()),
     }
+}
+
+/// Stages the executed profile a profiled query's terminal frame carries as
+/// its `bifrost.system.query_profiles` row, attributed to `caller`, and
+/// passes every frame through unchanged.
+///
+/// Staging never blocks or fails the stream: a profile the outbox sheds, or
+/// one that cannot be projected, is counted lost, and its reopen reports it
+/// not recorded. The query's own result and terminal outcome are unaffected.
+fn recorded(state: &AppState, caller: &Caller, mut stream: OracleQueryStream) -> OracleQueryStream {
+    use futures_util::StreamExt as _;
+    use wyrd_spec::vala::api::QueryStreamFrame;
+
+    let outbox = std::sync::Arc::clone(state.scribe_outbox());
+    let (tenant, attribution) = (caller.data_tenant_id, caller.attribution());
+    stream.frames = Box::pin(stream.frames.inspect(move |frame| {
+        if let Ok(QueryStreamFrame::Terminal(terminal)) = frame
+            && let Some(profile) = terminal.profile.as_deref()
+        {
+            let row = vala_bifrost_redux::tables::audit::stage_query_profile(
+                profile,
+                attribution,
+                chrono::Utc::now(),
+            )
+            .inspect_err(|error| {
+                tracing::error!(%error, request_id = %profile.request_id, "an executed query profile cannot be staged");
+            })
+            .ok();
+            outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(row));
+        }
+    }));
+    stream
 }
 
 /// Binds an admitted stream to the authority its request was authorized

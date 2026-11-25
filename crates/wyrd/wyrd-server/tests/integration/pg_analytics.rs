@@ -17,7 +17,7 @@ use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 ///
 /// # Panics
 /// Panics when the request cannot be built, the route fails to respond, or
-/// the body is not JSON.
+/// a non-empty body is not JSON; an empty body is `null`.
 async fn send(
     server: &WyrdTestServer,
     jwt: &str,
@@ -39,10 +39,12 @@ async fn send(
     let bytes = to_bytes(response.into_body(), 1 << 22)
         .await
         .expect("response body reads");
-    (
-        status,
-        serde_json::from_slice(&bytes).expect("response body is JSON"),
-    )
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("response body is JSON")
+    };
+    (status, body)
 }
 
 /// Bootstrap a user holding `roles` and return its id and access token.
@@ -408,7 +410,9 @@ async fn sharing_never_publishes_a_private_dependency() {
 }
 
 /// Archiving a query blocks new placements while existing pins keep
-/// resolving. A tenant asset manager recovers maintenance without gaining
+/// resolving. Deactivating the creator deletes nothing and publishes
+/// nothing: a teammate's grant keeps working, the maintainer is unchanged,
+/// and an unshared viewer still cannot see it. A tenant asset manager recovers maintenance without gaining
 /// any data authority: they cannot create or run analytics.
 ///
 /// # Panics
@@ -416,7 +420,10 @@ async fn sharing_never_publishes_a_private_dependency() {
 #[tokio::test(flavor = "current_thread")]
 async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
     let server = start().await;
-    let (_, alice) = user(&server, "ar-alice", &["editor"]).await;
+    let (alice_id, alice) = user(&server, "ar-alice", &["editor"]).await;
+    let (bob, bob_jwt) = user(&server, "ar-bob", &["viewer"]).await;
+    let (_, dave) = user(&server, "ar-dave", &["viewer"]).await;
+    let (_, admin) = user(&server, "ar-admin", &["admin"]).await;
     let (carol, carol_jwt) = user(&server, "ar-carol", &["analytics_manager"]).await;
     let q = created(&server, &alice, "q", query(SPANS)).await;
     let c = created(
@@ -456,6 +463,58 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
     .await;
     assert_eq!(status, StatusCode::OK, "{run}");
     assert_eq!(run["outcome"]["state"], "populated", "{run}");
+
+    let (status, shared) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{c}/access"),
+        Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+
+    let (status, revoked) = send(
+        &server,
+        &admin,
+        Method::POST,
+        &format!("/v1/principals/{alice_id}/revoke"),
+        Some(json!({"principal_kind": "user", "reason": "left the team"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let (status, kept) = send(
+        &server,
+        &bob_jwt,
+        Method::POST,
+        "/v1/analytics/execute",
+        Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(
+        kept["outcome"]["state"], "populated",
+        "a deactivated creator's shared chart keeps its archived pin: {kept}"
+    );
+    let (status, orphan) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{c}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{orphan}");
+    assert_eq!(orphan["summary"]["maintainer"], alice_id.to_string());
+    let (status, unpublished) = send(
+        &server,
+        &dave,
+        Method::GET,
+        &format!("/v1/analytics/assets/{c}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unpublished}");
 
     let (status, recovered) = send(
         &server,

@@ -1406,6 +1406,7 @@ impl AppState {
                 deployment_profile: config.deployment_profile,
                 role: config.role,
                 limits: config.limits.into_state(),
+                query_profile_retention: config.bifrost.oracle.query_profile_retention(),
             },
             postgres: dependencies.postgres,
             storage: dependencies.storage,

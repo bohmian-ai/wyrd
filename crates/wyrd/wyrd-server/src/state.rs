@@ -2207,6 +2207,8 @@ pub struct ServerSettings {
     pub role: ServerTarget,
     /// Request-shaping limits for the router middleware stack.
     pub limits: LimitsConfig,
+    /// How long an executed query profile stays reopenable from history.
+    pub query_profile_retention: std::time::Duration,
 }
 
 impl ServerSettings {

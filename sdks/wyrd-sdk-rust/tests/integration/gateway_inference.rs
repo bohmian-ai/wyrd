@@ -31,6 +31,7 @@ use wyrd_ai::state::WyrdState;
 use crate::support::{Deployment, ancestry, declare, declared, pull, runtime_account};
 
 mod pricing;
+mod status;
 
 /// The provider key the operator submits; only the upstream may see it.
 const PROVIDER_KEY: &str = "sk-native-upstream";

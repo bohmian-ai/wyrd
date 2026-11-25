@@ -789,6 +789,8 @@ export function overviewExecutor(
     run: (requests) =>
       Promise.resolve(
         requests.map((request) => {
+          if (request.op === 'cards.list' && request.kind === 'Service')
+            return { ok: true, value: { items: empty ? [] : [{ name: 'checkout', version: 'v1.0.0', kind: 'Service', description: 'Checkout API' }], next_cursor: null } };
           if (request.op !== 'bifrost.query') return { ok: false, problem: { code: 'WYRD_SPEC_400_VALIDATION', title: 'Unexpected read', status: 400 } };
           const problem = refuse[signalOf(request.sql)];
           return problem ? { ok: false, problem } : { ok: true, value: answer(request.sql) };

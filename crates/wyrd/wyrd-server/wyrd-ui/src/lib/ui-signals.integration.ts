@@ -189,7 +189,7 @@ export const OVERVIEW_RANGE = { from: '2026-10-20T00:00:00.000Z', to: '2026-10-2
 
 /**
  * Observe Overview evidence over {@link OVERVIEW_RANGE}, as `apiKey`, then
- * published. `checkout` v1.0.0 in production sends nine root spans of 100 ms
+ * published. `checkout` 1.0.0 in production sends nine root spans of 100 ms
  * at 01:00, each with a nested `checkout` server span and an `inventory`
  * child, the last root failing; its first trace is exported twice. `checkout`
  * v1.1.0 in staging sends one failing 1000 ms root at 03:00. `inventory`
@@ -222,14 +222,14 @@ export async function seedOverview(server: { baseUrl: string; flushBifrost(): vo
   const inventory = production.map((n) => span(trace(n), `c${'0'.repeat(13)}${String(n).padStart(2, '0')}`, `b${'0'.repeat(13)}${String(n).padStart(2, '0')}`, 'GET /stock', second(n), 20, 1));
   const traces = {
     resourceSpans: [
-      { resource: resource('checkout', 'v1.0.0', 'production'), scopeSpans: [{ scope, spans: checkout }] },
+      { resource: resource('checkout', '1.0.0', 'production'), scopeSpans: [{ scope, spans: checkout }] },
       { resource: resource('inventory', 'v3.2.0', 'production'), scopeSpans: [{ scope, spans: inventory }] },
       { resource: resource('checkout', 'v1.1.0', 'staging'), scopeSpans: [{ scope, spans: [span(trace(9), 'a000000000000009', '', 'POST /checkout', '2026-10-20T03:00:00Z', 1000, 2)] }] }
     ]
   };
   await exportOtlp(server, apiKey, '/v1/traces', traces);
   // A retried export of the first trace's root: one observed root, never two requests.
-  await exportOtlp(server, apiKey, '/v1/traces', { resourceSpans: [{ resource: resource('checkout', 'v1.0.0', 'production'), scopeSpans: [{ scope, spans: [checkout[0]] }] }] });
+  await exportOtlp(server, apiKey, '/v1/traces', { resourceSpans: [{ resource: resource('checkout', '1.0.0', 'production'), scopeSpans: [{ scope, spans: [checkout[0]] }] }] });
   const log = (severityNumber: number, severityText: string, at: string) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber, severityText, body: { stringValue: severityText } });
   await exportOtlp(server, apiKey, '/v1/logs', {
     resourceLogs: [{ resource: resource('ledger', 'v0.4.0', 'production'), scopeLogs: [{ scope, logRecords: [log(17, 'ERROR', '2026-10-20T02:00:00Z'), log(9, 'INFO', '2026-10-20T02:05:00Z')] }] }]

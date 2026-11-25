@@ -1194,6 +1194,8 @@ export interface ObserveOverviewProps {
   readonly metrics: Loaded<QueryResult>;
   readonly failures: Loaded<QueryResult>;
   readonly choices: { readonly traces: Loaded<QueryResult>; readonly logs: Loaded<QueryResult>; readonly metrics: Loaded<QueryResult> };
+  /** Registered Service descriptions by `name@version`; a refused or failed Card read leaves it empty. */
+  readonly descriptions: Readonly<Record<string, string>>;
 }
 
 /** Rows a per-Service section reads: 200 shown, the 201st only reports that more exist. */
@@ -1338,21 +1340,27 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
 }
 
 /**
- * Load the Observe Overview in one batch of five independent reads, as the
- * context's principal: the roots (every chart and the totals), the Services,
- * the logs, the metrics and the failures. Each signal's choices come from its
- * own per-Service read, never a read of their own. A refused or failed read
- * stops only its own sections.
+ * Load the Observe Overview in one batch of six independent reads, as the
+ * context's principal: five Bifrost reads (the roots for every chart and the
+ * totals, the Services, the logs, the metrics and the failures) and one page
+ * of Service Cards for each Service's description. Each signal's choices come
+ * from its own per-Service read, never a read of their own. A refused or
+ * failed read stops only its own sections; without Cards a row has no
+ * description.
  */
 export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
-  const reads = [plans.roots, plans.services, plans.logs, plans.metrics, plans.failures];
-  const [roots, services, logs, metrics, failures] = await context.executor.run(
-    reads.map((each) => query(each.sql, each.params)),
+  const read = (plan: { readonly sql: string; readonly params: readonly QueryParam[] }) => query(plan.sql, plan.params);
+  // ponytail: one page of Service Cards; a tenant past OVERVIEW_SERVICES registered Services loses later descriptions.
+  const listed = { op: 'cards.list', kind: 'Service', include_prerelease: true, limit: OVERVIEW_SERVICES, cursor: null } as const;
+  const [roots, services, logs, metrics, failures, cards] = await context.executor.run(
+    [read(plans.roots), read(plans.services), read(plans.logs), read(plans.metrics), read(plans.failures), listed],
     context.signal
   );
+  const descriptions: Record<string, string> = {};
+  if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
   const charts: Record<'requests' | 'errorRate' | 'latency', Extract<ChartInput, { type: 'timeseries' }>> = {
     requests: { type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range },
     errorRate: { type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range },
@@ -1405,7 +1413,8 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
       traces: services.ok ? section(flagged(services.value, [], ['service_name', 'deployment_environment']), 'No span in this range.') : failed(services.problem),
       logs: logRead.choices,
       metrics: metricRead.choices
-    }
+    },
+    descriptions
   };
 }
 

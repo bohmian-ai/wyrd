@@ -704,7 +704,7 @@ test('TASK-002: Overview counts each observed root once and pools its latency', 
   }
   // Each Service counts the roots of the traces it took part in; inventory never sends a root.
   expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
-    ['checkout', 'v1.0.0', 'production', 9, 1],
+    ['checkout', '1.0.0', 'production', 9, 1],
     ['checkout', 'v1.1.0', 'staging', 1, 1],
     ['inventory', 'v3.2.0', 'production', 9, 1]
   ]);

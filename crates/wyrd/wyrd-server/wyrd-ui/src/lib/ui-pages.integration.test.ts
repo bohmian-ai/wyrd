@@ -741,6 +741,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   const tenant = 'ui-overview';
   const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
   await seedOverview(server, adminKey);
+  await (await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) })).declareFromPath(fixture('cards/ui_cards/checkout-service.yaml'));
   const page = await signIn(ui.browser, ui.base, tenant, adminKey);
   const base = `/t/${tenant}`;
   const range = `from=${encodeURIComponent(OVERVIEW_RANGE.from)}&to=${encodeURIComponent(OVERVIEW_RANGE.to)}`;
@@ -846,7 +847,9 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   await page.waitForURL((url) => url.searchParams.get('trace') === `${'e'.repeat(30)}09`);
   await expect.poll(() => page.getByRole('dialog').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
   await page.goBack();
-  expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=v1.0.0`);
+  expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=1.0.0`);
+  // The registered Service names what it is beside its version, from the same page of Service Cards.
+  expect(await row.getByTestId('service-what').textContent()).toBe('Checkout API · 1.0.0');
 
   // S02b: a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
   const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
@@ -2280,8 +2283,12 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     const narrowed = page.url();
     // Leaving while it is read closes its upstream queries too.
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    // The Overview it opens reads grouped queries of its own; the gate lets those through.
+    gate.hold(false);
+    for (const answer of gate.held.slice(2 * population)) answer.release();
     await page.waitForURL(/\/observe/);
     expect(await ended(gate.held.slice(population, 2 * population))).toEqual(Array(population).fill('abandoned'));
+    gate.hold(true);
     // Back to that filter: nothing settled for it, so its list is shown with its support explicitly loading, until it settles.
     await page.goBack();
     await page.waitForURL(narrowed);
@@ -2321,9 +2328,10 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     expect(kinds(gate.held.slice(2))).toEqual(['cards', 'sql']);
     await expect.poll(() => Promise.all(gate.held.slice(0, 2).map(outcome))).toEqual(['abandoned', 'abandoned']);
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    gate.hold(false);
+    for (const answer of gate.held.slice(4)) answer.release();
     await page.waitForURL(/\/observe/);
     await expect.poll(() => Promise.all(gate.held.slice(2, 4).map(outcome))).toEqual(['abandoned', 'abandoned']);
-    gate.hold(false);
     for (const answer of gate.held) answer.release();
 
     // Live waits for its support before its next refresh, and stops when paused or left.

@@ -254,7 +254,7 @@
             <tbody>
               {#each rows as row (JSON.stringify([row.name, row.version, row.env]))}
                 <tr data-service={row.name} data-env={row.env ?? ''}>
-                  <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}<span class="muted small mono">{row.version}</span>{/if}</td>
+                  <td class="svc"><a href={serviceHref(row)} data-testid="service-link">{row.name}</a>{#if row.version}{@const what = ov.descriptions[`${row.name}@${row.version}`]}<span class="muted small" data-testid="service-what">{#if what}{`${what} · `}{/if}<span class="mono">{row.version}</span></span>{/if}</td>
                   <td>{row.env ?? '—'}</td>
                   <td class="num">{#if row.requests !== undefined}{fmtNumber(row.requests)}{:else if unread(ov.services)}<span class="unknown">{why(ov.services)}</span>{:else}<span class="unknown">No traces</span>{/if}</td>
                   <td class="num">{row.errors === undefined ? '—' : fmtNumber(row.errors)}</td>

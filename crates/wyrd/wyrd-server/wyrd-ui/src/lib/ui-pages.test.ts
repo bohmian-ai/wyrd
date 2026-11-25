@@ -1709,13 +1709,21 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
-  // One load is five reads in one batch: roots, Services, logs, metrics and failures; the choices ride on the per-Service reads.
+  // One load is one batch of six reads: five Bifrost reads (roots, Services, logs, metrics, failures; the choices ride on the
+  // per-Service reads) and one page of Service Cards for the descriptions, never a read per row.
   const batches: (readonly WireRequest[])[] = [];
   const counted = overviewExecutor();
-  (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page.unmount();
-  expect(batches.map((batch) => batch.length)).toEqual([5]);
-  // Every read carries the resolved range, so Bifrost prunes to its partitions.
-  expect(batches[0].every((request) => request.op === 'bifrost.query' && request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
+  const described = (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page;
+  expect(batches.map((batch) => batch.length)).toEqual([6]);
+  const bifrost = batches[0].filter((request) => request.op === 'bifrost.query');
+  expect(bifrost).toHaveLength(5);
+  // Every Bifrost read carries the resolved range, so Bifrost prunes to its partitions.
+  expect(bifrost.every((request) => request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
+  expect(batches[0].filter((request) => request.op === 'cards.list')).toEqual([expect.objectContaining({ kind: 'Service', limit: 200 })]);
+  // A registered Service names what it is beside its version; one without a description shows the version alone.
+  expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
+  expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);
+  described.unmount();
   // Logs refused and metrics failing leave every trace section working, each with its own state.
   const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
   const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;

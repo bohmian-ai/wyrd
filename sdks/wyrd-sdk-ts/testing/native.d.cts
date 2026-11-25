@@ -593,6 +593,17 @@ export interface NativeTestServerOptions {
    * Google; omitted keeps the real provider.
    */
   googleIssuer?: string
+  /**
+   * `true` makes the server self-collect its safe diagnostics, as
+   * `WYRD_SELF_COLLECT_SERVER_TRACES` does; omitted, it collects none.
+   */
+  selfCollectServerTraces?: boolean
+  /**
+   * The Prometheus-compatible HTTP API base the platform metric panels
+   * read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
+   * unconfigured.
+   */
+  platformMetricsUrl?: string
 }
 
 /**

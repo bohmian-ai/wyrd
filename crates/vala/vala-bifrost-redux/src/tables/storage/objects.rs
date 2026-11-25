@@ -40,6 +40,8 @@ pub enum ObjectOrigin {
     FileUpload,
     /// A server-written immutable Card envelope.
     CardEnvelope,
+    /// A private browser RUM source map.
+    RumSource,
 }
 
 impl ObjectOrigin {
@@ -50,15 +52,21 @@ impl ObjectOrigin {
             Self::CardFile => "card_file",
             Self::FileUpload => "file_upload",
             Self::CardEnvelope => "card_envelope",
+            Self::RumSource => "rum_source",
         }
     }
 
     /// Parse a stored `origin` spelling; `None` for any other text.
     #[must_use]
     pub fn parse(stored: &str) -> Option<Self> {
-        [Self::CardFile, Self::FileUpload, Self::CardEnvelope]
-            .into_iter()
-            .find(|origin| origin.as_str() == stored)
+        [
+            Self::CardFile,
+            Self::FileUpload,
+            Self::CardEnvelope,
+            Self::RumSource,
+        ]
+        .into_iter()
+        .find(|origin| origin.as_str() == stored)
     }
 }
 
@@ -136,6 +144,7 @@ mod tests {
             ObjectOrigin::CardFile,
             ObjectOrigin::FileUpload,
             ObjectOrigin::CardEnvelope,
+            ObjectOrigin::RumSource,
         ] {
             assert_eq!(ObjectOrigin::parse(origin.as_str()), Some(origin));
         }

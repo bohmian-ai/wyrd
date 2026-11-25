@@ -20,6 +20,7 @@ use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{
     DataType, Field, Float64Type, Int64Type, Schema, SchemaRef, TimestampMicrosecondType,
 };
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -31,6 +32,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::DomainTable as _;
 use vala_bifrost_redux::tables::RumEventsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
+use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState};
 use wyrd_queue::variant::{EncodedVariant, variant_cell_to_json};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_runtime::{Action, Permission, Resource};
@@ -63,6 +65,7 @@ use super::source_map::{SourceMap, parse_stack, url_path};
 use super::sql::{EVENTS, RumSql};
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::components::storage::inventory::{ObjectFact, ObjectInventory};
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::scribe_outbox::{ScribeTable, ScribeWrite, fenced_batch_id};
 use crate::state::AppState;
@@ -319,12 +322,8 @@ impl<'s> Rum<'s> {
             .await
             .map_err(unavailable)?;
         for artifact in &artifacts {
-            self.delete_object(
-                caller.data_tenant_id,
-                row.application_id,
-                artifact.artifact_id,
-            )
-            .await?;
+            self.delete_object(caller, row.application_id, artifact.artifact_id)
+                .await?;
         }
         rum::delete_rum_application(&mut conn, name.as_str())
             .await
@@ -518,13 +517,22 @@ impl<'s> Rum<'s> {
             application.application_id,
             artifact_id,
         );
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let digest = Sha256::digest(&bytes);
+        let sha256 = hex::encode(digest);
         let size_bytes = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
         self.state
             .storage
             .put_object(&path, bytes)
             .await
             .map_err(unavailable)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
+        self.record(
+            caller,
+            application.application_id,
+            artifact_id,
+            Some((&encoded, size_bytes)),
+        )
+        .await?;
         let mut conn = self.conn(caller).await?;
         let (row, superseded) = rum::replace_rum_source_artifact(
             &mut conn,
@@ -543,7 +551,7 @@ impl<'s> Rum<'s> {
         .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
         for old in superseded {
-            self.delete_object(caller.data_tenant_id, application.application_id, old)
+            self.delete_object(caller, application.application_id, old)
                 .await?;
         }
         Self::artifact(row)
@@ -615,23 +623,57 @@ impl<'s> Rum<'s> {
             return Err(not_found("source artifact", &artifact_id.to_string()));
         }
         conn.commit().await.map_err(unavailable)?;
-        self.delete_object(caller.data_tenant_id, application.application_id, id)
+        self.delete_object(caller, application.application_id, id)
             .await
     }
 
-    /// Removes one artifact's private object; an absent object is gone already.
+    /// Records `artifact_id`'s completion or deletion in the tenant object
+    /// inventory, so storage accounting and cleanup see the private object.
+    async fn record(
+        &self,
+        caller: &Caller,
+        application_id: Uuid,
+        artifact_id: Uuid,
+        completed: Option<(&str, i64)>,
+    ) -> Result<(), WyrdError> {
+        let path = tenant_path::rum_source(caller.data_tenant_id, application_id, artifact_id);
+        let fact = ObjectFact {
+            storage_path: path.full,
+            upload_id: Some(artifact_id.to_string()),
+            backend: self.state.storage.backend().to_string(),
+            sha256: completed.map(|(sha256, _)| sha256.to_owned()),
+            size_bytes: completed.map_or(0, |(_, size)| size),
+            content_type: completed.map(|_| "application/json".to_owned()),
+            sse_marker: None,
+            origin: ObjectOrigin::RumSource,
+            card_uid: None,
+            relative_path: None,
+            state: if completed.is_some() {
+                ObjectState::Completed
+            } else {
+                ObjectState::Deleted
+            },
+        };
+        ObjectInventory::new(self.state)
+            .record(caller.data_tenant_id, caller.attribution(), &[fact])
+            .await
+    }
+
+    /// Removes one artifact's private object, an absent object being gone
+    /// already, and records the deletion in the object inventory.
     async fn delete_object(
         &self,
-        tenant: DataTenantId,
+        caller: &Caller,
         application_id: Uuid,
         artifact_id: Uuid,
     ) -> Result<(), WyrdError> {
-        let path = tenant_path::rum_source(tenant, application_id, artifact_id);
+        let path = tenant_path::rum_source(caller.data_tenant_id, application_id, artifact_id);
         self.state
             .storage
             .delete_object(&path)
             .await
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+        self.record(caller, application_id, artifact_id, None).await
     }
 
     /// The wire view of a stored artifact.

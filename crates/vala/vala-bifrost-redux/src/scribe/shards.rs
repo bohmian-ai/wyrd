@@ -3784,6 +3784,18 @@ struct GroupWalLane {
     ownership: ScribeOwnership,
 }
 
+/// What a finished append stage hands back to the coordinator.
+struct AppendedGroup {
+    /// The group as written. Its outcome is final unless `sync` is set.
+    written: WrittenGroup,
+    /// The lane and every segment the group's one sync covers, set only when
+    /// every SLICE and COMMIT record was written.
+    sync: Option<(
+        GroupWalLane,
+        HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
+    )>,
+}
+
 /// What a finished WAL stage hands back to the coordinator.
 struct WrittenGroup {
     /// Every segment the group wrote, under each seal key that must retain it.
@@ -3826,8 +3838,11 @@ struct FencedGroup {
 
 /// The stage one dispatched group is in.
 enum GroupStage {
-    /// Its WAL write and sync are running.
-    Writing(StageFuture<WrittenGroup>),
+    /// Its conversions and WAL SLICE and COMMIT writes are running. Only one
+    /// dispatched group appends at a time, so WAL order is dispatch order.
+    Appending(StageFuture<AppendedGroup>),
+    /// Its WAL sync is running; the younger group may append meanwhile.
+    Syncing(StageFuture<WrittenGroup>),
     /// Durable and waiting for the older group to settle before fencing.
     Synced {
         /// The durable group.
@@ -3877,7 +3892,9 @@ enum GroupSlot {
 
 /// A completed stage, taken from its slot.
 enum StageDone {
-    /// A WAL stage finished.
+    /// An append stage finished.
+    Appended(Box<AppendedGroup>),
+    /// A WAL sync stage finished, or an append stage that needs no sync.
     Written(WrittenGroup),
     /// A fence stage finished.
     Fenced(FencedGroup),
@@ -3941,8 +3958,10 @@ impl GroupCollection {
 
 /// The shard's bounded two-group write pipeline.
 ///
-/// At most two groups are dispatched. One WAL stage runs at a time, and only
-/// the older group fences or publishes, so groups settle in dispatch order.
+/// At most two groups are dispatched. One group appends to the WAL at a
+/// time, so the younger group appends while the older one syncs or fences,
+/// and only the older group fences or publishes, so groups settle in
+/// dispatch order.
 /// Control commands that mutate the generation wait in `deferred` until no
 /// group is dispatched.
 #[derive(Default)]
@@ -3973,15 +3992,20 @@ impl GroupPipeline {
         [&self.older, &self.newer]
             .into_iter()
             .flatten()
-            .any(|group| matches!(group.stage, GroupStage::Writing(_) | GroupStage::Fencing(_)))
+            .any(|group| {
+                matches!(
+                    group.stage,
+                    GroupStage::Appending(_) | GroupStage::Syncing(_) | GroupStage::Fencing(_)
+                )
+            })
     }
 
-    /// Whether a dispatched group's WAL stage is running.
-    fn is_writing(&self) -> bool {
+    /// Whether a dispatched group is appending to the WAL.
+    fn is_appending(&self) -> bool {
         [&self.older, &self.newer]
             .into_iter()
             .flatten()
-            .any(|group| matches!(group.stage, GroupStage::Writing(_)))
+            .any(|group| matches!(group.stage, GroupStage::Appending(_)))
     }
 
     /// JSON-equivalent and Arrow bytes the dispatched groups have written but
@@ -4040,7 +4064,13 @@ impl GroupPipeline {
     async fn stage_done(slot: &mut Option<DispatchedGroup>) -> (GroupMeta, StageDone) {
         std::future::poll_fn(|context| {
             let done = match slot.as_mut().map(|group| &mut group.stage) {
-                Some(GroupStage::Writing(stage)) => stage
+                Some(GroupStage::Appending(stage)) => stage
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                    .poll(context)
+                    .map(|appended| StageDone::Appended(Box::new(appended))),
+                Some(GroupStage::Syncing(stage)) => stage
                     .get_mut()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut()
@@ -4167,7 +4197,7 @@ impl ShardOwner {
             ingress_cpu: self.ingress_cpu.clone(),
             ownership: self.memory_ownership.clone(),
         };
-        let stage = GroupStage::Writing(std::sync::Mutex::new(Box::pin(Self::write_and_sync(
+        let stage = GroupStage::Appending(std::sync::Mutex::new(Box::pin(Self::append_group(
             lane,
             planned?,
             GroupStages::default(),
@@ -4203,7 +4233,7 @@ impl ShardOwner {
     async fn dispatch_next(&mut self) -> bool {
         if !self.pipeline.deferred.is_empty()
             || self.pressure_receiver.has_changed().unwrap_or(false)
-            || self.pipeline.is_writing()
+            || self.pipeline.is_appending()
             || self.pipeline.newer.is_some()
         {
             return false;
@@ -4304,75 +4334,42 @@ impl ShardOwner {
 
     /// Applies one completed stage on the coordinator.
     ///
-    /// A finished WAL stage registers every segment it wrote, then either
-    /// waits durable in its slot or settles as refused. A finished fence
-    /// settles the oldest group. Either way the younger group moves into the
-    /// freed oldest slot and fences once durable. Returns the result of a
-    /// group that settled or was retained.
+    /// A finished append stage starts the group's sync in its slot, which
+    /// frees the WAL for the younger group's appends. A finished WAL stage
+    /// registers every segment it wrote, then either waits durable in its
+    /// slot or settles as refused. A finished fence settles the oldest group.
+    /// Either way the younger group moves into the freed oldest slot and
+    /// fences once durable. Returns the result of a group that settled or
+    /// was retained.
     fn finish_stage(
         &mut self,
         slot: GroupSlot,
-        mut meta: GroupMeta,
+        meta: GroupMeta,
         done: StageDone,
     ) -> Option<Result<(), ScribeError>> {
         let result = match done {
-            StageDone::Written(WrittenGroup {
-                segments,
-                result,
-                stages,
-            }) => {
-                for (seal_key, segment) in segments {
-                    self.wal_segments
-                        .entry(seal_key)
-                        .or_default()
-                        .entry(segment.path().to_path_buf())
-                        .or_insert(segment);
+            StageDone::Appended(appended) => match *appended {
+                AppendedGroup {
+                    written,
+                    sync: Some((lane, touched)),
+                } => {
+                    self.pipeline.place(
+                        slot,
+                        DispatchedGroup {
+                            meta,
+                            stage: GroupStage::Syncing(std::sync::Mutex::new(Box::pin(
+                                Self::sync_appended(lane, touched, written),
+                            ))),
+                        },
+                    );
+                    None
                 }
-                match result {
-                    WalStageResult::Refused(error) => {
-                        self.release_requests(meta.requests);
-                        Some(Err(error))
-                    }
-                    WalStageResult::Written {
-                        mut state,
-                        synced: Err(error),
-                        ..
-                    } => {
-                        if self.memory_ownership.is_poisoned() {
-                            self.release_requests(std::mem::take(&mut meta.requests));
-                            self.pipeline.place(
-                                slot,
-                                DispatchedGroup {
-                                    meta,
-                                    stage: GroupStage::Retained { _charged: state },
-                                },
-                            );
-                        } else {
-                            self.refuse_group(&mut state, &error);
-                            self.release_requests(meta.requests);
-                        }
-                        Some(Err(error))
-                    }
-                    WalStageResult::Written {
-                        state,
-                        commits,
-                        synced: Ok(()),
-                    } => {
-                        self.pipeline.place(
-                            slot,
-                            DispatchedGroup {
-                                meta,
-                                stage: GroupStage::Synced {
-                                    state,
-                                    commits,
-                                    stages,
-                                },
-                            },
-                        );
-                        None
-                    }
-                }
-            }
+                AppendedGroup {
+                    written,
+                    sync: None,
+                } => self.finish_written(slot, meta, written),
+            },
+            StageDone::Written(written) => self.finish_written(slot, meta, written),
             StageDone::Fenced(fenced) => {
                 let result = self.complete_fenced_group(meta.cycle, fenced);
                 self.release_requests(meta.requests);
@@ -4387,6 +4384,74 @@ impl ShardOwner {
             self.pipeline.layouts.clear();
         }
         result.or(retained)
+    }
+
+    /// Applies one finished WAL stage: registers every segment the group
+    /// wrote, then either places the group durable in `slot` or settles it as
+    /// refused, retaining it when the shard has failed closed. Returns the
+    /// result of a group that settled or was retained.
+    fn finish_written(
+        &mut self,
+        slot: GroupSlot,
+        mut meta: GroupMeta,
+        written: WrittenGroup,
+    ) -> Option<Result<(), ScribeError>> {
+        let WrittenGroup {
+            segments,
+            result,
+            stages,
+        } = written;
+        for (seal_key, segment) in segments {
+            self.wal_segments
+                .entry(seal_key)
+                .or_default()
+                .entry(segment.path().to_path_buf())
+                .or_insert(segment);
+        }
+        match result {
+            WalStageResult::Refused(error) => {
+                self.release_requests(meta.requests);
+                Some(Err(error))
+            }
+            WalStageResult::Written {
+                mut state,
+                synced: Err(error),
+                ..
+            } => {
+                if self.memory_ownership.is_poisoned() {
+                    self.release_requests(std::mem::take(&mut meta.requests));
+                    self.pipeline.place(
+                        slot,
+                        DispatchedGroup {
+                            meta,
+                            stage: GroupStage::Retained { _charged: state },
+                        },
+                    );
+                } else {
+                    self.refuse_group(&mut state, &error);
+                    self.release_requests(meta.requests);
+                }
+                Some(Err(error))
+            }
+            WalStageResult::Written {
+                state,
+                commits,
+                synced: Ok(()),
+            } => {
+                self.pipeline.place(
+                    slot,
+                    DispatchedGroup {
+                        meta,
+                        stage: GroupStage::Synced {
+                            state,
+                            commits,
+                            stages,
+                        },
+                    },
+                );
+                None
+            }
+        }
     }
 
     /// Starts the oldest group's fence once it is durable.
@@ -5071,25 +5136,27 @@ impl ShardOwner {
         }))
     }
 
-    /// Appends one v8 COMMIT record per complete batch, then syncs once.
+    /// Appends one v8 COMMIT record per complete batch after the group's
+    /// SLICE records.
     ///
     /// The group's SLICE records are written but not yet synced when this
-    /// starts. Every complete batch's COMMIT is appended after them; one sync
-    /// then covers every segment the group's SLICE and COMMIT records touched,
-    /// so no fence, and therefore no ACK, can precede durability. A crash
-    /// during the sync may persist any subset of the group's blocks; replay
+    /// starts. Every complete batch's COMMIT is appended after them, and the
+    /// returned segments are every one the group's SLICE and COMMIT records
+    /// touched, so the group's one sync in [`Self::sync_appended`] covers
+    /// them all before any fence, and therefore any ACK. A crash before or
+    /// during that sync may persist any subset of the group's blocks; replay
     /// ends the shard chain at the first bad record, which the absent fences
     /// prove unacknowledged. Every segment the group wrote is pushed onto
-    /// `segments` under every seal key the group touched before the sync is
-    /// submitted. The COMMIT appends accrue to `stages.commit`, the sync to
-    /// `stages.sync`. Returns each committed batch's prepared index, identity,
-    /// segment header, and COMMIT LSN for [`Self::fence_group`].
+    /// `segments` under every seal key the group touched. The COMMIT appends
+    /// accrue to `stages.commit`. Returns each committed batch's prepared
+    /// index, identity, segment header, and COMMIT LSN for
+    /// [`Self::fence_group`], with the segments to sync.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError`] when a batch is incomplete, its digest cannot
-    /// be prepared, or the WAL lane cannot append or fsync the COMMIT records.
-    async fn write_and_sync_commits(
+    /// be prepared, or the WAL lane cannot append the COMMIT records.
+    async fn write_commits(
         lane: &GroupWalLane,
         state: &mut GroupWalState,
         stages: &GroupStages,
@@ -5097,7 +5164,13 @@ impl ShardOwner {
             crate::scribe::seal_key::SealKey,
             Arc<crate::scribe::wal::WalSegment>,
         )>,
-    ) -> Result<Vec<GroupCommit>, ScribeError> {
+    ) -> Result<
+        (
+            Vec<GroupCommit>,
+            HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
+        ),
+        ScribeError,
+    > {
         let commit = stages.commit.timer();
         let mut commits = Vec::with_capacity(state.prepared.len());
         let mut group_segments = std::mem::take(&mut state.touched);
@@ -5164,10 +5237,7 @@ impl ShardOwner {
                 segments.push((slice.seal_key.clone(), Arc::clone(segment)));
             }
         }
-        let sync = stages.sync.timer();
-        Self::sync_group(lane, &group_segments).await?;
-        sync.done();
-        Ok(commits)
+        Ok((commits, group_segments))
     }
 
     /// Commits each synced batch's `PostgreSQL` identity fence, one tenant
@@ -5563,7 +5633,7 @@ impl ShardOwner {
     /// carries the choices of every dispatched group that has not settled,
     /// so a group overlapping an older one converts its slices into the
     /// layouts the older group's insertion will install. The returned plan
-    /// is owned work for [`Self::write_and_sync`].
+    /// is owned work for [`Self::append_group`].
     ///
     /// # Errors
     ///
@@ -5660,46 +5730,83 @@ impl ShardOwner {
         })
     }
 
-    /// Runs one group's WAL stage as owned work: converts, writes the SLICE
-    /// records, appends one COMMIT per complete batch, and syncs every
-    /// segment the group touched.
+    /// Runs one group's append stage as owned work: converts, writes the
+    /// SLICE records, and appends one COMMIT per complete batch. The group's
+    /// sync runs as its own stage, [`Self::sync_appended`].
     ///
     /// The coordinator keeps polling other work while this runs; the only
     /// shared state it touches is the WAL lane and the memory governor, which
     /// both serialize their own updates. Every segment the group wrote is
     /// returned for the coordinator to register, whatever the outcome.
-    async fn write_and_sync(
+    async fn append_group(
         lane: GroupWalLane,
         plan: PlannedGroupWrite,
         stages: GroupStages,
-    ) -> WrittenGroup {
+    ) -> AppendedGroup {
         let mut segments = Vec::new();
         let write = stages.write.timer();
         let written = Self::write_slices(&lane, plan, &mut segments).await;
         write.done();
-        let result = match written {
-            Err(error) => WalStageResult::Refused(error),
+        let (result, sync) = match written {
+            Err(error) => (WalStageResult::Refused(error), None),
             Ok(mut state) => {
-                match Self::write_and_sync_commits(&lane, &mut state, &stages, &mut segments).await
-                {
-                    Ok(commits) => WalStageResult::Written {
-                        state: Box::new(state),
-                        commits,
-                        synced: Ok(()),
-                    },
-                    Err(error) => WalStageResult::Written {
-                        state: Box::new(state),
-                        commits: Vec::new(),
-                        synced: Err(error),
-                    },
+                match Self::write_commits(&lane, &mut state, &stages, &mut segments).await {
+                    Ok((commits, touched)) => (
+                        WalStageResult::Written {
+                            state: Box::new(state),
+                            commits,
+                            synced: Ok(()),
+                        },
+                        Some((lane, touched)),
+                    ),
+                    Err(error) => (
+                        WalStageResult::Written {
+                            state: Box::new(state),
+                            commits: Vec::new(),
+                            synced: Err(error),
+                        },
+                        None,
+                    ),
                 }
             }
         };
-        WrittenGroup {
-            segments,
-            result,
-            stages,
+        AppendedGroup {
+            written: WrittenGroup {
+                segments,
+                result,
+                stages,
+            },
+            sync,
         }
+    }
+
+    /// Runs one appended group's sync over every segment it touched and
+    /// records the outcome in `written`.
+    ///
+    /// The sync also covers any append that finished before it began,
+    /// including the older group's, and a segment whose earlier sync failed
+    /// refuses it, so a group whose appends preceded a failed sync is never
+    /// reported durable.
+    ///
+    /// # Cancellation
+    ///
+    /// Not cancel-safe: the coordinator keeps the stage in its slot until it
+    /// completes.
+    async fn sync_appended(
+        lane: GroupWalLane,
+        touched: HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
+        mut written: WrittenGroup,
+    ) -> WrittenGroup {
+        let sync = written.stages.sync.timer();
+        let synced = Self::sync_group(&lane, &touched).await;
+        sync.done();
+        if let WalStageResult::Written {
+            synced: outcome, ..
+        } = &mut written.result
+        {
+            *outcome = synced;
+        }
+        written
     }
 
     /// Converts a planned group's slices and writes them in one WAL IO
@@ -11097,6 +11204,7 @@ mod tests {
             .dispatch_group(group)
             .await
             .expect("the head dispatches");
+        assert!(owner.advance_pipeline().await.is_none(), "the head appends");
         assert!(owner.advance_pipeline().await.is_none(), "the head syncs");
         assert!(matches!(
             owner.pipeline.older.as_ref().map(|group| &group.stage),
@@ -13259,6 +13367,145 @@ mod tests {
                 0,
                 "restart restores neither provisional batch"
             );
+        }
+
+        /// A younger group converts and appends while the older group's WAL
+        /// sync is still outstanding, and both then settle in dispatch order.
+        ///
+        /// The older group's sync completion is held, so it stays in its sync
+        /// stage. The younger group, submitted under that hold, writes its
+        /// SLICE and COMMIT records before the hold is released. A pipeline
+        /// that waits for the older sync before the younger appends never
+        /// submits those writes under the hold.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the younger group does not append during the older sync,
+        /// either group is acknowledged before the older sync completes, or a
+        /// group does not commit exactly once.
+        #[tokio::test]
+        async fn a_younger_group_appends_while_the_older_group_syncs() {
+            let (fixture, mut owner, budget, command_tx) = PipelineFixture::start().await;
+            // The held sync keeps its worker, so the younger group's append
+            // needs a second one, as the production WAL IO pool has.
+            owner.wal_io = ScribeWalIoPool::new(2);
+            let (older_id, younger_id) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            let (older, mut older_ack) = acked_group_for_key(&budget, &fixture.key, &[older_id]);
+            let (younger, mut younger_ack) =
+                acked_group_for_key(&budget, &fixture.key, &[younger_id]);
+            let wal_io = owner.wal_io.clone();
+            let live = Arc::clone(&owner.memtable);
+            owner.pending.fetch_add(2, Ordering::AcqRel);
+            let task = tokio::spawn(owner.run());
+
+            let (synced, release_io) = wal_io.hold_next_sync_for_test();
+            submit(&command_tx, older).await;
+            tokio::time::timeout(DEADLOCK_BOUND, synced)
+                .await
+                .expect("the older group syncs")
+                .expect("the held sync reports");
+            let older_writes = wal_io.write_submissions_for_test();
+            submit(&command_tx, younger).await;
+            tokio::time::timeout(DEADLOCK_BOUND, async {
+                while wal_io.write_submissions_for_test() < older_writes + 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the younger group writes its SLICE and COMMIT during the older sync");
+            assert!(
+                ack_pending(&mut older_ack[0]),
+                "the older sync is still held"
+            );
+            assert!(
+                ack_pending(&mut younger_ack[0]),
+                "the younger group waits for the older one"
+            );
+            assert_eq!(fixture.fenced(&[older_id, younger_id]).await, 0);
+
+            drop(release_io);
+            let older_done = settled(&mut older_ack[0], "the older group")
+                .await
+                .expect("the older group commits");
+            let younger_done = settled(&mut younger_ack[0], "the younger group")
+                .await
+                .expect("the younger group commits");
+            assert!(older_done.first_commit && younger_done.first_commit);
+            assert_eq!(visible_rows(&live), 2, "each group's row is visible once");
+            assert_eq!(fixture.fenced(&[older_id, younger_id]).await, 2);
+            assert_eq!(
+                transient_bytes(&budget),
+                0,
+                "every request's charge was released or moved into the memtable"
+            );
+            command_tx
+                .send(ShardCommand::Shutdown)
+                .await
+                .expect("shutdown mailbox");
+            tokio::time::timeout(DEADLOCK_BOUND, task)
+                .await
+                .expect("the owner drains")
+                .expect("owner task");
+        }
+
+        /// When the older group's WAL sync fails, a younger group dispatched
+        /// during that sync is refused too, and neither group fences.
+        ///
+        /// The older sync fails and its completion is held, so the younger
+        /// group dispatches while the older one is still in its sync stage.
+        /// Its WAL records follow a failed sync, so no later sync may prove
+        /// them durable.
+        ///
+        /// # Panics
+        ///
+        /// Panics if either group is acknowledged as committed, either fence
+        /// is recorded, or a row becomes visible.
+        #[tokio::test]
+        async fn an_older_sync_failure_refuses_the_younger_group() {
+            let (fixture, mut owner, budget, command_tx) = PipelineFixture::start().await;
+            // The held sync keeps its worker, so the younger group's append
+            // needs a second one, as the production WAL IO pool has.
+            owner.wal_io = ScribeWalIoPool::new(2);
+            let (older_id, younger_id) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            let (older, mut older_ack) = acked_group_for_key(&budget, &fixture.key, &[older_id]);
+            let (younger, mut younger_ack) =
+                acked_group_for_key(&budget, &fixture.key, &[younger_id]);
+            let wal_io = owner.wal_io.clone();
+            let live = Arc::clone(&owner.memtable);
+            owner.pending.fetch_add(2, Ordering::AcqRel);
+            let task = tokio::spawn(owner.run());
+
+            fixture.writers[0].trip_sync_failure_for_test();
+            let (synced, release_io) = wal_io.hold_next_sync_for_test();
+            submit(&command_tx, older).await;
+            tokio::time::timeout(DEADLOCK_BOUND, synced)
+                .await
+                .expect("the older sync runs")
+                .expect("the held sync reports");
+            submit(&command_tx, younger).await;
+            settled(&mut younger_ack[0], "the younger group")
+                .await
+                .expect_err("the younger group follows a failed sync");
+            drop(release_io);
+            settled(&mut older_ack[0], "the older group")
+                .await
+                .expect_err("the older sync failed");
+
+            assert_eq!(visible_rows(&live), 0, "no refused row is visible");
+            assert_eq!(fixture.fenced(&[older_id, younger_id]).await, 0);
+            assert_eq!(
+                transient_bytes(&budget),
+                0,
+                "every refused request's charge was released"
+            );
+            command_tx
+                .send(ShardCommand::Shutdown)
+                .await
+                .expect("shutdown mailbox");
+            tokio::time::timeout(DEADLOCK_BOUND, task)
+                .await
+                .expect("the owner drains")
+                .expect("owner task");
         }
 
         /// A younger group whose WAL sync fails is refused while the older

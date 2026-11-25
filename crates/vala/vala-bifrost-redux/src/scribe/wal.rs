@@ -1543,11 +1543,15 @@ pub struct WalSegment {
     /// Count of appends whose bytes are fully written, bumped under `file`
     /// after the write returns.
     appended: AtomicU64,
-    /// Highest `appended` count a successful `fdatasync` covered. Holding
-    /// this lock serializes syncs, not appends: a sync that finds its own
-    /// append already covered by a finished sync skips its `fdatasync`. This
-    /// is the WAL's group commit.
-    synced: Mutex<u64>,
+    /// Highest `appended` count a successful `fdatasync` covered, or `None`
+    /// once an `fdatasync` failed. Holding this lock serializes syncs, not
+    /// appends: a sync that finds its own append already covered by a
+    /// finished sync skips its `fdatasync`. This is the WAL's group commit.
+    /// After a failure no later sync of the segment can prove an append
+    /// durable, because a retried `fdatasync` can report success for pages
+    /// the failed one dropped; a sync waiting on the failing one sees this
+    /// under the same lock, before the writer is faulted.
+    synced: Mutex<Option<u64>>,
 }
 
 /// Stable filesystem identity for one closed WAL segment.
@@ -1710,7 +1714,7 @@ impl WalSegment {
             recycled,
             sync_file,
             appended: AtomicU64::new(0),
-            synced: Mutex::new(0),
+            synced: Mutex::new(Some(0)),
         })
     }
 
@@ -1851,12 +1855,15 @@ impl WalSegment {
     /// The sync covers every append whose write finished before it started;
     /// appends that land during the `fdatasync` wait for the next sync. A
     /// sync that finds its caller's appends already covered by a finished
-    /// sync returns without an `fdatasync`.
+    /// sync returns without an `fdatasync`. Once a sync of this segment has
+    /// failed, every later sync fails too.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError::WalDiskFull`] or [`ScribeError::Internal`] when
-    /// the data sync fails or the sync lock is poisoned.
+    /// the data sync fails or the sync lock is poisoned, and
+    /// [`ScribeError::IngressClosed`] after an earlier sync of this segment
+    /// failed.
     pub fn sync_data(&self) -> Result<(), ScribeError> {
         let span =
             tracing::debug_span!("bifrost.scribe.wal.fsync", outcome = tracing::field::Empty);
@@ -1865,7 +1872,11 @@ impl WalSegment {
         let mut synced = self.synced.lock().map_err(|_| ScribeError::Internal {
             detail: "WAL segment sync lock poisoned (sync_data)".to_string(),
         })?;
-        if *synced >= target {
+        let Some(covered_count) = *synced else {
+            span.record("outcome", "failed");
+            return Err(ScribeError::IngressClosed);
+        };
+        if covered_count >= target {
             span.record("outcome", "covered");
             return Ok(());
         }
@@ -1881,9 +1892,7 @@ impl WalSegment {
             }
         });
         record_wal_fsync(&result, started);
-        if result.is_ok() {
-            *synced = covered;
-        }
+        *synced = result.is_ok().then_some(covered);
         span.record("outcome", if result.is_ok() { "success" } else { "failed" });
         result
     }
@@ -4934,6 +4943,24 @@ mod tests {
                 .get("bifrost_scribe_wal_fsync_total{outcome=\"success\"}"),
             Some(&2)
         );
+    }
+
+    /// A sync that waited on a failed one cannot report its appends durable.
+    #[test]
+    fn a_sync_after_a_failed_sync_of_the_segment_fails() {
+        let directory = TempDir::new().expect("temporary WAL directory");
+        let segment = WalSegment::create(
+            directory.path().join("0.wal"),
+            SegmentHeader::new([35_u8; 16], 1, 0, 0),
+        )
+        .expect("WAL segment");
+        let record = WalRecord::new(WalLsn::new(0), 0, [3_u8; 16], vec![3_u8]);
+        segment.append(&record).expect("append");
+        *segment.synced.lock().expect("sync lock") = None;
+
+        let refused = segment.sync_data().expect_err("the earlier sync failed");
+
+        assert!(matches!(refused, ScribeError::IngressClosed), "{refused:?}");
     }
 
     #[test]

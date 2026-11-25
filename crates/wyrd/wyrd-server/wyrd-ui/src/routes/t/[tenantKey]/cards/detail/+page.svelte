@@ -30,6 +30,8 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
+  import ServiceOverview from './ServiceOverview.svelte';
+  import VersionList from './VersionList.svelte';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -116,6 +118,8 @@
     <div class="content">
       {#if 'code' in data.diff}<EmptyState state="error" problem={data.diff} />{:else}<VersionDiff {...data.diff} {actions} onaction={onaction('VersionDiff')} />{/if}
     </div>
+  {:else if data.tab === 'versions' && data.header.result.state === 'populated'}
+    <div class="content"><VersionList {base} current={data.cardRef!} versions={data.header.result.data.versions} /></div>
   {:else if data.facts && data.relationships}
     <div class="content columns">
       <div class="main">
@@ -124,6 +128,8 @@
             <p class="note" role="note">You are viewing {data.cardRef?.version}; the newest registered version is {newer}. Viewing a version changes nothing: each binding pins the exact version it runs.</p>
           {/if}
           <VerifierDefinition {...data.verifier.definition} />
+        {:else if data.service}
+          <ServiceOverview {base} selection={data.service.selection} />
         {:else if data.prompt}
           <PromptMessages {...data.prompt.messages} />
           <PromptVariables {...data.prompt.variables} />
@@ -147,7 +153,7 @@
       <aside>
         {#if data.verifier}<RunsOn {...data.verifier.runsOn} {actions} onaction={onaction('RunsOn')} />{/if}
         <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} />
-        {#if data.prompt || data.verifier}<CardFacts {...data.facts} />{/if}
+        {#if data.prompt || data.verifier || data.service}<CardFacts {...data.facts} />{/if}
       </aside>
     </div>
   {/if}

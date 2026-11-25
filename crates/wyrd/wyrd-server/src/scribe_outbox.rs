@@ -1593,6 +1593,11 @@ impl ScribeSink {
                     Some(payload.result_id().as_uuid())
                 }
                 ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                // An object intake travels under its own stable fence, so a
+                // retried completion is absorbed rather than counted again.
+                ScribeWrite::Object { row, .. } => row
+                    .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
+                    .map(crate::components::storage::inventory::ObjectIntake::batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -3385,6 +3390,7 @@ mod tests {
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
             state: ObjectState::Completed,
+            intake: None,
         };
         let (sender, acked) = tokio::sync::oneshot::channel();
         let write = ScribeWrite::Object {

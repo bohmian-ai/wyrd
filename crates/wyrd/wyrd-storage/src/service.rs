@@ -645,7 +645,7 @@ async fn finish_upload(
     verify_object_head(state, caller, upload_uuid, &validated, &row, &head).await?;
 
     let mut conn = state.storage_tenant_conn(caller.data_tenant_id).await?;
-    persist_completed_upload(&mut conn, upload_uuid, &row).await?;
+    let completed_at = persist_completed_upload(&mut conn, upload_uuid, &row).await?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;
 
     Ok(UploadCompleteResponse {
@@ -655,7 +655,7 @@ async fn finish_upload(
             sha256: row.expected_sha256,
             content_type: head.content_type.or(row.content_type),
             sse_marker: head.sse_marker,
-            created_at: chrono::Utc::now(),
+            created_at: completed_at,
         },
     })
 }
@@ -1594,6 +1594,7 @@ async fn verified_object_head(
 ///
 /// Nothing is durable until the caller commits `conn`, so a failure here or
 /// before that commit leaves the upload pending for a retried completion.
+/// Returns the upload's durable completion instant, unchanged on replay.
 ///
 /// # Errors
 /// Returns the mapped SQL error when either update fails.
@@ -1601,8 +1602,8 @@ async fn persist_completed_upload(
     conn: &mut TenantConn<'_>,
     upload_uuid: Uuid,
     row: &MultipartUploadRow,
-) -> Result<(), WyrdError> {
-    multipart_uploads::mark_completed(conn, upload_uuid)
+) -> Result<chrono::DateTime<chrono::Utc>, WyrdError> {
+    let completed_at = multipart_uploads::mark_completed(conn, upload_uuid)
         .await
         .map_err(|error| map_sql_error(&error))?;
     if let Some(Ok(card_uid)) = row.card_uid.as_deref().map(CardUid::new) {
@@ -1611,7 +1612,7 @@ async fn persist_completed_upload(
         // registered Card completion gets the durable verification marker.
         wyrd_sql::queries::cards::mark_manifest_verified(conn, &card_uid, upload_uuid).await?;
     }
-    Ok(())
+    Ok(completed_at)
 }
 
 async fn verify_object_head(

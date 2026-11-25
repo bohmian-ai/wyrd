@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::DomainTable as _;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::storage::ObjectsTable;
+use vala_bifrost_redux::tables::storage::{INTAKE_ID, ObjectsTable};
 pub use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -88,6 +89,39 @@ pub struct ObjectFact {
     pub relative_path: Option<String>,
     /// Completion or deletion.
     pub state: ObjectState,
+    /// The logical completion that accepted this object, set only by its
+    /// completion owner; `None` for reconciliation, envelopes, and deletions.
+    pub intake: Option<ObjectIntake>,
+}
+
+/// The stable identity of one accepted object intake.
+///
+/// Usage accounting counts an object's content once per intake. Every retry
+/// of one completion carries the same identity and instant, so its inventory
+/// row is identical and travels under one Scribe batch fence
+/// ([`Self::batch_key`]), which absorbs the resubmission instead of counting
+/// it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectIntake {
+    /// The completing upload's id.
+    pub id: String,
+    /// The completion's durable instant, stamped as the row's `recorded_at`.
+    pub accepted_at: DateTime<Utc>,
+}
+
+impl ObjectIntake {
+    /// The Scribe batch identity every submission of intake `id` carries.
+    #[must_use]
+    pub fn batch_key(id: &str) -> uuid::Uuid {
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update(b"wyrd.storage.object-intake.v1\0")
+            .chain_update(id.as_bytes())
+            .finalize()
+            .into();
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    }
 }
 
 impl ObjectFact {
@@ -106,10 +140,12 @@ impl ObjectFact {
             card_uid: Some(card_uid.clone()),
             relative_path: None,
             state: ObjectState::Deleted,
+            intake: None,
         }
     }
 
-    /// This fact as its staged row, stamped `recorded_at` now.
+    /// This fact as its staged row, stamped `recorded_at` with its intake's
+    /// accepted instant, else now.
     ///
     /// # Errors
     /// Returns an internal error when the digest is not base64 or a value
@@ -126,6 +162,10 @@ impl ObjectFact {
             })
             .transpose()?;
         let card_uid = self.card_uid.as_ref().map(ToString::to_string);
+        let recorded_at = self
+            .intake
+            .as_ref()
+            .map_or_else(Utc::now, |intake| intake.accepted_at);
         let cells = SCHEMA
             .fields()
             .iter()
@@ -141,7 +181,8 @@ impl ObjectFact {
                 SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),
                 "relative_path" => Cell::text(self.relative_path.as_deref()),
                 "state" => Cell::text(Some(self.state.as_str())),
-                "recorded_at" => Cell::Micros(Some(Utc::now().timestamp_micros())),
+                INTAKE_ID => Cell::text(self.intake.as_ref().map(|intake| intake.id.as_str())),
+                "recorded_at" => Cell::Micros(Some(recorded_at.timestamp_micros())),
                 // Shared dimensions and the workload and run columns.
                 _ => Cell::text(None::<&str>),
             })

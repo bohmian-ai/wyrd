@@ -4510,3 +4510,137 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
     bff.stop();
   }
 });
+
+/**
+ * One root span and a failing child about `subject`, ended a minute ago and
+ * exported over OTLP as the exact Service release `root` that `key`'s
+ * runtime account selects, so the server stamps `root` as their workload.
+ */
+async function exportServiceTrace(server: { baseUrl: string; flushBifrost(): void }, key: string, root: string, subject: string) {
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(root).accessToken();
+  const trace = crypto.randomUUID().replaceAll('-', '');
+  const start = BigInt(Date.now() - 60_000) * 1_000_000n;
+  const span = (spanId: string, parentSpanId: string, name: string, code: number, attributes: { key: string; value: { stringValue: string } }[]) => ({
+    traceId: trace,
+    spanId,
+    ...(parentSpanId ? { parentSpanId } : {}),
+    name,
+    kind: 1,
+    startTimeUnixNano: String(start),
+    endTimeUnixNano: String(start + 250_000_000n),
+    status: { code },
+    attributes
+  });
+  const body = {
+    resourceSpans: [
+      {
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'assistant' } }] },
+        scopeSpans: [
+          {
+            scope: { name: 'wyrd-ui-journey' },
+            spans: [
+              span('00f067aa0ba902b7', '', 'invoke_agent assistant', 0, []),
+              span('53995c3f42cd8ad8', '00f067aa0ba902b7', 'chat assistant-agent', 2, [{ key: 'wyrd.card_uid', value: { stringValue: subject } }])
+            ]
+          }
+        ]
+      }
+    ]
+  };
+  const response = await fetch(new URL('/v1/traces', server.baseUrl), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
+    body: JSON.stringify(body)
+  });
+  if (response.status !== 200) throw new Error(`/v1/traces answered ${response.status}: ${await response.text()}`);
+  server.flushBifrost();
+}
+
+/** One Run verification of the assistant's Agent that fails its assertion, settled. */
+async function failedAnswer(state: WyrdState): Promise<string> {
+  const submitted = await state.run('agent').observe.submit('answer-check', { answer: 'no' });
+  if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
+  await submitted.execution.wait({ timeoutMs: 60_000 });
+  return submitted.execution.id;
+}
+
+/** Recorded verdict counts in `bifrost.verification.results` where `column` is `uid`, as the administrator reads them. */
+async function recordedVerdicts(column: 'workload_card_uid' | 'subject_card_uid' | 'verifier_card_uid', uid: string) {
+  const [read] = await nodeExecutor(WyrdClient.connect()).run([
+    {
+      op: 'bifrost.query',
+      sql: `SELECT count(*) FILTER (WHERE verdict = 'failed') AS failed, count(*) FILTER (WHERE verdict = 'passed') AS passed FROM bifrost.verification.results WHERE ${column} = $1`,
+      params: [uid],
+      max_rows: 1
+    }
+  ]);
+  if (!read.ok) throw new Error(`the results read was refused: ${read.problem.code}`);
+  const [failed, passed] = read.value.rows[0] as [number, number];
+  return { failed: Number(failed), passed: Number(passed) };
+}
+
+judged('Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  const execution = await failedAnswer(state);
+  const agent = (await cards.get(assistant.agent)).metadata.uid as string;
+  await exportServiceTrace(server, assistant.key, assistant.service.uid, agent);
+  server.flushBifrost();
+
+  // The source: every version the administrator may read, by kind, and the newest five registrations.
+  const listed = (await cards.list({ include_prerelease: true, limit: 200 })).items;
+  const byKind = new Map<string, number>();
+  for (const card of listed) byKind.set(card.kind, (byKind.get(card.kind) ?? 0) + 1);
+  const newest = [...listed].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (a.card_uid < b.card_uid ? 1 : -1)).slice(0, 5);
+  const recorded = await recordedVerdicts('workload_card_uid', assistant.service.uid);
+  expect(recorded.failed).toBeGreaterThan(0);
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    await page.goto(`${bff.url}/t/${tenant}`);
+
+    // Counts and recent registrations are the server's, not fixture totals.
+    const inventory = page.getByRole('list', { name: 'Registered versions by kind' });
+    await expect.poll(() => inventory.getByRole('listitem').count()).toBe(byKind.size);
+    for (const [kind, count] of byKind) expect((await inventory.getByRole('listitem').filter({ hasText: kind }).textContent())?.replace(/\s+/g, ' ').trim()).toBe(`${kind} ${count}`);
+    expect(await page.getByRole('region', { name: `Cards · ${listed.length} registered`, exact: true }).count()).toBe(1);
+    expect((await page.getByRole('list', { name: 'Recently registered' }).getByRole('link').allTextContents()).map((text) => text.trim())).toEqual(
+      newest.map((card) => `${card.name}@${card.version}`)
+    );
+
+    // The Service row: its root span and recorded verdicts under its exact UID.
+    const row = page.locator('[data-service="assistant"]');
+    await expect.poll(() => row.textContent()).toContain(`${recorded.failed} failed · ${recorded.passed} passed`);
+    expect(await row.locator('td').nth(1).textContent()).toMatch(/^\s*1\b/);
+
+    // The failed group is an action; it opens Verify filtered to that exact Verifier, verdict and subject.
+    const actions = page.getByRole('region', { name: /^Requires your action/ });
+    const action = actions.getByRole('link').filter({ hasText: 'answer-check failing' });
+    expect(await action.count()).toBe(1);
+    expect(await action.textContent()).toContain(`Agent/${assistant.agent.name}@${assistant.agent.version}`);
+    await action.click();
+    await page.waitForURL((url) => url.pathname.endsWith('/verify'));
+    const where = JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]') as { column: string; value: string }[];
+    expect(where).toEqual(
+      expect.arrayContaining([
+        { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
+        { column: 'verdict', value: 'failed' },
+        { column: 'subject_card_uid', value: agent },
+        { column: 'workload_card_uid', value: assistant.service.uid }
+      ])
+    );
+    await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain(execution.slice(0, 8));
+
+    // New Change Request opens the existing Repository workflow in this tenant.
+    await page.goto(`${bff.url}/t/${tenant}`);
+    await page.getByRole('link', { name: '+ New Change Request' }).click();
+    await page.waitForURL(`${bff.url}/t/${tenant}/repositories`);
+    await expect.poll(() => page.locator('main').textContent()).toContain('Repositories');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});

@@ -23,7 +23,7 @@ export const MAX_SERIES = 20;
 export const SERIES_COLORS = ['var(--declare)', 'var(--observe)', 'var(--series-3)', 'var(--series-4)', 'var(--series-5)'] as const;
 
 /** Position of the first column named `name`. */
-export function columnIndex(result: QueryResult, name: string): number {
+export function columnIndex(result: Pick<QueryResult, 'columns'>, name: string): number {
   return result.columns.findIndex((column) => column.name === name);
 }
 

@@ -25,7 +25,8 @@
     { label: 'Sign-in providers', href: '/platform/ui/providers', icon: ICONS.providers },
     { label: 'Mail', href: '/platform/ui/mail', icon: ICONS.mail },
     { label: 'Admins', href: '/platform/ui/admins', icon: ICONS.admins },
-    { label: 'Stored secrets', href: '/platform/ui/secrets', icon: ICONS.secrets }
+    { label: 'Stored secrets', href: '/platform/ui/secrets', icon: ICONS.secrets },
+    { label: 'Performance', href: '/platform/ui/performance', icon: ICONS.performance }
   ];
   const label = $derived(views.find(({ href }) => href === page.url.pathname)?.label ?? 'Overview');
   const me = $derived({ name: data.session.name, detail: 'Platform admin', href: '/platform/ui' });

@@ -67,8 +67,11 @@ export interface Page {
 /** Props of `TraceWaterfall`: every retained span of the trace, in start order. */
 export interface TraceWaterfallProps {
   readonly input: TraceWaterfallInput;
-  readonly result: Loaded<QueryResult>;
+  readonly result: Loaded<SpanRows>;
 }
+
+/** Span rows by canonical column name; a host with its own span read passes just these. */
+export type SpanRows = Pick<QueryResult, 'columns' | 'rows'>;
 
 /** Props of `RecordDetail`: the whole stored row; more than one row shares a log key only on a duplicate write. */
 export interface RecordDetailProps {
@@ -1721,7 +1724,7 @@ export interface WaterfallSpan {
  * retained or not readable, or whose parents form a cycle, becomes a root,
  * so no span is dropped.
  */
-export function spanTree(result: QueryResult): WaterfallSpan[] {
+export function spanTree(result: SpanRows): WaterfallSpan[] {
   const at = (name: string) => columnIndex(result, name);
   const [id, parent, name, service, start, duration, status] = [
     'span_id', 'parent_span_id', 'name', 'service_name', 'start_time_unix_nano', 'duration_nano', 'status_code'

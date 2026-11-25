@@ -807,6 +807,7 @@ impl<'q> InputResolver<'q> {
                 params: Vec::new(),
                 sql: sql.to_owned(),
                 deadline_ms: self.deadline_ms,
+                profile: false,
             },
             |batch| {
                 batches.push(batch);

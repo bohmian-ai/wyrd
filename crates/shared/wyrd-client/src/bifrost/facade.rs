@@ -1033,6 +1033,7 @@ impl Bifrost {
                 sql: query.to_owned(),
                 deadline_ms: deadline
                     .map(|deadline| i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX)),
+                profile: false,
             })
             .await
     }

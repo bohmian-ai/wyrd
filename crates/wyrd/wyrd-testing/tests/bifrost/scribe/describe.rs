@@ -204,6 +204,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
             params: Vec::new(),
             sql: format!("SELECT id, subject_card_uid, sub_principal_id FROM {fqn} ORDER BY id"),
             deadline_ms: None,
+            profile: false,
         })
         .await
         .expect("Oracle reads the stored correlation columns");

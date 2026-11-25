@@ -45,6 +45,9 @@ pub enum QueryConversionError {
     /// A terminal's error bytes were not a Wyrd problem document.
     #[error("query terminal error is not a Wyrd problem document")]
     ErrorProblem,
+    /// A terminal's profile bytes were not a valid execution profile.
+    #[error("query terminal profile is not a valid execution profile")]
+    Profile,
 }
 
 impl TryFrom<proto::RunningQuerySummary> for domain::RunningQuerySummary {
@@ -241,6 +244,7 @@ impl TryFrom<proto::BifrostQueryRequest> for domain::BifrostQueryRequest {
             deadline_ms: value
                 .deadline_ms
                 .map(|deadline| i64::try_from(deadline).unwrap_or(i64::MAX)),
+            profile: value.profile,
         };
         request.validate()?;
         Ok(request)
@@ -257,6 +261,7 @@ impl From<domain::BifrostQueryRequest> for proto::BifrostQueryRequest {
             deadline_ms: value
                 .deadline_ms
                 .map(|deadline| u64::try_from(deadline).unwrap_or(0)),
+            profile: value.profile,
         }
     }
 }
@@ -340,10 +345,17 @@ impl From<domain::QueryStreamFrame> for proto::QueryStreamFrame {
                         .and_then(|problem| serde_json::to_vec(&problem).ok())
                         .unwrap_or_default(),
                     arrow_ipc_eos: value.arrow_ipc_eos,
+                    // A profile is plain strings and integers, so serializing
+                    // it cannot fail.
+                    profile_json: value
+                        .profile
+                        .and_then(|profile| serde_json::to_vec(&profile).ok())
+                        .unwrap_or_default(),
                     query_class: match value.query_class {
                         domain::QueryClass::Interactive => proto::QueryClass::Interactive as i32,
                         domain::QueryClass::Analytical => proto::QueryClass::Analytical as i32,
                     },
+                    profile_json: Vec::new(),
                 })
             }
         };
@@ -531,6 +543,7 @@ fn terminal(
             .map(source_completion)
             .collect::<Result<_, _>>()?,
         error: terminal_error(&value.error_problem_json)?,
+        profile: terminal_profile(&value.profile_json)?,
         arrow_ipc_eos: value.arrow_ipc_eos,
         query_class: match proto::QueryClass::try_from(value.query_class)
             .map_err(|_| QueryConversionError::RequiredEnum("query_class"))?
@@ -545,6 +558,24 @@ fn terminal(
     terminal.validate()?;
     terminal.validate_emitted_rows(emitted_rows)?;
     Ok(terminal)
+}
+
+/// Decodes and validates a terminal's optional profile document.
+///
+/// # Errors
+/// Returns [`QueryConversionError::Profile`] when non-empty bytes are not a
+/// valid [`QueryExecutionProfile`](wyrd_spec::vala::query_profile::QueryExecutionProfile).
+fn terminal_profile(
+    bytes: &[u8],
+) -> Result<Option<Box<wyrd_spec::vala::query_profile::QueryExecutionProfile>>, QueryConversionError>
+{
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let profile: wyrd_spec::vala::query_profile::QueryExecutionProfile =
+        serde_json::from_slice(bytes).map_err(|_| QueryConversionError::Profile)?;
+    profile.validate().map_err(|_| QueryConversionError::Profile)?;
+    Ok(Some(Box::new(profile)))
 }
 
 /// Maps one closed domain warning to its protobuf discriminant.
@@ -771,6 +802,7 @@ mod tests {
                     source_completion: vec![],
                     error_problem_json: Vec::new(),
                     arrow_ipc_eos: EOS.to_vec(),
+                    profile_json: Vec::new(),
                 },
             )),
         };
@@ -795,6 +827,7 @@ mod tests {
             ],
             sql: "SELECT 1".into(),
             deadline_ms: Some(100),
+            profile: false,
         };
         assert_eq!(
             domain::BifrostQueryRequest::try_from(proto::BifrostQueryRequest::from(
@@ -844,6 +877,7 @@ mod tests {
                 source_completion: sealed.clone(),
                 error_problem_json: Vec::new(),
                 arrow_ipc_eos: Vec::new(),
+                profile_json: Vec::new(),
             },
             proto::QueryTerminalFrame {
                 query_class: proto::QueryClass::Interactive as i32,
@@ -853,6 +887,7 @@ mod tests {
                 source_completion: unavailable_live,
                 error_problem_json: Vec::new(),
                 arrow_ipc_eos: Vec::new(),
+                profile_json: Vec::new(),
             },
             proto::QueryTerminalFrame {
                 query_class: proto::QueryClass::Interactive as i32,
@@ -862,6 +897,7 @@ mod tests {
                 source_completion: sealed.clone(),
                 error_problem_json: Vec::new(),
                 arrow_ipc_eos: Vec::new(),
+                profile_json: Vec::new(),
             },
         ] {
             let frame = proto::QueryStreamFrame {
@@ -937,6 +973,7 @@ mod tests {
                     source_completion,
                     error_problem_json: Vec::new(),
                     arrow_ipc_eos: EOS.to_vec(),
+                    profile_json: Vec::new(),
                 },
             )),
         }

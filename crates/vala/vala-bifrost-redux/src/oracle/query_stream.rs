@@ -948,6 +948,7 @@ fn successful_terminal(
         // The candidate is built before the stream is closed; `close_ipc_stream`
         // attaches the writer's finish delta once, on this exact terminal.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 

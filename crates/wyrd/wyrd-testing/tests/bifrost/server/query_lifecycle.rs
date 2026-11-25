@@ -158,6 +158,7 @@ impl LifecycleFixture {
                 params: Vec::new(),
                 sql: format!("SELECT value FROM {}", self.table_fqn),
                 deadline_ms: Some(30_000),
+                profile: false,
             })
             .await
             .expect("the owner query starts");

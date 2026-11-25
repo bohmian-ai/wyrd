@@ -773,6 +773,7 @@ mod tests {
                 source_completion: Vec::new(),
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let frames = futures_util::stream::iter(expected.clone().into_iter().map(Ok));
@@ -875,6 +876,7 @@ mod tests {
                 source_completion: complete_sources(),
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let bytes = query_stream_response(OracleQueryStream::test_new(
@@ -915,6 +917,7 @@ mod tests {
                     params: Vec::new(),
                     sql: "SELECT 1".to_owned(),
                     deadline_ms: Some(1_000),
+                    profile: false,
                 }),
             )
             .await;
@@ -955,6 +958,7 @@ mod tests {
             )),
             // A failed stream never calls `finish`, so it has no end-of-stream.
             arrow_ipc_eos: Vec::new(),
+            profile: None,
         });
         let frames = futures_util::stream::iter([
             Ok(QueryStreamFrame::Schema(QuerySchemaFrame {
@@ -1090,6 +1094,7 @@ mod tests {
             source_completion: complete_sources(),
             error: None,
             arrow_ipc_eos: EOS.to_vec(),
+            profile: None,
         }));
         let delay = std::time::Duration::from_millis(30);
         respond(vec![schema(), terminal], delay)

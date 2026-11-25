@@ -190,6 +190,7 @@ impl QueryArguments {
             params: self.params.clone(),
             sql: self.sql.clone(),
             deadline_ms: self.deadline_ms.map(i64::from),
+            profile: false,
         }
     }
 }
@@ -529,6 +530,7 @@ mod tests {
                 .collect(),
                 error: None,
                 arrow_ipc_eos: eos,
+                profile: None,
             })),
         ];
         let cancellation = CancellationToken::new();

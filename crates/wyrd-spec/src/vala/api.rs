@@ -810,6 +810,14 @@ pub struct BifrostQueryRequest {
     #[schemars(range(min = 1, max = 4_294_967_295_u32))]
     #[cfg_attr(feature = "server", schema(minimum = 1, maximum = 4_294_967_295_u32))]
     pub deadline_ms: Option<i64>,
+    /// Whether Oracle snapshots this execution's operator graph and metrics
+    /// into the terminal's [`QueryTerminalFrame::profile`] and retains it as
+    /// query history.
+    ///
+    /// Off unless requested; omitted on the wire when false, so a request
+    /// that does not profile keeps its original shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile: bool,
 }
 
 impl BifrostQueryRequest {
@@ -1173,6 +1181,13 @@ pub struct QueryTerminalFrame {
     /// EOS was received, so carrying the delta here is what makes an empty
     /// successful result (`Schema` then `Terminal`) unambiguous on the wire.
     pub arrow_ipc_eos: Vec<u8>,
+    /// The executed profile of this query, present only when the request set
+    /// [`BifrostQueryRequest::profile`].
+    ///
+    /// Snapshotted from the plan that ran, at this terminal, whatever the
+    /// outcome; its coverage states what evidence is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<crate::vala::query_profile::QueryExecutionProfile>>,
 }
 
 impl QueryTerminalFrame {
@@ -1322,6 +1337,7 @@ mod query_terminal_tests {
             source_completion: sources(live),
             error: failed.then(execution_failed),
             arrow_ipc_eos: if failed { Vec::new() } else { EOS.to_vec() },
+            profile: None,
         }
     }
 
@@ -1427,6 +1443,7 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: " ".into(),
             deadline_ms: Some(0),
+            profile: false,
         };
         assert!(invalid.validate().is_err());
     }
@@ -1443,6 +1460,7 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: "SELECT 1".into(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
         };
         let max = i64::from(u32::MAX);
         for valid in [1, max] {
@@ -1486,6 +1504,7 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: sql.into(),
             deadline_ms,
+            profile: false,
         };
         let refusal = |request: BifrostQueryRequest| {
             crate::error::WyrdError::from(request.validate().expect_err("request is refused"))
@@ -2351,6 +2370,7 @@ mod tests {
             source_completion: sources,
             error: None,
             arrow_ipc_eos: EOS.to_vec(),
+            profile: None,
         };
 
         // Empty success is the case the previous byteless terminal could not
@@ -2482,6 +2502,7 @@ mod tests {
             ],
             error: None,
             arrow_ipc_eos: vec![0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+            profile: None,
         };
         terminal
             .validate()

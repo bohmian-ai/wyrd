@@ -1072,6 +1072,7 @@ impl NativeBifrost {
                     Ok(deadline_ms) => deadline_ms,
                     Err(error) => return NativeQueryStart::failure(&error),
                 },
+                profile: false,
             };
             match client.query(&request).await {
                 Ok(stream) => NativeQueryStart::success(stream),

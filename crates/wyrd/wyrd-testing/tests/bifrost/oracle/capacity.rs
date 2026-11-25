@@ -225,6 +225,7 @@ async fn prove_lowest_rung_contention() -> Result<(), JourneyError> {
                      JOIN bifrost.bifrost.{right} AS r ON l.id = r.id GROUP BY l.id"
                 ),
                 deadline_ms: Some(ANALYTICAL_DEADLINE_MS),
+                profile: false,
             },
         )
         .await?;
@@ -390,6 +391,7 @@ async fn prove_interactive_window(
             // counted, not ordered.
             sql: format!("SELECT id, filter_key FROM bifrost.bifrost.{table}"),
             deadline_ms: Some(INTERACTIVE_DEADLINE_MS),
+            profile: false,
         })
         .await?;
     let probe = tokio::time::timeout(OBSERVATION_DEADLINE, capture.wait_resource_probe())
@@ -1318,6 +1320,7 @@ async fn prove_memory_refusal_preserves_health() -> Result<(), JourneyError> {
                 params: Vec::new(),
                 sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
                 deadline_ms: Some(REFUSAL_HOLDER_DEADLINE_MS),
+                profile: false,
             })
             .await
             .map_err(|error| format!("holder query {index}: {error}"))?;
@@ -1389,6 +1392,7 @@ async fn prove_memory_refusal_preserves_health() -> Result<(), JourneyError> {
             params: Vec::new(),
             sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
             deadline_ms: Some(REFUSAL_QUERY_DEADLINE_MS),
+            profile: false,
         })
         .await?;
     let mut served = 0_u64;
@@ -1435,6 +1439,7 @@ async fn drain_query_within(query: &Bifrost, sql: &str, deadline_ms: i64) -> Res
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
         })
         .await
         .map_err(|error| {
@@ -1536,6 +1541,7 @@ async fn prove_memory_failure_is_query_local() -> Result<(), JourneyError> {
         params: Vec::new(),
         sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
         deadline_ms: Some(REFUSAL_QUERY_DEADLINE_MS),
+        profile: false,
     };
 
     let mut siblings = Vec::new();
@@ -1826,6 +1832,7 @@ async fn hold_envelope(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(REFUSAL_HOLDER_DEADLINE_MS),
+            profile: false,
         })
         .await
         .map_err(|error| format!("parked query was not admitted: {error}"))?;
@@ -2201,6 +2208,7 @@ async fn prove_queue_is_fifo_and_tenant_rotated() -> Result<(), JourneyError> {
             params: Vec::new(),
             sql: scheduling_interactive_sql(&tables[tenant]),
             deadline_ms: Some(QUEUED_QUERY_DEADLINE_MS),
+            profile: false,
         };
         let granted_tx = granted_tx.clone();
         waiters.insert(
@@ -2852,6 +2860,7 @@ async fn grpc_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
         }),
     );
     request.metadata_mut().insert(
@@ -2943,6 +2952,7 @@ async fn prove_query_waits_for_a_shared_lane() -> Result<(), JourneyError> {
                     sql,
                     deadline_ms: Some(60_000),
                     params: Vec::new(),
+                    profile: false,
                 })
                 .await?;
             let mut rows = 0;
@@ -3030,6 +3040,7 @@ async fn prove_open_query_holds_no_lane() -> Result<(), JourneyError> {
             sql: format!("SELECT id, substr(unused_payload, 1, 1024) AS payload FROM {fqn}"),
             deadline_ms: Some(60_000),
             params: Vec::new(),
+            profile: false,
         })
         .await?;
     let first = stream

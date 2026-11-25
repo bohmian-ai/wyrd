@@ -888,6 +888,7 @@ impl Bifrost {
             params: query_params(params)?,
             sql: query.to_owned(),
             deadline_ms,
+            profile: false,
         };
         let stream =
             crate::trace::block_on(py, self.handle(py)?.query(&request)).map_err(client_error)?;

@@ -3510,6 +3510,7 @@ fn failed_terminal_on_path(
         // A failed stream never finished its Arrow IPC stream, so there is no
         // end-of-stream delta to report.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 
@@ -6008,6 +6009,7 @@ mod tests {
                 sql: sql.to_owned(),
                 params: Vec::new(),
                 deadline_ms: None,
+                profile: false,
             };
             assert!(
                 planner

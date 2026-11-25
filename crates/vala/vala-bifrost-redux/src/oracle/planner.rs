@@ -333,6 +333,7 @@ mod tests {
             sql: sql.to_owned(),
             params: Vec::new(),
             deadline_ms: None,
+            profile: false,
         }
     }
 

@@ -2398,6 +2398,7 @@ mod tests {
             source_completion: sources(),
             error: None,
             arrow_ipc_eos,
+            profile: None,
         }
     }
 
@@ -2424,6 +2425,7 @@ mod tests {
             ],
             error: None,
             arrow_ipc_eos,
+            profile: None,
         }
     }
 
@@ -2443,6 +2445,7 @@ mod tests {
             error: Some(Box::new(WyrdError::from(error).problem())),
             // A failed stream never calls `finish`, so it has no end-of-stream.
             arrow_ipc_eos: Vec::new(),
+            profile: None,
         }
     }
 

@@ -2193,6 +2193,7 @@ impl WyrdTestServer {
                     params: Vec::new(),
                     sql,
                     deadline_ms: Some(60_000),
+                    profile: false,
                 },
             )
             .await;
@@ -2267,6 +2268,7 @@ impl WyrdTestServer {
                  AND sub_principal_id <> '{AUDIT_INSPECTION_PRINCIPAL}'"
                     ),
                     deadline_ms: Some(60_000),
+                    profile: false,
                 })
                 .await;
         match outcome {

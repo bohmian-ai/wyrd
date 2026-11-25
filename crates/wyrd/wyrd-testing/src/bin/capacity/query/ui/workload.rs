@@ -338,6 +338,7 @@ pub async fn ask(
         sql: sql.to_owned(),
         params: params.to_vec(),
         deadline_ms: None,
+        profile: false,
     };
     let sent = Instant::now();
     let mut stream = queries

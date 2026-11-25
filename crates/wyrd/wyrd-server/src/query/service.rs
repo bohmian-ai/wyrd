@@ -498,6 +498,7 @@ mod tests {
                 params: Vec::new(),
                 sql: "SELECT 1".to_owned(),
                 deadline_ms: Some(1_000),
+                profile: false,
             };
             let allowed = stream_query(
                 state.clone(),

@@ -1046,10 +1046,21 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         matches!(uncached, Err(WyrdError::PermissionDeniedRbac { .. })),
         "{uncached:?}"
     );
+    let checkpoint = telemetry.checkpoint()?;
     let missing = platform.search_traces(&TraceSearchRequest::default()).await;
     assert!(
         matches!(missing, Err(WyrdError::PermissionDeniedRbac { .. })),
         "a grant without the permission reads no diagnostics: {missing:?}"
+    );
+    let (_, trace) = finished_request(&telemetry, &checkpoint, "search_traces").await?;
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|span| span.name == "bifrost.oracle.query")
+            .count(),
+        0,
+        "a refused search starts no Bifrost statement: {:?}",
+        trace.iter().map(|span| &span.name).collect::<Vec<_>>()
     );
     assert_eq!(
         backend

@@ -92,6 +92,28 @@ pub fn platform_telemetry_router() -> OpenApiRouter<AppState> {
         .routes(routes!(read_trace))
 }
 
+/// The plans Oracle selects for `request`'s trace search, explained through
+/// the search's own system-owner authority and query path on behalf of
+/// platform principal `principal`: one `logical_plan` and one
+/// `physical_plan` row of `plan_type` and `plan` text.
+///
+/// # Errors
+/// Returns the search's validation errors, and
+/// `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` when the read is refused,
+/// times out or fails.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn explain_trace_search(
+    state: &AppState,
+    principal: wyrd_runtime::principal::PrincipalId,
+    request: &TraceSearchRequest,
+) -> Result<Vec<arrow::record_batch::RecordBatch>, WyrdError> {
+    state
+        .platform_telemetry
+        .traces
+        .explain_search(state, principal, request)
+        .await
+}
+
 /// Authorize `caller` to read platform telemetry and stage the decision.
 ///
 /// The caller's live session and grant were resolved by [`PlatformCaller`];

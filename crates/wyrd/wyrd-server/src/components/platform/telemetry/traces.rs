@@ -30,6 +30,7 @@ use tracing::Instrument as _;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::rows::{attribute_column, bytes, instant, int32, text};
+use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
@@ -139,56 +140,14 @@ impl TraceReads {
         caller: &PlatformCaller,
         request: &TraceSearchRequest,
     ) -> Result<TraceSearchResponse, WyrdError> {
-        let invalid = |message: &str, field: &str| WyrdError::Validation {
-            message: message.to_owned(),
-            details: serde_json::json!({ "field": field }),
-        };
-        let now = Utc::now();
-        let to = request.to.unwrap_or(now).min(now);
-        let from = request
-            .from
-            .unwrap_or(to - TimeDelta::minutes(TRACE_SEARCH_DEFAULT_MINUTES));
-        if from >= to {
-            return Err(invalid("from must be before to", "from"));
-        }
-        if to - from > TimeDelta::hours(TRACE_SEARCH_MAX_HOURS) {
-            return Err(invalid("the range is longer than seven days", "from"));
-        }
-        let limit = request.limit.unwrap_or(TRACE_SEARCH_DEFAULT_LIMIT);
-        if !(1..=TRACE_SEARCH_MAX_LIMIT).contains(&limit) {
-            return Err(invalid("limit must be between 1 and 200", "limit"));
-        }
-        let from = from.max(retained_since(now));
-        let slowest = request.order == Some(TraceOrder::Slowest);
-        if slowest && request.cursor.is_some() {
-            return Err(invalid("a slowest-first search has no cursor", "cursor"));
-        }
-        let order = if slowest {
-            "duration_nano DESC, trace_id DESC"
-        } else {
-            "start_time_unix_nano DESC, trace_id DESC"
-        };
-        let (mut sql, mut params) = search_statement(request, from, to, order)?;
-        if let Some(cursor) = &request.cursor {
-            let cursor = Cursor::parse(cursor, 32)?;
-            let start = cursor.start_param();
-            params.push(start);
-            let at = params.len();
-            {
-                let _ = write!(
-                    sql,
-                    " AND (start_time_unix_nano < ${at}::timestamptz OR \
-                 (start_time_unix_nano = ${at}::timestamptz AND trace_id < X'{}'))",
-                    cursor.id
-                );
-            };
-        }
-        // A newest-first page reads one row past the limit to know more follow.
-        let _ = write!(
+        let SearchQuery {
             sql,
-            " ORDER BY {order} LIMIT {}",
-            limit + u32::from(!slowest)
-        );
+            params,
+            slowest,
+            limit,
+            from,
+            to,
+        } = SearchQuery::of(request, Utc::now())?;
         let rows = self.read(state, caller, sql, params).await?;
         let more = !slowest && rows.len() > limit as usize;
         let traces: Vec<ServerTraceSummary> = rows
@@ -290,6 +249,31 @@ impl TraceReads {
         })
     }
 
+    /// The plans Oracle selects for `request`'s search, explained through
+    /// the same system-owner authority and query path as the search itself,
+    /// on behalf of platform principal `principal`: one `logical_plan` and
+    /// one `physical_plan` row of `plan_type` and `plan` text.
+    ///
+    /// # Errors
+    /// Returns the search's validation errors, and the unavailable error
+    /// when the read is refused, times out or fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn explain_search(
+        &self,
+        state: &AppState,
+        principal: PrincipalId,
+        request: &TraceSearchRequest,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let search = SearchQuery::of(request, Utc::now())?;
+        self.batches(
+            state,
+            Some(principal),
+            format!("EXPLAIN {}", search.sql),
+            search.params,
+        )
+        .await
+    }
+
     /// Run one fixed statement under the system owner's span-table read
     /// authority and decode its rows.
     ///
@@ -303,11 +287,34 @@ impl TraceReads {
         sql: String,
         params: Vec<QueryParam>,
     ) -> Result<Vec<ServerSpan>, WyrdError> {
+        let principal = caller.context.platform().map(|principal| principal.id);
+        let batches = self.batches(state, principal, sql, params).await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                rows.extend(decode(batch, row));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Run one fixed statement for `principal` under the system owner's
+    /// span-table read authority and collect its batches.
+    ///
+    /// # Errors
+    /// Returns the unavailable error when no permit is free, the authority
+    /// cannot form, the read exceeds its deadline or fails.
+    async fn batches(
+        &self,
+        state: &AppState,
+        principal: Option<PrincipalId>,
+        sql: String,
+        params: Vec<QueryParam>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| unavailable("busy"))?;
-        let principal = caller.context.platform().map(|principal| principal.id);
         let spans = TableRef::new(BifrostNamespace::Traces, "spans");
         let read = async {
             let authority = SystemReadAuthority::resolve(
@@ -343,16 +350,9 @@ impl TraceReads {
             }
         }
         .instrument(wyrd_telemetry::diagnostic_work());
-        let batches = tokio::time::timeout(TRACE_READ_DEADLINE, read)
+        tokio::time::timeout(TRACE_READ_DEADLINE, read)
             .await
-            .map_err(|_| unavailable("deadline"))??;
-        let mut rows = Vec::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                rows.extend(decode(batch, row));
-            }
-        }
-        Ok(rows)
+            .map_err(|_| unavailable("deadline"))?
     }
 }
 
@@ -420,6 +420,90 @@ pub(crate) fn admits_diagnostic_frame(ipc: &[u8]) -> bool {
             })
         })
     })
+}
+
+/// One validated trace search: its statement, binds, order, page size and
+/// served window.
+struct SearchQuery {
+    /// The statement, ending in its order and limit.
+    sql: String,
+    /// Its binds.
+    params: Vec<QueryParam>,
+    /// Whether it is slowest first, which pages no further.
+    slowest: bool,
+    /// The page size.
+    limit: u32,
+    /// The served window start, clamped to retention.
+    from: DateTime<Utc>,
+    /// The served window end.
+    to: DateTime<Utc>,
+}
+
+impl SearchQuery {
+    /// Validate `request` at `now` and build its statement.
+    ///
+    /// # Errors
+    /// Returns a validation error for a bad window, cursor, limit, operation
+    /// or replica, or a cursor on a slowest-first search.
+    fn of(request: &TraceSearchRequest, now: DateTime<Utc>) -> Result<Self, WyrdError> {
+        let invalid = |message: &str, field: &str| WyrdError::Validation {
+            message: message.to_owned(),
+            details: serde_json::json!({ "field": field }),
+        };
+        let to = request.to.unwrap_or(now).min(now);
+        let from = request
+            .from
+            .unwrap_or(to - TimeDelta::minutes(TRACE_SEARCH_DEFAULT_MINUTES));
+        if from >= to {
+            return Err(invalid("from must be before to", "from"));
+        }
+        if to - from > TimeDelta::hours(TRACE_SEARCH_MAX_HOURS) {
+            return Err(invalid("the range is longer than seven days", "from"));
+        }
+        let limit = request.limit.unwrap_or(TRACE_SEARCH_DEFAULT_LIMIT);
+        if !(1..=TRACE_SEARCH_MAX_LIMIT).contains(&limit) {
+            return Err(invalid("limit must be between 1 and 200", "limit"));
+        }
+        let from = from.max(retained_since(now));
+        let slowest = request.order == Some(TraceOrder::Slowest);
+        if slowest && request.cursor.is_some() {
+            return Err(invalid("a slowest-first search has no cursor", "cursor"));
+        }
+        let order = if slowest {
+            "duration_nano DESC, trace_id DESC"
+        } else {
+            "start_time_unix_nano DESC, trace_id DESC"
+        };
+        let (mut sql, mut params) = search_statement(request, from, to, order)?;
+        if let Some(cursor) = &request.cursor {
+            let cursor = Cursor::parse(cursor, 32)?;
+            let start = cursor.start_param();
+            params.push(start);
+            let at = params.len();
+            {
+                let _ = write!(
+                    sql,
+                    " AND (start_time_unix_nano < ${at}::timestamptz OR \
+                 (start_time_unix_nano = ${at}::timestamptz AND trace_id < X'{}'))",
+                    cursor.id
+                );
+            };
+        }
+        // A newest-first page reads one row past the limit to know more follow.
+        let _ = write!(
+            sql,
+            " ORDER BY {order} LIMIT {}",
+            limit + u32::from(!slowest)
+        );
+        Ok(Self {
+            sql,
+            params,
+            slowest,
+            limit,
+            from,
+            to,
+        })
+    }
 }
 
 /// The representative-selection statement of a trace search over

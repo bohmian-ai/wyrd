@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use arrow::array::AsArray as _;
 use chrono::{TimeDelta, Utc};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -25,7 +26,10 @@ use wyrd_spec::platform_telemetry::{
     OPERATIONS, RETENTION_DAYS, SERVER_SERVICE_NAME, SourceState, Subsystem, TraceOrder,
 };
 use wyrd_spec::vala::ids::TraceId;
+use wyrd_telemetry::CapturedSpan;
 use wyrd_testing::WyrdTestServer;
+use wyrd_testing::bifrost::shared_process_telemetry_for_test;
+use wyrd_testing::bifrost::telemetry::{BifrostTelemetryCapture, BifrostTelemetryCheckpoint};
 
 use super::query::{ServerJourneyError, client_for};
 
@@ -74,6 +78,63 @@ fn stored_system_rows(
         }
     }
     Ok(rows)
+}
+
+/// The handler spans, by name, that finished since `checkpoint`, and every
+/// span of their traces, once `handler` has finished.
+///
+/// # Errors
+/// Returns a timeout when `handler` does not finish.
+async fn finished_request(
+    telemetry: &BifrostTelemetryCapture,
+    checkpoint: &BifrostTelemetryCheckpoint,
+    handler: &str,
+) -> Result<(CapturedSpan, Vec<CapturedSpan>), ServerJourneyError> {
+    for _ in 0..500 {
+        let spans = telemetry.spans_since(checkpoint);
+        if let Some(root) = spans.iter().find(|span| span.name == handler).cloned() {
+            let trace = spans
+                .into_iter()
+                .filter(|span| span.trace_id == root.trace_id)
+                .collect();
+            return Ok((root, trace));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(format!("the {handler} span never finished").into())
+}
+
+/// The SQL statements, full text and sqlx summary, recorded on `root` and the spans under it, leaving out
+/// the subtree of each `skip`-named span.
+fn statements_under(root: &CapturedSpan, trace: &[CapturedSpan], skip: &str) -> Vec<String> {
+    let under = |span: &CapturedSpan| {
+        let mut at = Some(span);
+        while let Some(current) = at {
+            if current.span_id == root.span_id {
+                return true;
+            }
+            if current.name == skip {
+                return false;
+            }
+            at = trace
+                .iter()
+                .find(|parent| parent.span_id == current.parent_span_id);
+        }
+        false
+    };
+    trace
+        .iter()
+        .filter(|span| under(span))
+        .flat_map(|span| &span.events)
+        .filter(|event| event.attributes.contains_key("db.statement"))
+        .map(|event| {
+            ["db.statement", "summary"]
+                .iter()
+                .filter_map(|key| event.attributes.get(*key).map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
 }
 
 /// A platform client holding a session for the deployment's root.
@@ -457,6 +518,134 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         stored_system_rows(&server, "spans")?.len() > before,
         "tenant work after the reads is still collected"
     );
+    // One search is one Bifrost statement whatever it returns. Over a fixed
+    // window, slowest first finds the same Http traces as newest first, each
+    // once and represented by its longest entry, so the distributed trace's
+    // two remote entries answer once; a limit keeps the leading five.
+    server.settle_bifrost_outbox().await?;
+    let http_window = TraceSearchRequest {
+        subsystem: Some(Subsystem::Http),
+        to: Some(Utc::now()),
+        limit: Some(200),
+        ..TraceSearchRequest::default()
+    };
+    let newest = platform.search_traces(&http_window).await?;
+    let (_, telemetry) = shared_process_telemetry_for_test()?;
+    let mut slowest = Vec::new();
+    for limit in [200, 5] {
+        let checkpoint = telemetry.checkpoint()?;
+        let page = platform
+            .search_traces(&TraceSearchRequest {
+                order: Some(TraceOrder::Slowest),
+                limit: Some(limit),
+                ..http_window.clone()
+            })
+            .await?;
+        let (_, trace) = finished_request(&telemetry, &checkpoint, "search_traces").await?;
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|span| span.name == "bifrost.oracle.query")
+                .count(),
+            1,
+            "one search of {} traces, one Bifrost statement: {:?}",
+            page.traces.len(),
+            trace.iter().map(|span| &span.name).collect::<Vec<_>>()
+        );
+        slowest.push(page.traces);
+    }
+    let (all, five) = (&slowest[0], &slowest[1]);
+    assert_eq!(five[..], all[..5], "a limit keeps the five slowest");
+    assert!(
+        all.windows(2)
+            .all(|pair| pair[0].duration_ns >= pair[1].duration_ns),
+        "slowest first is ordered by duration"
+    );
+    let ids = |traces: &[wyrd_spec::platform_telemetry::ServerTraceSummary]| {
+        let mut ids: Vec<_> = traces.iter().map(|trace| trace.trace_id.to_hex()).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut unique = ids(all);
+    unique.dedup();
+    assert_eq!(
+        (unique.len(), ids(all)),
+        (all.len(), ids(&newest.traces)),
+        "both orders find the same Http traces, each once"
+    );
+    for trace in all {
+        let listed = newest
+            .traces
+            .iter()
+            .find(|listed| listed.trace_id == trace.trace_id)
+            .ok_or("the trace is listed newest first")?;
+        assert!(
+            trace.duration_ns >= listed.duration_ns,
+            "a trace is represented by its longest entry"
+        );
+    }
+    assert!(
+        all.iter().any(|trace| trace.trace_id == distributed),
+        "the distributed trace is an Http trace"
+    );
+    // The subsystem search Oracle plans reads the span table through one
+    // source: one logical scan, planned as the provider's published files and
+    // live rows under at most one union.
+    let root = platform
+        .list_admins()
+        .await?
+        .principals
+        .into_iter()
+        .next()
+        .ok_or("the deployment has its root administrator")?;
+    let plans = wyrd_server::components::platform::telemetry::explain_trace_search(
+        server.state(),
+        root.principal_id,
+        &TraceSearchRequest {
+            subsystem: Some(Subsystem::Bifrost),
+            order: Some(TraceOrder::Slowest),
+            limit: Some(5),
+            from: Some(Utc::now() - TimeDelta::days(7) + TimeDelta::minutes(1)),
+            ..TraceSearchRequest::default()
+        },
+    )
+    .await?;
+    let plan = |kind: &str| {
+        plans
+            .iter()
+            .flat_map(|batch| {
+                let column = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .and_then(|column| column.as_string_opt::<i32>())
+                        .cloned()
+                };
+                let (Some(kinds), Some(texts)) = (column("plan_type"), column("plan")) else {
+                    return Vec::new();
+                };
+                (0..batch.num_rows())
+                    .filter(|&row| kinds.value(row) == kind)
+                    .map(|row| texts.value(row).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<String>()
+    };
+    let (logical, physical) = (plan("logical_plan"), plan("physical_plan"));
+    assert_eq!(
+        logical.matches("TableScan: bifrost.traces.spans").count(),
+        1,
+        "the subsystem search reads the span table once: {logical}"
+    );
+    assert_eq!(
+        physical.matches("LiveScribeExec: traces.spans").count(),
+        1,
+        "one live span source: {physical}"
+    );
+    assert!(
+        physical.matches("DataSourceExec").count() <= 1
+            && physical.matches("UnionExec").count() <= 1,
+        "at most one published span source under one union: {physical}"
+    );
     server.await_audit_retained().await?;
     let decisions = stored_system_rows(&server, "audit_log")?
         .into_iter()
@@ -747,6 +936,70 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         "no backend credential, address or undeclared label value is returned"
     );
 
+    // Each telemetry route checks the live grant the platform session
+    // resolved and stages its decision with no SQL of its own: no
+    // authorization-only `set_config`, `BEGIN` or `COMMIT` runs under any
+    // handler, while the session's grant is still read on every request.
+    let (_, telemetry) = shared_process_telemetry_for_test()?;
+    for handler in [
+        "telemetry_status",
+        "query_metrics",
+        "search_traces",
+        "read_trace",
+    ] {
+        let checkpoint = telemetry.checkpoint()?;
+        match handler {
+            "telemetry_status" => drop(platform.telemetry_status().await?),
+            "query_metrics" => drop(platform.query_metrics(&request).await?),
+            "search_traces" => drop(
+                platform
+                    .search_traces(&TraceSearchRequest::default())
+                    .await?,
+            ),
+            _ => {
+                let missing = platform
+                    .server_trace(
+                        &TraceId::from_hex("00000000000000000000000000000001")?,
+                        None,
+                    )
+                    .await;
+                assert!(
+                    matches!(missing, Err(WyrdError::NotFound { .. })),
+                    "{missing:?}"
+                );
+            }
+        }
+        let (root, trace) = finished_request(&telemetry, &checkpoint, handler).await?;
+        let authorization: Vec<String> = statements_under(&root, &trace, "wyrd.diagnostic")
+            .into_iter()
+            .filter(|sql| {
+                sql.contains("set_config") || sql.contains("BEGIN") || sql.contains("COMMIT")
+            })
+            .collect();
+        assert!(
+            authorization.is_empty(),
+            "{handler} runs no authorization transaction: {authorization:?}"
+        );
+        let grant_reads = trace
+            .iter()
+            .flat_map(|span| &span.events)
+            .filter(|event| {
+                event
+                    .attributes
+                    .values()
+                    .any(|value| value.contains("principal_grants"))
+            })
+            .count();
+        assert!(
+            grant_reads >= 1,
+            "{handler} still reads the live grant: {:?}",
+            trace
+                .iter()
+                .map(|span| (&span.name, &span.events))
+                .collect::<Vec<_>>()
+        );
+    }
+
     let base = server.base_url().ok_or("bound HTTP URL")?;
     let tenant_key = server
         .bootstrap_service_in_tenant(server.data_tenant_id(), "telemetry-tenant", &["admin"])
@@ -769,15 +1022,42 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
          (SELECT COALESCE(jsonb_agg(grant_), '[]'::jsonb) FROM jsonb_array_elements(permissions) grant_ \
           WHERE grant_->>'resource' <> 'platform_telemetry')";
     sqlx::query(withdraw).execute(operator.pool()).await?;
+    let backend_calls = backend
+        .received_requests()
+        .await
+        .map_or(0, |calls| calls.len());
+    server.await_audit_retained().await?;
+    let before = decisions()?;
     let cached = platform.query_metrics(&request).await;
     assert!(
         matches!(cached, Err(WyrdError::PermissionDeniedRbac { .. })),
         "a withdrawn grant refuses even the cached answer: {cached:?}"
     );
+    server.await_audit_retained().await?;
+    assert_eq!(
+        decisions()? - before,
+        1,
+        "a refused read stages one permission decision"
+    );
+    let uncached = platform
+        .query_metrics(&view(&[MetricPanel::ProcessMemory]))
+        .await;
+    assert!(
+        matches!(uncached, Err(WyrdError::PermissionDeniedRbac { .. })),
+        "{uncached:?}"
+    );
     let missing = platform.search_traces(&TraceSearchRequest::default()).await;
     assert!(
         matches!(missing, Err(WyrdError::PermissionDeniedRbac { .. })),
         "a grant without the permission reads no diagnostics: {missing:?}"
+    );
+    assert_eq!(
+        backend
+            .received_requests()
+            .await
+            .map_or(0, |calls| calls.len()),
+        backend_calls,
+        "a refused read calls no backend"
     );
     sqlx::query(
         "UPDATE platform.principal_grants SET permissions = permissions || \

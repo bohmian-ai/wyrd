@@ -414,24 +414,7 @@ impl<'s> ObjectInventory<'s> {
     /// malformed.
     #[tracing::instrument(skip_all, fields(%tenant))]
     pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, WyrdError> {
-        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
-        let batches = self
-            .query(
-                tenant,
-                format!(
-                    "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
-                     SELECT storage_path, MAX(size_bytes) AS size_bytes FROM {OBJECTS} \
-                     WHERE state = {completed} \
-                     AND storage_path NOT IN \
-                     (SELECT storage_path FROM {OBJECTS} WHERE state = {deleted}) \
-                     AND (subject_card_uid IS NULL OR subject_card_uid NOT IN \
-                     (SELECT subject_card_uid FROM {OBJECTS} \
-                     WHERE state = {deleted} AND subject_card_uid IS NOT NULL)) \
-                     GROUP BY storage_path)",
-                    completed = ObservationWindow::text(ObjectState::Completed.as_str()),
-                ),
-            )
-            .await?;
+        let batches = self.query(tenant, Self::stored_bytes_sql()).await?;
         let malformed = || {
             tracing::warn!("the object inventory sum is malformed");
             WyrdError::from(BifrostError::QueryVisibilityUnavailable)
@@ -447,6 +430,46 @@ impl<'s> ObjectInventory<'s> {
             }
         }
         Ok(bytes)
+    }
+
+    /// The plans Oracle selects for [`Self::stored_bytes`] over `tenant`'s
+    /// inventory, explained through the same SYSTEM authority and query path
+    /// as the aggregate itself: one `logical_plan` and one `physical_plan`
+    /// row of `plan_type` and `plan` text.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_stored_bytes(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        self.query(tenant, format!("EXPLAIN {}", Self::stored_bytes_sql()))
+            .await
+    }
+
+    /// The [`Self::stored_bytes`] aggregate, reading the inventory once.
+    ///
+    /// A window over each row's Card flags every row of a Card some deletion
+    /// names; grouping by path then keeps the largest completed size of a
+    /// row whose Card is not deleted and drops every path a deletion names.
+    /// Each eligible path is summed once, so a replayed completion counts
+    /// once and a deletion dominates every completion.
+    fn stored_bytes_sql() -> String {
+        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
+        let completed = ObservationWindow::text(ObjectState::Completed.as_str());
+        format!(
+            "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
+             SELECT MAX(CASE WHEN state = {completed} AND NOT card_deleted \
+             THEN size_bytes END) AS size_bytes, \
+             MAX(CASE WHEN state = {deleted} THEN 1 ELSE 0 END) AS path_deleted \
+             FROM (SELECT storage_path, size_bytes, state, \
+             subject_card_uid IS NOT NULL AND MAX(CASE WHEN state = {deleted} \
+             THEN 1 ELSE 0 END) OVER (PARTITION BY subject_card_uid) = 1 AS card_deleted \
+             FROM {OBJECTS}) AS facts \
+             GROUP BY storage_path) AS paths \
+             WHERE path_deleted = 0"
+        )
     }
 
     /// Read every inventory row of `tenant` matching SQL `predicate`.

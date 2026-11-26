@@ -6462,8 +6462,10 @@ async function recordingHop(target: string) {
 /**
  * Settings → Data expiration (maintainer-approved layout, no mock): the
  * administrator sets and clears a dataset's horizon inline, each load reads
- * the tenant's tables once and runs no Bifrost query, refusals change
- * nothing, and a principal without tenant-admin authority is refused.
+ * one page of the tenant's tables once and runs no Bifrost query, a set or
+ * clear is its one mutation call with the row replaced from its answer and
+ * no listing or layout reload, refusals change nothing, and a principal
+ * without tenant-admin authority is refused.
  */
 test('an administrator sets and clears a table horizon in Settings, and refusals change nothing', async ({ server, ui }) => {
   const tenantKey = 'ui-expiration';
@@ -6490,6 +6492,13 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     await run();
     return hop.seen.slice(from).filter((request) => /\/v1\/(bifrost|query)/.test(request));
   };
+  /** Every backend request the BFF sent while `run` ran, except the hook's per-request session check. */
+  const backend = async (run: () => Promise<unknown>) => {
+    const from = hop.seen.length;
+    await run();
+    return hop.seen.slice(from).filter((request) => !request.startsWith('GET /auth/browser/session?'));
+  };
+  const put = `PUT /v1/bifrost/tables/bifrost.datasets/${name}/expiration`;
   try {
     // The section is in the Settings list, and one load is one read of the tenant's tables and no query.
     await page.goto(`${settings}/integrations`);
@@ -6503,12 +6512,47 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     expect(await bifrost(() => page.goto(expiration))).toEqual(['GET /v1/bifrost/expiration']);
     expect(await row().textContent()).toContain('Kept');
 
-    // Set inline: the server stores the horizon and the row shows it in force.
+    // A cursor is forwarded to the one listing read, which resumes after it.
+    expect(await bifrost(() => page.goto(`${expiration}?cursor=bifrost.datasets.${name}`))).toEqual([`GET /v1/bifrost/expiration?cursor=bifrost.datasets.${name}`]);
+    expect(await row().count()).toBe(0);
+    await page.getByRole('navigation', { name: 'Table pages' }).getByRole('link', { name: 'First tables' }).click();
+    await row().waitFor();
+
+    // An empty or zero horizon stops at the browser's own validation: no backend request, and nothing changes.
+    for (const amount of ['', '0']) {
+      await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill(amount);
+      const sent = await backend(async () => {
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
+        // A submission would start at once; give a stray one time to reach the recording hop.
+        await page.waitForTimeout(250);
+      });
+      expect(sent, `amount ${JSON.stringify(amount)}`).toEqual([]);
+      expect(await row().textContent()).toContain('Kept');
+    }
+    expect(await policy()).toBeNull();
+
+    // Set inline: the one PUT's answer replaces the row in place, with no listing or layout reload.
     await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('30');
     await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');
-    await row().getByRole('button', { name: 'Set' }).click();
-    await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
+    expect(
+      await backend(async () => {
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
+        await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
+      })
+    ).toEqual([put]);
+    expect(await row().textContent()).toContain('30 days');
     expect(await policy()).toEqual({ horizon: { amount: 30, unit: 'days' }, updated_at: expect.any(String) });
+
+    // A server refusal of an enhanced set is that one call, shown with the rows left as they were.
+    await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('1300');
+    await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('months');
+    expect(
+      await backend(async () => {
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
+        await expect.poll(() => page.locator('.app-problem').textContent()).toContain('WYRD_VALA_400_EXPIRATION_HORIZON_INVALID');
+      })
+    ).toEqual([put]);
+    expect(await row().textContent()).toContain('30 days');
     await page.goto(expiration);
     expect(await row().textContent()).toContain('30 days');
 
@@ -6545,10 +6589,15 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     }
     expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
 
-    // Clear removes the policy; the table keeps everything again.
+    // Clear is its one DELETE; the row shows the table keeps everything again, without a reload.
     await page.goto(expiration);
-    await row().getByRole('button', { name: `Clear the policy for bifrost.datasets.${name}` }).click();
-    await expect.poll(() => notice.textContent()).toContain(`${name} has no policy now.`);
+    expect(
+      await backend(async () => {
+        await row().getByRole('button', { name: `Clear the policy for bifrost.datasets.${name}` }).click();
+        await expect.poll(() => notice.textContent()).toContain(`${name} has no policy now.`);
+      })
+    ).toEqual([`DELETE /v1/bifrost/tables/bifrost.datasets/${name}/expiration`]);
+    expect(await row().textContent()).toContain('Kept');
     expect(await policy()).toBeNull();
   } finally {
     await page.context().close();

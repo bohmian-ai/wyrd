@@ -8,20 +8,22 @@
 //! a policy change takes effect on the next pass.
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::tables::{QueryProfilesTable, table_expiration};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::tables::{QueryProfilesTable, builtin_tables, table_expiration};
 use vala_sql::queries::table_expiration as policies;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::expiration::{
-    ExpirationDeclaration, ExpirationHorizon, PutTableExpirationRequest, TableExpirationList,
-    TableExpirationView,
+    ExpirationDeclaration, ExpirationHorizon, PutTableExpirationRequest,
+    TABLE_EXPIRATION_CURSOR_MAX_BYTES, TABLE_EXPIRATION_PAGE_DEFAULT, TABLE_EXPIRATION_PAGE_MAX,
+    TableExpirationList, TableExpirationListQuery, TableExpirationView,
 };
 
 use crate::AppState;
@@ -63,6 +65,30 @@ fn declaration(state: &AppState, table: &TableRef) -> ExpirationDeclaration {
     }
 }
 
+/// The built-in tables whose declaration, as this deployment reports it, lets
+/// them expire. Caller-registered tables live under `bifrost.datasets` and
+/// are always tenant-owned, so they need no list.
+fn expirable_builtins(state: &AppState) -> Vec<String> {
+    builtin_tables()
+        .iter()
+        .filter_map(|definition| {
+            let table = TableRef::parse_fqn(&format!(
+                "bifrost.{}.{}",
+                definition.namespace, definition.name
+            ))?;
+            (declaration(state, &table) != ExpirationDeclaration::Retained).then(|| table.fqn())
+        })
+        .collect()
+}
+
+/// A malformed listing query as a validation refusal naming its field.
+fn invalid_query(message: &str, field: &str) -> WyrdError {
+    WyrdError::Validation {
+        message: message.to_owned(),
+        details: serde_json::json!({ "field": field }),
+    }
+}
+
 /// Resolves a path's namespace and name to one table reference and its
 /// fully-qualified name.
 ///
@@ -78,9 +104,12 @@ fn table_of(namespace: &str, name: &str) -> Result<(TableRef, String), WyrdError
 #[utoipa::path(
     get,
     path = "/bifrost/expiration",
+    params(TableExpirationListQuery),
     responses(
-        (status = 200, description = "Every expirable table the tenant has registered, ordered by \
-          name, with its policy and the horizon Forge enforces now", body = TableExpirationList),
+        (status = 200, description = "One page of the expirable tables the tenant has registered, \
+          ordered by name, with each policy and the horizon Forge enforces now", body = TableExpirationList),
+        (status = 400, description = "The limit is outside 1–200 or the cursor is malformed \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
@@ -92,18 +121,23 @@ fn table_of(namespace: &str, name: &str) -> Result<(TableRef, String), WyrdError
     ),
     tag = "Bifrost"
 )]
-/// Lists every expirable table the tenant has registered.
+/// Lists one page of the expirable tables the tenant has registered.
 ///
-/// Requires `table_expiration:read`. One tenant-scoped statement reads the
-/// registered tables and their stored policies; retained tables are omitted.
+/// Requires `table_expiration:read`. One tenant-scoped statement reads at
+/// most `limit + 1` eligible registrations after the cursor with their
+/// stored policies; retained tables never reach the page. `next_cursor` is
+/// the last listed name when more remain.
 ///
 /// # Errors
 ///
-/// Returns the permission refusal or `WYRD_VALA_503_BIFROST_CATALOG_UNREACHABLE`.
+/// Returns the permission refusal, `WYRD_SPEC_400_VALIDATION` for a limit
+/// outside 1–200 or a malformed cursor, or
+/// `WYRD_VALA_503_BIFROST_CATALOG_UNREACHABLE`.
 #[tracing::instrument(name = "bifrost.expiration.list", level = "debug", skip_all)]
 pub(crate) async fn list(
     State(state): State<AppState>,
     caller: Caller,
+    query: Result<Query<TableExpirationListQuery>, QueryRejection>,
 ) -> Result<Json<TableExpirationList>, WyrdErrorResponse> {
     audit::authorize(
         &state,
@@ -112,17 +146,42 @@ pub(crate) async fn list(
         "bifrost.expiration.list",
         "bifrost.expiration",
     )?;
-    let rows = {
+    let Query(query) = query.map_err(|rejection| WyrdError::Validation {
+        message: "the expiration listing query is malformed".to_owned(),
+        details: serde_json::json!({ "query": rejection.body_text() }),
+    })?;
+    let limit = query.limit.unwrap_or(TABLE_EXPIRATION_PAGE_DEFAULT);
+    if !(1..=TABLE_EXPIRATION_PAGE_MAX).contains(&limit) {
+        return Err(invalid_query("limit must be between 1 and 200", "limit").into());
+    }
+    let after = match query.cursor {
+        Some(cursor) if cursor.is_empty() || cursor.len() > TABLE_EXPIRATION_CURSOR_MAX_BYTES => {
+            return Err(
+                invalid_query("cursor is not a continuation of this listing", "cursor").into(),
+            );
+        }
+        cursor => cursor.unwrap_or_default(),
+    };
+    let mut rows = {
         let mut conn = state
             .postgres
             .vala()
             .tenant_conn(caller.data_tenant_id)
             .await
             .map_err(|error| store_unavailable("list", &error))?;
-        policies::list_registered(&mut conn)
-            .await
-            .map_err(|error| store_unavailable("list", &error))?
+        policies::list_expirable_page(
+            &mut conn,
+            &expirable_builtins(&state),
+            &format!("{}.", BifrostNamespace::Datasets.as_str()),
+            &after,
+            i64::from(limit) + 1,
+        )
+        .await
+        .map_err(|error| store_unavailable("list", &error))?
     };
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = rows.last().filter(|_| more).map(|last| last.fqn.clone());
     let now = Utc::now();
     let tables = rows
         .into_iter()
@@ -137,7 +196,10 @@ pub(crate) async fn list(
             )
         })
         .collect();
-    Ok(Json(TableExpirationList { tables }))
+    Ok(Json(TableExpirationList {
+        tables,
+        next_cursor,
+    }))
 }
 
 #[utoipa::path(
@@ -243,10 +305,10 @@ pub(crate) async fn get(
 )]
 /// Sets one tenant-owned table's expiration horizon.
 ///
-/// Requires `table_expiration:write`. The table row is locked, the
-/// declaration checks the horizon, and the policy is stored in the same
-/// tenant transaction. Nothing is deleted here; Forge applies the horizon on
-/// its next background pass.
+/// Requires `table_expiration:write`. The declaration checks the horizon,
+/// then one statement locks the table's registration and stores the policy
+/// in the tenant transaction. Nothing is deleted here; Forge applies the
+/// horizon on its next background pass.
 ///
 /// # Errors
 ///
@@ -285,13 +347,13 @@ pub(crate) async fn put(
         .tenant_conn(caller.data_tenant_id)
         .await
         .map_err(|error| store_unavailable("put", &error))?;
-    policies::get_registered(&mut conn, &fqn)
-        .await
-        .map_err(|error| store_unavailable("put", &error))?
-        .ok_or_else(|| WyrdError::from(BifrostError::TableNotFound { table: fqn.clone() }))?;
-    table_expiration(table.namespace, &table.name)
-        .check_tenant_write(&fqn, body.horizon, Utc::now())
-        .map_err(WyrdError::from)?;
+    if let Err(refusal) = table_expiration(table.namespace, &table.name).check_tenant_write(
+        &fqn,
+        body.horizon,
+        Utc::now(),
+    ) {
+        return Err(refused(&mut conn, "put", &fqn, refusal).await);
+    }
     let policy = policies::put(&mut conn, &fqn, body.horizon)
         .await
         .map_err(|error| store_unavailable("put", &error))?
@@ -331,8 +393,9 @@ pub(crate) async fn put(
 )]
 /// Clears one tenant-owned table's expiration policy.
 ///
-/// Requires `table_expiration:write`. Clearing a table that stores no policy
-/// succeeds and changes nothing.
+/// Requires `table_expiration:write`. The declaration checks the clear, then
+/// one statement locks the table's registration and removes its policy.
+/// Clearing a table that stores no policy succeeds and changes nothing.
 ///
 /// # Errors
 ///
@@ -367,20 +430,41 @@ pub(crate) async fn clear(
         .tenant_conn(caller.data_tenant_id)
         .await
         .map_err(|error| store_unavailable("clear", &error))?;
-    policies::get_registered(&mut conn, &fqn)
+    if let Err(refusal) = table_expiration(table.namespace, &table.name).check_tenant_clear(&fqn) {
+        return Err(refused(&mut conn, "clear", &fqn, refusal).await);
+    }
+    if !policies::clear(&mut conn, &fqn)
         .await
         .map_err(|error| store_unavailable("clear", &error))?
-        .ok_or_else(|| WyrdError::from(BifrostError::TableNotFound { table: fqn.clone() }))?;
-    table_expiration(table.namespace, &table.name)
-        .check_tenant_clear(&fqn)
-        .map_err(WyrdError::from)?;
-    policies::clear(&mut conn, &fqn)
-        .await
-        .map_err(|error| store_unavailable("clear", &error))?;
+    {
+        return Err(WyrdError::from(BifrostError::TableNotFound { table: fqn }).into());
+    }
     conn.commit()
         .await
         .map_err(|error| store_unavailable("clear", &error))?;
     view(&state, &table, &fqn, None).map(Json)
+}
+
+/// The refusal of a write the table's declaration refuses: not found when
+/// the tenant has no active table of that name, so an unregistered name
+/// never reveals a declaration, otherwise the declaration's own refusal.
+///
+/// Only a refused write reads the registration; an accepted one checks it in
+/// its single write statement.
+async fn refused(
+    conn: &mut vala_sql::TenantConn<'_>,
+    operation: &'static str,
+    fqn: &str,
+    refusal: BifrostError,
+) -> WyrdErrorResponse {
+    match policies::get_registered(conn, fqn).await {
+        Ok(Some(_)) => WyrdError::from(refusal).into(),
+        Ok(None) => WyrdError::from(BifrostError::TableNotFound {
+            table: fqn.to_owned(),
+        })
+        .into(),
+        Err(error) => store_unavailable(operation, &error).into(),
+    }
 }
 
 /// Projects one registered table's view, refusing a retained table.

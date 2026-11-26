@@ -246,3 +246,39 @@ pub async fn list_tables_for_tenant(
     .await
     .map_err(SqlError::from)
 }
+
+/// One registered table of the bound tenant and its current catalog pointer.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TableMetadataLocation {
+    /// Registered logical namespace, such as `bifrost.datasets`.
+    pub namespace_name: String,
+    /// Registered table name.
+    pub table_name: String,
+    /// Location of the table's current metadata document; `None` when the
+    /// catalog holds no pointer for it.
+    pub metadata_location: Option<String>,
+}
+
+/// Every registered table of the tenant `conn` binds, with its current
+/// catalog pointer, in one statement ordered by namespace and name.
+///
+/// The pointers are joined as a set through the tenant-derived definer
+/// `vala.bifrost_table_metadata_locations`, so the statement's cost never
+/// includes a pointer read per table, and no hot candidate or publication
+/// revision is read. Callers that only measure committed snapshots use this
+/// instead of a query cut.
+///
+/// # Errors
+/// Returns [`SqlError`] when the statement fails, including when the runtime
+/// catalog relation does not exist yet.
+pub async fn list_table_metadata_locations(
+    conn: &mut TenantConn<'_>,
+) -> Result<Vec<TableMetadataLocation>, SqlError> {
+    sqlx::query_as::<_, TableMetadataLocation>(
+        "SELECT namespace_name, table_name, metadata_location \
+           FROM vala.bifrost_table_metadata_locations()",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}

@@ -12,18 +12,30 @@
 //!   being due and claimed
 //! - freshness reports the pending backlog, its oldest age, and the latest
 //!   resolution
+//! - one statement reads the backlog with the retention cutoff the table's
+//!   declaration and the tenant's policy bound
 
 mod pg_tests {
     use std::time::Duration;
 
+    use chrono::{DateTime, Utc};
     use serde_json::json;
     use uuid::Uuid;
+    use vala_sql::TenantConn;
+    use vala_sql::queries::olap_catalog::upsert_table;
+    use vala_sql::queries::table_expiration::put;
     use vala_sql::queries::usage::{DeliveryBounds, UsageCustody, UsageDeliveryRow};
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
+    use wyrd_spec::vala::expiration::{ExpirationDeclaration, ExpirationHorizon};
+
+    use crate::pg_scribe_batch_commits::pg_tests::StatementLog;
 
     /// One hour, in microseconds.
     const HOUR: i64 = 3_600_000_000;
+
+    /// The usage table whose retention a tenant state reads.
+    const USAGE: &str = "bifrost.system.usage_hourly";
 
     /// Bounds of `max_rows` rows, a body large enough for them, and `lease`.
     fn bounds(max_rows: usize, lease: Duration) -> DeliveryBounds {
@@ -299,9 +311,10 @@ mod pg_tests {
             .tenant_conn(retrying)
             .await
             .expect("tenant connection");
-        let backlog = UsageCustody::freshness(&mut conn, retrying)
-            .await
-            .expect("freshness reads");
+        let (backlog, _) =
+            UsageCustody::tenant_state(&mut conn, retrying, USAGE, ExpirationDeclaration::Retained)
+                .await
+                .expect("freshness reads");
         conn.commit().await.expect("commit");
         assert_eq!(backlog.pending, 1, "only its own contribution is pending");
         assert!(backlog.oldest_pending_at.is_some());
@@ -316,9 +329,10 @@ mod pg_tests {
             .tenant_conn(other)
             .await
             .expect("tenant connection");
-        let backlog = UsageCustody::freshness(&mut conn, other)
-            .await
-            .expect("freshness reads");
+        let (backlog, _) =
+            UsageCustody::tenant_state(&mut conn, other, USAGE, ExpirationDeclaration::Retained)
+                .await
+                .expect("freshness reads");
         conn.commit().await.expect("commit");
         assert_eq!(
             (backlog.pending, backlog.oldest_pending_at),
@@ -326,5 +340,123 @@ mod pg_tests {
             "a resolved tenant has no backlog"
         );
         assert!(backlog.last_projected_at.is_some());
+    }
+
+    /// Reads `PostgreSQL`'s `statement_timestamp()`.
+    async fn database_now(fixture: &PgFixture) -> DateTime<Utc> {
+        sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(fixture.operator_pool().pool())
+            .await
+            .expect("database time")
+    }
+
+    /// One tenant-state statement reads the backlog and the retention
+    /// cutoff together: an absent policy keeps the default, a stored policy
+    /// replaces it but never cuts past the minimum, a deployment horizon
+    /// ignores the policy, and a retained table has no cutoff. Months are
+    /// calendar months in UTC, as the spec's horizon derives them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a cutoff differs from the declaration's bounding horizons
+    /// at database time, or one read costs more than one statement.
+    #[tokio::test]
+    async fn one_statement_reads_backlog_and_retention_cutoff() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = fixture.data_tenant_id();
+        contribute(&fixture, tenant, 1, &[(10, "traces", 5)]).await;
+        let thirteen = ExpirationHorizon::months(13);
+        let tenant_owned = ExpirationDeclaration::Tenant {
+            minimum: Some(thirteen),
+            default: Some(thirteen),
+        };
+        let state = async |declaration| {
+            let before = database_now(&fixture).await;
+            let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+                .await
+                .expect("tenant connection");
+            let (read, log) = StatementLog::capture(UsageCustody::tenant_state(
+                &mut conn,
+                tenant,
+                USAGE,
+                declaration,
+            ))
+            .await;
+            let (backlog, cutoff) = read.expect("tenant state reads");
+            conn.commit().await.expect("commit");
+            assert_eq!(log.count(""), 1, "one statement reads the tenant state");
+            assert_eq!(backlog.pending, 1);
+            (before, cutoff, database_now(&fixture).await)
+        };
+        let within = |(before, cutoff, after): (DateTime<Utc>, Option<DateTime<Utc>>, _),
+                      horizon: ExpirationHorizon| {
+            let cutoff = cutoff.expect("a cutoff");
+            let (low, high) = (
+                horizon.cutoff(before).expect("cutoff before"),
+                horizon.cutoff(after).expect("cutoff after"),
+            );
+            assert!(
+                low <= cutoff && cutoff <= high,
+                "{low} <= {cutoff} <= {high}"
+            );
+        };
+
+        within(state(tenant_owned).await, thirteen);
+        assert_eq!(state(ExpirationDeclaration::Retained).await.1, None);
+        assert_eq!(
+            state(ExpirationDeclaration::Tenant {
+                minimum: Some(ExpirationHorizon::days(30)),
+                default: None,
+            })
+            .await
+            .1,
+            None,
+            "a tenant table with no policy and no default keeps everything"
+        );
+
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        upsert_table(
+            &mut conn,
+            &[4_u8; 16],
+            USAGE,
+            &[7_u8; 32],
+            &json!({
+                "partition_granularity": "day",
+                "time_column": "hour_start",
+                "sort_keys": [],
+                "bloom_columns": []
+            }),
+            wyrd_spec::auth::Attribution::unresolved(),
+        )
+        .await
+        .expect("registration");
+        put(&mut conn, USAGE, ExpirationHorizon::months(24))
+            .await
+            .expect("put")
+            .expect("the registered table takes a policy");
+        conn.commit().await.expect("commit policy");
+
+        within(state(tenant_owned).await, ExpirationHorizon::months(24));
+        let seven = ExpirationHorizon::days(7);
+        within(
+            state(ExpirationDeclaration::Deployment { horizon: seven }).await,
+            seven,
+        );
+        put_shorter(&fixture, tenant).await;
+        within(state(tenant_owned).await, thirteen);
+    }
+
+    /// Stores a one-month policy, shorter than the 13-month minimum.
+    async fn put_shorter(fixture: &PgFixture, tenant: DataTenantId) {
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        put(&mut conn, USAGE, ExpirationHorizon::months(1))
+            .await
+            .expect("put")
+            .expect("the registered table takes a policy");
+        conn.commit().await.expect("commit policy");
     }
 }

@@ -8,7 +8,8 @@
 //! and on acknowledgement removes the delivery and its contributions in one
 //! transaction ([`UsageCustody::complete`]). A delivery whose sender stopped
 //! is taken over, identical, once its Postgres-clock lease lapses. The read
-//! side ([`UsageCustody::freshness`]) reports the backlog.
+//! side ([`UsageCustody::tenant_state`]) reports the backlog and the first
+//! instant the usage history still holds.
 //!
 //! Claiming crosses tenants, so the owner runs on the operator pool and binds
 //! the tenant explicitly in every statement.
@@ -21,7 +22,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Uuid;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::expiration::{ExpirationDeclaration, ExpirationHorizon};
 
+use crate::queries::table_expiration::unit_token;
 use crate::{OperatorPool, SqlError, TenantConn};
 
 /// One aggregate row of a delivery: a tenant's sums for one ingestion hour,
@@ -402,34 +405,92 @@ impl UsageCustody {
             .map_err(SqlError::from)
     }
 
-    /// The caller tenant's recording backlog, read on its own RLS-bound
-    /// connection.
+    /// The caller tenant's recording backlog and the expiry cutoff Forge
+    /// enforces for its table `fqn` declared by `declaration`, read in one
+    /// statement on its own RLS-bound connection.
+    ///
+    /// The cutoff is the earliest one the declaration's bounding horizons
+    /// reach back from `statement_timestamp()`, taking the tenant's stored
+    /// policy for `fqn` when the declaration honors one, exactly as
+    /// [`ExpirationDeclaration::bounding_horizons`] and
+    /// [`crate::queries::table_expiration::earliest_cutoff`] derive it: days
+    /// are exact 24-hour days and months are calendar months counted in UTC.
+    /// `None` when every partition is retained.
     ///
     /// # Errors
     ///
-    /// Returns the SQL error when the read fails.
-    pub async fn freshness(
+    /// Returns the SQL error when the read fails, and
+    /// [`SqlError::InvariantViolation`] when a horizon amount exceeds `i32`.
+    pub async fn tenant_state(
         conn: &mut TenantConn<'_>,
         tenant: DataTenantId,
-    ) -> Result<UsageBacklog, SqlError> {
-        let (last_projected_at, pending, oldest_pending_at): (
-            Option<DateTime<Utc>>,
+        fqn: &str,
+        declaration: ExpirationDeclaration,
+    ) -> Result<(UsageBacklog, Option<DateTime<Utc>>), SqlError> {
+        /// An instant the statement may leave empty.
+        type Instant = Option<DateTime<Utc>>;
+        let (honors_policy, fallback, minimum) = match declaration {
+            ExpirationDeclaration::Retained => (false, None, None),
+            ExpirationDeclaration::Deployment { horizon } => (false, Some(horizon), None),
+            ExpirationDeclaration::Tenant { minimum, default } => (true, default, minimum),
+        };
+        let amount = |horizon: Option<ExpirationHorizon>| {
+            horizon
+                .map(|horizon| {
+                    i32::try_from(horizon.amount).map_err(|_| SqlError::InvariantViolation {
+                        detail: "expiration horizon amount exceeds i32".to_owned(),
+                    })
+                })
+                .transpose()
+        };
+        let unit = |horizon: Option<ExpirationHorizon>| horizon.map(|h| unit_token(h.unit));
+        let (last_projected_at, pending, oldest_pending_at, cutoff): (
+            Instant,
             i64,
-            Option<DateTime<Utc>>,
+            Instant,
+            Instant,
         ) = sqlx::query_as(
-            "SELECT (SELECT last_projected_at FROM vala.usage_projection_state \
-                      WHERE data_tenant_id = $1), \
-                    count(*), min(published_at) \
-               FROM vala.usage_contributions WHERE data_tenant_id = $1",
+            r"
+            WITH chosen AS (
+                SELECT COALESCE(p.horizon_amount, $4::int4) AS amount,
+                       COALESCE(p.horizon_unit, $5::text) AS unit
+                  FROM (VALUES (1)) AS one (x)
+                  LEFT JOIN vala.table_expiration_policies p
+                    ON $3::bool AND p.data_tenant_id = $1 AND p.fqn = $2
+            ), horizons AS (
+                SELECT amount, unit FROM chosen WHERE amount IS NOT NULL
+                UNION ALL
+                SELECT $6::int4, $7::text FROM chosen
+                 WHERE amount IS NOT NULL AND $6::int4 IS NOT NULL
+            )
+            SELECT (SELECT last_projected_at FROM vala.usage_projection_state
+                     WHERE data_tenant_id = $1),
+                   count(*), min(published_at),
+                   (SELECT min((statement_timestamp() AT TIME ZONE 'UTC'
+                                - CASE h.unit WHEN 'days' THEN make_interval(days => h.amount)
+                                              ELSE make_interval(months => h.amount) END)
+                               AT TIME ZONE 'UTC')
+                      FROM horizons h)
+              FROM vala.usage_contributions WHERE data_tenant_id = $1
+            ",
         )
         .bind(tenant.as_uuid())
+        .bind(fqn)
+        .bind(honors_policy)
+        .bind(amount(fallback)?)
+        .bind(unit(fallback))
+        .bind(amount(minimum)?)
+        .bind(unit(minimum))
         .fetch_one(&mut **conn.transaction())
         .await
         .map_err(SqlError::from)?;
-        Ok(UsageBacklog {
-            last_projected_at,
-            pending,
-            oldest_pending_at,
-        })
+        Ok((
+            UsageBacklog {
+                last_projected_at,
+                pending,
+                oldest_pending_at,
+            },
+            cutoff,
+        ))
     }
 }

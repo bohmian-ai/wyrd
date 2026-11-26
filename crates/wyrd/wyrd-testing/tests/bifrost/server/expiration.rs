@@ -5,14 +5,116 @@
 //! server and read the outcome back through the same routes, the published
 //! file listing and the retained audit log.
 
+use std::sync::{Mutex, OnceLock};
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{DataTypeSpec, FieldSpec, RegisterTableRequest};
 use wyrd_testing::WyrdTestServer;
 
 use super::query::ServerJourneyError;
+
+/// Every SQL statement an expiration handler executed, as `(handler span,
+/// statement text)`, in execution order.
+///
+/// Installed once as the process-global subscriber before the server starts,
+/// so it sees statements on the server's runtime threads. Only statements
+/// emitted inside a `bifrost.expiration.*` handler span are kept; background
+/// Forge work and authentication run outside those spans.
+static HANDLER_STATEMENTS: OnceLock<&'static StatementCapture> = OnceLock::new();
+
+/// Global layer recording the statements expiration handlers execute.
+#[derive(Default)]
+struct StatementCapture(Mutex<Vec<(String, String)>>);
+
+impl StatementCapture {
+    /// The process's capture, installing it on first use.
+    ///
+    /// # Panics
+    /// Panics when another global subscriber is already installed.
+    fn installed() -> &'static Self {
+        HANDLER_STATEMENTS.get_or_init(|| {
+            let capture: &'static Self = Box::leak(Box::default());
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
+                .expect("install the handler statement capture");
+            capture
+        })
+    }
+
+    /// Takes the statements recorded since the last call.
+    ///
+    /// # Panics
+    /// Panics when the log lock was poisoned.
+    fn take(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.0.lock().expect("statement log lock"))
+    }
+
+    /// Takes the recorded statements and keeps those that read or write the
+    /// expiration domain tables, dropping the tenant binding with `BEGIN` and
+    /// the `COMMIT` or rollback of the handler's transaction.
+    fn take_domain(&self) -> Vec<(String, String)> {
+        self.take()
+            .into_iter()
+            .filter(|(_, sql)| {
+                sql.contains("vala.table_expiration_policies")
+                    || sql.contains("vala.bifrost_tables")
+            })
+            .collect()
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for &'static StatementCapture
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        /// The statement text of one sqlx event: the full SQL when sqlx
+        /// abbreviated it, else its summary.
+        #[derive(Default)]
+        struct Statement {
+            summary: String,
+            full: String,
+        }
+        impl Visit for Statement {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                match field.name() {
+                    "summary" => value.clone_into(&mut self.summary),
+                    "db.statement" => value.clone_into(&mut self.full),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.record_str(field, format!("{value:?}").trim_matches('"'));
+            }
+        }
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let Some(handler) = ctx.event_scope(event).and_then(|scope| {
+            scope
+                .map(|span| span.name())
+                .find(|name| name.starts_with("bifrost.expiration."))
+        }) else {
+            return;
+        };
+        let mut statement = Statement::default();
+        event.record(&mut statement);
+        let text = if statement.full.trim().is_empty() {
+            statement.summary
+        } else {
+            statement.full
+        };
+        self.0
+            .lock()
+            .expect("statement log lock")
+            .push((handler.to_owned(), text));
+    }
+}
 
 /// Registers one caller-owned dataset holding a single `value` column.
 ///
@@ -378,6 +480,143 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
         cleared["policy"],
         Value::Null,
         "the admin clears the policy"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// The expiration listing is a bounded page walk, and each listing page and
+/// each policy write costs one expiration-domain statement (REQ-031, S01a).
+///
+/// With five datasets, pages of two follow `next_cursor` through every
+/// expirable table exactly once in name order, never more than two per page,
+/// and the last page carries no cursor. Set, overwrite, clear and repeated
+/// clear over authenticated HTTP each execute exactly one statement against
+/// the registration or policy tables inside their handler, apart from the
+/// tenant binding and transaction control. An out-of-range limit or an empty
+/// cursor is a validation refusal, and an unregistered table refuses a
+/// horizon its declaration would also refuse as not found.
+///
+/// # Errors
+/// Returns the server, bootstrap or request failure.
+///
+/// # Panics
+/// Panics when a page exceeds its limit, a table repeats or is missing, or a
+/// refusal differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn expiration_listing_pages_through_every_table_once() -> Result<(), ServerJourneyError> {
+    let statements = StatementCapture::installed();
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "expiration-pages-admin").await?;
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let names = (0..5)
+        .map(|index| format!("page{index}_{suffix}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        register(&server, &jwt, name).await?;
+    }
+
+    let mut seen = Vec::new();
+    let mut uri = "/v1/bifrost/expiration?limit=2".to_owned();
+    loop {
+        statements.take();
+        let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(
+            statements.take_domain().len(),
+            1,
+            "one listing statement per page"
+        );
+        let tables = page["tables"].as_array().ok_or("a page lists tables")?;
+        assert!(tables.len() <= 2, "a page holds at most its limit: {page}");
+        seen.extend(tables.iter().map(|table| {
+            format!(
+                "{}.{}",
+                table["namespace"].as_str().unwrap_or_default(),
+                table["name"].as_str().unwrap_or_default()
+            )
+        }));
+        match page["next_cursor"].as_str() {
+            Some(cursor) => uri = format!("/v1/bifrost/expiration?limit=2&cursor={cursor}"),
+            None => break,
+        }
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(seen, sorted, "name order, each table once");
+    for name in &names {
+        assert!(
+            seen.contains(&format!("bifrost.datasets.{name}")),
+            "{name} is listed"
+        );
+    }
+
+    let uri = policy_uri(&names[0]);
+    for (method, body, operation) in [
+        (
+            "PUT",
+            Some(json!({ "horizon": { "amount": 30, "unit": "days" } })),
+            "set",
+        ),
+        (
+            "PUT",
+            Some(json!({ "horizon": { "amount": 2, "unit": "months" } })),
+            "overwrite",
+        ),
+        ("DELETE", None, "clear"),
+        ("DELETE", None, "repeated clear"),
+    ] {
+        statements.take();
+        let (status, view) = call(&server, &jwt, method, &uri, body).await?;
+        assert_eq!(status, StatusCode::OK, "{operation}: {view}");
+        let domain = statements.take_domain();
+        assert_eq!(
+            domain.len(),
+            1,
+            "{operation} runs one expiration statement: {domain:?}"
+        );
+        assert!(
+            domain[0].1.trim_start().starts_with("WITH t AS"),
+            "{operation} locks and writes in its one statement: {domain:?}"
+        );
+    }
+    let (status, view) = call(&server, &jwt, "GET", &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["policy"], Value::Null, "the clears removed the policy");
+
+    for query in ["limit=0", "limit=201", "cursor="] {
+        let (status, body) = call(
+            &server,
+            &jwt,
+            "GET",
+            &format!("/v1/bifrost/expiration?{query}"),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("WYRD_SPEC_400_VALIDATION")),
+            "{query}: {body}"
+        );
+    }
+    let (status, body) = call(
+        &server,
+        &jwt,
+        "PUT",
+        &policy_uri(&format!("missing_{suffix}")),
+        Some(json!({ "horizon": { "amount": 0, "unit": "days" } })),
+    )
+    .await?;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            Some("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
+        ),
+        "{body}"
     );
 
     server.shutdown().await?;

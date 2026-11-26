@@ -162,7 +162,15 @@ def test_table_configuration_preserves_versions_and_values(wyrd_server: WyrdTest
     scored.flush()
     described = scored.describe_table("bifrost.datasets", "scored")
     assert described["table_version"] == 1
-    envelope = ["workload_card_uid", "subject_card_uid", "run_id", "sub_principal_id", "act_principal_id", "wyrd_request_id", "wyrd_ingested_at"]
+    envelope = [
+        "workload_card_uid",
+        "subject_card_uid",
+        "run_id",
+        "sub_principal_id",
+        "act_principal_id",
+        "wyrd_request_id",
+        "wyrd_ingested_at",
+    ]
     assert [field["name"] for field in described["envelope_fields"]] == envelope
     assert not {field["name"] for field in described["user_fields"]} & set(envelope)
 

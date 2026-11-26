@@ -77,13 +77,13 @@ pub fn layout_wire_from_row(
 #[derive(Debug, Clone, PartialEq)]
 pub struct DescribedFields {
     /// The table's own declared columns, in stored order.
-    pub user_fields: Vec<FieldSpec>,
+    pub user: Vec<FieldSpec>,
     /// `subject_card_uid` then `run_id`, the correlation inputs a writer
     /// supplies.
-    pub correlation_fields: Vec<FieldSpec>,
+    pub correlation: Vec<FieldSpec>,
     /// Every managed column the table stores, in stored order, the
     /// correlation inputs included.
-    pub envelope_fields: Vec<FieldSpec>,
+    pub envelope: Vec<FieldSpec>,
 }
 
 /// Project a stored physical schema onto the describe field classes.
@@ -105,22 +105,22 @@ pub fn described_fields_from_stored_schema(
     schema: &Schema,
 ) -> Result<DescribedFields, BifrostCatalogError> {
     let mut described = DescribedFields {
-        user_fields: Vec::new(),
-        correlation_fields: Vec::new(),
-        envelope_fields: Vec::new(),
+        user: Vec::new(),
+        correlation: Vec::new(),
+        envelope: Vec::new(),
     };
     for field in schema.fields() {
         let name = field.name().as_str();
         let spec = field_to_spec(field)
             .map_err(|error| BifrostCatalogError::MetadataMismatch(error.to_string()))?;
         if !is_managed_column(name) {
-            described.user_fields.push(spec);
+            described.user.push(spec);
             continue;
         }
         if name == SUBJECT_CARD_UID || name == RUN_ID {
-            described.correlation_fields.push(spec.clone());
+            described.correlation.push(spec.clone());
         }
-        described.envelope_fields.push(spec);
+        described.envelope.push(spec);
     }
     Ok(described)
 }
@@ -200,17 +200,17 @@ mod tests {
 
         assert_eq!(
             described
-                .user_fields
+                .user
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["value"],
             "only declarable columns are user fields: {:?}",
-            described.user_fields
+            described.user
         );
         assert_eq!(
             described
-                .correlation_fields
+                .correlation
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),
@@ -219,7 +219,7 @@ mod tests {
         );
         assert_eq!(
             described
-                .envelope_fields
+                .envelope
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),

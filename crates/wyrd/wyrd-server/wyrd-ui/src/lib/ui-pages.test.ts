@@ -1621,7 +1621,8 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
 });
 
 import examples from '../../../../../wyrd-spec/schemas/ui_problem_examples.json';
-import { panelReads, spanRows, type MetricsResponse, type Section, type ServerTraceDetail } from '$lib/performance';
+import { panelReads, spanRows, type MetricsResponse, type PanelWire, type Section, type ServerTraceDetail } from '$lib/performance';
+import type { WyrdProblem } from '$lib/server/problem';
 import { load as loadPerformance } from '../routes/platform/ui/performance/+page.server';
 import PerformancePage from '../routes/platform/ui/performance/+page.svelte';
 import { load as loadTrace } from '../routes/platform/ui/traces/[traceId]/+page.server';
@@ -1660,34 +1661,47 @@ const served = (panel: string, series: MetricsResponse['series'], freshness: Met
   series,
   truncated: false
 });
+/** A metrics answer to `body`: each panel read answered by `answer`, served series or a problem in its place. */
+const batchOf = (body: Record<string, unknown> | undefined, answer: (read: PanelWire) => MetricsResponse | WyrdProblem) => ({
+  from: new Date(T0).toISOString(),
+  to: new Date(T0 + 1_200_000).toISOString(),
+  step_seconds: 600,
+  panels: (body!.panels as PanelWire[]).map((read) => {
+    const outcome = answer(read);
+    return { ...read, outcome: 'code' in outcome ? { problem: outcome } : { series: outcome } };
+  })
+});
 const telemetryAnswer = (method: string, path: string, body: Record<string, unknown> | undefined) =>
-  path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(served(String(body?.panel), []));
+  path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(batchOf(body, (read) => served(read.panel, [])));
 const openPerformance = async (search: string, session: { api: unknown }) => {
   const url = new URL(`http://ui.test/platform/ui/performance${search}`);
   return loadPerformance({ locals: { platformSession: session }, url, request: new Request(url), depends: () => {} } as never);
 };
 
-test('each Performance section reads the status once, each panel once over one window, and at most one trace search', async () => {
+test('each Performance section reads the status, then one metrics read of each panel once over one window beside at most one trace search', async () => {
   const expected: Record<Section, [number, number]> = { overview: [8, 10], memory: [7, 7], verification: [5, 5], bifrost: [6, 6], gateway: [4, 4] };
   for (const [section, counts] of Object.entries(expected) as [Section, [number, number]][]) {
     for (const [replica, count] of [[null, counts[0]], ['wyrd-a', counts[1]]] as const) {
       const fake = telemetrySession(telemetryAnswer);
       await openPerformance(`?section=${section}&range=1h${replica ? `&replica=${replica}` : ''}`, fake.session);
       const where = `${section}${replica ? ' for one replica' : ''}`;
-      const panels = fake.calls.filter((call) => call.path === '/telemetry/metrics/query').map((call) => call.body!);
+      const metrics = fake.calls.filter((call) => call.path === '/telemetry/metrics/query').map((call) => call.body!);
       const searches = fake.calls.filter((call) => call.path === '/telemetry/traces/search').map((call) => call.body!);
-      expect(fake.calls.filter((call) => call.path === '/telemetry/status'), where).toHaveLength(1);
+      expect(fake.calls.map((call) => call.path).sort(), where).toEqual(
+        ['/telemetry/status', '/telemetry/metrics/query', ...(section === 'overview' ? [] : ['/telemetry/traces/search'])].sort()
+      );
       expect(fake.calls[0].path, `${where}: the status decides what else is read`).toBe('/telemetry/status');
+      const [window] = metrics;
+      const panels = (window.panels as PanelWire[]).map((read) => `${read.panel}:${read.replica ?? ''}`);
       expect(panels, where).toHaveLength(count);
-      expect(new Set(panels.map((body) => `${body.panel}:${body.replica ?? ''}`)).size, `${where}: no panel twice`).toBe(count);
-      expect(panels.map((body) => `${body.panel}:${body.replica ?? ''}`).sort()).toEqual(panelReads(section, replica).map(({ panel, scoped }) => `${panel}:${scoped ? replica : ''}`).sort());
-      const [window] = panels;
+      expect(new Set(panels).size, `${where}: no panel twice`).toBe(count);
+      expect([...panels].sort()).toEqual(panelReads(section, replica).map(({ panel, scoped }) => `${panel}:${scoped ? replica : ''}`).sort());
       expect(Date.parse(String(window.to)) - Date.parse(String(window.from))).toBe(3_600_000);
-      for (const body of [...panels, ...searches]) expect({ from: body.from, to: body.to }, `${where}: one window`).toEqual({ from: window.from, to: window.to });
-      expect(panels.every((body) => body.step_seconds === 120)).toBe(true);
+      expect(window.step_seconds).toBe(120);
+      for (const body of searches) expect({ from: body.from, to: body.to }, `${where}: one window`).toEqual({ from: window.from, to: window.to });
       expect(searches, where).toEqual(section === 'overview' ? [] : [expect.objectContaining({ order: 'slowest', limit: 5 })]);
       expect(searches[0]?.subsystem).toBe(section === 'overview' || section === 'memory' ? undefined : section);
-      expect(fake.peak(), `${where}: two panels and the search in flight at most`).toBeLessThanOrEqual(3);
+      expect(fake.peak(), `${where}: the metrics read and the search in flight at most`).toBeLessThanOrEqual(2);
     }
   }
 });
@@ -1712,7 +1726,7 @@ test('Performance shows a refusal, an unconfigured backend and a failed panel ea
   quietPage.unmount();
 
   const failing = telemetrySession((method, path, body) =>
-    path === '/telemetry/status' ? json(STATUS_AVAILABLE) : body?.panel === 'bifrost_duration' ? json(examples.telemetryUnavailable, 503) : telemetryAnswer(method, path, body)
+    path === '/telemetry/metrics/query' ? json(batchOf(body, (read) => (read.panel === 'bifrost_duration' ? examples.telemetryUnavailable : served(read.panel, [])))) : telemetryAnswer(method, path, body)
   );
   const partial = render(PerformancePage, { data: await openPerformance('?section=bifrost', failing.session) } as never);
   expect(partial.getAllByRole('alert')).toHaveLength(1);
@@ -1732,7 +1746,9 @@ test('Performance draws served series per replica, flags stale samples, and rere
   ]);
   const capacity = served('managed_memory_capacity', ['wyrd-a', 'wyrd-b'].map((replica) => ({ labels: { replica }, points: [{ t: T0 / 1000 + 1200, v: 12 * 2 ** 30 }] })));
   const session = telemetrySession((method, path, body) =>
-    path === '/telemetry/status' ? json(STATUS_AVAILABLE) : body?.panel === 'fleet_replicas' ? json(fleet) : body?.panel === 'managed_memory' ? json(memory) : body?.panel === 'managed_memory_capacity' ? json(capacity) : telemetryAnswer(method, path, body)
+    path === '/telemetry/metrics/query'
+      ? json(batchOf(body, (read) => ({ fleet_replicas: fleet, managed_memory: memory, managed_memory_capacity: capacity })[read.panel as string] ?? served(read.panel, [])))
+      : telemetryAnswer(method, path, body)
   );
   const data = await openPerformance('', session.session);
   vi.mocked(invalidate).mockReset().mockResolvedValue(undefined);

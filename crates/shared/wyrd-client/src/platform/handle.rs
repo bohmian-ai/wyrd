@@ -465,15 +465,18 @@ impl Platform {
             .await
     }
 
-    /// Read one registered fleet metric panel over a bounded window.
+    /// Read a view's registered fleet metric panels over one bounded window,
+    /// authorized and audited once.
     ///
     /// # Arguments
-    /// * `request` - The panel, window, optional step and optional replica.
+    /// * `request` - The panel reads and their shared window and step.
     ///
     /// # Errors
     /// Returns a Wyrd error when the caller lacks platform telemetry reading,
-    /// the window or replica is invalid, or the metrics backend is
-    /// unconfigured, busy, slow or failing.
+    /// the window, a replica or the panel list is invalid, or metrics are
+    /// unconfigured. A busy, slow or failing backend answers that panel's
+    /// [`PanelOutcome::Problem`](wyrd_spec::platform_telemetry::PanelOutcome)
+    /// instead.
     pub async fn query_metrics(
         &self,
         request: &MetricsQueryRequest,

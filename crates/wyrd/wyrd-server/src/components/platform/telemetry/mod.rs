@@ -158,28 +158,31 @@ async fn telemetry_status(
     }))
 }
 
-/// Read one registered fleet metric panel.
+/// Read a view's registered fleet metric panels over one window: one
+/// authorization and audit decision, then every panel concurrently within the
+/// backend call bound and one deadline.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the caller is unauthorized, the window or
-/// replica is invalid, metrics are unconfigured, or the backend is busy,
-/// slow, failing or out of bounds.
+/// Returns a stable Wyrd error when the caller is unauthorized, the window,
+/// a replica or the panel list is invalid, or metrics are unconfigured. A
+/// busy, slow, failing or out-of-bounds backend answers that panel's problem
+/// instead of failing the request.
 #[utoipa::path(
     post,
     path = "/platform/telemetry/metrics/query",
     request_body = MetricsQueryRequest,
     responses(
-        (status = 200, description = "The panel's closed series over the served window", body = MetricsQueryResponse),
-        (status = 400, description = "Invalid window, step or replica (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 200, description = "Each panel's closed series, or its own problem, over the served window", body = MetricsQueryResponse),
+        (status = 400, description = "Invalid window, step, replica or panel list (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Platform telemetry reading not granted \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 503, description = "Metrics are unconfigured, or the backend is busy, slow, \
-          failing or out of bounds (WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "Metrics are unconfigured \
+          (WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Platform"
 )]
-#[tracing::instrument(level = "info", skip(state, caller, request), fields(panel = ?request.panel))]
+#[tracing::instrument(level = "info", skip(state, caller, request), fields(panels = request.panels.len()))]
 async fn query_metrics(
     State(state): State<AppState>,
     caller: PlatformCaller,
@@ -192,8 +195,7 @@ async fn query_metrics(
             details: serde_json::json!({ "source": "metrics", "cause": "unconfigured" }),
         })
     })?;
-    let response = source.query(&request).await?;
-    Ok(Json(MetricsQueryResponse::clone(&response)))
+    Ok(Json(source.query(&request).await?))
 }
 
 /// Search retained server traces by their entry spans, newest first.

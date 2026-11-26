@@ -550,26 +550,39 @@ pub const METRICS_MAX_SERIES: usize = 64;
 pub const METRICS_MAX_POINTS: i64 = 1_440;
 /// Age after which a recent view's latest sample is stale.
 pub const METRICS_STALE_SECONDS: i64 = 60;
+/// Most panel reads one metrics query carries.
+pub const METRICS_MAX_PANELS: usize = 16;
 
-/// `POST /platform/telemetry/metrics/query`: a registered panel and range.
+/// `POST /platform/telemetry/metrics/query`: every panel a view shows, over
+/// one shared range and resolution, authorized and audited once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MetricsQueryRequest {
-    /// The panel.
-    pub panel: MetricPanel,
+    /// The panel reads, 1 to [`METRICS_MAX_PANELS`], each panel and replica
+    /// at most once; answers come back in this order.
+    pub panels: Vec<PanelRead>,
     /// Range start; defaults to one hour before `to`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<DateTime<Utc>>,
     /// Range end; defaults to now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<DateTime<Utc>>,
-    /// Only this server-generated replica.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replica: Option<String>,
     /// Requested resolution in seconds; the server raises it to fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_seconds: Option<u32>,
+}
+
+/// One registered panel, over every replica or only one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PanelRead {
+    /// The panel.
+    pub panel: MetricPanel,
+    /// Only this server-generated replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<String>,
 }
 
 /// Whether a panel's data is current.
@@ -607,20 +620,53 @@ pub struct MetricPoint {
     pub v: f64,
 }
 
-/// Answer of a metric panel query.
+/// Answer of a metrics query: the served window and one answer per panel
+/// read, in request order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct MetricsQueryResponse {
-    /// The panel.
-    pub panel: MetricPanel,
-    /// Unit of every value.
-    pub unit: MetricUnit,
-    /// Actual range.
+    /// Actual range start, aligned to the step.
     pub from: DateTime<Utc>,
-    /// Actual range.
+    /// Actual range end, aligned to the step.
     pub to: DateTime<Utc>,
     /// Actual step, raised to fit the point bound.
     pub step_seconds: u32,
+    /// One answer per panel read.
+    pub panels: Vec<PanelAnswer>,
+}
+
+/// One panel read's answer: its series, or the problem that kept them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct PanelAnswer {
+    /// The panel answered.
+    pub panel: MetricPanel,
+    /// The replica the panel was read for, when only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<String>,
+    /// The series, or the safe problem in their place.
+    pub outcome: PanelOutcome,
+}
+
+/// A panel read's series, or why the backend gave none; one failed panel
+/// never fails the others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PanelOutcome {
+    /// The panel's closed series.
+    Series(PanelSeries),
+    /// `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` for this panel: the
+    /// backend was busy, slow, failing or out of bounds.
+    Problem(crate::error::WyrdProblem),
+}
+
+/// One panel's closed series over the response's window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct PanelSeries {
+    /// Unit of every value.
+    pub unit: MetricUnit,
     /// Whether the data is current.
     pub freshness: Freshness,
     /// Latest sample time across the series, when any.

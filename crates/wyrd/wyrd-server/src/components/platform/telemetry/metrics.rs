@@ -2,19 +2,22 @@
 //!
 //! Each [`MetricPanel`] names one fixed range query over series Wyrd already
 //! emits, written here beside the closed label keys it may return. A request
-//! picks a panel, a UTC window, an optional replica and a resolution; it never
-//! supplies a query, a URL or a label matcher. The replica value is checked
+//! picks up to [`METRICS_MAX_PANELS`] panels, each with an optional replica,
+//! over one UTC window and resolution; it never supplies a query, a URL or a
+//! label matcher. Each replica value is checked
 //! against [`DiagnosticPolicy::bounded_label`] before it is quoted into the
 //! fixed selector, so it cannot close the string.
 //!
 //! The adapter keeps one client built at boot, at most
-//! [`METRICS_CONCURRENCY`] backend calls in flight, a [`METRICS_DEADLINE`] per
+//! [`METRICS_CONCURRENCY`] backend calls in flight across every request, one
+//! [`METRICS_DEADLINE`] per request covering both the wait for a call and the
 //! call, and an [`METRICS_CACHE_TTL`] result cache keyed by the normalized safe
-//! query. Callers authorize before they reach the cache, so a cached answer is
+//! panel query. A panel that cannot finish by the deadline, or whose backend
+//! call fails, answers its own problem; the other panels still answer. Callers authorize before they reach the cache, so a cached answer is
 //! never served to a caller whose permission was revoked. Every backend failure
 //! becomes one unavailable error without its text or the backend's address.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,14 +27,16 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
-    DiagnosticPolicy, Freshness, METRICS_DEFAULT_HOURS, METRICS_MAX_DAYS, METRICS_MAX_POINTS,
-    METRICS_MAX_SERIES, METRICS_STALE_SECONDS, MetricPanel, MetricPoint, MetricSeries, MetricUnit,
-    MetricsQueryRequest, MetricsQueryResponse, RESPONSE_MAX_BYTES,
+    DiagnosticPolicy, Freshness, METRICS_DEFAULT_HOURS, METRICS_MAX_DAYS, METRICS_MAX_PANELS,
+    METRICS_MAX_POINTS, METRICS_MAX_SERIES, METRICS_STALE_SECONDS, MetricPanel, MetricPoint,
+    MetricSeries, MetricUnit, MetricsQueryRequest, MetricsQueryResponse, PanelAnswer, PanelOutcome,
+    PanelSeries, RESPONSE_MAX_BYTES,
 };
 
 /// Backend calls one server keeps in flight.
 pub(crate) const METRICS_CONCURRENCY: usize = 4;
-/// Deadline of one backend call, including reading its body.
+/// Deadline of one metrics request: waiting for backend calls, making them and
+/// reading their bodies.
 pub(crate) const METRICS_DEADLINE: Duration = Duration::from_secs(5);
 /// How long an identical safe query answers from the cache.
 pub(crate) const METRICS_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -248,20 +253,33 @@ struct Window {
 }
 
 impl Window {
-    /// Normalize `request` at `now`: default and bound the range, raise the
-    /// step to fit [`METRICS_MAX_POINTS`], and align both ends to the step.
+    /// Normalize `request` at `now` into one window per panel read: default
+    /// and bound the shared range, raise the step to fit
+    /// [`METRICS_MAX_POINTS`], and align both ends to the step.
     ///
     /// # Errors
-    /// Returns a validation error for a reversed or over-long range or a
-    /// replica outside the bounded label vocabulary.
-    fn of(request: &MetricsQueryRequest, now: DateTime<Utc>) -> Result<Self, WyrdError> {
+    /// Returns a validation error for an empty, over-long or repeating panel
+    /// list, a reversed or over-long range, or a replica outside the bounded
+    /// label vocabulary.
+    fn of(request: &MetricsQueryRequest, now: DateTime<Utc>) -> Result<Vec<Self>, WyrdError> {
         let invalid = |message: &str, field: &str| WyrdError::Validation {
             message: message.to_owned(),
             details: serde_json::json!({ "field": field }),
         };
-        if let Some(replica) = &request.replica
-            && !DiagnosticPolicy::bounded_label(replica)
-        {
+        if request.panels.is_empty() || request.panels.len() > METRICS_MAX_PANELS {
+            return Err(invalid(
+                &format!("panels must name 1 to {METRICS_MAX_PANELS} panel reads"),
+                "panels",
+            ));
+        }
+        if request.panels.iter().collect::<HashSet<_>>().len() != request.panels.len() {
+            return Err(invalid("each panel and replica is read once", "panels"));
+        }
+        if request.panels.iter().any(|read| {
+            read.replica
+                .as_deref()
+                .is_some_and(|replica| !DiagnosticPolicy::bounded_label(replica))
+        }) {
             return Err(invalid("replica is not a server replica id", "replica"));
         }
         let to = request.to.unwrap_or(now).min(now);
@@ -285,13 +303,18 @@ impl Window {
             let seconds = at.timestamp();
             DateTime::from_timestamp(seconds - seconds.rem_euclid(i64::from(step)), 0).unwrap_or(at)
         };
-        Ok(Self {
-            panel: request.panel,
-            replica: request.replica.clone(),
-            from: align(from),
-            to: align(to),
-            step,
-        })
+        let (from, to) = (align(from), align(to));
+        Ok(request
+            .panels
+            .iter()
+            .map(|read| Self {
+                panel: read.panel,
+                replica: read.replica.clone(),
+                from,
+                to,
+                step,
+            })
+            .collect())
     }
 }
 
@@ -335,7 +358,7 @@ pub(crate) struct MetricsSource {
     /// Backend calls in flight.
     calls: Semaphore,
     /// Recent answers by normalized query.
-    cache: Mutex<HashMap<Window, (Instant, Arc<MetricsQueryResponse>)>>,
+    cache: Mutex<HashMap<Window, (Instant, Arc<PanelSeries>)>>,
 }
 
 impl MetricsSource {
@@ -363,22 +386,74 @@ impl MetricsSource {
         })
     }
 
-    /// Answer `request` for an already authorized caller.
+    /// Answer every panel read of `request` for an already authorized
+    /// caller, concurrently and in request order.
     ///
     /// # Errors
-    /// Returns a validation error for a bad window and
-    /// `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` when the backend is
-    /// busy, slow, failing or answers outside the panel's bounds.
+    /// Returns a validation error for a bad window or panel list. Backend
+    /// failures do not fail the request: each becomes its panel's problem.
     pub(crate) async fn query(
         &self,
         request: &MetricsQueryRequest,
-    ) -> Result<Arc<MetricsQueryResponse>, WyrdError> {
+    ) -> Result<MetricsQueryResponse, WyrdError> {
         let now = Utc::now();
-        let window = Window::of(request, now)?;
-        if let Some(cached) = self.cached(&window) {
+        let windows = Window::of(request, now)?;
+        let deadline = tokio::time::Instant::now() + METRICS_DEADLINE;
+        let outcomes = futures_util::future::join_all(
+            windows
+                .iter()
+                .map(|window| self.panel(window, now, deadline)),
+        )
+        .await;
+        let (from, to, step_seconds) = windows
+            .first()
+            .map_or((now, now, SCRAPE_INTERVAL_SECONDS), |window| {
+                (window.from, window.to, window.step)
+            });
+        Ok(MetricsQueryResponse {
+            from,
+            to,
+            step_seconds,
+            panels: windows
+                .into_iter()
+                .zip(outcomes)
+                .map(|(window, outcome)| PanelAnswer {
+                    panel: window.panel,
+                    replica: window.replica,
+                    outcome: match outcome {
+                        Ok(series) => PanelOutcome::Series(Arc::unwrap_or_clone(series)),
+                        Err(error) => PanelOutcome::Problem(error.problem()),
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    /// Answer one panel `window` from the cache or one backend call made
+    /// before `deadline`.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` when no call
+    /// frees before `deadline` (`busy`), the call does not finish by it
+    /// (`deadline`), or the backend fails or answers outside the panel's
+    /// bounds.
+    async fn panel(
+        &self,
+        window: &Window,
+        now: DateTime<Utc>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<PanelSeries>, WyrdError> {
+        if let Some(cached) = self.cached(window) {
             return Ok(cached);
         }
-        let _call = self.calls.try_acquire().map_err(|_| unavailable("busy"))?;
+        let _call = tokio::time::timeout_at(deadline, self.calls.acquire())
+            .await
+            .map_err(|_| unavailable("busy"))?
+            .map_err(|_| unavailable("busy"))?;
+        // A call freed only as the deadline passed leaves no time to use it.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(unavailable("busy"));
+        }
         let panel = PanelQuery::of(window.panel);
         // A total counts the whole window once, evaluated at its end; a series
         // rates over at least four scrapes at each step.
@@ -389,16 +464,16 @@ impl MetricsSource {
             (window.step.max(4 * SCRAPE_INTERVAL_SECONDS), window.from)
         };
         let query = panel.render(window.replica.as_deref(), rate_window);
-        let answer = tokio::time::timeout(METRICS_DEADLINE, self.fetch(&query, start, &window))
+        let answer = tokio::time::timeout_at(deadline, self.fetch(&query, start, window))
             .await
             .map_err(|_| unavailable("deadline"))??;
-        let response = Arc::new(closed(&panel, &window, answer, now)?);
-        self.remember(window, Arc::clone(&response));
+        let response = Arc::new(closed(&panel, window, answer, now)?);
+        self.remember(window.clone(), Arc::clone(&response));
         Ok(response)
     }
 
     /// A fresh cached answer of `window`.
-    fn cached(&self, window: &Window) -> Option<Arc<MetricsQueryResponse>> {
+    fn cached(&self, window: &Window) -> Option<Arc<PanelSeries>> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .get(window)
@@ -407,7 +482,7 @@ impl MetricsSource {
     }
 
     /// Cache `response` for `window`, dropping expired answers first.
-    fn remember(&self, window: Window, response: Arc<MetricsQueryResponse>) {
+    fn remember(&self, window: Window, response: Arc<PanelSeries>) {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache.retain(|_, (at, _)| at.elapsed() < METRICS_CACHE_TTL);
         if cache.len() >= CACHE_ENTRIES {
@@ -475,7 +550,7 @@ fn closed(
     window: &Window,
     matrix: Matrix,
     now: DateTime<Utc>,
-) -> Result<MetricsQueryResponse, WyrdError> {
+) -> Result<PanelSeries, WyrdError> {
     let points_cap = usize::try_from(METRICS_MAX_POINTS).unwrap_or(usize::MAX);
     let mut series = Vec::new();
     let mut truncated = false;
@@ -522,12 +597,8 @@ fn closed(
         }
         Some(_) => Freshness::Live,
     };
-    Ok(MetricsQueryResponse {
-        panel: window.panel,
+    Ok(PanelSeries {
         unit: panel.unit,
-        from: window.from,
-        to: window.to,
-        step_seconds: window.step,
         freshness,
         latest_sample,
         series,
@@ -554,18 +625,37 @@ mod tests {
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_spec::error::WyrdError;
-    use wyrd_spec::platform_telemetry::{Freshness, MetricPanel, MetricUnit, MetricsQueryRequest};
+    use wyrd_spec::platform_telemetry::{
+        Freshness, METRICS_MAX_PANELS, MetricPanel, MetricUnit, MetricsQueryRequest,
+        MetricsQueryResponse, PanelOutcome, PanelRead, PanelSeries,
+    };
 
     use super::{METRICS_CONCURRENCY, MetricsSource};
 
-    /// A request for `panel` over the default window.
-    fn request(panel: MetricPanel) -> MetricsQueryRequest {
+    /// A request for every replica of each of `panels` over the default window.
+    fn request(panels: &[MetricPanel]) -> MetricsQueryRequest {
         MetricsQueryRequest {
-            panel,
+            panels: panels
+                .iter()
+                .map(|&panel| PanelRead {
+                    panel,
+                    replica: None,
+                })
+                .collect(),
             from: None,
             to: None,
-            replica: None,
             step_seconds: None,
+        }
+    }
+
+    /// The series of the panel read at `index`.
+    ///
+    /// # Panics
+    /// Panics when that panel answered a problem.
+    fn series(answer: &MetricsQueryResponse, index: usize) -> &PanelSeries {
+        match &answer.panels[index].outcome {
+            PanelOutcome::Series(series) => series,
+            PanelOutcome::Problem(problem) => panic!("panel {index} failed: {problem:?}"),
         }
     }
 
@@ -608,10 +698,11 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let answer = source(&server)
-            .query(&request(MetricPanel::GatewayRequests))
+        let response = source(&server)
+            .query(&request(&[MetricPanel::GatewayRequests]))
             .await
             .expect("answers");
+        let answer = series(&response, 0);
         assert_eq!(answer.unit, MetricUnit::PerSecond);
         assert_eq!(
             answer.series.len(),
@@ -626,7 +717,7 @@ mod tests {
         assert_eq!(series.points.len(), 2, "NaN is a gap");
         assert_eq!(answer.freshness, Freshness::Live);
         assert!(!answer.truncated);
-        assert!(answer.to - answer.from <= TimeDelta::hours(1));
+        assert!(response.to - response.from <= TimeDelta::hours(1));
     }
 
     /// An identical safe query within the cache lifetime answers without a
@@ -642,11 +733,11 @@ mod tests {
         let source = source(&server);
         for _ in 0..3 {
             let answer = source
-                .query(&request(MetricPanel::ProcessCpu))
+                .query(&request(&[MetricPanel::ProcessCpu]))
                 .await
                 .expect("answers");
             assert_eq!(
-                answer.freshness,
+                series(&answer, 0).freshness,
                 Freshness::NoData,
                 "absent CPU is no data, not zero"
             );
@@ -666,16 +757,16 @@ mod tests {
             .mount(&server)
             .await;
         let answer = source(&server)
-            .query(&request(MetricPanel::FleetRequests))
+            .query(&request(&[MetricPanel::FleetRequests]))
             .await
             .expect("answers");
-        assert_eq!(answer.series.len(), 64);
-        assert!(answer.truncated);
+        assert_eq!(series(&answer, 0).series.len(), 64);
+        assert!(series(&answer, 0).truncated);
     }
 
     /// A long window raises the step to fit the point bound; windows past
-    /// 30 days and replicas outside the bounded vocabulary are refused
-    /// before any backend call.
+    /// 30 days, replicas outside the bounded vocabulary, and empty, repeating
+    /// or over-long panel lists are refused before any backend call.
     #[tokio::test]
     async fn windows_are_normalized_and_bounded() {
         let server = MockServer::start().await;
@@ -690,20 +781,30 @@ mod tests {
                 from: Some(now - TimeDelta::days(30)),
                 to: Some(now),
                 step_seconds: Some(1),
-                ..request(MetricPanel::ManagedMemory)
+                ..request(&[MetricPanel::ManagedMemory])
             })
             .await
             .expect("answers");
         let points = (month.to - month.from).num_seconds() / i64::from(month.step_seconds);
         assert!(points < 1_440, "{points} points");
+        let mut injected = request(&[MetricPanel::ManagedMemory]);
+        injected.panels[0].replica = Some("wyrd-0\"} or vector(1) or up{x=\"".to_owned());
         for refused in [
             MetricsQueryRequest {
                 from: Some(now - TimeDelta::days(31)),
-                ..request(MetricPanel::ManagedMemory)
+                ..request(&[MetricPanel::ManagedMemory])
             },
+            injected,
+            request(&[]),
+            request(&[MetricPanel::ManagedMemory, MetricPanel::ManagedMemory]),
             MetricsQueryRequest {
-                replica: Some("wyrd-0\"} or vector(1) or up{x=\"".to_owned()),
-                ..request(MetricPanel::ManagedMemory)
+                panels: (0..=METRICS_MAX_PANELS)
+                    .map(|index| PanelRead {
+                        panel: MetricPanel::ManagedMemory,
+                        replica: Some(format!("wyrd-{index}")),
+                    })
+                    .collect(),
+                ..request(&[])
             },
         ] {
             assert!(matches!(
@@ -714,8 +815,9 @@ mod tests {
         assert_eq!(server.received_requests().await.map(|r| r.len()), Some(1));
     }
 
-    /// A failing backend, an error answer and a full call pool are one
-    /// retryable unavailable error that names no backend detail.
+    /// A failing backend and a call pool that stays full past the deadline
+    /// each become that panel's retryable unavailable problem, naming no
+    /// backend detail, while the request itself answers.
     #[tokio::test]
     async fn backend_failures_are_unavailable_without_detail() {
         let server = MockServer::start().await;
@@ -725,27 +827,85 @@ mod tests {
             .await;
         let source = source(&server);
         let failed = source
-            .query(&request(MetricPanel::BifrostDuration))
+            .query(&request(&[MetricPanel::BifrostDuration]))
             .await
-            .expect_err("unavailable");
+            .expect("the request answers");
         let text = format!("{failed:?}");
-        assert!(matches!(
-            failed,
-            WyrdError::PlatformTelemetryUnavailable { .. }
-        ));
         assert!(
             !text.contains("10.0.0.7") && !text.contains("/prom"),
             "{text}"
         );
+        let cause = |answer: &MetricsQueryResponse| match &answer.panels[0].outcome {
+            PanelOutcome::Problem(problem) => {
+                assert_eq!(
+                    problem.code,
+                    "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE"
+                );
+                problem.details["cause"].clone()
+            }
+            PanelOutcome::Series(_) => panic!("a failed backend gave series"),
+        };
+        assert_eq!(cause(&failed), "backend");
         let _held = source
             .calls
             .try_acquire_many(u32::try_from(METRICS_CONCURRENCY).expect("small"))
             .expect("permits");
-        assert!(matches!(
-            source.query(&request(MetricPanel::BifrostRefusals)).await,
-            Err(WyrdError::PlatformTelemetryUnavailable { details, .. })
-                if details["cause"] == "busy"
-        ));
+        let busy = source
+            .query(&request(&[MetricPanel::BifrostRefusals]))
+            .await
+            .expect("the request answers");
+        assert_eq!(cause(&busy), "busy");
+    }
+
+    /// One request answers every panel read in order with one backend call
+    /// each; a failing panel answers its own problem and the others their
+    /// series.
+    #[tokio::test]
+    async fn a_view_reads_every_panel_once_and_a_failure_stays_in_its_panel() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(
+                "bifrost_gate_request_duration_seconds",
+            ))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!([])))
+            .mount(&server)
+            .await;
+        let mut view = request(&[
+            MetricPanel::FleetReplicas,
+            MetricPanel::BifrostRequests,
+            MetricPanel::BifrostDuration,
+        ]);
+        view.panels.push(PanelRead {
+            panel: MetricPanel::BifrostRequests,
+            replica: Some("wyrd-0".to_owned()),
+        });
+        let answer = source(&server).query(&view).await.expect("answers");
+        assert_eq!(
+            answer
+                .panels
+                .iter()
+                .map(|panel| (panel.panel, panel.replica.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (MetricPanel::FleetReplicas, None),
+                (MetricPanel::BifrostRequests, None),
+                (MetricPanel::BifrostDuration, None),
+                (MetricPanel::BifrostRequests, Some("wyrd-0")),
+            ]
+        );
+        assert!(matches!(answer.panels[2].outcome, PanelOutcome::Problem(_)));
+        for index in [0, 1, 3] {
+            series(&answer, index);
+        }
+        assert_eq!(
+            server.received_requests().await.map(|r| r.len()),
+            Some(4),
+            "one backend call per panel read"
+        );
     }
 
     /// Every panel renders to a complete query with the replica matcher in
@@ -818,7 +978,7 @@ mod tests {
                 from: Some(now - TimeDelta::hours(6)),
                 to: Some(now),
                 step_seconds: Some(600),
-                ..request(MetricPanel::VerificationFailures)
+                ..request(&[MetricPanel::VerificationFailures])
             })
             .await
             .expect("answers");
@@ -849,9 +1009,9 @@ mod tests {
             .mount(&server)
             .await;
         let answer = source(&server)
-            .query(&request(MetricPanel::FleetReplicas))
+            .query(&request(&[MetricPanel::FleetReplicas]))
             .await
             .expect("answers");
-        assert_eq!(answer.freshness, Freshness::Stale);
+        assert_eq!(series(&answer, 0).freshness, Freshness::Stale);
     }
 }

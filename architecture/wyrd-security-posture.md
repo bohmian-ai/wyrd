@@ -775,7 +775,10 @@ tenant grant reaches its routes. Each of the four routes (`GET
 /platform/telemetry/traces/search`, `GET /platform/telemetry/traces/{trace_id}`)
 authenticates a platform session, rechecks the live principal and grant, and
 stages its allow or deny decision before any backend call, so a withdrawn grant
-is refused even when the metric answer is cached.
+is refused even when the metric answer is cached. One metrics query carries
+every panel a view shows (at most 16) over one window, so a page read stages
+one decision; the server fans the panels out within its four-call backend bound
+and one deadline, and a failed panel answers its own problem.
 
 No request names an owner, table, SQL or PromQL. Metric panels are fixed
 server-owned queries against the deployment-configured Prometheus-compatible

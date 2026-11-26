@@ -16,7 +16,8 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_client::bifrost::{Bifrost, BifrostOptions};
 use wyrd_client::platform::{
-    MetricPanel, MetricsQueryRequest, Platform, ServerTraceDetail, TraceSearchRequest,
+    MetricPanel, MetricsQueryRequest, PanelOutcome, PanelRead, Platform, ServerTraceDetail,
+    TraceSearchRequest,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
@@ -529,12 +530,14 @@ async fn refused(
 
 /// Fleet metric panels come from the configured backend through fixed
 /// server queries, and every read is authorized again, cache hits included.
+/// One read carries a whole view's panels and stages one permission decision.
 ///
 /// The backend's bearer token and address never leave the server; a series
 /// carrying an undeclared label is reduced to its closed dimensions. A tenant
 /// token reaches no platform route, a session whose grant lacks the
 /// permission is refused, and withdrawing the permission refuses the very
-/// query the cache already holds. A slow backend is a retryable unavailable.
+/// query the cache already holds. A slow backend or a full call pool is a
+/// retryable unavailable in each affected panel's place.
 ///
 /// # Errors
 /// Returns the server, backend or platform failure.
@@ -572,15 +575,45 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
     assert_eq!(status.metrics, SourceState::Available);
     assert_eq!(status.scrape_interval_seconds, 15);
 
-    let request = MetricsQueryRequest {
-        panel: MetricPanel::FleetReplicas,
+    let view = |panels: &[MetricPanel]| MetricsQueryRequest {
+        panels: panels
+            .iter()
+            .map(|&panel| PanelRead {
+                panel,
+                replica: None,
+            })
+            .collect(),
         from: None,
         to: None,
-        replica: None,
         step_seconds: None,
     };
-    let panel = platform.query_metrics(&request).await?;
-    assert_eq!(panel.panel, MetricPanel::FleetReplicas);
+    let decisions = || -> Result<usize, ServerJourneyError> {
+        Ok(stored_system_rows(&server, "audit_log")?
+            .into_iter()
+            .filter(|row| row.iter().any(|cell| cell.contains("platform_telemetry")))
+            .count())
+    };
+    server.await_audit_retained().await?;
+    let before = decisions()?;
+    let request = view(&[MetricPanel::FleetReplicas, MetricPanel::ManagedMemory]);
+    let answer = platform.query_metrics(&request).await?;
+    server.await_audit_retained().await?;
+    assert_eq!(
+        decisions()? - before,
+        1,
+        "a view's panels stage one permission decision"
+    );
+    assert_eq!(
+        answer
+            .panels
+            .iter()
+            .map(|panel| panel.panel)
+            .collect::<Vec<_>>(),
+        [MetricPanel::FleetReplicas, MetricPanel::ManagedMemory]
+    );
+    let PanelOutcome::Series(panel) = &answer.panels[0].outcome else {
+        return Err(format!("the fleet panel failed: {answer:?}").into());
+    };
     assert_eq!(panel.series.len(), 2, "both replicas are reported");
     for series in &panel.series {
         assert!(
@@ -595,7 +628,7 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         .find(|series| series.labels.get("replica").map(String::as_str) == Some("pod-b"))
         .expect("pod-b is reported");
     assert_eq!(pod_b.points.len(), 1, "a NaN sample is a gap, not a zero");
-    let answered = serde_json::to_string(&(&status, &panel))?;
+    let answered = serde_json::to_string(&(&status, &answer))?;
     assert!(
         !answered.contains(TENANT_SECRET)
             && !answered.contains(BACKEND_TOKEN)
@@ -653,29 +686,29 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         )
         .mount(&backend)
         .await;
-    // Four calls hold the backend; a fifth is refused at once as busy, and
-    // the four held calls end at the query deadline.
-    let panels = [
-        MetricPanel::ProcessMemory,
-        MetricPanel::ProcessCpu,
-        MetricPanel::ManagedMemory,
-        MetricPanel::ManagedMemoryCapacity,
-        MetricPanel::MemoryPools,
-    ];
-    let slow = futures_util::future::join_all(panels.map(|panel| {
-        let platform = platform.clone();
-        let request = MetricsQueryRequest {
-            panel,
-            ..request.clone()
-        };
-        async move { platform.query_metrics(&request).await }
-    }))
-    .await;
+    // Four panels none of the earlier reads cached hold every backend call
+    // until the query deadline; the fifth waits for a call that never frees
+    // and is busy by that deadline.
+    let slow = platform
+        .query_metrics(&view(&[
+            MetricPanel::ProcessMemory,
+            MetricPanel::ProcessCpu,
+            MetricPanel::MemoryPressure,
+            MetricPanel::ManagedMemoryCapacity,
+            MetricPanel::MemoryPools,
+        ]))
+        .await?;
     let mut causes: Vec<_> = slow
+        .panels
         .iter()
-        .map(|answer| match answer {
-            Err(WyrdError::PlatformTelemetryUnavailable { details, .. }) => {
-                details["cause"].as_str().unwrap_or_default().to_owned()
+        .map(|panel| match &panel.outcome {
+            PanelOutcome::Problem(problem)
+                if problem.code == "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE" =>
+            {
+                problem.details["cause"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
             }
             other => format!("{other:?}"),
         })

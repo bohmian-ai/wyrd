@@ -29,6 +29,6 @@ pub use wyrd_spec::auth::{
 };
 pub use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::platform_telemetry::{
-    MetricPanel, MetricsQueryRequest, MetricsQueryResponse, ServerTraceDetail, TelemetryStatus,
-    TraceSearchRequest, TraceSearchResponse,
+    MetricPanel, MetricsQueryRequest, MetricsQueryResponse, PanelAnswer, PanelOutcome, PanelRead,
+    PanelSeries, ServerTraceDetail, TelemetryStatus, TraceSearchRequest, TraceSearchResponse,
 };

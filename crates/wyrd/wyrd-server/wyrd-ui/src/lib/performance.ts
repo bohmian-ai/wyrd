@@ -51,7 +51,18 @@ export type Panel =
   | 'gateway_duration'
   | 'gateway_failures';
 
-/** `MetricsQueryResponse`. */
+/** `PanelRead`: one registered panel, over every replica or one. */
+export type PanelWire = { panel: Panel; replica?: string };
+
+/** `MetricsQueryResponse`: the served window and each panel read's series or problem, in request order. */
+export type MetricsBatch = {
+  from: string;
+  to: string;
+  step_seconds: number;
+  panels: (PanelWire & { outcome: { series: Omit<MetricsResponse, 'panel' | 'from' | 'to' | 'step_seconds'> } | { problem: WyrdProblem } })[];
+};
+
+/** One panel's served series on the batch's window, as the page draws it. */
 export type MetricsResponse = {
   panel: Panel;
   unit: 'bytes' | 'seconds' | 'per_second' | 'count' | 'cores' | 'up';

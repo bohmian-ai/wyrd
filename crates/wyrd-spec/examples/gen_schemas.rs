@@ -93,10 +93,10 @@ use wyrd_spec::vala::api::{
     SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit, ValidatePredicateRequest,
     ValidatePredicateResponse,
 };
+use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_spec::vala::query_profile::{
     GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
-use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
     ApprovalDecision, ApprovalReceipt, CancelExecutionResponse, EnqueueVerificationResponse,

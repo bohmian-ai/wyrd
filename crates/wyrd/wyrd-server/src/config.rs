@@ -637,8 +637,9 @@ pub struct OracleRuntimeConfig {
     /// Days an executed query profile stays reopenable from history.
     ///
     /// A read-time visibility bound: a profile recorded earlier is not
-    /// returned. `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS` overrides
-    /// it. Default 7; must be positive.
+    /// returned. Forge expires `bifrost.system.query_profiles` partitions
+    /// after the same window. `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS`
+    /// overrides it. Default 7; must be within `1..=36500`.
     #[serde(default = "default_oracle_query_profile_retention_days")]
     pub query_profile_retention_days: u32,
 }
@@ -3837,7 +3838,10 @@ impl WyrdServerConfig {
                 || self.bifrost.oracle.default_query_deadline_ms
                     > self.bifrost.oracle.max_query_deadline_ms
                 || self.bifrost.oracle.max_frame_bytes == 0
-                || self.bifrost.oracle.query_profile_retention_days == 0
+                || !wyrd_spec::vala::expiration::ExpirationHorizon::days(
+                    self.bifrost.oracle.query_profile_retention_days,
+                )
+                .is_valid()
             {
                 return Err(ConfigError::Invalid {
                     message: "bifrost.oracle bounds must be positive and finite".to_owned(),
@@ -5225,6 +5229,12 @@ maintenance_interval_secs = 45
         config.bifrost.oracle.allow_unapproved_profile = true;
         config.bifrost.oracle.query_profile_retention_days = 0;
         assert!(config.validate().is_err(), "a zero retention is refused");
+        config.bifrost.oracle.query_profile_retention_days =
+            wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS + 1;
+        assert!(
+            config.validate().is_err(),
+            "a retention Forge cannot expire by is refused"
+        );
     }
 
     /// Proves the maximum query deadline defaults to six hours, has an

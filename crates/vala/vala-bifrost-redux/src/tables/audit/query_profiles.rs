@@ -5,6 +5,7 @@ use arrow::error::ArrowError;
 use chrono::{DateTime, Utc};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
+use wyrd_spec::vala::expiration::{ExpirationDeclaration, ExpirationHorizon};
 use wyrd_spec::vala::managed_columns::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID, WYRD_REQUEST_ID};
 use wyrd_spec::vala::query_profile::QueryExecutionProfile;
 
@@ -28,8 +29,14 @@ use crate::tables::{
 /// source-permission checks.
 ///
 /// Retention is a read-time visibility bound: a profile recorded before the
-/// deployment's configured window is not returned.
+/// deployment's configured window is not returned. The table is
+/// deployment-owned for physical expiry: Forge removes whole days older than
+/// the same configured window (`ForgeConfig::query_profile_horizon`), and
+/// tenants cannot set its horizon.
 pub struct QueryProfilesTable;
+
+/// The query-history window when the deployment configures none: seven days.
+pub const QUERY_PROFILE_DEFAULT_HORIZON: ExpirationHorizon = ExpirationHorizon::days(7);
 
 impl QueryProfilesTable {
     /// Whether `table` is `bifrost.system.query_profiles`.
@@ -50,6 +57,9 @@ impl DomainTable for QueryProfilesTable {
     const NAMESPACE: &'static str = "system";
     const NAME: &'static str = "query_profiles";
     const PAYLOAD_CLASS: PayloadClass = PayloadClass::Standard;
+    const EXPIRATION: ExpirationDeclaration = ExpirationDeclaration::Deployment {
+        horizon: QUERY_PROFILE_DEFAULT_HORIZON,
+    };
 
     /// The profile document and its terminal instant, then the shared
     /// dimensions.

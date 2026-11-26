@@ -810,6 +810,13 @@ pub async fn compose_bifrost(
             .as_ref()
             .and_then(|controls| controls.forge_config.clone())
             .unwrap_or(forge_config);
+        // Query history expires physically after the window its reads honour.
+        let forge_config = ForgeConfig {
+            query_profile_horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+                bifrost_config.oracle.query_profile_retention_days,
+            ),
+            ..forge_config
+        };
         #[cfg(feature = "test-support")]
         let object_store: Arc<dyn ForgeObjectStore> = test_controls
             .as_ref()

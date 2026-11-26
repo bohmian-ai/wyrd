@@ -39,7 +39,7 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::{AuditLogTable, QueryProfilesTable};
+pub use audit::{AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;

@@ -17,7 +17,7 @@ Environment variables on `wyrd-server`, read once at startup; a change takes a r
 | `WYRD_VERIFICATION_EXECUTION_TIMEOUT_MS` | 300000 | One queued execution, from its first claim; waiting and retries do not reset it |
 | `WYRD_VERIFICATION_DIRECT_EXECUTIONS` | 256 | `verify` calls running at once in one server process |
 | `WYRD_VERIFICATION_QUEUED_EXECUTIONS` | 64 | Queued executions running at once in one server process; more wait in the queue |
-| `WYRD_VERIFICATION_FILE_MAX_MIB` | 20 | One input file, and one file a publication retains |
+| `WYRD_VERIFICATION_FILE_MAX_MIB` | 20 | One input file, one file a publication retains, and one file a registered MCP tool returns to an Agent |
 | `WYRD_VERIFICATION_FILES_MAX_MIB` | 100 | All input files of one request or one workspace together, and all bytes one execution's publications retain |
 | `WYRD_VERIFICATION_PUBLICATIONS_MAX` | 1000 | Publications one execution accepts across all its attempts |
 | `WYRD_VERIFICATION_ARCHIVE_MAX_MIB` | 200 | Decompressed bytes of one archive, including DOCX, XLSX, and PPTX containers |

@@ -1,18 +1,20 @@
-//! Batch Card reads by exact identity and the Repository family listing,
-//! each one statement.
+//! Batch Card reads by exact identity, paged related Cards and the
+//! Repository family listing, each one statement.
 #![deny(missing_docs)]
-// raw-query grep allowlist: both reads append the caller's Card visibility
+// raw-query grep allowlist: every read appends the caller's Card visibility
 // predicate through QueryBuilder. Every statement runs on a TenantConn (RLS).
 
 use sqlx::types::Json;
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use uuid::Uuid;
 use wyrd_spec::auth::CardPermissionScope;
+use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::registry::MAX_LOOKUP_INBOUND;
 
-use super::list::push_visible;
+use super::list::{push_visible, push_visible_as};
 use super::registry_db_error;
 use crate::row_types::cards::CardRow;
 use crate::tenant_conn::TenantConn;
@@ -20,14 +22,17 @@ use crate::tenant_conn::TenantConn;
 /// One live Card referencing a looked-up Card, as `(kind, name, version, uid)`.
 pub type InboundSource = (String, String, String, Uuid);
 
-/// One Card a [`lookup_cards`] matched, with its inbound sources when asked.
+/// One Card a [`lookup_cards`] or [`related_cards`] read returned, with its
+/// inbound sources when asked.
 #[derive(Debug, Clone, FromRow)]
 pub struct CardLookupRow {
     /// The Card row.
     #[sqlx(flatten)]
     pub card: CardRow,
-    /// The live Cards pointing at this one as `(kind, name, version, uid)`,
-    /// ordered by kind, name and version; `None` unless asked.
+    /// Up to [`MAX_LOOKUP_INBOUND`] + 1 live, visible Cards pointing at this
+    /// one as `(kind, name, version, uid)`, each once, ordered by kind, name,
+    /// version and UID; `None` unless asked. One row past the bound says more
+    /// exist.
     pub inbound: Option<Json<Vec<InboundSource>>>,
 }
 
@@ -37,8 +42,9 @@ pub struct CardLookupRow {
 /// `cards_identity_unique` index, and only the Card holding its UID when it
 /// names one; a UID matches its primary key. Deleted, failed and expired
 /// Cards, and Cards outside `visible`, are not returned. Each match appears
-/// once, ordered by kind, name and version. `inbound` adds each Card's live
-/// relationship sources in the same statement.
+/// once, ordered by kind, name and version. `inbound` adds each Card's live,
+/// visible relationship sources in the same statement, bounded as
+/// [`CardLookupRow::inbound`] says.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the read fails.
@@ -103,11 +109,9 @@ fn lookup_statement(
              WHERE status NOT IN ('deleted', 'failed', 'expired') AND card_uid = ANY(",
         )
         .push_bind(uids)
-        .push("::uuid[])) SELECT ")
-        .push(LOOKUP_COLUMNS)
-        .push(", CASE WHEN ")
-        .push_bind(inbound)
-        .push(LOOKUP_INBOUND);
+        .push("::uuid[])) ");
+    push_card_columns(&mut qb, inbound, visible);
+    qb.push(" FROM hit JOIN wyrd.cards card USING (card_uid) WHERE TRUE");
     if let Some(visible) = visible {
         push_visible(&mut qb, visible);
     }
@@ -121,22 +125,134 @@ fn lookup_statement(
 /// the primary key.
 const LOOKUP_HEAD: &str = "WITH hit AS (SELECT c.card_uid FROM unnest(";
 
-/// The Card row columns, qualified for the join with `hit`.
-const LOOKUP_COLUMNS: &str = "card.card_uid, card.data_tenant_id, card.kind, card.name, \
-     card.version, card.spec, card.spec_hash, card.artifact_hash, card.labels, \
-     card.annotations, card.status, card.sub_principal_id, card.act_principal_id, \
-     card.created_at, card.updated_at, card.card_blob_uri";
+/// Push `SELECT` and the [`CardLookupRow`] columns of the Card aliased
+/// `card`: its row, then its first live sources inside `visible` through
+/// `card_relationships_target_idx` when `inbound`, else `NULL`.
+fn push_card_columns(
+    qb: &mut QueryBuilder<Postgres>,
+    inbound: bool,
+    visible: Option<&[CardPermissionScope]>,
+) {
+    qb.push(
+        "SELECT card.card_uid, card.data_tenant_id, card.kind, card.name, \
+         card.version, card.spec, card.spec_hash, card.artifact_hash, card.labels, \
+         card.annotations, card.status, card.sub_principal_id, card.act_principal_id, \
+         card.created_at, card.updated_at, card.card_blob_uri, ",
+    );
+    if !inbound {
+        qb.push("NULL::jsonb AS inbound");
+        return;
+    }
+    qb.push(
+        "(SELECT coalesce(jsonb_agg(jsonb_build_array(kind, name, version, card_uid) \
+           ORDER BY kind, name, version, card_uid), '[]'::jsonb) \
+         FROM (SELECT DISTINCT source.kind, source.name, source.version, source.card_uid \
+           FROM wyrd.card_relationships relationship \
+           JOIN wyrd.cards source ON source.data_tenant_id = relationship.data_tenant_id \
+            AND source.card_uid = relationship.card_uid \
+          WHERE relationship.target_uid = card.card_uid \
+            AND source.status NOT IN ('deleted', 'failed', 'expired')",
+    );
+    if let Some(visible) = visible {
+        push_visible_as(qb, "source.", visible);
+    }
+    qb.push(" ORDER BY 1, 2, 3, 4 LIMIT ")
+        .push_bind(i64::from(MAX_LOOKUP_INBOUND) + 1)
+        .push(") sources) AS inbound");
+}
 
-/// Each matched Card's live inbound sources, aggregated in the same
-/// statement through `card_relationships_target_idx`.
-const LOOKUP_INBOUND: &str = " THEN (SELECT coalesce(jsonb_agg(jsonb_build_array(\
-     source.kind, source.name, source.version, source.card_uid) \
-     ORDER BY source.kind, source.name, source.version, source.card_uid), '[]'::jsonb) \
-     FROM wyrd.card_relationships relationship \
-     JOIN wyrd.cards source ON source.data_tenant_id = relationship.data_tenant_id \
-      AND source.card_uid = relationship.card_uid \
-     WHERE relationship.target_uid = card.card_uid AND source.status <> 'deleted') END AS inbound \
-     FROM hit JOIN wyrd.cards card USING (card_uid) WHERE TRUE";
+/// The position and filters of one [`related_cards`] page.
+#[derive(Debug, Clone)]
+pub struct RelatedQuery<'a> {
+    /// The exact Card whose relationships are followed.
+    pub card: &'a CardRef,
+    /// Follow edges pointing at `card` (`true`) or out of it.
+    pub inbound: bool,
+    /// Keep related Cards of these kinds; every kind when empty.
+    pub kinds: &'a [CardKind],
+    /// Add each related Card's own inbound sources.
+    pub with_inbound: bool,
+    /// Continue after this `(kind, name, version, uid)` position.
+    pub after: Option<InboundSource>,
+    /// Page size; one more row is read to detect a next page.
+    pub limit: u32,
+    /// The Card families and exact versions the caller may read.
+    pub visible: Option<&'a [CardPermissionScope]>,
+}
+
+/// Read one page of the live Cards related to one exact Card in one
+/// statement.
+///
+/// The root is matched as [`lookup_cards`] matches a ref, inside `visible`;
+/// an absent or hidden root relates to nothing. Its distinct edge ends are
+/// joined to their live Cards inside `visible` and kept to `kinds`, then
+/// ordered by kind, name, version and UID after `after`. Returns at most
+/// `limit + 1` rows.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the read fails.
+#[tracing::instrument(
+    skip(conn, query),
+    fields(tenant_id = %conn.data_tenant_id(), inbound = query.inbound, limit = query.limit)
+)]
+pub async fn related_cards(
+    conn: &mut TenantConn<'_>,
+    query: &RelatedQuery<'_>,
+) -> Result<Vec<CardLookupRow>, WyrdError> {
+    let card = query.card;
+    let mut qb: QueryBuilder<Postgres> =
+        QueryBuilder::new("WITH root AS (SELECT card_uid FROM wyrd.cards WHERE kind = ");
+    qb.push_bind(card.kind.wire_name())
+        .push(" AND name = ")
+        .push_bind(card.name.as_str().to_owned())
+        .push(" AND version = ")
+        .push_bind(card.version.as_str().to_owned())
+        .push(" AND status NOT IN ('deleted', 'failed', 'expired')");
+    if let Some(uid) = &card.uid {
+        qb.push(" AND card_uid = ").push_bind(uid.as_uuid());
+    }
+    if let Some(visible) = query.visible {
+        push_visible(&mut qb, visible);
+    }
+    qb.push(if query.inbound {
+        " LIMIT 1), edge AS (SELECT DISTINCT relationship.card_uid FROM root \
+          JOIN wyrd.card_relationships relationship ON relationship.target_uid = root.card_uid) "
+    } else {
+        " LIMIT 1), edge AS (SELECT DISTINCT relationship.target_uid AS card_uid FROM root \
+          JOIN wyrd.card_relationships relationship ON relationship.card_uid = root.card_uid) "
+    });
+    push_card_columns(&mut qb, query.with_inbound, query.visible);
+    qb.push(
+        " FROM edge JOIN wyrd.cards card USING (card_uid) \
+         WHERE card.status NOT IN ('deleted', 'failed', 'expired')",
+    );
+    if !query.kinds.is_empty() {
+        let kinds: Vec<&str> = query.kinds.iter().map(|kind| kind.wire_name()).collect();
+        qb.push(" AND card.kind = ANY(")
+            .push_bind(kinds)
+            .push("::text[])");
+    }
+    if let Some(visible) = query.visible {
+        push_visible_as(&mut qb, "card.", visible);
+    }
+    if let Some((kind, name, version, uid)) = &query.after {
+        qb.push(" AND (card.kind, card.name, card.version, card.card_uid) > (")
+            .push_bind(kind.clone())
+            .push(", ")
+            .push_bind(name.clone())
+            .push(", ")
+            .push_bind(version.clone())
+            .push(", ")
+            .push_bind(*uid)
+            .push(")");
+    }
+    qb.push(" ORDER BY card.kind, card.name, card.version, card.card_uid LIMIT ")
+        .push_bind(i64::from(query.limit) + 1);
+    qb.build_query_as::<CardLookupRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)
+}
 
 /// One [`list_repositories`] page and the count it was drawn from.
 #[derive(Debug, Clone)]
@@ -344,7 +460,10 @@ mod pg_tests {
     use wyrd_spec::ids::{CardName, CardUid};
     use wyrd_spec::reference::CardRef;
 
-    use super::{RepositoryListQuery, list_repositories, lookup_cards, lookup_statement};
+    use super::{
+        InboundSource, RelatedQuery, RepositoryListQuery, list_repositories, lookup_cards,
+        lookup_statement, related_cards,
+    };
     use crate::tenant_conn::TenantConn;
 
     /// Every statement sqlx executes in this binary, with its executing thread.
@@ -534,11 +653,21 @@ mod pg_tests {
             serde_json::json!({}),
         )
         .await;
+        let spy = seed(
+            &fixture,
+            "Agent",
+            "spy",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
         superuser(
             &fixture,
             &format!(
                 "INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
-                   target_version, target_uid) VALUES ('{agent}', $1, 'Service', 'checkout', '1.0.0', '{svc}')"
+                   target_version, target_uid) VALUES ('{agent}', $1, 'Service', 'checkout', '1.0.0', '{svc}'), \
+                   ('{spy}', $1, 'Service', 'checkout', '1.0.0', '{svc}')"
             ),
         )
         .await;
@@ -598,6 +727,323 @@ mod pg_tests {
         let rows = rows.expect("unscoped lookup reads");
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| row.inbound.is_none()));
+
+        // An unscoped reader sees the hidden source the scoped reader did not.
+        let checkout = [CardUid::from_uuid(svc).expect("uid")];
+        let (rows, _) = capture(lookup_cards(&mut conn, &[], &checkout, true, None)).await;
+        let rows = rows.expect("unscoped inbound lookup reads");
+        let sources: Vec<Uuid> = rows[0]
+            .inbound
+            .as_ref()
+            .expect("inbound asked")
+            .0
+            .iter()
+            .map(|source| source.3)
+            .collect();
+        assert_eq!(sources, vec![agent, spy]);
+    }
+
+    /// Seed `count` active Cards of `kind` named `{prefix}-0000` onward, each
+    /// with an edge to `target`, and return their UIDs in name order. Each
+    /// UID is random with the version-7 nibble, as Card UIDs are.
+    ///
+    /// # Panics
+    /// Panics when the inserts fail.
+    async fn seed_sources(
+        fixture: &PgFixture,
+        kind: &str,
+        prefix: &str,
+        count: i32,
+        target: Uuid,
+    ) -> Vec<Uuid> {
+        superuser(
+            fixture,
+            &format!(
+                "WITH source AS (INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, \
+                   spec_hash, status, sub_principal_id, act_principal_id) \
+                 SELECT overlay(gen_random_uuid()::text placing '7' from 15 for 1)::uuid, $1, '{kind}', format('{prefix}-%s', lpad(i::text, 4, '0')), '1.0.0', \
+                   '{{}}'::jsonb, 'h', 'active', gen_random_uuid(), gen_random_uuid() \
+                 FROM generate_series(0, {count} - 1) i RETURNING card_uid) \
+                 INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
+                   target_version, target_uid) \
+                 SELECT card_uid, $1, 'Any', 'target', '1.0.0', '{target}' FROM source"
+            ),
+        )
+        .await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        let uids: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT card_uid FROM wyrd.cards WHERE kind = $1 AND name LIKE $2 ORDER BY name",
+        )
+        .bind(kind)
+        .bind(format!("{prefix}-%"))
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("sources read back");
+        uids.into_iter().map(|(uid,)| uid).collect()
+    }
+
+    /// The first page of `query` from the start, then every continuation
+    /// after its last row, each page one statement of at most 51 rows.
+    ///
+    /// # Panics
+    /// Panics when a read fails or a page runs other than one statement.
+    async fn every_page(
+        conn: &mut TenantConn<'_>,
+        query: RelatedQuery<'_>,
+    ) -> Vec<Vec<super::CardLookupRow>> {
+        let mut pages = Vec::new();
+        let mut after: Option<InboundSource> = None;
+        loop {
+            let (rows, statements) = capture(related_cards(
+                conn,
+                &RelatedQuery {
+                    after: after.clone(),
+                    ..query.clone()
+                },
+            ))
+            .await;
+            let mut rows = rows.expect("related page reads");
+            assert_eq!(
+                statements.len(),
+                1,
+                "one statement per page: {statements:?}"
+            );
+            assert!(
+                rows.len() <= 51,
+                "a page reads at most one row past its limit"
+            );
+            let more = rows.len() > 50;
+            rows.truncate(50);
+            after = rows.last().map(|row| {
+                (
+                    row.card.kind.clone(),
+                    row.card.name.clone(),
+                    row.card.version.clone(),
+                    row.card.card_uid,
+                )
+            });
+            pages.push(rows);
+            if !more {
+                return pages;
+            }
+        }
+    }
+
+    /// More than 1,000 Cards related to one Prompt page in one statement
+    /// each: every source once in order with no replay, duplicate edges
+    /// collapsed, another version's sources apart, a high-degree source's
+    /// own inbound refs bounded, and scoped, hidden and missing roots and
+    /// kind filters honoured.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding fails, or a page
+    /// returns other rows or statements.
+    #[tokio::test]
+    async fn related_cards_page_every_relation_in_one_statement_each() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let root = seed(
+            &fixture,
+            "Prompt",
+            "root",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        let newer = seed(
+            &fixture,
+            "Prompt",
+            "root",
+            "2.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        let agents = seed_sources(&fixture, "Agent", "agent", 1001, root).await;
+        let pinned_newer = seed_sources(&fixture, "Agent", "later", 1, newer).await;
+        // A duplicate edge from the first Agent, and 120 Services referencing it.
+        superuser(
+            &fixture,
+            &format!(
+                "INSERT INTO wyrd.card_relationships (card_uid, data_tenant_id, target_kind, target_name, \
+                   target_version, target_uid) VALUES ('{}', $1, 'Prompt', 'root', '1.0.0', '{root}')",
+                agents[0]
+            ),
+        )
+        .await;
+        let services = seed_sources(&fixture, "Service", "service", 120, agents[0]).await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        let prompt = card_ref(CardKind::Prompt, "root", "1.0.0");
+        let inbound = RelatedQuery {
+            card: &prompt,
+            inbound: true,
+            kinds: &[CardKind::Agent],
+            with_inbound: true,
+            after: None,
+            limit: 50,
+            visible: None,
+        };
+
+        let pages = every_page(&mut conn, inbound.clone()).await;
+        assert_eq!(pages.len(), 21);
+        let read: Vec<Uuid> = pages
+            .iter()
+            .flatten()
+            .map(|row| row.card.card_uid)
+            .collect();
+        assert_eq!(
+            read, agents,
+            "every source once, in order, no page replayed"
+        );
+        assert!(
+            !read.contains(&pinned_newer[0]),
+            "another version's source is not related"
+        );
+        let hub = pages[0][0]
+            .inbound
+            .as_ref()
+            .expect("inbound asked")
+            .0
+            .clone();
+        assert_eq!(
+            hub.len(),
+            51,
+            "a high-degree source reads one ref past the bound"
+        );
+        assert_eq!(
+            hub.iter().map(|source| source.3).collect::<Vec<_>>(),
+            services[..51]
+        );
+
+        // Outbound from an Agent reaches its exact Prompt; a kind filter keeps only its kinds.
+        let agent = card_ref(CardKind::Agent, "agent-0000", "1.0.0");
+        let (rows, _) = capture(related_cards(
+            &mut conn,
+            &RelatedQuery {
+                card: &agent,
+                inbound: false,
+                kinds: &[],
+                with_inbound: false,
+                ..inbound.clone()
+            },
+        ))
+        .await;
+        let rows = rows.expect("outbound reads");
+        assert_eq!(
+            rows.iter().map(|row| row.card.card_uid).collect::<Vec<_>>(),
+            vec![root]
+        );
+        assert!(rows[0].inbound.is_none());
+        let (rows, _) = capture(related_cards(
+            &mut conn,
+            &RelatedQuery {
+                kinds: &[CardKind::Service],
+                ..inbound.clone()
+            },
+        ))
+        .await;
+        assert!(rows.expect("filtered reads").is_empty());
+
+        // A reader scoped to the Prompt family and one exact Agent sees only that Agent; a hidden or missing root relates to nothing.
+        let second = CardRef {
+            uid: Some(CardUid::from_uuid(agents[1]).expect("uid")),
+            ..card_ref(CardKind::Agent, "agent-0001", "1.0.0")
+        };
+        let scoped = vec![
+            CardPermissionScope::family(CardKind::Prompt, CardName::new("root").expect("name")),
+            CardPermissionScope::exact(&second, CardUid::from_uuid(agents[1]).expect("uid")),
+        ];
+        let (rows, _) = capture(related_cards(
+            &mut conn,
+            &RelatedQuery {
+                visible: Some(&scoped),
+                ..inbound.clone()
+            },
+        ))
+        .await;
+        assert_eq!(
+            rows.expect("scoped reads")
+                .iter()
+                .map(|row| row.card.card_uid)
+                .collect::<Vec<_>>(),
+            vec![agents[1]]
+        );
+        let agents_only = vec![CardPermissionScope::family(
+            CardKind::Agent,
+            CardName::new("agent-0001").expect("name"),
+        )];
+        let (rows, _) = capture(related_cards(
+            &mut conn,
+            &RelatedQuery {
+                visible: Some(&agents_only),
+                ..inbound.clone()
+            },
+        ))
+        .await;
+        assert!(rows.expect("hidden root reads").is_empty());
+        let missing = card_ref(CardKind::Prompt, "root", "9.9.9");
+        let (rows, _) = capture(related_cards(
+            &mut conn,
+            &RelatedQuery {
+                card: &missing,
+                ..inbound.clone()
+            },
+        ))
+        .await;
+        assert!(rows.expect("missing root reads").is_empty());
+    }
+
+    /// Roots with 0, 1, 50 and 51 related Cards read that many rows on
+    /// their first page, so only the 51st says another page exists, and its
+    /// continuation holds the last one.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start or a page reads other rows.
+    #[tokio::test]
+    async fn related_cards_bound_pages_of_zero_one_fifty_and_fifty_one() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let mut conn_roots = Vec::new();
+        for count in [0, 1, 50, 51] {
+            let name = format!("root-{count}");
+            let root = seed(
+                &fixture,
+                "Prompt",
+                &name,
+                "1.0.0",
+                "active",
+                serde_json::json!({}),
+            )
+            .await;
+            seed_sources(&fixture, "Agent", &format!("agent{count}"), count, root).await;
+            conn_roots.push((count, name));
+        }
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        for (count, name) in conn_roots {
+            let prompt = card_ref(CardKind::Prompt, &name, "1.0.0");
+            let query = RelatedQuery {
+                card: &prompt,
+                inbound: true,
+                kinds: &[],
+                with_inbound: false,
+                after: None,
+                limit: 50,
+                visible: None,
+            };
+            let pages = every_page(&mut conn, query).await;
+            let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+            let expected = if count == 51 {
+                vec![50, 1]
+            } else {
+                vec![count as usize]
+            };
+            assert_eq!(sizes, expected, "{count} related Cards");
+        }
     }
 
     /// Every plan node of `plan`, depth first.

@@ -162,24 +162,18 @@ export function readCard(ref: CardRef, context: Context): Promise<Read<Registere
 /** The most refs and UIDs one `cards.lookup` names. */
 export const LOOKUP_LIMIT = 1000;
 
-/** The key a looked-up Card is found under: its exact kind, name and version. */
-export const lookupKey = (ref: Pick<CardRef, 'kind' | 'name' | 'version'>): string => `${ref.kind}\n${ref.name}\n${ref.version}`;
-
 /**
- * Read up to `LOOKUP_LIMIT` exact Cards in one `cards.lookup`, keyed by
- * `lookupKey`. A ref the answer omits names a Card that is missing, deleted
- * or hidden from this reader; a refused lookup is the result.
+ * One page of the live Cards related to an exact Card that this reader may
+ * read, from one `cards.related` read: at most 50, with the cursor of the
+ * next page. A refused read is the result.
  */
-export async function lookupCards(
-  refs: readonly CardRef[],
-  include: Pick<CardTypes.CardLookupRequest, 'include_spec' | 'include_inbound'>,
-  context: Context
-): Promise<Read<ReadonlyMap<string, CardTypes.CardLookupItem>>> {
-  if (refs.length === 0) return { state: 'populated', data: new Map() };
-  const [answer] = await context.executor.run([{ op: 'cards.lookup', refs: refs.slice(0, LOOKUP_LIMIT), ...include }], context.signal);
-  if (!answer.ok) return failed(answer.problem);
-  return { state: 'populated', data: new Map(answer.value.items.map((item) => [lookupKey(item.card), item])) };
+export async function readRelated(request: CardTypes.RelatedCardsRequest, context: Context): Promise<Read<CardTypes.RelatedCardsResponse>> {
+  const [answer] = await context.executor.run([{ op: 'cards.related', ...request }], context.signal);
+  return answer.ok ? { state: 'populated', data: answer.value } : failed(answer.problem);
 }
+
+/** The exact reference of a related Card's summary. */
+export const relatedRef = (card: CardSummary): CardRef => ({ kind: card.kind, name: card.name, version: card.version });
 
 /**
  * Name the Verifiers behind exact Card UIDs as `name@version`, from one
@@ -191,13 +185,6 @@ export async function verifierLabels(uids: Iterable<unknown>, context: Context):
   if (wanted.length === 0) return {};
   const [answer] = await context.executor.run([{ op: 'cards.lookup', uids: wanted }], context.signal);
   return answer.ok ? Object.fromEntries(answer.value.items.map(({ card }) => [card.card_uid, `${card.name}@${card.version}`])) : {};
-}
-
-/** Why a related row has no looked-up Card: past the lookup bound, or not readable. */
-export function unlooked(ref: CardRef, index: number): Problem {
-  return index >= LOOKUP_LIMIT
-    ? wyrdProblem('validation', `One panel reads at most ${LOOKUP_LIMIT} related Cards`)
-    : wyrdProblem('notFound', `${ref.kind} ${ref.name}@${ref.version} is not readable`);
 }
 
 /** Props of `CardFacts`. */
@@ -270,19 +257,23 @@ export async function loadPromptMessages(input: { readonly cardRef: CardRef }, c
   return { input, result: read.state === 'populated' ? { state: 'populated', data: read.data.spec } : read };
 }
 
+/** One page of the Prompts an Agent references, each as its `PromptMessages` props. */
+export interface AgentPromptsProps {
+  readonly input: { readonly cardRef: CardRef; readonly cursor?: string };
+  /** The page's Prompts; `next` continues to the following page. */
+  readonly result: Read<{ readonly prompts: readonly PromptMessagesProps[]; readonly next?: string }>;
+}
+
 /**
- * Load the authored definition of each exact Prompt from one `cards.lookup`,
- * for a panel showing several Prompts at once. A Prompt the lookup omits
- * keeps its panel as not readable; a refused lookup refuses every panel.
+ * Load one page of the readable Prompts an exact Agent references, each with
+ * its authored definition, from one `cards.related` read. A refused read is
+ * the result; a Prompt this reader may not read is not on the page.
  */
-export async function loadPromptMessagesOf(refs: readonly CardRef[], context: Context): Promise<PromptMessagesProps[]> {
-  const prompts = await lookupCards(refs, { include_spec: true }, context);
-  return refs.map((cardRef, index): PromptMessagesProps => {
-    if (prompts.state !== 'populated') return { input: { cardRef }, result: prompts };
-    const prompt = prompts.data.get(lookupKey(cardRef));
-    if (!prompt) return { input: { cardRef }, result: { state: 'error', problem: unlooked(cardRef, index) } };
-    return { input: { cardRef }, result: { state: 'populated', data: prompt.spec as unknown as PromptSpec } };
-  });
+export async function loadAgentPrompts(input: AgentPromptsProps['input'], context: Context): Promise<AgentPromptsProps> {
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'outbound', kinds: ['Prompt'], include_spec: true, cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const prompts = page.data.items.map((item): PromptMessagesProps => ({ input: { cardRef: relatedRef(item.card) }, result: { state: 'populated', data: item.spec as unknown as PromptSpec } }));
+  return { input, result: { state: 'populated', data: { prompts, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}) } } };
 }
 
 /** One derived Prompt variable. */
@@ -315,40 +306,47 @@ export async function loadPromptVariables(input: { readonly cardRef: CardRef }, 
   return { input, result: { state: 'empty', data, reason: 'This Prompt renders with no variables.' } };
 }
 
-/** One Agent using a Prompt, with what its own read reported. */
+/** One Agent using a Prompt: its route and the Services referencing it. */
 export interface PromptUser {
   readonly ref: CardRef;
-  /** The Agent's route and the Services referencing it; a refused Agent read keeps the row with its problem. */
-  readonly agent: Loaded<{ readonly route: ExecutionRoute; readonly services: readonly CardRef[] }>;
+  readonly route: ExecutionRoute;
+  /** The readable Services among the Agent's first 50 referrers. */
+  readonly services: readonly CardRef[];
+  /** Whether more Cards reference the Agent than were read. */
+  readonly moreServices: boolean;
 }
 
 /** Props of `UsedBy`. */
 export interface UsedByProps {
-  readonly input: { readonly cardRef: CardRef };
-  readonly result: Loaded<readonly PromptUser[]>;
+  readonly input: { readonly cardRef: CardRef; readonly cursor?: string };
+  /** One page of Agents; `next` continues to the following page. */
+  readonly result: Loaded<{ readonly users: readonly PromptUser[]; readonly next?: string }>;
 }
 
 /**
- * Load the Agents whose spec references an exact Prompt, from its inbound
- * relationships, with each Agent's route and referencing Services from one
- * `cards.lookup`. A refused Prompt read issues no lookup; an Agent the
- * lookup omits keeps its row as not readable.
+ * Load one page of the readable Agents whose spec references an exact
+ * Prompt, each with its route and referencing Services, from one
+ * `cards.related` read. A refused Prompt read issues no related read.
  */
-export async function loadUsedBy(input: { readonly cardRef: CardRef }, context: Context): Promise<UsedByProps> {
+export async function loadUsedBy(input: UsedByProps['input'], context: Context): Promise<UsedByProps> {
   const read = await readPrompt(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const refs = (read.data.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Agent');
-  if (refs.length === 0) return { input, result: { state: 'empty', data: [], reason: 'No registered Agent uses this Prompt version.' } };
-  const agents = await lookupCards(refs, { include_spec: true, include_inbound: true }, context);
-  if (agents.state !== 'populated') return { input, result: agents };
-  const data = refs.map((ref, index): PromptUser => {
-    const agent = agents.data.get(lookupKey(ref));
-    if (!agent) return { ref, agent: { state: 'error', problem: unlooked(ref, index) } };
-    const route = (agent.spec as unknown as { execution_route: ExecutionRoute }).execution_route;
-    const services = (agent.inbound_refs ?? []).filter((each) => each.kind === 'Service');
-    return { ref, agent: { state: 'populated', data: { route, services } } };
-  });
-  return { input, result: { state: 'populated', data } };
+  const page = await readRelated(
+    { card_ref: input.cardRef, direction: 'inbound', kinds: ['Agent'], include_spec: true, include_inbound: true, cursor: input.cursor ?? null },
+    context
+  );
+  if (page.state !== 'populated') return { input, result: page };
+  const users = page.data.items.map(
+    (item): PromptUser => ({
+      ref: relatedRef(item.card),
+      route: (item.spec as unknown as { execution_route: ExecutionRoute }).execution_route,
+      services: (item.inbound_refs ?? []).filter((each) => each.kind === 'Service'),
+      moreServices: item.more_inbound === true
+    })
+  );
+  const data = { users, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}) };
+  if (users.length > 0) return { input, result: { state: 'populated', data } };
+  return { input, result: { state: 'empty', data, reason: 'No registered Agent uses this Prompt version.' } };
 }
 
 /** One authored field that differs between two Prompt versions; an absent side is unset. */

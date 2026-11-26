@@ -38,7 +38,8 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | --- | --- | --- | --- |
 | `cards.list` | `cards:read` | List filters and optional cursor → `{items, next_cursor}` | List Card summaries |
 | `cards.get` | `cards:read` | `{card_ref}` or `{kind, card_uid}` → `{card, created_at, updated_at}` | Read one Card; pass exactly one form |
-| `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted |
+| `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
+| `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
 | `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
 | `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |

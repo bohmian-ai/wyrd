@@ -1599,15 +1599,21 @@ async fn the_card_inventory_counts_only_readable_versions() {
 /// kind, name and version order. A `code-review` family reader naming both
 /// releases, an unrelated Verifier and a missing version gets the two
 /// releases alone; the administrator gets the unrelated Verifier by UID with
-/// its stored spec, and no longer after deleting it. A key without Card read
-/// is refused, and more than 1000 refs and UIDs are refused before any read.
+/// its stored spec, and no longer after deleting it. A Prompt reader never
+/// learns the Agent that references the Prompt, through inbound refs, by UID
+/// or as a related Card; an exact-version Prompt reader who may read that
+/// Agent family, and the administrator, see it. A key without Card read is
+/// refused, and more than 1000 refs and UIDs are refused before any read.
 ///
 /// # Panics
 /// Panics when a step fails or an outcome differs.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn the_card_lookup_returns_only_live_readable_cards() {
-    use wyrd_ai::cards::{CardLookupRequest, CardSelector};
+    use wyrd_ai::cards::{
+        CardKind, CardLookupRequest, CardSelector, RelatedCardsRequest, RelatedCardsResponse,
+        RelatedDirection,
+    };
 
     let deployment = Deployment::start().await;
     let cards = deployment.cards().await;
@@ -1693,15 +1699,126 @@ async fn the_card_lookup_returns_only_live_readable_cards() {
         .expect("the administrator looks up refs");
     assert_eq!(names(&all), ["code-review@1.0.0", "code-review@2.0.0"]);
 
+    // A readable Prompt referenced by an Agent its reader may not read.
+    let prompt = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/support-reply-1.1.0.yaml").await,
+        "support-reply",
+    );
+    let agent = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/reply-agent.yaml").await,
+        "reply-agent",
+    );
+    let referred = CardLookupRequest {
+        refs: vec![prompt.clone()],
+        uids: vec![agent.uid.clone().expect("the server resolves the UID")],
+        include_spec: false,
+        include_inbound: true,
+    };
+    let users = RelatedCardsRequest {
+        card_ref: prompt.clone(),
+        direction: RelatedDirection::Inbound,
+        kinds: Vec::new(),
+        include_spec: false,
+        include_inbound: false,
+        cursor: None,
+    };
+    let uses = RelatedCardsRequest {
+        card_ref: agent.clone(),
+        direction: RelatedDirection::Outbound,
+        kinds: vec![CardKind::Prompt],
+        include_spec: true,
+        ..users.clone()
+    };
+    let related = |response: &RelatedCardsResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| format!("{}@{}", item.card.name, item.card.version))
+            .collect()
+    };
+    let prompt_reader = deployment
+        .granted_key(
+            "lookup_prompt_family",
+            &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Prompt", "name": "support-reply"}}}})],
+        )
+        .await;
+    let prompt_reader = Cards::connect_with(&deployment.client(&prompt_reader))
+        .await
+        .expect("the key connects");
+    let seen = prompt_reader
+        .lookup(&referred)
+        .await
+        .expect("the Prompt reader looks up");
+    assert_eq!(names(&seen), ["support-reply@1.1.0"]);
+    assert_eq!(seen.items[0].inbound_refs, Some(Vec::new()), "{seen:?}");
+    assert!(!seen.items[0].more_inbound);
+    let page = prompt_reader
+        .related(&users)
+        .await
+        .expect("the Prompt reader reads related Cards");
+    assert!(
+        page.items.is_empty() && page.next_cursor.is_none(),
+        "{page:?}"
+    );
+    let page = prompt_reader
+        .related(&uses)
+        .await
+        .expect("a hidden root relates to nothing");
+    assert!(page.items.is_empty(), "{page:?}");
+
+    let exact = deployment
+        .granted_key(
+            "lookup_prompt_version",
+            &[
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"version": {"kind": "Prompt", "name": "support-reply", "uid": prompt.uid}}}}),
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Agent", "name": "reply-agent"}}}}),
+            ],
+        )
+        .await;
+    let exact = Cards::connect_with(&deployment.client(&exact))
+        .await
+        .expect("the key connects");
+    let seen = exact
+        .lookup(&referred)
+        .await
+        .expect("the exact reader looks up");
+    assert_eq!(names(&seen), ["reply-agent@1.0.0", "support-reply@1.1.0"]);
+    let sources = seen.items[1].inbound_refs.clone().unwrap_or_default();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.uid.clone())
+            .collect::<Vec<_>>(),
+        [agent.uid.clone()]
+    );
+    let page = exact
+        .related(&users)
+        .await
+        .expect("the exact reader reads related Cards");
+    assert_eq!(related(&page), ["reply-agent@1.0.0"]);
+
+    let page = cards
+        .related(&uses)
+        .await
+        .expect("the administrator reads the Agent's Prompt");
+    assert_eq!(related(&page), ["support-reply@1.1.0"]);
+    assert!(page.items[0].spec.is_some() && page.next_cursor.is_none());
+
     let none = deployment
         .scoped_key("lookup_no_cards", &["executions:read"])
         .await;
-    let refused = Cards::connect_with(&deployment.client(&none))
+    let none = Cards::connect_with(&deployment.client(&none))
         .await
-        .expect("the key connects")
+        .expect("the key connects");
+    let refused = none
         .lookup(&request)
         .await
         .expect_err("no Card read is refused");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+    let refused = none
+        .related(&users)
+        .await
+        .expect_err("no Card read is refused a related read");
     assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
 
     let over = CardLookupRequest {

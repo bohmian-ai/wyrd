@@ -164,7 +164,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
             vec![
                 "Call cards.list with kind/name or other advertised filters. Read metadata summaries, select an explicit version, and follow next_cursor unchanged to continue the same filtered list. There is no fuzzy search or implicit newest version.",
                 "Call cards.get with the selected card_ref, including its version, or with kind and card_uid; pass exactly one form. It requires cards:read and returns the full Card.",
-                "Use Service spec.components and declared tables to establish scope. card.relationships.outbound_refs and inbound_refs contain exact related identities in each edge's ref field; follow them with cards.lookup, which reads up to 1000 exact refs in one call, or cards.get by card_ref.",
+                "Use Service spec.components and declared tables to establish scope. card.relationships.outbound_refs and inbound_refs contain exact related identities in each edge's ref field; follow them with cards.lookup, which reads up to 1000 exact refs in one call, or cards.get by card_ref. cards.related pages the readable Cards referencing or referenced by one Card.",
                 "A principal is an authenticated identity and a Card is a versioned component. Do not substitute principal IDs for Card UIDs. Missing and foreign-tenant Cards are indistinguishable; stop or narrow the question on refusal.",
             ],
             vec![

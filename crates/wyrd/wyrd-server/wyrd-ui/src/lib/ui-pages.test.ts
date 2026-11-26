@@ -562,10 +562,12 @@ test('an exact Verifier Card page shows its definition, versions and where it ru
     `/t/acme/verify?${new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifiers['ticket-policy@1.1.0'].metadata.uid }]) })}`
   );
   // Only exact Card reads: the header gates the rest, and nothing reads executions or telemetry.
-  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list', 'cards.lookup']));
+  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list', 'cards.related']));
   expect(requests.filter((request) => request.op === 'cards.get_by_ref').every((request) => 'version' in request.card_ref && /^\d/.test(request.card_ref.version))).toBe(true);
-  // Where it runs reads its owners in one lookup, never one read per owner.
-  expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', refs: [SERVICE], include_spec: true }]);
+  // Where it runs reads one page of its owners in one related read, never one read per owner.
+  expect(requests.filter((request) => request.op === 'cards.related')).toEqual([
+    { op: 'cards.related', card_ref: { kind: 'Verifier', name: 'ticket-policy', version: '1.1.0' }, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
+  ]);
 
   // Version navigation is exact and read-only: choosing a version navigates to that version's URL.
   await fireEvent.change(page.getByRole('combobox'), { target: { value: '1.0.0' } });
@@ -1091,6 +1093,7 @@ test('a client navigation reads only its list, and support reads the population 
   // The first HTML still carries every section.
   const first = (await loadVerify(asSession('verify', { isDataRequest: false }))) as unknown as { verify: { support: { facets: { result: { state: string } } } } };
   expect(first.verify.support.facets.result.state).toBe('populated');
+
 });
 
 test('each Observe request validates its custom predicate once before reading, and a refused one reads nothing', async () => {

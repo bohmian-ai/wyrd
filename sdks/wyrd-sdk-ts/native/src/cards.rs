@@ -15,7 +15,7 @@ use serde::Serialize;
 use wyrd_benchmark::{Cohort, Observation};
 use wyrd_client::cards::{
     BundleMode, CardKind, CardLookupRequest, CardSelector, Cards, Declarable, ListCardsRequest,
-    ListRepositoriesRequest,
+    ListRepositoriesRequest, RelatedCardsRequest,
 };
 use wyrd_client::observe::Run;
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -370,6 +370,32 @@ impl NativeCards {
         crate::trace::spawn(env, async move {
             let result = match serde_json::from_str::<CardLookupRequest>(&request_json) {
                 Ok(request) => cards.lookup(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Reads one page of the Cards related to one exact Card.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the page cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn related<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<RelatedCardsRequest>(&request_json) {
+                Ok(request) => cards.related(&request).await,
                 Err(error) => Err(WyrdError::Validation {
                     message: error.to_string(),
                     details: serde_json::json!({ "field": "request" }),

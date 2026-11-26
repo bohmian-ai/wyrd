@@ -842,6 +842,16 @@ export declare class NativeCards {
    */
   lookup(requestJson: string): Promise<NativeLifecycleResult>
   /**
+   * Reads one page of the Cards related to one exact Card.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the page cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  related(requestJson: string): Promise<NativeLifecycleResult>
+  /**
    * Lists one page of Repository families with their selection, access
    * and binding count.
    *

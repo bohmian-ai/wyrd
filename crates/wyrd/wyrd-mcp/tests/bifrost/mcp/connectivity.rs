@@ -282,6 +282,7 @@ mod pg_tests {
                 "cards.get",
                 "cards.list",
                 "cards.lookup",
+                "cards.related",
                 "cards.repositories",
                 "verification.get_binding",
                 "verification.get_execution",

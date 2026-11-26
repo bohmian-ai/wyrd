@@ -10,13 +10,13 @@ use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     CardLookupRequest, CardLookupResponse, GetCardResponse, ListCardsRequest, ListCardsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest, RelatedCardsResponse,
 };
 
 use super::principals::{parse_args, tool};
 use super::{WyrdMcpHandler, structured};
 use crate::components::auth::Caller;
-use crate::components::cards::lookup::{list_repositories_for, lookup_cards_for};
+use crate::components::cards::lookup::{list_repositories_for, lookup_cards_for, related_cards_for};
 use crate::components::cards::routes::{get_card_by_ref_for, get_card_for, list_cards_for};
 use crate::state::AppState;
 
@@ -26,6 +26,8 @@ pub(super) const GET: &str = "cards.get";
 pub(super) const LIST: &str = "cards.list";
 /// Wire name of the bounded batch read of exact Cards.
 pub(super) const LOOKUP: &str = "cards.lookup";
+/// Wire name of the paged read of one Card's related Cards.
+pub(super) const RELATED: &str = "cards.related";
 /// Wire name of the joined Repository listing.
 pub(super) const REPOSITORIES: &str = "cards.repositories";
 
@@ -105,9 +107,20 @@ pub(crate) fn descriptors() -> Vec<Tool> {
             "Look up Cards",
             "Read up to 1000 exact Cards in one call, by exact card_ref (kind, name, version) \
              and by card_uid. Returns each live, readable match once as a summary, with its \
-             spec when include_spec and its inbound Card refs when include_inbound. A missing, \
-             deleted or unreadable Card is omitted, never an error. More than 1000 refs and \
-             UIDs together is refused. Requires cards:read.",
+             spec when include_spec and its first 50 readable inbound Card refs when \
+             include_inbound (more_inbound when there are more; page them with cards.related). \
+             A missing, deleted or unreadable Card is omitted, never an error. More than 1000 \
+             refs and UIDs together is refused. Requires cards:read.",
+            true,
+        ),
+        tool::<RelatedCardsRequest, RelatedCardsResponse>(
+            RELATED,
+            "List related Cards",
+            "Page the live, readable Cards related to one exact card_ref: direction inbound \
+             lists the Cards whose specs reference it, outbound the Cards it references. \
+             Optional kinds filter; include_spec and include_inbound as in cards.lookup. Rows \
+             are ordered by kind, name, version and UID, at most 50 per page; follow next_cursor unchanged for the next page. An absent or unreadable \
+             card_ref yields an empty page. Requires cards:read.",
             true,
         ),
         tool::<ListRepositoriesRequest, ListRepositoriesResponse>(
@@ -165,6 +178,21 @@ impl WyrdMcpHandler {
     ) -> Result<CallToolResult, WyrdError> {
         let request = parse_args(Some(arguments.unwrap_or_default()), LOOKUP)?;
         structured(&lookup_cards_for(&self.state, &caller, &request).await?)
+    }
+
+    /// Read one page of related Cards through HTTP's authorization, audit,
+    /// and related-Card operation.
+    ///
+    /// # Errors
+    /// Returns invalid arguments or cursor, permission denials, or registry
+    /// read errors.
+    pub(super) async fn mcp_related_cards(
+        &self,
+        caller: Caller,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, WyrdError> {
+        let request = parse_args(Some(arguments.unwrap_or_default()), RELATED)?;
+        structured(&related_cards_for(&self.state, &caller, &request).await?)
     }
 
     /// List Repository families and reachable repositories through HTTP's

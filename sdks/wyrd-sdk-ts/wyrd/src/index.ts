@@ -134,6 +134,9 @@ import type {
   ListCardsResponse,
   ListRepositoriesRequest,
   ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
   RepositoryEntry,
   RepositoryReadiness,
   RepositoryShow,
@@ -391,6 +394,9 @@ export type {
   ListCardsResponse,
   ListRepositoriesRequest,
   ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
   RepositoryEntry,
   RepositoryReadiness,
   RepositoryShow,
@@ -2191,7 +2197,8 @@ export class Cards {
    * Read many Cards by exact ref or UID in one request.
    *
    * @param request - Up to 1000 `refs` and `uids` together; `include_spec`
-   * adds each stored spec, `include_inbound` the live Cards referencing each.
+   * adds each stored spec, `include_inbound` the first 50 readable Cards
+   * referencing each, with `more_inbound` when there are more.
    * @returns Every live Card named that the caller may read, once, ordered by
    * kind, name and version; absent, deleted and hidden Cards are omitted.
    * @throws {@link WyrdError}: `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`
@@ -2200,6 +2207,22 @@ export class Cards {
    */
   async lookup(request: CardLookupRequest): Promise<CardLookupResponse> {
     return lifecycleValue<CardLookupResponse>(await this.#native.lookup(JSON.stringify(request)));
+  }
+
+  /**
+   * Read one page of the live, readable Cards related to one exact Card.
+   *
+   * @param request - The exact `card_ref`, `direction` (`inbound`: Cards
+   * referencing it; `outbound`: Cards it references), optional `kinds`,
+   * `include_spec`, `include_inbound` and the previous page's `cursor`.
+   * @returns At most 50 related Cards by kind, name, version and UID, with
+   * `next_cursor` for the rest; empty when `card_ref` is absent or unreadable.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a
+   * foreign cursor, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, else
+   * a transport failure.
+   */
+  async related(request: RelatedCardsRequest): Promise<RelatedCardsResponse> {
+    return lifecycleValue<RelatedCardsResponse>(await this.#native.related(JSON.stringify(request)));
   }
 
   /**

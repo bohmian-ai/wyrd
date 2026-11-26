@@ -1,6 +1,7 @@
-//! Batch Card reads by exact identity and the Repository family listing.
+//! Batch Card reads by exact identity, paged related Cards and the
+//! Repository family listing.
 //!
-//! Both answer a whole page from one registry statement, so a panel showing
+//! Each answers a whole page from one registry statement, so a panel showing
 //! many related Cards, or the Repositories index, costs one request however
 //! many rows it shows.
 
@@ -8,6 +9,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
 use base64::Engine;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wyrd_runtime::Permission;
 use wyrd_runtime::permission::CardPermissionScope;
@@ -18,14 +20,20 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     CardLookupItem, CardLookupRequest, CardLookupResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, MAX_CARD_LOOKUP, RepositoryEntry, RepositoryReadiness,
-    RepositoryShow,
+    ListRepositoriesResponse, MAX_CARD_LOOKUP, MAX_LOOKUP_INBOUND, RELATED_PAGE,
+    RelatedCardsRequest, RelatedCardsResponse, RelatedDirection, RepositoryEntry,
+    RepositoryReadiness, RepositoryShow,
 };
-use wyrd_sql::queries::cards::{RepositoryListQuery, list_repositories, lookup_cards};
+use wyrd_sql::queries::cards::{
+    CardLookupRow, InboundSource, RelatedQuery, RepositoryListQuery, list_repositories,
+    lookup_cards, related_cards,
+};
 
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::cards::routes::{authorize_card_objects, card_query, invalid_shape};
+use crate::components::cards::routes::{
+    authorize_card_objects, card_query, card_resource, invalid_shape,
+};
 use crate::components::cards::service::summary_from_row;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::{AppState, registry_db_error};
@@ -122,19 +130,150 @@ pub(crate) async fn lookup_cards_for(
     conn.commit().await.map_err(registry_db_error)?;
     let items = rows
         .into_iter()
-        .map(|row| {
-            let inbound_refs = row
-                .inbound
-                .map(|sources| sources.0.into_iter().map(source_ref).collect())
-                .transpose()?;
-            Ok(CardLookupItem {
-                card: summary_from_row(&row.card)?,
-                spec: request.include_spec.then_some(row.card.spec),
-                inbound_refs,
-            })
-        })
+        .map(|row| lookup_item(row, request.include_spec))
         .collect::<Result<_, WyrdError>>()?;
     Ok(CardLookupResponse { items })
+}
+
+/// One looked-up or related Card as its wire item: its summary, its spec
+/// when `include_spec`, and its first [`MAX_LOOKUP_INBOUND`] inbound sources
+/// with `more_inbound` when the row read one past them.
+///
+/// # Errors
+/// Returns the decode errors of a stored row or source.
+fn lookup_item(row: CardLookupRow, include_spec: bool) -> Result<CardLookupItem, WyrdError> {
+    let mut more_inbound = false;
+    let inbound_refs = row
+        .inbound
+        .map(|sources| {
+            let mut sources = sources.0;
+            more_inbound = sources.len() > MAX_LOOKUP_INBOUND as usize;
+            sources.truncate(MAX_LOOKUP_INBOUND as usize);
+            sources.into_iter().map(source_ref).collect()
+        })
+        .transpose()?;
+    Ok(CardLookupItem {
+        card: summary_from_row(&row.card)?,
+        spec: include_spec.then_some(row.card.spec),
+        inbound_refs,
+        more_inbound,
+    })
+}
+
+/// Read one page of the Cards related to one exact Card.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for a body that does not match the
+/// contract, the errors of [`related_cards_for`], and registry
+/// unavailability.
+#[utoipa::path(
+    post,
+    path = "/cards/related",
+    request_body = RelatedCardsRequest,
+    responses(
+        (status = 200, description = "One page of the live, readable related Cards",
+         body = RelatedCardsResponse),
+        (status = 400, description = "The body is not a related read, or its cursor is not \
+          one (WYRD_SPEC_400_VALIDATION, WYRD_REGISTRY_400_INVALID_CARD_SPEC)",
+         body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)",
+         body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip_all, fields(operation = "card.read.related"))]
+pub(super) async fn related_cards_http(
+    State(state): State<AppState>,
+    caller: Caller,
+    body: Result<Json<RelatedCardsRequest>, JsonRejection>,
+) -> Result<Json<RelatedCardsResponse>, WyrdErrorResponse> {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(JsonRejection::JsonDataError(rejection)) => {
+            return Err(invalid_shape("body", rejection.body_text()));
+        }
+        Err(rejection) => {
+            return Err(WyrdErrorResponse::from(WyrdError::Validation {
+                message: "related Card body is not JSON".to_owned(),
+                details: serde_json::json!({ "location": "body", "reason": rejection.body_text() }),
+            }));
+        }
+    };
+    Ok(Json(related_cards_for(&state, &caller, &request).await?))
+}
+
+/// The position a related-Card cursor continues after: the last row's kind,
+/// name, version and UID.
+#[derive(Serialize, Deserialize)]
+struct RelatedCursor(InboundSource);
+
+/// Authorize, audit and read one page of related Cards.
+///
+/// `cards:read` scopes the root and every related Card, and each related
+/// Card's inbound sources, before the page is built, so a scoped reader
+/// learns nothing of a Card outside its grants.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an undecodable cursor,
+/// the permission errors of [`authorize_card_objects`], registry
+/// unavailability and the decode errors of a stored row.
+pub(crate) async fn related_cards_for(
+    state: &AppState,
+    caller: &Caller,
+    request: &RelatedCardsRequest,
+) -> Result<RelatedCardsResponse, WyrdError> {
+    let limit = RELATED_PAGE;
+    let after = request
+        .cursor
+        .as_deref()
+        .map(decode_cursor::<RelatedCursor>)
+        .transpose()?
+        .map(|cursor| cursor.0);
+    let objects = authorize_card_objects(
+        state,
+        caller,
+        "card.read.related",
+        &card_resource(&request.card_ref),
+    )?;
+    let query = RelatedQuery {
+        card: &request.card_ref,
+        inbound: request.direction == RelatedDirection::Inbound,
+        kinds: &request.kinds,
+        with_inbound: request.include_inbound,
+        after,
+        limit,
+        visible: objects.as_deref(),
+    };
+    let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let mut rows = related_cards(&mut conn, &query).await?;
+    conn.commit().await.map_err(registry_db_error)?;
+    let next_cursor = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last()
+            .map(|last| {
+                encode_cursor(&RelatedCursor((
+                    last.card.kind.clone(),
+                    last.card.name.clone(),
+                    last.card.version.clone(),
+                    last.card.card_uid,
+                )))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let items = rows
+        .into_iter()
+        .map(|row| lookup_item(row, request.include_spec))
+        .collect::<Result<_, WyrdError>>()?;
+    Ok(RelatedCardsResponse { items, next_cursor })
 }
 
 /// One stored inbound source as a UID-bearing ref.
@@ -252,7 +391,7 @@ pub(crate) async fn list_repositories_for(
     let after = request
         .cursor
         .as_deref()
-        .map(decode_cursor)
+        .map(decode_cursor::<RepositoryCursor>)
         .transpose()?
         .map(|cursor| (cursor.undeclared, cursor.key));
     let visible: Option<Vec<CardPermissionScope>> =
@@ -337,11 +476,11 @@ pub(crate) async fn list_repositories_for(
     })
 }
 
-/// Decode a Repository listing cursor.
+/// Decode a listing or related-Card cursor.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when it is not one.
-fn decode_cursor(value: &str) -> Result<RepositoryCursor, WyrdError> {
+fn decode_cursor<T: DeserializeOwned>(value: &str) -> Result<T, WyrdError> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor is not valid base64"))?;
@@ -349,13 +488,12 @@ fn decode_cursor(value: &str) -> Result<RepositoryCursor, WyrdError> {
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor payload is invalid"))
 }
 
-/// Encode a Repository listing cursor.
+/// Encode a listing or related-Card cursor.
 ///
 /// # Errors
 /// Returns an internal error when serialization fails.
-fn encode_cursor(cursor: &RepositoryCursor) -> Result<String, WyrdError> {
-    let bytes = serde_json::to_vec(cursor).map_err(|error| {
-        WyrdError::internal(format!("repository cursor serialization failed: {error}"))
-    })?;
+fn encode_cursor<T: Serialize>(cursor: &T) -> Result<String, WyrdError> {
+    let bytes = serde_json::to_vec(cursor)
+        .map_err(|error| WyrdError::internal(format!("cursor serialization failed: {error}")))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }

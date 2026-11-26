@@ -2458,31 +2458,32 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect((await loadPromptVariables({ cardRef: PROMPT }, { executor: stateExecutors.empty })).result).toMatchObject({ state: 'empty', reason: 'This Prompt renders with no variables.' });
   expect(within(render(PromptVariables, variables).container).getAllByRole('row')).toHaveLength(3);
 
-  // Used by: inbound Agent relationships, every Agent's route and Services from one lookup; an Agent the lookup omits keeps its row.
+  // Used by: one related read of the Prompt's readable Agents, each with its route and referring Services.
   const users = fixtureRecording();
   const usedBy = await loadUsedBy({ cardRef: PROMPT }, { executor: users.executor });
   expect(users.calls.map((call) => call.request)).toEqual([
     { op: 'cards.get_by_ref', card_ref: PROMPT },
-    { op: 'cards.lookup', refs: [AGENT], include_spec: true, include_inbound: true }
+    { op: 'cards.related', card_ref: PROMPT, direction: 'inbound', kinds: ['Agent'], include_spec: true, include_inbound: true, cursor: null }
   ]);
-  expect(usedBy.result).toEqual({ state: 'populated', data: [{ ref: AGENT, agent: { state: 'populated', data: { route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE] } } }] });
-  const refusedAgent = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.lookup' ? { ok: true, value: { items: [] } } : undefined)).executor });
-  expect(refusedAgent.result).toMatchObject({ state: 'populated', data: [{ ref: AGENT, agent: { state: 'error', problem: { code: 'WYRD_SPEC_404_NOT_FOUND', detail: 'Agent support@1.0.0 is not readable' } } }] });
-  const refusedLookup = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.lookup' ? { ok: false, problem: denied } : undefined)).executor });
-  expect(refusedLookup.result).toEqual({ state: 'denied', problem: denied });
-  // 0, 1, 50 and 51 Agents, one of them on a duplicate edge: one lookup whatever the count, and every row read, with no cutoff past 50.
-  for (const count of [0, 1, 50, 51]) {
-    const many = Array.from({ length: count }, (_, index) => ({ ...AGENT, name: `agent-${index}` }));
-    const edges = count > 0 ? [...many, many[0]] : [];
-    const fanned = fixtureRecording((request) => {
-      if (request.op === 'cards.get_by_ref') return { ok: true, value: { ...prompts['1.1.0'], relationships: { inbound_refs: edges.map((ref) => ({ ref })), outbound_refs: [] } } as never };
-      if (request.op === 'cards.lookup') return { ok: true, value: { items: many.map((ref) => ({ card: ref, spec: { execution_route: { kind: 'wyrd_gateway', deployment: 'primary' } }, inbound_refs: [] })) } as never };
-      return undefined;
-    });
-    const loaded = await loadUsedBy({ cardRef: PROMPT }, { executor: fanned.executor });
-    expect(ops(fanned.calls), `${count} Agents`).toEqual(count > 0 ? ['cards.get_by_ref', 'cards.lookup'] : ['cards.get_by_ref']);
+  expect(usedBy.result).toEqual({ state: 'populated', data: { users: [{ ref: AGENT, route: { kind: 'wyrd_gateway', deployment: 'primary' }, services: [SERVICE], moreServices: false }] } });
+  const refusedRelated = await loadUsedBy({ cardRef: PROMPT }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: false, problem: denied } : undefined)).executor });
+  expect(refusedRelated.result).toEqual({ state: 'denied', problem: denied });
+  // 0, 1, 50 and 51 Agents: one related read per page, every row the server returned, and a next page only when the server has one.
+  const agentPage = (count: number, next: string | null) => ({
+    items: Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Agent', `agent-${index}`), spec: { execution_route: { kind: 'native' } }, inbound_refs: [SERVICE], more_inbound: index === 0 })),
+    next_cursor: next
+  });
+  for (const [count, next] of [[0, null], [1, null], [50, null], [50, 'page-2']] as const) {
+    const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: agentPage(count, next) as never } : undefined));
+    const loaded = await loadUsedBy({ cardRef: PROMPT, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
+    expect(ops(paged.calls), `${count} Agents`).toEqual(['cards.get_by_ref', 'cards.related']);
+    expect(paged.calls[1].request).toMatchObject({ cursor: next ? 'page-1' : null });
     if (count === 0) expect(loaded.result.state).toBe('empty');
-    else expect((loaded.result as { data: readonly { agent: { state: string } }[] }).data.map((row) => row.agent.state)).toEqual(Array(count + 1).fill('populated'));
+    else expect(loaded.result).toMatchObject({ state: 'populated', data: { users: { length: count } } });
+    expect((loaded.result as Extract<typeof loaded.result, { state: 'populated' | 'empty' }>).data.next).toBe(next ?? undefined);
+    const panel = render(UsedBy, { ...loaded, onaction: vi.fn() }).container;
+    expect(panel.querySelectorAll('tbody tr')).toHaveLength(count);
+    expect(within(panel).queryByRole('button', { name: 'Next page' }) !== null, `${count} Agents, next ${next}`).toBe(next !== null);
   }
   const refusedPrompt = recording(() => ({ ok: false, problem: denied }));
   expect((await loadUsedBy({ cardRef: PROMPT }, { executor: refusedPrompt.executor })).result.state).toBe('denied');
@@ -2492,7 +2493,12 @@ test('prompt definitions and comparisons preserve authored forms', async () => {
   expect(table.container).toHaveTextContent('wyrd_gateway · primary');
   await fireEvent.click(within(table.container).getByRole('button', { name: `${AGENT.name}@${AGENT.version}` }));
   expect(onaction).toHaveBeenLastCalledWith({ name: 'card.open', input: { card_ref: AGENT } });
-  expect(render(UsedBy, refusedAgent).container).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
+  // An Agent with more referrers than were read says so; the next page is the server's cursor, a valid catalog intent.
+  const continued = render(UsedBy, { input: { cardRef: PROMPT }, result: { state: 'populated', data: { users: [{ ...(usedBy.result as Extract<typeof usedBy.result, { state: 'populated' }>).data.users[0], moreServices: true }], next: 'page-2' } }, onaction });
+  expect(continued.container).toHaveTextContent('and more');
+  await fireEvent.click(within(continued.container).getByRole('button', { name: 'Next page' }));
+  expect(onaction).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: 'page-2' } });
+  expect(validateIntent('UsedBy', onaction.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: 'page-2' } });
 
   // A comparison pins both versions and shows only the authored differences.
   const compared = fixtureRecording();
@@ -2865,16 +2871,16 @@ test('verifier definition and bindings stay truthful across hosts and states', a
     expect(validatePanel(name, { cardRef: { ...VERIFIER, version: 'latest' } })).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
   }
 
-  // Runs on: inbound owners, all read in one lookup for the bindings that pin exactly this version.
+  // Runs on: one related read of the readable Services and Agents, each with the bindings that pin exactly this version.
   const owners = fixtureRecording();
   const runsOn = await loadRunsOn({ cardRef: VERIFIER }, { executor: owners.executor });
   expect(owners.calls.map((call) => call.request)).toEqual([
     { op: 'cards.get_by_ref', card_ref: VERIFIER },
-    { op: 'cards.lookup', refs: [SERVICE], include_spec: true }
+    { op: 'cards.related', card_ref: VERIFIER, direction: 'inbound', kinds: ['Agent', 'Service'], include_spec: true, cursor: null }
   ]);
   expect(runsOn.result).toEqual({
     state: 'populated',
-    data: [{ ref: SERVICE, bindings: { state: 'populated', data: [{ when: 'explicit invocation only' }, { subject: 'agent', when: 'schedule 0 * * * * Europe/Berlin' }] } }]
+    data: { owners: [{ ref: SERVICE, bindings: [{ when: 'explicit invocation only' }, { subject: 'agent', when: 'schedule 0 * * * * Europe/Berlin' }] }] }
   });
   const onaction = vi.fn();
   const rail = render(RunsOn, { ...runsOn, onaction });
@@ -2886,27 +2892,32 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   expect(onaction).toHaveBeenLastCalledWith({ name: 'card.open', input: { card_ref: SERVICE } });
   expect(validateIntent('RunsOn', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
   // The older version is bound at group end; a version nothing binds says so.
-  const older = await loadRunsOn({ cardRef: { ...VERIFIER, version: '1.0.0' } }, { executor: fixtureRecording((request) => (request.op === 'cards.get_by_ref' && request.card_ref.version === '1.0.0' && request.card_ref.kind === 'Verifier' ? { ok: true, value: { ...verifiers['ticket-policy@1.0.0'], relationships: { inbound_refs: [{ ref: SERVICE }] } } as never } : undefined)).executor });
-  expect(older.result).toMatchObject({ data: [{ bindings: { data: [{ when: 'group end after 10m' }] } }] });
+  const older = await loadRunsOn({ cardRef: { ...VERIFIER, version: '1.0.0' } }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: lookup({ refs: [SERVICE], include_spec: true }) as never } : undefined)).executor });
+  expect(older.result).toMatchObject({ data: { owners: [{ bindings: [{ when: 'group end after 10m' }] }] } });
   const unbound = await loadRunsOn({ cardRef: SESSION_VERIFIER }, { executor: fixtureExecutor });
-  expect(unbound.result).toEqual({ state: 'empty', data: [], reason: 'No binding runs this exact version.' });
+  expect(unbound.result).toEqual({ state: 'empty', data: { owners: [] }, reason: 'No binding runs this exact version.' });
   expect(render(RunsOn, unbound).container).toHaveTextContent('No binding runs this exact version.');
-  // An owner the lookup omits keeps its row; a refused lookup is the panel's state; a refused Verifier issues no owner read.
-  const refusedOwner = await loadRunsOn({ cardRef: VERIFIER }, { executor: fixtureRecording((request) => (request.op === 'cards.lookup' ? { ok: true, value: { items: [] } } : undefined)).executor });
-  expect(refusedOwner.result).toMatchObject({ state: 'populated', data: [{ ref: SERVICE, bindings: { state: 'error', problem: { code: 'WYRD_SPEC_404_NOT_FOUND' } } }] });
-  expect(render(RunsOn, refusedOwner).container).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
-  // 51 owners, past the old 50-read cutoff, are one lookup and every row keeps its bindings.
+  // 0, 1, 50 and 51 owners: one related read per page, every returned owner with its bindings, and a next page only when the server has one.
   const serviceSpec = lookup({ refs: [SERVICE], include_spec: true }).items[0].spec;
-  const services = Array.from({ length: 51 }, (_, index) => ({ ...SERVICE, name: `service-${index}` }));
-  const wide = fixtureRecording((request) => {
-    if (request.op === 'cards.get_by_ref') return { ok: true, value: { ...verifiers['ticket-policy@1.1.0'], relationships: { inbound_refs: services.map((ref) => ({ ref })), outbound_refs: [] } } as never };
-    if (request.op === 'cards.lookup') return { ok: true, value: { items: services.map((ref) => ({ card: ref, spec: serviceSpec })) } as never };
-    return undefined;
-  });
-  const wideRuns = await loadRunsOn({ cardRef: VERIFIER }, { executor: wide.executor });
-  expect(ops(wide.calls)).toEqual(['cards.get_by_ref', 'cards.lookup']);
-  expect((wideRuns.result as { data: readonly { bindings: { state: string } }[] }).data.map((row) => row.bindings.state)).toEqual(Array(51).fill('populated'));
-  expect((await loadRunsOn({ cardRef: VERIFIER }, { executor: fixtureRecording((request) => (request.op === 'cards.lookup' ? { ok: false, problem: denied } : undefined)).executor })).result).toEqual({ state: 'denied', problem: denied });
+  for (const [count, next] of [[0, null], [1, null], [50, null], [50, 'page-2']] as const) {
+    const items = Array.from({ length: count }, (_, index) => ({ card: summary('1.0.0', 'active', 'Service', `service-${index}`), spec: serviceSpec }));
+    const paged = fixtureRecording((request) => (request.op === 'cards.related' ? { ok: true, value: { items, next_cursor: next } as never } : undefined));
+    const loaded = await loadRunsOn({ cardRef: VERIFIER, ...(next ? { cursor: 'page-1' } : {}) }, { executor: paged.executor });
+    expect(ops(paged.calls), `${count} owners`).toEqual(['cards.get_by_ref', 'cards.related']);
+    expect(paged.calls[1].request).toMatchObject({ cursor: next ? 'page-1' : null });
+    const shown = loaded.result as Extract<typeof loaded.result, { state: 'populated' | 'empty' }>;
+    expect(shown.data.owners.map((owner) => owner.bindings.length)).toEqual(Array(count).fill(2));
+    expect(shown.data.next).toBe(next ?? undefined);
+    const panel = render(RunsOn, { ...loaded, onaction }).container;
+    expect(panel.querySelectorAll('li')).toHaveLength(count);
+    if (next) {
+      await fireEvent.click(within(panel).getByRole('button', { name: 'Next page' }));
+      expect(onaction).toHaveBeenLastCalledWith({ name: 'related.more', input: { cursor: next } });
+      expect(validateIntent('RunsOn', onaction.mock.lastCall?.[0])).toEqual({ name: 'related.more', input: { cursor: next } });
+    } else expect(within(panel).queryByRole('button', { name: 'Next page' })).toBeNull();
+  }
+  // A refused related read is the panel's state; a refused Verifier issues no owner read.
+  expect((await loadRunsOn({ cardRef: VERIFIER }, { executor: fixtureRecording((request) => (request.op === 'cards.related' ? { ok: false, problem: denied } : undefined)).executor })).result).toEqual({ state: 'denied', problem: denied });
   const refusedVerifier = recording(() => ({ ok: false, problem: denied }));
   expect((await loadRunsOn({ cardRef: VERIFIER }, { executor: refusedVerifier.executor })).result.state).toBe('denied');
   expect(ops(refusedVerifier.calls)).toEqual(['cards.get_by_ref']);
@@ -2927,7 +2938,7 @@ test('verifier definition and bindings stay truthful across hosts and states', a
   });
   expect(validateView(doc('1.1.0'))).toMatchObject({ panels: [{ component: 'VerifierDefinition' }, { component: 'RunsOn' }] });
   expect(catalog.components.VerifierDefinition.states).toEqual(['populated', 'denied', 'error', 'loading']);
-  expect(catalog.components.RunsOn.emits.map((action) => action.name)).toEqual(['card.open']);
+  expect(catalog.components.RunsOn.emits.map((action) => action.name)).toEqual(['card.open', 'related.more']);
   const placed = render(WyrdView, { doc: doc('1.1.0'), executor: fixtureExecutor });
   await waitFor(() => expect(placed.container.querySelector('[data-node="step:summarise"]')).toBeInTheDocument());
   expect(placed.container).toHaveTextContent('component agent · schedule 0 * * * * Europe/Berlin');

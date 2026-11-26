@@ -22,6 +22,7 @@ function tool(request: WireRequest): { name: string; arguments: Record<string, u
     case 'verification.get_publication':
     case 'cards.list':
     case 'cards.lookup':
+    case 'cards.related':
     case 'cards.repositories':
     // No MCP tool lists a Card's files, counts the Card inventory or reads a retained file's text yet; the host's refusal of the call is the read's outcome.
     case 'cards.list_artifacts':

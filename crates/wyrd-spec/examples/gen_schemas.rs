@@ -81,8 +81,8 @@ use wyrd_spec::registry::{
     CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId,
     DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest,
     DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListVersionsResponse, RelativeArtifactPath,
-    StoredArtifactEntry,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListVersionsResponse, RelatedCardsRequest,
+    RelatedCardsResponse, RelativeArtifactPath, StoredArtifactEntry,
 };
 use wyrd_spec::rum::{
     RumApplication, RumApplicationList, RumApplicationWrite, RumBatch, RumBatchReceipt,
@@ -275,6 +275,8 @@ fn contracts() -> Value {
         CardInventoryResponse,
         CardLookupRequest,
         CardLookupResponse,
+        RelatedCardsRequest,
+        RelatedCardsResponse,
         ListRepositoriesRequest,
         ListRepositoriesResponse,
         ListVersionsResponse,

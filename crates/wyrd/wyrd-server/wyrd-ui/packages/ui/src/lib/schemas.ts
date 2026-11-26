@@ -136,6 +136,19 @@ export const PromptInputSchema = z.object({ cardRef: promptRef }).strict();
 /** The input of a Verifier component: one exact Verifier Card. */
 export const VerifierInputSchema = z.object({ cardRef: CardRefSchema.extend({ kind: z.literal('Verifier') }) }).strict();
 
+/** A `cards.related` continuation: the opaque `next_cursor` of the page before. */
+const relatedCursor = z.string().min(1).max(1000);
+
+/** The input of a related-Card panel: its exact Card and the page; absent `cursor` is the first page. */
+const relatedPage = <T extends z.ZodRawShape>(schema: z.ZodObject<T>) => schema.extend({ cursor: relatedCursor.optional() }).strict();
+
+/** Show the next page of a related-Card panel. */
+const moreRelated = {
+  description: "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
+  input: z.object({ cursor: relatedCursor }).strict(),
+  completion: 'host-navigation'
+} as const;
+
 /** The Show choices of the Repositories index: every row, ready ones, registered ones that start nothing, and repositories with no Card. */
 export const REPOSITORY_SHOWS = ['all', 'ready', 'inactive', 'undeclared'] as const;
 const repositoryFilters = {
@@ -619,10 +632,11 @@ export const components = {
     emits: {}
   },
   UsedBy: {
-    description: "The Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route.",
-    input: PromptInputSchema,
+    description:
+      "One page of the readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route and referencing Services, paged by server cursor.",
+    input: relatedPage(PromptInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   VersionDiff: {
     description:
@@ -646,10 +660,10 @@ export const components = {
   },
   RunsOn: {
     description:
-      "The Services and Agents whose bindings pin an exact Verifier version, from its server-derived inbound relationships, with each binding's subject and when it runs.",
-    input: VerifierInputSchema,
+      "One page of the readable Services and Agents referencing an exact Verifier version, from its server-derived inbound relationships, with each binding that pins it, its subject and when it runs, paged by server cursor.",
+    input: relatedPage(VerifierInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   RepositoryIndex: {
     description:

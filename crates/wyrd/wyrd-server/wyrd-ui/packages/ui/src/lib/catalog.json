@@ -1310,7 +1310,7 @@
       "emits": []
     },
     "UsedBy": {
-      "description": "The Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route.",
+      "description": "One page of the readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route and referencing Services, paged by server cursor.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1348,6 +1348,11 @@
               "version"
             ],
             "additionalProperties": false
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
           }
         },
         "required": [
@@ -1421,6 +1426,26 @@
             },
             "required": [
               "card_ref"
+            ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
+          "name": "related.more",
+          "description": "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "required": [
+              "cursor"
             ],
             "additionalProperties": false
           },
@@ -1562,7 +1587,7 @@
       "emits": []
     },
     "RunsOn": {
-      "description": "The Services and Agents whose bindings pin an exact Verifier version, from its server-derived inbound relationships, with each binding's subject and when it runs.",
+      "description": "One page of the readable Services and Agents referencing an exact Verifier version, from its server-derived inbound relationships, with each binding that pins it, its subject and when it runs, paged by server cursor.",
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1600,6 +1625,11 @@
               "version"
             ],
             "additionalProperties": false
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
           }
         },
         "required": [
@@ -1673,6 +1703,26 @@
             },
             "required": [
               "card_ref"
+            ],
+            "additionalProperties": false
+          },
+          "completion": "host-navigation"
+        },
+        {
+          "name": "related.more",
+          "description": "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
+          "input": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "required": [
+              "cursor"
             ],
             "additionalProperties": false
           },

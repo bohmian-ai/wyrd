@@ -699,7 +699,9 @@ class Cards:
                 that Card.
             uids: Card UIDs.
             include_spec: Return each Card's stored spec.
-            include_inbound: Return the live Cards that reference each Card.
+            include_inbound: Return the first 50 live, readable Cards that
+                reference each Card, with ``more_inbound`` when there are
+                more.
 
         Returns:
             The matched Cards.
@@ -708,6 +710,42 @@ class Cards:
             WyrdError: ``WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`` above
                 1000 refs and UIDs together, ``WYRD_SPEC_400_VALIDATION`` for
                 an invalid UID, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def related(
+        self,
+        card_ref: CardRef,
+        direction: Literal["inbound", "outbound"],
+        *,
+        kinds: list[CardKind | str] = ...,
+        include_spec: bool = False,
+        include_inbound: bool = False,
+        cursor: str | None = None,
+    ) -> RelatedCards:
+        """Read one page of the live, readable Cards related to one exact Card.
+
+        Rows come by kind, name, version and UID, at most 50 per page. An
+        absent or unreadable ``card_ref`` yields an empty page.
+
+        Args:
+            card_ref: The exact Card whose relationships are followed.
+            direction: ``inbound`` for the Cards referencing ``card_ref``,
+                ``outbound`` for the Cards it references.
+            kinds: Keep related Cards of these kinds; every kind when empty.
+            include_spec: Return each related Card's stored spec.
+            include_inbound: Return the first 50 readable Cards that
+                reference each related Card.
+            cursor: ``next_cursor`` of the previous page.
+
+        Returns:
+            One page of related Cards.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an unknown direction
+                or kind, ``WYRD_REGISTRY_400_INVALID_CARD_SPEC`` for a
+                foreign cursor, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
                 Card read grant, or the server request's error.
         """
         ...
@@ -1368,13 +1406,27 @@ class CardLookupItem:
     Attributes:
         card: the Card's metadata summary.
         spec: the stored spec, when ``include_spec`` was requested.
-        inbound_refs: exact references of the live Cards referencing this
-            one, when ``include_inbound`` was requested.
+        inbound_refs: exact references of the first 50 live, readable Cards
+            referencing this one, when ``include_inbound`` was requested.
+        more_inbound: whether more readable Cards reference this one than
+            ``inbound_refs`` holds.
     """
 
     card: CardSummary
     spec: dict[str, Any] | None
     inbound_refs: list[CardRef] | None
+    more_inbound: bool
+
+class RelatedCards:
+    """One page of related Cards.
+
+    Attributes:
+        items: related Cards by kind, name, version and UID.
+        next_cursor: pass as ``cursor`` for the next page; ``None`` on the last.
+    """
+
+    items: list[CardLookupItem]
+    next_cursor: str | None
 
 class RepositoryEntry:
     """One Repository listing row: a declared family or an undeclared repository.

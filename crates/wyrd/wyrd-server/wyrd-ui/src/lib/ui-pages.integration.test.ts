@@ -93,7 +93,7 @@ async function supportGate(target: string) {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      if (/^\/v1\/cards(\/lookup)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
+      if (/^\/v1\/cards(\/lookup|\/related)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
       const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
       if (grouped) supporting.push(sql);
@@ -139,7 +139,7 @@ async function supportGate(target: string) {
     held,
     /** How many supporting queries reached the gate so far. */
     supporting: () => supporting.length,
-    /** Every Card list and lookup request that reached the gate, in order. */
+    /** Every Card list, lookup and related request that reached the gate, in order. */
     cardReads,
     /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all. */
     hold: (on: boolean | 'head') => void (holding = on === true ? 'body' : on),
@@ -1610,6 +1610,51 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   await viewer.goto(inventory);
   await expect.poll(() => viewer.getByRole('region', { name: 'Cards', exact: true }).textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
   expect(await serverHtml(viewer, `${detail}?kind=Prompt&name=${prompt.name}&version=1.1.0`)).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+});
+
+test('Used by pages a Prompt with 51 Agents: one bounded related read per page and every Agent reachable', async ({ ui }) => {
+  const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-ui-used-by-'));
+  writeFileSync(join(dir, 'paged-prompt.yaml'), ['apiVersion: wyrd/v1', 'kind: Prompt', 'metadata: {name: paged-prompt, version: 1.0.0}', 'spec:', '  provider: openai', '  model: gpt-test', '  messages:', '  - role: user', '    content: Answer the question.', ''].join('\n'));
+  await cards.declareFromPath(join(dir, 'paged-prompt.yaml'));
+  const agents = Array.from({ length: 51 }, (_, index) => `paged-agent-${String(index).padStart(2, '0')}`);
+  for (let first = 0; first < agents.length; first += 20)
+    await Promise.all(
+      agents.slice(first, first + 20).map((name) => {
+        const path = join(dir, `${name}.yaml`);
+        writeFileSync(path, ['apiVersion: wyrd/v1', 'kind: Agent', `metadata: {name: ${name}, version: 1.0.0}`, 'spec:', '  prompt: {kind: Prompt, name: paged-prompt, version: 1.0.0}', '  execution_route: {kind: native}', ''].join('\n'));
+        return cards.declareFromPath(path);
+      })
+    );
+  const gate = await supportGate(ui.serverUrl);
+  const bff = await startBff(gate.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    const usedBy = page.getByRole('region', { name: 'Used by', exact: true });
+    const related = () => gate.cardReads.filter((read) => read.url === '/v1/cards/related').map((read) => JSON.parse(read.body) as { cursor: string | null; card_ref: { name: string } });
+    gate.cardReads.length = 0;
+    await page.goto(`${bff.url}/t/${TENANT}/cards/detail?kind=Prompt&name=paged-prompt&version=1.0.0`);
+    // The first page is the first 50 Agents in order, read in one related read, with no error row for the 51st.
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(50);
+    expect(await usedBy.locator('tbody tr').first().textContent()).toContain('paged-agent-00@1.0.0');
+    expect(await usedBy.textContent()).not.toContain('WYRD_');
+    expect(related()).toEqual([expect.objectContaining({ card_ref: expect.objectContaining({ name: 'paged-prompt' }), cursor: null })]);
+    expect(gate.cardReads.filter((read) => read.url === '/v1/cards/lookup')).toEqual([]);
+    // The next page continues from the server's cursor: one more related read, holding only the 51st Agent.
+    gate.cardReads.length = 0;
+    await usedBy.getByRole('button', { name: 'Next page' }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('related')).toBeTruthy();
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(1);
+    expect(await usedBy.locator('tbody tr').first().textContent()).toContain('paged-agent-50@1.0.0');
+    expect(await usedBy.getByRole('button', { name: 'Next page' }).count()).toBe(0);
+    expect(related()).toEqual([expect.objectContaining({ cursor: new URL(page.url()).searchParams.get('related') })]);
+    // Back returns to the first page.
+    await page.goBack();
+    await expect.poll(() => usedBy.locator('tbody tr').count()).toBe(50);
+  } finally {
+    bff.stop();
+    gate.stop();
+  }
 });
 
 test('an exact Verifier Card page draws its declared graph and where it runs', async ({ ui }) => {

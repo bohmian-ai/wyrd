@@ -26,8 +26,9 @@ pub use wyrd_spec::reference::CardRef;
 pub use wyrd_spec::registry::{
     ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLookupItem,
     CardLookupRequest, CardLookupResponse, CardSummary, DeclarationReceipt, ListCardsRequest,
-    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RepositoryEntry,
-    RepositoryReadiness, RepositoryShow, StoredArtifactEntry,
+    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
+    RelatedCardsResponse, RelatedDirection, RepositoryEntry, RepositoryReadiness, RepositoryShow,
+    StoredArtifactEntry,
 };
 
 /// Public surface shape of the `cards` module.

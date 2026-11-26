@@ -52,8 +52,8 @@ pub use list::{
     check_uid_exists, find_card_by_spec_hash, query_cards,
 };
 pub use lookup::{
-    CardLookupRow, InboundSource, RepositoryListPage, RepositoryListQuery, RepositoryListRow,
-    list_repositories, lookup_cards,
+    CardLookupRow, InboundSource, RelatedQuery, RepositoryListPage, RepositoryListQuery,
+    RepositoryListRow, list_repositories, lookup_cards, related_cards,
 };
 pub use relationships::{
     inbound_relationships, persist_outbound_relationships, recheck_active_card_refs,

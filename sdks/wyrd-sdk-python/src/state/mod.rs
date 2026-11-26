@@ -25,7 +25,8 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardLookupRequest,
+    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardLookupItem,
+    CardLookupRequest, RelatedCardsRequest, RelatedDirection,
     CardSummary, DeclarationOutcomeKind, DeclarationReceipt, ListCardsRequest, ListCardsResponse,
     ListRepositoriesRequest, RepositoryEntry, RepositoryShow,
 };
@@ -1797,9 +1798,42 @@ pub struct PyCardLookupItem {
     card: Py<PyCardSummary>,
     /// The stored spec, when `include_spec` was requested.
     spec: Option<Py<PyAny>>,
-    /// Exact refs of the live Cards referencing this one, when
-    /// `include_inbound` was requested.
+    /// Exact refs of the first 50 live, readable Cards referencing this
+    /// one, when `include_inbound` was requested.
     inbound_refs: Option<Vec<CardRefPy>>,
+    /// Whether more readable Cards reference this one than `inbound_refs`
+    /// holds.
+    more_inbound: bool,
+}
+
+impl PyCardLookupItem {
+    /// Project one wire item.
+    ///
+    /// # Errors
+    /// Returns an error when the summary or spec cannot become Python values.
+    fn new(py: Python<'_>, item: CardLookupItem) -> CardPyResult<Self> {
+        Ok(Self {
+            card: Py::new(py, PyCardSummary { inner: item.card })?,
+            spec: item
+                .spec
+                .as_ref()
+                .map(|spec| json_to_py(py, spec))
+                .transpose()?,
+            inbound_refs: item
+                .inbound_refs
+                .map(|refs| refs.into_iter().map(CardRefPy).collect()),
+            more_inbound: item.more_inbound,
+        })
+    }
+}
+
+/// One page of related Cards.
+#[pyclass(module = "wyrd.cards", name = "RelatedCards", frozen, get_all)]
+pub struct PyRelatedCards {
+    /// Related Cards by kind, name, version and UID.
+    items: Vec<Py<PyCardLookupItem>>,
+    /// Opaque cursor for the next page, absent on the last page.
+    next_cursor: Option<String>,
 }
 
 /// One Repository listing row: a declared family, or an undeclared
@@ -2363,20 +2397,50 @@ impl PyCards {
         response
             .items
             .into_iter()
-            .map(|item| {
-                Ok(PyCardLookupItem {
-                    card: Py::new(py, PyCardSummary { inner: item.card })?,
-                    spec: item
-                        .spec
-                        .as_ref()
-                        .map(|spec| json_to_py(py, spec))
-                        .transpose()?,
-                    inbound_refs: item
-                        .inbound_refs
-                        .map(|refs| refs.into_iter().map(CardRefPy).collect()),
-                })
-            })
+            .map(|item| PyCardLookupItem::new(py, item))
             .collect()
+    }
+
+    /// Read one page of the live, readable Cards related to one exact Card.
+    ///
+    /// `direction` is `inbound` (Cards referencing `card_ref`) or `outbound`
+    /// (Cards it references). The registry call runs detached from the GIL.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an unknown direction or kind,
+    /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, and a Wyrd error
+    /// when the server request fails.
+    #[pyo3(signature = (card_ref, direction, *, kinds=Vec::new(), include_spec=false, include_inbound=false, cursor=None))]
+    fn related(
+        &self,
+        py: Python<'_>,
+        card_ref: PyRef<'_, CardRefPy>,
+        direction: String,
+        kinds: Vec<Bound<'_, PyAny>>,
+        include_spec: bool,
+        include_inbound: bool,
+        cursor: Option<String>,
+    ) -> CardPyResult<PyRelatedCards> {
+        let request = RelatedCardsRequest {
+            card_ref: card_ref.0.clone(),
+            direction: serde_json::from_value::<RelatedDirection>(Value::String(direction))
+                .map_err(|error| invalid_argument("direction", error))?,
+            kinds: kinds.iter().map(parse_kind).collect::<Result<_, _>>()?,
+            include_spec,
+            include_inbound,
+            cursor,
+        };
+        let page = crate::trace::block_on(py, self.cards(py)?.related(&request))
+            .map_err(WyrdPyError::from)?;
+        Ok(PyRelatedCards {
+            items: page
+                .items
+                .into_iter()
+                .map(|item| Ok(Py::new(py, PyCardLookupItem::new(py, item)?)?))
+                .collect::<CardPyResult<_>>()?,
+            next_cursor: page.next_cursor,
+        })
     }
 
     /// List one page of Repository families with their selected version,
@@ -3983,6 +4047,7 @@ pub fn register_cards(module: &Bound<'_, PyModule>) -> CardPyResult<()> {
     module.add_class::<PyCardList>()?;
     module.add_class::<PyCardInventory>()?;
     module.add_class::<PyCardLookupItem>()?;
+    module.add_class::<PyRelatedCards>()?;
     module.add_class::<PyRepositoryEntry>()?;
     module.add_class::<PyRepositoryList>()?;
     module.add_class::<PyDeclarationOutcome>()?;

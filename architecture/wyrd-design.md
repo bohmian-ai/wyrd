@@ -3364,12 +3364,29 @@ name, version) and `uids`, at most 1000 together, with optional
 `include_spec` and `include_inbound`. It returns `CardLookupResponse`:
 each live Card the caller may read once, as a summary ordered by kind,
 name and version, with its stored spec and its UID-bearing inbound refs
-when asked. A missing, deleted or unreadable Card is omitted rather than
-refused, so a reader cannot tell them apart. More than 1000 entries is
+when asked. Inbound refs are the first 50 live Cards the caller may read
+that point at the Card, by kind, name, version and UID; `more_inbound`
+says more exist. A missing, deleted or unreadable Card is omitted rather
+than refused, so a reader cannot tell them apart, and an unreadable Card
+never appears among inbound refs. More than 1000 entries is
 `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. One SQL statement reads the
 batch through the Card identity indexes in the caller's tenant; it is
 authorized and audited as `card.read.lookup`. The MCP tool
 `cards.lookup` is the same read.
+
+### Related Cards
+
+`POST /v1/cards/related` takes `RelatedCardsRequest`: one exact
+`card_ref`, a `direction` (`inbound`, the Cards referencing it, or
+`outbound`, the Cards it references), optional `kinds`, `include_spec`,
+`include_inbound` and an opaque `cursor`. It returns
+`RelatedCardsResponse`: one page of at most 50 live related Cards the
+caller may read, each once, as lookup items ordered by kind, name, version
+and UID, with `next_cursor` for the rest. An absent or unreadable
+`card_ref` relates to nothing, so the page is empty. One SQL statement
+builds the page in the caller's tenant; it is authorized and
+audited as `card.read.related`. The MCP tool `cards.related` is the same
+read.
 
 ### Repository listing
 

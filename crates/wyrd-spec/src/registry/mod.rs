@@ -15,8 +15,9 @@ pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
 pub use lookup::{
     CardLookupItem, CardLookupRequest, CardLookupResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, MAX_CARD_LOOKUP, RepositoryEntry, RepositoryReadiness,
-    RepositoryShow,
+    ListRepositoriesResponse, MAX_CARD_LOOKUP, MAX_LOOKUP_INBOUND, RELATED_PAGE,
+    RelatedCardsRequest, RelatedCardsResponse, RelatedDirection, RepositoryEntry,
+    RepositoryReadiness, RepositoryShow,
 };
 pub use reads::{
     ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLocator, CardSummary,

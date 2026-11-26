@@ -18,7 +18,8 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::GetCardResponse;
 use wyrd_spec::registry::{
     CardInventoryResponse, CardLookupRequest, CardLookupResponse, ListCardsRequest,
-    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
+    RelatedCardsResponse,
 };
 #[cfg(feature = "internal")]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
@@ -528,8 +529,9 @@ impl Cards {
     /// pinned to a UID; each UID names one Card. Every live Card the caller
     /// may read comes back once, ordered by kind, name and version; absent,
     /// deleted and hidden Cards are omitted rather than refused.
-    /// `include_spec` adds each stored spec, `include_inbound` the Cards that
-    /// reference each one.
+    /// `include_spec` adds each stored spec, `include_inbound` the first 50
+    /// readable Cards that reference each one, with `more_inbound` when
+    /// there are more.
     ///
     /// # Errors
     /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` above 1000 refs
@@ -543,6 +545,29 @@ impl Cards {
             .client
             .http
             .request_json(reqwest::Method::POST, "/v1/cards/lookup", Some(request))
+            .await
+    }
+
+    /// Read one page of the live, readable Cards related to one exact Card.
+    ///
+    /// `direction` follows the Cards referencing `card_ref` (`Inbound`) or
+    /// the Cards it references (`Outbound`), optionally kept to `kinds`.
+    /// Rows come by kind, name, version and UID, at most 50 per page; pass
+    /// `next_cursor` back unchanged for the next. An absent or unreadable
+    /// `card_ref` yields an empty page.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without a Card read grant, and a
+    /// Wyrd error when the server request fails.
+    pub async fn related(
+        &self,
+        request: &RelatedCardsRequest,
+    ) -> Result<RelatedCardsResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::POST, "/v1/cards/related", Some(request))
             .await
     }
 

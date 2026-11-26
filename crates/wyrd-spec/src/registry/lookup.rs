@@ -1,14 +1,23 @@
-//! Batch Card reads by exact identity, and the Repository family listing.
+//! Batch Card reads by exact identity, paged related Cards, and the
+//! Repository family listing.
 
 use serde::{Deserialize, Serialize};
 use wyrd_semver::VersionBlock;
 
+use crate::envelope::CardKind;
 use crate::ids::{CardName, CardUid};
 use crate::reference::CardRef;
 use crate::registry::CardSummary;
 
 /// The most refs and UIDs one [`CardLookupRequest`] may name together.
 pub const MAX_CARD_LOOKUP: u32 = 1000;
+
+/// The most inbound refs one [`CardLookupItem`] carries; `more_inbound`
+/// reports the rest, which a [`RelatedCardsRequest`] pages.
+pub const MAX_LOOKUP_INBOUND: u32 = 50;
+
+/// The page size of a [`RelatedCardsRequest`].
+pub const RELATED_PAGE: u32 = 50;
 
 /// Read many Cards by exact identity in one request.
 ///
@@ -44,10 +53,15 @@ pub struct CardLookupItem {
     /// The stored spec, when `include_spec` was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json::Value>,
-    /// The live Cards pointing at this one, UID-bearing and ordered by kind,
-    /// name and version, when `include_inbound` was asked.
+    /// The first 50 live, readable Cards pointing at this one, UID-bearing
+    /// and ordered by kind, name, version and UID, when `include_inbound`
+    /// was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound_refs: Option<Vec<CardRef>>,
+    /// Whether more readable Cards point at this one than `inbound_refs`
+    /// holds; a related-Card read with `direction: inbound` pages them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_inbound: bool,
 }
 
 /// The Cards a [`CardLookupRequest`] matched, each once, ordered by kind,
@@ -58,6 +72,60 @@ pub struct CardLookupItem {
 pub struct CardLookupResponse {
     /// Matched Cards.
     pub items: Vec<CardLookupItem>,
+}
+
+/// Which edges of a Card's server-derived relationships a
+/// [`RelatedCardsRequest`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RelatedDirection {
+    /// The Cards whose specs reference this Card.
+    Inbound,
+    /// The Cards this Card's spec references.
+    Outbound,
+}
+
+/// Read one page of the live Cards related to one exact Card.
+///
+/// The page holds at most 50 related Cards the caller may read, each
+/// once, ordered by kind, name, version and UID, with `next_cursor` for the
+/// rest. A related Card that is deleted, failed, expired or outside the
+/// caller's Card read grants is omitted, as is every row when `card_ref`
+/// itself is absent or unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RelatedCardsRequest {
+    /// The exact Card whose relationships are followed; a UID, when named,
+    /// must be the Card's.
+    pub card_ref: CardRef,
+    /// Inbound: Cards referencing `card_ref`. Outbound: Cards it references.
+    pub direction: RelatedDirection,
+    /// Keep related Cards of these kinds; every kind when empty.
+    #[serde(default)]
+    pub kinds: Vec<CardKind>,
+    /// Return each related Card's stored spec.
+    #[serde(default)]
+    pub include_spec: bool,
+    /// Return the first 50 readable Cards pointing at each related Card.
+    #[serde(default)]
+    pub include_inbound: bool,
+    /// The `next_cursor` of the previous page, with the same other fields.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// One page of related Cards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RelatedCardsResponse {
+    /// Related Cards in kind, name, version and UID order.
+    pub items: Vec<CardLookupItem>,
+    /// Opaque cursor of the next page; absent on the last.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// Whether a repository's pull requests start verification.

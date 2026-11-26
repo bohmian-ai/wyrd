@@ -1,8 +1,9 @@
 import {
   CardRefSchema,
+  loadAgentPrompts,
   loadPanel,
-  loadPromptMessagesOf,
   wyrdProblem,
+  type AgentPromptsProps,
   type ArtifactTableProps,
   type CardFactsProps,
   type CardHeaderProps,
@@ -55,6 +56,8 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     kind === 'Prompt' ? PROMPT_TABS : kind === 'Verifier' ? VERIFIER_TABS : kind === 'Service' ? SERVICE_TABS : kind === 'Model' || kind === 'Data' ? SUBJECT_TABS : CARD_TABS;
   const tab = tabs.find((each) => each.id === url.searchParams.get('tab'))?.id ?? 'overview';
   const compare = url.searchParams.get('compare') ?? undefined;
+  // The page of the overview's related-Card panel (UsedBy, RunsOn or an Agent's Prompts); absent is the first.
+  const related = url.searchParams.get('related') ?? undefined;
   const session = locals.browserSession ?? reject('unauthenticated');
   // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
   const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
@@ -63,6 +66,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const header = (await panel('CardHeader', { cardRef, tabs, tab })) as CardHeaderProps;
   if (header.result.state !== 'populated') return { cardRef, tab, compare, header };
   const one = { cardRef };
+  const page = { cardRef, ...(related ? { cursor: related } : {}) };
   const selection = serviceSelection(header.result.data.card, cardRef.version);
   if (tab === 'charts' && selection)
     return { cardRef, tab, compare, header, charts: await loadCharts(session, header.result.data.card, selection, url.searchParams.get('last'), request.signal) };
@@ -72,20 +76,17 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   if (tab === 'versions' && cardRef.kind !== 'Prompt') return { cardRef, tab, compare, header };
   if (tab === 'versions')
     return { cardRef, tab, compare, header, diff: (await panel('VersionDiff', compare ? { cardRef, otherVersion: compare } : one)) as VersionDiffProps | Problem };
-  const [facts, relationships] = (await Promise.all([panel('CardFacts', one), panel('RelationshipList', one)])) as [CardFactsProps, RelationshipListProps];
+  // An Agent's behaviour is its Prompts, so one page of the exact Prompts it references is shown with it, beside its facts.
+  const [facts, relationships, prompts] = (await Promise.all([
+    panel('CardFacts', one),
+    panel('RelationshipList', one),
+    cardRef.kind === 'Agent' ? loadAgentPrompts(page, context) : undefined
+  ])) as [CardFactsProps, RelationshipListProps, AgentPromptsProps | undefined];
   if (cardRef.kind === 'Verifier') {
-    const [definition, runsOn] = (await Promise.all([panel('VerifierDefinition', one), panel('RunsOn', one)])) as [VerifierDefinitionProps, RunsOnProps];
+    const [definition, runsOn] = (await Promise.all([panel('VerifierDefinition', one), panel('RunsOn', page)])) as [VerifierDefinitionProps, RunsOnProps];
     return { cardRef, tab, compare, header, facts, relationships, verifier: { definition, runsOn } };
   }
-  if (cardRef.kind === 'Agent') {
-    // An Agent's behaviour is its Prompts, so each exact Prompt it references is shown with it, all from one lookup.
-    const refs = relationships.result.state === 'populated' ? relationships.result.data.outbound.filter((each) => each.ref.kind === 'Prompt') : [];
-    const prompts = await loadPromptMessagesOf(
-      refs.map((each) => each.ref),
-      context
-    );
-    return { cardRef, tab, compare, header, facts, relationships, prompts };
-  }
+  if (prompts) return { cardRef, tab, compare, header, facts, relationships, prompts };
   if (selection)
     return { cardRef, tab, compare, header, facts, relationships, service: { selection, sections: await loadServiceSections(context, header.result.data.card, selection) } };
   if (cardRef.kind === 'Model' || cardRef.kind === 'Data') {
@@ -96,7 +97,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const [messages, variables, usedBy, diff] = (await Promise.all([
     panel('PromptMessages', one),
     panel('PromptVariables', one),
-    panel('UsedBy', one),
+    panel('UsedBy', page),
     panel('VersionDiff', one)
   ])) as [PromptMessagesProps, PromptVariablesProps, UsedByProps, VersionDiffProps];
   return { cardRef, tab, compare, header, facts, relationships, prompt: { messages, variables, usedBy, diff } };

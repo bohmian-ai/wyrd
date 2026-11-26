@@ -1347,10 +1347,16 @@ export interface CardLookupItem {
    */
   readonly card: CardSummary;
   /**
-   * The live Cards pointing at this one, UID-bearing and ordered by kind,
-   * name and version, when `include_inbound` was asked.
+   * The first 50 live, readable Cards pointing at this one, UID-bearing
+   * and ordered by kind, name, version and UID, when `include_inbound`
+   * was asked.
    */
   readonly inbound_refs?: readonly CardRef[] | null;
+  /**
+   * Whether more readable Cards point at this one than `inbound_refs`
+   * holds; a related-Card read with `direction: inbound` pages them.
+   */
+  readonly more_inbound?: boolean;
   /**
    * The stored spec, when `include_spec` was asked.
    */
@@ -8598,6 +8604,63 @@ export interface RegisteredVerifierCard {
    */
   readonly status?: Status | null;
 }
+
+/**
+ * Read one page of the live Cards related to one exact Card.
+ *
+ * The page holds at most 50 related Cards the caller may read, each
+ * once, ordered by kind, name, version and UID, with `next_cursor` for the
+ * rest. A related Card that is deleted, failed, expired or outside the
+ * caller's Card read grants is omitted, as is every row when `card_ref`
+ * itself is absent or unreadable.
+ */
+export interface RelatedCardsRequest {
+  /**
+   * The exact Card whose relationships are followed; a UID, when named,
+   * must be the Card's.
+   */
+  readonly card_ref: CardRef;
+  /**
+   * The `next_cursor` of the previous page, with the same other fields.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Inbound: Cards referencing `card_ref`. Outbound: Cards it references.
+   */
+  readonly direction: RelatedDirection;
+  /**
+   * Return the first 50 readable Cards pointing at each related Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each related Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Keep related Cards of these kinds; every kind when empty.
+   */
+  readonly kinds?: readonly CardKind[];
+}
+
+/**
+ * One page of related Cards.
+ */
+export interface RelatedCardsResponse {
+  /**
+   * Related Cards in kind, name, version and UID order.
+   */
+  readonly items: readonly CardLookupItem[];
+  /**
+   * Opaque cursor of the next page; absent on the last.
+   */
+  readonly next_cursor: string | null;
+}
+
+/**
+ * Which edges of a Card's server-derived relationships a
+ * [`RelatedCardsRequest`] follows.
+ */
+export type RelatedDirection = "inbound" | "outbound";
 
 /**
  * Server-derived relationship summary for graph, UI, policy, imports, and diff.

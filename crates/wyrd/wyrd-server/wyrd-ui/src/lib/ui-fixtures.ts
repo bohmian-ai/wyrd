@@ -694,6 +694,13 @@ export function lookup(request: CardTypes.CardLookupRequest): CardTypes.CardLook
   return { items: [...byRef, ...byUid] };
 }
 
+/** A `cards.related` answer over the fixtures: the root's edges of the asked direction and kinds, looked up as `lookup` does, on one page. */
+export function related(request: CardTypes.RelatedCardsRequest): CardTypes.RelatedCardsResponse {
+  const edges = cardByRef(request.card_ref)?.relationships?.[request.direction === 'inbound' ? 'inbound_refs' : 'outbound_refs'] ?? [];
+  const refs = edges.map((edge) => edge.ref).filter((ref) => !request.kinds?.length || request.kinds.includes(ref.kind));
+  return { items: lookup({ refs, include_spec: request.include_spec, include_inbound: request.include_inbound }).items, next_cursor: null };
+}
+
 /** A `cards.repositories` answer over the fixture Repository Cards joined to `reach`, graded as the server grades them; undeclared rows only when the reader may read the connection. */
 export function repositoryListing(
   request: CardTypes.ListRepositoriesRequest,
@@ -739,6 +746,8 @@ export const fixtureExecutor: Executor = {
           }
           case 'cards.lookup':
             return { ok: true, value: lookup(request) };
+          case 'cards.related':
+            return { ok: true, value: related(request) };
           case 'cards.repositories':
             return { ok: true, value: repositoryListing(request, connection.repositories) };
           case 'cards.list':

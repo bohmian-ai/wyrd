@@ -1,7 +1,7 @@
 //! Redux catalog row and stored-schema projection onto public wire types.
 
 use arrow::datatypes::{Field, Schema};
-use vala_sql::row_types::olap_catalog::BifrostTableRow;
+use vala_sql::row_types::olap_catalog::{BifrostTableListingRow, BifrostTableRow};
 use wyrd_spec::vala::api::{BifrostTableEntry, FieldSpec, PhysicalLayoutWire, TableStatus};
 use wyrd_spec::vala::{RUN_ID, SUBJECT_CARD_UID};
 
@@ -30,7 +30,29 @@ pub fn reject_reserved_field_names(user_fields: &[Field]) -> Result<(), BifrostC
 }
 
 /// Map one tenant-scoped catalog row to its public list entry.
+///
+/// # Errors
+/// Returns [`BifrostCatalogError::MetadataMismatch`] for an FQN without a
+/// namespace separator or a status outside the contract.
 pub fn entry_from_row(row: &BifrostTableRow) -> Result<BifrostTableEntry, BifrostCatalogError> {
+    entry_from_listing(&BifrostTableListingRow {
+        table_uid: row.table_uid.clone(),
+        fqn: row.fqn.clone(),
+        fingerprint: row.fingerprint.clone(),
+        status: row.status.clone(),
+        registered_at: row.registered_at,
+        updated_at: row.updated_at,
+    })
+}
+
+/// Map one compact listing row to its public list entry.
+///
+/// # Errors
+/// Returns [`BifrostCatalogError::MetadataMismatch`] for an FQN without a
+/// namespace separator or a status outside the contract.
+pub fn entry_from_listing(
+    row: &BifrostTableListingRow,
+) -> Result<BifrostTableEntry, BifrostCatalogError> {
     let (namespace, name) = row.fqn.rsplit_once('.').ok_or_else(|| {
         BifrostCatalogError::MetadataMismatch(format!(
             "fqn missing namespace separator: {}",

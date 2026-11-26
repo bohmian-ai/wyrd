@@ -1,12 +1,12 @@
 import { fail } from '@sveltejs/kit';
-import type { AnalyticsAsset, AnalyticsExecution } from 'wyrd-ai';
+import type { AnalyticsAsset, AnalyticsAssetQuery, AnalyticsExecution } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { wyrdProblem, type Problem, type QueryResult } from 'wyrd-ai-ui/loaders';
 import { id } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
-import { chartDefinition, loadWorkbench, queryDefinition, rangeBinds, readQuery, readRun, reopened, runRequest, variable, type ChartSettings, type Reopened } from '$lib/query-host';
+import { chartDefinition, loadWorkbench, queryDefinition, rangeBinds, readQuery, readRun, reopened, runRequest, tablePage, variable, type ChartSettings, type Reopened } from '$lib/query-host';
 import type { Actions, PageServerLoad } from './$types';
 
 /** One `/v1` JSON answer as this session, or its safe problem. */
@@ -15,18 +15,10 @@ async function answer<T>(session: BrowserSession, method: string, path: string, 
   return response.ok ? ((await response.json()) as T) : { problem: await upstreamProblem(response) };
 }
 
-/** The saved query or chart `asset` names, with the exact query revision a chart references. */
+/** The saved query or chart `asset` names with the query it runs, a chart's pinned query revision resolved by the server in the same read. */
 async function reopen(session: BrowserSession, asset: string, signal: AbortSignal): Promise<Reopened | { problem: Problem }> {
-  const saved = await answer<AnalyticsAsset>(session, 'GET', `/analytics/assets/${id(asset)}`, undefined, signal);
-  if ('problem' in saved) return saved;
-  const { definition } = saved;
-  if (definition.kind === 'query') return reopened(saved, definition.spec);
-  if (definition.kind !== 'chart') return { problem: wyrdProblem('validation', 'Query opens a saved query or chart, not a dashboard') };
-  if ('inline' in definition.spec.query) return reopened(saved, definition.spec.query.inline);
-  const { id: query, revision } = definition.spec.query.saved;
-  const referenced = await answer<AnalyticsAsset>(session, 'GET', `/analytics/assets/${id(query)}/revisions/${revision}`, undefined, signal);
-  if ('problem' in referenced) return referenced;
-  return referenced.definition.kind === 'query' ? reopened(saved, referenced.definition.spec) : { problem: wyrdProblem('validation', 'The chart references no saved query') };
+  const saved = await answer<AnalyticsAssetQuery>(session, 'GET', `/analytics/assets/${id(asset)}/query`, undefined, signal);
+  return 'problem' in saved ? saved : reopened(saved.asset, saved.query);
 }
 
 /**
@@ -124,6 +116,17 @@ export const actions: Actions = {
       : await answer<AnalyticsAsset>(session, 'POST', '/analytics/assets', { title, definition }, request.signal);
     if ('problem' in saved) return fail(saved.problem.status ?? 400, { problem: saved.problem });
     return { saved: { id: saved.summary.id, kind, revision: saved.revision, title: saved.title } };
+  },
+  /**
+   * Read one page of the schema browser's tables as this session: the
+   * tables whose `namespace.name` starts with the submitted search, after
+   * the last name the reader already sees. One bounded listing per submit.
+   */
+  tables: async ({ locals, request }) => {
+    const session = locals.browserSession ?? reject('unauthenticated');
+    const form = await request.formData();
+    const [result] = await nodeExecutor(session.client()).run([tablePage(String(form.get('prefix') ?? ''), String(form.get('after') ?? ''))], request.signal);
+    return result.ok ? { tables: result.value } : fail(result.problem.status ?? 400, { problem: result.problem });
   },
   /** Describe one table the reader opened in the schema browser. */
   describe: async ({ locals, request }) => {

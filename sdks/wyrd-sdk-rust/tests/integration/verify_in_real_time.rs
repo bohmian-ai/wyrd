@@ -20,7 +20,7 @@ use wyrd_ai::auth::{
     BindingSubject, CreateRoleBindingRequest, PermissionScope, PrincipalId, PrincipalKindTag,
     Principals, RoleBindingQuery,
 };
-use wyrd_ai::bifrost::QueryParam;
+use wyrd_ai::bifrost::{ListTablesQuery, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards, DeclarationReceipt};
 use wyrd_ai::gateway_admin::{GatewayCaptureMode, GatewayCapturePolicyWrite};
 use wyrd_ai::state::WyrdState;
@@ -1188,6 +1188,48 @@ async fn retired_verification_contracts_are_refused() {
         listed.iter().all(|table| table.namespace != "bifrost.eval"),
         "retired tables are listed: {listed:?}"
     );
+    // A page is the named namespace's tables in name order, continued after the last one read.
+    let page = |after: Option<String>, limit: u32| ListTablesQuery {
+        prefix: Some("bifrost.verification.".to_owned()),
+        after,
+        limit: Some(limit),
+    };
+    let first = bifrost
+        .list_table_page(&page(None, 1))
+        .await
+        .expect("first page");
+    let [first] = first.as_slice() else {
+        panic!("a page holds its limit: {first:?}")
+    };
+    assert_eq!(first.namespace, "bifrost.verification");
+    let rest = bifrost
+        .list_table_page(&page(
+            Some(format!("bifrost.verification.{}", first.name)),
+            500,
+        ))
+        .await
+        .expect("next page");
+    let mut names: Vec<&str> = std::iter::once(first.name.as_str())
+        .chain(rest.iter().map(|table| table.name.as_str()))
+        .collect();
+    let paged = names.clone();
+    names.sort_unstable();
+    assert_eq!(paged, names, "pages read in name order");
+    let mut listed_names: Vec<&str> = listed
+        .iter()
+        .filter(|table| table.namespace == "bifrost.verification")
+        .map(|table| table.name.as_str())
+        .collect();
+    listed_names.sort_unstable();
+    assert_eq!(
+        paged, listed_names,
+        "the pages cover the namespace's listing exactly"
+    );
+    let refused = bifrost
+        .list_table_page(&page(None, 501))
+        .await
+        .expect_err("limit above the page cap");
+    assert_eq!(WyrdError::from(refused).code(), "WYRD_SPEC_400_VALIDATION");
     // A retired name is refused exactly as a namespace that never existed.
     let refusals = async |namespace: &str, name: &str| {
         let fqn = format!("{namespace}.{name}");

@@ -297,6 +297,7 @@ impl<'s> UsageReports<'s> {
                 params: vec![instant(from), instant(to)],
                 deadline_ms: Some(i64::try_from(budget.as_millis()).unwrap_or(i64::MAX)),
                 profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);

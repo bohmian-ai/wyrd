@@ -162,6 +162,7 @@ async fn prove_profiled_execution() -> Result<(), JourneyError> {
             params: bound.to_vec(),
             deadline_ms: Some(3_000),
             profile: true,
+            row_limit: None,
         };
         tokio::spawn(async move {
             let mut stream = Bifrost::query_only(&client).query(&request).await?;

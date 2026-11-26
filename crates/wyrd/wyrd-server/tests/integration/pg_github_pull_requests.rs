@@ -325,6 +325,7 @@ impl Deployment {
                     sql: sql.clone(),
                     deadline_ms: Some(30_000),
                     profile: false,
+                    row_limit: None,
                 })
                 .await
                 .expect("status events query");

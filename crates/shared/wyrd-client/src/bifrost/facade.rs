@@ -33,7 +33,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
     AlterTableRequest, BifrostQueryRequest, BifrostTableDescription, BifrostTableEntry,
-    CancelRunningQueryResponse, QueryParam, QueryTerminalFrame, RegisterOutcome,
+    CancelRunningQueryResponse, ListTablesQuery, QueryParam, QueryTerminalFrame, RegisterOutcome,
     RegisterTableResponse, RunningQuerySummary,
 };
 use wyrd_spec::vala::ids::TraceId;
@@ -940,6 +940,7 @@ impl Bifrost {
                 sql: query.to_owned(),
                 deadline_ms: None,
                 profile,
+                row_limit: None,
             })
             .await?;
         let mut batches = Vec::new();
@@ -1085,6 +1086,7 @@ impl Bifrost {
                 deadline_ms: deadline
                     .map(|deadline| i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX)),
                 profile: false,
+                row_limit: None,
             })
             .await
     }
@@ -1241,6 +1243,26 @@ impl Bifrost {
     /// Abandoning the future leaves no server state behind; listing is a read.
     pub async fn list_tables(&self) -> Result<Vec<BifrostTableEntry>, BifrostClientError> {
         self.query.list_tables().await
+    }
+
+    /// List the compact entries `query` selects: every visible table when it
+    /// selects nothing, else one bounded page in byte order of the fully
+    /// qualified name, for a caller that searches or pages a large catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_SPEC_400_VALIDATION` for a page limit outside
+    /// `1..=500`, and the stable authentication, authorization,
+    /// availability, or protocol error the server reported.
+    ///
+    /// # Cancellation
+    ///
+    /// Abandoning the future leaves no server state behind; listing is a read.
+    pub async fn list_table_page(
+        &self,
+        query: &ListTablesQuery,
+    ) -> Result<Vec<BifrostTableEntry>, BifrostClientError> {
+        self.query.list_table_page(query).await
     }
 
     /// Read one registered table's server-owned description.

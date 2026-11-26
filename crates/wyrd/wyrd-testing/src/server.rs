@@ -2301,6 +2301,7 @@ impl WyrdTestServer {
                     sql,
                     deadline_ms: Some(60_000),
                     profile: false,
+                    row_limit: None,
                 },
             )
             .await;
@@ -2376,6 +2377,7 @@ impl WyrdTestServer {
                     ),
                     deadline_ms: Some(60_000),
                     profile: false,
+                    row_limit: None,
                 })
                 .await;
         match outcome {

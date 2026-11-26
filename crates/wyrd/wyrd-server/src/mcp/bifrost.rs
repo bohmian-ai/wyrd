@@ -15,7 +15,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::vala::api::BifrostTableEntry;
+use wyrd_spec::vala::api::{BifrostTableEntry, ListTablesQuery, MAX_TABLE_PAGE};
 
 use super::WyrdMcpHandler;
 use crate::bifrost::service;
@@ -78,10 +78,26 @@ fn list_tables_tool() -> Tool {
         LIST_TABLES,
         "List Bifrost tables",
         "List the Bifrost tables this caller's tenant is authorized to read, as compact \
-         namespace, name, and status entries.",
+         namespace, name, and status entries. With no arguments it lists every table; with \
+         any of prefix, after, or limit it returns one page in byte order of namespace.name.",
         serde_json::json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "prefix": {
+                    "type": "string",
+                    "description": "Only tables whose namespace.name starts with this, case-sensitive, such as bifrost.traces."
+                },
+                "after": {
+                    "type": "string",
+                    "description": "Only tables whose namespace.name sorts after this: the last name of the previous page."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TABLE_PAGE,
+                    "description": "Most entries to return; defaults to the maximum when prefix or after is set."
+                }
+            },
             "additionalProperties": false
         }),
     )
@@ -226,23 +242,16 @@ impl WyrdMcpHandler {
     ///
     /// # Errors
     ///
-    /// Returns MCP invalid params for any supplied key. Catalog authorization,
-    /// audit, and availability failures become canonical structured tool errors.
+    /// Returns MCP invalid params for an unknown key or a wrongly typed value.
+    /// An out-of-range limit, catalog authorization, audit, and availability
+    /// failures become canonical structured tool errors.
     pub(super) async fn list_tables(
         &self,
         caller: Caller,
         arguments: Option<serde_json::Map<String, JsonValue>>,
     ) -> Result<CallToolResult, ErrorData> {
-        if arguments
-            .as_ref()
-            .is_some_and(|arguments| !arguments.is_empty())
-        {
-            return Err(ErrorData::invalid_params(
-                "bifrost.list_tables accepts no arguments; omit them or send an empty object.",
-                None,
-            ));
-        }
-        let result = service::list_tables(&self.state, caller)
+        let query: ListTablesQuery = parse_arguments(LIST_TABLES, arguments)?;
+        let result = service::list_tables(&self.state, caller, &query)
             .await
             .map(|tables| {
                 CallToolResult::structured(serde_json::json!({

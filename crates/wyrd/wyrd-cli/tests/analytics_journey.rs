@@ -18,7 +18,7 @@ mod pg_tests {
 
     /// One aggregate read of a built-in table returning columns `t` and `n`.
     const SQL: &str =
-        "SELECT COUNT(*) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
+        "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
 
     /// Run `wyrd analytics <arguments>` with the server from
     /// `WYRD_SERVER_URL` and `key` from `WYRD_API_KEY`.

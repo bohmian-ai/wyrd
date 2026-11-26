@@ -63,7 +63,7 @@ async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) -> (Uuid, Str
 }
 
 /// One aggregate read of the traces table returning columns `t` and `n`.
-const SPANS: &str = "SELECT count(*) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.traces.spans";
+const SPANS: &str = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.traces.spans";
 
 /// Start the server with its traces table provisioned.
 ///
@@ -149,7 +149,8 @@ async fn created(server: &WyrdTestServer, jwt: &str, title: &str, definition: Va
 /// pinning that chart persist as immutable revisions, reopen through another
 /// replica, and keep their pins when the query moves on. Two editors saving
 /// from one base produce one new revision and one conflict naming the current
-/// revision. Structural validation refuses a mismatched placeholder without
+/// revision. Structural validation refuses a mismatched placeholder and a
+/// malformed default range without
 /// running anything.
 ///
 /// # Panics
@@ -163,6 +164,13 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(invalid["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
     assert_eq!(invalid["details"]["field"], "parameters");
+    let mut range = dashboard(&[]);
+    range["spec"]["default_range"] = json!({"last": "1é"});
+    let (status, invalid) = create(&server, &alice, "range", range).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert_eq!(invalid["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
+    let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    assert_eq!(listed["assets"], json!([]), "a refused definition stores nothing");
 
     let q = created(&server, &alice, "requests", query(SPANS)).await;
     let c = created(
@@ -407,6 +415,55 @@ async fn sharing_never_publishes_a_private_dependency() {
         StatusCode::NOT_FOUND,
         "revocation applies immediately"
     );
+
+    // Sharing follows exact pins: a dashboard placing two revisions of one
+    // chart reaches both revisions' saved queries, so the recipient's access
+    // to the chart's current query does not hide the older one.
+    let q1 = created(&server, &alice, "q1", query(SPANS)).await;
+    let q2 = created(&server, &alice, "q2", query(SPANS)).await;
+    let c2 = created(
+        &server,
+        &alice,
+        "c2",
+        chart(json!({"saved": {"id": q1, "revision": 1}}), "n"),
+    )
+    .await;
+    let (status, moved) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{c2}"),
+        Some(json!({"base_revision": 1, "title": "c2", "definition": chart(json!({"saved": {"id": q2, "revision": 1}}), "n")})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    for asset in [&q2, &c2] {
+        let (status, body) = send(
+            &server,
+            &alice,
+            Method::POST,
+            &format!("/v1/analytics/assets/{asset}/access"),
+            Some(grant(false)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let d2 = created(&server, &alice, "d2", dashboard(&[(&c2, 1), (&c2, 2)])).await;
+    let access = format!("/v1/analytics/assets/{d2}/access");
+    let (status, refused) = send(&server, &alice, Method::POST, &access, Some(grant(false))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["details"]["dependencies"], json!([q1]));
+    let (status, shared) = send(&server, &alice, Method::POST, &access, Some(grant(true))).await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let (status, _) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{q1}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the older pin's query is shared");
 }
 
 /// Archiving a query blocks new placements while existing pins keep
@@ -538,6 +595,80 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
     assert_eq!(denied["outcome"]["state"], "denied", "{denied}");
     let (status, _) = create(&server, &carol_jwt, "nope", query(SPANS)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Maintaining is not saving: an update needs the same data authority as
+    // a create, and a refused update leaves the revision unchanged.
+    let (status, refused) = send(
+        &server,
+        &carol_jwt,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{c}"),
+        Some(json!({"base_revision": 1, "title": "renamed", "definition": chart(json!({"saved": {"id": q, "revision": 1}}), "n")})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (_, unchanged) = send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        &format!("/v1/analytics/assets/{c}"),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged["summary"]["revision"], 1, "{unchanged}");
+}
+
+/// An update may keep every archived placement its base revision already
+/// holds, rearranged, but may not add another placement of an archived
+/// revision.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn an_update_keeps_archived_placements_but_adds_none() {
+    let server = start().await;
+    let (_, alice) = user(&server, "ap-alice", &["editor"]).await;
+    let c = created(
+        &server,
+        &alice,
+        "c",
+        chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+    )
+    .await;
+    let d = created(&server, &alice, "d", dashboard(&[(&c, 1)])).await;
+    let (status, _) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{c}/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let put = |base: u64, definition: Value| {
+        Some(json!({"base_revision": base, "title": "d", "definition": definition}))
+    };
+    let path = format!("/v1/analytics/assets/{d}");
+    let mut moved = dashboard(&[(&c, 1)]);
+    moved["spec"]["panels"][0]["layout"] = json!({"x": 6, "y": 0, "w": 6, "h": 4});
+    let (status, kept) = send(&server, &alice, Method::PUT, &path, put(1, moved)).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["summary"]["revision"], 2);
+    let (status, added) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &path,
+        put(2, dashboard(&[(&c, 1), (&c, 1)])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{added}");
+    assert_eq!(added["code"], "WYRD_ANALYTICS_409_ASSET_ARCHIVED");
+    let (_, stored) = send(&server, &alice, Method::GET, &path, None).await;
+    assert_eq!(stored["summary"]["revision"], 2);
+    assert_eq!(
+        stored["definition"]["spec"]["panels"].as_array().map(Vec::len),
+        Some(1)
+    );
 }
 
 /// A dashboard runs each visible panel as the viewer: identical reads share
@@ -587,6 +718,9 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
     let d = created(&server, &alice, "board", board).await;
 
     let execute = format!("/v1/analytics/dashboards/{d}/execute");
+    let tenant = server.data_tenant_id();
+    let loads = || server.retained_audit_operation_count(tenant, "analytics.dashboard.execute");
+    let loads_before = loads().await.expect("loads count");
     let reads_before = server
         .bifrost_read_decision_count()
         .await
@@ -625,6 +759,13 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
     // Four panels share one exact read and run it once; the fifth fails at
     // planning, before any table read is decided.
     assert_eq!(reads, 1, "identical panel reads run once");
+    // The dashboard and each distinct pinned chart are authorized once:
+    // `good` is placed three times and resolves once.
+    assert_eq!(
+        loads().await.expect("loads count") - loads_before,
+        4,
+        "one decision per exact pin"
+    );
     assert_eq!(run["panels"][0]["executed"]["params"], json!([42]));
     assert_eq!(
         run["panels"][0]["outcome"]["result"]["rows"][0][1], 42,
@@ -727,6 +868,42 @@ async fn unsaved_definitions_run_in_one_request() {
     assert_eq!(reads, 1, "identical panel reads run once");
     let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
     assert_eq!(listed["assets"], json!([]), "nothing is stored");
+
+    // Column types and stat cardinality conform like the browser's chart
+    // shaping: an integer x is not a time axis, and a stat over two rows is
+    // not one number.
+    let two_rows = format!("{SPANS} UNION ALL {SPANS}");
+    let shaped = |id: &str, visualization: Value, sql: &str| {
+        json!({
+            "id": id,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            "chart": {"inline": {"visualization": visualization, "unit": "requests", "query": {"inline": query(sql)["spec"]}}}
+        })
+    };
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(json!({"definition": {"default_range": {"last": "6h"}, "panels": [
+            shaped("int-x", json!({"type": "timeseries", "x": "n", "y": ["n"]}), SPANS),
+            shaped("one", json!({"type": "stat", "y": "n"}), SPANS),
+            shaped("many", json!({"type": "stat", "y": "n"}), &two_rows),
+        ]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["panels"][0]["outcome"]["state"], "schema_mismatch", "{run}");
+    assert_eq!(
+        run["panels"][0]["outcome"]["problems"],
+        json!(["x column \"n\" is Int64"])
+    );
+    assert_eq!(run["panels"][1]["outcome"]["state"], "populated", "{run}");
+    assert_eq!(
+        run["panels"][2]["outcome"]["problems"],
+        json!(["a stat reads one row; the result has 2"]),
+        "{run}"
+    );
 
     let family = |sql: &str| {
         json!({

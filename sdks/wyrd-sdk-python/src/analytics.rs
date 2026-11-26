@@ -64,23 +64,37 @@ impl Analytics {
         }
     }
 
-    /// List the assets the caller may read.
+    /// List the assets the caller may read, optionally narrowed to one kind,
+    /// one Service family, or the family of one exact Service release.
+    ///
+    /// `service_uid` also lets a reader authorized only for that release see
+    /// the family's associated assets.
     ///
     /// # Errors
-    /// Raises `WyrdError` with the server's stable error when an argument does
-    /// not match the wire contract, the caller lacks the needed access, or the
-    /// request fails.
-    #[pyo3(signature = (include_archived=false))]
-    fn list(&self, py: Python<'_>, include_archived: bool) -> WyrdPyResult<Py<PyAny>> {
-        let value = crate::trace::block_on(
-            py,
-            self.handle(py)?.list(&ListAnalyticsAssetsQuery {
-                kind: None,
-                service_family: None,
-                service_uid: None,
-                include_archived,
-            }),
-        )?;
+    /// Raises `WyrdError` with `WYRD_SPEC_400_VALIDATION` when a filter does
+    /// not match the wire contract, `WYRD_REGISTRY_404_CARD_NOT_FOUND` when
+    /// `service_uid` names no Service the caller may read, and the server's
+    /// stable error when the request otherwise fails.
+    #[pyo3(signature = (include_archived=false, *, kind=None, service_family=None, service_uid=None))]
+    fn list(
+        &self,
+        py: Python<'_>,
+        include_archived: bool,
+        kind: Option<&str>,
+        service_family: Option<&str>,
+        service_uid: Option<&str>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let query = ListAnalyticsAssetsQuery {
+            kind: kind.map(|kind| decode("kind", Value::from(kind))).transpose()?,
+            service_family: service_family
+                .map(|name| decode("service_family", Value::from(name)))
+                .transpose()?,
+            service_uid: service_uid
+                .map(|uid| decode("service_uid", Value::from(uid)))
+                .transpose()?,
+            include_archived,
+        };
+        let value = crate::trace::block_on(py, self.handle(py)?.list(&query))?;
         to_python(py, &value)
     }
 

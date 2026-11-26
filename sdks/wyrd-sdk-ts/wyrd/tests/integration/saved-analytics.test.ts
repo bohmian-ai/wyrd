@@ -7,7 +7,7 @@ import { serverTest } from "../support/server.js";
 vi.setConfig({ testTimeout: 60_000 });
 
 /** One aggregate read of a built-in table returning columns `t` and `n`. */
-const SQL = "SELECT COUNT(*) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
+const SQL = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
 
 /** A query binding `$1` to the integer variable `n`, defaulting to 7. */
 function query(sql: string): AnalyticsDefinition {

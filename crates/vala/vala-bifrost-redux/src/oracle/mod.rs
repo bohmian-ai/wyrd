@@ -4068,10 +4068,12 @@ pub(super) fn restrict_verification_rows(
 /// Limits every scan of a Service-scoped read to the selected exact
 /// Service's population, before joins and aggregation.
 ///
-/// A scan whose table carries `workload_card_uid` keeps only rows of the
-/// exact Service UID; otherwise one carrying `subject_card_uid` keeps only
-/// rows of the Service's directly declared exact component UIDs. A scan of a
-/// table with neither column cannot be scoped, so the whole read is refused
+/// A row belongs when its `workload_card_uid` is the exact Service UID or its
+/// `subject_card_uid` is one of the Service's directly declared exact
+/// component UIDs; a scan applies whichever of the two its table carries, as
+/// one predicate. A row of another release whose subject is a component this
+/// release declares therefore belongs too. A scan of a table with neither
+/// column cannot be scoped, so the whole read is refused
 /// rather than returning unscoped rows. The filter sits directly on each
 /// scan, including scans inside views, joins and subqueries, and only
 /// narrows what table authority and [`restrict_verification_rows`] already
@@ -4101,9 +4103,16 @@ pub(super) fn restrict_service_population(
         };
         let schema = scan.source.schema();
         let column = |name: &str| Expr::Column(Column::new(Some(scan.table_name.clone()), name));
-        let filter = if schema.field_with_name(WORKLOAD_CARD_UID).is_ok() {
-            column(WORKLOAD_CARD_UID).eq(lit(population.service_uid.as_str()))
-        } else if schema.field_with_name(SUBJECT_CARD_UID).is_ok() {
+        let has = |name: &str| schema.field_with_name(name).is_ok();
+        if !has(WORKLOAD_CARD_UID) && !has(SUBJECT_CARD_UID) {
+            unsupported = true;
+            return Err(DataFusionError::Plan(
+                "scan has no Service population column".to_owned(),
+            ));
+        }
+        let workload = has(WORKLOAD_CARD_UID)
+            .then(|| column(WORKLOAD_CARD_UID).eq(lit(population.service_uid.as_str())));
+        let subject = (has(SUBJECT_CARD_UID) && !population.component_uids.is_empty()).then(|| {
             column(SUBJECT_CARD_UID).in_list(
                 population
                     .component_uids
@@ -4112,11 +4121,11 @@ pub(super) fn restrict_service_population(
                     .collect(),
                 false,
             )
-        } else {
-            unsupported = true;
-            return Err(DataFusionError::Plan(
-                "scan has no Service population column".to_owned(),
-            ));
+        });
+        let filter = match (workload, subject) {
+            (Some(workload), Some(subject)) => workload.or(subject),
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => lit(false),
         };
         LogicalPlanBuilder::from(node)
             .filter(filter)?
@@ -5614,7 +5623,9 @@ mod tests {
 
     /// Proves a Service-scoped read sees only the selected population in every
     /// scan: `workload_card_uid` tables keep the selected Service's rows,
-    /// `subject_card_uid` tables keep its declared components' rows, through
+    /// `subject_card_uid` tables keep its declared components' rows, a table
+    /// with both keeps either (another release's row whose subject is a
+    /// declared component included), through
     /// CTEs, joins, subqueries and aggregation; an unscoped read sees every
     /// row; and a scan with neither column is refused rather than unscoped.
     ///
@@ -5670,6 +5681,40 @@ mod tests {
                 .register_table(name.to_owned(), Arc::new(table))
                 .expect("table registers");
         }
+        // A table carrying both columns: a row belongs by its workload or by a declared component subject.
+        let both = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(WORKLOAD_CARD_UID, DataType::Utf8, true),
+            Field::new(SUBJECT_CARD_UID, DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&both),
+            vec![
+                Arc::new(StringArray::from(vec!["1", "2", "3", "4"])),
+                Arc::new(StringArray::from(vec![
+                    Some(SERVICE),
+                    Some(OTHER_SERVICE),
+                    Some(OTHER_SERVICE),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    OTHER_COMPONENT,
+                    COMPONENT,
+                    OTHER_COMPONENT,
+                    COMPONENT,
+                ])),
+            ],
+        )
+        .expect("fixture batch builds");
+        provider
+            .register_table(
+                "records".to_owned(),
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(both, vec![vec![batch]])
+                        .expect("fixture table builds"),
+                ),
+            )
+            .expect("table registers");
         let catalog = MemoryCatalogProvider::new();
         catalog
             .register_schema("bifrost", Arc::new(provider))
@@ -5720,6 +5765,7 @@ mod tests {
             ("SELECT id FROM bifrost.bifrost.spans", vec!["1", "3"]),
             ("SELECT id FROM bifrost.bifrost.events", vec!["1", "3"]),
             ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
+            ("SELECT id FROM bifrost.bifrost.records", vec!["1", "2", "4"]),
             (
                 "SELECT id FROM bifrost.bifrost.spans WHERE workload_card_uid <> '01927b4c-0000-7000-8000-0000000000a1'",
                 vec![],

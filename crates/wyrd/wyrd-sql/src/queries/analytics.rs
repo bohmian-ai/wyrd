@@ -218,6 +218,9 @@ pub struct NewAsset<'a> {
 }
 
 /// Insert one revision and its references.
+///
+/// # Errors
+/// The database error when either write fails.
 async fn insert_revision(
     conn: &mut TenantConn<'_>,
     asset_id: Uuid,

@@ -418,18 +418,24 @@ impl RangeSpec {
                 let invalid = || {
                     DefinitionError::new("range.last", "must be 1-99999 of m, h or d, such as 6h")
                 };
-                let (digits, unit) = last.split_at(last.len().saturating_sub(1));
-                let count: i64 = digits
-                    .parse()
-                    .ok()
-                    .filter(|count| (1..=99_999).contains(count) && !digits.starts_with('0'))
+                let units: [(char, fn(i64) -> chrono::Duration); 3] = [
+                    ('m', chrono::Duration::minutes),
+                    ('h', chrono::Duration::hours),
+                    ('d', chrono::Duration::days),
+                ];
+                let (digits, unit) = units
+                    .iter()
+                    .find_map(|(suffix, unit)| last.strip_suffix(*suffix).map(|digits| (digits, unit)))
                     .ok_or_else(invalid)?;
-                let span = match unit {
-                    "m" => chrono::Duration::minutes(count),
-                    "h" => chrono::Duration::hours(count),
-                    "d" => chrono::Duration::days(count),
-                    _ => return Err(invalid()),
-                };
+                let count: i64 = Some(digits)
+                    .filter(|digits| {
+                        (1..=5).contains(&digits.len())
+                            && digits.bytes().all(|byte| byte.is_ascii_digit())
+                            && !digits.starts_with('0')
+                    })
+                    .and_then(|digits| digits.parse().ok())
+                    .ok_or_else(invalid)?;
+                let span = unit(count);
                 Ok(ResolvedRange {
                     from: now - span,
                     to: now,
@@ -620,6 +626,9 @@ fn bounded_text(text: &str, max: usize) -> bool {
 }
 
 /// Validate one column name a visualization draws.
+///
+/// # Errors
+/// A [`DefinitionError`] on `field` for an empty or over-long name.
 fn column(field: &str, name: &str) -> Result<(), DefinitionError> {
     if bounded_text(name, 256) {
         Ok(())
@@ -1477,6 +1486,7 @@ pub fn validate_text(title: &str, description: Option<&str>) -> Result<(), Defin
 mod tests {
     use super::*;
 
+    /// A query over `sql` with `parameters`.
     fn query(sql: &str, parameters: Vec<ParameterBinding>) -> QueryDefinition {
         QueryDefinition {
             sql: sql.to_owned(),
@@ -1484,6 +1494,10 @@ mod tests {
         }
     }
 
+    /// A variable binding named `name`.
+    ///
+    /// # Panics
+    /// Panics when `name` is not a valid variable name.
     fn variable(
         name: &str,
         value_type: ScalarType,
@@ -1672,10 +1686,15 @@ mod tests {
         };
         assert_eq!(bucket("1h"), "1 minute");
         assert_eq!(bucket("7d"), "1 hour");
-        assert!(
-            RangeSpec::Relative { last: "0h".into() }
+        for malformed in ["0h", "", "h", "é", "1é", "+5m", "100000d", "6w"] {
+            assert!(
+                RangeSpec::Relative {
+                    last: malformed.into()
+                }
                 .resolve(now)
-                .is_err()
-        );
+                .is_err(),
+                "{malformed:?} is refused, not parsed or panicking"
+            );
+        }
     }
 }

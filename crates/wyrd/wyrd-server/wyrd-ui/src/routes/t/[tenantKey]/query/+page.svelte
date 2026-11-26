@@ -49,7 +49,7 @@
     {/if}
     {#if serviceUid}
       <h2>Population</h2>
-      <p>Every scan is restricted to the Service version <code>{serviceUid}</code>: rows whose <code>workload_card_uid</code> is that version, or, without one, whose <code>subject_card_uid</code> is a component it declares. Your own access to each table still applies.</p>
+      <p>Every scan is restricted to the Service version <code>{serviceUid}</code>: rows whose <code>workload_card_uid</code> is that version or whose <code>subject_card_uid</code> is a component it declares. Your own access to each table still applies.</p>
       {#if form?.population}
         <p role="status">{form.population.service.kind}/{form.population.service.name} · version {form.population.service.version} · {form.population.component_uids.length} declared component{form.population.component_uids.length === 1 ? '' : 's'}</p>
       {/if}

@@ -1,18 +1,27 @@
 """An engineer saves, shares and runs a dashboard; each viewer runs it with their own data authority."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import pytest
 from wyrd import WyrdError
 from wyrd.analytics import Analytics
+from wyrd.cards import Cards
 from wyrd.client import WyrdClient
 from wyrd.testing import WyrdTestServer
+from wyrd.verify import Service
+
+if TYPE_CHECKING:
+    from wyrd.analytics import AnalyticsDefinition
 
 pytestmark = pytest.mark.integration
 
-SQL = "SELECT COUNT(*) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations"
-"""One aggregate read of a built-in table returning columns ``t`` and ``n``."""
+SQL = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations"
+"""One aggregate read of a built-in table returning a temporal ``t`` and a numeric ``n``."""
 
 
-def query(sql: str) -> dict:
+def query(sql: str) -> AnalyticsDefinition:
     return {
         "kind": "query",
         "spec": {
@@ -94,14 +103,16 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     opened = teammate.get(board_id)
     assert opened["summary"]["access"] == {"read": True, "edit": False, "manage": False}
     ran = teammate.execute_dashboard(board_id, {"selections": {"variables": {}}})
-    assert ran["panels"][0]["outcome"]["state"] == "populated", ran
+    shared = ran["panels"][0]["outcome"]
+    assert shared["state"] == "populated", ran
     assert ran["panels"][0]["executed"]["params"] == [7]
-    unsaved = teammate.execute_dashboard_definition({"definition": opened["definition"]["spec"]})
+    definition = opened["definition"]
+    assert definition["kind"] == "dashboard"
+    unsaved = teammate.execute_dashboard_definition({"definition": definition["spec"]})
     assert "dashboard" not in unsaved
-    assert (
-        unsaved["panels"][0]["outcome"]["result"]["rows"]
-        == ran["panels"][0]["outcome"]["result"]["rows"]
-    )
+    drafted = unsaved["panels"][0]["outcome"]
+    assert drafted["state"] == "populated", unsaved
+    assert drafted["result"]["rows"] == shared["result"]["rows"]
     one = author.execute({"target": {"asset": {"id": chart["summary"]["id"], "revision": 1}}})
     assert one["outcome"]["state"] == "populated", one
 
@@ -109,3 +120,43 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     with pytest.raises(WyrdError) as gone:
         teammate.get(board_id)
     assert gone.value.code == "WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+
+
+def test_a_release_reader_lists_its_family_assets(wyrd_server: WyrdTestServer) -> None:
+    admin = WyrdClient(credential=wyrd_server.api_key)
+    cards = Cards(admin)
+    one, two = (
+        cards.declare(Service("py-analytics-release", version, service_type="api")).root.uid
+        for version in ("1.0.0", "2.0.0")
+    )
+    assert one and two
+    author = Analytics(admin)
+    saved = author.create(
+        {
+            "title": "family",
+            "definition": query(SQL),
+            "association": {"service_family": {"name": "py-analytics-release"}},
+        }
+    )
+    release_only: dict[str, object] = {
+        "resource": "cards",
+        "action": "read",
+        "scope": {
+            "card": {"version": {"kind": "Service", "name": "py-analytics-release", "uid": one}}
+        },
+    }
+    reader = Analytics(
+        WyrdClient(
+            credential=wyrd_server.scoped_api_key(
+                "py_analytics_release_reader", [release_only, "bifrost_query:read"]
+            )
+        )
+    )
+
+    assert saved["summary"]["id"] not in {asset["id"] for asset in reader.list()["assets"]}
+    listed = reader.list(service_uid=one)["assets"]
+    assert [asset["id"] for asset in listed] == [saved["summary"]["id"]]
+    assert reader.list(service_uid=one, kind="chart")["assets"] == []
+    with pytest.raises(WyrdError) as other:
+        reader.list(service_uid=two)
+    assert other.value.code == "WYRD_REGISTRY_404_CARD_NOT_FOUND"

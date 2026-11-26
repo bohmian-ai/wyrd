@@ -563,3 +563,77 @@ r1 remediation, shared seams:
 - `architecture/bifrost-design.md` (Read audit and terminal contract) and `architecture/wyrd-security-posture.md` (Resource and retained-data visibility)
 - UI package: `packages/ui/src/lib/contract.ts` (`profile` on `bifrost.query`, op `bifrost.query_profile`), `node.ts`, `mcp.ts`, `observe.ts` (`rowsCsv`), `components/RecordTable.svelte` (authored-SQL grid)
 - UI host: `src/lib/ui-pages.test.ts`, `src/lib/ui-library.test.ts` (TASK-004 sql-mode assertions), `src/lib/ui-pages.integration.test.ts` (Observe Open in Query handoff plus the Query journeys), the Query route `src/routes/t/[tenantKey]/query/+page.{svelte,server.ts}`; new `src/lib/query-host.ts`, `src/lib/query-profile.ts`, `src/lib/query/*.svelte`
+
+## UI performance remediation (audit `review/ui-performance-audit/TASK-007.md`; pre-fix ea8f60ea1, fix b595559da)
+
+### Fixes
+
+- **UIPERF-007-1, closed.** `BifrostQueryRequest.row_limit` (`1..=u32::MAX`; wyrd-spec, gRPC field 7, Rust client, TS native and SDK `stream({ rowLimit })`). Oracle `plan_logical` puts it on the plan root as `Limit(0, n)` after the restrict passes and before optimization. The optimizer folds it into a sort's TopK, and a smaller authored `LIMIT` still wins. The workbench Run sends `row_limit: limit` beside `max_rows`. So a Run whose result is larger than Limit now answers its first Limit rows; before, it failed with 413. The collector's row and byte bounds are unchanged.
+- **UIPERF-007-2, closed.**
+  - Migration `20261126007000_bifrost_tables_fqn_order.sql` adds `(data_tenant_id, fqn COLLATE "C")`. `vala_sql::list_table_page` is one keyset SELECT: prefix as a byte range, `> after`, `ORDER BY`, `LIMIT`, with compact columns only and no layout JSON.
+  - `GET /v1/bifrost/tables?prefix&after&limit` (`ListTablesQuery`, maximum 500, `WYRD_SPEC_400_VALIDATION` outside 1..=500) and MCP `bifrost.list_tables` arguments expose the page. With no argument they still return the whole list.
+  - The workbench reads one page of `TABLE_PAGE + 1 = 101` on open and shows 100 plus More tables. Enter in the filter posts `?/tables` with `prefix = bifrost.<text>`; More tables posts `?/tables` with `after = <last fqn>`. The local filter still narrows loaded tables and described columns. `namespaces()` now appends in place.
+- **UIPERF-007-3, closed.** `GET /v1/analytics/assets/{id}/query` returns `AnalyticsAssetQuery { asset, query }` from one UNION ALL SELECT (`ASSET_QUERY_SQL`). That SELECT joins the chart's current revision, through `analytics_asset_references`, to the exact pinned query revision.
+  - Access is decided and audited for the chart and then for the pinned query, each like a direct get.
+  - A missing or unreadable reference is 404 with `details.id`, and a dashboard is 400 `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
+  - The BFF `reopen` makes that one request.
+- **Managed-column ruling.** None applicable. No changed query rebuilds Service, version, environment or Card membership. The journey's bounded-run query filters spans on `start_time_unix_nano` only.
+- **Not changed.**
+  - The Service-scoped Run branch, inherited from TASK-003, still runs through `/analytics/execute` with its 5,000-row ceiling, as the audit's boundary note records.
+  - The Python SDK exposes neither `row_limit` nor `list_table_page`, and MCP `bifrost.query` does not take `row_limit`. Add them when those surfaces need a bounded preview.
+
+### Closure table
+
+| Finding / required proof | Test | Assertion | Selector | Result |
+|---|---|---|---|---|
+| 007-1: ordered query bounded to Limit | `oracle::tests::row_limit_bounds_the_executed_root` | ordered statement with `row_limit 100` plans `TopK(fetch=100)`; none without | `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=oracle::tests::row_limit_bounds_the_executed_root)'` | PASS |
+| 007-1: grouped example bounded | same | grouped statement's logical plan root `Limit: skip=0, fetch=100` | same | PASS |
+| 007-1: smaller authored limit stays smaller | same | authored `LIMIT 5` plans `fetch=5`, never `fetch=100` | same | PASS |
+| 007-1: one backend query per Run with the bound | ui-pages.test.ts `Query reads: the page never runs SQL, a run sends one profiled bounded query, and views read nothing` | `ran.calls == [{op:'bifrost.query', sql, params, row_limit:100, max_rows:100, profile:true}]` | `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t 'Query'` | PASS (9 Query tests) |
+| 007-1: more than 100 qualifying rows answer at most 100 successfully, one run | ui-pages.integration.test.ts `the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile` | 3 spans × `unnest(range(200))` = 600 rows at Limit 100 → `✓ success · 100 rows · … · max_rows 100`; `runs` has length 3 | `scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'the Query workbench'` | PASS (4 passed); pre-fix the same request is 413 (latency table) |
+| 007-2: open reads one bounded listing and only the selected describe | `Query reads: …` | `opened.calls == [{op:'bifrost.list_tables', limit:101}, {op:'bifrost.describe_table', bifrost.traces/spans}]` | vitest selector above | PASS |
+| 007-2: more tables than a page → bounded rows and a next page | ui-pages.test.ts `Query tables: the schema browser reads one bounded page per opening, search or next page` | 101 listed → 100 table items, no `t100`, More tables shown; 3 listed → no More tables | vitest selector above | PASS |
+| 007-2: search and next page are exactly one listing request each, no auto-pagination | same | two `?/tables` actions → exactly `[{prefix:'bifrost.traces.', limit:101}, {prefix, after:'bifrost.traces.spans', limit:101}]` | vitest selector above | PASS |
+| 007-2: browser search issues one request per submit | `the Query workbench browses …` | Enter on `traces.` → 1 POST `?/tables`, tree drops `logs`; empty Enter → 2nd POST, `logs` back | browser selector above | PASS |
+| 007-2: one bounded SELECT, cursor, byte order, tenant isolation, index range | vala-sql `pg_olap_catalog::pg_tests::table_page_is_one_bounded_tenant_range_in_byte_order` | limit 2 → `[Spans, events]`; after `events` → `[spans]` (excludes `bifrost.tracesx.*` and the other tenant's row); unbounded prefix → all 5 in byte order; `EXPLAIN` of the page predicate uses `bifrost_tables_fqn_bytes_idx` with no Sort | `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p vala-sql --test integration -E 'test(table_page_is_one_bounded_tenant_range_in_byte_order)'` | PASS |
+| 007-2: HTTP/Rust SDK page and limit refusal | wyrd-ai `verify_in_real_time::retired_verification_contracts_are_refused` | `bifrost.verification.` pages of 1 then `after` cover the namespace's listing exactly in name order; limit 501 → `WYRD_SPEC_400_VALIDATION` | `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(retired_verification_contracts_are_refused)'` | PASS |
+| 007-2: MCP page | wyrd-mcp `discovery::…::agent_discovers_only_authorized_tables_and_layout` | `{prefix:'bifrost.bifrost.', limit:1}` → exactly 1 entry in `bifrost.bifrost`; unknown keys still invalid params (query.rs refusals) | `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-mcp --test mcp --run-ignored=all -E 'test(/discovery::\|query::/)'` | PASS (13) |
+| 007-3: exactly one resolved-asset request, no revision follow-up, one describe, zero `bifrost.query` | ui-pages.test.ts `Query saved assets: reopening reads the asset beside the table list and profile, describes the restored SQL, and a save writes once` | api calls `== ['GET /analytics/assets/{id}/query']`; executor ops `== [list_tables, describe_table]`; no `bifrost.query` | vitest selector above | PASS |
+| 007-3: exact old revision, forbidden reference, unreadable chart, unknown id, dashboard | wyrd-server `pg_analytics::reopening_resolves_the_query_an_asset_runs_in_one_read` | pinned chart returns rev-1 SQL after the query moved to rev 2; bob unreadable → 404; dependency grant → 200; revoked query grant → 404 `details.id == q`; unknown → 404 `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`; dashboard → 400 | `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration -E 'test(/pg_analytics::/)'` | PASS (7) |
+| 007-3: one statement for the resolved read | none | No statement-counting harness exists: no `pg_stat_statements` and no counting executor. The count of 1 is structural: `query_of` makes one `analytics_asset_query` sqlx call between BEGIN and COMMIT, and audit is staged on the outbox. A cross-tenant case is not separately exercised; tenant RLS covers it, as for every analytics read | — | Not proven by a counting test |
+| 007-2: one SELECT per page | none | Same limit: `BifrostCatalog::list_table_page` makes one `list_table_page` call; the pg test above proves its rows and its index plan | — | Not proven by a counting test |
+
+### Before / after
+
+Counts follow the audit's conventions: BFF → backend HTTP, application SQL, describe = 3 SELECTs. "Before" counts come from the audit's source derivation, confirmed by the request assertions the pre-fix tests made (`pinned.calls`/`api.mock.calls`). "After" counts come from the request-count tests above. Latency was timed with Playwright `page.request` against the BFF, the seeded `wyrd-server` and Postgres, at ea8f60ea1 and at b595559da: 1 warm-up, then the median of 5. The seed was the browser-journey fixture tenant alone: 17 visible Bifrost tables and 3 spans in RANGE. The timing test was added temporarily and not committed.
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+|---|---|---|---|---|
+| Query open (default example) | 2 -> 2 (list ∥ describe) | 4 SELECT, listing unbounded -> 4 SELECT, listing `LIMIT 101` | 1 -> 1 | 87.2 ms -> 72.6 ms |
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+|---|---|---|---|---|
+| Reopen chart pinning a saved query | 4 -> 3 | 8 SELECT -> 5 SELECT | 3 (chart → revision → describe) -> 2 (resolved read → describe) | 101.2 ms -> 67.1 ms |
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+|---|---|---|---|---|
+| Run, 600 qualifying rows, Limit 100 | 1 -> 1 | 1 Bifrost, unbounded production, ends 413 -> 1 Bifrost, root limit 100, 100 rows | 1 -> 1 | 95.0 ms (413 too large) -> 77.6 ms (200, 100 rows) |
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+|---|---|---|---|---|
+| Schema search submit / More tables | 0 (local filter over the whole list) -> 1 | 0 -> 1 bounded SELECT | 0 -> 1 | n/a (no action before; the pre-fix POST is 404) -> 57.2 ms |
+
+At 17 tables the listing's size does not dominate open latency. The bound matters as table count grows.
+
+### Commands
+
+- `mise run codegen:regen` → wrote 834 wire types. `mise run codegen:check` → pass.
+- `cargo check --locked --workspace --tests` → pass. `mise run fmt`, `mise run ts:format` → clean. `mise run lints` → pass after merging a duplicate match arm and naming `ListTablesQuery::default()`. `mise run ts:lints`, `mise run ts:typecheck` → pass.
+- `mise run ui:check` → 14 files, 169 tests passed. Vitest `-t 'Query'` → all Query tests pass.
+- `mise run ts:build ::: ts:build:testing ::: build:server` → pass. Browser `-t 'the Query workbench'` → 4 passed. `-t 'Query matches the approved board'` → 1 passed.
+- `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-spec -p wyrd-client -p wyrd-tonic -p vala-bifrost-redux -p vala-sql -p wyrd-server --lib` → 2926 passed, 22 failed.
+  - No failure is in a file this change touches.
+  - 21 are `vala-bifrost-redux scribe::*` (`accepted rows are not meterable: a batch has no wyrd_ingested_at column`).
+  - 1 is `wyrd-server mcp::gateway::tests::gateway_catalog_annotates_every_administration_operation` (`no entry found for key`).
+  - The wyrd-spec request-field pin `query_terminal_projects_path_without_request_selector` was updated for `row_limit` and passes.
+- pg lanes listed in the closure table → pass. `mise run docs:generate` regenerated `llms-full.txt` for the MCP tool row.

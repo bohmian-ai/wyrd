@@ -6501,6 +6501,19 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     await page.getByRole('navigation', { name: 'Table pages' }).getByRole('link', { name: 'First tables' }).click();
     await row().waitFor();
 
+    // An empty or zero horizon stops at the browser's own validation: no backend request, and nothing changes.
+    for (const amount of ['', '0']) {
+      await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill(amount);
+      const sent = await backend(async () => {
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
+        // A submission would start at once; give a stray one time to reach the recording hop.
+        await page.waitForTimeout(250);
+      });
+      expect(sent, `amount ${JSON.stringify(amount)}`).toEqual([]);
+      expect(await row().textContent()).toContain('Kept');
+    }
+    expect(await policy()).toBeNull();
+
     // Set inline: the one PUT's answer replaces the row in place, with no listing or layout reload.
     await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('30');
     await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');

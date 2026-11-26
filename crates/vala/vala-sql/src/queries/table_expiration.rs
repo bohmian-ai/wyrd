@@ -27,8 +27,10 @@ pub struct RegisteredTableExpiration {
 /// `prefix` (the caller-registered namespace); both predicates run in SQL
 /// before the page limit, so a page never needs a follow-up read. The page
 /// resumes strictly after `after` (empty for the first page) and holds at
-/// most `limit` rows; the walk uses the active-row `(data_tenant_id, fqn)`
-/// index.
+/// most `limit` rows. Both sides seek from the cursor: the registration walk
+/// uses the active-row `(data_tenant_id, fqn)` index, and the joined policy
+/// scan repeats the cursor bound so it does not read the policies of earlier
+/// pages.
 ///
 /// # Errors
 ///
@@ -45,7 +47,7 @@ pub async fn list_expirable_page(
         SELECT t.fqn, p.horizon_amount, p.horizon_unit, p.updated_at
           FROM vala.bifrost_tables t
           LEFT JOIN vala.table_expiration_policies p
-            ON p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn
+            ON p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn AND p.fqn > $4
          WHERE t.data_tenant_id = $1 AND t.status = 'active' AND t.fqn > $4
            AND (t.fqn = ANY($2::text[]) OR starts_with(t.fqn, $3))
          ORDER BY t.fqn

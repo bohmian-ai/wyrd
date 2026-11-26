@@ -637,3 +637,65 @@ separately instead (Rust, HTTP, CLI and browser tests above). The listing's
 query plan was not pinned, because the planner picks sequential scans on
 tiny test tables. Boundedness is pinned by the rows-per-page and
 statement-count assertions.
+
+### UI performance remediation r1 (review `review/uiperf-009-r1/`)
+
+- **UIPERF-009-1: plan inspection, plus one SQL fix.** I ran
+  `EXPLAIN (ANALYZE, BUFFERS)` against repository Postgres on the exact
+  `list_expirable_page` text with production bindings: the server's three
+  expirable built-ins, prefix `bifrost.datasets.`, `LIMIT 101`, under the
+  tenant's `TenantConn` with forced RLS. The scratch test that ran it was not
+  committed. The seed had two tenants. Each had 30,000 datasets (about 57%
+  active, the rest deprecated or quarantined and interleaved by name), six
+  built-in names (three retained), policies on about 20% of active rows, and
+  `ANALYZE` run first.
+  - **Inspected plan:** a Merge Left Join of `Index Only Scan using
+    bifrost_tables_active_fqn_idx` (Index Cond `data_tenant_id = … AND
+    fqn > $cursor`) and `Index Scan using table_expiration_policies_pkey`.
+    The active-row partial index prunes inactive registrations. The cursor is
+    an index seek. The eligibility `OR` is a residual filter on rows already
+    in the walk: one built-in row was removed on the first page, none on the
+    continuation. The other tenant is excluded by the index condition.
+  - **Defect found:** on the continuation page (`cursor =
+    bifrost.datasets.d015000`), the policy side of the merge join had only
+    the tenant as its index condition. It walked every policy row from the
+    start of the tenant up to the cursor: 1,736 rows, 45 buffers, 0.869 ms.
+    That work grows with how far you have paged.
+  - **Fix:** the join now also carries `p.fqn > $4`. This is equivalent,
+    because `p.fqn = t.fqn` and `t.fqn > $4`.
+  - **Re-inspected plan:** both scans seek from the cursor. First page:
+    registrations 101 rows / 9 buffers, policies 21 rows / 3 buffers,
+    0.209 ms. Continuation page: registrations 101 rows / 9 buffers, policies
+    21 rows / 3 buffers, 0.202 ms, down from 1,736 policy rows / 45 buffers /
+    0.869 ms. Each page now costs the same wherever the cursor sits.
+  - No permanent assertion on the plan tree. The rows-per-page and
+    one-statement pins stay as they are.
+- **UIPERF-009-2: zero-request invalid input.** The browser journey now
+  types an empty and then a zero horizon and clicks Set. Each records no
+  backend request (`backend(...)` is `[]`, after a 250 ms settle). The row
+  still shows "Kept" and the stored policy stays null. Per the coordinator,
+  the no-JavaScript fallback journey is out of scope; it is not a
+  performance item.
+- **UIPERF-009-3: count pinned at the HTTP seam.**
+  `wyrd-testing` server `expiration::expiration_listing_pages_through_every_table_once`
+  installs a process-global capture before the server starts. The capture
+  keeps only sqlx statements emitted inside a `bifrost.expiration.*` handler
+  span, which leaves out authentication and background Forge work. It
+  counts the statements that touch `vala.bifrost_tables` or
+  `vala.table_expiration_policies`. That leaves out the tenant binding with
+  `BEGIN` and the `COMMIT`/rollback. Audit staging is asynchronous and runs
+  no SQL.
+  - Authenticated set, overwrite, clear and repeated clear each run exactly
+    one such statement, the locking `WITH t AS …` write. Each listing page
+    runs exactly one.
+  - Mutation check: putting `get_registered` back in front of the PUT
+    handler's write made the test fail with two `bifrost.expiration.put`
+    statements. The handler was then restored.
+  - The SQL leaf tests (`writes_check_the_registration_in_their_one_statement`,
+    the concurrency test) are kept.
+
+Commands (all passed):
+
+- `mise run fmt`; `mise exec -- cargo clippy --locked -p vala-sql -p wyrd-testing --all-targets -- -D warnings`; `mise run ui:check` (168 tests)
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(/expiration::/)" && cargo nextest run --locked -p vala-sql --test integration -E "test(/pg_table_expiration::/)"'`: 3 and 5 passed
+- `mise run build:server && mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'sets and clears a table horizon'`: 1 passed

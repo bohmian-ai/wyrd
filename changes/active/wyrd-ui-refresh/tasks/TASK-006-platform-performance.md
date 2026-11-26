@@ -66,7 +66,11 @@ Proof owner/tier: Real single/multi-replica server/peer/Bifrost journey and plat
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs::tenant_work_reads_back_as_a_safe_platform_trace` (l.127). A real server with only self-collection enabled serves tenant SDK work and a raw request. The platform client then reads that request's trace (edge span, method, status, missing-parent coverage) with a platform session and no tenant credential or OTLP collector. Run under [C4].
+- `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs::every_replica_delivers_its_own_diagnostics_through_the_scribe_peer`. Uses the `role_separated` cluster (two Oracle-only replicas, Scribe on a third pod). Each replica serves one tenant request under a known trace id. Both replicas then read both traces, every span names the replica that served it, and each trace and span appears once. Run under [C4].
+- Browser: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` l.4592 opens the slowest trace from Performance, renders the waterfall from the real server, and checks the not-found trace. Run under [C7].
+- Pre-fix: the first cluster run failed at an assertion I added on an unfounded premise ("the Scribe pod serves no request"). The Scribe pod's own `request` edge (`replica …0003`) was listed under its own identity, which is correct. I removed that assertion. The second failure was `Io("this deployment is already initialized")`: the journey initialized the platform root once per replica. The fix initializes once and connects on each replica. Neither failure was a product defect.
 
 ### S01b — Collector lifecycle
 
@@ -79,7 +83,13 @@ Proof owner/tier: Real single/multi-replica server/peer/Bifrost journey and plat
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS except physical expiry, which waits for TASK-009):
+- Boot wiring: `crates/wyrd/wyrd-server/src/boot/mod.rs` l.1351 attaches `DiagnosticWriter::new(node_id, role)` only when self-collection is on and the node has an identity. Shutdown settles the same process outbox (journeys end with `shutdown()`).
+- Disabled collection: `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs::a_server_that_does_not_self_collect_stores_no_diagnostics`. Status is `Unconfigured`, staged/dropped are `(0,0)`, no system-owner span rows are in the WAL, the search is empty, and tenant work succeeds [C4]. The operator export ratio is deployment configuration, reported as `traces.sample_ratio`. No route lets a caller change it.
+- Peer delivery and duplicate-free node identity: the cluster journey (S01a) [C4]. Admission seam: `crates/wyrd/wyrd-server/src/grpc/capture_peer.rs::tests::system_owner_spans_are_admitted_only_inside_the_projection` [C3].
+- Tenant and external independence: the tenant journey's caller `traceparent` is kept as the trace id, but its `tracestate`/`baggage`/`x-service-name` never reach rows or DTOs (l.321–334). Diagnostics use a separate outbox pool from tenant spans (S04a).
+- Seven-day visibility: the tenant journey asserts `retention_days == RETENTION_DAYS` and that an 8-to-6-day search is clamped to the seven-day window (l.210–226).
+- Limit: physical expiry of `bifrost.system.spans` is TASK-009's (REQ-031, coordinator ruling). The read-time window is enforced here.
 
 ### S02a — Projection privacy
 
@@ -92,7 +102,9 @@ Proof owner/tier: Production storage/API security and peer seam tests plus platf
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- The tenant journey (S01a) injects `TENANT_SECRET` into SQL, a table name, the URL path and query, `tracestate`, `baggage`, and a fake service name. It checks that platform responses do not contain the secret (l.321) and that every acknowledged system-owner span row in the replayed Scribe WAL lacks it and names `wyrd-server` (l.325–334). Every span operation is a catalog operation (l.314) [C4].
+- Projection unit seam: `crates/shared/wyrd-telemetry/src/diagnostics.rs::tests::the_projection_keeps_only_closed_fields` and `ineligible_spans_are_not_projected`; `crates/wyrd-spec/src/platform_telemetry.rs::tests::attribute_policy_is_closed` and `operations_match_exactly` [C3].
 
 ### S02b — Platform authority
 
@@ -105,7 +117,11 @@ Proof owner/tier: Production storage/API security and peer seam tests plus platf
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- `crates/wyrd/wyrd-testing/tests/bifrost/server/platform_telemetry.rs::fleet_metrics_are_safe_and_reauthorized_on_every_read` (l.546; tenant-token refusal l.620). A tenant token gets 401 `WYRD_AUTH_401_UNAUTHENTICATED` on a platform route. A session whose grant lacks `platform_telemetry_read` gets `PermissionDeniedRbac`. Withdrawing the permission refuses the very query the metrics cache already holds [C4].
+- Caller-selected owner or SQL: the request DTOs have no owner, SQL, or PromQL field. Panels are a closed enum and replicas are a bounded vocabulary (`metrics.rs::tests::windows_are_normalized_and_bounded` refuses out-of-vocabulary replicas before any backend call) [C3].
+- Every read audits: the tenant journey requires at least 7 `platform_telemetry` decisions in `bifrost.system.audit_log` (l.366) [C4].
+- Browser: withdrawn permission renders `perf-denied` with `WYRD_PERMISSION_403_DENIED_RBAC` (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` l.4703–4709) [C7].
 
 ### S02c — Feedback exclusion
 
@@ -118,7 +134,9 @@ Proof owner/tier: Production storage/API security and peer seam tests plus platf
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- Tenant journey l.338–357: three rounds of trace search and detail add no `bifrost.*` diagnostic rows, so the Oracle and Scribe work behind a diagnostics read is not projected. The reads' audit decisions still land (l.366) [C4].
+- Scribe outbox telemetry stays active: `wyrd-testing::scribe telemetry::scribe_hot_path_telemetry_reconciles` [C4].
 
 ### S03a — Metric adapter
 
@@ -131,7 +149,12 @@ Proof owner/tier: Real HTTP adapter seam plus platform API/browser journey; use 
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- Adapter seam (wiremock backend, `crates/wyrd/wyrd-server/src/components/platform/telemetry/metrics.rs` tests l.580–870). `a_panel_returns_typed_closed_series` covers the server-held bearer token, typed unit, closed labels, and NaN as a gap. Also run: `every_panel_renders_a_complete_query`, `an_in_range_total_counts_the_whole_window_once`, `an_old_recent_sample_is_stale`, and `backend_failures_are_unavailable_without_detail` [C3].
+- Journey: `fleet_metrics_are_safe_and_reauthorized_on_every_read`. It boots a real server against a controlled backend that requires a bearer token. The status reports `available` and the 15s scrape interval, and neither the token nor the backend address appears in any response [C4].
+- Browser: Performance against a fake Prometheus (`startFakePrometheus`, `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts`) renders overview values (3.0/6.0 GiB of 12 GiB) and every section [C7].
+- Connected series: `every_panel_renders_a_complete_query` pins each panel to the metric names the server emits (`bifrost_resource_memory_bytes`, `wyrd_verification_*`, `bifrost_gate_requests_total`, `wyrd_gateway_requests_total`, …).
+- Limit: no journey scrapes the server's own `/metrics` into a real Prometheus. The coupling is the metric names in the rendered queries.
 
 ### S03b — Metric populations
 
@@ -144,7 +167,12 @@ Proof owner/tier: Real HTTP adapter seam plus platform API/browser journey; use 
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, with the limit noted in S03a):
+- Resets: counters are read through `rate()`/`increase()` in the rendered queries, and in-range totals are one `increase` over the whole window, evaluated once (`an_in_range_total_counts_the_whole_window_once`) [C3].
+- Partial replicas: the journey returns both replicas, and a NaN sample is a gap rather than a zero (`fleet_metrics…` l.584–597) [C4]. The browser shows the per-replica table and the replica selection [C7].
+- Histogram aggregation: duration panels render `histogram_quantile` over `sum by (le…)` (`every_panel_renders_a_complete_query`) [C3].
+- Absent CPU/RSS: the browser journey renders "Process metrics not collected" for the process panels (capture `perf-performance-section-memory-*`) [C7]. The unit test `ui-pages.test.ts` l.1695 covers it with a failed panel in its own place [C6].
+- Unexpected labels: dropped, and series with unbounded label values are left out (`a_panel_returns_typed_closed_series`). The journey reduces an undeclared label to closed dimensions [C3][C4].
 
 ### S04a — Sink bounds
 
@@ -157,7 +185,10 @@ Proof owner/tier: Deterministic owner/seam and real customer-operation journey; 
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS):
+- `crates/wyrd/wyrd-server/src/scribe_outbox.rs::tests::diagnostics_are_bounded_independently_of_tenant_spans` (l.4068). During a sustained Scribe outage the diagnostic cap holds at 2,048 pending. Overflow and oversized records are dropped and counted immediately, tenant copies still stage in their own pool, and after recovery the diagnostic lands under the system owner with the writer's identity [C3].
+- Customer outcome unchanged: the tenant and cluster journeys' tenant operations succeed with self-collection on [C4].
+- Source wait audit: `DiagnosticExport::on_start`/`on_end` (`crates/shared/wyrd-telemetry/src/diagnostics.rs` l.80–118) return before reading span data unless the span is sampled, served, and a catalog operation. Otherwise the cost is one mutex insert/remove and one closed projection copy. `DiagnosticWriter::stage` (`…/platform/telemetry/writer.rs` l.82) is synchronous: one `encoded_len` check, then `try_acquire_owned`, otherwise drop and count. There is no `.await`, no capacity wait, no ACK wait, and no remote call on the request path.
 
 ### S04b — Read bounds
 
@@ -170,7 +201,9 @@ Proof owner/tier: Deterministic owner/seam and real customer-operation journey; 
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS):
+- Metrics: `series_are_bounded` (64 series, `truncated`), `windows_are_normalized_and_bounded` (steps raised under 1,440 points, windows over 30 days refused before any backend call), `identical_queries_share_one_backend_call` (cache), `backend_failures_are_unavailable_without_detail` (a full pool is a retryable unavailable) [C3]. Journey: four calls hold the backend, a fifth is refused at once as busy, and the held calls end at the query deadline as `PlatformTelemetryUnavailable` (`fleet_metrics…` l.656–680) [C4]. Cache authorization: S02b.
+- Traces: stable newest-first pagination without gaps or repeats, slowest-first as one page, a slowest-first search with a cursor refused as `Validation`, each trace listed once, each span shown once, and partial ancestry reported as `missing_parents >= 1` rather than filled in (tenant journey l.191–318) [C4]. The browser trace page shows the coverage note and the next-page pager (`ui-pages.test.ts` l.1772) [C6].
 
 ### S05a — UI refresh and source outage
 
@@ -183,7 +216,33 @@ Proof owner/tier: Production platform browser journey, client/schema tests and v
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS, behavioral):
+- Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` l.4592 (`withTelemetry`, real server with self-collection plus fake Prometheus) [C7]. It covers nav to Performance, overview values, replica selection, every section and range, memory pools, absent process metrics, and the hidden page. The hidden-page check waits for the `__data.json` response, hides the page, and asserts no read follows (l.4649–4662). It also covers the slowest traces, the trace view, a 404 trace, a backend failure (`WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` in the failed panel's place while the rest still renders, l.4698), and withdrawn permission.
+- Unit (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`) [C6]:
+  - l.1670 query plan: status once, each panel once over one shared window, at most one trace search, peak in-flight ≤ 3.
+  - l.1695 denied, unconfigured, and failed-panel states.
+  - l.1724 per-replica series, the stale flag, and visible-only refresh with fake timers.
+  - l.1772 trace page.
+- LineChart: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-library.test.ts` l.548 (a null value gives two segments, legend) [C6].
+- Pre-fix failure observed and diagnosed:
+  - **Symptom:** the hidden-page check counted 35→38 reads after hiding.
+  - **Evidence:** the three extra reads were panel POSTs of the refresh already in flight when the page was hidden.
+  - **Cause:** the test hid the page before the in-flight `invalidate` finished, so the reads belonged to the visible refresh.
+  - **Fix site:** the test now waits for that refresh's `__data.json` response before hiding. The production effect was already correct and is unchanged.
+- Page → queries (one load; `+page.server.ts`):
+
+  | Page | Reads (each carries tenant=SYSTEM_OWNER server-side and one shared `from`/`to`) |
+  |---|---|
+  | any section | 1 `GET /telemetry/status` first; a 403 stops there |
+  | Overview | 8 panel POSTs (10 with a replica selected); no trace search |
+  | Memory | 7 panels + 1 trace search (all subsystems) |
+  | Verification | 5 panels + 1 trace search (`verification`) |
+  | Bifrost | 6 panels + 1 trace search (`bifrost`) |
+  | Gateway | 4 panels + 1 trace search (`gateway`) |
+  | Trace view | 1 `GET /telemetry/traces/{id}[?cursor]` (bounded page) |
+
+  Panels run two at a time, concurrently with the single search. There are no duplicate panels: `panelReads` dedupes by panel and scope. Unconfigured metrics issue no panel reads. Server side, each panel is one fixed backend `query_range` (cached for identical queries), and each search is one SQL statement over entry spans with time-range and system-owner predicates. The query-count regression test is `ui-pages.test.ts` l.1670.
+- Contract additions awaiting ruling: `TraceOrder` (`order: newest|slowest`) on trace search; the harness `withdrawPlatformPermission` control plus the self-collection and metrics-URL options; the `telemetryUnavailable` UI problem example. Each panel is a separate call that authorizes and audits on its own; a batch route would cut the per-page calls and needs a ruling.
 
 ### S05b — Visual and authority closure
 
@@ -196,9 +255,47 @@ Proof owner/tier: Production platform browser journey, client/schema tests and v
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (PASS for the views and docs; mock differences listed for ruling):
+- Captures from [C7] at 1440 and 390 px, light and dark: Overview, each section, the replica view, the trace view, and denied. They were compared side by side with the mock's `selfcheck.mjs --shots` output (`performance-*-{light,dark}-{1440,390}`). Layout, tabs, range control, replica select, freshness, the Replicas table, chart cards, legends, footers, and empty states match.
+- Docs and authority: `architecture/wyrd-security-posture.md` §Platform telemetry, `architecture/bifrost-design.md` §Telemetry, `architecture/wyrd-design.md`, `architecture/operations/reliability-and-recovery.md`, `docs/src/content/docs/operate/deploy-wyrd-for-a-team.md` (deployment variables), and the generated error reference [C8].
+- Navigation: platform shell destination "Performance" (`src/routes/platform/ui/+layout.svelte`), with the existing destinations assertion extended.
+- Mock differences, by reason (ruling requested on each):
+
+  **The server does not surface the data:**
+  1. Memory pressure shows "refused" only; the server emits no "waited" series.
+  2. The Gateway table shows failure class and step, not adapter (no adapter label).
+  3. Footers name the real metric selectors, not the mock's placeholders.
+  4. The "Sample telemetry" marker is dropped; it is a design-preview label.
+  5. Traces are not filtered by replica. A trace's replica is the NodeId UUID while metrics use the `replica` label, so a filter would show nothing. The empty row reads "No slow traces in this range."
+  6. Trace replica UUIDs are long; the 390 px table scrolls in its labeled region.
+
+  **Required by the spec or a scenario:**
+  7. Process RSS/CPU charts are added (REQ-020), with a "Process metrics not collected" empty state.
+  8. When metrics are unconfigured but traces are available, the tabs and traces still show (REQ-020, independent sources).
+  9. A real trace view replaces the mock's placeholder, with a coverage note and pager (REQ-021/024).
+
+  **Presentation choices:**
+  10. The plan threshold line is drawn only when replica capacities agree.
+
+  **Owned by other tasks:**
+  11. Content max-width differs; this is the shell, owned by TASK-004/005.
+  12. On the trace page the nav item is not highlighted, because the shell matches by prefix. The title falls back to "Performance".
+- Shared files touched: listed in the return report.
 
 ## Verification and handoff
+
+Candidate verification (each command run once; scenario entries cite the IDs):
+
+- [C1] `mise run fmt` — clean; `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8 mise run lints` — exit 0 (at da345c51e).
+- [C2] `mise run codegen:check` — exit 0; `mise run ui:check` — exit 0, svelte-check 0 errors / 0 warnings, 127 tests passed (at cc9f6492e; UI and codegen inputs unchanged since).
+- [C3] `mise exec -- cargo nextest run --locked -p wyrd-server -p wyrd-telemetry -p wyrd-spec -p vala-bifrost-redux -p wyrd-client --lib -E 'test(/platform::telemetry/) | test(/platform_telemetry/) | test(/diagnostic/) | test(/system_owner/) | test(/platform::/)'` — 23 passed (at cc9f6492e; those crates unchanged since).
+- [C4] `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server --test scribe -P journey --run-ignored=all -E "test(/platform_telemetry::/) | test(=telemetry::scribe_hot_path_telemetry_reconciles)"'` — the four `platform_telemetry::*` journeys pass at da345c51e (`--test server` run); `scribe_hot_path_telemetry_reconciles` passed at cc9f6492e.
+- [C5] same wrapper, `cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_openapi_contract::the_served_document_describes_the_composed_surface) | test(=platform_admin_e2e::an_operator_configures_and_removes_federated_platform_sign_in) | test(=platform_admin_e2e::a_failed_provisioning_can_be_retried_with_the_same_slug) | test(=platform_admin_e2e::an_operator_rotates_the_deployment_root_credential)"` — 4 passed.
+- [C6] `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test` (inside [C2]).
+- [C7] `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.integration.test.ts -t "reads Performance and opens a platform trace|signs in to the console with a password"'` — 2 passed, 32 captures.
+- [C8] `mise run docs:check` — first run found the generated error reference missing `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE`; regenerated by its generator and committed (c3e3cbde1); rerun exit 0. `mise run check:tenant-isolation` — passed. `git diff --check change/wyrd-ui-refresh...HEAD` — clean.
+
+Mechanical deviations: the owning lanes `test:principals:integration` and `test:bifrost:journey:server` were replaced by the exact focused selectors [C4]/[C5] per the revised workflow (no broad lanes per task). Tests written after the code show no behavioral RED; that is recorded honestly rather than manufactured.
 
 Operator telemetry, platform authorization and private peer/Bifrost owners; local Prometheus backend seam and real platform client/browser journeys. No new benchmark gate.
 

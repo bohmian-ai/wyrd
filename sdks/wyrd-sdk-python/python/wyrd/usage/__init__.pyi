@@ -135,8 +135,8 @@ class Usage:
         Args:
             query: the UTC range to sum, ``from`` inclusive and ``to``
                 exclusive, widened to whole buckets; ``granularity`` is
-                ``"hour"`` (at most 31 days, the default) or ``"day"`` (at
-                most 400 days).
+                ``"day"`` (at most 400 days, the default when omitted) or
+                ``"hour"`` (at most 31 days).
 
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` for a malformed or

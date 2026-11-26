@@ -6,13 +6,15 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import BaseModel
 from wyrd import WyrdError
+from wyrd.bifrost import Bifrost, TableConfig
 from wyrd.client import WyrdClient
 from wyrd.testing import WyrdTestServer
 from wyrd.usage import Usage
 
 if TYPE_CHECKING:
-    from wyrd.usage import UsageQuery
+    from wyrd.usage import UsageQuery, UsageReport
 
 pytestmark = pytest.mark.integration
 
@@ -26,6 +28,24 @@ SOURCES = [
     "object_content",
     "other_managed",
 ]
+
+
+class Label(BaseModel):
+    label: str
+
+
+LABELS = ["a", "bb", "ccc"]
+
+
+def custom_data(report: UsageReport) -> tuple[int, int]:
+    """The report's custom-data ``(bytes, rows)`` total."""
+    [total] = [t for t in report["totals"] if t["source"] == "custom_data"]
+    return total["bytes"], total["rows"]
+
+
+def day_start(at: datetime) -> str:
+    """The UTC day ``at`` falls in, as the wire spells a bucket start."""
+    return at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def hours(span: int) -> UsageQuery:
@@ -65,3 +85,35 @@ def test_a_caller_without_usage_read_is_refused(wyrd_server: WyrdTestServer) -> 
     with pytest.raises(WyrdError) as raised:
         writer.read(hours(2))
     assert raised.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
+
+
+def test_written_rows_read_back_as_exact_daily_usage_of_their_tenant(
+    wyrd_server: WyrdTestServer,
+) -> None:
+    tenant = wyrd_server.seed_tenant("usage-writer")
+    client = WyrdClient(
+        credential=wyrd_server.bootstrap_service_in_tenant(tenant, ["admin"], name="usage-admin")
+    )
+    labels = Bifrost.connect(TableConfig(Label, "bifrost.datasets.usage_labels"), client)
+    labels.register()
+    before = datetime.now(UTC)
+    for label in LABELS:
+        labels.insert(Label(label=label))
+    labels.flush()
+    labels.shutdown()
+    wyrd_server.project_usage()
+
+    query: UsageQuery = {
+        "from": (before - timedelta(days=1)).isoformat(),
+        "to": datetime.now(UTC).isoformat(),
+    }
+    report = Usage(client).read(query)
+
+    assert report["granularity"] == "day", "a query without granularity reads days"
+    assert custom_data(report) == (6, 3), "each label counts once at its UTF-8 length"
+    custom = [b for b in report["buckets"] if b["source"] == "custom_data"]
+    assert [(b["bytes"], b["rows"]) for b in custom] == [(6, 3)]
+    assert custom[0]["start"] in {day_start(before), day_start(datetime.now(UTC))}
+    assert report["freshness"]["pending_summaries"] == 0
+    assert report["freshness"]["last_projected_at"] is not None
+    assert custom_data(Usage().read(query)) == (0, 0), "another tenant reads none of it"

@@ -7,13 +7,15 @@
 
 /// The Postgres-backed half of the usage journey.
 mod pg_tests {
-    use crate::connectivity::{McpJourneyError, discover, problem, structured, transport};
+    use crate::connectivity::{McpJourneyError, client, discover, problem, structured, transport};
 
     use chrono::{TimeDelta, Utc};
     use rmcp::ClientServiceExt as _;
     use rmcp::model::CallToolRequestParams;
     use secrecy::ExposeSecret as _;
     use serde_json::json;
+    use wyrd_client::Bifrost;
+    use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_testing::WyrdTestServer;
 
@@ -28,6 +30,22 @@ mod pg_tests {
             "from": (now - TimeDelta::hours(hours)).to_rfc3339(),
             "to": now.to_rfc3339(),
             "granularity": "hour",
+        });
+        Ok(CallToolRequestParams::new("usage.read")
+            .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
+    }
+
+    /// The daily `usage.read` call over the day before now, without a
+    /// granularity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the arguments are not an object.
+    fn read_days() -> Result<CallToolRequestParams, McpJourneyError> {
+        let now = Utc::now();
+        let arguments = json!({
+            "from": (now - TimeDelta::days(1)).to_rfc3339(),
+            "to": now.to_rfc3339(),
         });
         Ok(CallToolRequestParams::new("usage.read")
             .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
@@ -48,8 +66,9 @@ mod pg_tests {
         })
     }
 
-    /// An administrator reads a provisional hourly report covering every
-    /// source; an editor is refused for lacking `usage:read`, and an hourly
+    /// An administrator writes three labels and reads them back as an exact
+    /// daily report, the default granularity, with storage measured; reads a
+    /// provisional hourly report covering every source; an editor is refused for lacking `usage:read`, and an hourly
     /// range beyond 31 days is refused as invalid.
     ///
     /// # Errors
@@ -76,6 +95,63 @@ mod pg_tests {
         let agent =
             ().serve_with_lifecycle(transport(&server, key(&admin)?, None)?, discover())
                 .await?;
+
+        let http = client(&server, key(&admin)?)?;
+        let labels = Bifrost::connect_with(
+            &http,
+            BifrostOptions {
+                table: Some(TableConfig::from_json_schema(
+                    "bifrost.datasets.usage_labels",
+                    &json!({
+                        "type": "object",
+                        "properties": { "label": { "type": "string" } },
+                        "required": ["label"],
+                    }),
+                )?),
+                ..BifrostOptions::default()
+            },
+        )
+        .await?;
+        labels.register().await?;
+        for label in ["a", "bb", "ccc"] {
+            labels.insert(
+                serde_json::to_vec(&json!({ "label": label }))?,
+                Correlation::default(),
+            )?;
+        }
+        labels.shutdown().await?;
+        server.project_usage().await?;
+
+        let daily = structured(agent.call_tool(read_days()?).await?)?;
+        assert_eq!(
+            daily["granularity"], "day",
+            "the default granularity is day"
+        );
+        let custom = daily["totals"]
+            .as_array()
+            .ok_or("totals is an array")?
+            .iter()
+            .find(|total| total["source"] == "custom_data")
+            .ok_or("custom_data is reported")?;
+        assert_eq!(
+            (&custom["bytes"], &custom["rows"]),
+            (&json!(6), &json!(3)),
+            "each label counts once at its UTF-8 length"
+        );
+        let buckets: Vec<_> = daily["buckets"]
+            .as_array()
+            .ok_or("buckets is an array")?
+            .iter()
+            .filter(|bucket| bucket["source"] == "custom_data")
+            .map(|bucket| (bucket["bytes"].clone(), bucket["rows"].clone()))
+            .collect();
+        assert_eq!(buckets, [(json!(6), json!(3))]);
+        assert_eq!(daily["freshness"]["pending_summaries"], 0);
+        assert!(
+            daily["storage"]["stored_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+        );
 
         let report = structured(agent.call_tool(read(2)?).await?)?;
         assert_eq!(report["meter_version"], 1);

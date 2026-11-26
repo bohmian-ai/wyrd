@@ -56,6 +56,8 @@
   const p = $derived(data.period);
   const report = $derived(data.report);
   const view = $derived(page.url.searchParams.get('view') === 'table' ? 'table' : 'chart');
+  /** Sources the chart legend hides; kept here so Table then Chart keeps the selection. */
+  let hidden = $state<ReadonlySet<string>>(new Set());
   const open = $derived(data.now < p.end);
   const days = $derived(Array.from({ length: Math.round((p.end - p.start) / DAY) }, (_, d) => p.start + d * DAY));
   const partial = $derived(open ? Math.floor((data.now - p.start) / DAY) : -1);
@@ -136,7 +138,7 @@
     </header>
     {#if view === 'chart'}
       <div class="cardbody">
-        <StackedBars label="Accepted ingress per day, {monthName(p.start)}" slots={days} {series} xFormat={day} yFormat={axis} unit={scale[1]} {partial} />
+        <StackedBars label="Accepted ingress per day, {monthName(p.start)}" slots={days} {series} xFormat={day} yFormat={axis} unit={scale[1]} {partial} bind:hidden />
       </div>
     {:else}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->

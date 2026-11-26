@@ -2,7 +2,7 @@
   Stacked bars per period slot. Each series has a colour and a fill pattern (solid, hatched, dotted, ruled),
   repeated in its legend button; pressing a legend button hides or shows that series, and the last shown series
   stays. A slot whose values are all `null` (not counted yet) draws no bar, never a zero-height bar; the `partial`
-  slot carries a dashed outline and its label.
+  slot carries a dashed outline and its label. Bind `hidden` to keep the selection across the chart's unmount.
 -->
 <script module lang="ts">
   let instances = 0;
@@ -39,7 +39,8 @@
     yFormat,
     unit,
     partial = -1,
-    height = 200
+    height = 200,
+    hidden = $bindable(new Set())
   }: {
     label: string;
     /** Slot starts, epoch milliseconds. */
@@ -50,10 +51,11 @@
     unit: string;
     partial?: number;
     height?: number;
+    /** Keys of the series the legend hides. */
+    hidden?: ReadonlySet<string>;
   } = $props();
   const id = `sb${++instances}`;
   let width = $state(0);
-  let hidden = $state<ReadonlySet<string>>(new Set());
   const toggle = (key: string) => {
     const next = new Set(hidden);
     if (next.has(key)) next.delete(key);

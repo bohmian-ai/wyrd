@@ -113,6 +113,20 @@ export declare class NativeWyrdTestServer {
    */
   flushBifrost(): void
   /**
+   * Publish every accepted row and record its usage, so a following usage
+   * read reports it.
+   *
+   * Runs the production usage projector, which the pod otherwise runs every
+   * minute, until every published summary is recorded.
+   *
+   * # Errors
+   *
+   * Throws a `WyrdError`-shaped error when the harness is closed, the rows
+   * cannot publish, or a summary is still unrecorded after the harness
+   * bound.
+   */
+  projectUsage(): void
+  /**
    * Bring binding `binding_id`'s schedule cursor to database time, so the
    * verification runtime schedules its next occurrence now.
    *

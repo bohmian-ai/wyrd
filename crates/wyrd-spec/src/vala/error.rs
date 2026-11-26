@@ -433,6 +433,60 @@ pub enum BifrostError {
         table: String,
     },
 
+    /// The table declares no expiration, so it accepts no policy.
+    #[error("table does not support expiration: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED",
+        status = 400,
+        title = "Table does not support expiration",
+        remediation = "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy."
+    )]
+    ExpirationNotSupported {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The table's horizon is owned by deployment configuration.
+    #[error("table expiration is deployment-owned: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED",
+        status = 403,
+        title = "Table expiration is deployment-owned",
+        remediation = "This table's horizon is set by deployment configuration; ask the deployment operator to change it."
+    )]
+    ExpirationDeploymentOwned {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The horizon amount is outside its unit's accepted range.
+    #[error("expiration horizon out of range for table: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_HORIZON_INVALID",
+        status = 400,
+        title = "Expiration horizon out of range",
+        remediation = "Send an amount from 1 to 36500 days or 1 to 1200 months."
+    )]
+    ExpirationHorizonInvalid {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The horizon is shorter than the table's declared minimum.
+    #[error("expiration horizon below the table minimum: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM",
+        status = 400,
+        title = "Expiration horizon below minimum",
+        remediation = "Send a horizon at least as long as the minimum reported for this table."
+    )]
+    ExpirationBelowMinimum {
+        /// Fully-qualified table name.
+        table: String,
+        /// Shortest horizon the table accepts.
+        minimum: crate::vala::expiration::ExpirationHorizon,
+    },
+
     /// The Arrow schema fingerprint does not match the registered table schema.
     #[error("schema fingerprint mismatch for table: {table}")]
     #[wyrd_error(

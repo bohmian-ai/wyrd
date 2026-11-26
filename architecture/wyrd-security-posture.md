@@ -1183,6 +1183,14 @@ is not an SSRF control.
 - `OperatorPool` is restricted to named platform operations whose owner checks
   tenant equality, lease generation, and fence before mutation. It is not a
   generic query escape hatch.
+- Table expiration policies are tenant state under forced RLS. Only
+  `table_expiration:write`, held by the tenant `admin` role, sets or clears
+  one, and `table_expiration:read` lists them; each decision is audited. A
+  tenant credential can name only its own registered tables, receives the
+  tenant-scoped *not found* for any other, and cannot change a
+  deployment-configured horizon. Forge alone enumerates policies across
+  tenants, through one named `OperatorPool` read, and re-reads a table's
+  policy under its claim before removing data.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not

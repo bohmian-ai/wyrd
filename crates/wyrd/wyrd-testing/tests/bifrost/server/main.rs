@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 mod audit_retention;
+mod expiration;
 mod observe_ingest;
 mod owner_inspection;
 mod platform_telemetry;

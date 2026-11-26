@@ -211,6 +211,13 @@ impl QueryProfile {
     /// The finished document of an execution that ended with `outcome` on
     /// `query_class`, recorded in history the first time it is produced.
     ///
+    /// History fails closed: an execution that relied on more distinct
+    /// source permissions than one document carries
+    /// ([`MAX_QUERY_PROFILE_SOURCE_PERMISSIONS`]) is not recorded, because a
+    /// reopen checks only the retained set and a truncated set would let a
+    /// reader keep access after an omitted source is revoked. The caller's
+    /// own terminal still carries the bounded document.
+    ///
     /// Returns `None` when profiling was not requested or the document was
     /// already finished.
     pub(crate) fn finish(
@@ -223,7 +230,16 @@ impl QueryProfile {
         }
         let document = self.document(outcome, query_class)?;
         if let Some(recording) = &self.recording {
-            (recording.recorder)(recording.tenant, recording.attribution, &document);
+            let sources = self.distinct_sources().len();
+            if sources <= MAX_QUERY_PROFILE_SOURCE_PERMISSIONS {
+                (recording.recorder)(recording.tenant, recording.attribution, &document);
+            } else {
+                tracing::warn!(
+                    request_id = %document.request_id,
+                    sources,
+                    "Oracle did not retain a profile whose source permissions exceed one document"
+                );
+            }
         }
         Some(document)
     }
@@ -379,13 +395,7 @@ impl QueryProfile {
             })
             .collect();
         let coverage = graph.coverage(outcome);
-        let mut source_permissions = self
-            .sources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        source_permissions.sort_by_key(ToString::to_string);
-        source_permissions.dedup();
+        let mut source_permissions = self.distinct_sources();
         source_permissions.truncate(MAX_QUERY_PROFILE_SOURCE_PERMISSIONS);
         Some(QueryExecutionProfile {
             version: QUERY_EXECUTION_PROFILE_VERSION,
@@ -400,6 +410,21 @@ impl QueryProfile {
             coverage,
             source_permissions,
         })
+    }
+
+    /// Every distinct permission the execution's reads relied on, in a
+    /// stable order.
+    fn distinct_sources(&self) -> Vec<wyrd_runtime::Permission> {
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Display omits a scope's object, so the order keys on every field;
+        // equal permissions are then adjacent for `dedup`.
+        sources.sort_by_cached_key(|permission| format!("{permission:?}"));
+        sources.dedup();
+        sources
     }
 
     /// Collects every event: the Oracle's steps, then each operator's metrics.
@@ -941,5 +966,71 @@ mod tests {
             document.coverage.metrics,
             QueryProfileCompleteness::Unavailable
         );
+    }
+    /// History retains a document only when it holds every source permission
+    /// the execution relied on: below and at the bound it is recorded whole,
+    /// beyond it the caller's terminal keeps the bounded document and history
+    /// records nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a set beyond the bound is recorded or one within it is not.
+    #[test]
+    fn history_records_only_complete_source_permissions() {
+        use std::sync::Mutex;
+
+        use wyrd_runtime::{CardPermissionScope, Permission, PermissionScope};
+        use wyrd_spec::DataTenantId;
+        use wyrd_spec::auth::Attribution;
+        use wyrd_spec::envelope::CardKind;
+        use wyrd_spec::ids::CardName;
+        use wyrd_spec::vala::query_profile::MAX_QUERY_PROFILE_SOURCE_PERMISSIONS;
+
+        for count in [
+            MAX_QUERY_PROFILE_SOURCE_PERMISSIONS - 1,
+            MAX_QUERY_PROFILE_SOURCE_PERMISSIONS,
+            MAX_QUERY_PROFILE_SOURCE_PERMISSIONS + 1,
+        ] {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&recorded);
+            let profile = QueryProfile::requested(Some(wyrd_spec::request_id::RequestId::now_v7()))
+                .recorded_by(
+                    Arc::new(move |_, _, document| {
+                        sink.lock().expect("recorded").push(document.clone());
+                    }),
+                    DataTenantId::new_v7(),
+                    Attribution::unresolved(),
+                );
+            let sources = (0..count).map(|index| {
+                Permission::executions_read_any().at(PermissionScope::Card(
+                    CardPermissionScope::family(
+                        CardKind::Service,
+                        CardName::new(format!("service-{index}")).expect("card name"),
+                    ),
+                ))
+            });
+            // Each permission twice: duplicates never count toward the bound.
+            profile
+                .sources
+                .lock()
+                .expect("sources")
+                .extend(sources.clone().chain(sources));
+
+            let document = profile
+                .finish(QueryTerminalOutcome::Success, QueryClass::Interactive)
+                .expect("a requested profile has a document");
+
+            document.validate().expect("the document is within bounds");
+            assert_eq!(
+                document.source_permissions.len(),
+                count.min(MAX_QUERY_PROFILE_SOURCE_PERMISSIONS)
+            );
+            let recorded = recorded.lock().expect("recorded");
+            if count <= MAX_QUERY_PROFILE_SOURCE_PERMISSIONS {
+                assert_eq!(*recorded, vec![document], "{count} sources are retained");
+            } else {
+                assert!(recorded.is_empty(), "{count} sources must not be retained");
+            }
+        }
     }
 }

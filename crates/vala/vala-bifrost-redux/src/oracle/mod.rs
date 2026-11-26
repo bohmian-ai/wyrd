@@ -4008,6 +4008,29 @@ pub(super) fn authorize_resolved_tables(
     Ok(())
 }
 
+/// `exprs` joined by OR as a balanced tree, or `None` when there are none.
+///
+/// A reader's visible parents are one disjunct per Card grant. A left-deep
+/// chain nests one level per grant, and planning recurses through every
+/// level, so a principal with many grants could exhaust a worker's stack;
+/// pairing halves the depth each round, keeping it logarithmic.
+fn any_of(
+    mut exprs: Vec<datafusion::logical_expr::Expr>,
+) -> Option<datafusion::logical_expr::Expr> {
+    while exprs.len() > 1 {
+        let mut paired = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut items = exprs.into_iter();
+        while let Some(left) = items.next() {
+            paired.push(match items.next() {
+                Some(right) => left.or(right),
+                None => left,
+            });
+        }
+        exprs = paired;
+    }
+    exprs.pop()
+}
+
 /// Limits every scan of a managed `bifrost.verification` table to the rows
 /// whose trusted parent the principal's execution read reaches; Card read at
 /// a scope compiles to execution read at the same scope.
@@ -4068,21 +4091,23 @@ pub(super) fn restrict_verification_rows(
                 .build()
                 .map(Transformed::yes);
         };
-        let visible = objects
-            .iter()
-            .map(|scope| {
-                let family = column(SUBJECT_KIND)
-                    .eq(lit(scope.kind().wire_name()))
-                    .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
-                match scope {
-                    wyrd_runtime::CardPermissionScope::Family { .. } => family,
-                    wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
-                        family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+        let visible = any_of(
+            objects
+                .iter()
+                .map(|scope| {
+                    let family = column(SUBJECT_KIND)
+                        .eq(lit(scope.kind().wire_name()))
+                        .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
+                    match scope {
+                        wyrd_runtime::CardPermissionScope::Family { .. } => family,
+                        wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
+                            family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+                        }
                     }
-                }
-            })
-            .reduce(Expr::or)
-            .map_or_else(|| lit(false), |visible| known.and(visible));
+                })
+                .collect(),
+        )
+        .map_or_else(|| lit(false), |visible| known.and(visible));
         let masked = scan
             .projected_schema
             .fields()

@@ -355,6 +355,122 @@ async fn prove_history_authority() -> Result<(), JourneyError> {
     Ok(())
 }
 
+/// An execution that relied on more source permissions than one retained
+/// document carries succeeds with its bounded terminal profile, but is never
+/// reopenable from history, even by an administrator holding every right: a
+/// truncated set would keep admitting readers after an omitted source was
+/// revoked.
+///
+/// # Panics
+///
+/// Panics when the overflowing profile is retained or the query fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn profile_history_never_retains_an_incomplete_source_set() {
+    prove_incomplete_sources_not_retained()
+        .await
+        .expect("incomplete source history journey");
+}
+
+/// Drives [`profile_history_never_retains_an_incomplete_source_set`].
+///
+/// # Errors
+///
+/// Returns the first claim that broke.
+async fn prove_incomplete_sources_not_retained() -> Result<(), JourneyError> {
+    use wyrd_runtime::{CardPermissionScope, PermissionScope};
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::ids::CardName;
+    use wyrd_spec::vala::query_profile::MAX_QUERY_PROFILE_SOURCE_PERMISSIONS;
+
+    let server = WyrdTestServer::builder().start_bound().await?;
+    let tenant = server.data_tenant_id();
+    for (namespace, name) in [("verification", "results"), ("logs", "records")] {
+        server
+            .ensure_builtin_table_for_test(tenant, namespace, name)
+            .await?;
+    }
+    // One past the bound: each Card family's execution read is a distinct
+    // source permission of a verification read.
+    let mut sources = Vec::new();
+    for index in 0..=MAX_QUERY_PROFILE_SOURCE_PERMISSIONS {
+        sources.push(Permission::executions_read_any().at(PermissionScope::Card(
+            CardPermissionScope::family(
+                CardKind::Service,
+                CardName::new(format!("profiled-service-{index}"))?,
+            ),
+        )));
+    }
+    let admission = Permission {
+        resource: wyrd_runtime::Resource::BifrostQuery,
+        action: wyrd_runtime::Action::Read,
+        scope: wyrd_runtime::PermissionScope::Bifrost(
+            wyrd_runtime::BifrostPermissionScope::Schema(wyrd_runtime::BifrostSchemaScope {
+                catalog: "bifrost".to_owned(),
+                schema: "logs".to_owned(),
+            }),
+        ),
+    };
+    server.seed_role("profile_many_sources", &sources).await?;
+    server.seed_role("profile_admission", &[admission]).await?;
+    let creator = server
+        .bootstrap_service_in_tenant(
+            tenant,
+            "profile-many-sources",
+            &["profile_many_sources", "profile_admission"],
+        )
+        .await?;
+    let creator_client = client_from_bootstrap(&server, creator)?;
+    let creator_bifrost = Bifrost::query_only(&creator_client);
+    let admin = server
+        .bootstrap_service_in_tenant(tenant, "profile-sources-admin", &["admin"])
+        .await?;
+    let admin_client = client_from_bootstrap(&server, admin)?;
+    let admin_bifrost = Bifrost::query_only(&admin_client);
+
+    let overflowing = creator_bifrost
+        .sql_profiled(
+            "SELECT COUNT(*) AS results FROM bifrost.verification.results",
+            &[],
+        )
+        .await?;
+    if overflowing.terminal().outcome != QueryTerminalOutcome::Success {
+        return Err(format!("the query ended {:?}", overflowing.terminal().outcome).into());
+    }
+    let profile = overflowing
+        .terminal()
+        .profile
+        .as_deref()
+        .ok_or("the terminal carried no profile")?;
+    if profile.source_permissions.len() != MAX_QUERY_PROFILE_SOURCE_PERMISSIONS {
+        return Err(format!(
+            "the terminal profile carried {} source permissions",
+            profile.source_permissions.len()
+        )
+        .into());
+    }
+    let overflowing_id = profile.request_id.clone();
+    // A later profile is recorded, so the earlier one had its chance.
+    let witness = profiled_id(
+        &admin_bifrost
+            .sql_profiled("SELECT COUNT(*) AS records FROM bifrost.logs.records", &[])
+            .await?,
+    )?;
+    await_recorded(&admin_bifrost, &witness).await?;
+    expect_code(
+        admin_bifrost.profile(&overflowing_id).await,
+        NOT_FOUND,
+        "administrator",
+    )?;
+    expect_code(
+        creator_bifrost.profile(&overflowing_id).await,
+        NOT_FOUND,
+        "creator",
+    )?;
+    server.shutdown().await?;
+    Ok(())
+}
+
 /// A profile recorded before the deployment's visibility window is no
 /// longer reopenable, while a newer one still is.
 ///

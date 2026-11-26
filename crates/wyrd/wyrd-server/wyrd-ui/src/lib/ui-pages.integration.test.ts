@@ -2732,6 +2732,99 @@ reviewing('TASK-006: an approver reads each waiting approval in the execution pa
   }
 });
 
+reviewing('a person reads a completed code review report in the execution page and assesses one finding through its form, and a viewer only reads it', async ({ server }) => {
+  // Setup: `reports-findings` ran directly for the `review-desk` Service; its `review` step answered one code review report with finding F-1.
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'feedback_ui_admin');
+  const viewerKey = server.bootstrapService(['viewer'], 'feedback_ui_viewer');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  const receipt = await cards.declareFromPath(fixture('cards/finding_feedback/review-desk.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-review-desk-'));
+  await cards.pull(receipt.root, bundle);
+  const root = declared(receipt);
+  const { key } = await runtimeAccount({ kind: 'Service', name: root.name });
+  const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key, workloadUid: root.uid }) });
+  await desk.startBifrost();
+  const { execution_id: executionId, outcome } = await desk.run('agent').observe.verify('reports-findings', { answer: 2 });
+  await desk.shutdown();
+  server.flushBifrost();
+  expect(outcome.verdict).toBe('passed');
+  const execution = await verify.Execution.connect(executionId, { client: admin });
+  const before = (await execution.details()).outcome;
+  const target = { step: 'review', finding: 'F-1' };
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const opened = `${base}/verify/executions/${executionId}?node=report&finding=F-1`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+
+    // The finding named in the link is the one open, with an empty form whose choice is required.
+    await page.goto(opened);
+    const finding = page.locator('[data-finding="F-1"]');
+    await expect.poll(() => finding.getAttribute('open')).not.toBeNull();
+    const form = finding.locator('[data-feedback-form]');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    expect(await form.getByRole('alert').textContent()).toContain('Choose an assessment before submitting.');
+    expect((await execution.findingFeedback(target)).mine).toBeUndefined();
+
+    // A first save is stored and read back after reload as revision 1, for this exact finding.
+    await form.getByLabel('Incorrect').check();
+    await form.getByLabel('Note (optional)').fill('Working is shown.');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    const saved = finding.locator('[data-feedback-saved]');
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 1');
+    await page.reload();
+    expect(await saved.locator('[data-feedback-assessment]').getAttribute('data-feedback-assessment')).toBe('incorrect');
+    expect(await saved.locator('[data-feedback-note]').textContent()).toBe('Working is shown.');
+    expect(await saved.locator('[data-feedback-target]').textContent()).toBe(`${executionId} · steps.review.output · F-1`);
+    await captureRepositories(page, 'execution-report-feedback-saved');
+
+    // Changing it names the revision read, so it becomes revision 2.
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Correct', { exact: true }).check();
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 2');
+
+    // Saved elsewhere meanwhile, a change from this stale page conflicts and overwrites nothing; a reload offers the newer value to correct.
+    const newer = await execution.saveFindingFeedback({ target, assessment: 'not_actionable', expected_revision: 2 });
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Incorrect').check();
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => finding.textContent(), { timeout: 30_000 }).toContain('WYRD_VERIFICATION_409_FEEDBACK_CONFLICT');
+    expect((await execution.findingFeedback(target)).mine).toEqual(newer);
+    await page.reload();
+    expect(await saved.textContent()).toContain('revision 3');
+
+    // A viewer reads the assessment as another reviewer's. The server refuses the viewer's save, which stores nothing, and the form becomes read only.
+    const viewer = await signIn(browser, bff.url, tenant, viewerKey);
+    await viewer.goto(opened);
+    const theirs = viewer.locator('[data-finding="F-1"]');
+    await expect.poll(() => theirs.locator('[data-feedback-others]').textContent()).toContain('Not actionable');
+    await theirs.getByLabel('Correct', { exact: true }).check();
+    await theirs.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => theirs.textContent(), { timeout: 30_000 }).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await theirs.locator('[data-feedback-form]').count()).toBe(0);
+    expect(await theirs.locator('[data-feedback-readonly]').count()).toBe(1);
+    expect((await execution.findingFeedback(target)).others).toEqual([]);
+    await captureRepositories(viewer, 'execution-report-feedback-viewer');
+
+    // An unknown finding is reported missing, and no other finding opens in its place.
+    await page.goto(`${base}/verify/executions/${executionId}?node=report&finding=F-9`);
+    await expect.poll(() => page.locator('[data-finding-missing]').count()).toBe(1);
+    expect(await page.locator('details.finding[data-finding][open]').count()).toBe(0);
+
+    // Feedback never changes the report or its verdict.
+    expect((await execution.details()).outcome).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
 async function connectGithub(page: Page, base: string) {
   await page.goto(`${base}/settings/integrations/github`);
   await page.getByRole('button', { name: 'Connect GitHub' }).click();

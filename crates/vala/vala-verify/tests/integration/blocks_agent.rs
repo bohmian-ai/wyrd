@@ -688,6 +688,194 @@ async fn every_tool_capable_provider_carries_the_controls() {
     }
 }
 
+/// A selected external tool whose description and schema name sentinel
+/// `index`, so any leak of it into a request is visible.
+struct Sentinel(usize);
+
+#[async_trait]
+impl AgentTool for Sentinel {
+    /// A shared name; each binding names its own upstream tool.
+    fn name(&self) -> &'static str {
+        "sentinel"
+    }
+
+    /// A fixed description.
+    fn description(&self) -> &'static str {
+        "sentinel catalog entry"
+    }
+
+    /// A schema with this sentinel's own property.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {format!("sentinel_field_{}", self.0): {}}})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({}))
+    }
+}
+
+/// A toolset binding [`FixedRead`] and the given number of selected
+/// sentinel external tools of one registered `Mcp` Card.
+struct SentinelToolset(usize);
+
+#[async_trait]
+impl AgentToolset for SentinelToolset {
+    /// Open a session holding [`FixedRead`] and the sentinels.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool or the fixed UID
+    /// is invalid.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(FixedRead))
+            .expect("one tool registers");
+        let card: CardRef = serde_json::from_value(json!({
+            "kind": "Mcp", "name": "sentinels", "version": "1.0.0",
+            "uid": "01900000-0000-7000-8000-000000000002",
+        }))
+        .expect("a fixed Card reference");
+        let external = (0..self.0)
+            .map(|index| vala_verify::blocks::ExternalBinding {
+                tool: wyrd_spec::card::agent::ExternalTool {
+                    mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
+                    tool: format!("sentinel_{index:03}"),
+                },
+                card: card.clone(),
+                inner: Arc::new(Sentinel(index)),
+            })
+            .collect();
+        Ok(ToolSession::new(registry, limits(), Box::new(())).with_external(external))
+    }
+}
+
+/// Growing an Agent's selected catalog leaves its prepared provider request
+/// unchanged, while every entry stays reachable through bounded search.
+///
+/// The same `fs.read` Agent runs once with no extra tools and once with 200
+/// selected sentinel tools; each first asks `wyrd_search_tools` for
+/// sentinels, then answers. The two first requests send identical tool
+/// definitions and messages and name no sentinel. The search over 200
+/// returns a bounded page of 20 sentinels with a cursor for the rest; over
+/// none it returns no entries.
+///
+/// # Panics
+/// Panics when a step fails or an assertion above does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grown_catalog_leaves_the_prepared_request_unchanged() {
+    let search = || {
+        ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
+            id: "resp_search".to_owned(),
+            object: "chat.completion".to_owned(),
+            created: 0,
+            model: "gpt-test".to_owned(),
+            choices: vec![OpenAiChatChoice {
+                index: 0,
+                message: OpenAiChatMessage {
+                    role: "assistant".to_owned(),
+                    tool_calls: Some(vec![OpenAiToolCall {
+                        id: "call_search".to_owned(),
+                        kind: "function".to_owned(),
+                        function: OpenAiToolFunctionCall {
+                            name: "wyrd_search_tools".to_owned(),
+                            arguments: json!({"query": "sentinel", "limit": 20}).to_string(),
+                        },
+                    }]),
+                    ..Default::default()
+                },
+                finish_reason: Some("tool_calls".to_owned()),
+                logprobs: None,
+            }],
+            usage: None,
+            system_fingerprint: None,
+            service_tier: None,
+        })
+    };
+    let mut prepared = Vec::new();
+    let mut pages = Vec::new();
+    for sentinels in [0, 200] {
+        let (executor, provider) = recording(vec![search(), openai_text_response("done")]);
+        let executor = executor.with_toolset(Arc::new(SentinelToolset(sentinels)));
+        step_recording(
+            &executor,
+            &agent(text_prompt(), &["fs.read"]),
+            input("document", json!("report")),
+            &ToolCallsOwner::default(),
+        )
+        .await
+        .expect("the step runs");
+        let requests = provider.requests.lock().expect("unpoisoned").clone();
+        let first = serde_json::to_value(&requests[0]).expect("request serializes");
+        assert!(
+            !first.to_string().contains("sentinel"),
+            "{sentinels}: no sentinel reaches the first request"
+        );
+        prepared.push((
+            first["body"]["tools"].clone(),
+            first["body"]["messages"].clone(),
+        ));
+        let follow_up = serde_json::to_value(&requests[1]).expect("request serializes");
+        let result = follow_up["body"]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["tool_call_id"] == "call_search")
+            .expect("the search result is sent")["content"]
+            .clone();
+        let text = result
+            .as_str()
+            .map_or_else(|| result.to_string(), str::to_owned);
+        let page: Value = serde_json::from_str(&text).expect("the page is JSON");
+        pages.push(page);
+    }
+    assert_eq!(
+        prepared[0], prepared[1],
+        "the prepared request does not grow"
+    );
+    let found = |page: &Value| -> Vec<String> {
+        page["tools"]
+            .as_array()
+            .expect("a page of tools")
+            .iter()
+            .filter_map(|tool| tool["tool"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(found(&pages[0]), Vec::<String>::new(), "{}", pages[0]);
+    assert!(pages[0]["next_cursor"].is_null(), "{}", pages[0]);
+    let page = found(&pages[1]);
+    assert_eq!(page.len(), 20, "{}", pages[1]);
+    assert!(
+        page.iter()
+            .all(|tool| tool.starts_with("sentinels.sentinel_")),
+        "{page:?}"
+    );
+    assert!(
+        pages[1]["next_cursor"].is_string(),
+        "the rest are a cursor away: {}",
+        pages[1]
+    );
+}
+
 /// A toolset whose `fs.read` returns an image beside its text, and which
 /// binds `shared` external tools under one catalog ID.
 struct MediaToolset {

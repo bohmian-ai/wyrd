@@ -90,8 +90,9 @@ Run Cargo-backed commands sequentially across agents sharing a checkout or
 
 ### Named tests
 
-A specifically named test runs through its exact command, never only through a
-package-wide lane:
+A specifically named test runs through an exact focused selection, never only
+through a package-wide lane. Related named tests may share one invocation, for
+example a nextest filter joining exact `test(=...)` expressions with `or`:
 
 ```bash
 mise exec -- cargo nextest run --locked -p <crate> --lib \
@@ -103,7 +104,7 @@ mise exec -- cargo nextest run --locked -p <crate> --test <target> \
 Confirm target and test names from source or `mise exec -- cargo nextest list`.
 For new tests, planning identifies the test owner, tier, existing runner and
 needed setup without inventing names or selectors. After adding a test, the
-implementer confirms and records its actual focused command before RED.
+implementer confirms and records its actual focused command.
 Include the repository-managed setup wrapper, or use the narrowest
 environment-owning `mise` task, when the test needs Postgres, storage
 emulators, or a live server. Never use a positional filter that can pass after

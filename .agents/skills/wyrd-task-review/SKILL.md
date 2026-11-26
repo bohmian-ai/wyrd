@@ -129,11 +129,12 @@ and the fix must sit at the shared owner. Check diagnostic requirements from
 `wyrd-implement` for unexpected failures; an expected TDD RED is not such a
 failure. A required diagnostician diagnoses causes, not acceptance.
 
-Record behavioral verification and TDD compliance separately. RED evidence
-must show the expected missing behavior before production changes; compilation
-or setup errors do not establish RED. Later mutation checks may strengthen
-assertions but cannot establish test-first history. Preserve TDD violations in
-the verdict; never require historical RED or production churn to repair them.
+Assess required behavioral proof, not a per-scenario TDD compliance verdict.
+Batching related scenarios or writing production before a failing test is not
+itself a defect under the current workflow. Preserve historical execution
+records honestly; compilation or setup errors do not establish behavioral RED.
+Never demand historical RED, production churn, or new runtime scaffolding to
+satisfy superseded execution-order mechanics in older packets.
 
 ## Coverage and findings
 
@@ -209,12 +210,11 @@ convergence assessment, not an automatic PASS, round limit, or approval gate.
 Write `verdict.md` with immutable identities, review scope, authority references,
 reviewer/boundary assignments, reconciled coverage matrix, validated finding
 references, verification limits, prior closure, and any convergence assessment.
-Report behavioral verification and TDD compliance separately. Return:
+Report behavioral verification and material execution limits. Return:
 
 - `PASS`: every assigned requirement and applicable invariant has credible
   implementation and proof, non-goals remain excluded, required independent
-  coverage is complete, and no validated blocking finding remains. Preserve any
-  recorded TDD violation; behavioral acceptance does not erase process history.
+  coverage is complete, and no validated blocking finding remains.
 - `FIX_REQUIRED`: validated implementation defects, evidence gaps, or mandatory
   gate violations remain within settled approved behavior.
 - `SPEC_REVISION_REQUIRED`: approved behavior needs clarification or correction

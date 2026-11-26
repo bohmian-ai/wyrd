@@ -4,13 +4,21 @@
 -->
 <script lang="ts">
   import type { ActionProps, CardRef } from '../contract.js';
-  import type { RelationshipListProps } from '../cards.js';
+  import type { CardRelationship, RelationshipListProps } from '../cards.js';
   import { fmtCardRef } from '../format.js';
   import ActionNote from './ActionNote.svelte';
   import EmptyState from './EmptyState.svelte';
   import Panel from './Panel.svelte';
 
-  let { input, result, actions = {}, onaction }: RelationshipListProps & ActionProps = $props();
+  interface Props {
+    /**
+     * The host's name for one edge, such as "component of"; undefined keeps
+     * the alias or the direction. Only words: the edge itself is the server's.
+     */
+    label?: (direction: 'references' | 'used by', relationship: CardRelationship) => string | undefined;
+  }
+
+  let { input, result, actions = {}, onaction, label }: RelationshipListProps & ActionProps & Props = $props();
 
   const state = $derived(actions['card.open']);
   const disabled = $derived(!onaction || state?.state === 'pending' || state?.state === 'unavailable');
@@ -30,9 +38,10 @@
     <ul class="flush">
       {#each groups as [edge, refs] (edge)}
         {#each refs as relationship (fmtCardRef(relationship.ref))}
+          {@const named = label?.(edge, relationship) ?? relationship.alias ?? edge}
           <li>
-            <button type="button" {disabled} aria-label="{relationship.alias ?? edge} {fmtCardRef(relationship.ref)}" onclick={() => open(relationship.ref)}>
-              <span class="edge">{relationship.alias ?? edge}</span>
+            <button type="button" {disabled} aria-label="{named} {fmtCardRef(relationship.ref)}" onclick={() => open(relationship.ref)}>
+              <span class="edge">{named}</span>
               <span class="kind">{relationship.ref.kind}</span>
               <span class="ref">{relationship.ref.name}@{relationship.ref.version}</span>
             </button>

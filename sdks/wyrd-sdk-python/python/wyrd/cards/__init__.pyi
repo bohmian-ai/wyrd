@@ -663,6 +663,23 @@ class Cards:
         """
         ...
 
+    def inventory(self) -> CardInventory:
+        """Count the Card versions you may read, per kind, with the newest.
+
+        The counts cover exactly the versions `list` returns to you,
+        prereleases included and deleted versions absent, in the server's
+        display order: Verifier, Service, Agent, Prompt, Model, Data, then
+        any other kind.
+
+        Returns:
+            The per-kind counts and the newest registrations.
+
+        Raises:
+            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` when you hold no
+                Card read grant, or the server request's error.
+        """
+        ...
+
     def resolve_latest(self, kind: CardKind | str, name: str) -> CardRef:
         """Resolve the latest Active version of one named Card.
 
@@ -1262,6 +1279,18 @@ class CardList:
     refs: list[CardRef]
     next_cursor: str | None
 
+class CardInventory:
+    """The Card versions you may read, counted per kind, with the newest.
+
+    Attributes:
+        counts: ``(kind, count)`` for each kind holding a readable version,
+            in the server's display order.
+        recent: the newest readable registrations, newest first.
+    """
+
+    counts: list[tuple[CardKind, int]]
+    recent: list[CardSummary]
+
 class DeclarationOutcome:
     """Server-derived result for one declared Card.
 
@@ -1313,6 +1342,7 @@ __all__ = [
     "PromptCardRegistry",
     "CardSummary",
     "CardList",
+    "CardInventory",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

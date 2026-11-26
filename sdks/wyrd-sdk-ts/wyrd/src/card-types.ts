@@ -882,9 +882,43 @@ export interface CardDeclarationOutcome {
 }
 
 /**
+ * The caller's readable Card inventory at a glance.
+ *
+ * Counts and the newest registrations cover exactly the versions the
+ * caller's `cards:read` grants make visible, the same ones a Card listing
+ * returns: deleted versions are absent and prereleases are present.
+ */
+export interface CardInventoryResponse {
+  /**
+   * One count per kind holding at least one readable version, in display
+   * order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+   * kind by kind name.
+   */
+  readonly counts: readonly CardKindCount[];
+  /**
+   * The most recently registered readable versions, newest first.
+   */
+  readonly recent: readonly CardSummary[];
+}
+
+/**
  * Wyrd Card kind.
  */
 export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
+
+/**
+ * How many listed Card versions of one kind the caller may read.
+ */
+export interface CardKindCount {
+  /**
+   * Readable, non-deleted versions of this kind, prereleases included.
+   */
+  readonly count: number;
+  /**
+   * Card kind.
+   */
+  readonly kind: CardKind;
+}
 
 /**
  * Server-managed lifecycle state for a Card.

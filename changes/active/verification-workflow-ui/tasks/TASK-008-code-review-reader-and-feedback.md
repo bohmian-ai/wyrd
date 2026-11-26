@@ -323,10 +323,32 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    inserted result or new signup substitutes. Failures stay visible. Tier:
    development startup and actual production browser/backend walkthrough. This is
    one inspection/verification scenario, not TASK-008's primary outcome.
-   **Evidence:** NOT RUN. `dev:full` registers the demo repository only against a
-   real GitHub App; running the canonical review automatically needs a GitHub App
-   and model mock inside `dev:full`. Not built: maintainer decision pending (the
-   uncommitted `dev:review` harness uses a test server and is not adopted).
+   **Evidence:** PASS. Without `WYRD_GITHUB_APP_ID`, `dev:full` starts the local
+   GitHub App `target/debug/dev-github` (`wyrd-testing`'s `GithubAppMock` on
+   `127.0.0.1:8090`). It serves `bohmian-ai/wyrd-example-py` from the pinned
+   checkout through git, with pull request #1 from `a0763ff` into its parent
+   `3222cf1`, and writes the server's `WYRD_GITHUB_*` settings before the server
+   starts. Once the server is ready it connects tenant `dev` through the App's
+   install page with the dev admin key. `review_repository.py --review 1` then
+   declares the Repository through the SDK, requests the review with
+   `GithubConnection.review_pull_request`, waits for the verdict and prints the
+   links. MockServer's existing `[wyrd-demo-fail]` sweep and critic expectations
+   answer the model. Run with `mise.local.toml` ignored (no GitHub credentials):
+   `review       pull request #1 admitted: …/repositories/wyrd-example-py/pulls/1?set=…`
+   and `review       #1 failed; report …/verify/executions/<id>?node=report`.
+   The steps are `pr`, `sweeps` (8 items), `critic`, `consensus` and `report`, all
+   succeeded; the verdict is failed with "The review found critical or high
+   issues."; GitHub delivery shows delivered. The first run surfaced a real
+   failure, kept visible: the mock sent local-offset commit dates, extraction
+   refused them, and the verdict was inconclusive with that reason on `pr`. The
+   mock now writes UTC as GitHub does. Production browser (Playwright, signed in
+   as development / development-local): Repositories and Verify list
+   `wyrd-example-py`; the printed pull request link lists one review-set member
+   whose link opens the same execution as the printed report link; the report
+   shows the scripted summary, 1 high finding and complete coverage. Feedback
+   `Correct` with a note is saved and, after reload, reads `Correct · revision 1`
+   with its note. The scripted finding has no location, so this run does not
+   exercise inline placement (scenario 2 does).
 
 10. **Preserve live acceptance and honest closeout.** Basis: existing AC-009/011
     and TASK-004A's live developer scenario. Record actual GitHub App/installation/

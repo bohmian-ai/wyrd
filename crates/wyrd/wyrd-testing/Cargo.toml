@@ -161,5 +161,12 @@ name = "capacity"
 path = "src/bin/capacity/main.rs"
 bench = false
 
+# The loopback GitHub App `mise run dev:full` reviews its demo pull request
+# through when no real App is configured.
+[[bin]]
+name = "dev-github"
+path = "src/bin/dev_github.rs"
+bench = false
+
 [lints]
 workspace = true

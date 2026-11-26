@@ -627,6 +627,8 @@ approved spec and this task, including the clarified deadline, cache and spend
 paragraphs, and found no blocking internal ambiguity. This is a comprehension
 check only; implementation and behavioral verification remain pending.
 
+Approved basis for these waits: SPEC-wyrd-ui-refresh revision 5 REQ-018 ("A cache miss never refuses a valid call: it reads through once and fills"), which covers the usage view (N3), Card-kind and batch row/page metadata slots (F2, F7) and the tenant snapshot fill including its selected managed secret (N4: the remote KMS/Vault preparation is part of filling the snapshot the call needs, replacing the former 503); and the 2026-11-26 maintainer rulings in implementation-plan.md (Gateway caching; TASK-010 scope N3, N4, F2, F7). No other new PostgreSQL, Scribe, object-storage or Vault wait is added.
+
 Wait audit (implementation, r2): a hit on the snapshot, authority, root graph,
 API-key exchange, pinned catalog, usage view, Card kind or batch row/page slot
 issues no SQL, and the warm raw-key ingress request is now asserted to issue

@@ -13,7 +13,8 @@ use napi_derive::napi;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wyrd_client::rum::{
-    Rum, RumApplicationName, RumApplicationWrite, RumBatch, RumRange, RumSourceArtifactIdentity,
+    Rum, RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumRange,
+    RumSourceArtifactIdentity,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -148,7 +149,8 @@ impl NativeRum {
         })
     }
 
-    /// Lists the caller tenant's applications.
+    /// Lists one page of the caller tenant's applications from a serialized
+    /// `RumApplicationPage`.
     ///
     /// # Errors
     ///
@@ -157,10 +159,15 @@ impl NativeRum {
     pub fn applications<'env>(
         &self,
         env: &'env Env,
+        page_json: String,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let rum = self.rum.clone();
         crate::trace::spawn(env, async move {
-            NativeLifecycleResult::outcome(rum.applications().await)
+            let result = match decode::<RumApplicationPage>("page", &page_json) {
+                Ok(page) => rum.applications(&page).await,
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
         })
     }
 

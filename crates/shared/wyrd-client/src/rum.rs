@@ -82,12 +82,19 @@ impl Rum {
             .await
     }
 
-    /// Lists the applications whose Service the caller may read.
+    /// Lists one page of the applications whose Service the caller may
+    /// read, by name; pass the answer's `next_after` as `page.after` for the
+    /// next page.
     ///
     /// # Errors
-    /// Returns the server's permission or availability error.
-    pub async fn applications(&self) -> Result<RumApplicationList, WyrdError> {
-        self.send(Method::GET, APPLICATIONS, None::<&()>).await
+    /// Returns an internal error when `page` cannot be encoded, or the
+    /// server's invalid-request, permission, or availability error.
+    pub async fn applications(
+        &self,
+        page: &RumApplicationPage,
+    ) -> Result<RumApplicationList, WyrdError> {
+        let path = format!("{APPLICATIONS}?{}", encode(page)?);
+        self.send(Method::GET, &path, None::<&()>).await
     }
 
     /// Deletes application `name` with its source artifacts.

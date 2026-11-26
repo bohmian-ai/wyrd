@@ -19,9 +19,9 @@ use wyrd_ai::analytics::{
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::platform::TraceSearchRequest;
 use wyrd_ai::rum::{
-    RumApplicationName, RumApplicationWrite, RumBatch, RumError, RumErrorSource, RumEvent,
-    RumEventBody, RumLoadingType, RumMappingStatus, RumRange, RumSdk, RumSourceArtifactIdentity,
-    RumStackFrame, RumView, RumVitalSupport,
+    RumApplicationName, RumApplicationPage, RumApplicationWrite, RumBatch, RumError,
+    RumErrorSource, RumEvent, RumEventBody, RumLoadingType, RumMappingStatus, RumRange, RumSdk,
+    RumSourceArtifactIdentity, RumStackFrame, RumView, RumVitalSupport,
 };
 use wyrd_ai::usage::{UsageGranularity, UsageQuery, UsageReport, UsageSource};
 use wyrd_ai::{Analytics, Bifrost, Platform, Rum, Usage};
@@ -378,7 +378,7 @@ async fn foreign_and_malformed_batches_are_refused() {
     );
     assert!(
         other
-            .applications()
+            .applications(&RumApplicationPage::default())
             .await
             .expect("other tenant lists")
             .applications
@@ -1107,4 +1107,134 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
 struct Stored {
     /// Rows.
     n: i64,
+}
+
+/// The application listing is one bounded page by name with a truthful
+/// continuation: two pages of two cover four applications once, the last
+/// page has no continuation, and a page size outside 1..=500 is refused.
+///
+/// # Panics
+/// Panics when a page, its continuation, or a refusal differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn applications_list_in_bounded_pages() {
+    let (deployment, rum, _) = registered().await;
+    let root = deployment.admin_root().clone();
+    for name in ["basket", "catalog", "profile"] {
+        rum.put_application(
+            &RumApplicationName::new(name).expect("application name"),
+            &RumApplicationWrite {
+                service: root.name.clone(),
+                environments: BTreeSet::from(["production".to_owned()]),
+            },
+        )
+        .await
+        .expect("application registers");
+    }
+    let names = |list: &wyrd_ai::rum::RumApplicationList| {
+        list.applications
+            .iter()
+            .map(|each| each.name.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = rum
+        .applications(&RumApplicationPage {
+            after: None,
+            limit: Some(2),
+        })
+        .await
+        .expect("first page lists");
+    assert_eq!(names(&first), ["basket", "catalog"]);
+    assert_eq!(
+        first.next_after.as_ref().map(RumApplicationName::as_str),
+        Some("catalog")
+    );
+    let last = rum
+        .applications(&RumApplicationPage {
+            after: first.next_after.clone(),
+            limit: Some(2),
+        })
+        .await
+        .expect("second page lists");
+    assert_eq!(names(&last), ["profile", "storefront"]);
+    assert_eq!(last.next_after, None, "the last page has no continuation");
+    for limit in [0, 501] {
+        let refused = rum
+            .applications(&RumApplicationPage {
+                after: None,
+                limit: Some(limit),
+            })
+            .await
+            .expect_err("an out-of-range page size is refused");
+        assert_eq!(refused.code(), "WYRD_RUM_400_INVALID_REQUEST", "{limit}");
+    }
+    deployment.shutdown().await;
+}
+
+/// More distinct sampling rates than the response carries keep exact view
+/// coverage over every rate, list only the lowest
+/// [`wyrd_ai::rum::MAX_SAMPLE_RATES`], and say how many rates there are;
+/// a one-row limit bounds the resources.
+///
+/// # Panics
+/// Panics when coverage, the rate list, its count, or the row bound differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn performance_bounds_its_rates_and_counts_them_exactly() {
+    let (deployment, rum, release) = registered().await;
+    let rates: Vec<f64> = (1..=17).map(|step| f64::from(step) * 0.05).collect();
+    for rate in &rates {
+        let session = Uuid::now_v7();
+        let request = RumEventBody::Resource {
+            resource: wyrd_ai::rum::RumResource {
+                initiator: wyrd_ai::rum::RumInitiator::Fetch,
+                method: "GET".to_owned(),
+                url: format!("https://shop.example/api/{}", session.simple()),
+                status_code: Some(200),
+                duration_ms: 10.0,
+                outcome: wyrd_ai::rum::RumResourceOutcome::Ok,
+                trace_id: None,
+                span_id: None,
+            },
+        };
+        let events = vec![
+            event(session, 1, Utc::now(), view()),
+            event(session, 2, Utc::now(), request),
+        ];
+        rum.ingest(
+            &storefront(),
+            &RumBatch {
+                sample_rate: *rate,
+                ..batch(&release, events)
+            },
+        )
+        .await
+        .expect("ingests");
+    }
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let summary = rum
+        .performance(
+            &storefront(),
+            &RumRange {
+                limit: Some(1),
+                ..now_range()
+            },
+        )
+        .await
+        .expect("performance reads");
+    assert_eq!(summary.sample_rate_count, 17);
+    let cap = wyrd_ai::rum::MAX_SAMPLE_RATES as usize;
+    assert_eq!(summary.sample_rates.len(), cap);
+    for (listed, expected) in summary.sample_rates.iter().zip(&rates[..cap]) {
+        assert!((listed - expected).abs() < 1e-9, "{listed} != {expected}");
+    }
+    for vital in &summary.vitals {
+        assert_eq!((vital.total_views, vital.supported_views), (17, 17));
+    }
+    assert_eq!(summary.resources.len(), 1, "the row limit bounds resources");
+    deployment.shutdown().await;
 }

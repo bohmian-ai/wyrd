@@ -66,6 +66,8 @@
       <label class="sr-only" for="rum-app">Application</label>
       <select id="rum-app" class="app-input" value={data.application.name} onchange={(event) => goto(href({ app: event.currentTarget.value }))}>
         {#each data.applications.value.applications as app (app.name)}<option value={app.name}>{app.name}</option>{/each}
+        {#if !data.applications.value.applications.some((app) => app.name === data.application?.name)}<option value={data.application.name}>{data.application.name}</option>{/if}
+        {#if data.applications.value.next_after}<option disabled>First {data.applications.value.applications.length} applications shown; open others with ?app=</option>{/if}
       </select>
       <nav class="seg" aria-label="Range">
         {#each Object.keys(RUM_RANGES) as key (key)}<a href={href({ range: key as RumState['range'] })} aria-current={current.range === key ? 'true' : undefined}>{key}</a>{/each}
@@ -86,8 +88,8 @@
   {/if}
 </div>
 
-{#snippet sampled(rates: readonly number[])}
-  {#if rates.length}<span class="sampled" data-testid="rum-sampled">Sampled at {rates.map(rate).join(', ')} of sessions; not total traffic</span>{/if}
+{#snippet sampled(rates: readonly number[], count = rates.length)}
+  {#if rates.length}<span class="sampled" data-testid="rum-sampled">Sampled at {rates.map(rate).join(', ')}{count > rates.length ? ` and ${count - rates.length} more rates` : ''} of sessions; not total traffic</span>{/if}
 {/snippet}
 
 {#snippet sessions(list: CardTypes.RumSessionList)}
@@ -140,7 +142,7 @@
 {/snippet}
 
 {#snippet performance(summary: CardTypes.RumPerformance)}
-  {@render sampled(summary.sample_rates)}
+  {@render sampled(summary.sample_rates, summary.sample_rate_count)}
   <section class="card">
     <header><h2>Web Vitals</h2><span class="sub">p75 of each view's final sample</span></header>
     <div class="tablewrap flat" role="region" aria-label="Web Vitals" tabindex="-1">

@@ -1,15 +1,15 @@
 //! The Bifrost statements behind every RUM read.
 //!
-//! Each read issues a fixed, small number of statements, which the return
-//! types fix: one per sessions list, timeline, error list, and error detail,
-//! and three concurrent ones per performance read. Every statement selects
+//! Each read issues exactly one statement, which the return types fix: one
+//! per sessions list, timeline, error list, error detail, and performance
+//! summary. Every statement selects
 //! one application's rows of `bifrost.rum.events` inside an ingestion-time
 //! range, so Bifrost prunes hourly partitions and Bloom-filters the
 //! application, and every breakdown aggregates in SQL with exact percentiles.
 
 use chrono::SecondsFormat;
 use uuid::Uuid;
-use wyrd_spec::rum::RumRange;
+use wyrd_spec::rum::{MAX_SAMPLE_RATES, RumRange};
 
 use crate::verification::drift::ObservationWindow;
 
@@ -91,37 +91,56 @@ impl RumSql {
         )
     }
 
-    /// The three concurrent performance statements: the exact p75 of each
-    /// vital over each view's latest sample; views per sampling rate with
-    /// the views whose browser can measure each vital; and resources by p75.
-    pub(super) fn performance(&self) -> [String; 3] {
+    /// The one performance statement, its rows tagged by `section`:
+    /// `vital`, the exact p75 of each vital over each view's latest sample;
+    /// `coverage`, one row of all views, the views whose browser can measure
+    /// each vital, and the count of distinct sampling rates; `rate`, the
+    /// lowest [`MAX_SAMPLE_RATES`] distinct rates; and `resource`, the
+    /// slowest resources by p75. Every section is bounded: three vitals, one
+    /// coverage row, the rate cap, and the row limit.
+    pub(super) fn performance(&self) -> String {
         let scope = &self.scope;
         let limit = self.limit;
-        [
-            format!(
-                "SELECT name, count(*) AS views, \
-                        percentile_cont(0.75) WITHIN GROUP (ORDER BY value) AS p75 FROM ( \
-                    SELECT name, value, row_number() OVER ( \
-                        PARTITION BY view_id, name ORDER BY client_time DESC, sequence DESC \
-                    ) AS newest FROM {EVENTS} WHERE {scope} AND kind = 'vital') \
-                 WHERE newest = 1 GROUP BY name"
-            ),
-            format!(
-                "SELECT sample_rate, count(*) AS views, \
-                        sum(CASE WHEN vital_support LIKE '%LCP%' THEN 1 ELSE 0 END) AS lcp, \
-                        sum(CASE WHEN vital_support LIKE '%INP%' THEN 1 ELSE 0 END) AS inp, \
-                        sum(CASE WHEN vital_support LIKE '%CLS%' THEN 1 ELSE 0 END) AS cls \
-                 FROM {EVENTS} WHERE {scope} AND kind = 'view' GROUP BY sample_rate"
-            ),
-            format!(
-                "SELECT name, method, count(*) AS requests, \
+        let text = "CAST(NULL AS VARCHAR)";
+        let int = "CAST(NULL AS BIGINT)";
+        let float = "CAST(NULL AS DOUBLE)";
+        let columns = "section, name, method, n, lcp, inp, cls, failures, rates, p75, sample_rate";
+        format!(
+            "SELECT {columns} FROM ( \
+             SELECT 'vital' AS section, name, {text} AS method, count(*) AS n, \
+                    {int} AS lcp, {int} AS inp, {int} AS cls, {int} AS failures, {int} AS rates, \
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY value) AS p75, \
+                    {float} AS sample_rate FROM ( \
+                 SELECT name, value, row_number() OVER ( \
+                     PARTITION BY view_id, name ORDER BY client_time DESC, sequence DESC \
+                 ) AS newest FROM {EVENTS} WHERE {scope} AND kind = 'vital') \
+             WHERE newest = 1 GROUP BY name \
+             UNION ALL \
+             SELECT 'coverage' AS section, {text} AS name, {text} AS method, count(*) AS n, \
+                    sum(CASE WHEN vital_support LIKE '%LCP%' THEN 1 ELSE 0 END) AS lcp, \
+                    sum(CASE WHEN vital_support LIKE '%INP%' THEN 1 ELSE 0 END) AS inp, \
+                    sum(CASE WHEN vital_support LIKE '%CLS%' THEN 1 ELSE 0 END) AS cls, \
+                    {int} AS failures, count(DISTINCT sample_rate) AS rates, {float} AS p75, \
+                    {float} AS sample_rate \
+             FROM {EVENTS} WHERE {scope} AND kind = 'view' \
+             UNION ALL \
+             SELECT 'rate' AS section, {text} AS name, {text} AS method, {int} AS n, \
+                    {int} AS lcp, {int} AS inp, {int} AS cls, {int} AS failures, {int} AS rates, \
+                    {float} AS p75, sample_rate FROM ( \
+                 SELECT DISTINCT sample_rate FROM {EVENTS} \
+                 WHERE {scope} AND kind = 'view' AND sample_rate IS NOT NULL \
+                 ORDER BY sample_rate LIMIT {MAX_SAMPLE_RATES}) \
+             UNION ALL \
+             SELECT 'resource' AS section, name, method, requests AS n, {int} AS lcp, \
+                    {int} AS inp, {int} AS cls, failures, {int} AS rates, p75_ms AS p75, \
+                    {float} AS sample_rate FROM ( \
+                 SELECT name, method, count(*) AS requests, \
                         sum(CASE WHEN outcome <> 'ok' OR status_code >= 500 THEN 1 ELSE 0 END) \
                             AS failures, \
                         percentile_cont(0.75) WITHIN GROUP (ORDER BY duration_ms) AS p75_ms \
                  FROM {EVENTS} WHERE {scope} AND kind = 'resource' \
-                 GROUP BY name, method ORDER BY p75_ms DESC LIMIT {limit}"
-            ),
-        ]
+                 GROUP BY name, method ORDER BY p75_ms DESC LIMIT {limit}))"
+        )
     }
 }
 
@@ -131,9 +150,10 @@ mod tests {
 
     use super::*;
 
-    /// Proves every RUM read issues its fixed statement count, each one
-    /// pruned by application and ingestion range, bounded, and aggregated in
-    /// SQL rather than fetched for aggregation elsewhere.
+    /// Proves every RUM read issues exactly one statement, pruned by
+    /// application and ingestion range, with every unaggregated or
+    /// open-ended grouped section bounded by a LIMIT, and aggregated in SQL
+    /// rather than fetched for aggregation elsewhere.
     ///
     /// # Panics
     /// Panics when a statement lacks its pruning predicate, bound, or
@@ -153,55 +173,44 @@ mod tests {
             limit: None,
         };
         let sql = RumSql::new(application, &range, 100);
-        let reads: [(&str, Vec<String>); 5] = [
-            ("sessions", vec![sql.sessions()]),
-            ("timeline", vec![sql.timeline(Uuid::now_v7())]),
-            ("errors", vec![sql.error_groups()]),
-            ("error", vec![sql.error(Uuid::now_v7())]),
-            ("performance", sql.performance().to_vec()),
+        let reads: [(&str, String); 5] = [
+            ("sessions", sql.sessions()),
+            ("timeline", sql.timeline(Uuid::now_v7())),
+            ("errors", sql.error_groups()),
+            ("error", sql.error(Uuid::now_v7())),
+            ("performance", sql.performance()),
         ];
-        let counts: Vec<(&str, usize)> =
-            reads.iter().map(|(read, sql)| (*read, sql.len())).collect();
-        assert_eq!(
-            counts,
-            [
-                ("sessions", 1),
-                ("timeline", 1),
-                ("errors", 1),
-                ("error", 1),
-                ("performance", 3)
-            ]
-        );
-        for (read, statements) in &reads {
-            for statement in statements {
-                assert!(
-                    statement.contains(&format!("application_id = '{application}'")),
-                    "{read}"
-                );
-                assert!(
-                    statement.contains("ingested_at >= '2026-11-25T00:00:00.000000Z'")
-                        && statement.contains("ingested_at < '2026-11-26T00:00:00.000000Z'"),
-                    "{read} prunes by ingestion range"
-                );
-                assert!(statement.contains(EVENTS), "{read}");
-                assert!(
-                    statement.contains("LIMIT") || statement.contains("GROUP BY"),
-                    "{read} is bounded or aggregated: {statement}"
-                );
-                assert!(
-                    !statement.contains("approx_"),
-                    "{read} percentiles are exact"
-                );
-            }
+        for (read, statement) in &reads {
+            assert!(
+                statement.contains(&format!("application_id = '{application}'")),
+                "{read}"
+            );
+            assert!(
+                statement.contains("ingested_at >= '2026-11-25T00:00:00.000000Z'")
+                    && statement.contains("ingested_at < '2026-11-26T00:00:00.000000Z'"),
+                "{read} prunes by ingestion range"
+            );
+            assert!(statement.contains(EVENTS), "{read}");
+            assert!(
+                statement.contains("LIMIT"),
+                "{read} is bounded: {statement}"
+            );
+            assert!(
+                !statement.contains("approx_"),
+                "{read} percentiles are exact"
+            );
         }
-        for statement in [sql.sessions(), sql.error_groups()]
-            .into_iter()
-            .chain(sql.performance())
-        {
+        for statement in [sql.sessions(), sql.error_groups(), sql.performance()] {
             assert!(
                 statement.contains("GROUP BY"),
                 "breakdowns aggregate in SQL"
             );
         }
+        // The sampling-rate breakdown is capped, never grouped open-ended;
+        // its full cardinality is a count.
+        let performance = sql.performance();
+        assert!(!performance.contains("GROUP BY sample_rate"));
+        assert!(performance.contains(&format!("ORDER BY sample_rate LIMIT {MAX_SAMPLE_RATES}")));
+        assert!(performance.contains("count(DISTINCT sample_rate)"));
     }
 }

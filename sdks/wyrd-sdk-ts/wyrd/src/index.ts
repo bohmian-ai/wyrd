@@ -100,6 +100,7 @@ import type {
   GithubRepositoryAccess,
   RumApplication,
   RumApplicationList,
+  RumApplicationPage,
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
@@ -348,6 +349,7 @@ export type {
   GithubRepositoryAccess,
   RumApplication,
   RumApplicationList,
+  RumApplicationPage,
   RumApplicationWrite,
   RumBatch,
   RumBatchReceipt,
@@ -2685,9 +2687,9 @@ export class Rum {
     return lifecycleValue<RumApplication>(await this.#native.application(name));
   }
 
-  /** List the caller tenant's applications. */
-  async applications(): Promise<RumApplicationList> {
-    return lifecycleValue<RumApplicationList>(await this.#native.applications());
+  /** List one page of the caller tenant's applications, by name; pass the answer's `next_after` as `page.after` for the next page. */
+  async applications(page: Partial<RumApplicationPage> = {}): Promise<RumApplicationList> {
+    return lifecycleValue<RumApplicationList>(await this.#native.applications(JSON.stringify(page)));
   }
 
   /**

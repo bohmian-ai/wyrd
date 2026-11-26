@@ -221,8 +221,14 @@ Proof owner/tier: Browser → real application relay/server trace/Bifrost → RU
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (sessions, errors and performance views and the read refusals only): the S02a and S05b journeys cover the session, error and performance views over real data. A `cards:read`-only viewer is refused (`WYRD_PERMISSION_403_DENIED_RBAC`) and sees no RUM rows. Commands: as in S02a.
-AWAITING_DEPENDENCY: shared RUM charts need TASK-003's saved chart rendering and execution. Platform-diagnostics exclusion is asserted once TASK-003 integrates.
+Evidence: the S02a and S05b journeys cover the session, error and performance views over real data. A `cards:read`-only viewer is refused (`WYRD_PERMISSION_403_DENIED_RBAC`) and sees no RUM rows. Commands: as in S02a.
+Shared charts and platform diagnostics (after merging TASK-003/004/009, 0ecd9828b): Rust SDK `rum::shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_browser_data`. The test runs on a self-collecting server:
+1. The administrator saves a chart over `bifrost.rum.events`, associated with the application's Service family.
+2. Run Service-scoped to the release, it returns `[["error",1],["view",1]]` for the author and for a `cards:read` + `bifrost_query:read` reader.
+3. A `cards:read`-only viewer gets `Denied` with `WYRD_VALA_403_QUERY_FORBIDDEN`.
+4. A `bifrost_query:read`-only principal gets `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`.
+5. The platform administrator reads every server trace of the story through `Platform`; there is at least one, and none contains the event's marker message or its session id.
+RED observed: step 2 first returned `[]`, because RUM rows left `workload_card_uid` null and the Service population matches it. Fix: RUM rows now stamp the release's exact Service version as `workload_card_uid` as well as `subject_card_uid` (`rum/service.rs` `RowContext::row`; `bifrost-design.md` updated). `a_batch_lands_once_with_server_context` now asserts both columns. Then GREEN. `mise run test:rum:journey`: 7 and 1 passed.
 
 ### S04a — Matching map upload
 
@@ -283,7 +289,14 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence (artifact half only): `rum::source_maps_resolve_privately_and_late` deletes the matching map with `Rum::delete_source`. The error's mapping becomes `unavailable`, the live list shrinks, and a repeat delete returns `WYRD_RUM_404_NOT_FOUND`. The object is deleted from storage and recorded as a `Deleted` `ObjectFact` (origin `rum_source`) in the tenant object inventory. `mise run test:rum:journey` (S01a).
-AWAITING_DEPENDENCY: the event half needs TASK-009's tenant-expirable declaration (REQ-031). Usage-meter wiring needs TASK-004 (`UsageSource::OtherManaged`, `ObjectFact.intake_id`).
+Event half (after merging TASK-009): `RumEventsTable::EXPIRATION` is `ExpirationDeclaration::TENANT`, with no minimum and no default, so a tenant without a policy retains every event and no RUM default is imposed. TASK-009's Forge pass expires whole hourly `ingested_at` partitions once a tenant administrator stores a horizon. That generic mechanism is proven on hourly partitions by `partition_expiry::hourly_expiry_keeps_the_straddling_hour` and the wyrd-testing `partition_expiry::` journeys (4 passed).
+Proof for this table:
+- unit: `tables::tests::table_expiration_resolves_declarations` (`BifrostNamespace::Rum`, events → `TENANT`);
+- CLI: `rum_journey::injected_maps_upload_and_resolve_by_debug_id` now runs `wyrd expiration list`, which lists `bifrost.rum.events` with policy and effective `null`, then `set --days 30` (effective 30 days) and `clear` (both `null`).
+Limit: no journey expires RUM rows physically. `ingested_at` is server-stamped, so no old RUM partition can be produced through real ingest. Expiry rests on the declaration plus TASK-009's generic hourly proof.
+Commands:
+- `mise run test:rum:journey`;
+- `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E 'test(/expiration/)' && cargo nextest run --locked -p wyrd-testing --test forge -P journey --run-ignored=all -E 'test(/partition_expiry::/)' && cargo nextest run --locked -p wyrd-cli --test cli -P journey --run-ignored=all -E 'test(/expiration_journey::/)'"`: 2, 4 and 1 passed.
 
 ### S05b — Setup and presentation
 
@@ -315,7 +328,18 @@ Proof owner/tier: Real retention/storage/API/browser journey and full integrated
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-AWAITING_DEPENDENCY: needs TASK-003 and TASK-004 integrated (`BifrostNamespace::Rum => UsageSource::OtherManaged`, `ObjectFact.intake_id`). Already shown in S01b and S02b: retried events store once, and sampled-away sessions store nothing.
+Evidence (after merging TASK-004):
+- `usage_source` maps `BifrostNamespace::Rum => UsageSource::OtherManaged` (unit case in `usage::tests::inclusion_excludes_bookkeeping_and_keeps_sources_closed`).
+- An uploaded source map's inventory fact carries an `ObjectIntake` keyed by its artifact id (`rum/service.rs` `record`), so its content counts once as `ObjectContent`. A deletion carries none.
+- Journey `rum::accepted_events_and_source_maps_count_once_in_usage`: a batch is ingested, retried, and replayed under a new batch id (receipt 0 accepted / 2 duplicates), and one map is uploaded. After the usage projection:
+  - `ObjectContent` grows by exactly the map's bytes, with 1 object and 0 rows;
+  - `OtherManaged` rows grow by at least 2;
+  - Bifrost holds the session's 2 events once.
+  - Another projection after deleting the map leaves `ObjectContent` unchanged.
+- Sampled-away sessions send nothing, so they store nothing (S02b).
+
+`mise run test:rum:journey`: 7 and 1 passed.
+Limit (accepted by the orchestrator): `OtherManaged` also counts the tenant's own audit-log and object-inventory rows, which the ingest and read calls generate. The journey can therefore assert only a lower bound on event rows, not an exact count. Exactly-once counting of event rows rests on the Scribe batch fence, shown by stored-once rows in S01b; on TASK-004's generic proof that an accepted, retried append counts once; and on the meter unit case above.
 
 ## Verification and handoff
 
@@ -356,7 +380,35 @@ Architecture and docs were updated in a78dedb26:
 
 Generated projections: TS error codes and resources, wire types from `wyrd-spec`, and the Python `.pyi`. Commands: `mise run docs:check` (0), `mise run codegen:check`.
 
-### Final verification (candidate a78dedb26 plus the evidence commit)
+### Integration with TASK-001, 003, 004, 005, 006, 007 and 009
+
+`change/wyrd-ui-refresh` 7a875f1fb was merged as 0ecd9828b.
+
+Conflicts were resolved by keeping both sides:
+- `wyrd-design.md` and `wyrd-security-posture.md`;
+- `wyrd-client` and Rust SDK exports;
+- `BUILTIN_TABLES` (now 17) and `ObjectOrigin`;
+- `gen_schemas.rs` and `gen_ts_types.py`;
+- the CLI client imports;
+- `scribe_outbox.rs` (`ScribeTable::ALL` now 13, and the `Rum`/`UsageDelivery` arms);
+- the Observe layout tabs (Dashboards and Browser);
+- the Python module registration;
+- the Rust integration `main.rs`;
+- TS `index.ts` (the `Rum` and `Usage` classes).
+
+`card-types.ts` and `index.d.ts`/`index.d.cts` were regenerated (`mise run codegen:regen`, `ts:build`), not hand-edited. The RUM Bifrost read gained `profile: false`. Integration changes are recorded under S03b, S05a and S05c.
+
+Final checks on candidate ad331ad9a, each exit 0 (`CARGO_BUILD_JOBS=8`):
+- formatting and static checks: `mise run fmt`, `lints`, `codegen:check`, `check:tenant-isolation`, `docs:check`, `ui:check`, `ts:typecheck`, `ts:test:unit` (159 passed), `ts:format` (no diff), `cargo check --workspace --all-targets --locked`, `git diff --check change/wyrd-ui-refresh...HEAD`;
+- focused unit tests: `vala-bifrost-redux` `tables::` (63) and the three usage and declaration selectors; `wyrd-server` `components::rum::` and `scribe_outbox::` (34);
+- `mise run ts:build ::: ts:build:testing ::: build:server`, then the journeys:
+  - `test:rum:journey` (7 + 1);
+  - `ts:test:rum:journey` (2);
+  - `py:test:rum:journey` (2);
+  - the S02a UI browser command (4);
+  - the expiration journeys under S05a.
+
+### Earlier final verification (candidate a78dedb26 plus the evidence commit)
 
 Every command was run with `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0`; each exited 0.
 

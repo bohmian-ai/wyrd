@@ -70,7 +70,6 @@ const index = (value: string | null) => (value === null ? null : Number(value));
 
 /** The execution input a URL names; the catalog schema validates it before any read. */
 export function readExecution(executionId: string, params: URLSearchParams): Record<string, unknown> {
-      finding: params.get('finding') ?? undefined,
   const attempt = params.get('attempt');
   return Object.fromEntries(
     Object.entries({
@@ -79,6 +78,7 @@ export function readExecution(executionId: string, params: URLSearchParams): Rec
       producer: attempt === null ? undefined : { item_index: index(params.get('item')), iteration_index: index(params.get('iteration')), attempt: Number(attempt) },
       output: params.get('output') ?? undefined,
       details: params.get('details') === '1' ? true : undefined,
+      finding: params.get('finding') ?? undefined,
       invocations: params.get('invocations') ?? undefined,
       publications: params.get('publications') ?? undefined
     }).filter(([, value]) => value !== undefined)
@@ -88,7 +88,6 @@ export function readExecution(executionId: string, params: URLSearchParams): Rec
 /** The URL search for an execution selection, each value encoded on its own. */
 export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): string {
   const params = new URLSearchParams();
-  if (input.finding) params.set('finding', input.finding);
   if (input.node) params.set('node', input.node);
   if (input.producer) {
     if (input.producer.item_index != null) params.set('item', String(input.producer.item_index));
@@ -97,6 +96,7 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
   }
   if (input.output) params.set('output', input.output);
   if (input.details) params.set('details', '1');
+  if (input.finding) params.set('finding', input.finding);
   if (input.invocations) params.set('invocations', input.invocations);
   if (input.publications) params.set('publications', input.publications);
   const search = params.toString();

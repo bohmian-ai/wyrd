@@ -356,14 +356,14 @@ repository-managed services. Do not add benchmarks or weaken gates.
 
 The BFF forwards one server read per section. Every server read is tenant-scoped through the caller's connection. Every Bifrost statement filters `application_id` and an `ingested_at` range, is bounded, and aggregates in SQL. `components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` pins this. The explorer journey pins the HTTP reads per load and, since r1, the actual Bifrost executions through `bifrostReadDecisionCount`, which counts the Oracle's audited read decisions.
 
-| Page load or interaction | Server reads (concurrent unless noted) | Bifrost statements |
+Since the UI performance remediation, every page read is one `GET /v1/rum/explorer` request; see "UI performance remediation" below for the per-page counts.
+
+| Page load or interaction | Server reads | Bifrost statements |
 | --- | --- | --- |
-| `/rum` with no `?app` | applications list, then the tab read | 0, then the tab's |
-| `/rum?app=…` (sessions) | applications list + sessions | 1 |
-| `?tab=errors` | list + error groups | 1 |
-| `?tab=performance` | list + performance | 3, concurrent |
-| open a session | list + sessions + timeline | 1 + 1 (LIMIT 10000) |
-| open an error | list + error groups + error detail | 1 + 1 (+2 Postgres, ≤1 object read per map) |
+| `/rum`, with or without `?app` | one explorer read (selector page + application + tab) | the tab's 1 |
+| `?tab=performance` | one explorer read | 1 |
+| open a session or error | one explorer read of that detail only | 1 (error: +1 artifact SELECT, ≤1 object read per distinct map) |
+| close a drawer | none | 0 |
 
 Commands:
 - `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0 mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::rum::sql::tests::every_read_is_few_pruned_bounded_statements)'`: 1 passed;

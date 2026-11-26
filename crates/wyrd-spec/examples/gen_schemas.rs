@@ -509,6 +509,41 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
             },
         ),
         (
+            "analyticsNotFound",
+            WyrdError::AnalyticsAssetNotFound {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsConflict",
+            WyrdError::AnalyticsRevisionConflict {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsInvalid",
+            WyrdError::AnalyticsInvalidDefinition {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsPrivateDependency",
+            WyrdError::AnalyticsPrivateDependency {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsArchived",
+            WyrdError::AnalyticsAssetArchived {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
             "internal",
             WyrdError::Internal {
                 message: String::new(),

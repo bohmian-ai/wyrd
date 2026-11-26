@@ -17,6 +17,7 @@ test('a copied access request holds the account, tenant, action and supplied lin
 test('a family scope says it covers future versions and an exact version names its UID', () => {
   expect(scopeLabel({ card: { family: { kind: 'Repository', name: 'payments' } } })).toBe('Repository/payments · every version, including future ones');
   expect(scopeLabel({ card: { version: { kind: 'Prompt', name: 'ask', uid: '0190-uid' } } })).toBe('Prompt/ask · exact version 0190-uid');
+  expect(scopeLabel({ analytics: '0190-asset' })).toBe('Saved analytics 0190-asset');
   expect(scopeLabel('all')).toBe('Whole tenant');
   expect(scopeLabel({ bifrost: { schema: { catalog: 'bifrost', schema: 'drift' } } })).toBe('Bifrost schema bifrost.drift');
 });

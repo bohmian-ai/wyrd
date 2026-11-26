@@ -80,6 +80,7 @@ export function scopeLabel(scope: Scope): string {
     return `Gateway model ${scope.gateway.model.deployment}/${scope.gateway.model.model}`;
   }
   if ('github_connection' in scope) return `GitHub connection ${scope.github_connection}`;
+  if ('analytics' in scope) return `Saved analytics ${scope.analytics}`;
   return `Built-in tool ${scope.tool}`;
 }
 

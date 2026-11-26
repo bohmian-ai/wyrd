@@ -1,4 +1,49 @@
 {
+  "analyticsArchived": {
+    "code": "WYRD_ANALYTICS_409_ASSET_ARCHIVED",
+    "detail": "Analytics asset is archived",
+    "details": {},
+    "remediation": "Existing references keep working. Copy the archived revision to a new asset and reference the copy instead.",
+    "status": 409,
+    "title": "Analytics asset is archived",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_ASSET_ARCHIVED"
+  },
+  "analyticsConflict": {
+    "code": "WYRD_ANALYTICS_409_REVISION_CONFLICT",
+    "detail": "Analytics asset revision conflict",
+    "details": {},
+    "remediation": "Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy.",
+    "status": 409,
+    "title": "Analytics asset revision conflict",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_REVISION_CONFLICT"
+  },
+  "analyticsInvalid": {
+    "code": "WYRD_ANALYTICS_400_INVALID_DEFINITION",
+    "detail": "Invalid analytics definition",
+    "details": {},
+    "remediation": "Fix the field named in details.field so the definition matches the published analytics schema, then retry.",
+    "status": 400,
+    "title": "Invalid analytics definition",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_400_INVALID_DEFINITION"
+  },
+  "analyticsNotFound": {
+    "code": "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+    "detail": "Analytics asset not found",
+    "details": {},
+    "remediation": "Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible.",
+    "status": 404,
+    "title": "Analytics asset not found",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+  },
+  "analyticsPrivateDependency": {
+    "code": "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY",
+    "detail": "Analytics asset has a private dependency",
+    "details": {},
+    "remediation": "Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted.",
+    "status": 409,
+    "title": "Analytics asset has a private dependency",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY"
+  },
   "conflict": {
     "code": "WYRD_SPEC_409_CONFLICT",
     "detail": "Conflict",

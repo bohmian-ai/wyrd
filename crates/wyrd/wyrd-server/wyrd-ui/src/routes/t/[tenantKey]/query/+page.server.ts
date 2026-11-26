@@ -1,30 +1,55 @@
 import { fail } from '@sveltejs/kit';
-import type { AnalyticsExecution } from 'wyrd-ai';
+import type { AnalyticsAsset, AnalyticsExecution } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { wyrdProblem, type QueryParam, type QueryResult } from 'wyrd-ai-ui/loaders';
+import { wyrdProblem, type Problem, type QueryResult } from 'wyrd-ai-ui/loaders';
+import { id } from '$lib/server/admin';
+import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
-import { loadWorkbench, readQuery, readRun, runRequest } from '$lib/query-host';
+import { chartDefinition, loadWorkbench, queryDefinition, rangeBinds, readQuery, readRun, reopened, runRequest, variable, type ChartSettings, type Reopened } from '$lib/query-host';
 import type { Actions, PageServerLoad } from './$types';
+
+/** One `/v1` JSON answer as this session, or its safe problem. */
+async function answer<T>(session: BrowserSession, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T | { problem: Problem }> {
+  const response = await session.api(method, path, body, signal);
+  return response.ok ? ((await response.json()) as T) : { problem: await upstreamProblem(response) };
+}
+
+/** The saved query or chart `asset` names, with the exact query revision a chart references. */
+async function reopen(session: BrowserSession, asset: string, signal: AbortSignal): Promise<Reopened | { problem: Problem }> {
+  const saved = await answer<AnalyticsAsset>(session, 'GET', `/analytics/assets/${id(asset)}`, undefined, signal);
+  if ('problem' in saved) return saved;
+  const { definition } = saved;
+  if (definition.kind === 'query') return reopened(saved, definition.spec);
+  if (definition.kind !== 'chart') return { problem: wyrdProblem('validation', 'Query opens a saved query or chart, not a dashboard') };
+  if ('inline' in definition.spec.query) return reopened(saved, definition.spec.query.inline);
+  const { id: query, revision } = definition.spec.query.saved;
+  const referenced = await answer<AnalyticsAsset>(session, 'GET', `/analytics/assets/${id(query)}/revisions/${revision}`, undefined, signal);
+  if ('problem' in referenced) return referenced;
+  return referenced.definition.kind === 'query' ? reopened(saved, referenced.definition.spec) : { problem: wyrdProblem('validation', 'The chart references no saved query') };
+}
 
 /**
  * Open the workbench as this tenant's browser session: the authorized
  * tables, the queried table's columns and, when the URL names one, the
  * retained profile, in one concurrent batch. The SQL itself never runs here.
+ * A URL naming a saved query or chart reads it alongside that batch and opens
+ * its SQL, binds and chart, unless the URL already carries edited SQL; only
+ * the describe of the restored SQL's table waits for it.
  */
 export const load: PageServerLoad = async ({ locals, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
   const state = readQuery(url);
-  return { state, ...(await loadWorkbench(nodeExecutor(session.client()), state, request.signal)) };
+  const saving = state.asset ? reopen(session, state.asset, request.signal) : undefined;
+  const opening =
+    saving && !url.searchParams.has('sql')
+      ? saving.then((saved) =>
+          'problem' in saved ? state : { ...state, sql: saved.sql, example: undefined, params: saved.ranged ? rangeBinds(saved.sql, saved.params, state.range) : saved.params, ranged: saved.ranged }
+        )
+      : undefined;
+  const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(nodeExecutor(session.client()), state, request.signal, opening)]);
+  return { state: opened, saved, ...workbench };
 };
-
-/** One bind as a typed variable of a draft query, so a scoped Run binds the exact values it was handed. */
-const variable = (value: QueryParam, index: number) => ({
-  binding: 'variable' as const,
-  name: `p${index + 1}`,
-  value_type: typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? (Number.isInteger(value) ? 'integer' : 'float') : 'string',
-  default: value
-});
 
 export const actions: Actions = {
   /**
@@ -71,6 +96,34 @@ export const actions: Actions = {
     } finally {
       socket?.off('close', abort);
     }
+  },
+  /**
+   * Save the work as a shared saved query, or a saved chart carrying its
+   * query, as this session. Saving the kind that was reopened adds a revision
+   * on top of the one the page started from, so a stale save is refused as a
+   * conflict and the draft stays on the page; any other save creates an asset.
+   */
+  save: async ({ locals, request }) => {
+    const session = locals.browserSession ?? reject('unauthenticated');
+    const form = await request.formData();
+    const run = readRun(form);
+    if ('code' in run) return fail(400, { problem: run });
+    const title = String(form.get('title') ?? '').trim();
+    const kind = form.get('kind') === 'chart' ? 'chart' : 'query';
+    const query = queryDefinition(run.sql, run.params, form.get('ranged') === 'true');
+    let definition;
+    try {
+      definition = kind === 'chart' ? { kind, spec: chartDefinition(JSON.parse(String(form.get('chart'))) as ChartSettings, query) } : { kind, spec: query };
+    } catch {
+      return fail(400, { problem: wyrdProblem('validation', 'chart must be the chart settings as JSON') });
+    }
+    const asset = String(form.get('asset') ?? '');
+    const update = asset && form.get('asset_kind') === kind;
+    const saved = update
+      ? await answer<AnalyticsAsset>(session, 'PUT', `/analytics/assets/${id(asset)}`, { base_revision: Number(form.get('base_revision')), title, definition }, request.signal)
+      : await answer<AnalyticsAsset>(session, 'POST', '/analytics/assets', { title, definition }, request.signal);
+    if ('problem' in saved) return fail(saved.problem.status ?? 400, { problem: saved.problem });
+    return { saved: { id: saved.summary.id, kind, revision: saved.revision, title: saved.title } };
   },
   /** Describe one table the reader opened in the schema browser. */
   describe: async ({ locals, request }) => {

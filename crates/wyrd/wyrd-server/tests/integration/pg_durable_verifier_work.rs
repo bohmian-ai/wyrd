@@ -1724,7 +1724,7 @@ async fn retained_publications_keep_their_busy_attempt() {
             &[("publish", json!({ "name": name, "value": value }))],
         )
     };
-    let code = || answer(None, &[("code_run", json!({ "source": "1" }))]);
+    let code = || answer(None, &[("code.run", json!({ "source": "1" }))]);
     let (draft, once, early) = (
         publishing_step("draft", 1),
         publishing_step("once", 0),
@@ -1886,7 +1886,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         None,
         &[
             (
-                "fs_write",
+                "fs.write",
                 json!({ "path": "/work/report.md", "content": report }),
             ),
             (
@@ -1896,7 +1896,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         ],
     ));
     model.push_response(answer(Some("{}"), &[]));
-    model.push_response(answer(None, &[("code_run", json!({ "source": "1" }))]));
+    model.push_response(answer(None, &[("code.run", json!({ "source": "1" }))]));
 
     let interrupted = agent_engine(
         &leased,
@@ -1996,7 +1996,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
     drop(held);
     model.push_response(answer(
         None,
-        &[("fs_read", json!({ "path": "/inputs/report.md" }))],
+        &[("fs.read", json!({ "path": "/inputs/report.md" }))],
     ));
     model.push_response(answer(Some("{}"), &[]));
     let outcome = agent_engine(

@@ -490,19 +490,29 @@ impl Deployment {
     }
 
     /// `execution` read through the `/mcp` verification `tool`, such as
-    /// `verification.get_execution_details`, as the editor.
+    /// `verification.get_execution_details`, as the editor: directly for
+    /// `verification.get_execution`, otherwise through `wyrd.read`.
     ///
     /// # Panics
     /// Panics when the call fails or answers no structured content.
     pub(super) async fn mcp_read(&self, tool: &str, execution: Uuid) -> Value {
         let version = "2026-07-28";
+        let execution = json!({"execution_id": execution});
+        let (tool, arguments) = if tool == "verification.get_execution" {
+            (tool, execution)
+        } else {
+            (
+                "wyrd.read",
+                json!({"operation": tool, "arguments": execution}),
+            )
+        };
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {
                 "name": tool,
-                "arguments": {"execution_id": execution},
+                "arguments": arguments,
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": version,
                     "io.modelcontextprotocol/clientInfo": {"name": "extraction-reader", "version": "1"},
@@ -730,9 +740,13 @@ async fn reads_the_workspace(model: &MockServer) {
         .respond_with(answer(
             json!({"role": "assistant", "content": null, "tool_calls": [{
                 "id": "call_read", "type": "function",
-                "function": {"name": "fs_read", "arguments": "{\"path\":\"/inputs/pr.json\"}"}}, {
+                "function": {"name": "wyrd_tool", "arguments": json!({
+                    "tool": "fs.read", "arguments": {"path": "/inputs/pr.json"},
+                }).to_string()}}, {
                 "id": "call_list", "type": "function",
-                "function": {"name": "fs_list", "arguments": "{\"path\":\"/inputs\"}"}}]}),
+                "function": {"name": "wyrd_tool", "arguments": json!({
+                    "tool": "fs.list", "arguments": {"path": "/inputs"},
+                }).to_string()}}]}),
             "tool_calls",
         ))
         .up_to_n_times(1)

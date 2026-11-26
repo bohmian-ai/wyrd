@@ -924,18 +924,19 @@ impl PromptCardResolver for NoRegistry {
     }
 }
 
-/// One scripted OpenAI answer: `text`, or else the `calls` it requests.
+/// One scripted OpenAI answer: `text`, or else the `calls` of selected
+/// tools it requests through `wyrd_tool`.
 pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderResponse {
     let tool_calls = (!calls.is_empty()).then(|| {
         calls
             .iter()
             .enumerate()
-            .map(|(index, (name, args))| OpenAiToolCall {
+            .map(|(index, (tool, args))| OpenAiToolCall {
                 id: format!("call_{index}"),
                 kind: "function".to_owned(),
                 function: OpenAiToolFunctionCall {
-                    name: (*name).to_owned(),
-                    arguments: args.to_string(),
+                    name: "wyrd_tool".to_owned(),
+                    arguments: json!({"tool": tool, "arguments": args}).to_string(),
                 },
             })
             .collect()
@@ -1125,12 +1126,12 @@ async fn recovered_authority_bounds_every_agent_tool() {
         answer(
             None,
             &[
-                ("bifrost_query", json!({"sql": LOGS})),
-                ("bifrost_query", json!({"sql": SPANS})),
-                ("bifrost_query", json!({"sql": MIXED})),
-                ("code_run", code.clone()),
-                ("fs_read", read.clone()),
-                ("code_run", nested.clone()),
+                ("bifrost.query", json!({"sql": LOGS})),
+                ("bifrost.query", json!({"sql": SPANS})),
+                ("bifrost.query", json!({"sql": MIXED})),
+                ("code.run", code.clone()),
+                ("fs.read", read.clone()),
+                ("code.run", nested.clone()),
             ],
         ),
         answer(
@@ -1147,7 +1148,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
             ),
             &[],
         ),
-        answer(None, &[("cards_list", json!({}))]),
+        answer(None, &[("cards.list", json!({}))]),
     ]);
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(mock.clone()));
@@ -1541,7 +1542,7 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     );
 
     let mock = Arc::new(MockProvider::new(ProviderName::OpenAi));
-    mock.push_response(answer(None, &[("code_run", json!({"source": "1"}))]));
+    mock.push_response(answer(None, &[("code.run", json!({"source": "1"}))]));
     mock.push_response(answer(Some("{}"), &[]));
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::clone(&mock) as _);
@@ -1622,9 +1623,9 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     mock.push_response(answer(
         None,
         &[
-            ("code_run", json!({"source": catching})),
+            ("code.run", json!({"source": catching})),
             (
-                "code_run",
+                "code.run",
                 json!({"source": format!("# {}\n1", "x".repeat(8192))}),
             ),
         ],
@@ -1635,7 +1636,7 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     );
     assert_eq!(mock.remaining(), 0, "no model turn follows the refusal");
     drop(held);
-    mock.push_response(answer(None, &[("code_run", json!({"source": catching}))]));
+    mock.push_response(answer(None, &[("code.run", json!({"source": catching}))]));
     mock.push_response(answer(Some("{}"), &[]));
     let calls = ToolCallsOwner::default();
     step_recording(&["code.run", "fs.read"], &calls)
@@ -1697,7 +1698,7 @@ async fn artifacts_open_refused_capacity_sends_no_image() {
             memory.clone(),
         ));
         let model = Scripted::new([
-            answer(None, &[("artifacts_open", open.clone())]),
+            answer(None, &[("artifacts.open", open.clone())]),
             answer(Some("{}"), &[]),
         ]);
         let mut providers = ProviderRegistry::new();
@@ -2433,7 +2434,7 @@ impl skald_runtime::provider::Provider for Scripted {
 
 /// A model turn asking `code.run` to run `source`.
 fn code_run(source: &str) -> ProviderResponse {
-    answer(None, &[("code_run", json!({"source": source}))])
+    answer(None, &[("code.run", json!({"source": source}))])
 }
 
 /// A hosted Agent over the notes file, running as one user of the server's
@@ -3006,9 +3007,9 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
         [
             code_run(SPEND),
             answer(Some("{}"), &[]),
-            answer(None, &[("fs_read", read.clone())]),
+            answer(None, &[("fs.read", read.clone())]),
             answer(Some("{}"), &[]),
-            answer(None, &[("fs_read", read.clone())]),
+            answer(None, &[("fs.read", read.clone())]),
             answer(Some("{\"never\": true}"), &[]),
         ],
     )

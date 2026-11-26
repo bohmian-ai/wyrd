@@ -306,8 +306,12 @@ impl Conversations {
                 "id": CALL_ID,
                 "type": "function",
                 "function": {
-                    "name": "code_run",
-                    "arguments": json!({ "source": program(AGENTS[agent]) }).to_string(),
+                    "name": "wyrd_tool",
+                    "arguments": json!({
+                        "tool": "code.run",
+                        "arguments": { "source": program(AGENTS[agent]) },
+                    })
+                    .to_string(),
                 },
             });
             return Some(completion(

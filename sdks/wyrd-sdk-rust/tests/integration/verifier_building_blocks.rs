@@ -116,14 +116,16 @@ async fn fail_reader(upstream: &MockServer, marker: &str, response: ResponseTemp
         .await;
 }
 
-/// One assistant tool call of `tool` with JSON `arguments`, as the model
-/// returns it: under the provider-facing name, which spells the dotted wire
-/// name with underscores.
+/// One assistant tool call of selected `tool` with JSON `arguments`, as the
+/// model returns it: through the `wyrd_tool` control.
 pub(crate) fn tool_call(id: &str, tool: &str, arguments: &Value) -> Value {
     json!({
         "id": id,
         "type": "function",
-        "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
+        "function": {
+            "name": "wyrd_tool",
+            "arguments": json!({ "tool": tool, "arguments": arguments }).to_string(),
+        },
     })
 }
 
@@ -522,8 +524,12 @@ impl PolicyDesk {
                     "id": "call-read-policy",
                     "type": "function",
                     "function": {
-                        "name": "fs_extract",
-                        "arguments": "{\"path\":\"/inputs/policy.pdf\",\"output_path\":\"/work/policy.json\"}",
+                        "name": "wyrd_tool",
+                        "arguments": json!({
+                            "tool": "fs.extract",
+                            "arguments": {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"},
+                        })
+                        .to_string(),
                     },
                 }],
             })))
@@ -2940,7 +2946,8 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
 /// `staff-handbook` upload holds a fresh marker only in its file; both
 /// `handbook-desk` judges mount the prepared extraction, read it with
 /// `fs.read`, and pass citing the marked line on its attachment slot, with no
-/// other tool offered and the unselected file never reaching the model.
+/// tool offered beyond the three controls and the unselected file never
+/// reaching the model.
 ///
 /// # Panics
 /// Panics when the upload, registration, or a verification fails, or a judge
@@ -3057,7 +3064,10 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
             .flatten()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        assert_eq!(tools, ["fs_read"]);
+        assert_eq!(
+            tools,
+            ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"]
+        );
         assert!(!body["messages"][0].to_string().contains(&marker));
         assert!(
             !body.to_string().contains("rota"),

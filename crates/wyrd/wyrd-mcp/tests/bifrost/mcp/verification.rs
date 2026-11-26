@@ -2700,8 +2700,10 @@ mod pg_tests {
     }
 
     /// A judge Agent authored with `tool_sources: [{kind: wyrd}]` is offered
-    /// the built-in catalog without naming a tool, and its hosted `cards.get`
-    /// returns the Card the same principal reads through public MCP. The
+    /// only the three controls; browsing finds the built-in catalog without
+    /// naming a tool, describing `cards.get` returns that one tool's schema,
+    /// and its hosted `cards.get` returns the Card the same principal reads
+    /// through public MCP. The
     /// hosted call is an `execute_tool` span inside the execution, and every
     /// request the server serves meanwhile continues the caller's span, so the
     /// tool never travels to the server's own `/mcp`. A tool-less judge runs
@@ -2734,16 +2736,16 @@ mod pg_tests {
                 let offered = body["tools"]
                     .as_array()
                     .is_some_and(|tools| !tools.is_empty());
-                let call = match tool_results(&body) {
-                    0 => Some(browse()),
-                    1 => Some(routed("read-service", CARDS_GET, &asked)),
+                let calls = match tool_results(&body) {
+                    0 => Some(vec![browse(), describe(CARDS_GET)]),
+                    2 => Some(vec![routed("read-service", CARDS_GET, &asked)]),
                     _ => None,
                 };
-                let (finish, message) = if let Some(call) = call.filter(|_| offered) {
+                let (finish, message) = if let Some(calls) = calls.filter(|_| offered) {
                     (
                         "tool_calls",
                         serde_json::json!({
-                            "role": "assistant", "content": null, "tool_calls": [call],
+                            "role": "assistant", "content": null, "tool_calls": calls,
                         }),
                     )
                 } else {
@@ -2866,6 +2868,30 @@ mod pg_tests {
             catalog(&turns[..before]),
             selected,
             "the source selects the catalog without naming a tool"
+        );
+        let definition = turns[..before]
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "describe")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the model received the definition")?;
+        let definition: JsonValue = serde_json::from_str(definition)?;
+        assert_eq!(
+            (
+                &definition["tool"],
+                &definition["source"],
+                &definition["effect"]
+            ),
+            (&CARDS_GET.into(), &"wyrd".into(), &"read".into()),
+            "{definition}"
+        );
+        assert_eq!(definition["authorization"], "evaluated_on_call");
+        assert!(
+            definition["input_schema"]["properties"]
+                .get("card_ref")
+                .is_some(),
+            "describe returns the one tool's exact argument schema: {definition}"
         );
         let refused = turns[before..]
             .iter()
@@ -3019,6 +3045,17 @@ mod pg_tests {
         serde_json::json!({
             "id": "browse", "type": "function",
             "function": {"name": "wyrd_search_tools", "arguments": r#"{"limit":20}"#},
+        })
+    }
+
+    /// The provider call `describe` reading selected `tool`'s definition.
+    fn describe(tool: &str) -> JsonValue {
+        serde_json::json!({
+            "id": "describe", "type": "function",
+            "function": {
+                "name": "wyrd_describe_tool",
+                "arguments": serde_json::json!({"tool": tool}).to_string(),
+            },
         })
     }
 

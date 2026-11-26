@@ -63,7 +63,14 @@ fn judge_policy(request: &Request) -> ResponseTemplate {
         let call = json!({
             "id": "call-policy",
             "type": "function",
-            "function": { "name": "fs_read", "arguments": r#"{"path":"/inputs/company-sharing-policy.pdf.json","view":"evidence"}"# },
+            "function": {
+                "name": "wyrd_tool",
+                "arguments": json!({
+                    "tool": "fs.read",
+                    "arguments": {"path": "/inputs/company-sharing-policy.pdf.json", "view": "evidence"},
+                })
+                .to_string(),
+            },
         });
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };

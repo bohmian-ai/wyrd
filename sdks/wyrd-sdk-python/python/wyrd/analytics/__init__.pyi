@@ -1,5 +1,6 @@
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict
 
+from ..auth import BindingSubject
 from ..client import WyrdClient
 from ..verify import CardRefWire
 
@@ -378,12 +379,68 @@ class DashboardExecution(TypedDict):
     bucket: str
     panels: list[PanelExecution]
 
-class GrantAssetAccessRequest(TypedDict, total=False):
+class GrantAssetAccessRequest(TypedDict):
     """Grant an account or group access; ``include_dependencies`` also shares private references."""
 
-    subject: dict[str, Any]
+    subject: BindingSubject
     level: AccessLevel
-    include_dependencies: bool
+    include_dependencies: NotRequired[bool]
+
+class CopyAnalyticsAssetRequest(TypedDict, total=False):
+    """Copy one revision: the current one, under the source title, private, unless given."""
+
+    revision: int
+    title: str
+    association: AnalyticsAssociation
+
+class SetMaintainerRequest(TypedDict):
+    """The new maintainer: a User or Service account of the tenant."""
+
+    maintainer: str
+
+class AssetRevisionSummary(TypedDict):
+    """One revision without its definition."""
+
+    revision: int
+    title: str
+    created_by: str
+    created_at: str
+
+class AssetRevisionList(TypedDict):
+    """An asset's revisions, newest first."""
+
+    revisions: list[AssetRevisionSummary]
+
+AssetReference = TypedDict(
+    "AssetReference",
+    {
+        "from": AssetRevisionRef,
+        "kind": AnalyticsAssetKind,
+        "title": str,
+        "pinned": AssetRevisionRef,
+    },
+)
+"""One readable asset's current revision (``from``) and the revision of the requested asset it pins."""
+
+class AssetReferenceList(TypedDict):
+    """Visible references, and how many sit in assets the caller cannot read."""
+
+    references: list[AssetReference]
+    hidden: int
+
+class AssetAccessGrant(TypedDict):
+    """One explicit grant: a role binding at the asset's scope."""
+
+    binding_id: str
+    subject: BindingSubject
+    level: AccessLevel
+
+class AssetAccessList(TypedDict):
+    """Who may use one asset's definition."""
+
+    maintainer: str
+    association: NotRequired[AnalyticsAssociation]
+    grants: list[AssetAccessGrant]
 
 class Analytics:
     """Saved analytics handle; every call blocks with the GIL released and raises ``WyrdError``."""
@@ -464,7 +521,7 @@ class Analytics:
         """
         ...
 
-    def revisions(self, id: str) -> dict[str, Any]:
+    def revisions(self, id: str) -> AssetRevisionList:
         """List one asset's revisions, newest first.
 
         Args:
@@ -493,7 +550,7 @@ class Analytics:
         """
         ...
 
-    def copy(self, id: str, request: dict[str, Any]) -> AnalyticsAsset:
+    def copy(self, id: str, request: CopyAnalyticsAssetRequest) -> AnalyticsAsset:
         """Copy one readable revision into a new asset the caller maintains.
 
         Args:
@@ -520,7 +577,7 @@ class Analytics:
         """
         ...
 
-    def references(self, id: str) -> dict[str, Any]:
+    def references(self, id: str) -> AssetReferenceList:
         """List the readable assets pinning one asset and how many are hidden.
 
         Args:
@@ -533,7 +590,7 @@ class Analytics:
         """
         ...
 
-    def access(self, id: str) -> dict[str, Any]:
+    def access(self, id: str) -> AssetAccessList:
         """Show the maintainer, association and explicit grants.
 
         Args:
@@ -546,7 +603,7 @@ class Analytics:
         """
         ...
 
-    def grant(self, id: str, request: GrantAssetAccessRequest) -> dict[str, Any]:
+    def grant(self, id: str, request: GrantAssetAccessRequest) -> AssetAccessList:
         """Grant access and return the asset's access after it.
 
         A private dependency without ``include_dependencies`` raises
@@ -563,7 +620,7 @@ class Analytics:
         """
         ...
 
-    def revoke(self, id: str, binding_id: str) -> dict[str, Any]:
+    def revoke(self, id: str, binding_id: str) -> AssetAccessList:
         """Revoke one explicit grant.
 
         Args:
@@ -577,7 +634,7 @@ class Analytics:
         """
         ...
 
-    def set_maintainer(self, id: str, request: dict[str, Any]) -> AnalyticsAssetSummary:
+    def set_maintainer(self, id: str, request: SetMaintainerRequest) -> AnalyticsAssetSummary:
         """Reassign who maintains one asset.
 
         Args:

@@ -4537,7 +4537,7 @@ async function analyticsTap(target: string) {
   };
 }
 
-test('a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates', async ({ ui }) => {
+test('a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates', async ({ server, ui }) => {
   const SPANS =
     'SELECT date_bin(CAST($3 AS INTERVAL), start_time_unix_nano) AS at, count(*) AS spans FROM bifrost.traces.spans ' +
     'WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMPTZ) AND start_time_unix_nano < CAST($2 AS TIMESTAMPTZ) GROUP BY 1 ORDER BY 1';
@@ -4564,6 +4564,7 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     let runs = 0;
     page.on('request', (request) => void (request.method() === 'POST' && request.url().endsWith('/run') && (runs += 1)));
     const root = `${bff.url}/t/${TENANT}/observe/dashboards`;
+    const reads = () => server.bifrostReadDecisionCount(ui.tenant);
     tap.take();
 
     // The library is one list read.
@@ -4572,31 +4573,39 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=dashboard']);
 
     // Opening it runs every panel in one execution beside the definition and the chart picker; the browser reads nothing more.
+    // Its two panels run the same query, so the execution is one Bifrost read.
+    let before = reads();
     await page.getByRole('link', { name: 'Agent overview' }).click();
     await page.waitForURL(`${root}/${board.id}`);
     await page.getByRole('region', { name: 'Span table table' }).waitFor();
     await page.getByRole('application', { name: /^Spans: / }).waitFor();
     expect(tap.take().sort()).toEqual([`GET /v1/analytics/assets/${board.id}`, 'GET /v1/analytics/assets?kind=chart', `POST /v1/analytics/dashboards/${board.id}/execute`].sort());
     expect(runs).toBe(0);
+    expect(reads() - before).toBe(1);
 
-    // A new range is one execution for every panel, kept in the URL.
+    // A new range is one execution and one Bifrost read for every panel, kept in the URL.
+    before = reads();
     await page.getByRole('button', { name: /^Time range:/ }).click();
     await page.getByRole('button', { name: 'Last 15 minutes' }).click();
     await expect.poll(() => runs).toBe(1);
     await expect.poll(() => tap.take()).toEqual([`POST /v1/analytics/dashboards/${board.id}/execute`]);
     expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
+    expect(reads() - before).toBe(1);
 
-    // Editing reads nothing: moving a panel and placing a saved chart change only the draft.
+    // Editing reads nothing: moving or resizing a panel and placing a saved chart change only the draft.
+    before = reads();
     await page.getByRole('link', { name: 'Edit', exact: true }).click();
     await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
     await page.getByRole('button', { name: 'Move or resize table' }).focus();
     await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Shift+ArrowDown');
     await page.keyboard.press('Enter');
     await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Save the dashboard to run this panel.').waitFor();
     expect(tap.take()).toEqual([]);
     expect(runs).toBe(1);
+    expect(reads() - before).toBe(0);
 
     // Someone else saves first: the save is refused, names their revision and keeps this draft until it is saved over it.
     await analytics.update(board.id, { base_revision: 1, title: 'Agent overview', definition: { kind: 'dashboard', spec } });
@@ -4609,10 +4618,10 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     const saved = await analytics.get(board.id);
     expect(saved.revision).toBe(3);
     const panels = saved.definition.kind === 'dashboard' ? saved.definition.spec.panels : [];
-    expect(panels.map((each) => [each.id, each.layout.y, 'saved' in each.chart ? each.chart.saved : each.chart])).toEqual([
-      ['spans', 0, { id: spans.id, revision: 1 }],
-      ['table', 1, { id: table.id, revision: 1 }],
-      ['panel-3', 7, { id: spare.id, revision: 1 }]
+    expect(panels.map((each) => [each.id, each.layout.y, each.layout.h, 'saved' in each.chart ? each.chart.saved : each.chart])).toEqual([
+      ['spans', 0, 6, { id: spans.id, revision: 1 }],
+      ['table', 1, 7, { id: table.id, revision: 1 }],
+      ['panel-3', 8, 6, { id: spare.id, revision: 1 }]
     ]);
 
     const shots = process.env.WYRD_UI_CAPTURE_DIR;

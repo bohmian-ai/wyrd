@@ -116,18 +116,20 @@ export declare class NativeWyrdTestServer {
    */
   flushBifrost(): void
   /**
-   * Count the fixture tenant's retained Bifrost read decisions, one per
-   * query the server read, after every staged decision is retained.
+   * Count retained Bifrost read decisions, one per query the server read,
+   * after every staged decision is retained: the fixture tenant's, or
+   * tenant `tenant_id`'s when given, such as one from [`Self::seed_tenant`].
    *
    * The count is cumulative, so a before/after pair measures the reads
    * between them.
    *
    * # Errors
    *
-   * Throws a `WyrdError`-shaped error when the harness is closed or the
-   * retained history cannot be read.
+   * Returns a napi error when `tenant_id` is not a tenant ID; throws a
+   * `WyrdError`-shaped error when the harness is closed or the retained
+   * history cannot be read.
    */
-  bifrostReadDecisionCount(): number
+  bifrostReadDecisionCount(tenantId?: string | undefined | null): number
   /**
    * Publish every accepted row and record its usage, so a following usage
    * read reports it.

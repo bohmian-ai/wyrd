@@ -14,6 +14,7 @@ from wyrd.verify import Service
 
 if TYPE_CHECKING:
     from wyrd.analytics import AnalyticsDefinition
+    from wyrd.auth import BindingSubject
 
 pytestmark = pytest.mark.integration
 
@@ -92,7 +93,7 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     with pytest.raises(WyrdError) as hidden:
         teammate.get(board_id)
     assert hidden.value.code == "WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
-    subject = {"principal": {"id": teammate_id, "kind": "service"}}
+    subject: BindingSubject = {"principal": {"id": teammate_id, "kind": "service"}}
     with pytest.raises(WyrdError) as private:
         author.grant(board_id, {"subject": subject, "level": "read", "include_dependencies": False})
     assert private.value.code == "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY"

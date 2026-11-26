@@ -271,6 +271,15 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         !gateway_traces.contains(&gate_query.trace_id) && !gateway_traces.contains(&caller_trace),
         "no Gateway work was done: {gateway_traces:?}"
     );
+    let http_traces = by_subsystem(Subsystem::Http).await?;
+    assert_eq!(
+        http_traces
+            .iter()
+            .filter(|trace| **trace == distributed)
+            .count(),
+        1,
+        "a trace with two remote entries answers once: {http_traces:?}"
+    );
     let opened = platform.server_trace(&bifrost_traces[0], None).await?;
     assert!(!opened.spans.is_empty(), "a found trace opens");
 
@@ -718,7 +727,18 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
         .iter()
         .find(|series| series.labels.get("replica").map(String::as_str) == Some("pod-b"))
         .expect("pod-b is reported");
-    assert_eq!(pod_b.points.len(), 1, "a NaN sample is a gap, not a zero");
+    assert_eq!(
+        pod_b.points.iter().map(|point| point.t).collect::<Vec<_>>(),
+        [now - 30],
+        "the roster answers each replica's newest served sample; a NaN is a gap, not a zero"
+    );
+    let PanelOutcome::Series(memory) = &answer.panels[1].outcome else {
+        return Err(format!("the memory panel failed: {answer:?}").into());
+    };
+    assert!(
+        memory.series.iter().any(|series| series.points.len() == 2),
+        "a chart keeps its history"
+    );
     let answered = serde_json::to_string(&(&status, &answer))?;
     assert!(
         !answered.contains(TENANT_SECRET)

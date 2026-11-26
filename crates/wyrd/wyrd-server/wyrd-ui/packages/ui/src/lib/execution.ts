@@ -245,7 +245,7 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     // A pull request's status names its provider repository; the Card name its review sets are read by is on the retained input.
     state.pull_request ? one({ op: 'bifrost.query', sql: REPOSITORY, params: [id], max_rows: 1 }).then((read) => (read.ok ? text((read.value as QueryResult).rows[0]?.[0]) : null)) : undefined
   ]);
-  const feedback = type === 'report' && input.finding ? await readFeedback(id, details, input.finding, one) : undefined;
+  const feedback = type === 'report' && input.finding ? await readFeedback(id, details, input.finding, input.feedback, one) : undefined;
   return {
     input,
     result: {
@@ -258,13 +258,20 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
 /**
  * Feedback on `finding` of the report the server selected in `details`; none
  * when details are unread or the report does not hold that finding, so an
- * unknown finding never reads another's feedback.
+ * unknown finding never reads another's feedback. `cursor` continues other
+ * reviewers from the page before.
  */
-async function readFeedback(id: string, details: Part<CardTypes.VerificationDetails> | undefined, finding: string, one: (request: WireRequest) => Promise<WireResult>): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
+async function readFeedback(
+  id: string,
+  details: Part<CardTypes.VerificationDetails> | undefined,
+  finding: string,
+  cursor: string | undefined,
+  one: (request: WireRequest) => Promise<WireResult>
+): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
   const review = details?.state === 'populated' ? details.data.review : undefined;
   if (review?.state !== 'selected' || !review.findings.some((each) => each.id === finding)) return undefined;
   const { step, item } = review.source;
-  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding }));
+  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding, ...(cursor ? { cursor } : {}) }));
 }
 
 /**

@@ -187,7 +187,9 @@ export const ExecutionInputSchema = z
     executionId: z.string().min(1).max(200),
     ...executionSelection,
     invocations: z.string().min(1).max(4096).optional(),
-    publications: z.string().min(1).max(4096).optional()
+    publications: z.string().min(1).max(4096).optional(),
+    /** Continue the open finding's other reviewers from this cursor. */
+    feedback: z.string().min(1).max(2048).optional()
   })
   .strict();
 
@@ -678,7 +680,6 @@ export const components = {
     description:
       "One pull request of a Repository: its retained review sets newest first, the latest or one pinned set selected, and that set's frozen members, each with its own status, verdict and failed requirements. A set has no combined verdict.",
     input: ReviewSetsInputSchema,
-      'report.open': { description: "Open one settled member execution with its code review report selected; the report is read there, not here.", input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
     emits: {
       'review_set.open': {
@@ -687,6 +688,7 @@ export const components = {
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open one exact member execution.', input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
+      'report.open': { description: "Open one settled member execution with its code review report selected; the report is read there, not here.", input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
       'card.open': openCard
     }
   },
@@ -722,7 +724,7 @@ export const components = {
       },
       'execution.page': {
         description: "Read the page after the one shown, following the server's opaque cursor.",
-        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict()]),
+        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict(), z.object({ feedback: z.string().min(1) }).strict()]),
         completion: 'host-navigation'
       },
       'execution.open': {
@@ -733,6 +735,14 @@ export const components = {
       'execution.cancel': {
         description: 'Cancel this execution through the existing cancel operation; the host reports the outcome and reads the status again.',
         input: z.object({ execution_id: z.string().min(1) }).strict(),
+        completion: 'host-action'
+      },
+      'approval.decide': {
+        description:
+          'Approve or reject one exact pending approval occurrence of this execution through the existing decision operation; the host reports the receipt or refusal and reads the status again.',
+        input: z.object({ execution_id: z.string().min(1), approval_id: z.string().min(1), decision: z.enum(['approved', 'rejected']), reason: z.string().min(1).max(4096).optional() }).strict(),
+        completion: 'host-action'
+      },
       'finding.feedback': {
         description:
           "Save the reader's own assessment of one finding of the selected report through the existing feedback operation; the host reports the saved revision or refusal and reads the feedback again. It never changes the report, verdict or GitHub delivery.",
@@ -745,14 +755,6 @@ export const components = {
             expected_revision: z.number().int().positive().optional()
           })
           .strict(),
-        completion: 'host-action'
-      },
-        completion: 'host-action'
-      },
-      'approval.decide': {
-        description:
-          'Approve or reject one exact pending approval occurrence of this execution through the existing decision operation; the host reports the receipt or refusal and reads the status again.',
-        input: z.object({ execution_id: z.string().min(1), approval_id: z.string().min(1), decision: z.enum(['approved', 'rejected']), reason: z.string().min(1).max(4096).optional() }).strict(),
         completion: 'host-action'
       },
       'publication.download': {

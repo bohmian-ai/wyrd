@@ -1,4 +1,4 @@
-# A code step answers in the standard code_review format with one finding;
+# A code step answers in the standard code_review format with two findings;
 # the requirement only checks that the review ran.
 apiVersion: wyrd/v1
 kind: Verifier
@@ -25,6 +25,10 @@ spec:
                     "findings": [{
                         "id": "F-1", "severity": "medium", "confidence": "high",
                         "title": "Unexplained answer", "explanation": "No working is shown.",
+                        "locations": [], "evidence": [], "remediation": None,
+                    }, {
+                        "id": "F-2", "severity": "low", "confidence": "medium",
+                        "title": "Unrounded answer", "explanation": "The answer is not rounded.",
                         "locations": [], "evidence": [], "remediation": None,
                     }],
                 }

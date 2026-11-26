@@ -171,6 +171,7 @@ import {
   driftReport,
   executionDetails,
   executionStatus,
+  findingFeedback,
   reviewReport,
   reviewedDetails,
   EXECUTIONS,
@@ -3201,6 +3202,69 @@ test('finding feedback saves one assessment of the exact finding, refuses a stal
   expect(onaction.mock.calls).toHaveLength(before);
   expect(within(form).getByRole('alert')).toHaveTextContent('Choose an assessment before submitting.');
   expect(within(form).getByRole('radio', { name: 'Correct' })).toHaveFocus();
+});
+
+test('finding feedback continues other reviewers from the server cursor for the same finding only', async () => {
+  // Setup: the server answers a first page of other reviewers with a cursor, and the page after it for that cursor.
+  const first = { ...findingFeedback, next_cursor: 'others/1' } as CardTypes.FindingFeedbackPage;
+  const later = { ...findingFeedback, others: [{ ...findingFeedback.others[0], author: { principal_kind: 'user', principal_id: 'usr_late' } }], next_cursor: null } as CardTypes.FindingFeedbackPage;
+  const answer = (request: WireRequest): WireResult | undefined =>
+    request.op === 'verification.get_finding_feedback' && request.finding === 'refund-window' ? { ok: true, value: request.cursor === 'others/1' ? later : first } : undefined;
+  const onaction = vi.fn();
+  const reads = fixtureRecording(answer);
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' }, { executor: reads.executor })), onaction });
+  const feedback = view.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(feedback.querySelector('[data-feedback-others]')).toHaveTextContent('Other reviewers · 1+');
+
+  // The next page is a host navigation carrying only the server's cursor; the catalog accepts it.
+  await fireEvent.click(within(feedback).getByRole('button', { name: 'Next page of other reviewers' }));
+  expect(onaction.mock.lastCall?.[0]).toEqual({ name: 'execution.page', input: { feedback: 'others/1' } });
+  expect(validateIntent('VerificationExecution', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
+  view.unmount();
+
+  // Reading with that cursor asks for the same exact finding once and shows the later reviewer beside the reader's own assessment.
+  const next = fixtureRecording(answer);
+  const paged = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window', feedback: 'others/1' }, { executor: next.executor })), onaction });
+  expect(next.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window', cursor: 'others/1' }
+  ]);
+  const shown = paged.container.querySelector('[data-finding="refund-window"] [data-feedback]') as HTMLElement;
+  expect(shown.querySelector('[data-feedback-others]')).toHaveTextContent('user usr_late');
+  expect(shown.querySelector('[data-feedback-assessment]')).toHaveTextContent('Correct');
+  expect(within(shown).queryByRole('button', { name: 'Next page of other reviewers' })).toBeNull();
+  paged.unmount();
+
+  // An unknown finding reads no feedback, cursor or not.
+  const unknown = fixtureRecording(answer);
+  await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'missing', feedback: 'others/1' }, { executor: unknown.executor });
+  expect(ops(unknown.calls)).not.toContain('verification.get_finding_feedback');
+});
+
+test('a finding feedback note is bounded by Unicode scalar values, not UTF-16 units', async () => {
+  // Setup: no assessment of the reader's on `docstring` yet.
+  const onaction = vi.fn();
+  const view = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.reviewed, node: 'report', finding: 'docstring' }, { executor: fixtureExecutor })), onaction });
+  const form = view.container.querySelector('[data-finding="docstring"] [data-feedback-form]') as HTMLFormElement;
+  const note = within(form).getByRole('textbox', { name: /Note/ });
+  expect(note).not.toHaveAttribute('maxlength');
+  await fireEvent.click(within(form).getByRole('radio', { name: 'Correct' }));
+
+  // 2,000 astral characters are 4,000 UTF-16 units and still within the bound; they are sent whole.
+  const astral = '\u{1F600}'.repeat(2000);
+  await fireEvent.input(note, { target: { value: astral } });
+  expect(within(form).queryByRole('alert')).toBeNull();
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.lastCall?.[0].input.note).toBe(astral);
+  expect(validateIntent('VerificationExecution', onaction.mock.lastCall?.[0])).toEqual(onaction.mock.lastCall?.[0]);
+
+  // One more is refused before anything is sent, and the typed note stays.
+  const sends = onaction.mock.calls.length;
+  await fireEvent.input(note, { target: { value: `${astral}\u{1F600}` } });
+  expect(within(form).getByRole('alert')).toHaveTextContent('The note is 2001 characters; the server keeps at most 2000.');
+  await fireEvent.click(within(form).getByRole('button', { name: 'Submit feedback' }));
+  expect(onaction.mock.calls).toHaveLength(sends);
+  expect(note).toHaveValue(`${astral}\u{1F600}`);
+  view.unmount();
 });
 
 test('a code block renders its source text exactly, highlighted, numbered or plain', () => {

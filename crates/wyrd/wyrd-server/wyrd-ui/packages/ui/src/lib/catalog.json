@@ -2425,6 +2425,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
+          },
+          "feedback": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
           }
         },
         "required": [
@@ -2536,6 +2541,19 @@
                 },
                 "required": [
                   "publications"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "feedback": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "feedback"
                 ],
                 "additionalProperties": false
               }

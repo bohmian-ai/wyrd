@@ -2734,7 +2734,7 @@ reviewing('TASK-006: an approver reads each waiting approval in the execution pa
 });
 
 reviewing('a person reads a completed code review report in the execution page and assesses one finding through its form, and a viewer only reads it', async ({ server }) => {
-  // Setup: `reports-findings` ran directly for the `review-desk` Service; its `review` step answered one code review report with finding F-1.
+  // Setup: `reports-findings` ran directly for the `review-desk` Service; its `review` step answered one code review report with findings F-1 and F-2.
   const tenant = server.tenantSlug;
   const adminKey = server.bootstrapService(['admin'], 'feedback_ui_admin');
   const viewerKey = server.bootstrapService(['viewer'], 'feedback_ui_viewer');
@@ -2815,6 +2815,59 @@ reviewing('a person reads a completed code review report in the execution page a
     expect(await theirs.locator('[data-feedback-readonly]').count()).toBe(1);
     expect((await feedback()).others).toEqual([]);
     await captureRepositories(viewer, 'execution-report-feedback-viewer');
+
+    // Fifty-one other reviewers assess F-1 and one assesses only F-2. The first page shows fifty; the server's cursor reaches the last, beside the reader's own; F-2's stays on F-2.
+    const assess = async (credential: string, body: unknown) => {
+      const reviewer = WyrdClient.connect({ credential });
+      const response = await fetch(feedbackUri, { method: 'PUT', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await reviewer.accessToken()}` } });
+      expect(response.ok).toBe(true);
+    };
+    for (let index = 0; index < 51; index += 1) await assess(server.bootstrapService(['admin'], `feedback_ui_reviewer_${index}`), { target, assessment: 'correct', note: `reviewer ${index}` });
+    await assess(server.bootstrapService(['admin'], 'feedback_ui_rounding'), { target: { step: 'review', finding: 'F-2' }, assessment: 'incorrect', note: 'Only about rounding.' });
+    await page.goto(opened);
+    const others = finding.locator('[data-feedback-others]');
+    await expect.poll(() => others.locator('li').count()).toBe(50);
+    expect(await others.locator('.label').textContent()).toBe('Other reviewers · 50+');
+    expect(await others.textContent()).toContain('reviewer 0');
+    expect(await others.textContent()).not.toContain('reviewer 50');
+    await others.getByRole('button', { name: 'Next page of other reviewers' }).click();
+    await page.waitForURL((url) => url.searchParams.get('finding') === 'F-1' && url.searchParams.has('feedback'));
+    await expect.poll(() => others.locator('li').count()).toBe(1);
+    expect(await others.textContent()).toContain('reviewer 50');
+    expect(await others.getByRole('button', { name: 'Next page of other reviewers' }).count()).toBe(0);
+    expect(await finding.textContent()).not.toContain('Only about rounding.');
+    expect(await saved.textContent()).toContain('revision 3');
+    await page.goto(`${base}/verify/executions/${executionId}?node=report&finding=F-2`);
+    const rounding = page.locator('[data-finding="F-2"] [data-feedback-others]');
+    await expect.poll(() => rounding.locator('li').count()).toBe(1);
+    expect(await rounding.textContent()).toContain('Only about rounding.');
+
+    // A note of 1,500 astral characters typed into the form is saved and read back whole. 2,001 are refused before sending, keeping the draft and the saved note; 2,000 ordinary characters are at the bound and save.
+    await page.goto(opened);
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await form.getByLabel('Correct', { exact: true }).check();
+    const note = form.getByLabel('Note (optional)');
+    const type = async (text: string) => {
+      await note.fill('');
+      await note.focus();
+      await page.keyboard.insertText(text);
+    };
+    const astral = '\u{1F600}'.repeat(1500);
+    await type(astral);
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 4');
+    await page.reload();
+    expect(await saved.locator('[data-feedback-note]').textContent()).toBe(astral);
+    await finding.getByRole('button', { name: 'Change feedback' }).click();
+    await type('\u{1F600}'.repeat(2001));
+    expect(await form.getByRole('alert').textContent()).toContain('The note is 2001 characters; the server keeps at most 2000.');
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    expect([...(await note.inputValue())]).toHaveLength(2001);
+    expect((await feedback()).mine).toMatchObject({ note: astral, revision: 4 });
+    await type('a'.repeat(2000));
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 5');
+    expect((await feedback()).mine).toMatchObject({ note: 'a'.repeat(2000), revision: 5 });
 
     // An unknown finding is reported missing, and no other finding opens in its place.
     await page.goto(`${base}/verify/executions/${executionId}?node=report&finding=F-9`);
@@ -2904,6 +2957,8 @@ reviewing('a person follows a pull request into its code review report, reads ea
     const located = first.locator('[data-anchor="location:src/handler.ts:3"]');
     expect(await located.textContent()).toContain('lookupUser(id.trim())');
     expect(await located.locator('[data-language-label]').textContent()).toBe('TypeScript');
+    expect(await located.locator('[data-anchor-placement]').textContent()).toBe('changed line');
+    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"] [data-anchor-placement]').textContent()).toBe('context');
     expect(await first.locator('[data-anchor="evidence:src/user.ts:2"]').textContent()).toContain('return id;');
     const suggestion = first.locator('[data-suggestion]');
     await suggestion.locator('summary').click();
@@ -2922,8 +2977,6 @@ reviewing('a person follows a pull request into its code review report, reads ea
     // The producer step opens the authored review step, and Back to finding returns to F-1 open.
     await report.getByRole('button', { name: 'Producer step · review' }).click();
     await expect.poll(() => page.locator('[data-node="step:review"]').getAttribute('aria-pressed')).toBe('true');
-    expect(await located.locator('[data-anchor-placement]').textContent()).toBe('changed line');
-    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"] [data-anchor-placement]').textContent()).toBe('context');
     await page.getByRole('button', { name: 'Back to finding F-1' }).click();
     await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
     await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open')).not.toBeNull();

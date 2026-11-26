@@ -80,7 +80,8 @@ export function readExecution(executionId: string, params: URLSearchParams): Rec
       details: params.get('details') === '1' ? true : undefined,
       finding: params.get('finding') ?? undefined,
       invocations: params.get('invocations') ?? undefined,
-      publications: params.get('publications') ?? undefined
+      publications: params.get('publications') ?? undefined,
+      feedback: params.get('feedback') ?? undefined
     }).filter(([, value]) => value !== undefined)
   );
 }
@@ -99,6 +100,7 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
   if (input.finding) params.set('finding', input.finding);
   if (input.invocations) params.set('invocations', input.invocations);
   if (input.publications) params.set('publications', input.publications);
+  if (input.feedback) params.set('feedback', input.feedback);
   const search = params.toString();
   return search ? `?${search}` : '';
 }

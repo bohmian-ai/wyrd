@@ -821,6 +821,9 @@ test('an execution page opens one finding from its URL and saves feedback on it 
   // Setup: the link names the report and its `refund-window` finding; the reader saved `correct` at revision 2.
   expect(writeExecution({ node: 'report', finding: 'refund-window' })).toBe('?node=report&finding=refund-window');
   expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window' });
+  // A later page of other reviewers keeps the server's cursor beside the finding it continues.
+  expect(writeExecution({ node: 'report', finding: 'refund-window', feedback: 'others/1' })).toBe('?node=report&finding=refund-window&feedback=others%2F1');
+  expect(readExecution('exec_1', new URLSearchParams('node=report&finding=refund-window&feedback=others%2F1'))).toEqual({ executionId: 'exec_1', node: 'report', finding: 'refund-window', feedback: 'others/1' });
   host.executor = fixtureExecutor;
   const url = new URL(`http://ui.test/t/acme/verify/executions/${EXECUTIONS.reviewed}?node=report&finding=refund-window`);
   const loaded = { ...(await loadExecutionPage({ locals: { browserSession: { client: () => ({}), api: vi.fn() } }, params: { tenantKey: 'acme', executionId: EXECUTIONS.reviewed }, url, request: new Request(url) } as never)), tenant: { key: 'acme', name: 'Acme' } };

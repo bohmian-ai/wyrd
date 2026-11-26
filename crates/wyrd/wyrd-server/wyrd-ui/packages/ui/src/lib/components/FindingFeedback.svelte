@@ -44,6 +44,9 @@
   let sent = false;
 
   const form = $derived(!readonly && (!mine || editing));
+  // Unicode scalar values, as the server counts them; a native maxlength counts UTF-16 units and would cut astral text short.
+  const length = $derived([...note.trim()].length);
+  const long = $derived(length > NOTE);
 
   // Only this form's own save answers it: a success closes the form and moves focus to the stored assessment.
   $effect(() => {
@@ -74,6 +77,7 @@
       first?.focus();
       return;
     }
+    if (long) return;
     error = '';
     sent = true;
     const trimmed = note.trim();
@@ -112,8 +116,9 @@
         </fieldset>
         {#if error}<p class="error small" id="{id}-error" role="alert"><span aria-hidden="true">✕</span> {error}</p>{/if}
         <label class="small muted">Note (optional)
-          <textarea rows="2" maxlength={NOTE} bind:value={note} disabled={busy}></textarea>
+          <textarea rows="2" bind:value={note} disabled={busy} aria-invalid={long ? 'true' : undefined}></textarea>
         </label>
+        {#if long}<p class="error small" role="alert"><span aria-hidden="true">✕</span> The note is {length} characters; the server keeps at most {NOTE}.</p>{/if}
         <div class="row">
           <button type="submit" class="primary" disabled={busy} aria-busy={busy ? 'true' : undefined}>{busy ? 'Submitting feedback…' : 'Submit feedback'}</button>
           {#if editing}<button type="button" class="link" disabled={busy} onclick={() => (editing = false)}>Keep saved feedback</button>{/if}
@@ -133,6 +138,10 @@
             <li><b>{ASSESSMENTS[each.assessment]}</b> <span class="small muted mono">{who(each.author)} · revision {each.revision}</span>{#if each.note}<p class="prose">{each.note}</p>{/if}</li>
           {/each}
         </ul>
+        {#if read.next_cursor}
+          {@const cursor = read.next_cursor}
+          <button type="button" class="link" disabled={!onaction || actions['execution.page']?.state === 'pending'} onclick={() => onaction?.({ name: 'execution.page', input: { feedback: cursor } })}>Next page of other reviewers</button>
+        {/if}
       </div>
     {/if}
   {/if}

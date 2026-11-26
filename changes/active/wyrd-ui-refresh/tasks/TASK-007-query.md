@@ -183,7 +183,28 @@ Proof owner/tier: Production browser → actual query and analytics APIs → ser
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Browser journey `ui-pages.integration.test.ts` "the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile". It uses a real BFF build, `WyrdTestServer`, repository Postgres and Chromium. The journey covers:
+  - The schema tree lists every visible namespace. The queried `traces.spans` table is open and marked. Its own fields are listed apart from `Wyrd envelope · 2`.
+  - The filter narrows by column (`duration_nano`).
+  - Opening `logs.records` describes it once, through `?/describe`.
+  - The example binds `$1`/`$2` to the range.
+  - Run sends exactly one `?/run` POST. The page shows `✓ success · 1 rows · … · max_rows 1,000` with this tenant's `ui-agent` row only (no `foreign-agent`). Headers are typed (`service_nameUtf8`, …) and the CSV is RFC 4180.
+  - Chart (`Chart settings`) and Details (`max_rows 1,000`, CLI line) send no further run.
+  - Limit 100 and another example change only URL and local state. `$3` is `bucketFor(RANGE)`.
+  - An edited SQL runs through Ctrl+Enter, bounded `max_rows 100`.
+  - Cancel during a delayed run shows `Cancelled; no result was kept.` and keeps no rows.
+- Observe "Open in Query" (in "authenticated traces and spans") now asserts the editor SQL, `Bind $1` = the Observe range, a rerun with `success · 1 rows`, and `← Back` restoring Observe.
+- Query-count regression test `ui-pages.test.ts` "Query reads: the page never runs SQL, a run sends one profiled bounded query, and views read nothing":
+  - Load is exactly `[list_tables, describe_table(bifrost.traces, spans)]`, plus `query_profile` once when `request=` is set. No `bifrost.query` runs on load.
+  - Run is exactly `[{op:'bifrost.query', sql, params, max_rows:100, profile:true}]` with no deadline (server default 2 h).
+  - A malformed run makes 0 calls.
+  - Rendering and switching Results, Chart, Details, Profile and node selection add 0 calls.
+- Unit test "Query state round-trips through the URL, and an example binds its range": URL state, foreign `back` refused, handed-off binds give the picker's range.
+- Commands: `mise run ui:check` (component lane), focused: `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t Query`; `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` (after `mise run ts:build ::: ts:build:testing ::: build:server`, built once) → 3 passed. Commit 442b79e25 is the pre-merge code; the merged candidate is recorded under Verification.
+- Pre-fix failures observed, recorded honestly:
+  - First browser run: Observe's Time range dialog showed two `Last 6 hours` buttons. Cause: a handed-off query had exact binds but no range, so the Query picker committed a default `last 6h` into Recent. Fixed in `readQuery`: ISO `$1`/`$2` binds are the shown range.
+  - Test-side fixes: a hydration race in a tree read (now polled); a UUIDv4 request id (the server accepts UUIDv7 only); the footer sitting outside the grid region; a duplicate `status` role while running.
 
 ### S03b — Shared save and Service context
 
@@ -196,7 +217,8 @@ Proof owner/tier: Production browser → actual query and analytics APIs → ser
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+AWAITING_DEPENDENCY: TASK-003 owns save and the Service handoff (contract at 24d4f5ea5, not merged here). The History tab stays disabled with the title "Query history is not available yet".
 
 ### S04a — Graph selection
 
@@ -209,7 +231,17 @@ Proof owner/tier: Execution-document/client and production profiler browser jour
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Browser journey (same test as S03a):
+  - Profile for the same run shows the `request_id` from the run's terminal in `Profile summary`, with `outcome success`. The `?/run` count stays 1.
+  - Clicking the second node sets `aria-pressed=true`, and `Selected operator` names that executed node.
+  - `Zoom in` changes the graph transform; `Fit` restores it exactly. A pointer drag pans it, and `0` refits.
+  - Reload reopens the recorded profile via `bifrost.query_profile {request_id}` (`recorded YYYY-MM-DD…`) without a second run.
+- Component test "Query reads…" uses a distributed fixture:
+  - Selecting `FilterExec #3, stage 1` shows its kv, `#4 1,000 rows` in-flow and redacted `status_code@1 = ?`.
+  - The ranking reads `FilterExec #3 6 µs · 60%`.
+- Unit test "Query profile evidence…": `layout` depths are 0–4. The exchange edge is flagged only across the stage boundary.
+- Commands: `mise run ui:check` (component lane), focused: `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t Query`; `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` (after `mise run ts:build ::: ts:build:testing ::: build:server`, built once).
 
 ### S04b — Metrics and redaction
 
@@ -222,7 +254,15 @@ Proof owner/tier: Execution-document/client and production profiler browser jour
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Unit test "Query profile evidence: ranks, statistics, unknowns and insights come from measured values":
+  - The ranking uses actual `elapsed_compute` only: shares 0.6, 0.3, 0.1. 2 operators are unreported (unknown, not zero).
+  - Scan and pruning families come from actual metrics. Spill and memory are empty, and the page says `Unknown: no operator reported a spill metric.`
+  - Insights are exactly: top compute share, `row groups pruned statistics skipped 3 of 4.`, `FilterExec #3 kept 10 of 1,000 input rows.`, and `The planner estimated 5 rows …; it produced 1,000.`
+  - A partial profile adds the coverage gap and truncated-node notes.
+  - The summary keeps `wall time 20 µs` apart from `summed compute 10 µs`. A history reopen shows `recorded … UTC`.
+- Expressions render as the server redacted them (`literals and binds shown as ?`). The profile holds no rows; Results and Profile are independent.
+- Commands: `mise run ui:check` (component lane), focused: `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t Query`.
 
 ### S05a — Keyboard responsive layout
 
@@ -235,7 +275,14 @@ Proof owner/tier: UI browser/component proof and visual comparison; missing prof
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Browser journey at 390×844:
+  - The schema folds behind the `Schema and examples` button: `aria-expanded=false`, then Enter makes it `true` and the tree is visible.
+  - The `Resize the SQL editor` separator grows by 24 px with ArrowDown.
+  - `scrollWidth ≤ 390`.
+- "Query matches the approved board at every width in light and dark" asserts `data-mode` and no horizontal overflow after a run, on Results and on Profile, at 320/390/768/1000/1440 × light/dark. With `WYRD_UI_CAPTURE_DIR` set it writes captures.
+- Side-by-side (mock | production Results | production Profile) at all 10 width/mode pairs was compared by eye. Production at 1440 and 390 matches the mock's structure, labels, typed headers, row numbers, footer, examples, bind row and status line. The Profile view has no mock and is not claimed as an approved layout.
+- Commands: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` (after `mise run ts:build ::: ts:build:testing ::: build:server`, built once).
 
 ### S05b — Query/profile failure states
 
@@ -248,7 +295,16 @@ Proof owner/tier: UI browser/component proof and visual comparison; missing prof
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Component test "Query failure states: a denied run, a missing recording and an unprofiled failure each say so on their own":
+  - A denied run shows `WYRD_PERMISSION_403_DENIED_RBAC` in Results. Profile then shows `No profile is retained for this request` (404 `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND`).
+  - A forbidden reopen shows its code.
+  - A failed run with no recording shows `The run returned no profile`.
+- Browser journey:
+  - An unrecorded UUIDv7 `request=` shows the retained-absent state.
+  - A no-role principal sees the schema denied and a Run denied with `WYRD_PERMISSION_403_DENIED_RBAC` in both the status and Results.
+  - Cancel is covered under S03a.
+- Commands: `mise run ui:check` (component lane), focused: `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t Query`; `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` (after `mise run ts:build ::: ts:build:testing ::: build:server`, built once).
 
 ## Verification and handoff
 
@@ -275,6 +331,45 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
+## Final verification (candidate 8910a6c69)
+
+Recorded on the merged candidate (`change/wyrd-ui-refresh` at 0fcf7c6da merged as 5a148f7d2, then 8910a6c69 for fmt/clippy only):
+- `mise run fmt` → pass. `CARGO_BUILD_JOBS=8 mise run lints` → pass. The first run on 5a148f7d2 failed on this task's own code: a missing `;` in `oracle/profile.rs`, and `Duration::from_secs(n * 86_400)` in the `config.rs` retention test, now `from_hours`. Fixed in 8910a6c69.
+- Rust tests touched by 8910a6c69: `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/oracle::profile::tests::/)'` → 4 passed; `-p wyrd-server --lib -E 'test(/query_profile_retention_defaults_overrides_and_validates/)'` → 1 passed; `-p wyrd-tonic --lib` → 38 passed.
+- `mise run codegen:check` → pass (5a148f7d2).
+- `mise run ui:check` → svelte-check 0 errors / 0 warnings (package and host); vitest 11 files, 127 tests passed (5a148f7d2; 8910a6c69 changes no UI file).
+- Browser journeys: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` → 3 passed (UI code identical to the candidate).
+- `git diff --check change/wyrd-ui-refresh...HEAD` → clean.
+- Oracle/SDK/MCP profile journeys: recorded under S01a–S02f, unchanged since.
+
+## Page → queries (Query route)
+
+| Moment | Bifrost reads | Predicates | Concurrency |
+|---|---|---|---|
+| Load (`+page.server.ts` load) | `bifrost.list_tables`; `bifrost.describe_table` for the table the SQL names; `bifrost.query_profile {request_id}` only when the URL has `request=` | tenant from the session; describe is one table; profile by request id under source rights | one executor batch |
+| Run (`?/run`) | exactly one `bifrost.query {sql, params, max_rows, profile:true}` | the user's SQL and binds; `$1`/`$2` are the range, `$3` the bucket; `max_rows` is the Limit; server default deadline | one |
+| Profile tab after Run | none: the profile is the run's terminal `profile` | — | — |
+| Reload / shared link to a profile | `bifrost.query_profile` once (in the load batch) | request id | batched with load |
+| Open a table in the schema | one `bifrost.describe_table` (`?/describe`), cached per table for the page | one table | one |
+| Results/Chart/Details tabs, examples, Limit, range, bind edits, graph select/pan/zoom | none (local state plus `replaceState`) | — | — |
+
+The user's query never runs on load. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" in `ui-pages.test.ts`.
+
+## Mock differences (rulings pending)
+
+1. Envelope: only the 2 correlation fields describe returns (`subject_card_uid`, `run_id`). The mock's 5 managed columns are not in the describe contract.
+2. The filter matches table names plus columns of tables already described. Describing every table to filter would be a fan-out.
+3. The Profile tab and view have no mock (REQ-026). They follow the board's panel, kv and table idiom.
+4. Run and Cancel running state: `Running…` disabled plus `■ Cancel`. The mock shows only the idle Run.
+5. SQL and binds are editable (textarea over the highlight; bind inputs are dotted-underlined). The mock is a static rendering.
+6. `← Back` shows only when a handoff passed `back=`. The mock has none.
+7. Empty, failure, cancelled and missing-recording states are not in the mock. They use the shared `EmptyState`.
+8. History is shown disabled. Its save and reopen belong to TASK-003 (S03b). Profile reopen uses `request=`.
+9. The authored-SQL `RecordTable` gains typed headers, row numbers, `NULL` and the footer, per the mock. The TASK-004 exact-text assertions were updated to the same semantics: authored names stay raw, with no pills or times.
+10. Example SQL is verbatim from the mock. Values and namespaces are real tenant data, not mock sample rows.
+11. The range picker label shows the applied absolute range (or a handed-off `$1`/`$2`) where the mock shows `Last 6 hours`.
+12. Type names are the server's (`Bool`, `Binary(16)`). The mock shows `Boolean`.
+
 ## Shared files touched
 
 Shared Oracle seams, to be checked when integrating with TASK-003:
@@ -291,3 +386,5 @@ Other shared files:
 - `wyrd-mcp` discovery/connectivity tests and docs `mcp-tools.md`
 - `wyrd-testing` `src/server.rs` and `tests/bifrost/oracle/{main,profile,mcp}.rs`
 - `architecture/bifrost-design.md` (Read audit and terminal contract) and `architecture/wyrd-security-posture.md` (Resource and retained-data visibility)
+- UI package: `packages/ui/src/lib/contract.ts` (`profile` on `bifrost.query`, op `bifrost.query_profile`), `node.ts`, `mcp.ts`, `observe.ts` (`rowsCsv`), `components/RecordTable.svelte` (authored-SQL grid)
+- UI host: `src/lib/ui-pages.test.ts`, `src/lib/ui-library.test.ts` (TASK-004 sql-mode assertions), `src/lib/ui-pages.integration.test.ts` (Observe Open in Query handoff plus the Query journeys), the Query route `src/routes/t/[tenantKey]/query/+page.{svelte,server.ts}`; new `src/lib/query-host.ts`, `src/lib/query-profile.ts`, `src/lib/query/*.svelte`

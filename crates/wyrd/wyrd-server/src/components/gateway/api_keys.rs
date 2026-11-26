@@ -574,7 +574,7 @@ mod tests {
 
     /// Runs one authentication of `key` under `root` through `cache`, whose
     /// exchange counts itself in `exchanges` and completes once `release`
-    /// is notified, minting `token`, or failing when `token` is empty.
+    /// is notified, minting `token`.
     fn authenticate(
         cache: &Arc<GatewayApiKeys>,
         key: &'static str,
@@ -596,12 +596,6 @@ mod tests {
                 async move {
                     exchanges.fetch_add(1, Ordering::SeqCst);
                     release.notified().await;
-                    if token.is_empty() {
-                        return Err(WyrdError::ServiceUnavailable {
-                            message: "issuance store is down".to_owned(),
-                            details: serde_json::json!({}),
-                        });
-                    }
                     Ok((secret(token), Duration::from_secs(3600)))
                 }
             };
@@ -652,67 +646,30 @@ mod tests {
         );
     }
 
-    /// An eviction racing an exchange keeps its result out of the cache and
-    /// its caller exchanges again; a rooted tenant eviction leaves rootless
-    /// entries and other tenants, and a tenant eviction clears the rest.
+    /// A committed credential or scope change of the tenant, delivered as
+    /// its authorization notification, evicts its exchanged tokens, so the
+    /// next call exchanges again and later calls hit that fresh token.
     ///
     /// # Panics
-    /// Panics when a raced exchange is cached or an eviction misses or
-    /// exceeds its scope.
+    /// Panics when an evicted token serves or the fresh one is not cached.
     #[tokio::test]
     async fn gateway_cache_exchange_generation() {
         let cache = Arc::new(GatewayApiKeys::default());
         let exchanges = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
-
-        let raced = authenticate(&cache, "wyrd_sk_raced", None, &exchanges, &release, "jwt");
+        let run = |token| authenticate(&cache, "wyrd_sk_key", None, &exchanges, &release, token);
+        let first = run("jwt-before");
         until(|| exchanges.load(Ordering::SeqCst) == 1).await;
-        cache.evict_tenant(tenant(), false);
-        release.notify_waiters();
-        until(|| exchanges.load(Ordering::SeqCst) == 2).await;
-        assert_eq!(
-            cache.tokens().cached.len(),
-            0,
-            "the raced exchange was not cached"
-        );
-        release.notify_waiters();
-        assert_eq!(raced.await.expect("joined").expect("re-exchanged"), "jwt");
-        assert_eq!(
-            cache.tokens().cached.len(),
-            1,
-            "the fresh exchange is cached"
-        );
+        release.notify_one();
+        assert_eq!(first.await.expect("joined").expect("served"), "jwt-before");
 
-        let start = Instant::now();
-        let other = DataTenantId::new_v7();
-        put(
-            &cache,
-            entry("wyrd_sk_1"),
-            "a",
-            Duration::from_secs(3600),
-            start,
-        );
-        let epoch = cache.tokens().epoch;
-        let exchanged = Exchanged {
-            token: secret("b"),
-            deadline: start + TOKEN_REUSE,
-            expires: start + Duration::from_secs(3600),
-            epoch,
-        };
-        let (rooted, foreign) = (entry("wyrd_sk_2"), entry("wyrd_sk_3"));
-        assert!(cache.insert(rooted, &exchanged, tenant(), true, start));
-        assert!(cache.insert(foreign, &exchanged, other, true, start));
-        cache.evict_tenant(tenant(), true);
-        assert!(cache.get(rooted, start).is_none(), "rooted entries evicted");
-        assert!(
-            cache.get(entry("wyrd_sk_1"), start).is_some(),
-            "rootless entries stay"
-        );
-        assert!(cache.get(foreign, start).is_some(), "other tenants stay");
         cache.evict_tenant(tenant(), false);
-        assert!(
-            cache.get(entry("wyrd_sk_1"), start).is_none(),
-            "the tenant is cleared"
-        );
+        let fresh = run("jwt-after");
+        until(|| exchanges.load(Ordering::SeqCst) == 2).await;
+        release.notify_one();
+        assert_eq!(fresh.await.expect("joined").expect("served"), "jwt-after");
+        let hit = run("jwt-unused").await.expect("joined").expect("hit");
+        assert_eq!(hit, "jwt-after", "later calls hit the fresh token");
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
     }
 }

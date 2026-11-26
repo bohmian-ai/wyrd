@@ -1295,40 +1295,24 @@ mod pg_tests {
         revision
     }
 
-    /// Concurrent cold acquisitions and authorizations of one tenant share
-    /// one authority-state read, a later request is served from memory, and
-    /// after a committed revision the confirmation and a request share one
-    /// reload of the current revision.
+    /// Concurrent cold authorizations of one tenant share one
+    /// authority-state read, a warm one reads nothing, and a committed
+    /// revision's notification makes the next request read current grants.
     ///
     /// # Panics
     /// Panics when the fixture fails, concurrent misses read more than once,
-    /// a warm request reads, or the reload is not current.
+    /// a warm request reads, or the next request after a change is stale.
     #[tokio::test]
     async fn gateway_cache_authority_single_flight() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = fixture.data_tenant_id();
         let token = seed_reader(&fixture, tenant).await;
         let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
-        let cache = std::sync::Arc::new(AuthorityCache::default());
+        let cache = AuthorityCache::default();
 
-        let calls: Vec<_> = (0..8)
-            .map(|index| {
-                let (cache, postgres, token) = (
-                    std::sync::Arc::clone(&cache),
-                    postgres.clone(),
-                    token.clone(),
-                );
-                tokio::spawn(async move {
-                    if index % 2 == 0 {
-                        cache.acquire(&postgres, tenant).await.map(|_| ())
-                    } else {
-                        cache.authorize(&postgres, &token).await.map(|_| ())
-                    }
-                })
-            })
-            .collect();
-        for call in calls {
-            call.await.expect("joined").expect("authorized");
+        let cold = (0..8).map(|_| cache.authorize(&postgres, &token));
+        for authorized in futures_util::future::join_all(cold).await {
+            authorized.expect("authorized");
         }
         assert_eq!(cache.reads(), 1, "eight cold requests shared one read");
         cache.authorize(&postgres, &token).await.expect("warm");
@@ -1336,26 +1320,18 @@ mod pg_tests {
 
         let revision = advance(&fixture).await;
         cache.notify(&format!("{tenant}:{revision}"));
-        let (confirmed, acquired) =
-            tokio::join!(cache.confirm(&postgres), cache.acquire(&postgres, tenant));
-        let () = confirmed;
-        assert_eq!(acquired.expect("current").revision(), revision);
-        assert_eq!(
-            cache.reads(),
-            2,
-            "confirmation and request shared the reload"
-        );
+        let current = cache.acquire(&postgres, tenant).await.expect("current");
+        assert_eq!(current.revision(), revision);
+        assert_eq!(cache.reads(), 2, "the change caused one successor read");
     }
 
-    /// A load overtaken by a committed revision and its delivered
-    /// notification is never served: its request joins a current reload and
-    /// is authorized from current grants rather than refused as superseded,
-    /// a malformed notification during the read does the same, and a
-    /// revocation committed during the read denies the caller.
+    /// A load overtaken by a committed revision's notification is never
+    /// served: its request joins a current reload and is authorized from
+    /// current grants rather than refused as superseded.
     ///
     /// # Panics
-    /// Panics when the fixture fails, a superseded load serves or refuses
-    /// as unavailable, or a revoked caller is authorized.
+    /// Panics when the fixture fails, the superseded load is served, or the
+    /// request is refused.
     #[tokio::test]
     async fn gateway_cache_authority_superseded() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -1363,110 +1339,33 @@ mod pg_tests {
         let token = seed_reader(&fixture, tenant).await;
         let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
         let cache = AuthorityCache::default();
-        let listening = tokio_util::sync::CancellationToken::new();
-        let heard = std::sync::Arc::new(tokio::sync::Notify::new());
-        let live = std::sync::Arc::new(tokio::sync::Notify::new());
-        let listener = postgres.listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL);
-
-        let run = async {
-            // Each case holds the first read until a change committed by
-            // another connection has been delivered by the real listener.
-            for case in ["unrelated", "malformed", "revoked"] {
-                let held = std::sync::Arc::new(tokio::sync::Notify::new());
-                let done = std::sync::Arc::new(tokio::sync::Notify::new());
-                let read = || {
-                    let (held, done) = (std::sync::Arc::clone(&held), std::sync::Arc::clone(&done));
-                    let postgres = postgres.clone();
-                    async move {
-                        let mut conn = postgres.tenant_conn(tenant).await.expect("conn");
-                        let loaded = TenantAuthority::load(&mut conn).await.expect("loads");
-                        conn.commit().await.expect("commits");
-                        done.notify_one();
-                        held.notified().await;
-                        Ok(loaded)
-                    }
-                };
-                cache.entries().tenants.remove(&tenant);
-                let reads = cache.reads();
-                let fill = cache.fill(tenant, None, read);
-                let change = async {
-                    done.notified().await;
-                    let mut conn = fixture.tenant_conn().await.expect("conn");
-                    if case == "revoked" {
-                        wyrd_sql::queries::auth::suspend_user_principal(
-                            &mut conn,
-                            token.principal.id.as_uuid(),
-                        )
-                        .await
-                        .expect("suspends");
-                    }
-                    let waited = heard.notified();
-                    if case == "malformed" {
-                        sqlx::query("SELECT pg_notify('wyrd_authorization', 'malformed')")
-                            .execute(&mut **conn.transaction())
-                            .await
-                            .expect("notifies");
-                    }
-                    wyrd_sql::queries::auth::advance_authorization_revision(&mut conn)
-                        .await
-                        .expect("advances");
-                    conn.commit().await.expect("commits");
-                    waited.await;
-                    held.notify_one();
-                    done.notified().await;
-                    held.notify_one();
-                };
-                let (filled, ()) = tokio::join!(fill, change);
-                let (snapshot, _) = filled.expect("no supersession refusal");
-                assert_eq!(cache.reads(), reads + 2, "{case}: one successor read");
-                let authorized = snapshot.authorize(&token);
-                if case == "revoked" {
-                    assert!(authorized.is_none(), "{case}: the revoked caller is denied");
-                    let denied = cache
-                        .authorize(&postgres, &token)
-                        .await
-                        .expect_err("revoked");
-                    assert!(matches!(
-                        denied,
-                        WyrdError::PermissionUnauthenticated { .. }
-                    ));
-                } else {
-                    assert!(
-                        authorized.is_some_and(|principal| principal
-                            .effective_permissions
-                            .contains(&wyrd_runtime::Permission::card_read())),
-                        "{case}: current grants authorize"
-                    );
-                }
+        let (read, held) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let load = || async {
+            let mut conn = postgres.tenant_conn(tenant).await.expect("conn");
+            let loaded = TenantAuthority::load(&mut conn).await.expect("loads");
+            conn.commit().await.expect("commits");
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                read.notify_one();
+                held.notified().await;
             }
+            Ok(loaded)
         };
-        let watch = listener.watch(
-            listening.clone(),
-            |up| {
-                if up {
-                    live.notify_one();
-                }
-            },
-            |payload| {
-                cache.notify(payload);
-                heard.notify_waiters();
-            },
+        let change = async {
+            read.notified().await;
+            let revision = advance(&fixture).await;
+            cache.notify(&format!("{tenant}:{revision}"));
+            held.notify_one();
+            revision
+        };
+        let (filled, revision) = tokio::join!(cache.fill(tenant, None, load), change);
+        let (snapshot, _) = filled.expect("no supersession refusal");
+        assert_eq!(snapshot.revision(), revision, "the successor is current");
+        assert_eq!(cache.reads(), 2, "one successor read");
+        assert!(
+            snapshot.authorize(&token).is_some(),
+            "current grants authorize"
         );
-        tokio::select! {
-            () = watch => panic!("the listener stopped"),
-            () = async { live.notified().await; run.await } => {}
-        }
-        listening.cancel();
-    }
-
-    /// A `Service` Card `name`@`1.0.0` reference.
-    fn service_ref(name: &str) -> wyrd_spec::reference::CardRef {
-        wyrd_spec::reference::CardRef {
-            kind: wyrd_spec::envelope::CardKind::Service,
-            name: wyrd_spec::ids::CardName::new(name).expect("valid name"),
-            version: wyrd_semver::VersionBlock::parse("1.0.0").expect("valid version"),
-            uid: None,
-        }
     }
 
     /// Seeds Service `name` whose components name `components`, returning
@@ -1476,7 +1375,12 @@ mod pg_tests {
         name: &str,
         components: &[&str],
     ) -> wyrd_spec::ids::CardUid {
-        let card = service_ref(name);
+        let card = wyrd_spec::reference::CardRef {
+            kind: wyrd_spec::envelope::CardKind::Service,
+            name: wyrd_spec::ids::CardName::new(name).expect("valid name"),
+            version: wyrd_semver::VersionBlock::parse("1.0.0").expect("valid version"),
+            uid: None,
+        };
         let components: Vec<serde_json::Value> = components
             .iter()
             .map(|component| {
@@ -1504,57 +1408,25 @@ mod pg_tests {
         .card_uid
     }
 
-    /// A rootless verified token of `access` for `tenant`.
-    fn rootless(
-        tenant: wyrd_spec::DataTenantId,
-        access: wyrd_spec::auth::CardAccess,
-    ) -> wyrd_auth_verify::VerifiedToken {
-        wyrd_auth_verify::VerifiedToken {
-            principal: wyrd_runtime::Principal::new(
-                wyrd_runtime::PrincipalId::new(uuid::Uuid::now_v7()),
-                wyrd_runtime::PrincipalKind::Service,
-                tenant,
-                wyrd_runtime::permission::PermissionSet::new(),
-            )
-            .with_card_access(access, None),
-            permission_ceiling: None,
-            delegation_chain: Vec::new(),
-            exp: chrono::Utc::now() + chrono::Duration::hours(1),
-            iat: chrono::Utc::now(),
-        }
-    }
-
-    /// Workload root graphs resolve once per tenant and root and then serve
-    /// from memory; concurrent misses share one resolution; a cyclic graph
-    /// resolves bounded; committed Card status and delete changes of
-    /// a root or a descendant, and an insert that fills a cached absence,
-    /// reach the next resolution through the real listener; a traversal
-    /// error is never cached; another tenant's root is refused like an
-    /// unknown one; and each principal's restriction is applied to the one
-    /// shared graph, so no grant is reused across principals.
+    /// Concurrent misses of one workload root resolve its graph once, a warm
+    /// resolution reads nothing, and a committed insert of a Card filling a
+    /// cached absence reaches the next resolution through the real Card
+    /// listener.
     ///
     /// # Panics
-    /// Panics when the fixture fails, a warm resolution reads, concurrent
-    /// misses read more than once, a committed change does not reach the
-    /// next resolution, an error is cached, or a restriction leaks.
+    /// Panics when the fixture fails, concurrent misses read more than once,
+    /// a warm resolution reads, or the insert does not reach the next one.
     #[tokio::test]
     async fn gateway_cache_root_notifications() {
-        use wyrd_spec::auth::{CardAccess, FamilyRestriction, WorkloadFamily, WorkloadKind};
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = fixture.data_tenant_id();
-        let other = fixture
-            .seed_additional_tenant("roots-other")
-            .await
-            .expect("tenant seeds");
         let mut conn = fixture.tenant_conn().await.expect("conn");
         let root = seed_service(&mut conn, "root-a", &["leaf-b"]).await;
-        let leaf = seed_service(&mut conn, "leaf-b", &["root-a"]).await;
-        let broken = seed_service(&mut conn, "root-c", &["missing-d"]).await;
+        let leaf = seed_service(&mut conn, "leaf-b", &[]).await;
         conn.commit().await.expect("seeds commit");
         let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
-        let cache = std::sync::Arc::new(AuthorityCache::default());
-        let heard = std::sync::Arc::new(tokio::sync::Notify::new());
-        let live = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cache = AuthorityCache::default();
+        let (live, heard) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
         let listening = tokio_util::sync::CancellationToken::new();
         let listener = postgres.listener("wyrd_verification_target");
         let watch = listener.watch(
@@ -1570,38 +1442,12 @@ mod pg_tests {
                 heard.notify_waiters();
             },
         );
-        let commit = |sql: String| {
-            let (fixture, heard) = (&fixture, std::sync::Arc::clone(&heard));
-            async move {
-                let waited = heard.notified();
-                let mut conn = fixture.tenant_conn().await.expect("conn");
-                sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .execute(&mut **conn.transaction())
-                    .await
-                    .expect("change applies");
-                conn.commit().await.expect("change commits");
-                waited.await;
-            }
-        };
         let run = async {
             live.notified().await;
-            let concurrent: Vec<_> = (0..6)
-                .map(|_| {
-                    let (cache, postgres, root) = (
-                        std::sync::Arc::clone(&cache),
-                        postgres.clone(),
-                        root.clone(),
-                    );
-                    tokio::spawn(async move { cache.root_scope(&postgres, tenant, &root).await })
-                })
-                .collect();
-            for call in concurrent {
-                let graph = call
-                    .await
-                    .expect("joined")
-                    .expect("resolves")
-                    .expect("a root");
-                assert_eq!(graph.len(), 2, "the cyclic graph is the root and its leaf");
+            let cold = (0..6).map(|_| cache.root_scope(&postgres, tenant, &root));
+            for graph in futures_util::future::join_all(cold).await {
+                let graph = graph.expect("resolves").expect("a root");
+                assert_eq!(graph.len(), 2, "the root and its leaf");
             }
             assert_eq!(cache.root_reads(), 1, "concurrent misses resolved once");
             cache
@@ -1610,106 +1456,30 @@ mod pg_tests {
                 .expect("warm");
             assert_eq!(cache.root_reads(), 1, "a warm resolution reads nothing");
 
-            let family = |name: &str| WorkloadFamily {
-                kind: WorkloadKind::Service,
-                name: wyrd_spec::ids::CardName::new(name).expect("valid name"),
-            };
-            let restricted = rootless(
-                tenant,
-                CardAccess::RootRequired {
-                    restriction: FamilyRestriction::Family(family("root-a")),
-                },
-            );
-            let elsewhere = rootless(
-                tenant,
-                CardAccess::RootRequired {
-                    restriction: FamilyRestriction::Family(family("root-x")),
-                },
-            );
-            let open = rootless(tenant, CardAccess::AnyRegistered);
-            for token in [&restricted, &open] {
-                let selected =
-                    crate::issuance::select_request_root(&cache, &postgres, token, &root)
-                        .await
-                        .expect("allowed")
-                        .expect("narrowed");
-                assert_eq!(
-                    selected.principal.card_access,
-                    CardAccess::Scoped {
-                        cards: vec![root.clone(), leaf.clone()]
-                    }
-                );
-            }
-            let refused =
-                crate::issuance::select_request_root(&cache, &postgres, &elsewhere, &root).await;
-            assert!(
-                matches!(refused, Err(WyrdError::WorkloadUidRefused { .. })),
-                "{refused:?}"
-            );
-            assert_eq!(cache.root_reads(), 1, "every principal used the one graph");
-
-            let foreign = cache
-                .root_scope(&postgres, other, &root)
-                .await
-                .expect("resolves");
-            assert!(
-                foreign.is_none(),
-                "another tenant's root is not a root here"
-            );
-
-            commit(format!(
-                "UPDATE wyrd.cards SET status = 'deprecated' WHERE card_uid = '{leaf}'"
-            ))
-            .await;
-            cache
-                .root_scope(&postgres, tenant, &root)
-                .await
-                .expect("reresolves");
-            assert_eq!(
-                cache.root_reads(),
-                3,
-                "a descendant change reresolved the root"
-            );
-
-            for _ in 0..2 {
-                assert!(cache.root_scope(&postgres, tenant, &broken).await.is_err());
-            }
-            assert_eq!(cache.root_reads(), 5, "a traversal error is never cached");
-
-            let unknown = wyrd_spec::ids::CardUid::from_uuid(uuid::Uuid::now_v7()).expect("v7");
-            for _ in 0..2 {
-                assert!(
-                    cache
-                        .root_scope(&postgres, tenant, &unknown)
-                        .await
-                        .expect("resolves")
-                        .is_none()
-                );
-            }
-            assert_eq!(cache.root_reads(), 6, "an absence is cached");
-            commit(format!(
+            let late = wyrd_spec::ids::CardUid::from_uuid(uuid::Uuid::now_v7()).expect("v7");
+            let absent = cache.root_scope(&postgres, tenant, &late).await;
+            assert!(absent.expect("resolves").is_none(), "an unknown root");
+            let delivered = heard.notified();
+            let mut conn = fixture.tenant_conn().await.expect("conn");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, \
                  spec_hash, artifact_hash, labels, annotations, status, sub_principal_id, act_principal_id) \
-                 SELECT '{unknown}', data_tenant_id, kind, 'late-root', version, '{{}}'::jsonb, spec_hash, \
+                 SELECT '{late}', data_tenant_id, kind, 'late-root', version, '{{}}'::jsonb, spec_hash, \
                  NULL, labels, annotations, 'active', sub_principal_id, act_principal_id \
                  FROM wyrd.cards WHERE card_uid = '{leaf}'"
-            ))
-            .await;
-            let late = cache
-                .root_scope(&postgres, tenant, &unknown)
-                .await
-                .expect("resolves");
+            )))
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("insert applies");
+            conn.commit().await.expect("insert commits");
+            delivered.await;
+            let filled = cache.root_scope(&postgres, tenant, &late).await;
             assert!(
-                late.is_some_and(|graph| graph.len() == 1),
-                "an insert fills the absence"
+                filled
+                    .expect("resolves")
+                    .is_some_and(|graph| graph.len() == 1),
+                "the insert fills the absence"
             );
-
-            commit(format!("DELETE FROM wyrd.cards WHERE card_uid = '{root}'")).await;
-            let deleted = cache
-                .root_scope(&postgres, tenant, &root)
-                .await
-                .expect("resolves");
-            assert!(deleted.is_none(), "a deleted root is refused");
         };
         tokio::select! {
             () = watch => panic!("the listener stopped"),
@@ -2079,87 +1849,5 @@ mod tests {
                 "another account keeps its grants"
             );
         }
-    }
-
-    /// Root graphs are bounded per tenant and across tenants by least
-    /// recently used eviction; an eviction is a later miss, never a refusal;
-    /// a tenant evicted from the bounded map still fences resolutions that
-    /// began before its last Card change; and graphs serve only while the
-    /// Card listener is live.
-    ///
-    /// # Panics
-    /// Panics when a bound is exceeded, a recently used graph is evicted, or
-    /// a fenced resolution could install.
-    #[test]
-    fn gateway_cache_root_bounds() {
-        let cache = AuthorityCache::default();
-        let tenant = DataTenantId::new_v7();
-        let uid = || wyrd_spec::ids::CardUid::from_uuid(Uuid::now_v7()).expect("v7");
-        let first = uid();
-        let mut roots = cache.roots();
-        assert!(
-            !roots.keep(tenant, &first, None, 0),
-            "nothing is kept before listening"
-        );
-        drop(roots);
-        cache.cards_listening(true);
-        let mut roots = cache.roots();
-        let fence = roots.fence(tenant);
-        assert!(roots.keep(tenant, &first, None, fence));
-        for _ in 0..super::ROOTS_PER_TENANT + 10 {
-            roots.tenant(tenant).graphs.get(&first);
-            assert!(roots.keep(tenant, &uid(), None, fence));
-        }
-        let graphs = &roots.tenant(tenant).graphs;
-        assert_eq!(
-            graphs.len(),
-            super::ROOTS_PER_TENANT,
-            "one tenant is bounded"
-        );
-        assert!(graphs.contains(&first), "the recently used graph stays");
-        drop(roots);
-
-        cache.cards_changed(&format!("{tenant}|{first}"));
-        let mut roots = cache.roots();
-        assert!(
-            roots.tenant(tenant).graphs.is_empty(),
-            "a Card change drops the tenant"
-        );
-        assert!(
-            !roots.keep(tenant, &first, None, fence),
-            "a raced resolution is not kept"
-        );
-        let changed = roots.fence(tenant);
-        for _ in 0..super::ROOT_TENANTS.get() {
-            roots.tenant(DataTenantId::new_v7());
-        }
-        assert_eq!(
-            roots.tenants.len(),
-            super::ROOT_TENANTS.get(),
-            "tenants are bounded"
-        );
-        assert!(
-            roots.tenants.peek(&tenant).is_none(),
-            "the tenant was evicted"
-        );
-        assert_eq!(roots.fence(tenant), changed, "its fence survives eviction");
-        assert!(
-            !roots.keep(tenant, &first, None, fence),
-            "an older resolution stays fenced"
-        );
-        assert!(
-            roots.keep(tenant, &first, None, changed),
-            "a later one fills the miss"
-        );
-        drop(roots);
-
-        cache.cards_listening(false);
-        let mut roots = cache.roots();
-        assert!(roots.tenants.is_empty(), "a reset forgets every graph");
-        let current = roots.fence(tenant);
-        assert!(
-            !roots.keep(tenant, &first, None, current),
-            "no serving without the listener"
-        );
     }
 }

@@ -5,9 +5,10 @@
 //! the tenant SYSTEM principal granted only the usage table. The SQL binds its
 //! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
-//! never sees another tenant's totals or queues. Storage is measured apart,
-//! concurrently: the live files of the tenant's own tables and one aggregate
-//! over its object inventory.
+//! never sees another tenant's totals or queues. Storage is measured apart:
+//! the live files of the tenant's own tables and one aggregate over its object
+//! inventory. The accounting start, freshness, sums and storage are
+//! independent and read concurrently.
 
 use std::collections::BTreeMap;
 
@@ -89,14 +90,16 @@ impl<'s> UsageReports<'s> {
                 .operator_pool()
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
-        let accounting_start = custody
-            .accounting_start()
-            .await
-            .map_err(|error| unavailable(&error))?;
-        let backlog = self.backlog(tenant).await?;
         let now = Utc::now();
         let retained_from = retained_from(now, DEFAULT_USAGE_RETENTION_MONTHS);
-        let (batches, storage) = tokio::try_join!(
+        let (accounting_start, backlog, batches, storage) = tokio::try_join!(
+            async {
+                custody
+                    .accounting_start()
+                    .await
+                    .map_err(|error| unavailable(&error))
+            },
+            self.backlog(tenant),
             self.rows(
                 tenant,
                 query.granularity,

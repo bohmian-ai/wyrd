@@ -66,7 +66,7 @@ Proof owner/tier: Pure owner unit tests plus accepted-row integration;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `crates/vala/vala-bifrost-redux/src/usage/tests.rs` `scalars_count_declared_widths_and_content_lengths` (fixed widths, Booleans as 1 byte, nulls as 0, UTF-8/binary content lengths) via `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/^usage::tests::/)'`: PASS (10 tests). Accepted-row integration: `crates/wyrd/wyrd-testing/tests/bifrost/scribe/usage.rs` `accepted_rows_are_counted_once_and_read_by_their_tenant` asserts that three appended rows count at exactly 30 logical bytes (`PG -p wyrd-testing --test scribe 'test(/^usage::/)'`: PASS). The decimal-GB unit is UI presentation (`ui-pages.test.ts` asserts that 312,500,000 bytes shows as `0.31 GB`). Pre-implementation RED was not separately recorded: the meter did not exist, so the first run was a compile failure, which the task says not to count as RED.
 
 ### S01b — Encoded and recursive values
 
@@ -79,7 +79,7 @@ Proof owner/tier: Pure owner unit tests plus accepted-row integration;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `usage/tests.rs` `encodings_and_slices_count_their_expanded_logical_values` (dictionary/RLE/run-end and sliced arrays count the same as their expanded equivalent), `containers_recurse_over_visible_values_and_keys` (lists, structs, maps over visible slices) and `variants_count_compact_canonical_json`: PASS with the S01a command. `an_unsupported_type_is_refused` fails closed instead of approximating. The meter runs over the frozen generation in `scribe/member_stager.rs`, so the accepted-row journey above exercises this path.
 
 ### S01c — Inclusion and recursion
 
@@ -92,7 +92,7 @@ Proof owner/tier: Pure owner unit tests plus accepted-row integration;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `usage/tests.rs` `inclusion_excludes_bookkeeping_and_keeps_sources_closed` (generated evidence contributes; the usage table itself and platform/system-owner bookkeeping, identified by trusted tenant and table identity rather than caller attributes, are excluded) and `every_namespace_meters_under_a_closed_source` (every `BifrostNamespace` maps to one of the 8 closed `UsageSource`s; the match is exhaustive, so TASK-008's `Rum` namespace must name `OtherManaged`, as the coordinator directed, before it compiles): PASS.
 
 ### S02a — Staging custody
 
@@ -105,7 +105,7 @@ Proof owner/tier: Scribe/persistence/SQL seam tests and real Scribe recovery jou
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `wyrd-testing/tests/bifrost/scribe/usage.rs` `staged_summaries_survive_restart_and_an_ambiguous_publication_once`. Two batches are staged, the WAL backing each is retired (`await_wal_retired`), the pod restarts on its retained root, and the restored summaries count exactly `2 × 30` bytes and 6 rows (`PG -p wyrd-testing --test scribe 'test(/^usage::/)'`: PASS). Mutation proof: making `StagedHotSourceRecordV1.usage` `#[serde(skip)]` fails it with `usage did not reach 60 custom-data bytes`, then reverted. Cross-hour splitting is proven in the owner (`a_generation_splits_by_ingestion_hour`); the journey cannot place rows in two ingestion hours on a real clock. Legacy staged records: `scribe/hot_stage.rs` `a_record_keeps_its_usage_and_a_legacy_record_has_none` (`cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=scribe::hot_stage::tests::a_record_keeps_its_usage_and_a_legacy_record_has_none)'`: PASS).
 
 ### S02b — Publication identity
 
@@ -118,7 +118,7 @@ Proof owner/tier: Scribe/persistence/SQL seam tests and real Scribe recovery jou
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the same journey arms `fail_next_post_commit_response`. The publication commits while its caller is told it failed, and the retry reconciles it. Usage records 60 bytes once. Mutation proof: forcing `record_usage_contribution(..., fresh = true)` on replay fails it with `unique constraint violated: usage_contributions_pkey` (the contribution identity is the tenant-qualified publication identity: tenant, node, writer epoch, LSN range), then reverted. A replay whose pending contribution differs is refused (`file_list_writer.rs` `record_usage_contribution`).
 
 ### S02c — Foreground path
 
@@ -131,7 +131,7 @@ Proof owner/tier: Scribe/persistence/SQL seam tests and real Scribe recovery jou
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the `accepted_rows_are_counted_once_and_read_by_their_tenant` journey acknowledges appends and publishes with the projector never ticking. It then asserts zero recorded totals, `pending_summaries >= 1`, `oldest_pending_at` set and no `last_projected_at`. Source audit (no measured latency claimed): the task diff changes no append/WAL/admission file. Metering is in `member_stager.rs` (persistence CPU lane, before encoding); the contribution insert is inside the existing `insert_artifact_set_fenced` publication transaction; delivery is the background `UsageProjector` (60 s tick). `git diff change/wyrd-ui-refresh...HEAD --stat -- crates/vala/vala-bifrost-redux/src/scribe/` lists only claim_publication, file_list_writer, hot_stage, member_stager, persistence (publication reconciler) and staging.
 
 ### S03a — Object intake
 
@@ -144,7 +144,7 @@ Proof owner/tier: Storage completion → Scribe → meter integration and server
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `crates/wyrd/wyrd-server/tests/integration/pg_card_declaration_route.rs` `deleted_objects_survive_completion_replay`. A real Card artifact upload whose completion is recorded three times (replays) counts once in `GET /v1/usage` under `object_content`, at exactly its content length with `objects == 1` (`PG:all -p wyrd-server --test integration 'test(/deleted_objects_survive_completion_replay/)'`: PASS). Owner: `usage/tests.rs` `object_intake_counts_content_once_apart_from_metadata`. Intake rides the existing ObjectInventory → ScribeOutbox → memtable path (`components/storage/routes.rs`, `scribe_outbox.rs`); no second collector, event or ACK.
 
 ### S03b — Object retry and rewrite
 
@@ -157,7 +157,7 @@ Proof owner/tier: Storage completion → Scribe → meter integration and server
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: completion retries are covered by S03a. Reads, copies and compaction add no charge: only Scribe claim publication writes `vala.usage_contributions`. Source audit: `insert_artifact_set_fenced` is the only INSERT and `ScribePublicationReconciler::publish` its only caller; Forge rewrite paths never reach it. The compaction test `forge/managed_rewrite.rs` `compaction_publishes_replacements_without_deleting_inputs` additionally proves the stored-bytes measure follows the live cut across compaction (`PG:all -p vala-bifrost-redux --test integration 'test(/compaction_publishes_replacements_without_deleting_inputs/)'`: PASS; removing the `is_alive` filter fails it, 19338 vs 14787). Limit: no journey runs real compaction and then reads usage; the harness has no compaction trigger on `WyrdTestServer`.
 
 ### S04a — Persisted batch
 
@@ -170,7 +170,7 @@ Proof owner/tier: Real publication/SQL/outbox/Scribe recovery journey and bounde
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `crates/vala/vala-sql/tests/integration/pg_usage_custody.rs` `a_claim_groups_contributions_within_its_bounds`. Matching keys sum into one row each, and each contribution belongs to at most one persisted delivery (`PG -p vala-sql --test integration 'test(/^pg_usage_custody::/)'`: PASS, 3 tests). Real publication → delivery → `usage_hourly`: the `usage::` journeys.
 
 ### S04b — Batch bounds
 
@@ -183,7 +183,7 @@ Proof owner/tier: Real publication/SQL/outbox/Scribe recovery journey and bounde
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the same test crosses a 2-row bound and a 300-byte body bound, and each produces an additional bounded delivery. The body length is asserted to be at or below the bound, and an oversized contribution is delivered alone. Production bounds are 4,096 rows and 1 MiB (`projector.rs` `BOUNDS`).
 
 ### S04c — Ambiguous ACK and takeover
 
@@ -196,7 +196,7 @@ Proof owner/tier: Real publication/SQL/outbox/Scribe recovery journey and bounde
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_usage_custody.rs` `a_lapsed_delivery_is_taken_over_identically_and_resolves_once` (a lapsed lease is taken over with an identical delivery, a live delivery blocks another, and completion is idempotent) and the journey `usage::a_resent_or_taken_over_delivery_counts_once` (a delivery sent twice, then taken over after its lease lapses, records 30 bytes once): PASS.
 
 ### S04d — Receipt cleanup and tenant progress
 
@@ -209,7 +209,7 @@ Proof owner/tier: Real publication/SQL/outbox/Scribe recovery journey and bounde
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: `pg_usage_custody.rs` `one_tenants_retry_never_blocks_another` (a retrying tenant and a fresh tenant are both due, and the other tenant claims and resolves; freshness is per tenant on RLS connections), and `pg_scribe_batch_commits.rs` `usage_receipts_stay_while_a_delivery_is_unresolved` (cleanup deletes only the non-usage receipt until the delivery resolves) (`PG -p vala-sql --test integration 'test(/usage_receipts_stay_while_a_delivery_is_unresolved/)'`: PASS).
 
 ### S05a — Usage read/export
 
@@ -222,7 +222,13 @@ Proof owner/tier: Real read API/client/browser journey, retention/SQL integratio
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the HTTP and Rust client journey `usage::accepted_rows_are_counted_once_and_read_by_their_tenant` asserts exact totals, meter version, accounting start, retained-from and in-range buckets. It also asserts separate stored bytes, that another tenant reads zero usage and zero storage, the `WYRD_PERMISSION_403_DENIED_RBAC` refusal without `usage:read`, and `WYRD_SPEC_400_VALIDATION` for an over-long hourly range. The other surfaces:
+- MCP `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/usage.rs` `an_agent_reads_its_tenant_usage`.
+- Python `sdks/wyrd-sdk-python/tests/integration/test_usage.py`: 3 passed.
+- TypeScript `sdks/wyrd-sdk-ts/wyrd/tests/integration/usage.test.ts`: 3 passed.
+- UI `ui-pages.test.ts` `Usage reads its month once and shows a refusal or outage as a problem, never zero`: one BFF read per load, all 8 sources in server order in chart, tables and CSV, stored bytes, and the 403/503 problem states.
+
+There is no commercial cap anywhere in OSS. Stored, compressed bytes come from a server measure (`UsageStorage`: live Iceberg data files of each table's current snapshot plus undeleted completed objects). `Accepted data it holds` and `Compression` show `Not measured`, as ruled.
 
 ### S05b — Cutoff and retention
 
@@ -235,7 +241,13 @@ Proof owner/tier: Real read API/client/browser journey, retention/SQL integratio
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence:
+- Cutoff: `accounting_start` is the migration's `statement_timestamp()` row in `vala.usage_accounting`, reported by every read, and the UI shows `Counted from …`.
+- Legacy staged records add no backfill (`a_record_keeps_its_usage_and_a_legacy_record_has_none`).
+- Late deltas: `usage::a_late_summary_updates_its_original_hour` delivers two summaries for an hour five hours ago, one after another, and both add to that hour's bucket (42 bytes, 2 rows) and no other: PASS.
+- History bound: reads clamp `from` to `retained_from` (13 calendar months; `service.rs` `retention_starts_at_a_calendar_month`).
+
+Physical expiry of `usage_hourly` belongs to TASK-009 (not on the change branch at this candidate). This task keeps the read-time bound only, as directed.
 
 ### S05c — Outage freshness
 
@@ -248,7 +260,7 @@ Proof owner/tier: Real read API/client/browser journey, retention/SQL integratio
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the backlog assertions in `accepted_rows_are_counted_once_and_read_by_their_tenant` (S02c): a published but unrecorded summary reports pending, oldest age and provisional status with zero totals, never as recorded zero. A failed or lapsed sink retains custody until takeover (S04c). Delivery count follows grouped keys (S04a/b). The UI shows `Not counted yet` or `Counted through … · updated …` plus `May still grow` for provisional data; a 503 renders the unavailable problem, not zero (`ui-pages.test.ts`).
 
 ### S05d — Usage layout
 
@@ -261,7 +273,7 @@ Proof owner/tier: Real read API/client/browser journey, retention/SQL integratio
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: see the Usage layout comparison below, which pairs production and mock screenshots, light and dark, at 1440 and 390 px (the mock's admin breakpoints).
 
 ## Verification and handoff
 

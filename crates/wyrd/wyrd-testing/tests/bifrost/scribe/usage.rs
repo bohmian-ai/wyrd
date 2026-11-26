@@ -20,6 +20,7 @@ use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, Usage
 use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
+use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
 
@@ -455,4 +456,60 @@ async fn a_late_summary_updates_its_original_hour() {
     );
 
     server.shutdown().await.expect("the pod stops");
+}
+
+/// One usage read issues exactly two Oracle queries, whatever its range,
+/// granularity, or number of sources: the grouped sum over the usage table
+/// and the one aggregate over the object inventory.
+///
+/// # Panics
+/// Panics when the cluster cannot start, telemetry cannot be read, or a read
+/// issues another number of queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed())
+        .await
+        .expect("the cluster starts");
+    let server = cluster.server(0).expect("the mixed node");
+    let tenant = server.data_tenant_id();
+    let table = register(server, tenant).await;
+    let client = endpoint_client(server, &tenant_key(server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    append_batch(&client, &table, Uuid::now_v7(), &rows())
+        .await
+        .expect("the rows are accepted");
+    project_until(server, &usage, BYTES).await;
+
+    let telemetry = cluster.telemetry();
+    let now = Utc::now();
+    for (from, granularity) in [
+        (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
+        (now - chrono::TimeDelta::days(30), UsageGranularity::Hour),
+        (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
+    ] {
+        let checkpoint = telemetry.checkpoint().expect("telemetry reads");
+        usage
+            .read(&UsageQuery {
+                from,
+                to: now,
+                granularity,
+            })
+            .await
+            .expect("the tenant reads its usage");
+        let queries: f64 = telemetry
+            .delta_since(&checkpoint)
+            .expect("telemetry reads")
+            .metrics
+            .iter()
+            .filter(|sample| sample.family == "oracle_query_profiles_total")
+            .map(|sample| sample.value)
+            .sum();
+        assert!(
+            (queries - 2.0).abs() < 0.5,
+            "a {granularity:?} read from {from} issues two queries, not {queries}"
+        );
+    }
+
+    cluster.shutdown().await.expect("the cluster stops");
 }

@@ -21,12 +21,15 @@ use crate::namespaces::BifrostNamespace;
 /// 2025-11-25T10:00:00Z, an hour boundary, in microseconds.
 const TEN: i64 = 1_764_064_800_000_000;
 
+/// One ordinary tenant every test meters for, never the system owner.
 fn tenant() -> DataTenantId {
+    /// Minted once per test binary.
     static TENANT: std::sync::LazyLock<DataTenantId> =
         std::sync::LazyLock::new(DataTenantId::new_v7);
     *TENANT
 }
 
+/// A custom dataset table, metered as [`UsageSource::CustomData`].
 fn dataset() -> TableRef {
     TableRef::new(BifrostNamespace::Datasets, "events")
 }
@@ -321,6 +324,28 @@ fn variants_count_compact_canonical_json() {
     // {"a":"x","b":[1,2]} is 19 bytes; the null row counts zero.
     assert_eq!(bytes_of(field(), spaced), 19);
     assert_eq!(bytes_of(field(), compact), 19);
+}
+
+/// A shredded Variant, as audit details stage, counts the compact canonical
+/// JSON it reconstructs, exactly as its unshredded value does.
+#[test]
+fn shredded_variants_count_as_their_reconstructed_json() {
+    use parquet_variant_compute::{ShreddedSchemaBuilder, VariantType, shred_variant};
+    let text: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"a":"x","b":[1,2]}"#),
+        Some(r#"{"b":[1,2]}"#),
+        None,
+    ]));
+    let variant = parquet_variant_compute::json_to_variant(&text).expect("JSON encodes");
+    let layout = ShreddedSchemaBuilder::new()
+        .with_path("a", &DataType::Utf8)
+        .expect("layout")
+        .build();
+    let shredded: ArrayRef = shred_variant(&variant, &layout).expect("shred").into();
+    let field =
+        Field::new("detail", shredded.data_type().clone(), true).with_extension_type(VariantType);
+    // {"a":"x","b":[1,2]} is 19 bytes, {"b":[1,2]} 11; the null row zero.
+    assert_eq!(bytes_of(field, shredded), 30);
 }
 
 /// Managed bookkeeping columns count zero; generated evidence is tenant

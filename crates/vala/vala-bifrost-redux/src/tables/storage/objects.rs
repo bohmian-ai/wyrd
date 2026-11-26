@@ -48,6 +48,8 @@ pub enum ObjectOrigin {
     FileUpload,
     /// A server-written immutable Card envelope.
     CardEnvelope,
+    /// Binary content a Gateway capture policy retained from a call.
+    GatewayCapture,
 }
 
 impl ObjectOrigin {
@@ -58,15 +60,21 @@ impl ObjectOrigin {
             Self::CardFile => "card_file",
             Self::FileUpload => "file_upload",
             Self::CardEnvelope => "card_envelope",
+            Self::GatewayCapture => "gateway_capture",
         }
     }
 
     /// Parse a stored `origin` spelling; `None` for any other text.
     #[must_use]
     pub fn parse(stored: &str) -> Option<Self> {
-        [Self::CardFile, Self::FileUpload, Self::CardEnvelope]
-            .into_iter()
-            .find(|origin| origin.as_str() == stored)
+        [
+            Self::CardFile,
+            Self::FileUpload,
+            Self::CardEnvelope,
+            Self::GatewayCapture,
+        ]
+        .into_iter()
+        .find(|origin| origin.as_str() == stored)
     }
 }
 

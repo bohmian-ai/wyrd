@@ -59,6 +59,7 @@ use crate::app::metrics::{
 };
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::components::storage::inventory::ObjectInventory;
 use crate::http::error::permission_deny_reason_to_wyrd;
 use crate::scribe_outbox::ScribeSink;
 use crate::state::AppState;
@@ -1278,13 +1279,16 @@ impl<'a> GatewayInvocation<'a> {
                     .map_err(|_| CaptureDrop::Payload)?;
             }
             let mut capture = CallCapture::from_facts(facts)?;
-            capture.persist(state).await?;
-            Ok(capture)
+            let objects = capture.persist(state).await?;
+            Ok((capture, objects))
         }
         .instrument(tracing::debug_span!("gateway.capture"));
         let result = match tokio::time::timeout_at(call.deadline, work).await {
-            Ok(Ok(mut capture)) => {
+            Ok(Ok((mut capture, objects))) => {
                 let tenant = capture.tenant();
+                // The retained objects' intake rides the outbox beside the
+                // record and, like it, never waits.
+                ObjectInventory::new(state).stage(tenant, capture.attribution(), &objects);
                 match (&call.capture_slot, capture.take_custody()) {
                     (Some(slot), Some(custody)) => slot.stage_charged(tenant, capture, custody),
                     (Some(slot), None) => slot.stage(tenant, capture),

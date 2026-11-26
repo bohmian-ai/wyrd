@@ -4288,12 +4288,85 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         !published.contains("captured-object-bytes"),
         "no captured bytes reach Bifrost: {published}"
     );
+    // The inventory row below records the object's path for the platform;
+    // every other row, the call record included, carries no locator.
+    let records: String = scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table != crate::scribe_outbox::ScribeTable::Objects.fqn())
+        .map(|frame| String::from_utf8_lossy(&frame.ipc).into_owned())
+        .collect();
     assert!(
-        !published.contains("payload-objects") && !published.contains(&tenant.to_string()),
-        "no storage path or backend locator reaches Bifrost: {published}"
+        !records.contains("payload-objects") && !records.contains(&tenant.to_string()),
+        "no storage path or backend locator reaches a record: {records}"
     );
 
     let path = object_path(tenant, &digest).expect("the digest derives a key");
+    // Each call's retained object is its own completed intake in the object
+    // inventory, at the object's one path and exact length, beside the record.
+    let mut intakes = Vec::new();
+    for frame in scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table == crate::scribe_outbox::ScribeTable::Objects.fqn())
+    {
+        assert_eq!(
+            frame.tenant, tenant,
+            "the inventory row is the tenant's own"
+        );
+        for batch in
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(frame.ipc.clone()), None)
+                .expect("the inventory stream opens")
+        {
+            use arrow::array::{Array as _, AsArray as _};
+            let batch = batch.expect("the inventory batch decodes");
+            let text = |name: &str, row: usize| {
+                let column = batch
+                    .column_by_name(name)
+                    .expect("column")
+                    .as_string::<i32>();
+                column.is_valid(row).then(|| column.value(row).to_owned())
+            };
+            let sizes = batch
+                .column_by_name("size_bytes")
+                .expect("size column")
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            for row in 0..batch.num_rows() {
+                intakes.push((
+                    text("origin", row),
+                    text("storage_path", row),
+                    text("state", row),
+                    sizes.value(row),
+                    text(vala_bifrost_redux::tables::storage::INTAKE_ID, row),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        intakes.len(),
+        2,
+        "one inventory row per capturing call: {intakes:?}"
+    );
+    for (origin, stored, state, size, _) in &intakes {
+        assert_eq!(origin.as_deref(), Some("gateway_capture"));
+        assert_eq!(stored.as_deref(), Some(path.full.as_str()));
+        assert_eq!(state.as_deref(), Some("completed"));
+        assert_eq!(
+            *size,
+            i64::try_from(PAYLOAD_OBJECT_BYTES.len()).expect("fits")
+        );
+    }
+    let identities: BTreeSet<_> = intakes.iter().map(|intake| intake.4.clone()).collect();
+    assert_eq!(
+        identities.len(),
+        2,
+        "each call is its own intake: {identities:?}"
+    );
+    assert!(
+        identities
+            .iter()
+            .all(|identity| identity.as_deref().is_some_and(|id| id.ends_with(&digest)))
+    );
     let parent = path.full.rsplit_once('/').expect("the key has a parent").0;
     let prefix = wyrd_storage::tenant_path::validate(parent, tenant).expect("the prefix validates");
     assert_eq!(

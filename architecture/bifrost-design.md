@@ -1202,10 +1202,17 @@ never deletes WAL or staged files merely to meet a deadline.
 
 The persistence CPU lane meters each frozen generation before encoding: meter
 version 1 counts logical bytes of accepted values (declared widths, content
-lengths, expanded encodings, compact canonical Variant JSON) by UTC
+lengths, expanded encodings, compact canonical Variant JSON of the
+reconstructed value, shredded or not) by UTC
 `wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
 table itself are excluded. Object completion meters accepted content length
-through the same outbox → memtable path. The append path gains no traversal,
+through the same outbox → memtable path: an inventory row with an intake
+identity counts its content once. An upload records its intake once:
+`wyrd.storage_multipart_uploads.intake_recorded_at` is set after its inventory
+row is acknowledged, and a replayed completion stages its row without an
+intake, so it never charges again whatever Scribe's receipt history keeps.
+Each retained Gateway capture object stages its own `gateway_capture`
+inventory row whose intake is the call and digest. The append path gains no traversal,
 lock, send, WAL field, SQL or wait.
 
 The summary is stored in the staged record (`usage`, absent for records staged
@@ -1222,7 +1229,9 @@ contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
 into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
 the custody rows after the write is acknowledged. A lapsed lease is taken over
 with the identical id and rows. The delivery id is the Scribe batch identity,
-so the existing batch fence absorbs a resend or takeover and it counts once. One tenant's retry never blocks another. Receipt
+so the existing batch fence absorbs a resend or takeover. A stale offer
+arriving after its receipt was cleaned appends exact duplicate rows; reads sum
+each `delivery_id`'s rows once, so it still counts once. One tenant's retry never blocks another. Receipt
 cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
 land in their original hour.
 
@@ -1231,8 +1240,9 @@ over `usage_hourly`. The query is bounded by the requested range and the
 retained-from bound (13 calendar months), both bound as parameters, and it
 reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
 freshness on an RLS tenant connection. In parallel, it measures stored bytes:
-the alive data files of each table's current Iceberg snapshot, plus completed,
-undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
+the alive data files of each table's current Iceberg snapshot, read through one
+cut statement for every table and the shared metadata and manifest caches, plus
+completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
 as pending backlog, never as zero. Physical expiry of `usage_hourly` belongs to
 Forge background expiration.
 
@@ -2304,7 +2314,8 @@ cursor or consumes the selected pending group generation. A runner that
 still finds the record unreadable retries it as evidence unavailable.
 `bifrost.storage.objects` is the one completed-object inventory:
 each Card file completion, Card envelope write, and Card deletion stages one
-row, keyed by `storage_path` and bound to its Card through `subject_card_uid`
+row (a retained Gateway capture object also stages a `gateway_capture` row,
+unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
 and `relative_path`, and a deletion row dominates every completion of that
 Card, earlier or later. Each row is staged on its own reserved outbox slot,
 so audit traffic cannot shed it. A completion returns only after Scribe

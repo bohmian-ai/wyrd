@@ -29,7 +29,8 @@ pub const OBJECT_COUNT_DELTA: &str = "object_count_delta";
 /// delivery holds at most one row per key, and `delivery_id` is the
 /// delivery's persisted identity, so a retried or taken-over delivery offers
 /// identical rows under its identity and Scribe's batch fence keeps them
-/// once. Only the server's background usage projector writes it, as the
+/// once; an offer arriving after that fence's receipt is cleaned appends
+/// exact duplicates, which reads count once by `delivery_id`. Only the server's background usage projector writes it, as the
 /// tenant's internal accounting writer; it lives in the system namespace, so
 /// Gate refuses caller appends, and the meter never counts it.
 pub struct UsageHourlyTable;

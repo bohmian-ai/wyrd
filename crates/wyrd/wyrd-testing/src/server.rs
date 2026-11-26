@@ -1392,6 +1392,46 @@ impl WyrdTestServer {
         .map_err(|error| WyrdTestServerError::Flush(error.to_string()))
     }
 
+    /// Publish every accepted row, then record and publish its usage, so a
+    /// following usage read reports it.
+    ///
+    /// Runs the production [`UsageProjector`] pass, which the pod otherwise
+    /// runs every minute, until no tenant has a pending summary, between two
+    /// [`flush_bifrost`](Self::flush_bifrost) calls: the first publishes the
+    /// accepted rows and their usage contributions, the second the recorded
+    /// `usage_hourly` deltas.
+    ///
+    /// # Errors
+    /// Returns the flush errors, and an error when the pod has no operator
+    /// pool or a summary is still unrecorded after 30 seconds of passes.
+    ///
+    /// [`UsageProjector`]: wyrd_server::components::usage::projector::UsageProjector
+    pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
+        use wyrd_server::components::usage::projector::UsageProjector;
+        self.flush_bifrost().await?;
+        let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
+            WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
+        })?;
+        let custody = vala_sql::queries::usage::UsageCustody::new(operator.clone());
+        let projector = UsageProjector::new(self.inner.state.clone(), operator);
+        // The pod's own projector may hold a delivery under its lease, so a
+        // pass that resolves nothing waits briefly for that holder.
+        for _ in 0..120 {
+            projector.tick().await;
+            let outstanding = custody
+                .outstanding()
+                .await
+                .map_err(|error| WyrdTestServerError::Flush(error.to_string()))?;
+            if outstanding == 0 {
+                return self.flush_bifrost().await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(WyrdTestServerError::Flush(
+            "usage summaries are still pending after 30 s of projection".to_owned(),
+        ))
+    }
+
     /// Freeze every writable generation into an immutable staged member.
     ///
     /// This is the first half of the durable lifecycle taken on its own.

@@ -303,12 +303,20 @@ mod tests {
         assert_eq!(UsageSource::parse("request"), None);
     }
 
+    /// The instant RFC 3339 `text` names.
+    ///
+    /// # Panics
+    /// Panics when `text` does not parse.
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text)
             .expect("test instant parses")
             .with_timezone(&Utc)
     }
 
+    /// The query from `from` to `to` by `granularity`, both RFC 3339.
+    ///
+    /// # Panics
+    /// Panics when either instant does not parse.
     fn query(from: &str, to: &str, granularity: UsageGranularity) -> UsageQuery {
         UsageQuery {
             from: at(from),

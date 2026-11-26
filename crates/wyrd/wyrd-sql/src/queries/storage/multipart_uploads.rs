@@ -505,6 +505,51 @@ pub async fn mark_completed_if_pending(
     Ok(())
 }
 
+/// The uploads among `ids` whose intake usage already recorded.
+///
+/// Every replay of a completed upload offers its inventory row again; once
+/// its intake is recorded the replay is a reconciliation, which carries no
+/// intake, so usage never depends on Scribe's finite retry history to count
+/// the upload once. An id with no upload row, such as a File the server
+/// wrote itself, is never recorded.
+///
+/// # Errors
+/// Returns [`SqlError`] when the read fails.
+pub async fn intakes_recorded(
+    conn: &mut TenantConn<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, SqlError> {
+    sqlx::query_scalar(
+        "SELECT id FROM wyrd.storage_multipart_uploads \
+          WHERE id = ANY($1::uuid[]) AND intake_recorded_at IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}
+
+/// Mark the completed uploads among `ids` as having their intake recorded,
+/// once Scribe acknowledged their intake rows; an already marked upload keeps
+/// its first instant.
+///
+/// # Errors
+/// Returns [`SqlError`] when the update fails.
+pub async fn mark_intakes_recorded(
+    conn: &mut TenantConn<'_>,
+    ids: &[Uuid],
+) -> Result<(), SqlError> {
+    sqlx::query(
+        "UPDATE wyrd.storage_multipart_uploads SET intake_recorded_at = statement_timestamp() \
+          WHERE id = ANY($1::uuid[]) AND status = 'completed' AND intake_recorded_at IS NULL",
+    )
+    .bind(ids)
+    .execute(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)?;
+    Ok(())
+}
+
 /// Mark an upload as aborted.
 ///
 /// # Errors

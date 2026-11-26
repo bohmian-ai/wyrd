@@ -13,7 +13,9 @@ use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use chrono::{DurationRound as _, Utc};
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
+use vala_bifrost_redux::catalog::{
+    CreateTableRequest, TableRef, reset_cut_reads_for_test, reset_metadata_reads_for_test,
+};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_sql::queries::usage::{DeliveryBounds, UsageCustody};
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
@@ -316,6 +318,102 @@ async fn a_resent_or_taken_over_delivery_counts_once() {
     server.shutdown().await.expect("the pod stops");
 }
 
+/// A delayed original sender's offer counts nothing once another projector
+/// took its delivery over, recorded and resolved it, and receipt cleanup
+/// removed Scribe's fence.
+///
+/// The first projector claims under a one-second lease and stalls holding
+/// the delivery. The pod's projector takes it over identical, records it, and
+/// resolves its custody. After a restart, cleanup removes every usage
+/// receipt, as it may once none is unresolved, and the stalled sender finally
+/// offers its held body: Scribe appends it again, and the read still counts
+/// each delivered delta once by its delivery identity.
+///
+/// # Panics
+/// Panics when the stale offer is not acknowledged or changes the totals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let builder =
+        || WyrdTestServer::builder().with_durable_bifrost_data_root(data_root.path().to_path_buf());
+    let server = builder().start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let table = register(&server, tenant).await;
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    append_batch(&client, &table, Uuid::now_v7(), &rows())
+        .await
+        .expect("the rows are accepted");
+    server.flush_bifrost().await.expect("accepted rows publish");
+    let operator = server
+        .state()
+        .postgres
+        .operator_pool()
+        .expect("the pod owns an operator pool");
+    let stalled = UsageCustody::new(operator.clone())
+        .claim(
+            tenant,
+            DeliveryBounds {
+                max_rows: 4_096,
+                max_bytes: 1 << 20,
+                lease: Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect("the claim runs")
+        .expect("the published summary is claimed");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    server
+        .project_usage()
+        .await
+        .expect("the lapsed delivery is taken over and resolved");
+    assert_eq!(custom(&read(&usage).await), (BYTES, 3));
+    // A restart retires the Scribe's in-process fences, so the receipts are
+    // the only ones left for cleanup to remove.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("the pod restarts on its retained data root");
+    let usage = Usage::connect_with(&endpoint_client(
+        &server,
+        &tenant_key(&server, tenant).await,
+    ))
+    .await
+    .expect("usage connects");
+    let operator = server
+        .state()
+        .postgres
+        .operator_pool()
+        .expect("the pod owns an operator pool");
+
+    let cleaned = sqlx::query(
+        "DELETE FROM vala.scribe_batch_commits \
+          WHERE logical_table_fqn = 'bifrost.system.usage_hourly'",
+    )
+    .execute(operator.pool())
+    .await
+    .expect("the resolved delivery's receipts are cleaned");
+    assert!(
+        cleaned.rows_affected() > 0,
+        "the delivery's receipt is cleaned"
+    );
+    assert!(
+        projector(&server).deliver(stalled).await,
+        "the stale offer is appended"
+    );
+    server
+        .flush_bifrost()
+        .await
+        .expect("the stale offer publishes");
+    assert_eq!(
+        custom(&read(&usage).await),
+        (BYTES, 3),
+        "a stale offer after takeover and cleanup records nothing again"
+    );
+
+    server.shutdown().await.expect("the pod stops");
+}
+
 /// Summaries staged with their rows survive a restart and an ambiguous
 /// publication, and count once.
 ///
@@ -396,18 +494,21 @@ async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
     server.shutdown().await.expect("the pod stops");
 }
 
-/// A summary recorded late updates the hour its rows were accepted in.
+/// Summaries recorded late update the hours their rows were accepted in, and
+/// a daily read sums exactly those hours by UTC day.
 ///
-/// Two publications of rows accepted five hours ago arrive one after the
-/// other, as after a stalled projector or a recovered pod. Each adds to that
-/// original hour's bucket; neither lands in the hour it was recorded.
+/// Three publications of rows accepted in earlier hours arrive one after the
+/// other, as after a stalled projector or a recovered pod: two in hours of
+/// yesterday and one in the last hour of the day before. Each adds to its
+/// original hour, none lands in the hour it was recorded, and the daily read
+/// combines yesterday's two hours into one bucket.
 ///
 /// # Panics
-/// Panics when a contribution cannot be recorded or a total lands in another
-/// hour.
+/// Panics when a contribution cannot be recorded, a total lands in another
+/// hour or day, or a daily bucket is not the sum of its hours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
-async fn a_late_summary_updates_its_original_hour() {
+async fn late_summaries_update_their_original_hours_and_days() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
     let usage = Usage::connect_with(&endpoint_client(
@@ -416,15 +517,22 @@ async fn a_late_summary_updates_its_original_hour() {
     ))
     .await
     .expect("usage connects");
-    let hour = (Utc::now() - chrono::TimeDelta::hours(5))
-        .duration_trunc(chrono::TimeDelta::hours(1))
-        .expect("the hour truncates");
+    let today = Utc::now()
+        .duration_trunc(chrono::TimeDelta::days(1))
+        .expect("the day truncates");
+    let yesterday = today - chrono::TimeDelta::days(1);
+    let before = yesterday - chrono::TimeDelta::days(1);
+    let hour = chrono::TimeDelta::hours;
     let operator = server
         .state()
         .postgres
         .operator_pool()
         .expect("the pod owns an operator pool");
-    for (lsn, bytes) in [(1_i64, 40_u64), (2, 2)] {
+    for (lsn, at, bytes) in [
+        (1_i64, yesterday + hour(3), 40_u64),
+        (2, yesterday + hour(20), 2),
+        (3, before + hour(23), 5),
+    ] {
         sqlx::query(
             "INSERT INTO vala.usage_contributions \
                (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
@@ -434,37 +542,68 @@ async fn a_late_summary_updates_its_original_hour() {
         .bind(Uuid::now_v7())
         .bind(lsn)
         .bind(serde_json::json!([{
-            "hour_start_micros": hour.timestamp_micros(), "source": "custom_data",
+            "hour_start_micros": at.timestamp_micros(), "source": "custom_data",
             "bytes": bytes, "rows": 1, "objects": 0
         }]))
         .execute(operator.pool())
         .await
         .expect("the late publication's contribution records");
-        project_until(&server, &usage, if lsn == 1 { 40 } else { 42 }).await;
+        server
+            .project_usage()
+            .await
+            .expect("the summary is recorded");
     }
-    let report = read(&usage).await;
-    let buckets = report
-        .buckets
-        .iter()
-        .filter(|bucket| bucket.source == UsageSource::CustomData)
-        .map(|bucket| (bucket.start, bucket.bytes, bucket.rows))
-        .collect::<Vec<_>>();
+    let buckets = |report: &UsageReport| {
+        report
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.source == UsageSource::CustomData)
+            .map(|bucket| (bucket.start, bucket.bytes, bucket.rows))
+            .collect::<Vec<_>>()
+    };
+    let query = |granularity| UsageQuery {
+        from: before,
+        to: today,
+        granularity,
+    };
+    let hourly = usage
+        .read(&query(UsageGranularity::Hour))
+        .await
+        .expect("hours read");
     assert_eq!(
-        buckets,
-        [(hour, 42, 2)],
-        "both late summaries add to their original hour"
+        buckets(&hourly),
+        [
+            (before + hour(23), 5, 1),
+            (yesterday + hour(3), 40, 1),
+            (yesterday + hour(20), 2, 1),
+        ],
+        "each late summary adds to its original hour"
     );
+    let daily = usage
+        .read(&query(UsageGranularity::Day))
+        .await
+        .expect("days read");
+    assert_eq!(
+        buckets(&daily),
+        [(before, 5, 1), (yesterday, 42, 2)],
+        "a day is the exact sum of its hours"
+    );
+    assert_eq!(custom(&daily), (47, 3));
+    assert_eq!(daily.total_bytes, 47, "nothing else was accepted");
 
     server.shutdown().await.expect("the pod stops");
 }
 
 /// One usage read issues exactly two Oracle queries, whatever its range,
 /// granularity, or number of sources: the grouped sum over the usage table
-/// and the one aggregate over the object inventory.
+/// and the one aggregate over the object inventory. Its storage measure
+/// over several written tables reads one batched cut, so a read takes at
+/// most three cuts however many tables the tenant holds, and a repeated read
+/// of unchanged snapshots reads no metadata document again.
 ///
 /// # Panics
 /// Panics when the cluster cannot start, telemetry cannot be read, or a read
-/// issues another number of queries.
+/// issues another number of queries, cuts, or metadata reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
@@ -473,13 +612,17 @@ async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
         .expect("the cluster starts");
     let server = cluster.server(0).expect("the mixed node");
     let tenant = server.data_tenant_id();
-    let table = register(server, tenant).await;
     let client = endpoint_client(server, &tenant_key(server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
-    append_batch(&client, &table, Uuid::now_v7(), &rows())
-        .await
-        .expect("the rows are accepted");
-    project_until(server, &usage, BYTES).await;
+    for name in ["usage_read_a", "usage_read_b", "usage_read_c"] {
+        let table = register_named(server, tenant, name).await;
+        append_batch(&client, &table, Uuid::now_v7(), &rows())
+            .await
+            .expect("the rows are accepted");
+    }
+    project_until(server, &usage, 3 * BYTES).await;
+    // A first read warms the node's metadata and manifest caches.
+    read(&usage).await;
 
     let telemetry = cluster.telemetry();
     let now = Utc::now();
@@ -489,6 +632,8 @@ async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
         (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
     ] {
         let checkpoint = telemetry.checkpoint().expect("telemetry reads");
+        reset_cut_reads_for_test();
+        reset_metadata_reads_for_test();
         usage
             .read(&UsageQuery {
                 from,
@@ -508,6 +653,13 @@ async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
         assert!(
             (queries - 2.0).abs() < 0.5,
             "a {granularity:?} read from {from} issues two queries, not {queries}"
+        );
+        let cuts = reset_cut_reads_for_test();
+        assert!(cuts <= 3, "a read takes at most three cuts, not {cuts}");
+        assert_eq!(
+            reset_metadata_reads_for_test(),
+            0,
+            "unchanged snapshots are read from the node's caches"
         );
     }
 

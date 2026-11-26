@@ -28,8 +28,9 @@ pub(super) fn descriptors() -> Vec<Tool> {
          3339 instants, widened to whole buckets; granularity is hour (at most 31 days) or day \
          (default, at most 400 days). The report carries the meter version, accounting start, \
          earliest retained hour, freshness (last projection, pending summaries and the oldest \
-         one) and provisional, true while the totals may still grow. Retained storage is not \
-         part of this read. Requires usage:read.",
+         one), provisional, true while the totals may still grow, and storage: the compressed \
+         bytes the tenant's data occupies now, measured apart from ingress and independent of \
+         the range. Requires usage:read.",
         true,
     )]
 }

@@ -131,6 +131,22 @@ impl UsageCustody {
             .collect()
     }
 
+    /// Contributions and deliveries still awaiting resolution, across every
+    /// tenant: zero once every published summary is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQL error when the read fails.
+    pub async fn outstanding(&self) -> Result<i64, SqlError> {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM vala.usage_contributions) \
+                  + (SELECT count(*) FROM vala.usage_deliveries)",
+        )
+        .fetch_one(self.operator_pool.pool())
+        .await
+        .map_err(SqlError::from)
+    }
+
     /// Claims `tenant`'s next delivery under a fresh lease.
     ///
     /// A delivery whose lease lapsed is taken over first, identical: its id,

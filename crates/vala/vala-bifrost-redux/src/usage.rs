@@ -13,12 +13,13 @@
 //! UTF-8 and binary values their content length; lists, structs, and maps
 //! recurse over the values and keys they make visible; dictionary and
 //! run-end-encoded arrays count their expanded logical values; a Variant
-//! counts the length of its compact canonical JSON. Nulls, server-managed
+//! counts the length of its compact canonical JSON, shredded or not. Nulls, server-managed
 //! bookkeeping columns, and transport or storage framing count zero. A type
 //! the meter has no rule for is refused, never approximated by its physical
 //! allocation.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray as _, GenericListArray, OffsetSizeTrait, RecordBatch, RunArray,
@@ -240,7 +241,14 @@ pub fn meter_rows(
     Ok(Some(keyed.into_summary(USAGE_METER_VERSION)))
 }
 
-/// The UTC hour start of every row's accepted ingestion time.
+/// The UTC hour start of every row's accepted ingestion time, index-aligned
+/// with the batch's rows.
+///
+/// # Errors
+///
+/// Returns [`UsageMeterError::Malformed`] when the batch has no
+/// `wyrd_ingested_at` column, it is not a microsecond timestamp, or it holds
+/// a null.
 fn ingestion_hours(batch: &RecordBatch) -> Result<Vec<i64>, UsageMeterError> {
     let column = batch.column_by_name(WYRD_INGESTED_AT).ok_or_else(|| {
         UsageMeterError::Malformed(format!("a batch has no `{WYRD_INGESTED_AT}` column"))
@@ -265,7 +273,13 @@ fn ingestion_hours(batch: &RecordBatch) -> Result<Vec<i64>, UsageMeterError> {
 }
 
 /// The accepted content length of row `row` of an inventory batch, when it
-/// records a completed object's new intake.
+/// records a completed object's new intake; `None` for a reconciliation or
+/// lifecycle row, which carries no intake identity.
+///
+/// # Errors
+///
+/// Returns [`UsageMeterError::Malformed`] when an intake row has no
+/// `size_bytes` or a negative one.
 fn object_intake(batch: &RecordBatch, row: usize) -> Result<Option<u64>, UsageMeterError> {
     let text = |name: &str| {
         batch
@@ -300,8 +314,19 @@ fn object_intake(batch: &RecordBatch, row: usize) -> Result<Option<u64>, UsageMe
 /// Returns the unsupported type's name.
 fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), String> {
     if wyrd_types::variant::is_variant(field) {
-        let json =
-            parquet_variant_compute::variant_to_json(array).map_err(|error| error.to_string())?;
+        // A shredded Variant measures as the value it reconstructs, so
+        // shredding never changes the count.
+        let variant = parquet_variant_compute::VariantArray::try_new(array.as_ref())
+            .map_err(|error| error.to_string())?;
+        let logical: ArrayRef = if variant.typed_value_column().is_some() {
+            parquet_variant_compute::unshred_variant(&variant)
+                .map_err(|error| error.to_string())?
+                .into()
+        } else {
+            Arc::clone(array)
+        };
+        let json = parquet_variant_compute::variant_to_json(&logical)
+            .map_err(|error| error.to_string())?;
         for (row, size) in out.iter_mut().enumerate() {
             if json.is_valid(row) {
                 *size += json.value(row).len() as u64;
@@ -412,7 +437,12 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
     Ok(())
 }
 
-/// Every row's logical bytes in `array`, a child of `field`.
+/// Every row's logical bytes in `array`, a child of `field`, index-aligned
+/// with its rows.
+///
+/// # Errors
+///
+/// Returns the name of a type the meter has no rule for.
 fn child_sizes(field: &Field, array: &ArrayRef) -> Result<Vec<u64>, String> {
     let mut sizes = vec![0_u64; array.len()];
     add_sizes(field, array, &mut sizes)?;
@@ -437,7 +467,12 @@ fn add_lengths(out: &mut [u64], valid: impl Fn(usize) -> bool, length: impl Fn(u
     }
 }
 
-/// Adds each valid list row's visible element bytes.
+/// Adds each valid list row's visible element bytes; elements outside the
+/// row's offsets count zero.
+///
+/// # Errors
+///
+/// Returns the name of an element type the meter has no rule for.
 fn add_list<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
     child: &Field,
@@ -454,7 +489,12 @@ fn add_list<O: OffsetSizeTrait>(
     Ok(())
 }
 
-/// Adds each logical row's expanded run value bytes.
+/// Adds each logical row's expanded run value bytes, so a run counts once
+/// per row it covers.
+///
+/// # Errors
+///
+/// Returns the name of a value type the meter has no rule for.
 fn add_runs<R: RunEndIndexType>(
     runs: &RunArray<R>,
     value_field: &Field,

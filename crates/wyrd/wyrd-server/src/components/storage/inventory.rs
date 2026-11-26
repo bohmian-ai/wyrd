@@ -36,10 +36,12 @@ use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
+use wyrd_spec::storage::UploadId;
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::managed_columns::{RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::storage::multipart_uploads;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
 use crate::query::scheduled::ScheduledQueryCaller;
@@ -244,12 +246,21 @@ impl<'s> ObjectInventory<'s> {
     /// audit traffic cannot shed it; a full reserved share makes the call
     /// wait for a slot instead.
     ///
+    /// An upload's intake is offered until its acknowledgement is durably
+    /// marked on the upload row
+    /// ([`multipart_uploads::mark_intakes_recorded`]); a fact whose upload is
+    /// already marked is recorded as a reconciliation, without its intake.
+    /// So a completion replayed after its Scribe receipt left retry history
+    /// never counts its content again, and one whose first record failed
+    /// still counts it once.
+    ///
     /// # Errors
     /// Returns `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when a row gets no
     /// reserved slot, or is rejected, dropped, or unacknowledged, within
     /// [`Self::budget`];
     /// the outcome is unknown and the caller retries. Returns an internal
-    /// error when a fact cannot be projected.
+    /// error when a fact cannot be projected, and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when
+    /// the intake fence cannot be read or marked.
     #[tracing::instrument(skip_all, fields(%tenant, rows = facts.len()))]
     pub async fn record(
         &self,
@@ -264,9 +275,43 @@ impl<'s> ObjectInventory<'s> {
                 table: OBJECTS.to_owned(),
             })
         };
+        let fence = |error: vala_sql::SqlError| {
+            tracing::warn!(%error, "an upload's intake fence cannot be read or marked");
+            unavailable()
+        };
+        let uploads: Vec<uuid::Uuid> = facts
+            .iter()
+            .filter(|fact| fact.intake.is_some())
+            .filter_map(|fact| fact.upload_id.as_deref()?.parse::<UploadId>().ok())
+            .filter_map(|upload| upload.as_uuid().ok())
+            .collect();
+        let recorded = if uploads.is_empty() {
+            Vec::new()
+        } else {
+            let mut conn = self.state.registry_tenant_conn(tenant).await?;
+            let recorded = multipart_uploads::intakes_recorded(&mut conn, &uploads)
+                .await
+                .map_err(fence)?;
+            conn.commit().await.map_err(fence)?;
+            recorded
+        };
         let mut acks = Vec::with_capacity(facts.len());
         for fact in facts {
-            let row = fact.row()?;
+            let marked = fact
+                .upload_id
+                .as_deref()
+                .and_then(|id| id.parse::<UploadId>().ok())
+                .and_then(|upload| upload.as_uuid().ok())
+                .is_some_and(|upload| recorded.contains(&upload));
+            let row = if marked {
+                ObjectFact {
+                    intake: None,
+                    ..fact.clone()
+                }
+                .row()?
+            } else {
+                fact.row()?
+            };
             let slot = outbox.reserve_until(1, deadline).await.map_err(|full| {
                 tracing::warn!(
                     admitted = full.admitted,
@@ -289,14 +334,54 @@ impl<'s> ObjectInventory<'s> {
         }
         let acked =
             tokio::time::timeout_at(deadline.into(), futures_util::future::try_join_all(acks));
-        match acked.await {
-            Ok(Ok(_)) => Ok(()),
-            outcome => {
-                tracing::warn!(
-                    timed_out = outcome.is_err(),
-                    "an object inventory write was not acknowledged"
-                );
-                Err(unavailable())
+        if let Err(outcome) = acked
+            .await
+            .map_err(|elapsed| elapsed.to_string())
+            .and_then(|acked| acked.map_err(|dropped| dropped.to_string()))
+        {
+            tracing::warn!(%outcome, "an object inventory write was not acknowledged");
+            return Err(unavailable());
+        }
+        let pending: Vec<uuid::Uuid> = uploads
+            .into_iter()
+            .filter(|upload| !recorded.contains(upload))
+            .collect();
+        if !pending.is_empty() {
+            let mut conn = self.state.registry_tenant_conn(tenant).await?;
+            multipart_uploads::mark_intakes_recorded(&mut conn, &pending)
+                .await
+                .map_err(fence)?;
+            conn.commit().await.map_err(fence)?;
+        }
+        Ok(())
+    }
+
+    /// Stage `facts` for `tenant` under `attribution` without waiting, for a
+    /// producer whose own write never waits, such as a Gateway capture.
+    ///
+    /// Each row travels like the producer's record: unreserved, so the
+    /// outbox may shed it under the same pressure, and a fact that cannot be
+    /// projected is logged and dropped.
+    pub(crate) fn stage(
+        &self,
+        tenant: DataTenantId,
+        attribution: Attribution,
+        facts: &[ObjectFact],
+    ) {
+        let outbox = self.state.bifrost.scribe_outbox();
+        for fact in facts {
+            match fact.row() {
+                Ok(row) => outbox.stage(
+                    tenant,
+                    ScribeWrite::Object {
+                        row,
+                        attribution,
+                        acked: Mutex::new(None),
+                    },
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "an object inventory fact does not project; it is dropped");
+                }
             }
         }
     }

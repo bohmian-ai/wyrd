@@ -211,6 +211,12 @@ impl<'s> UsageReports<'s> {
     /// principal granted only the usage table. A table the tenant never wrote
     /// reads as no rows.
     ///
+    /// Each delivered delta counts once by its delivery identity: a
+    /// delivery's rows are immutable with one row per key, so an offer that
+    /// lands again after its receipt left Scribe's retry history, such as a
+    /// delayed sender's after a takeover, appends exact duplicates that the
+    /// `DISTINCT` keeps once.
+    ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
@@ -258,9 +264,10 @@ impl<'s> UsageReports<'s> {
                     "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
                      sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
                      sum(object_count_delta) AS objects \
-                     FROM {USAGE_HOURLY_TABLE} \
+                     FROM (SELECT DISTINCT delivery_id, hour_start, source, bytes_delta, \
+                     rows_delta, object_count_delta FROM {USAGE_HOURLY_TABLE} \
                      WHERE meter_version = {USAGE_METER_VERSION} \
-                     AND hour_start >= $1 AND hour_start < $2 \
+                     AND hour_start >= $1 AND hour_start < $2) AS delivered \
                      GROUP BY 1, source"
                 ),
                 params: vec![instant(from), instant(to)],
@@ -350,6 +357,10 @@ mod tests {
 
     use super::*;
 
+    /// The instant RFC 3339 `text` names.
+    ///
+    /// # Panics
+    /// Panics when `text` does not parse.
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text)
             .expect("test instant parses")

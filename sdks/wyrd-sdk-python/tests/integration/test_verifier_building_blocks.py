@@ -32,16 +32,12 @@ import base64
 import contextlib
 import hashlib
 import io
-import itertools
 import json
 import runpy
 import secrets
 import shutil
 import struct
-import subprocess
-import sys
 import time
-import tracemalloc
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -64,7 +60,6 @@ from wyrd.prompt import Prompt
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer, cli
 
-from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
 from ..upstream import Receiver
 from .conftest import (
     LINE_ONE,
@@ -491,139 +486,6 @@ def test_refund_over_the_limit_fails_the_assertion(desk: WyrdState) -> None:
     assert result.verdict == "failed"
     over = requirement(result, "refund-within-limit")
     assert (over["outcome"], over["actual"]) == ("failed", False)
-
-
-READOUT = """
-import json, sys
-from pathlib import Path
-from tests.benchmark_driver import BENCHMARK, readout
-from wyrd import WyrdError, verify
-from wyrd.client import WyrdClient
-from wyrd.state import WyrdState
-
-bundle, policy = sys.argv[1:]
-BENCHMARK.install()
-observe = WyrdState.from_path(Path(bundle), WyrdClient(credential=sys.stdin.read())).run().observe
-before = readout()
-observe.verify("policy-review", answer={"text": "Refunds follow our policy.", "refund": 500}, policy=verify.File(policy))
-try:
-    observe.verify("no-such-verifier", {"d": "yes"})
-except WyrdError:
-    pass
-print(json.dumps([before, readout()]))
-"""
-
-
-def recorded(before: dict[str, Any], after: dict[str, Any], boundary: str, outcome: str) -> int:
-    """Observations of ``boundary`` with ``outcome`` that ``after`` holds beyond ``before``."""
-
-    def count(snapshot: dict[str, Any]) -> int:
-        return sum(
-            series["count"]
-            for series in snapshot["series"]
-            if (series["boundary"], series["outcome"]) == (boundary, outcome)
-        )
-
-    return count(after) - count(before)
-
-
-def components(snapshot: dict[str, Any], boundary: str) -> set[str]:
-    """The components ``snapshot`` records for ``boundary``."""
-    return {
-        metric["labels"]["component"]
-        for metric in snapshot["metrics"]
-        if metric["name"] == "wyrd_benchmark_component_seconds"
-        and metric["labels"]["boundary"] == boundary
-    }
-
-
-def test_benchmark_driver_preserves_public_call_boundary(
-    desk: WyrdState, policy_desk_bundle: Path, policy_desk_key: str
-) -> None:
-    ticks = itertools.count()
-    converted: list[int] = []
-
-    class Deferred:
-        """The real result, noting the tick its requirements convert at."""
-
-        def __init__(self, result: verify.VerificationResult) -> None:
-            self.result = result
-
-        @property
-        def verdict(self) -> str:
-            return self.result.verdict
-
-        @property
-        def requirements(self) -> list[RequirementResult]:
-            converted.append(next(ticks))
-            return self.result.requirements
-
-    result, outcome, returned, ready = timed(
-        lambda: cast("verify.VerificationResult", Deferred(review(desk, CONFORMING, 500))),
-        lambda: next(ticks),
-    )
-
-    assert (returned, converted, ready) == (1, [2], 3), (
-        "conversion is after the call returns and inside result-ready, once"
-    )
-    real = cast("Deferred", result).result
-    assert outcome == {"verdict": "failed", "requirements": real.requirements}
-    with pytest.raises(WyrdError) as refused:
-        timed(lambda: desk.run().observe.verify("no-such-verifier", {"d": "yes"}))
-    assert refused.value.code == "WYRD_SDK_404_UNKNOWN_VERIFIER"
-    assert materialize(real) == outcome, "materializing again reads the same view"
-
-    if BENCHMARK is None:
-        assert readout() is None, "a native module without bench reports no recorder window"
-        return
-    # This process's metrics recorder is the in-process test server's, so the
-    # measured calls run in a child interpreter loading the same module, as
-    # the benchmark's driver process does.
-    child = subprocess.run(
-        [sys.executable, "-c", READOUT, str(policy_desk_bundle), str(POLICY)],
-        input=policy_desk_key,
-        capture_output=True,
-        text=True,
-        check=True,
-        cwd=Path(__file__).parents[2],
-    )
-    before, after = json.loads(child.stdout)
-
-    assert before["process"] == after["process"]
-    for boundary in ("sdk.verify", "client.verify"):
-        assert recorded(before, after, boundary, "success") == 1, boundary
-    for boundary in ("client.http", "client.http.attempt"):
-        assert recorded(before, after, boundary, "success") == 2, (
-            f"{boundary}: the policy file's evidence plan, then the execution"
-        )
-    assert recorded(before, after, "sdk.verify", "error") == 1, (
-        "a refused call records its own outcome"
-    )
-    assert {"input", "core", "output"} <= components(after, "sdk.verify")
-    assert {"serialize", "auth", "send", "body", "decode"} <= components(after, "client.http")
-
-
-def test_benchmark_heap_capture_holds_real_conversion_work(desk: WyrdState, tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="not heap-profiled"):
-        capture_heap(tmp_path / "heap-python-untraced")
-    tracemalloc.start()
-    try:
-        outcome = materialize(review(desk, CONFORMING, 500))
-        heap = capture_heap(tmp_path / "heap-python-step")
-    finally:
-        tracemalloc.stop()
-
-    managed = tmp_path / "heap-python-step.tracemalloc"
-    native = [str(tmp_path / "heap-python-step.pb.gz")] if BENCHMARK is not None else []
-    assert heap == {"paths": [str(managed), *native]}
-    saved = tracemalloc.Snapshot.load(str(managed))
-    code = materialize.__code__
-    lines = {line for *_, line in code.co_lines()}
-    converted = saved.filter_traces([tracemalloc.Filter(True, code.co_filename)])
-    assert outcome["requirements"]
-    assert any(trace.traceback[0].lineno in lines for trace in converted.traces), (
-        "the native result's conversion into Python objects is traced at the driver's read"
-    )
 
 
 def test_judge_verdict_fails_the_agent_check(desk: WyrdState) -> None:

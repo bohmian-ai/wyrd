@@ -19,7 +19,7 @@ use wyrd_gateway::{PRICE_CATALOG_SOURCE, PriceCatalog};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{GatewayCatalogState, GatewayPriceCatalogStatus};
 use wyrd_sql::WyrdPostgres;
-use wyrd_sql::queries::gateway_prices::{
+use wyrd_sql::queries::platform::gateway_prices::{
     GatewayPriceCatalogRow, gateway_price_catalog, latest_gateway_price_catalog,
     put_gateway_price_catalog,
 };

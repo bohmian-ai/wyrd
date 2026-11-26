@@ -9,6 +9,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{OperatorPool, SqlError};
 
+// raw-query grep allowlist: platform administrative tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
+
 /// One stored catalog revision.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct GatewayPriceCatalogRow {

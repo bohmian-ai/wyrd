@@ -15,7 +15,6 @@ pub mod code_review_cache;
 pub mod drift_baselines;
 pub mod gateway;
 pub mod gateway_admission;
-pub mod gateway_prices;
 /// Tenant GitHub App installation associations in `wyrd.github_installations`.
 pub mod github_installations;
 pub mod operator_connections;

@@ -4,7 +4,7 @@ mod pg_tests {
     //! stays readable, and only operator sessions reach the table.
 
     use wyrd_dev_fixtures::pg::PgFixture;
-    use wyrd_sql::queries::gateway_prices::{
+    use wyrd_sql::queries::platform::gateway_prices::{
         gateway_price_catalog, latest_gateway_price_catalog, put_gateway_price_catalog,
     };
 

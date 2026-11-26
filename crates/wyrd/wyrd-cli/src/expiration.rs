@@ -105,14 +105,16 @@ pub async fn dispatch(command: ExpirationCommand) -> Result<ExitCode, WyrdCliErr
         |endpoint: &TenantEndpoint| crate::client::from_global(Some(endpoint.server.as_str()));
     let printed = match command {
         ExpirationCommand::List(args) => {
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            if let Some(limit) = args.limit {
-                query.append_pair("limit", &limit.to_string());
-            }
-            if let Some(cursor) = &args.cursor {
-                query.append_pair("cursor", cursor);
-            }
-            let query = query.finish();
+            let query = {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(limit) = args.limit {
+                    query.append_pair("limit", &limit.to_string());
+                }
+                if let Some(cursor) = &args.cursor {
+                    query.append_pair("cursor", cursor);
+                }
+                query.finish()
+            };
             let path = if query.is_empty() {
                 "/v1/bifrost/expiration".to_owned()
             } else {

@@ -6506,7 +6506,7 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');
     expect(
       await backend(async () => {
-        await row().getByRole('button', { name: 'Set' }).click();
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
         await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
       })
     ).toEqual([put]);
@@ -6518,7 +6518,7 @@ test('an administrator sets and clears a table horizon in Settings, and refusals
     await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('months');
     expect(
       await backend(async () => {
-        await row().getByRole('button', { name: 'Set' }).click();
+        await row().getByRole('button', { name: 'Set', exact: true }).click();
         await expect.poll(() => page.locator('.app-problem').textContent()).toContain('WYRD_VALA_400_EXPIRATION_HORIZON_INVALID');
       })
     ).toEqual([put]);

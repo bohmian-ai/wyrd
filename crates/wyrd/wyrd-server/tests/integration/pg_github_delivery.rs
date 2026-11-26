@@ -368,6 +368,7 @@ async fn a_code_review_report_becomes_one_check_and_one_comment_review() {
         served["execution_id"].as_str().expect("execution id"),
     )
     .await;
+    overlapping_saves_settle_on_the_stored_feedback(&deployment, execution).await;
 }
 
 /// The user holding `roles`, bootstrapped as `name` in the deployment's
@@ -798,6 +799,140 @@ async fn reads_and_assesses_the_review(deployment: &Deployment, execution: &str)
         deployment.get(&details_uri(execution)).await["outcome"],
         details["outcome"],
         "feedback never changes the report or verdict"
+    );
+}
+
+/// Overlapping saves by one author of finding F-2 of `execution` settle
+/// on what is stored. Two matching first saves both return the one
+/// revision-1 receipt, and two matching edits of revision 1 both return the
+/// one revision-2 receipt. Of two differing edits of one revision, one is
+/// stored and the other conflicts without changing it. A later replay of
+/// the stored value naming a stale revision returns it unchanged. Each pair
+/// is held at its write by a table lock until both requests wait there, so
+/// both read the same revision before either writes.
+///
+/// # Panics
+/// Panics when a receipt, revision or conflict differs.
+async fn overlapping_saves_settle_on_the_stored_feedback(deployment: &Deployment, execution: &str) {
+    let (_, assessor) = user(
+        deployment,
+        "overlap-assessor",
+        &["editor", "finding_assessor"],
+    )
+    .await;
+    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let target = json!({"step": "review", "finding": "F-2"});
+    let assertion = deployment
+        .server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("fixture exposes a superuser pool");
+    let overlap = |first: Value, second: Value| {
+        let (assertion, assessor, uri) = (&assertion, &assessor, &uri);
+        async move {
+            let mut blocker = assertion.begin().await.expect("blocker begins");
+            sqlx::query("LOCK TABLE wyrd.verification_finding_feedback IN SHARE MODE")
+                .execute(&mut *blocker)
+                .await
+                .expect("table locks");
+            let (one, two, ()) = tokio::join!(
+                send(deployment, assessor, Method::PUT, uri, Some(&first)),
+                send(deployment, assessor, Method::PUT, uri, Some(&second)),
+                async {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    loop {
+                        let waiting: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM pg_locks
+                              WHERE relation = 'wyrd.verification_finding_feedback'::regclass
+                                AND mode = 'RowExclusiveLock' AND NOT granted",
+                        )
+                        .fetch_one(assertion)
+                        .await
+                        .expect("lock waiters read");
+                        if waiting == 2 {
+                            break;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "both saves never waited at their write"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    blocker.commit().await.expect("blocker releases");
+                }
+            );
+            (one, two)
+        }
+    };
+
+    let first =
+        json!({"target": target, "assessment": "incorrect", "note": "Both tabs saved this."});
+    let (one, two) = overlap(first.clone(), first.clone()).await;
+    assert_eq!(
+        (one.0, two.0),
+        (StatusCode::OK, StatusCode::OK),
+        "{one:?} {two:?}"
+    );
+    assert_eq!(
+        one.1, two.1,
+        "both first saves return the one stored receipt"
+    );
+    assert_eq!(one.1["revision"], 1, "{}", one.1);
+
+    let mut edit = json!({"target": target, "assessment": "correct", "expected_revision": 1});
+    let (one, two) = overlap(edit.clone(), edit.clone()).await;
+    assert_eq!(
+        (one.0, two.0),
+        (StatusCode::OK, StatusCode::OK),
+        "{one:?} {two:?}"
+    );
+    assert_eq!(one.1, two.1, "both edits return the one stored receipt");
+    assert_eq!(
+        one.1["revision"], 2,
+        "one write advanced the revision: {}",
+        one.1
+    );
+
+    let differing =
+        json!({"target": target, "assessment": "not_actionable", "expected_revision": 2});
+    edit["expected_revision"] = json!(2);
+    edit["note"] = json!("A different note.");
+    let (one, two) = overlap(differing.clone(), edit.clone()).await;
+    let mut statuses = [one.0, two.0];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{one:?} {two:?}"
+    );
+    let (winner, loser) = if one.0 == StatusCode::OK {
+        (one.1, two.1)
+    } else {
+        (two.1, one.1)
+    };
+    assert_eq!(
+        loser["code"], "WYRD_VERIFICATION_409_FEEDBACK_CONFLICT",
+        "{loser}"
+    );
+    assert_eq!(winner["revision"], 3, "{winner}");
+    let read = format!("{uri}?step=review&finding=F-2");
+    let (_, page) = send(deployment, &assessor, Method::GET, &read, None).await;
+    assert_eq!(
+        page["mine"], winner,
+        "the conflict left the stored save alone"
+    );
+
+    let mut replay = if winner["assessment"] == "not_actionable" {
+        differing
+    } else {
+        edit
+    };
+    replay["expected_revision"] = json!(1);
+    let (status, again) = send(deployment, &assessor, Method::PUT, &uri, Some(&replay)).await;
+    assert_eq!(
+        (status, &again),
+        (StatusCode::OK, &winner),
+        "a stale replay of the stored value returns it unchanged"
     );
 }
 

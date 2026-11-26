@@ -116,8 +116,9 @@ impl VerificationControl<'_> {
     /// `execution_id` and return it as stored.
     ///
     /// A save identical to the caller's current assessment and note writes
-    /// nothing and returns it, whatever revision it names. A first save must
-    /// name no revision; a changing save must name the current one.
+    /// nothing and returns it, whatever revision it names, and so does one
+    /// whose write lost to an overlapping save of that same value. A first
+    /// save must name no revision; a changing save must name the current one.
     ///
     /// # Errors
     /// Returns [`WyrdError::VerificationInputInvalid`] for a bad target or a
@@ -182,13 +183,13 @@ impl VerificationControl<'_> {
             .state
             .registry_tenant_conn(caller.data_tenant_id)
             .await?;
+        let same =
+            |row: &FeedbackRow| row.assessment == value.assessment && row.note.as_deref() == note;
         let current = author_feedback(&mut conn, key, author)
             .await
             .map_err(registry_db_error)?;
         let saved = match &current {
-            Some(row) if row.assessment == value.assessment && row.note.as_deref() == note => {
-                Some(row.clone())
-            }
+            Some(row) if same(row) => Some(row.clone()),
             Some(row) if request.expected_revision != u64::try_from(row.revision).ok() => None,
             Some(row) => update_feedback(&mut conn, key, author, row.revision, value)
                 .await
@@ -197,6 +198,16 @@ impl VerificationControl<'_> {
             None => insert_feedback(&mut conn, key, author, value)
                 .await
                 .map_err(registry_db_error)?,
+        };
+        // A conditional write that lost to an overlapping save of the same
+        // value settles on that save: what is stored now is this receipt.
+        let (saved, current) = if saved.is_some() {
+            (saved, current)
+        } else {
+            let now = author_feedback(&mut conn, key, author)
+                .await
+                .map_err(registry_db_error)?;
+            (now.clone().filter(|row| same(row)), now)
         };
         let Some(saved) = saved else {
             drop(conn);

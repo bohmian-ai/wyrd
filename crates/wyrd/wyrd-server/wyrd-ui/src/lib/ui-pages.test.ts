@@ -2192,13 +2192,13 @@ const batchOf = (body: Record<string, unknown> | undefined, answer: (read: Panel
 });
 const telemetryAnswer = (method: string, path: string, body: Record<string, unknown> | undefined) =>
   path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(batchOf(body, (read) => served(read.panel, [])));
-/** Performance's loads as SvelteKit runs them on opening `search`: the layout's status and traces, then the page's metrics under it. */
+/** Performance's loads as SvelteKit runs them on opening `search`: the layout's status and streamed traces, the page's metrics under it, then the streamed traces once they arrive. */
 const openPerformance = async (search: string, session: { api: unknown }) => {
   const url = new URL(`http://ui.test/platform/ui/performance${search}`);
   const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
   const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
   const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as Record<string, unknown>;
-  return { ...layout, ...page };
+  return { ...layout, ...page, traces: await layout.traces };
 };
 
 test('each Performance section reads the status, then one metrics read of each panel once over one window beside at most one trace search', async () => {
@@ -2224,7 +2224,7 @@ test('each Performance section reads the status, then one metrics read of each p
       for (const body of searches) expect(Date.parse(String(body.to)) - Date.parse(String(body.from)), `${where}: the range`).toBe(3_600_000);
       expect(searches, where).toEqual(section === 'overview' ? [] : [expect.objectContaining({ order: 'slowest', limit: 5 })]);
       expect(searches[0]?.subsystem).toBe(section === 'overview' || section === 'memory' ? undefined : section);
-      expect(fake.peak(), `${where}: one read in flight at a time`).toBe(1);
+      expect(fake.peak(), `${where}: metrics beside at most the trace search`).toBe(section === 'overview' ? 1 : 2);
     }
   }
 });
@@ -2327,6 +2327,28 @@ test('the Performance refresh rereads metrics only, and an explicit action reads
   // An explicit action (another section, range or a reload) reruns the layout: one search.
   await loadPerformanceLayout(event([]) as never);
   expect(count('/telemetry/traces/search')).toBe(2);
+});
+
+test('the Performance metrics read starts while the trace search is still pending', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const paths: string[] = [];
+  const session = {
+    api: async (method: string, path: string, body?: Record<string, unknown>) => {
+      paths.push(path);
+      if (path === '/telemetry/traces/search') await held;
+      return path === '/telemetry/traces/search' ? json({ traces: [{ trace_id: 'a'.repeat(32), operation: 'gate.query', replica: 'wyrd-a', duration_ns: 2e9 }] }) : telemetryAnswer(method, path, body);
+    }
+  };
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as { panels: Record<string, { ok: boolean }> };
+  expect(paths, 'the metrics batch ran before the search answered').toEqual(['/telemetry/status', '/telemetry/traces/search', '/telemetry/metrics/query']);
+  expect(Object.values(page.panels).every((read) => read.ok)).toBe(true);
+  release();
+  const traces = (await layout.traces) as { ok: true; data: { traces: { trace_id: string }[] } };
+  expect(traces.data.traces.map((trace) => trace.trace_id)).toEqual(['a'.repeat(32)]);
 });
 
 test('Memory shows each pool at its latest sample and its served range peak', async () => {

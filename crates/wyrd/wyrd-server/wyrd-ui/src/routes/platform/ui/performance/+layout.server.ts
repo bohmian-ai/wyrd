@@ -9,7 +9,8 @@ const TRACE_LIMIT = 5;
 /**
  * What Performance reads only on an explicit action (opening it, a section or
  * range change, a reload): the telemetry status, and the section's slowest
- * recent traces. The page's 15-second refresh reruns only the metrics read
+ * recent traces, streamed so the page's metrics read runs beside the search.
+ * The page's 15-second refresh reruns only the metrics read
  * in `+page.server.ts`, so it never repeats this trace search.
  */
 export const load: LayoutServerLoad = async ({ locals, url, request }) => {
@@ -28,12 +29,14 @@ export const load: LayoutServerLoad = async ({ locals, url, request }) => {
   if (subsystem === undefined || status.traces.state !== 'available') return { section, range, status, traces: null };
   const to = new Date();
   const from = new Date(to.getTime() - RANGES[range].seconds * 1000);
-  const response = await session.api(
-    'POST',
-    '/telemetry/traces/search',
-    { from: from.toISOString(), to: to.toISOString(), order: 'slowest', limit: TRACE_LIMIT, ...(subsystem ? { subsystem } : {}) },
-    signal
-  );
-  const traces: Read<{ traces: TraceSummary[] }> = response.ok ? { ok: true, data: await response.json() } : { ok: false, problem: await upstreamProblem(response) };
+  // Not awaited: SvelteKit streams it, so the page's metrics read starts without waiting on the search.
+  const traces: Promise<Read<{ traces: TraceSummary[] }>> = session
+    .api(
+      'POST',
+      '/telemetry/traces/search',
+      { from: from.toISOString(), to: to.toISOString(), order: 'slowest', limit: TRACE_LIMIT, ...(subsystem ? { subsystem } : {}) },
+      signal
+    )
+    .then(async (response) => (response.ok ? { ok: true, data: await response.json() } : { ok: false, problem: await upstreamProblem(response) }));
   return { section, range, status, traces };
 };

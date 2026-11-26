@@ -134,19 +134,25 @@
         <tbody>
           {#if data.status && data.status.traces.state !== 'available'}
             <tr><td colspan="4" class="muted">{data.status?.traces.state === 'unconfigured' ? 'This server does not collect its own traces.' : 'Trace collection is unavailable on this server.'}</td></tr>
-          {:else if data.traces && !data.traces.ok}
-            <tr><td colspan="4"><ConsoleProblem issue={data.traces.problem} /></td></tr>
-          {:else if data.traces?.ok}
-            {#each data.traces.data.traces as trace (trace.trace_id)}
-              <tr>
-                <td class="mono">{trace.operation}</td>
-                <td class="mono">{trace.replica}</td>
-                <td class="num">{fmt.seconds(trace.duration_ns / 1e9)}</td>
-                <td><a class="mono" href="/platform/ui/traces/{trace.trace_id}" data-testid="platform-trace">{trace.trace_id}</a></td>
-              </tr>
-            {:else}
-              <tr><td colspan="4" class="muted">No slow traces in this range.</td></tr>
-            {/each}
+          {:else}
+            {#await data.traces}
+              <tr><td colspan="4" class="muted">Reading traces…</td></tr>
+            {:then traces}
+              {#if traces && !traces.ok}
+                <tr><td colspan="4"><ConsoleProblem issue={traces.problem} /></td></tr>
+              {:else if traces?.ok}
+                {#each traces.data.traces as trace (trace.trace_id)}
+                  <tr>
+                    <td class="mono">{trace.operation}</td>
+                    <td class="mono">{trace.replica}</td>
+                    <td class="num">{fmt.seconds(trace.duration_ns / 1e9)}</td>
+                    <td><a class="mono" href="/platform/ui/traces/{trace.trace_id}" data-testid="platform-trace">{trace.trace_id}</a></td>
+                  </tr>
+                {:else}
+                  <tr><td colspan="4" class="muted">No slow traces in this range.</td></tr>
+                {/each}
+              {/if}
+            {/await}
           {/if}
         </tbody>
       </table>

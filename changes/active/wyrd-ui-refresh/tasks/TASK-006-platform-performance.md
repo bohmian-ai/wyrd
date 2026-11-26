@@ -224,7 +224,7 @@ record the exact failing assertion/command before implementing it.
 Evidence (PASS, behavioral):
 - Browser journey `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` l.5175 (`withTelemetry`, real server with self-collection plus fake Prometheus) [C7]. It covers nav to Performance, overview values, replica selection, every section and range, memory pools, absent process metrics, and the hidden page. The hidden-page check waits for the `__data.json` response, hides the page, and asserts no read follows (l.5230–5245). It also covers the slowest traces, the trace view, a 404 trace, a backend failure (`WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` in the failed panel's place while the rest still renders, l.5281), and withdrawn permission.
 - Unit (`crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.test.ts`) [C6]:
-  - Query plan (regression guard, `each Performance section reads the status, then one metrics read…`): status once first, then exactly one `POST /telemetry/metrics/query` carrying each of the section's panels once over one shared window and step, and at most one trace search (layout load); one read in flight at a time (r1: layout then page).
+  - Query plan (regression guard, `each Performance section reads the status, then one metrics read…`): status once first, then exactly one `POST /telemetry/metrics/query` carrying each of the section's panels once over one shared window and step, and at most one trace search (layout load); peak in flight 1 on Overview and 2 elsewhere, because the layout streams the search unawaited and the page's metrics batch runs beside it (r2).
   - l.1970 denied, unconfigured, and failed-panel states.
   - l.1999 per-replica series, the stale flag, and visible-only refresh with fake timers.
   - l.2049 trace page.
@@ -303,6 +303,12 @@ Review `review/TASK-006-r1/` returned FIX_REQUIRED. Each fix is at the existing 
 | FIND-9 unattached diagnostics dropped silently | `scribe_outbox.rs::stage_diagnostic` counts `wyrd_platform_diagnostics_dropped_total{reason="unattached"}` | `diagnostics_are_bounded_independently_of_tenant_spans` asserts the counter, no write, then delivery after attach [C3] |
 
 Merge composition (TASK-007): `Forge::declaration` is the single resolution function (query history horizon, system diagnostics binding, else `table_expiration`). `expiration::expiration_refusals_leave_the_policy_unchanged` now asserts the outsider sees none of the first tenant's tables instead of an empty list, because TASK-007 lists the deployment-owned query-profile table for every tenant. Both `partition_expiry` journeys pass [C9].
+
+## r2 correction
+
+| Finding | Fix (owner) | Proof |
+|---|---|---|
+| FIND-TASK-006-10 metrics wait on the trace search | `performance/+layout.server.ts` returns the trace search as an unawaited, streamed promise once the status allows it; `+page.svelte` renders it with `{#await}`. One status check, one metrics batch and at most one search per explicit load; the timer still reruns only the page's metrics. | `ui-pages.test.ts` "the Performance metrics read starts while the trace search is still pending" holds the search, sees the metrics batch issued and answered, then releases it and reads the trace (RED against the r1 layout: a 5 s timeout). The count test now expects a peak of 2 off Overview; the refresh test is unchanged. `mise run ui:check` — 146 passed; `CARGO_BUILD_JOBS=8 mise run lints` — exit 0 (`lints-r2.log`); the Performance browser journey [C7] — 2 passed, 32 captures (`c7-r2.log`). |
 
 ## Verification and handoff
 

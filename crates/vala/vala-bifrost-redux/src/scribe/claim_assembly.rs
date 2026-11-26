@@ -338,11 +338,14 @@ mod tests {
 
     /// Physical schema the fixtures stage, merge, and assemble under.
     fn assembly_schema() -> Arc<Schema> {
-        Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]))
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]))
     }
 
     /// Freezes one member whose rows interleave with the other member's rows.
@@ -357,10 +360,11 @@ mod tests {
     /// schema.
     fn frozen_member(tenant: DataTenantId, rows: i64, offset: i64, batch: u8) -> FrozenMemtable {
         let schema = assembly_schema();
-        let times =
+        let times: arrow::array::ArrayRef = Arc::new(
             TimestampMicrosecondArray::from_iter_values((0..rows).map(|row| row * 2 + offset))
-                .with_timezone("+00:00");
-        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(times)])
+                .with_timezone("+00:00"),
+        );
+        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
             .expect("fixture member batch");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&record);
         FrozenMemtable {

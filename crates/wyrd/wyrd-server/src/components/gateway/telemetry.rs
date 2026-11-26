@@ -151,24 +151,34 @@ pub(crate) struct IngressClock {
     authenticated: Instant,
     /// The buffered body's charge, when the body limit charged one.
     body: Option<BodyCustody>,
+    /// The one deadline of the call this request carries, fixed before
+    /// authentication.
+    deadline: tokio::time::Instant,
 }
 
 impl IngressClock {
     /// The clock of a request authenticated from `authenticating` until now,
     /// arriving at `arrival`, or at `authenticating` when the arrival
     /// middleware did not run, whose buffered body the body limit charged
-    /// to `body`.
+    /// to `body`, and whose call must finish by `deadline`.
     pub(crate) fn authenticated(
         arrival: Option<RequestArrival>,
         authenticating: Instant,
         body: Option<BodyCustody>,
+        deadline: tokio::time::Instant,
     ) -> Self {
         Self {
             arrival: arrival.map_or(authenticating, RequestArrival::instant),
             authenticating,
             authenticated: Instant::now(),
             body,
+            deadline,
         }
+    }
+
+    /// The deadline of the call this request carries.
+    pub(crate) const fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
     }
 
     /// Takes the request body's memory charge; `None` once taken or when

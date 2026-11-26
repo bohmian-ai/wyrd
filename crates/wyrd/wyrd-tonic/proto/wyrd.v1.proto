@@ -32,6 +32,9 @@ message BifrostQueryRequest {
   // Snapshot this execution's operator graph into the terminal and retain it
   // as query history.
   bool profile = 6;
+  // Most rows the result may hold; Oracle applies it as the plan's outermost
+  // LIMIT. Unset means no server row limit.
+  optional uint32 row_limit = 7;
   reserved 2, 3;
   reserved "visibility", "freshness";
 }

@@ -517,6 +517,24 @@ mod pg_tests {
             "another tenant's table is never listed: {listed_names:?}"
         );
 
+        let page_arguments = serde_json::json!({ "prefix": "bifrost.bifrost.", "limit": 1 })
+            .as_object()
+            .ok_or("page arguments are an object")?
+            .clone();
+        let page = structured(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("bifrost.list_tables")
+                        .with_arguments(page_arguments),
+                )
+                .await?,
+        )?;
+        let page = page["tables"]
+            .as_array()
+            .ok_or("a page returns a tables array")?;
+        assert_eq!(page.len(), 1, "a page holds at most its limit: {page:?}");
+        assert_eq!(page[0]["namespace"], serde_json::json!("bifrost.bifrost"));
+
         let described = structured(
             client
                 .call_tool(

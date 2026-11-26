@@ -7,6 +7,7 @@
   named in the URL is reopened from history without running anything.
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { enhance, deserialize } from '$app/forms';
   import { replaceState } from '$app/navigation';
   import { EmptyState, RecordTable, type Problem, type QueryParam, type QueryResult } from 'wyrd-ai-ui';
@@ -20,6 +21,7 @@
     describedColumns,
     namespaces,
     queriedTable,
+    shownPage,
     rangeBinds,
     writeQuery,
     type ChartSettings,
@@ -30,6 +32,7 @@
     type Reopened,
     type Workbench
   } from '$lib/query-host';
+  import type { TableListing } from 'wyrd-ai-ui/loaders';
   import ChartBuilder from './ChartBuilder.svelte';
   import ProfileView from './ProfileView.svelte';
   import SchemaBrowser from './SchemaBrowser.svelte';
@@ -148,6 +151,36 @@
       delete described[key];
     }
   }
+  // The schema browser's tables: the opening page, then each searched or next page read on request.
+  type Listing = { prefix: string; tables: TableListing['tables']; more: boolean; problem?: Problem };
+  const opening = (tables: Workbench['tables']): Listing => (tables.ok ? { prefix: '', ...shownPage(tables.value) } : { prefix: '', tables: [], more: false, problem: tables.problem });
+  let listing = $state<Listing>(untrack(() => opening(data.tables)));
+  $effect.pre(() => {
+    listing = opening(data.tables);
+  });
+  /** Read one page of tables: the first whose `namespace.table` starts with `prefix`, or the one after those listed. */
+  async function readTables(prefix: string, after = '') {
+    const body = new FormData();
+    body.set('prefix', prefix);
+    body.set('after', after);
+    try {
+      const answer = deserialize(await (await fetch('?/tables', { method: 'POST', body, headers: { accept: 'application/json', 'x-sveltekit-action': 'true' } })).text());
+      const value = (answer.type === 'success' || answer.type === 'failure' ? answer.data : undefined) as { tables?: TableListing; problem?: Problem } | undefined;
+      if (!value?.tables) {
+        listing = { prefix, tables: [], more: false, problem: value?.problem ?? wyrdProblem('upstream', 'the tables could not be listed') };
+        return;
+      }
+      const page = shownPage(value.tables);
+      listing = { prefix, tables: after ? [...listing.tables, ...page.tables] : page.tables, more: page.more };
+    } catch {
+      // A navigation away cancelled the read; the listing stays as it was.
+    }
+  }
+  const searchTables = (text: string) => void readTables(text && !text.startsWith('bifrost.') ? `bifrost.${text}` : text);
+  const moreTables = () => {
+    const last = listing.tables.at(-1);
+    if (last) void readTables(listing.prefix, `${last.namespace}.${last.name}`);
+  };
   function describeQueried() {
     const table = queriedTable(sql);
     if (table) void describe(table.namespace, table.name);
@@ -212,11 +245,14 @@
   </button>
   <aside id="query-schema" class="schema" class:closed={!schemaOpen} aria-label="Schema browser">
     <SchemaBrowser
-      namespaces={data.tables.ok ? namespaces(data.tables.value) : []}
-      problem={data.tables.ok ? undefined : data.tables.problem}
+      namespaces={namespaces(listing.tables)}
+      problem={listing.problem}
+      more={listing.more}
       {described}
       {queried}
       ondescribe={describe}
+      onsearch={searchTables}
+      onmore={moreTables}
     />
     <div class="side-h bt"><span class="h">Examples</span></div>
     <nav class="examples" aria-label="Example queries">

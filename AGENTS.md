@@ -195,6 +195,11 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
 - Never circumvent a gate: no `#[allow]`, `#[ignore]`, deleted or weakened
   tests, or widened boundary globs. A red gate is yours to fix whoever turned
   it red; don't spend effort proving a failure predates you.
+- A test must protect behavior a user or caller depends on, at the cheapest
+  tier that catches the failure. Shared machinery is tested once, at its
+  owner; its callers test only their own behavior. Do not re-prove a
+  dependency's guarantees, pin implementation details, or add a case that
+  would fail only alongside another test.
 - A new check must protect a property the compiler or a test cannot. Delete a
   check once the failure it prevents is unreachable, and say why.
 

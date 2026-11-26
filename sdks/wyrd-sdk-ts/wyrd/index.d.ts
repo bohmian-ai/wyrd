@@ -640,7 +640,8 @@ export declare class NativeBifrost {
    */
   traceTimeline(traceId: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the compact entries of every table the caller may read.
+   * Lists the compact entries the caller may read: every one, or the
+   * bounded page `query_json`, a `ListTablesQuery`, selects.
    *
    * The server's authorized `BifrostTableEntry` values, unchanged and
    * without schemas; JavaScript describes one table with `describeTable`
@@ -649,9 +650,10 @@ export declare class NativeBifrost {
    * # Errors
    *
    * Returns a napi error only when the native result cannot be projected;
-   * Wyrd control failures are returned in [`NativeLifecycleResult`].
+   * a malformed selection and Wyrd control failures are returned in
+   * [`NativeLifecycleResult`].
    */
-  listTables(): Promise<NativeLifecycleResult>
+  listTables(queryJson?: string | undefined | null): Promise<NativeLifecycleResult>
   /**
    * Describes one registered table's stored physical schema.
    *
@@ -2350,6 +2352,11 @@ export interface NativeQueryRequest {
    * recorded in query history; omitted means no profile.
    */
   profile?: boolean
+  /**
+   * Most rows the server produces, valid in `1..=u32::MAX`; omitted
+   * means no server row limit.
+   */
+  rowLimit?: number
 }
 
 /** One raw native iterator step consumed by the TypeScript Arrow facade. */

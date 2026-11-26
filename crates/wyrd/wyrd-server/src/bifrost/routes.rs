@@ -1,12 +1,12 @@
 //! Axum adapters for the Bifrost catalog service functions.
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::vala::api::{
-    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, RegisterTableRequest,
-    RegisterTableResponse,
+    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, ListTablesQuery,
+    RegisterTableRequest, RegisterTableResponse,
 };
 
 use crate::bifrost::service;
@@ -84,8 +84,11 @@ pub(crate) async fn register(
 #[utoipa::path(
     get,
     path = "/bifrost/tables",
+    params(ListTablesQuery),
     responses(
-        (status = 200, description = "Visible table entries", body = Vec<BifrostTableEntry>),
+        (status = 200, description = "Visible table entries, or one page of them in byte order of their fully qualified name", body = Vec<BifrostTableEntry>),
+        (status = 400, description = "A malformed query string or a page limit outside 1..=500 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
@@ -102,17 +105,28 @@ pub(crate) async fn register(
     ),
     tag = "Bifrost"
 )]
-/// Lists the schema-free table entries the authenticated tenant may name.
+/// Lists the schema-free table entries the authenticated tenant may name:
+/// all of them, or the one bounded page the query string selects.
 ///
 /// # Errors
 ///
-/// Returns structured authorization or catalog-availability errors from the
-/// catalog service.
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query string or page
+/// limit, and structured authorization or catalog-availability errors from
+/// the catalog service.
+///
+/// The `bifrost.table.list` span records the page selection; state and the
+/// caller's credentials are skipped.
+#[tracing::instrument(name = "bifrost.table.list", level = "debug", skip(state, caller))]
 pub(crate) async fn list(
     State(state): State<AppState>,
     caller: Caller,
+    query: Result<Query<ListTablesQuery>, QueryRejection>,
 ) -> Result<Json<Vec<BifrostTableEntry>>, WyrdErrorResponse> {
-    service::list_tables(&state, caller)
+    let Query(query) = query.map_err(|rejection| WyrdError::Validation {
+        message: "the query string does not decode as a ListTablesQuery".to_owned(),
+        details: serde_json::json!({ "field": "query", "reason": rejection.body_text() }),
+    })?;
+    service::list_tables(&state, caller, &query)
         .await
         .map(Json)
         .map_err(WyrdErrorResponse::from)

@@ -770,9 +770,10 @@ mod tests {
         let session = verification_session();
         // One query's single output column, locally and through the peer codec.
         let both = async |sql: &str| {
-            let plan = super::super::Oracle::plan_logical(&session, &family, &statement(sql), &[])
-                .await
-                .expect("plan builds");
+            let plan =
+                super::super::Oracle::plan_logical(&session, &family, &statement(sql), &[], None)
+                    .await
+                    .expect("plan builds");
             let native = session
                 .state()
                 .create_physical_plan(&plan)

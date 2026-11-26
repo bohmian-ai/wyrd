@@ -15,8 +15,8 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, BifrostTableDescription, BifrostTableEntry, CancelRunningQueryResponse,
-    ListRunningQueriesResponse, QueryStreamFrame, QueryTerminalFrame, QueryTerminalOutcome,
-    RunningQuerySummary, ValidatePredicateRequest, ValidatePredicateResponse,
+    ListRunningQueriesResponse, ListTablesQuery, QueryStreamFrame, QueryTerminalFrame,
+    QueryTerminalOutcome, RunningQuerySummary, ValidatePredicateRequest, ValidatePredicateResponse,
 };
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
@@ -347,6 +347,39 @@ impl QueryClient {
         self.client
             .http
             .request_json::<(), _>(reqwest::Method::GET, "/v1/bifrost/tables", None)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Lists the compact entries `query` selects: every visible table when
+    /// it selects nothing, else one bounded page in byte order of the fully
+    /// qualified name.
+    ///
+    /// Reads `GET /v1/bifrost/tables` with `query` as its query string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_SPEC_400_VALIDATION` for a page limit outside
+    /// `1..=500`, and stable authentication, authorization, availability, or
+    /// protocol errors.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: a selection of optional scalar fields always
+    /// URL-encodes.
+    pub async fn list_table_page(
+        &self,
+        query: &ListTablesQuery,
+    ) -> Result<Vec<BifrostTableEntry>, BifrostClientError> {
+        let query = serde_urlencoded::to_string(query)
+            .expect("a table page selection of optional scalars always URL-encodes");
+        self.client
+            .http
+            .request_json::<(), _>(
+                reqwest::Method::GET,
+                &format!("/v1/bifrost/tables?{query}"),
+                None,
+            )
             .await
             .map_err(Into::into)
     }

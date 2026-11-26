@@ -43,10 +43,10 @@ use wyrd_sql::queries::platform::social::{login_settings, social_provider};
 use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
 use wyrd_sql::queries::verification::record_machine_authentication;
 use wyrd_sql::row_types::auth::{HumanLoginAnchor, HumanSessionBinding};
-use wyrd_sql::{OperatorPool, SqlError, TenantConn};
+use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
 use crate::audit::{TOKEN_EXCHANGE_OPERATION, auth_event};
-use crate::authority::{AuthorityError, TenantAuthority};
+use crate::authority::{AuthorityCache, AuthorityError, TenantAuthority};
 use crate::card_scope::{
     IssueErrorOrWyrd, MINT_KIND_API_KEY_EXCHANGE, MINT_KIND_JWT_BEARER, issue_scope_error,
     resolve_workload_scope, stage_scope_mint_success_audit,
@@ -417,15 +417,19 @@ impl ResolvedContext {
 /// it unchanged. A rootless bearer's root is resolved under its signed Card
 /// access alone, never broader live grants: a `root_required` account's
 /// family must allow it, and any other access is intersected with the root's
-/// exact graph, so the selector only ever narrows. Identity, grants, and
-/// tenant never change, and no runtime activity is recorded.
+/// exact graph, so the selector only ever narrows. The graph is the tenant's
+/// unrestricted root graph from `authority`, which reads `postgres` only on
+/// a miss; this request's restriction is applied to it here. Identity,
+/// grants, and tenant never change, and no runtime activity is recorded.
 ///
 /// # Errors
 /// Returns [`WyrdError::SignedWorkloadMismatch`] when the bearer pins another
-/// root, and every [`resolve_workload_scope`] refusal for `root`, unknown and
-/// foreign roots alike.
+/// root, [`WyrdError::WorkloadUidRefused`] for an unknown, foreign,
+/// inactive, wrong-kind or disallowed root alike, and every other
+/// [`AuthorityCache::root_scope`] error.
 pub async fn select_request_root(
-    conn: &mut TenantConn<'_>,
+    authority: &AuthorityCache,
+    postgres: &WyrdPostgres,
     verified: &VerifiedToken,
     root: &CardUid,
 ) -> Result<Option<VerifiedToken>, WyrdError> {
@@ -440,9 +444,25 @@ pub async fn select_request_root(
         } => Some(family),
         CardAccess::AnyRegistered | CardAccess::Scoped { .. } => None,
     };
-    let selected = ResolvedContext::resolve(conn, Some(root), restriction)
+    let scope = authority
+        .root_scope(postgres, verified.principal.tenant_id, root)
         .await?
-        .access;
+        .filter(|scope| {
+            restriction.is_none_or(|family| {
+                scope
+                    .as_slice()
+                    .first()
+                    .is_some_and(|resolved| family.contains(&resolved.kind, &resolved.name))
+            })
+        })
+        .ok_or_else(|| crate::card_scope::refused_root(root))?;
+    let selected = CardAccess::Scoped {
+        cards: scope
+            .as_slice()
+            .iter()
+            .filter_map(|member| member.uid.clone())
+            .collect(),
+    };
     let access = signed.intersection(&selected).unwrap_or(selected);
     Ok(Some(VerifiedToken {
         principal: verified
@@ -1817,7 +1837,11 @@ mod pg_tests {
                 &tenant,
             )
             .expect("rootless token verifies");
-        let selected = super::select_request_root(&mut conn, &rootless, &r1)
+        conn.commit().await.expect("seeds commit");
+        let authority = crate::authority::AuthorityCache::default();
+        authority.cards_listening(true);
+        let postgres = fixture.wyrd_postgres();
+        let selected = super::select_request_root(&authority, postgres, &rootless, &r1)
             .await
             .expect("family root selects")
             .expect("rootless bearer narrows");
@@ -1831,23 +1855,24 @@ mod pg_tests {
         );
         assert_eq!(selected.principal.workload_uid, Some(r1.clone()));
         for root in [foreign.clone(), unregistered_uid()] {
-            let refused = super::select_request_root(&mut conn, &rootless, &root).await;
+            let refused = super::select_request_root(&authority, postgres, &rootless, &root).await;
             assert!(
                 matches!(refused, Err(WyrdError::WorkloadUidRefused { .. })),
                 "{refused:?}"
             );
         }
         assert!(
-            super::select_request_root(&mut conn, &selected, &r1)
+            super::select_request_root(&authority, postgres, &selected, &r1)
                 .await
                 .expect("equal selector")
                 .is_none()
         );
-        let rebound = super::select_request_root(&mut conn, &selected, &foreign).await;
+        let rebound = super::select_request_root(&authority, postgres, &selected, &foreign).await;
         assert!(
             matches!(rebound, Err(WyrdError::SignedWorkloadMismatch { .. })),
             "{rebound:?}"
         );
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
         assert_eq!(activity(&mut conn, account, &r1).await.0, None);
     }
 

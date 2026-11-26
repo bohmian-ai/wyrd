@@ -18,6 +18,7 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 jsonwebtoken = { workspace = true }
 lettre = { workspace = true }
+lru = { workspace = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -44,6 +45,7 @@ wyrd-tls = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+tokio-util = { workspace = true }
 wiremock = { workspace = true }
 wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
 

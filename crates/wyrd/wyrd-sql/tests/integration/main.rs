@@ -15,6 +15,8 @@ mod pg_gateway_prices;
 mod pg_gateway_usage;
 /// Tenant GitHub installation slots, revision fences and login state.
 mod pg_github_installations;
+/// One notification listener subscribed to several channels.
+mod pg_listener;
 /// Required company SSO and its credential sweep.
 mod pg_login_policy;
 mod pg_login_state;

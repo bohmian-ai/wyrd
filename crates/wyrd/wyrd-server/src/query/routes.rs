@@ -968,6 +968,7 @@ mod tests {
                     sql: "SELECT 1".to_owned(),
                     deadline_ms: Some(1_000),
                     profile: false,
+                    row_limit: None,
                 }),
             )
             .await;

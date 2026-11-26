@@ -3039,7 +3039,13 @@ impl Oracle {
         let logical_planning = planned.profile.physical_planning.timer();
         let logical = Self::before_deadline(
             deadline,
-            Self::plan_logical(&planning, context, &planned.statement, &request.params),
+            Self::plan_logical(
+                &planning,
+                context,
+                &planned.statement,
+                &request.params,
+                request.row_limit,
+            ),
         )
         .await?
         .map_err(|OracleExecutionError::Public(error)| error)?;
@@ -3342,6 +3348,10 @@ impl Oracle {
     /// lowers the same unbound statement against its fresh providers and
     /// parameter bindings.
     ///
+    /// `row_limit`, when set, becomes the plan's outermost `LIMIT` before
+    /// optimization, so the optimizer pushes it into a sort as a top-k and
+    /// folds it with any smaller authored limit; the result never exceeds it.
+    ///
     /// `params[i]` replaces placeholder `$(i + 1)` as a literal in the logical
     /// plan before optimization, so a bound value is data and never SQL text,
     /// and the optimizer's type coercion widens it to the compared column.
@@ -3366,6 +3376,7 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
         params: &[QueryParam],
+        row_limit: Option<u32>,
     ) -> Result<datafusion::logical_expr::LogicalPlan, OracleExecutionError> {
         let plan = session
             .state()
@@ -3374,6 +3385,13 @@ impl Oracle {
             .map_err(|error| map_sql_planning_error(&error))?;
         let plan = restrict_verification_rows(context, plan)?;
         let plan = restrict_service_population(context, plan)?;
+        let plan = match row_limit {
+            Some(limit) => datafusion::logical_expr::LogicalPlanBuilder::from(plan)
+                .limit(0, Some(usize::try_from(limit).unwrap_or(usize::MAX)))
+                .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+                .map_err(|error| map_sql_planning_error(&error))?,
+            None => plan,
+        };
         let frame = session
             .execute_logical_plan(plan)
             .await
@@ -5173,6 +5191,57 @@ mod tests {
         parse_select(sql).expect("test query validates").0
     }
 
+    /// A request's row limit bounds the executed root itself: an ordered
+    /// read becomes a top-k sort, a grouped read is limited, and a
+    /// smaller authored limit stays smaller. Without one the plan is unbounded.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a statement cannot be planned or its root does not carry
+    /// the expected bound.
+    #[tokio::test]
+    async fn row_limit_bounds_the_executed_root() {
+        let session = payload_session();
+        let context = payload_context(&[Permission::bifrost_query_read()]);
+        let root = |sql: &'static str, limit: Option<u32>| {
+            let (session, context) = (&session, &context);
+            async move {
+                let logical = Oracle::plan_logical(session, context, &statement(sql), &[], limit)
+                    .await
+                    .expect("plans");
+                let root = Oracle::plan_physical(session, &logical)
+                    .await
+                    .expect("physical root");
+                format!(
+                    "{}\n{}",
+                    logical.display_indent(),
+                    datafusion::physical_plan::displayable(root.as_ref()).indent(false)
+                )
+            }
+        };
+        let ordered =
+            "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number DESC";
+        let shown = root(ordered, Some(100)).await;
+        assert!(shown.contains("TopK(fetch=100)"), "{shown}");
+        let shown = root(ordered, None).await;
+        assert!(!shown.contains("fetch="), "{shown}");
+        let shown = root(
+            "SELECT severity_text, count(*) AS n FROM bifrost.logs.records GROUP BY severity_text",
+            Some(100),
+        )
+        .await;
+        assert!(shown.contains("Limit: skip=0, fetch=100"), "{shown}");
+        let shown = root(
+            "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number LIMIT 5",
+            Some(100),
+        )
+        .await;
+        assert!(
+            shown.contains("fetch=5") && !shown.contains("fetch=100"),
+            "{shown}"
+        );
+    }
+
     /// A planned query runs the logical optimizer once: building its physical
     /// root from the optimized, authorized plan applies no further logical
     /// optimizer pass, and the root still reads the query's table.
@@ -5218,6 +5287,7 @@ mod tests {
             &metadata,
             &statement("SELECT severity_text FROM bifrost.logs.records WHERE severity_number = $1"),
             &[QueryParam::Int(9)],
+            None,
         )
         .await
         .expect("plans");
@@ -5269,6 +5339,7 @@ mod tests {
                 &payload,
                 &parsed,
                 &[QueryParam::String(value.to_owned())],
+                None,
             )
             .await
             .expect("payload authority plans the statement");
@@ -5284,7 +5355,8 @@ mod tests {
                 &session,
                 &metadata,
                 &parsed,
-                &[QueryParam::String("first".to_owned())]
+                &[QueryParam::String("first".to_owned())],
+                None
             )
             .await,
             Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
@@ -5294,7 +5366,8 @@ mod tests {
                 &SessionContext::new(),
                 &payload,
                 &parsed,
-                &[QueryParam::String("first".to_owned())]
+                &[QueryParam::String("first".to_owned())],
+                None
             )
             .await
             .is_err(),
@@ -5321,6 +5394,7 @@ mod tests {
             &context,
             &statement(sql),
             &[QueryParam::String(hostile.to_owned())],
+            None,
         )
         .await
         {
@@ -5333,7 +5407,7 @@ mod tests {
             "bound text is not a literal: {shown}"
         );
         assert!(matches!(
-            Oracle::plan_logical(&session, &context, &statement(sql), &[]).await,
+            Oracle::plan_logical(&session, &context, &statement(sql), &[], None).await,
             Err(OracleExecutionError::Public(
                 BifrostError::QueryInvalidSql { .. }
             ))
@@ -5362,7 +5436,7 @@ mod tests {
             "SELECT * FROM bifrost.logs.records",
         ] {
             if let Err(error) =
-                Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await
+                Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await
             {
                 panic!("metadata read {sql} was refused: {error}");
             }
@@ -5376,12 +5450,13 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await,
+                    Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await,
                     Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
                 ),
                 "{sql} reached payload without authority"
             );
-            if let Err(error) = Oracle::plan_logical(&session, &payload, &statement(sql), &[]).await
+            if let Err(error) =
+                Oracle::plan_logical(&session, &payload, &statement(sql), &[], None).await
             {
                 panic!("payload authority was refused for {sql}: {error}");
             }
@@ -5536,6 +5611,7 @@ mod tests {
             &family,
             &statement("SELECT result_id FROM bifrost.verification.results"),
             &[],
+            None,
         )
         .await
         .expect("plan builds");
@@ -5669,7 +5745,7 @@ mod tests {
         let rows = |context: AuthorizedQueryContext, sql: &'static str| {
             let session = &session;
             async move {
-                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[])
+                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[], None)
                     .await
                     .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
                 let batches = session
@@ -5882,7 +5958,7 @@ mod tests {
         let rows = |context: AuthorizedQueryContext, sql: &'static str| {
             let session = &session;
             async move {
-                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[])
+                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[], None)
                     .await
                     .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
                 let batches = session
@@ -5949,7 +6025,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Oracle::plan_logical(&session, &scoped(), &statement(sql), &[]).await,
+                    Oracle::plan_logical(&session, &scoped(), &statement(sql), &[], None).await,
                     Err(OracleExecutionError::Public(
                         BifrostError::QueryPopulationUnsupported
                     ))
@@ -6453,6 +6529,7 @@ mod tests {
                 params: Vec::new(),
                 deadline_ms: None,
                 profile: false,
+                row_limit: None,
             };
             assert!(
                 planner

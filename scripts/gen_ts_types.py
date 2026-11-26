@@ -65,6 +65,7 @@ WIRE_ROOTS = [
     "BifrostQueryRequest",
     "BifrostTableDescription",
     "CancelRunningQueryResponse",
+    "ListTablesQuery",
     "QueryProfileHistoryEntry",
     "QueryTerminalFrame",
     "RunningQuerySummary",
@@ -139,6 +140,7 @@ WIRE_ROOTS = [
     # Saved analytics.
     "AnalyticsAsset",
     "AnalyticsAssetList",
+    "AnalyticsAssetQuery",
     "AnalyticsAssetSummary",
     "AnalyticsExecution",
     "AssetAccessList",

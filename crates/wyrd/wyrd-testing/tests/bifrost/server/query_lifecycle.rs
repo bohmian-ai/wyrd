@@ -159,6 +159,7 @@ impl LifecycleFixture {
                 sql: format!("SELECT value FROM {}", self.table_fqn),
                 deadline_ms: Some(30_000),
                 profile: false,
+                row_limit: None,
             })
             .await
             .expect("the owner query starts");

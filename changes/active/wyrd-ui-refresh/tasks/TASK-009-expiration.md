@@ -541,3 +541,161 @@ on an immutable candidate. On FIX_REQUIRED, the original implementer uses
 Do not self-review, merge, push, spawn a reviewer or rewrite approved behavior.
 A material ambiguity returns SPEC_REVISION_REQUIRED with the exact missing decision;
 private mechanics remain implementation-owned.
+
+## UI performance remediation
+
+Audit: `review/ui-performance-audit/TASK-009.md` (UIPERF-009-1..3, all
+blocking). Pre-fix commit `ea8f60ea1`; all three are closed.
+
+- **UIPERF-009-1, closed: bounded listing.** `GET /v1/bifrost/expiration`
+  now takes `limit` (1–200, default 100) and `cursor`, and returns
+  `next_cursor` (`TableExpirationListQuery`, `TableExpirationList.next_cursor`
+  and the page constants in `wyrd-spec/src/vala/expiration.rs`). The one
+  statement, `vala-sql` `list_expirable_page`, applies eligibility in SQL before
+  the `LIMIT`: either the fqn is one of the built-ins whose deployment
+  declaration may expire (the handler derives these from the declaration
+  owner), or it starts with `bifrost.datasets.`. It reads at most `limit + 1`
+  rows after the cursor (`fqn > $cursor`, ordered by fqn). New migration
+  `20261126009000_bifrost_tables_active_fqn.sql` adds the partial index
+  `(data_tenant_id, fqn) WHERE status = 'active'`, so pages skip deprecated and
+  quarantined registrations. The Settings page forwards `?cursor=` and shows
+  "First tables" / "Next tables" links. It never fetches pages automatically
+  and never runs a count query. The CLI `wyrd expiration list` gains
+  `--limit` and `--cursor`. Pinned by:
+  `vala-sql` `pg_table_expiration::pg_tests::expirable_tables_page_in_one_bounded_statement`
+  (one sqlx statement and at most `limit` rows per page; retained built-in,
+  deprecated and other-tenant rows never appear; each eligible row appears
+  once, in order). Also by
+  `wyrd-testing` server `expiration::expiration_listing_pages_through_every_table_once`
+  (HTTP cursor walk, limit 0/201 and an empty cursor refused with
+  `WYRD_SPEC_400_VALIDATION`), the CLI journey (`list --limit 1`, then
+  `--cursor`), and the browser test (a cursor load is exactly
+  `GET /v1/bifrost/expiration?cursor=…`).
+- **UIPERF-009-2, closed: no reload after set or clear.** The `set` and
+  `clear` actions return the server's `TableExpirationView`. The forms use
+  `use:enhance`, and the callback replaces that one row and calls
+  `applyAction`, with no `invalidateAll`. A server refusal shows its problem
+  against the rows already on the page. Browser validation (`required`,
+  `min=1`) stops a locally invalid form before any call. Native posts still
+  work without JavaScript. Pinned by the browser test
+  `an administrator sets and clears a table horizon in Settings…`. It records
+  every backend request except the hook's per-request session check. A set,
+  a server-refused set (1300 months) and a clear each send exactly one
+  `PUT`/`DELETE`, with no listing, directory, role or session-enumeration
+  reload, and the row shows the result in place.
+- **UIPERF-009-3, closed: one statement per write.** `put` and `clear` each
+  lock the active registration in a `FOR UPDATE` CTE and write in the same
+  statement. `clear` returns whether the registration exists. The handlers
+  run the declaration check first. Only a refused write reads the
+  registration (`get_registered`), and an unregistered name still reports
+  `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` before any declaration refusal.
+  Pinned by
+  `pg_table_expiration::pg_tests::writes_check_the_registration_in_their_one_statement`
+  (one statement for set, overwrite, clear and repeated clear; unregistered
+  and other-tenant names change nothing) and
+  `a_write_cannot_outlive_a_concurrent_deactivation` (a write racing an
+  uncommitted deactivation that holds the row lock stores nothing). The
+  server journeys cover the 404 precedence for an unregistered table with an
+  invalid horizon.
+
+Counts: HTTP requests are TASK-009 backend calls, excluding the hook's
+session check and the unchanged shared layout reads. The "before" layout
+reload on a native form post is noted separately. Statements are domain SQL,
+plus the TenantConn binding, BEGIN and COMMIT/ROLLBACK in parentheses.
+"Before" statement counts come from the audit's source-derived budget.
+"After" counts are pinned by the sqlx statement-count tests. Latency is the
+median of 5 runs against the in-process `WyrdTestServer` and repository
+Postgres, at `ea8f60ea1` (before) and this fix (after). Same seed: one tenant
+with 150 registered datasets plus its registered built-ins (153 expirable
+rows). The measurement used a temporary uncommitted test.
+
+| Page / interaction | HTTP requests before -> after | SQL statements before -> after | Sequential waves before -> after | Measured latency before -> after |
+|---|---|---|---|---|
+| Data expiration page load (listing GET) | 1 -> 1 (bounded page of 100) | 1 (4), unbounded, 153 rows -> 1 (4), at most 101 rows | 1 -> 1 | 6.78 ms -> 4.33 ms |
+| Set horizon (successful submit) | 2 (PUT, then list GET), plus 5 layout/hook reads on the native reload -> 1 (PUT) | 3 (2 PUT + 1 list; 9 with tx) -> 1 (4 with tx) | 2 (mutation, then reload) -> 1 | 10.60 ms (PUT + list) -> 3.79 ms (PUT) |
+| Clear horizon (successful submit) | 2 (DELETE, then list GET), plus layout reload -> 1 (DELETE) | 3 (9 with tx) -> 1 (4 with tx) | 2 -> 1 | 9.22 ms (DELETE + list) -> 3.12 ms (DELETE) |
+| Server-refused set/clear | 1 mutation + 1 list GET -> 1 mutation | 1–2 + 1 list -> 1 (`get_registered` only on the refusal path; 0 on RBAC refusal) | 2 -> 1 | not measured separately |
+| Locally invalid form | 0 mutation + 1 list GET (native render) -> 0 (browser validation) | 1 -> 0 | 1 -> 0 | not measured |
+
+The PUT and DELETE routes alone measured 4.37 ms -> 3.79 ms and
+5.25 ms -> 3.12 ms. This is the single-statement write without the
+preliminary SELECT.
+
+Commands run (all passed):
+
+- `mise run fmt`; `cargo clippy --locked -p wyrd-spec -p vala-sql -p wyrd-server -p wyrd-cli -p wyrd-testing -p wyrd-sdk-ts --all-targets -- -D warnings`
+- `mise run codegen:regen` (no generated diff: the list types are not in the generated TS set, and OpenAPI is derived at runtime)
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p vala-sql --test integration -E 'test(/pg_table_expiration::/) | test(/pg_scribe_batch_commits::/)'`: 16 passed
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(/expiration::/)"'`: 3 passed
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo test --locked -p wyrd-cli --test cli -- --test-threads=1 expiration'`: 1 passed
+- `(CARGO_BUILD_JOBS=4 mise run ts:build ::: ts:build:testing ::: build:server && mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'sets and clears a table horizon')`: 1 passed
+- `mise run ui:check` (14 files, 168 tests), `mise run codegen:check`, `mise run check:tenant-isolation`, `mise run ts:format`, `mise run ts:lints`, `mise run ts:typecheck`: all exit 0
+
+Not covered: a browser walk to a real second page needs more than 100
+registered datasets. Server paging and cursor forwarding are pinned
+separately instead (Rust, HTTP, CLI and browser tests above). The listing's
+query plan was not pinned, because the planner picks sequential scans on
+tiny test tables. Boundedness is pinned by the rows-per-page and
+statement-count assertions.
+
+### UI performance remediation r1 (review `review/uiperf-009-r1/`)
+
+- **UIPERF-009-1: plan inspection, plus one SQL fix.** I ran
+  `EXPLAIN (ANALYZE, BUFFERS)` against repository Postgres on the exact
+  `list_expirable_page` text with production bindings: the server's three
+  expirable built-ins, prefix `bifrost.datasets.`, `LIMIT 101`, under the
+  tenant's `TenantConn` with forced RLS. The scratch test that ran it was not
+  committed. The seed had two tenants. Each had 30,000 datasets (about 57%
+  active, the rest deprecated or quarantined and interleaved by name), six
+  built-in names (three retained), policies on about 20% of active rows, and
+  `ANALYZE` run first.
+  - **Inspected plan:** a Merge Left Join of `Index Only Scan using
+    bifrost_tables_active_fqn_idx` (Index Cond `data_tenant_id = … AND
+    fqn > $cursor`) and `Index Scan using table_expiration_policies_pkey`.
+    The active-row partial index prunes inactive registrations. The cursor is
+    an index seek. The eligibility `OR` is a residual filter on rows already
+    in the walk: one built-in row was removed on the first page, none on the
+    continuation. The other tenant is excluded by the index condition.
+  - **Defect found:** on the continuation page (`cursor =
+    bifrost.datasets.d015000`), the policy side of the merge join had only
+    the tenant as its index condition. It walked every policy row from the
+    start of the tenant up to the cursor: 1,736 rows, 45 buffers, 0.869 ms.
+    That work grows with how far you have paged.
+  - **Fix:** the join now also carries `p.fqn > $4`. This is equivalent,
+    because `p.fqn = t.fqn` and `t.fqn > $4`.
+  - **Re-inspected plan:** both scans seek from the cursor. First page:
+    registrations 101 rows / 9 buffers, policies 21 rows / 3 buffers,
+    0.209 ms. Continuation page: registrations 101 rows / 9 buffers, policies
+    21 rows / 3 buffers, 0.202 ms, down from 1,736 policy rows / 45 buffers /
+    0.869 ms. Each page now costs the same wherever the cursor sits.
+  - No permanent assertion on the plan tree. The rows-per-page and
+    one-statement pins stay as they are.
+- **UIPERF-009-2: zero-request invalid input.** The browser journey now
+  types an empty and then a zero horizon and clicks Set. Each records no
+  backend request (`backend(...)` is `[]`, after a 250 ms settle). The row
+  still shows "Kept" and the stored policy stays null. Per the coordinator,
+  the no-JavaScript fallback journey is out of scope; it is not a
+  performance item.
+- **UIPERF-009-3: count pinned at the HTTP seam.**
+  `wyrd-testing` server `expiration::expiration_listing_pages_through_every_table_once`
+  installs a process-global capture before the server starts. The capture
+  keeps only sqlx statements emitted inside a `bifrost.expiration.*` handler
+  span, which leaves out authentication and background Forge work. It
+  counts the statements that touch `vala.bifrost_tables` or
+  `vala.table_expiration_policies`. That leaves out the tenant binding with
+  `BEGIN` and the `COMMIT`/rollback. Audit staging is asynchronous and runs
+  no SQL.
+  - Authenticated set, overwrite, clear and repeated clear each run exactly
+    one such statement, the locking `WITH t AS …` write. Each listing page
+    runs exactly one.
+  - Mutation check: putting `get_registered` back in front of the PUT
+    handler's write made the test fail with two `bifrost.expiration.put`
+    statements. The handler was then restored.
+  - The SQL leaf tests (`writes_check_the_registration_in_their_one_statement`,
+    the concurrency test) are kept.
+
+Commands (all passed):
+
+- `mise run fmt`; `mise exec -- cargo clippy --locked -p vala-sql -p wyrd-testing --all-targets -- -D warnings`; `mise run ui:check` (168 tests)
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(/expiration::/)" && cargo nextest run --locked -p vala-sql --test integration -E "test(/pg_table_expiration::/)"'`: 3 and 5 passed
+- `mise run build:server && mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'sets and clears a table horizon'`: 1 passed

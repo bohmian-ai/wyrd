@@ -4,10 +4,11 @@
 //! Nothing here reads tenant data. Metrics come from fixed, server-owned
 //! queries ([`metrics`]); diagnostics are the closed projection the server
 //! stages under the reserved system owner ([`writer`]) and reads back only
-//! through that owner ([`traces`]). Every route authorizes
-//! `platform_telemetry:read` for a platform session and commits that decision
-//! before any backend call, so a revoked grant is refused even when the
-//! answer is cached.
+//! through that owner ([`traces`]). Every route decides
+//! `platform_telemetry:read` for a platform session's live grant and stages
+//! that decision before any backend call, so a revoked grant is refused even
+//! when the answer is cached. A read has no effect to commit, so the decision
+//! opens no PostgreSQL transaction.
 
 mod metrics;
 mod traces;
@@ -16,9 +17,11 @@ mod writer;
 use axum::Json;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use std::sync::Arc;
+
 use secrecy::SecretString;
 use serde::Deserialize;
-use wyrd_auth::platform_authz::PLATFORM_TELEMETRY_RESOURCE;
+use wyrd_auth::platform_authz::{PLATFORM_TELEMETRY_RESOURCE, PlatformAuthorization};
 use wyrd_runtime::Permission;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::platform_telemetry::{
@@ -28,7 +31,7 @@ use wyrd_spec::platform_telemetry::{
 use wyrd_spec::vala::ids::TraceId;
 
 use crate::components::auth::PlatformCaller;
-use crate::components::platform::identity::{authorize_read, operator};
+use crate::components::platform::identity::{decide, operator};
 use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
@@ -89,21 +92,50 @@ pub fn platform_telemetry_router() -> OpenApiRouter<AppState> {
         .routes(routes!(read_trace))
 }
 
-/// Authorize `caller` to read platform telemetry and commit the decision.
+/// The plans Oracle selects for `request`'s trace search, explained through
+/// the search's own system-owner authority and query path on behalf of
+/// platform principal `principal`: one `logical_plan` and one
+/// `physical_plan` row of `plan_type` and `plan` text.
+///
+/// # Errors
+/// Returns the search's validation errors, and
+/// `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` when the read is refused,
+/// times out or fails.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn explain_trace_search(
+    state: &AppState,
+    principal: wyrd_runtime::principal::PrincipalId,
+    request: &TraceSearchRequest,
+) -> Result<Vec<arrow::record_batch::RecordBatch>, WyrdError> {
+    state
+        .platform_telemetry
+        .traces
+        .explain_search(state, principal, request)
+        .await
+}
+
+/// Authorize `caller` to read platform telemetry and stage the decision.
+///
+/// The caller's live session and grant were resolved by [`PlatformCaller`];
+/// this checks the permission against that grant and stages the allowed or
+/// denied decision on the process audit outbox. It is synchronous: a read
+/// commits nothing, so it opens no transaction and makes no SQL round trip.
 ///
 /// # Errors
 /// Returns the permission error when the grant does not cover
 /// `platform_telemetry:read`, and an internal error when the platform plane
-/// is unconfigured or the decision cannot be committed.
-async fn authorized(state: &AppState, caller: &PlatformCaller) -> Result<(), WyrdErrorResponse> {
-    authorize_read(
-        &operator(state)?,
-        state.bifrost.scribe_outbox(),
+/// is unconfigured.
+fn authorized(state: &AppState, caller: &PlatformCaller) -> Result<(), WyrdErrorResponse> {
+    let authz = PlatformAuthorization::new(
+        operator(state)?,
+        Arc::clone(state.bifrost.scribe_outbox()) as _,
+    );
+    decide(
+        &authz,
         caller,
         &Permission::platform_telemetry_read(),
         PLATFORM_TELEMETRY_RESOURCE,
     )
-    .await
 }
 
 /// Report each telemetry source's configuration and this process's
@@ -131,7 +163,7 @@ async fn telemetry_status(
     State(state): State<AppState>,
     caller: PlatformCaller,
 ) -> Result<Json<TelemetryStatus>, WyrdErrorResponse> {
-    authorized(&state, &caller).await?;
+    authorized(&state, &caller)?;
     let telemetry = &state.platform_telemetry;
     let writer = state.bifrost.diagnostics();
     let (staged, dropped) = writer.map_or((0, 0), DiagnosticWriter::health);
@@ -188,7 +220,7 @@ async fn query_metrics(
     caller: PlatformCaller,
     Json(request): Json<MetricsQueryRequest>,
 ) -> Result<Json<MetricsQueryResponse>, WyrdErrorResponse> {
-    authorized(&state, &caller).await?;
+    authorized(&state, &caller)?;
     let source = state.platform_telemetry.metrics.as_ref().ok_or_else(|| {
         WyrdErrorResponse::from(WyrdError::PlatformTelemetryUnavailable {
             message: "no platform metrics backend is configured".to_owned(),
@@ -225,7 +257,7 @@ async fn search_traces(
     caller: PlatformCaller,
     Json(request): Json<TraceSearchRequest>,
 ) -> Result<Json<TraceSearchResponse>, WyrdErrorResponse> {
-    authorized(&state, &caller).await?;
+    authorized(&state, &caller)?;
     let response = state
         .platform_telemetry
         .traces
@@ -277,7 +309,7 @@ async fn read_trace(
 ) -> Result<Json<ServerTraceDetail>, WyrdErrorResponse> {
     let Path(trace_id) = trace_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(page) = page.map_err(|rejection| query_rejection(&rejection))?;
-    authorized(&state, &caller).await?;
+    authorized(&state, &caller)?;
     let detail = state
         .platform_telemetry
         .traces

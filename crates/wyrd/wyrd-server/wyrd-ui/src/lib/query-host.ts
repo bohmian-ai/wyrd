@@ -301,11 +301,19 @@ export interface Workbench {
   readonly history?: WireResult<{ op: 'bifrost.query_profile'; request_id: string }>;
 }
 
+/** Tables the schema browser shows per page; it reads one more to learn whether another page exists. */
+export const TABLE_PAGE = 100;
+
+/** One page of the table listing: `prefix` narrows by `namespace.name`, `after` continues from the last name shown. */
+export function tablePage(prefix = '', after = ''): WireRequest & { op: 'bifrost.list_tables' } {
+  return { op: 'bifrost.list_tables', ...(prefix ? { prefix } : {}), ...(after ? { after } : {}), limit: TABLE_PAGE + 1 };
+}
+
 /** The page load's reads, in one concurrent batch: never the SQL itself. */
 export function workbenchReads(state: QueryState): WireRequest[] {
   const table = queriedTable(state.sql);
   return [
-    { op: 'bifrost.list_tables' },
+    tablePage(),
     ...(table ? [{ op: 'bifrost.describe_table' as const, ...table }] : []),
     ...(state.request ? [{ op: 'bifrost.query_profile' as const, request_id: state.request }] : [])
   ];
@@ -356,9 +364,9 @@ export function readRun(form: FormData): RunForm | Problem {
   return { sql, params, limit };
 }
 
-/** The one read a Run sends: the SQL, bounded by `limit` rows, profiled, under the server's deadline. */
+/** The one read a Run sends: the SQL, which the server itself stops at `limit` rows, profiled, under the server's deadline. */
 export function runRequest(run: RunForm): WireRequest & { op: 'bifrost.query' } {
-  return { op: 'bifrost.query', sql: run.sql, params: run.params, max_rows: run.limit, profile: true };
+  return { op: 'bifrost.query', sql: run.sql, params: run.params, row_limit: run.limit, max_rows: run.limit, profile: true };
 }
 
 /** One table description as the schema browser lists it: the table's own fields, then the Wyrd envelope. */
@@ -382,11 +390,20 @@ export function describedColumns(table: TableDescriptionWire): DescribedColumns 
   return { fields: table.user_fields.map(row), envelope: table.envelope_fields.map(row) };
 }
 
-/** Listed tables grouped by namespace, the `bifrost.` prefix dropped, in listed order. */
-export function namespaces(listing: TableListing): { readonly namespace: string; readonly tables: readonly string[] }[] {
+/** Listed tables grouped by namespace, in listed order. */
+export function namespaces(tables: TableListing['tables']): { readonly namespace: string; readonly tables: readonly string[] }[] {
   const grouped = new Map<string, string[]>();
-  for (const { namespace, name } of listing.tables) grouped.set(namespace, [...(grouped.get(namespace) ?? []), name]);
+  for (const { namespace, name } of tables) {
+    const names = grouped.get(namespace);
+    if (names) names.push(name);
+    else grouped.set(namespace, [name]);
+  }
   return [...grouped].map(([namespace, tables]) => ({ namespace, tables }));
+}
+
+/** One read page as the schema browser shows it: at most `TABLE_PAGE` tables, and whether the server holds more. */
+export function shownPage(listing: TableListing): { readonly tables: TableListing['tables']; readonly more: boolean } {
+  return { tables: listing.tables.slice(0, TABLE_PAGE), more: listing.tables.length > TABLE_PAGE };
 }
 
 /** The reopened profile, or its refusal. */

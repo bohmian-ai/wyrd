@@ -1,6 +1,6 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 4
+revision: 5
 status: approved
 ---
 
@@ -314,6 +314,12 @@ existing owner; label freshness and approximate cross-replica behavior. Missing
 values remain unknown. Provider limits remain separate. Preserve current
 approximate cross-replica quota behavior and unhealthy-state refusal; this change
 creates no strict cluster-wide ceiling. Show cooldown state as replica-local.
+Shared quota coordination keeps per-server request/token window and concurrency
+aggregates in Postgres; budget spend is a per-server aggregate per budget subject and
+period in a new `wyrd.gateway_usage_spend` table (migration owned by TASK-010), which
+replaces the per-call `wyrd.gateway_accounting_entries` ledger. Postgres records no
+calls; per-call cost stays in `bifrost.gateway.calls`. A cache miss never refuses a
+valid call: it reads through once and fills.
 Tenant dimensional exploration uses authorized Bifrost/control reads; fleet Prometheus
 labels remain closed and do not expose tenant/principal/credential/model names.
 
@@ -573,3 +579,8 @@ exist in Wyrd. REQ-002 drops the Change Request action and the New Change Reques
 button, REQ-003 drops the Service page's Change Requests section, and the
 verification table no longer expects Change Requests. The mock's Change Request
 elements are out of scope.
+
+Revision 5: approved by the maintainer on 2026-11-26. REQ-018 names the TASK-010
+Gateway coordination storage: per-server spend aggregates in `wyrd.gateway_usage_spend`
+replace the per-call `wyrd.gateway_accounting_entries` ledger, and a cache miss reads
+through instead of refusing a valid call.

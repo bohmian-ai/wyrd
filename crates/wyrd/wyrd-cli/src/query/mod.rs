@@ -126,6 +126,7 @@ fn request(command: &QueryCommand) -> Result<BifrostQueryRequest, WyrdCliError> 
         sql,
         deadline_ms: None,
         profile: false,
+        row_limit: None,
     })
 }
 

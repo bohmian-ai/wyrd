@@ -795,6 +795,7 @@ async fn coordinate_public_query(
             sql: format!("SELECT id FROM bifrost.bifrost.{table} ORDER BY id"),
             deadline_ms: None,
             profile: false,
+            row_limit: None,
         })
         .await?;
     while stream.next_batch().await?.is_some() {}

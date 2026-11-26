@@ -2210,21 +2210,21 @@ test('Query saved assets: reopening reads the asset beside the table list and pr
   host.executor = opened.executor;
   const loading = loadQuery(event(`?asset=${REQUEST}&request=${REQUEST}`));
   await vi.waitFor(() => expect(opened.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.query_profile']));
-  expect(api.mock.calls).toEqual([['GET', `/analytics/assets/${REQUEST}`, undefined, expect.any(AbortSignal)]]);
-  answer(Response.json(asset('query', query)));
+  expect(api.mock.calls).toEqual([['GET', `/analytics/assets/${REQUEST}/query`, undefined, expect.any(AbortSignal)]]);
+  answer(Response.json({ asset: asset('query', query), query }));
   const data = (await loading) as { state: { sql: string; ranged: boolean }; described?: { key: string } };
   // Then exactly one describe of the restored SQL's table; no SQL runs.
-  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables' }, { op: 'bifrost.query_profile', request_id: REQUEST }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
+  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables', limit: 101 }, { op: 'bifrost.query_profile', request_id: REQUEST }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
   expect([data.state.sql, data.state.ranged, data.described?.key]).toEqual([sql, true, 'bifrost.traces.spans']);
 
-  // A chart pinning a saved query revision reads that exact revision after the chart, and nothing more.
+  // A chart pinning a saved query revision is one read: the server resolves the pinned query; no revision follow-up and no SQL runs.
   api.mockReset();
-  api.mockResolvedValueOnce(Response.json(asset('chart', { visualization: { type: 'table' }, query: { saved: { id: OTHER, revision: 4 } } })));
-  api.mockResolvedValueOnce(Response.json({ ...asset('query', query), summary: { id: OTHER }, revision: 4 }));
+  api.mockResolvedValueOnce(Response.json({ asset: asset('chart', { visualization: { type: 'table' }, query: { saved: { id: OTHER, revision: 4 } } }), query }));
   const pinned = workbench();
   host.executor = pinned.executor;
-  await loadQuery(event(`?asset=${REQUEST}`));
-  expect(api.mock.calls.map(([method, path]) => `${method} ${path}`)).toEqual([`GET /analytics/assets/${REQUEST}`, `GET /analytics/assets/${OTHER}/revisions/4`]);
+  const chartData = (await loadQuery(event(`?asset=${REQUEST}`))) as { state: { sql: string }; saved: { kind: string; revision: number } };
+  expect(api.mock.calls.map(([method, path]) => `${method} ${path}`)).toEqual([`GET /analytics/assets/${REQUEST}/query`]);
+  expect([chartData.state.sql, chartData.saved.kind, chartData.saved.revision]).toEqual([sql, 'chart', 2]);
   expect(pinned.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.describe_table']);
 
   // A refused reopen keeps the page's own SQL and still describes it once.
@@ -2256,8 +2256,8 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   const opened = workbench();
   host.executor = opened.executor;
   const data = await loadQuery(queryEvent(''));
-  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables' }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
-  expect(workbenchReads(readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1')))).toEqual([{ op: 'bifrost.list_tables' }]);
+  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables', limit: 101 }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
+  expect(workbenchReads(readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1')))).toEqual([{ op: 'bifrost.list_tables', limit: 101 }]);
   // A URL naming a profile reopens it from history in the same batch; still no SQL runs.
   const reopened = workbench();
   host.executor = reopened.executor;
@@ -2269,7 +2269,7 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   const ran = workbench();
   host.executor = ran.executor;
   const form = await queryActions.run(runEvent({ sql: 'SELECT 1', params: '["a",2]', limit: '100' }));
-  expect(ran.calls).toEqual([{ op: 'bifrost.query', sql: 'SELECT 1', params: ['a', 2], max_rows: 100, profile: true }]);
+  expect(ran.calls).toEqual([{ op: 'bifrost.query', sql: 'SELECT 1', params: ['a', 2], row_limit: 100, max_rows: 100, profile: true }]);
   // A malformed run is refused before any read.
   const refused = workbench();
   host.executor = refused.executor;
@@ -2311,6 +2311,38 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   expect(page.getByRole('region', { name: 'Expensive operators' })).toHaveTextContent(/FilterExec #3\s*6 µs · 60%/);
   expect(ran.calls.length + opened.calls.length).toBe(before);
   page.unmount();
+});
+
+test('Query tables: the schema browser reads one bounded page per opening, search or next page', async () => {
+  // A search or next page is one listing read: the submitted prefix and the last name shown, one more than a page.
+  const paged = workbench();
+  host.executor = paged.executor;
+  const tablesEvent = (form: Record<string, string>) => {
+    const body = new FormData();
+    for (const [key, value] of Object.entries(form)) body.set(key, value);
+    const url = new URL('http://ui.test/t/acme/query?/tables');
+    return { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url, { method: 'POST', body }) } as never;
+  };
+  expect(await queryActions.tables(tablesEvent({ prefix: 'bifrost.traces.', after: '' }))).toMatchObject({ tables: { tables: [{ name: 'spans' }, { name: 'records' }] } });
+  await queryActions.tables(tablesEvent({ prefix: 'bifrost.traces.', after: 'bifrost.traces.spans' }));
+  expect(paged.calls).toEqual([
+    { op: 'bifrost.list_tables', prefix: 'bifrost.traces.', limit: 101 },
+    { op: 'bifrost.list_tables', prefix: 'bifrost.traces.', after: 'bifrost.traces.spans', limit: 101 }
+  ]);
+
+  // A full page shows its first hundred tables and offers the next; a short page offers nothing more.
+  const many = Array.from({ length: 101 }, (_, at) => ({ namespace: 'bifrost.custom', name: `t${String(at).padStart(3, '0')}`, status: 'active' }));
+  const state = readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1'));
+  const full = render(QueryPage, { data: { state, tables: { ok: true, value: { tables: many } }, tenant: { key: 'acme', name: 'Acme' } }, form: null } as never);
+  const tree = full.getByRole('tree', { name: 'bifrost tables' });
+  await fireEvent.click(within(tree).getByRole('treeitem', { name: /custom/ }));
+  expect(within(tree).getAllByRole('treeitem', { name: /^t\d{3}$/ })).toHaveLength(100);
+  expect(within(tree).queryByRole('treeitem', { name: /t100/ })).toBeNull();
+  expect(within(tree).getByRole('button', { name: 'More tables' })).toBeInTheDocument();
+  full.unmount();
+  const short = render(QueryPage, { data: { state, tables: { ok: true, value: { tables: many.slice(0, 3) } }, tenant: { key: 'acme', name: 'Acme' } }, form: null } as never);
+  expect(short.queryByRole('button', { name: 'More tables' })).toBeNull();
+  short.unmount();
 });
 
 test('Query authoring: SQL and typed binds follow the URL without a read, and chart settings outlive a view switch', async () => {

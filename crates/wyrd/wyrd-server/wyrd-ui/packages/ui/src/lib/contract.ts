@@ -69,6 +69,8 @@ export type WireRequest =
   | { readonly op: 'github.get_connection' }
   /** One Card by kind and server-minted UID: the existing `cards/by-uid` read, for an execution that retains only its Verifier's UID. */
   | { readonly op: 'cards.get_by_uid'; readonly kind: CardRef['kind']; readonly card_uid: string }
+  /** The caller's readable Card versions counted per kind, and the newest registrations: the `cards/inventory` read. */
+  | { readonly op: 'cards.inventory' }
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
@@ -105,6 +107,7 @@ export interface WireResponses {
   'verification.get_execution': VerificationExecutionState;
   'github.get_connection': GithubConnectionView;
   'cards.get_by_uid': RegisteredCard;
+  'cards.inventory': CardTypes.CardInventoryResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
   'verification.list_invocations': CardTypes.InvocationPage;
   'verification.list_publications': CardTypes.PublicationPage;

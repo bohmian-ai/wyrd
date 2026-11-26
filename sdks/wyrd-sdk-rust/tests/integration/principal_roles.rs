@@ -1456,6 +1456,145 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
     deployment.shutdown().await;
 }
 
+/// The Card inventory counts and lists exactly the versions each reader's
+/// grants reach. A `code-review` family reader counts both of its releases,
+/// newest first; an exact-version reader counts 1.0.0 alone; the tenant
+/// administrator counts what its own listing returns and lists the three
+/// newest first among later registrations. A key without Card
+/// read is refused rather than shown zero, and another tenant's
+/// administrator sees none of these Cards.
+///
+/// # Panics
+/// Panics when a step fails or an outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn the_card_inventory_counts_only_readable_versions() {
+    use wyrd_ai::cards::{CardKind, CardKindCount, ListCardsRequest};
+
+    let deployment = Deployment::start().await;
+    let cards = deployment.cards().await;
+    let first = declare(&cards, "cards/repository_declaration/code-review.yaml").await;
+    let unrelated = declare(&cards, "cards/repository_declaration/unrelated.yaml").await;
+    let second = declare(&cards, "cards/repository_declaration/code-review-2.yaml").await;
+    let uid = |receipt: &wyrd_ai::cards::DeclarationReceipt, name: &str| {
+        crate::support::declared(receipt, name)
+            .uid
+            .expect("the server resolves the UID")
+    };
+    let (one, two, other) = (
+        uid(&first, "code-review"),
+        uid(&second, "code-review"),
+        uid(&unrelated, "unrelated-check"),
+    );
+    let inventory = async |key: &str| {
+        Cards::connect_with(&deployment.client(key))
+            .await
+            .expect("the key connects")
+            .inventory()
+            .await
+    };
+    let read = |scope: serde_json::Value| json!({"resource": "cards", "action": "read", "scope": {"card": scope}});
+    let verifiers = |count| {
+        vec![CardKindCount {
+            kind: CardKind::Verifier,
+            count,
+        }]
+    };
+
+    let family = deployment
+        .granted_key(
+            "inventory_family",
+            &[read(
+                json!({"family": {"kind": "Verifier", "name": "code-review"}}),
+            )],
+        )
+        .await;
+    let family = inventory(&family).await.expect("the family reader counts");
+    assert_eq!(family.counts, verifiers(2));
+    let recent: Vec<_> = family
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
+    assert_eq!(recent, [two.clone(), one.clone()]);
+
+    let version = deployment
+        .granted_key(
+            "inventory_version",
+            &[read(
+                json!({"version": {"kind": "Verifier", "name": "code-review", "uid": one}}),
+            )],
+        )
+        .await;
+    let version = inventory(&version)
+        .await
+        .expect("the version reader counts");
+    assert_eq!(version.counts, verifiers(1));
+    let recent: Vec<_> = version
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
+    assert_eq!(recent, std::slice::from_ref(&one));
+
+    let admin = cards.inventory().await.expect("the administrator counts");
+    let listed = cards
+        .list(ListCardsRequest {
+            kind: Some(CardKind::Verifier),
+            name: None,
+            version_range: None,
+            status: None,
+            filter: None,
+            include_prerelease: true,
+            limit: Some(200),
+            cursor: None,
+        })
+        .await
+        .expect("the administrator lists Verifiers");
+    let counted = admin
+        .counts
+        .iter()
+        .find(|count| count.kind == CardKind::Verifier)
+        .expect("Verifiers are counted");
+    assert_eq!(
+        usize::try_from(counted.count).ok(),
+        Some(listed.items.len())
+    );
+    let ours = [two.clone(), other.clone(), one.clone()];
+    let recent: Vec<_> = admin
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .filter(|uid| ours.contains(uid))
+        .collect();
+    assert_eq!(recent, ours, "newest first among the newest registrations");
+
+    let none = deployment
+        .scoped_key("inventory_no_cards", &["executions:read"])
+        .await;
+    let refused = inventory(&none).await.expect_err("no Card read is refused");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    let outsider = inventory(&deployment.other_tenant_admin("inventory-elsewhere").await)
+        .await
+        .expect("the other tenant counts its own Cards");
+    assert!(
+        outsider
+            .counts
+            .iter()
+            .all(|count| count.kind != CardKind::Verifier),
+        "{outsider:?}"
+    );
+    assert!(
+        !outsider
+            .recent
+            .iter()
+            .any(|card| ours.contains(&card.card_uid)),
+        "{outsider:?}"
+    );
+    deployment.shutdown().await;
+}
+
 /// Family and exact-version editors author, upload and delete only the Cards
 /// their grants cover.
 ///

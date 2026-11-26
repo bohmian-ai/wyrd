@@ -4727,3 +4727,586 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     bff.stop();
   }
 });
+
+/**
+ * One root span and a failing child about `subject`, ended a minute ago and
+ * exported over OTLP as the exact Service release `root` that `key`'s
+ * runtime account selects, so the server stamps `root` as their workload.
+ */
+async function exportServiceTrace(server: { baseUrl: string; flushBifrost(): void }, key: string, root: string, subject: string) {
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(root).accessToken();
+  const trace = crypto.randomUUID().replaceAll('-', '');
+  const start = BigInt(Date.now() - 60_000) * 1_000_000n;
+  const span = (spanId: string, parentSpanId: string, name: string, code: number, attributes: { key: string; value: { stringValue: string } }[]) => ({
+    traceId: trace,
+    spanId,
+    ...(parentSpanId ? { parentSpanId } : {}),
+    name,
+    kind: 1,
+    startTimeUnixNano: String(start),
+    endTimeUnixNano: String(start + 250_000_000n),
+    status: { code },
+    attributes
+  });
+  const body = {
+    resourceSpans: [
+      {
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'assistant' } }] },
+        scopeSpans: [
+          {
+            scope: { name: 'wyrd-ui-journey' },
+            spans: [
+              span('00f067aa0ba902b7', '', 'invoke_agent assistant', 0, []),
+              span('53995c3f42cd8ad8', '00f067aa0ba902b7', 'chat assistant-agent', 2, [{ key: 'wyrd.card_uid', value: { stringValue: subject } }])
+            ]
+          }
+        ]
+      }
+    ]
+  };
+  const response = await fetch(new URL('/v1/traces', server.baseUrl), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
+    body: JSON.stringify(body)
+  });
+  if (response.status !== 200) throw new Error(`/v1/traces answered ${response.status}: ${await response.text()}`);
+  server.flushBifrost();
+}
+
+/** One Run verification of the assistant's Agent that fails its assertion, settled. */
+async function failedAnswer(state: WyrdState): Promise<string> {
+  const submitted = await state.run('agent').observe.submit('answer-check', { answer: 'no' });
+  if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
+  await submitted.execution.wait({ timeoutMs: 60_000 });
+  return submitted.execution.id;
+}
+
+/** Recorded verdict counts in `bifrost.verification.results` where every column of `where` has its value, as the administrator reads them. */
+async function recordedVerdicts(where: Partial<Record<'workload_card_uid' | 'subject_card_uid' | 'verifier_card_uid', string>>) {
+  const columns = Object.entries(where);
+  const [read] = await nodeExecutor(WyrdClient.connect()).run([
+    {
+      op: 'bifrost.query',
+      sql: `SELECT count(*) FILTER (WHERE verdict = 'failed') AS failed, count(*) FILTER (WHERE verdict = 'passed') AS passed, count(*) AS results FROM bifrost.verification.results WHERE ${columns.map(([column], index) => `${column} = $${index + 1}`).join(' AND ')}`,
+      params: columns.map(([, uid]) => uid as string),
+      max_rows: 1
+    }
+  ]);
+  if (!read.ok) throw new Error(`the results read was refused: ${read.problem.code}`);
+  const [failed, passed, results] = read.value.rows[0] as [number, number, number];
+  return { failed: Number(failed), passed: Number(passed), results: Number(results), rate: `${Math.floor((Number(passed) / Number(results)) * 100)}%` };
+}
+
+judged('Home counts what the server lists, names failed verification and Service activity, and each action opens its evidence', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  const execution = await failedAnswer(state);
+  const agent = (await cards.get(assistant.agent)).metadata.uid as string;
+  await exportServiceTrace(server, assistant.key, assistant.service.uid, agent);
+  server.flushBifrost();
+
+  // The source: every version the administrator may read, by kind, and the newest five registrations.
+  const listed = (await cards.list({ include_prerelease: true, limit: 200 })).items;
+  const byKind = new Map<string, number>();
+  for (const card of listed) byKind.set(card.kind, (byKind.get(card.kind) ?? 0) + 1);
+  const newest = [...listed].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (a.card_uid < b.card_uid ? 1 : -1)).slice(0, 5);
+  const recorded = await recordedVerdicts({ workload_card_uid: assistant.service.uid });
+  expect(recorded.failed).toBeGreaterThan(0);
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    await page.goto(`${bff.url}/t/${tenant}`);
+    await expect.poll(() => page.getByRole('heading', { level: 1 }).textContent()).toMatch(/^(Good (morning|afternoon|evening)|Hello), /);
+    expect(await page.locator('.hero p').textContent()).toMatch(new RegExp(`^\\s*${tenant} · \\d+ Services? · \\d+ need attention · last checked`));
+
+    // Counts and recent registrations are the server's, not fixture totals.
+    const inventory = page.getByRole('list', { name: 'Registered versions by kind' });
+    await expect.poll(() => inventory.getByRole('listitem').count()).toBe(byKind.size);
+    for (const [kind, count] of byKind) expect((await inventory.getByRole('listitem').filter({ hasText: kind }).textContent())?.replace(/\s+/g, ' ').trim()).toBe(`${kind} ${count}`);
+    // The legend keeps the order the server's inventory lists, whatever the totals.
+    const served = await cards.inventory();
+    expect((await inventory.getByRole('listitem').allTextContents()).map((text) => text.replace(/\s+/g, ' ').trim())).toEqual(served.counts.map((each) => `${each.kind} ${each.count}`));
+    expect(await page.getByRole('region', { name: `Cards · ${listed.length} registered`, exact: true }).count()).toBe(1);
+    // Recent registrations name the Card; each link opens its exact version.
+    const recent = page.getByRole('list', { name: 'Recently registered' }).getByRole('link');
+    expect((await recent.allTextContents()).map((text) => text.trim())).toEqual(newest.map((card) => card.name));
+    for (const [index, card] of newest.entries()) expect(new URL((await recent.nth(index).getAttribute('href')) ?? '', bff.url).searchParams.get('version')).toBe(card.version);
+
+    // The Service row: its root span and recorded verdicts under its exact UID.
+    const row = page.locator('[data-service="assistant"]');
+    await expect.poll(() => row.textContent()).toContain(`${recorded.rate} passed`);
+    expect(await row.locator('[title]').last().getAttribute('title')).toContain(`${recorded.passed} passed · ${recorded.failed} failed`);
+    // One root span in the trend: its count is the cell's title and the sparkline's label, not a second number.
+    expect(await row.locator('td.trend').getAttribute('title')).toBe('1 root spans');
+    expect(await row.getByRole('img', { name: 'assistant: 1 root spans, per bucket' }).count()).toBe(1);
+
+    // The last hour of spans: the exported root and its error child, so a non-zero error rate.
+    const observe = page.locator('[aria-label="Spans over the last hour"]');
+    await expect.poll(() => observe.textContent()).toMatch(/error rate/);
+    expect(await observe.textContent()).not.toContain('—');
+
+    // The failed group is an action; it opens Verify filtered to that exact Verifier, verdict and subject.
+    const actions = page.getByRole('region', { name: /^Requires your action/ });
+    // Its source opens in Query as the exact SQL and binds the section read.
+    const source = new URL(await actions.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href') ?? '', bff.url);
+    expect(source.pathname).toBe(`/t/${tenant}/query`);
+    expect(source.searchParams.get('sql')).toContain('FROM bifrost.verification.results WHERE ended_at >= $1::timestamptz');
+    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
+    const action = actions.getByRole('link').filter({ hasText: 'answer-check failing' });
+    expect(await action.count()).toBe(1);
+    expect(await action.textContent()).toContain(`Agent/${assistant.agent.name}@${assistant.agent.version}`);
+    await action.click();
+    await page.waitForURL((url) => url.pathname.endsWith('/verify'));
+    const where = JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]') as { column: string; value: string }[];
+    expect(where).toEqual(
+      expect.arrayContaining([
+        { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
+        { column: 'verdict', value: 'failed' },
+        { column: 'subject_card_uid', value: agent },
+        { column: 'workload_card_uid', value: assistant.service.uid }
+      ])
+    );
+    // Verify lists exactly the one failed execution of that group.
+    await expect.poll(() => page.locator('main').textContent(), { timeout: 30_000 }).toContain('Showing 1 of 1');
+    expect(execution).toBeTruthy();
+
+    // S04a: a reader of Cards only keeps the inventory and the results it may read; span reads are refused in place, never zero.
+    const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_home_cards_only', ['cards:read']));
+    await reader.goto(`${bff.url}/t/${tenant}`);
+    await expect.poll(() => reader.getByRole('list', { name: 'Registered versions by kind' }).getByRole('listitem').count()).toBe(byKind.size);
+    const observed = (await reader.getByRole('region', { name: /^Observe/ }).innerText()).replace(/\s+/g, ' ');
+    expect(observed).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
+    expect(observed).not.toMatch(/SPANS\/MIN|ERROR RATE/);
+    expect(await reader.getByRole('region', { name: /^Requires your action/ }).getByRole('link').filter({ hasText: 'answer-check failing' }).count()).toBe(1);
+    await reader.close();
+
+    // S04b: on a phone the action list comes before every other section.
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.goto(`${bff.url}/t/${tenant}`);
+    const top = async (name: RegExp) => (await page.getByRole('region', { name }).boundingBox())?.y ?? Number.NaN;
+    const first = await top(/^Requires your action/);
+    for (const name of [/^Services$/, /^Observe/, /^Cards/, /^Recently registered$/]) expect(first).toBeLessThan(await top(name));
+    await checkLayout(page, `${bff.url}/t/${tenant}`, 'home');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/**
+ * `url` at each mock breakpoint in light and dark: the page never scrolls
+ * sideways (a wide table or diagram scrolls inside its own region), and, when
+ * `WYRD_UI_CAPTURE_DIR` is set, a full-page capture as `core-<name>-<mode>-<width>.png`.
+ */
+async function checkLayout(page: Page, url: string, name: string) {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  for (const width of [320, 390, 768, 1000, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const mode of ['light', 'dark'] as const) {
+      await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url }]);
+      await page.goto(url, { waitUntil: 'networkidle' });
+      const { overflow, widest } = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        widest: [...document.querySelectorAll('body *')]
+          .filter((element) => element.getBoundingClientRect().right > window.innerWidth + 1)
+          .slice(-3)
+          .map((element) => `${element.tagName.toLowerCase()}.${element.className} "${element.textContent?.trim().slice(0, 40)}"`)
+      }));
+      expect(overflow, `${name} at ${width}px ${mode} scrolls sideways past ${widest.join(', ')}`).toBeLessThanOrEqual(0);
+      if (shots) await page.screenshot({ path: join(shots, `core-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
+judged('a Service page binds one exact release and its own components, and each component shows only its own evidence', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  await failedAnswer(state);
+  const agent = await cards.get(assistant.agent);
+  const agentUid = agent.metadata.uid as string;
+  await exportServiceTrace(server, assistant.key, assistant.service.uid, agentUid);
+  // A second release declaring only the Model component, with its own description and entry point.
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-release-'));
+  const release = join(dir, 'assistant.yaml');
+  writeFileSync(
+    release,
+    [
+      'apiVersion: wyrd/v1',
+      'kind: Service',
+      'metadata: {name: assistant, version: 2.0.0}',
+      'spec:',
+      '  service_type: agent',
+      '  description: Answers with the latency model only.',
+      '  entry_point: POST /answer',
+      '  components:',
+      '    - alias: model',
+      '      ref: {kind: Model, name: latency-model, version: 1.0.0}',
+      ''
+    ].join('\n')
+  );
+  const second = await cards.declareFromPath(release);
+  const secondUid = declared(second).uid;
+  const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
+  // A twin Service reusing the exact agent, with answer-check bound on both its agent and its model: the agent passes, the model fails.
+  const twinFile = join(dir, 'assistant-twin.yaml');
+  writeFileSync(
+    twinFile,
+    [
+      'apiVersion: wyrd/v1',
+      'kind: Service',
+      'metadata: {name: assistant-twin, version: 1.0.0}',
+      'spec:',
+      '  service_type: agent',
+      '  components:',
+      '    - alias: agent',
+      `      ref: {kind: Agent, name: ${assistant.agent.name}, version: ${assistant.agent.version}}`,
+      '      verified_by:',
+      `        - verifier: {kind: Verifier, name: answer-check, version: ${assistant.answerCheck.version}}`,
+      '    - alias: model',
+      '      ref: {kind: Model, name: latency-model, version: 1.0.0}',
+      '      verified_by:',
+      `        - verifier: {kind: Verifier, name: answer-check, version: ${assistant.answerCheck.version}}`,
+      ''
+    ].join('\n')
+  );
+  const twin = await cards.declareFromPath(twinFile);
+  const twinUid = declared(twin).uid;
+  const twinBundle = mkdtempSync(join(tmpdir(), 'wyrd-service-twin-'));
+  await cards.pull(twin.root, twinBundle);
+  const twinState = WyrdState.fromPath(twinBundle, { client: WyrdClient.connect({ credential: (await runtimeAccount({ kind: 'Service', name: 'assistant-twin' })).key }) });
+  for (const [alias, answer] of [['agent', 'yes'], ['model', 'no']] as const) {
+    const submitted = await twinState.run(alias).observe.submit('answer-check', { answer });
+    if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
+    await submitted.execution.wait({ timeoutMs: 60_000 });
+  }
+  await twinState.shutdown();
+  server.flushBifrost();
+  const modelUid = model.metadata.uid as string;
+  // The oracle per binding occurrence: one Verifier, one subject, one owner Service.
+  const occurrence = (subject: string, workload: string) => recordedVerdicts({ verifier_card_uid: assistant.answerCheck.uid, subject_card_uid: subject, workload_card_uid: workload });
+  const byVerifier = await occurrence(agentUid, assistant.service.uid);
+  const twinAgent = await occurrence(agentUid, twinUid);
+  const twinModel = await occurrence(modelUid, twinUid);
+  expect([byVerifier.rate, twinAgent.rate, twinModel.rate]).toEqual(['0%', '100%', '0%']);
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const detail = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'assistant', version })}`;
+
+    // S02a: release 1.0.0 declares the agent and the model, each linked to its exact version.
+    await page.goto(detail('1.0.0'));
+    const graph = page.getByRole('region', { name: 'Component graph' });
+    await expect.poll(() => graph.locator('[data-component]').count()).toBe(2);
+    expect(new URL((await graph.locator('[data-component="agent"]').getAttribute('href')) ?? '', bff.url).searchParams.toString()).toBe(
+      new URLSearchParams({ kind: 'Agent', name: assistant.agent.name, version: assistant.agent.version, uid: agentUid }).toString()
+    );
+    expect(await graph.locator('[data-component="model"]').getAttribute('href')).toContain('version=1.0.0');
+
+    // S02b: the agent's own result and record; the model shows none of the agent's.
+    expect(await graph.locator('[data-component="agent"]').textContent()).toMatch(/✕\s*0%/);
+    expect(await graph.locator('[data-component="model"]').textContent()).toContain('no results');
+    const signals = page.getByRole('region', { name: /^Signals/ });
+    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS 1 root spans .* ERRORS 50\.0% 1 · status_code ERROR/);
+    const query = new URL((await signals.getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(query.searchParams.get('sql')).toContain('workload_card_uid = $3');
+    expect(JSON.parse(query.searchParams.get('params') ?? '[]')).toContain(assistant.service.uid);
+    const rows = page.getByRole('region', { name: 'Records by component' });
+    expect((await rows.locator('tr[data-component="agent"]').innerText()).replace(/\s+/g, ' ')).toMatch(/assistant-agent 1 100\.0%/);
+    expect(await rows.locator('tr[data-component="model"]').textContent()).toContain('no records carry this card_uid');
+    expect((await rows.locator('tr').filter({ hasText: 'no component' }).innerText()).replace(/\s+/g, ' ')).toMatch(/no component 1 0\.0%/);
+    const check = page.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]');
+    expect(await check.textContent()).toContain(byVerifier.rate);
+    expect(await check.textContent()).toContain('Agent component · agent');
+    // Its rate opens Verify on exactly that occurrence: this Verifier, this subject, under this Service.
+    const filters = async (row: Locator) => JSON.parse(new URL((await row.locator('a[title]').getAttribute('href')) ?? '', bff.url).searchParams.get('where') ?? '[]');
+    expect(await filters(check)).toEqual([
+      { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
+      { column: 'subject_card_uid', value: agentUid },
+      { column: 'workload_card_uid', value: assistant.service.uid }
+    ]);
+    // The entry point is a declaration, not a verified subject: it carries no result pill.
+    expect(await graph.locator('.node.self .pill').count()).toBe(0);
+    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('receiving');
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${agentUid}`);
+
+    // The failed group opens Verify on the agent's exact result.
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('region', { name: /^Needs attention/ }).getByRole('link').first().click();
+    await page.waitForURL((url) => url.pathname.endsWith('/verify'));
+    expect(JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]')).toEqual(
+      expect.arrayContaining([
+        { column: 'subject_card_uid', value: agentUid },
+        { column: 'workload_card_uid', value: assistant.service.uid }
+      ])
+    );
+
+    // Versions and YAML stay on this exact Service.
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: /^Versions/ }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('2.0.0');
+    await page.goto(detail('1.0.0'));
+    await page.getByRole('navigation', { name: 'assistant sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('version: "1.0.0"');
+
+    // The twin reuses the exact agent: each of its occurrences shows only its own results, and neither shows the assistant's.
+    await page.goto(`${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'assistant-twin', version: '1.0.0' })}`);
+    const bindings = page.getByRole('region', { name: 'Verification bindings' });
+    await expect.poll(() => bindings.locator('tr[data-verifier="answer-check"]').count()).toBe(2);
+    for (const [alias, subject, recorded] of [['agent', agentUid, twinAgent], ['model', modelUid, twinModel]] as const) {
+      const row = bindings.locator(`tr[data-verifier="answer-check"][data-alias="${alias}"]`);
+      expect(await row.locator('a[title]').getAttribute('title')).toBe(`${recorded.passed} passed · ${recorded.failed} failed · 0 inconclusive of ${recorded.results} results`);
+      expect(await row.locator('a[title]').textContent()).toContain(recorded.rate);
+      expect(await filters(row)).toEqual([
+        { column: 'verifier_card_uid', value: assistant.answerCheck.uid },
+        { column: 'subject_card_uid', value: subject },
+        { column: 'workload_card_uid', value: twinUid }
+      ]);
+    }
+
+    // S02a: release 2.0.0 binds its own UID and declares only the model, so nothing of 1.0.0 shows.
+    await page.goto(detail('2.0.0'));
+    await expect.poll(() => graph.locator('[data-component]').count()).toBe(1);
+    expect(await graph.locator('[data-component="model"]').count()).toBe(1);
+    expect(await page.locator('header, section').filter({ hasText: 'Answers with the latency model only.' }).count()).toBeGreaterThan(0);
+    expect(await graph.textContent()).toContain('POST /answer');
+    expect((await signals.locator('[aria-label="Signals"]').innerText()).replace(/\s+/g, ' ')).toMatch(/REQUESTS — root spans/);
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${secondUid}`);
+    expect(await page.getByLabel('Subject attribute').textContent()).toContain(`wyrd.card_uid=${model.metadata.uid}`);
+    expect(await page.getByRole('region', { name: 'Telemetry correlation' }).textContent()).toContain('nothing in 6h');
+
+    // S02b permissions: a reader of Cards keeps the declaration and the results of Cards it reads; the
+    // telemetry it may not read is refused in place, beside the sections that stand.
+    const reader = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_service_cards_only', ['cards:read']));
+    await reader.goto(detail('1.0.0'));
+    await expect.poll(() => reader.getByRole('region', { name: 'Component graph' }).locator('[data-component]').count()).toBe(2);
+    for (const section of [/^Signals/, /^By component/]) {
+      const refused = reader.getByRole('region', { name: section });
+      expect(await refused.textContent()).toMatch(/denied|forbidden|not allowed|permission/i);
+      expect(await refused.textContent()).not.toMatch(/\b0\.0%|REQUESTS 0\b/);
+    }
+    expect(await reader.getByRole('region', { name: /^Needs attention/ }).textContent()).toContain('answer-check');
+    expect(await reader.getByRole('region', { name: 'Verification bindings' }).locator('tr[data-verifier="answer-check"]').textContent()).toContain(byVerifier.rate);
+    await reader.close();
+
+    await checkLayout(page, detail('1.0.0'), 'service');
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+judged('Model and Data pages show their declaration, then only the drift and telemetry recorded for that exact version', async ({ server, assistant, state }) => {
+  const cards = await Cards.connect();
+  const model = await cards.get({ kind: 'Model', name: 'latency-model', version: '1.0.0' });
+  const data = await cards.get({ kind: 'Data', name: 'latency-baseline', version: '1.0.0' });
+  const modelUid = model.metadata.uid as string;
+  const latency = (await cards.get({ kind: 'Verifier', name: 'latency-drift', version: '1.0.0' })).metadata.uid as string;
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const detail = (kind: 'Model' | 'Data', name: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind, name, version: '1.0.0' })}`;
+    const text = async (name: string | RegExp) => (await page.getByRole('region', { name }).innerText()).replace(/\s+/g, ' ');
+
+    // S03b absence: before any observation, neither page draws a score or a zero; each says nothing was recorded.
+    await page.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => page.getByRole('region', { name: /^Drift/ }).textContent()).toContain('No drift reported');
+    const quiet = page.getByRole('region', { name: /^Telemetry attributed to this Card/ });
+    expect(await quiet.textContent()).toContain('Nothing recorded for this Model');
+    expect(await quiet.textContent()).toContain(`state.run(card_uid="${modelUid}")`);
+    await page.goto(detail('Data', 'latency-baseline'));
+    await expect.poll(() => page.getByRole('region', { name: /^Schema/ }).textContent()).toContain('No drift reported');
+    expect(await page.locator('tr[data-column="latency"]').textContent()).toContain('no drift report names this column');
+    expect(await page.locator('.chart[data-feature]').count()).toBe(0);
+
+    // A scheduled drift window far from the fitted baseline.
+    server.waitForBaseline(latency, 90_000);
+    await state.startBifrost();
+    for (let sample = 0; sample < 100; sample += 1) await state.run('model').observe.submit('latency-drift', { latency: 99 });
+    await state.shutdown();
+    server.flushBifrost();
+    const token = await WyrdClient.connect().accessToken();
+    let schedule: string | undefined;
+    for (const id of (await cards.get(assistant.service)).status?.verification?.binding_ids ?? []) {
+      const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${id}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+      if (((await response.json()) as Record<string, unknown>).next_run_at) schedule = id;
+    }
+    if (!schedule) throw new Error('assistant has no scheduled binding');
+    server.makeBindingDue(schedule);
+    const drifted = (await scheduledResult(server, schedule, 90_000)).execution_id;
+    server.flushBifrost();
+    // The source: the score the Drift engine recorded for that execution.
+    const [output] = await nodeExecutor(WyrdClient.connect()).run([
+      { op: 'bifrost.query', sql: 'SELECT to_json(output) FROM bifrost.verification.execution_outputs WHERE execution_id = $1', params: [drifted], max_rows: 1 }
+    ]);
+    if (!output.ok) throw new Error(`the output read was refused: ${output.problem.code}`);
+    const raw = output.value.rows[0][0];
+    const recorded = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { requirements: { detail: { drift: { verdict: string; features: Record<string, { score: number; threshold: number; verdict: string }> } } }[] };
+    const feature = recorded.requirements[0].detail.drift.features.latency;
+    // One exported trace whose child span names the Model, so its telemetry is the spans carrying its UID.
+    await exportServiceTrace(server, assistant.key, assistant.service.uid, modelUid);
+    server.flushBifrost();
+    const [spans] = await nodeExecutor(WyrdClient.connect()).run([
+      {
+        op: 'bifrost.query',
+        sql: "SELECT count(*) AS spans, count(*) FILTER (WHERE status_code = 2) AS errors FROM bifrost.traces.spans WHERE subject_card_uid = $1",
+        params: [modelUid],
+        max_rows: 1
+      }
+    ]);
+    if (!spans.ok) throw new Error(`the spans read was refused: ${spans.problem.code}`);
+    const [spanCount, errorCount] = (spans.value.rows[0] as [number, number]).map(Number);
+    expect(spanCount).toBeGreaterThan(0);
+
+    // More than one read's worth of newer, ordinary results judging the Model must not crowd its drift out.
+    const checkedDir = mkdtempSync(join(tmpdir(), 'wyrd-model-checked-'));
+    writeFileSync(
+      join(checkedDir, 'model-checked.yaml'),
+      [
+        'apiVersion: wyrd/v1',
+        'kind: Service',
+        'metadata: {name: model-checked, version: 1.0.0}',
+        'spec:',
+        '  service_type: agent',
+        '  components:',
+        '    - alias: model',
+        '      ref: {kind: Model, name: latency-model, version: 1.0.0}',
+        '      verified_by:',
+        `        - verifier: {kind: Verifier, name: answer-check, version: ${assistant.answerCheck.version}}`,
+        ''
+      ].join('\n')
+    );
+    const checked = await cards.declareFromPath(join(checkedDir, 'model-checked.yaml'));
+    const checkedBundle = mkdtempSync(join(tmpdir(), 'wyrd-model-checked-bundle-'));
+    await cards.pull(checked.root, checkedBundle);
+    const checker = WyrdState.fromPath(checkedBundle, { client: WyrdClient.connect({ credential: (await runtimeAccount({ kind: 'Service', name: 'model-checked' })).key }) });
+    const ordinary = [];
+    for (let run = 0; run < 31; run += 1) {
+      const submitted = await checker.run('model').observe.submit('answer-check', { answer: 'yes' });
+      if (submitted.kind !== 'queued') throw new Error('answer-check queues an execution');
+      ordinary.push(submitted.execution);
+    }
+    await Promise.all(ordinary.map((execution) => execution.wait({ timeoutMs: 120_000 })));
+    await checker.shutdown();
+    server.flushBifrost();
+    expect((await recordedVerdicts({ subject_card_uid: modelUid, workload_card_uid: declared(checked).uid })).results).toBe(31);
+
+    // S03a: the Model's declared interface, artifacts, recorded drift and its source.
+    await page.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => page.locator('[data-feature="latency"]').count()).toBe(1);
+    const drift = (await page.locator('[data-feature="latency"]').innerText()).replace(/\s+/g, ' ');
+    expect(drift).toContain(feature.score.toFixed(3));
+    expect(drift).toContain(`threshold ${feature.threshold.toFixed(3)}`);
+    expect(drift).toContain(feature.verdict);
+    expect(drift).toContain('latency-drift');
+    // The Drift note states the read horizon; the Verifier is named by the series itself.
+    expect(await text(/^Drift/)).toContain('reported by the Verifiers judging this Model · last 30d');
+    // The Model plot draws the recorded scores only: no threshold line.
+    expect(await page.locator('[data-feature="latency"] svg .threshold').count()).toBe(0);
+    const source = new URL((await page.getByRole('region', { name: /^Drift/ }).getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);
+    expect(source.searchParams.get('sql')).toContain('r.subject_card_uid IN ($3)');
+    expect(JSON.parse(source.searchParams.get('params') ?? '[]')).toContain(modelUid);
+    const signature = (await page.getByRole('region', { name: 'Signature' }).innerText()).replace(/\s+/g, ' ');
+    expect(signature).toMatch(/INPUTS · 1 latency float64 assistant\.LatencyModel loader_module · loader_class OUTPUTS · 1 score float64/i);
+    expect(await text(/^Interface/)).toContain('Custom 0.1.0 · task Other');
+    const artifacts = page.getByRole('region', { name: /^Artifacts/ });
+    expect((await artifacts.locator('tbody tr').innerText()).replace(/\s+/g, ' ')).toMatch(/^latency-model\.bin application\/octet-stream sha256 \S+ ⧉ /);
+    expect(await artifacts.getByRole('button', { name: 'Copy sha256 of latency-model.bin' }).count()).toBe(1);
+    // Download returns the exact version's bytes through the session.
+    const download = artifacts.getByRole('link', { name: 'Download' });
+    const href = new URL((await download.getAttribute('href')) ?? '', bff.url);
+    expect(Object.fromEntries(href.searchParams)).toEqual({ uid: modelUid, path: 'latency-model.bin' });
+    const bytes = await page.request.get(href.toString());
+    expect(bytes.status()).toBe(200);
+    expect(Buffer.from(await bytes.body()).equals(readFileSync(fixture('cards/verify_in_real_time/latency-model.bin')))).toBe(true);
+    expect(bytes.headers()['content-disposition']).toContain('latency-model.bin');
+    // A file the version does not hold is the server's not-found, never another file.
+    const missing = await page.request.get(`${bff.url}/t/${tenant}/cards/artifact?${new URLSearchParams({ uid: modelUid, path: 'missing.bin' })}`);
+    expect(missing.status()).toBe(404);
+    expect(((await missing.json()) as { code: string }).code).toMatch(/^WYRD_/);
+    // Metadata shows the Model's declared facts and only the server rows its design names.
+    const terms = async (where: Page) => (await where.getByRole('region', { name: 'Metadata' }).locator('dt').allTextContents()).map((term) => term.trim());
+    expect(await terms(page)).toEqual(['interface', 'task', 'spec hash', 'updated']);
+    expect(await text(/^Telemetry attributed/)).toMatch(new RegExp(`SPANS ${spanCount} ${errorCount} status_code ERROR P95 \\S+ span duration_nano LOGS — logs\\.records METRIC POINTS — metrics\\.points`));
+    const aside = page.locator('aside').last();
+    expect(await aside.getByRole('button', { name: /^component of Service\/assistant@1\.0\.0/ }).count()).toBe(1);
+    expect((await aside.innerText()).replace(/\s+/g, ' ')).toContain('interface Custom 0.1.0 task Other');
+
+    // S03b: the Data page shows the same report against its column, as the baseline its Verifier reads.
+    await page.goto(detail('Data', 'latency-baseline'));
+    await expect.poll(() => page.locator('tr[data-column="latency"]').textContent()).toContain(feature.score.toFixed(3));
+    expect((await page.locator('tr[data-column="latency"]').innerText()).replace(/\s+/g, ' ')).toMatch(new RegExp(`^latency float64 latency-drift · Psi · threshold ${feature.threshold.toFixed(3)} .*Psi ${feature.score.toFixed(3)} · ${feature.verdict}`));
+    expect(await page.locator('tr[data-column="tier"]').textContent()).toContain('no drift report names this column');
+    expect(await page.locator('.chart[data-feature="latency"]').count()).toBe(1);
+    expect(await text('Declared')).toContain('none declared · file-backed Parquet');
+    expect(await page.locator('aside').last().getByRole('button', { name: /^baseline for Verifier\/latency-drift@1\.0\.0/ }).count()).toBe(1);
+    expect((await page.locator('aside').last().innerText()).replace(/\s+/g, ' ')).toMatch(/interface Parquet · Snappy rows 100 · spec\.stats columns 2 · spec\.stats bytes 1,213 · spec\.stats sha256 \S+…\S+ ⧉ artifact data\/data\.parquet$/);
+    expect(await page.locator('aside').last().locator(`[title="${(data.spec as { stats: { sha256: string } }).stats.sha256}"]`).count()).toBe(1);
+    // Data's Metadata is its declared facts only.
+    expect((await terms(page)).filter((term) => ['labels', 'spec hash', 'artifact hash', 'updated', 'message', 'origin'].includes(term))).toEqual([]);
+    // Its primary action opens Query on the drift results of the Verifiers reading this exact version as their baseline.
+    const primary = page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' });
+    expect(await page.locator('.actions').getByRole('button', { name: /Open in Observe/ }).count()).toBe(0);
+    const handoff = new URL((await primary.getAttribute('href')) ?? '', bff.url);
+    expect(handoff.pathname).toBe(`/t/${tenant}/query`);
+    expect(handoff.searchParams.get('sql')).toContain('r.verifier_card_uid IN ($3)');
+    expect(JSON.parse(handoff.searchParams.get('params') ?? '[]')).toContain(latency);
+    // A second version no Verifier reads: switching to it keeps the action on that version, so Query opens empty.
+    const copy = mkdtempSync(join(tmpdir(), 'wyrd-data-version-'));
+    execFileSync('cp', ['-R', join(fixture('cards/latency_baseline/latency-baseline.yaml'), '..', 'data'), copy]);
+    writeFileSync(join(copy, 'latency-baseline.yaml'), readFileSync(fixture('cards/latency_baseline/latency-baseline.yaml'), 'utf8').replace('version: 1.0.0', 'version: 1.1.0'));
+    await cards.declareFromPath(join(copy, 'latency-baseline.yaml'));
+    await page.goto(detail('Data', 'latency-baseline'));
+    await expect.poll(() => page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' }).count()).toBe(1);
+    await page.getByLabel('Version').selectOption('1.1.0');
+    await page.waitForURL((url) => url.searchParams.get('version') === '1.1.0');
+    await expect.poll(async () => new URL((await page.locator('.actions').getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url).toString()).toBe(`${bff.url}/t/${tenant}/query`);
+    await page.goto(detail('Data', 'latency-baseline'));
+
+    // Versions and YAML stay on this exact Data version.
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: /^Versions/ }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('1.0.0');
+    await page.goto(detail('Data', 'latency-baseline'));
+    await page.getByRole('navigation', { name: 'latency-baseline sections' }).getByRole('button', { name: 'YAML', exact: true }).click();
+    await expect.poll(() => page.locator('main').textContent()).toContain('name: latency-baseline');
+
+    await checkLayout(page, detail('Model', 'latency-model'), 'model');
+    await checkLayout(page, detail('Data', 'latency-baseline'), 'data');
+
+    // S04a: a reader of Cards only, and a reader of Bifrost only.
+    const cardsOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_cards_only', ['cards:read']));
+    await cardsOnly.goto(detail('Model', 'latency-model'));
+    await expect.poll(() => cardsOnly.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('latency-model.bin');
+    // Telemetry is refused in place; the declaration, artifacts and the results of Cards it reads stand.
+    const refused = (await cardsOnly.getByRole('region', { name: /^Telemetry attributed/ }).innerText()).replace(/\s+/g, ' ');
+    expect(refused).toContain('WYRD_VALA_403_QUERY_FORBIDDEN');
+    expect(refused).not.toMatch(/SPANS|Nothing recorded/);
+    expect(await cardsOnly.getByRole('region', { name: 'Signature' }).textContent()).toContain('assistant.LatencyModel');
+    expect(await cardsOnly.locator('[data-feature="latency"]').textContent()).toContain(feature.score.toFixed(3));
+    await cardsOnly.close();
+    const queryOnly = await signIn(browser, bff.url, tenant, server.scopedApiKey('ui_model_query_only', ['bifrost_query:read']));
+    await queryOnly.goto(detail('Model', 'latency-model'));
+    // Without Cards read the page names the refusal and draws nothing of the Card.
+    await expect.poll(() => queryOnly.locator('main').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    // Its download of the same file is refused by the server's Card read, with no bytes.
+    const denied = await queryOnly.request.get(href.toString());
+    expect(denied.status()).toBe(403);
+    expect(((await denied.json()) as { code: string }).code).toBe('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await queryOnly.locator('[data-feature], tr[data-column]').count()).toBe(0);
+    expect(await queryOnly.getByRole('region', { name: /^Artifacts/ }).count()).toBe(0);
+    await queryOnly.close();
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});

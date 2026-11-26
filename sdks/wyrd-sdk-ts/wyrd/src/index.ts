@@ -27,6 +27,8 @@ import type {
   BifrostTableDescription as TableDescriptionWire,
   BifrostTableEntry as TableEntry,
   CancelRunningQueryResponse,
+  CardInventoryResponse,
+  CardKindCount,
   CardRef,
   CardDeclarationOutcome,
   CardSummary,
@@ -229,6 +231,8 @@ export type {
   ApprovalStatus,
   ArtifactInventoryResponse,
   CardDeclarationOutcome,
+  CardInventoryResponse,
+  CardKindCount,
   CardSummary,
   ColumnRename,
   CompactionType,
@@ -2025,6 +2029,20 @@ export class Cards {
    */
   async get(ref: CardRef | string): Promise<RegisteredCard> {
     return lifecycleValue<RegisteredCard>(await this.#native.get(cardRefText(ref)));
+  }
+
+  /**
+   * Count the Card versions the caller may read, per kind, with the newest
+   * registrations.
+   *
+   * @returns Counts in the server's display order (Verifier, Service, Agent,
+   * Prompt, Model, Data, then any other kind) and the newest registrations,
+   * newest first; both cover exactly the versions `list` returns.
+   * @throws {@link WyrdError}: `WYRD_PERMISSION_403_DENIED_RBAC` when the
+   * caller holds no Card read grant, else a transport failure.
+   */
+  async inventory(): Promise<CardInventoryResponse> {
+    return lifecycleValue<CardInventoryResponse>(await this.#native.inventory());
   }
 
   /**

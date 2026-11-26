@@ -13,8 +13,9 @@ pub use bundle::{BundleArtifactManifest, BundleCardManifest, BundleManifest, Bun
 pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
 pub use reads::{
-    ArtifactInventoryResponse, CardLocator, CardSummary, DeleteCardResponse, GetCardResponse,
-    ListCardsRequest, ListCardsResponse, ListVersionsResponse, StoredArtifactEntry,
+    ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLocator, CardSummary,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    StoredArtifactEntry,
 };
 pub use submission::{
     ArtifactManifestEntry, CardDeclarationOutcome, CardSubmission, CardUploadPlan,

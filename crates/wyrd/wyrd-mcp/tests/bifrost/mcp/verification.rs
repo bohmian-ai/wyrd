@@ -121,7 +121,8 @@ mod pg_tests {
         name: &'static str,
         arguments: JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("arguments are an object")?
@@ -592,7 +593,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let writer_client = connect_rooted(&server, &writer).await?;
-        let tools = writer_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&writer_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in [CARDS_GET, GET_BINDING, GET_EXECUTION]
             .into_iter()
@@ -651,7 +652,7 @@ mod pg_tests {
             .bootstrap_service("mcp-run-reader", &["viewer"])
             .await?;
         let reader_client = connect(&server, &reader).await?;
-        let reader_tools = reader_client.list_all_tools().await?;
+        let reader_tools = crate::connectivity::offered(&reader_client).await?;
         let reader_names: Vec<&str> = reader_tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(
             reader_names.contains(&GET_EXECUTION),
@@ -665,8 +666,8 @@ mod pg_tests {
         }
         let refused = rendered(reader_client.call_tool(call(ENQUEUE, enqueue)?).await)?;
         assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "naming the write tool anyway is the stable permission refusal: {refused}"
+            refused.contains("operation_unavailable"),
+            "naming the write operation anyway is refused as unavailable: {refused}"
         );
         reader_client.cancel().await?;
         server.shutdown().await?;
@@ -892,7 +893,7 @@ mod pg_tests {
                 .await,
         )?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "a caller without verifier:run is refused: {denied}"
         );
         reader_client.cancel().await?;
@@ -966,7 +967,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let tools = agent_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent_client).await?;
         assert!(
             tools
                 .iter()
@@ -1185,7 +1186,7 @@ mod pg_tests {
             )?)
             .execution_route(serde_json::json!({"kind": "wyrd_gateway", "deployment": "jev"}))
             .run_config(serde_json::json!({"max_iterations": 1}));
-        let tools = connect(&server, &admin).await?.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&connect(&server, &admin).await?).await?;
         let described = tools
             .iter()
             .find(|tool| tool.name.as_ref() == GET_EXECUTION_DETAILS)
@@ -1787,7 +1788,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let tools = agent_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent_client).await?;
         for tool in [EXECUTE, ENQUEUE, GET_EXECUTION, QUERY] {
             assert!(
                 tools.iter().any(|offered| offered.name == tool),
@@ -2232,7 +2233,7 @@ mod pg_tests {
         ] {
             let caller = server.bootstrap_service(name, &[role]).await?;
             let caller_client = connect(&server, &caller).await?;
-            let tools = caller_client.list_all_tools().await?;
+            let tools = crate::connectivity::offered(&caller_client).await?;
             for tool in WRITE_TOOLS {
                 assert!(
                     !tools.iter().any(|offered| offered.name == tool),
@@ -2245,7 +2246,7 @@ mod pg_tests {
                     .await,
             )?;
             assert!(
-                denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+                denied.contains("operation_unavailable"),
                 "a caller without verifier:run is refused: {role}: {denied}"
             );
             caller_client.cancel().await?;
@@ -2312,10 +2313,7 @@ mod pg_tests {
                 .call_tool(call(EXECUTE, fixture.assert_request(PASSING_ANSWER))?)
                 .await,
         )?;
-        assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{refused}"
-        );
+        assert!(refused.contains("operation_unavailable"), "{refused}");
         agent.cancel().await?;
         for agent in [
             connect(&server, &owner).await?,
@@ -2727,8 +2725,8 @@ mod pg_tests {
         let read = serde_json::json!({
             "card_ref": {"kind": "Service", "name": "mcp-run-service", "version": "1.0.0"}
         });
-        let arguments = read.to_string();
         let judge = wiremock::MockServer::start().await;
+        let asked = read.clone();
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .respond_with(move |request: &wiremock::Request| {
@@ -2736,18 +2734,16 @@ mod pg_tests {
                 let offered = body["tools"]
                     .as_array()
                     .is_some_and(|tools| !tools.is_empty());
-                let answered = body["messages"]
-                    .as_array()
-                    .is_some_and(|turns| turns.iter().any(|turn| turn["role"] == "tool"));
-                let (finish, message) = if offered && !answered {
+                let call = match tool_results(&body) {
+                    0 => Some(browse()),
+                    1 => Some(routed("read-service", CARDS_GET, &asked)),
+                    _ => None,
+                };
+                let (finish, message) = if let Some(call) = call.filter(|_| offered) {
                     (
                         "tool_calls",
                         serde_json::json!({
-                            "role": "assistant", "content": null,
-                            "tool_calls": [{
-                                "id": "read-service", "type": "function",
-                                "function": {"name": "cards_get", "arguments": arguments},
-                            }],
+                            "role": "assistant", "content": null, "tool_calls": [call],
                         }),
                     )
                 } else {
@@ -2855,15 +2851,21 @@ mod pg_tests {
             .flatten()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        let catalog: BTreeSet<String> = wyrd_spec::card::agent::BuiltinTool::ALL
-            .into_iter()
-            .filter(|tool| *tool != wyrd_spec::card::agent::BuiltinTool::Publish)
-            .map(|tool| tool.as_str().replace('.', "_"))
-            .collect();
         assert_eq!(
             offered,
-            catalog.iter().map(String::as_str).collect(),
-            "the source offers the catalog without naming a tool"
+            CONTROLS.into_iter().collect(),
+            "a selection offers only the controls"
+        );
+        let mut selected: Vec<String> = wyrd_spec::card::agent::BuiltinTool::ALL
+            .into_iter()
+            .filter(|tool| *tool != wyrd_spec::card::agent::BuiltinTool::Publish)
+            .map(|tool| tool.as_str().to_owned())
+            .collect();
+        selected.sort();
+        assert_eq!(
+            catalog(&turns[..before]),
+            selected,
+            "the source selects the catalog without naming a tool"
         );
         let refused = turns[before..]
             .iter()
@@ -2897,7 +2899,7 @@ mod pg_tests {
             sourced.iter().any(|span| span.name == "execute_tool"
                 && span.trace_id == DELEGATED_TRACE
                 && span.attributes.get("gen_ai.tool.name").map(String::as_str)
-                    == Some("cards_get")),
+                    == Some("wyrd_tool")),
             "the tool ran inside the execution: {sourced:#?}"
         );
         let requests: Vec<_> = sourced
@@ -2914,34 +2916,37 @@ mod pg_tests {
         Ok(())
     }
 
-    /// A controlled judge that asks for the registered server's
-    /// `search_runs` until it holds `calls` tool results, then agrees.
+    /// A controlled judge that browses its selected catalog beside its first
+    /// call of the registered server's `search_runs`, makes `calls` such
+    /// calls, then agrees.
     async fn searching_judge(calls: usize) -> wiremock::MockServer {
         let judge = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .respond_with(move |request: &wiremock::Request| {
                 let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
-                let results = body["messages"].as_array().map_or(0, |turns| {
-                    turns.iter().filter(|turn| turn["role"] == "tool").count()
-                });
-                let (finish, message) = if results >= calls {
+                // The first turn browses beside the first search.
+                let searched = tool_results(&body).saturating_sub(1);
+                let (finish, message) = if searched >= calls {
                     (
                         "stop",
                         serde_json::json!({"role": "assistant", "content": AGREES}),
                     )
                 } else {
+                    let search = routed(
+                        &format!("search-{searched}"),
+                        "mlflow.search_runs",
+                        &serde_json::json!({"experiment": "churn"}),
+                    );
+                    let calls = if searched == 0 {
+                        vec![browse(), search]
+                    } else {
+                        vec![search]
+                    };
                     (
                         "tool_calls",
                         serde_json::json!({
-                            "role": "assistant", "content": null,
-                            "tool_calls": [{
-                                "id": format!("search-{results}"), "type": "function",
-                                "function": {
-                                    "name": "mlflow_search_runs",
-                                    "arguments": r#"{"experiment":"churn"}"#,
-                                },
-                            }],
+                            "role": "assistant", "content": null, "tool_calls": calls,
                         }),
                     )
                 };
@@ -2992,6 +2997,60 @@ mod pg_tests {
             .map(|turn| serde_json::from_slice(&turn.body))
             .collect::<Result<Vec<JsonValue>, _>>()?;
         Ok((turns, records))
+    }
+
+    /// The fixed controls a hosted Agent with any selected tool is offered.
+    const CONTROLS: [&str; 3] = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
+
+    /// The provider call `id` invoking selected `tool` with `arguments`
+    /// through `wyrd_tool`.
+    fn routed(id: &str, tool: &str, arguments: &JsonValue) -> JsonValue {
+        serde_json::json!({
+            "id": id, "type": "function",
+            "function": {
+                "name": "wyrd_tool",
+                "arguments": serde_json::json!({"tool": tool, "arguments": arguments}).to_string(),
+            },
+        })
+    }
+
+    /// The provider call `browse` listing the whole selected catalog.
+    fn browse() -> JsonValue {
+        serde_json::json!({
+            "id": "browse", "type": "function",
+            "function": {"name": "wyrd_search_tools", "arguments": r#"{"limit":20}"#},
+        })
+    }
+
+    /// How many tool results one judge request `body` already carries.
+    fn tool_results(body: &JsonValue) -> usize {
+        body["messages"].as_array().map_or(0, |messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count()
+        })
+    }
+
+    /// The selected tool IDs the first [`browse`] result in `turns`
+    /// returned, sorted.
+    fn catalog(turns: &[JsonValue]) -> Vec<String> {
+        let page = turns
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "browse")
+            .and_then(|message| message["content"].as_str())
+            .and_then(|content| serde_json::from_str::<JsonValue>(content).ok())
+            .unwrap_or_default();
+        let mut tools: Vec<String> = page["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["tool"].as_str().map(str::to_owned))
+            .collect();
+        tools.sort();
+        tools
     }
 
     /// The tool names one judge request `turn` offers, in order.
@@ -3091,10 +3150,11 @@ mod pg_tests {
             let (turns, records) =
                 judge_as(&server, &judge, &reader, &request, name, &roles).await?;
             let last = turns.last().ok_or("the judge was asked")?;
+            assert_eq!(offered(last), CONTROLS);
             assert_eq!(
-                offered(last),
-                ["mlflow_search_runs"],
-                "the remote catalog is offered"
+                catalog(&turns),
+                ["mlflow.search_runs"],
+                "the remote catalog is selected"
             );
             assert_eq!(records.len(), 1, "{records:?}");
             Ok((last["messages"].to_string(), records[0].clone()))
@@ -3300,8 +3360,9 @@ mod pg_tests {
         );
         assert_eq!(turns.len(), 3, "two tool turns and the answer");
         for turn in &turns {
-            assert_eq!(offered(turn), ["mlflow_search_runs"], "the first catalog");
+            assert_eq!(offered(turn), CONTROLS);
         }
+        assert_eq!(catalog(&turns), ["mlflow.search_runs"], "the first catalog");
 
         // The next invocation binds the new version and its grown catalog.
         let (turns, records) = judge_as(
@@ -3319,8 +3380,8 @@ mod pg_tests {
             "{records:?}"
         );
         assert_eq!(
-            offered(&turns[0]),
-            ["mlflow_search_runs", "mlflow_get_run"],
+            catalog(&turns),
+            ["mlflow.get_run", "mlflow.search_runs"],
             "the grown catalog"
         );
 
@@ -3335,7 +3396,7 @@ mod pg_tests {
             &roles,
         )
         .await?;
-        assert_eq!(offered(&turns[0]), ["cards_get", "mlflow_search_runs"]);
+        assert_eq!(catalog(&turns), ["cards.get", "mlflow.search_runs"]);
         assert_eq!(
             pinned_to(&records),
             [format!("{first_uid}@1.0.0"), format!("{first_uid}@1.0.0")],
@@ -3443,13 +3504,11 @@ mod pg_tests {
             &["editor", "mcp_judge_invoker", "mcp_union_tools"],
         )
         .await?;
-        for turn in &turns {
-            assert_eq!(
-                offered(turn),
-                ["mlflow_search_runs", "mlflow_get_run"],
-                "each selected tool once"
-            );
-        }
+        assert_eq!(
+            catalog(&turns),
+            ["mlflow.get_run", "mlflow.search_runs"],
+            "each selected tool once"
+        );
         assert_eq!(remote.calls(), 1, "the call reached the one registration");
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(
@@ -3684,17 +3743,17 @@ mod pg_tests {
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .respond_with(move |request: &wiremock::Request| {
                 let body = String::from_utf8_lossy(&request.body);
-                let message = if !body.contains(r#""role":"tool""#) {
+                let results =
+                    tool_results(&serde_json::from_slice(&request.body).unwrap_or_default());
+                let message = if results == 0 {
                     let search = asked.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({
                         "role": "assistant", "content": null,
-                        "tool_calls": [{
-                            "id": "search", "type": "function",
-                            "function": {
-                                "name": "mlflow_search_runs",
-                                "arguments": format!(r#"{{"experiment":"search-{search}"}}"#),
-                            },
-                        }],
+                        "tool_calls": [browse(), routed(
+                            "search",
+                            "mlflow.search_runs",
+                            &serde_json::json!({"experiment": format!("search-{search}")}),
+                        )],
                     })
                 } else if body.contains("search-0") {
                     return wiremock::ResponseTemplate::new(200)
@@ -3820,20 +3879,19 @@ mod pg_tests {
         );
         let asked = turns(0).await?;
         assert_eq!(asked.len(), 4, "two turns in each attempt");
-        for turn in &asked[..2] {
-            assert_eq!(
-                offered(turn),
-                ["mlflow_search_runs"],
-                "the first attempt's catalog"
-            );
+        for turn in &asked {
+            assert_eq!(offered(turn), CONTROLS);
         }
-        for turn in &asked[2..] {
-            assert_eq!(
-                offered(turn),
-                ["mlflow_search_runs", "mlflow_get_run"],
-                "the retry's catalog"
-            );
-        }
+        assert_eq!(
+            catalog(&asked[..2]),
+            ["mlflow.search_runs"],
+            "the first attempt's catalog"
+        );
+        assert_eq!(
+            catalog(&asked[2..]),
+            ["mlflow.get_run", "mlflow.search_runs"],
+            "the retry's catalog"
+        );
         assert_eq!(
             bound(step),
             [format!("{first_uid}@1.0.0"), format!("{second_uid}@1.1.0")],
@@ -4136,7 +4194,7 @@ mod pg_tests {
         let reader_client = connect(&server, &reader).await?;
         let denied = refusal(reader_client.call_tool(call(ENQUEUE, enqueue)?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "an unscoped grouped enqueue is refused: {denied}"
         );
         reader_client.cancel().await?;
@@ -4377,7 +4435,7 @@ mod pg_tests {
         let reader_client = connect(&server, &reader).await?;
         let denied = refusal(reader_client.call_tool(fact("door-43")?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "a reader adds no frame: {denied}"
         );
         reader_client.cancel().await?;
@@ -4499,7 +4557,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let offered = agent_client.list_all_tools().await?;
+        let offered = crate::connectivity::offered(&agent_client).await?;
         server.flush_bifrost().await?;
         let (numerator, denominator) = wyrd_runtime::outbox::RESERVED_SHARE;
         let capacity = wyrd_server::WyrdServerConfig::default()
@@ -4936,8 +4994,6 @@ mod pg_tests {
         /// The validation code every malformed selector, cursor, or limit
         /// answers.
         const INVALID: &str = "WYRD_SPEC_400_VALIDATION";
-        /// The authorization code every denied read or write answers.
-        const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
 
         let server = WyrdTestServer::builder().start_bound().await?;
         let fixture =
@@ -5065,7 +5121,12 @@ mod pg_tests {
                     .call_tool(call(LIST_INVOCATIONS, arguments.clone())?)
                     .await,
             )?;
-            assert!(refused.contains(INVALID), "{arguments}: {refused}");
+            let expected = if arguments.get("limit").is_some() {
+                "invalid_arguments"
+            } else {
+                INVALID
+            };
+            assert!(refused.contains(expected), "{arguments}: {refused}");
         }
 
         let select = |step: &str, name: &str, path: Option<&str>| {
@@ -5244,8 +5305,7 @@ mod pg_tests {
             .bootstrap_service("mcp-pages-viewer", &["viewer"])
             .await?;
         let viewer = connect(&server, &viewer).await?;
-        let offered: BTreeSet<String> = viewer
-            .list_all_tools()
+        let offered: BTreeSet<String> = crate::connectivity::offered(&viewer)
             .await?
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -5257,7 +5317,7 @@ mod pg_tests {
             .await?;
         let refused = refusal(viewer.call_tool(call(CANCEL, listing.clone())?).await)?;
         assert!(
-            refused.contains(DENIED),
+            refused.contains("operation_unavailable"),
             "a viewer cannot cancel: {refused}"
         );
         viewer.cancel().await?;
@@ -5301,12 +5361,7 @@ mod pg_tests {
             .iter()
             .filter(|message| message["role"] == "assistant")
             .count();
-        let call = |id: &str, tool: &str, arguments: JsonValue| {
-            serde_json::json!({
-                "id": id, "type": "function",
-                "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
-            })
-        };
+        let call = |id: &str, tool: &str, arguments: JsonValue| routed(id, tool, &arguments);
         let write =
             |path: &str, content: &str| serde_json::json!({ "path": path, "content": content });
         let investigating = messages.iter().any(|message| {
@@ -5863,12 +5918,7 @@ mod pg_tests {
         let calls = |calls: &[(&str, &str, JsonValue)]| {
             let calls: Vec<JsonValue> = calls
                 .iter()
-                .map(|(id, tool, arguments)| {
-                    serde_json::json!({
-                        "id": id, "type": "function",
-                        "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
-                    })
-                })
+                .map(|(id, tool, arguments)| routed(id, tool, arguments))
                 .collect();
             reply(serde_json::json!({ "role": "assistant", "content": null, "tool_calls": calls }))
         };
@@ -7097,14 +7147,12 @@ mod pg_tests {
             .with_priority(1)
             .mount(upstream)
             .await;
-        let arguments = serde_json::json!({ "source": source }).to_string();
         wiremock::Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(marker))
             .respond_with(completion(serde_json::json!({
                 "role": "assistant", "content": null,
-                "tool_calls": [{ "id": "call-code", "type": "function",
-                    "function": { "name": "code_run", "arguments": arguments } }],
+                "tool_calls": [routed("call-code", "code.run", &serde_json::json!({ "source": source }))],
             })))
             .with_priority(2)
             .mount(upstream)
@@ -7327,7 +7375,7 @@ mod pg_tests {
         let granted = connect(&server, &granted).await?;
         let narrowed = connect(&server, &narrowed).await?;
 
-        let offered = granted.list_all_tools().await?;
+        let offered = crate::connectivity::offered(&granted).await?;
         for tool in [
             EXECUTE,
             ENQUEUE,

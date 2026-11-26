@@ -78,8 +78,10 @@ mod pg_tests {
         name: &'static str,
         arguments: &JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name)
-            .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
+        Ok(crate::connectivity::operation(
+            name,
+            arguments.as_object().cloned().ok_or("an object")?,
+        ))
     }
 
     /// Start a trial of `ranking` as `editor`, record `auc` as its score,
@@ -147,12 +149,12 @@ mod pg_tests {
         let editor = agent(&server, "mcp-tracking-editor", "editor").await?;
         let viewer = agent(&server, "mcp-tracking-viewer", "viewer").await?;
 
-        let offered = editor.list_all_tools().await?;
+        let offered = crate::connectivity::offered(&editor).await?;
         let offered: Vec<&str> = offered.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in READ_TOOLS.iter().chain(&WRITE_TOOLS) {
             assert!(offered.contains(tool), "{tool}: {offered:?}");
         }
-        let limited = viewer.list_all_tools().await?;
+        let limited = crate::connectivity::offered(&viewer).await?;
         let limited: Vec<&str> = limited.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in READ_TOOLS {
             assert!(limited.contains(&tool), "{tool}: {limited:?}");
@@ -210,13 +212,14 @@ mod pg_tests {
             "{conflict}"
         );
 
-        // A viewer may not write, even when it names the tool.
+        // A viewer may not write, even when it names the operation: a write
+        // outside its catalog is unavailable and never runs.
         let denied = refusal(
             viewer
                 .call_tool(call("experiments.record", &changed)?)
                 .await,
         )?;
-        assert!(denied.contains("WYRD_PERMISSION_403"), "{denied}");
+        assert!(denied.contains("operation_unavailable"), "{denied}");
 
         // Later scores and one hardware sample, apart from the user metrics.
         let later = json!({

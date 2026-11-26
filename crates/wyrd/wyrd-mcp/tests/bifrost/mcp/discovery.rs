@@ -6,13 +6,19 @@
 //! without a second lookup. The journey drives all three through a real `rmcp`
 //! client so what it observes is what an agent observes.
 
-use crate::connectivity::{McpJourneyError, discover, problem, refusal, structured, transport};
+use crate::connectivity::{
+    DIRECT, McpJourneyError, WRITES, discover, problem, refusal, structured, transport,
+};
 
 /// The discovery journey's Postgres-backed cases.
 mod pg_tests {
-    use super::{McpJourneyError, discover, problem, refusal, structured, transport};
+    use super::{
+        DIRECT, McpJourneyError, WRITES, discover, problem, refusal, structured, transport,
+    };
 
     use rmcp::ClientServiceExt as _;
+    use rmcp::ServiceError;
+    use rmcp::model::ErrorCode;
     use rmcp::model::{CacheScope, CallToolRequestParams, Tool};
     use rmcp::service::{RoleClient, RunningService};
     use serde_json::{Value as JsonValue, json};
@@ -20,16 +26,33 @@ mod pg_tests {
     use vala_bifrost_redux::namespaces::BifrostNamespace;
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_runtime::Permission;
+    use wyrd_server::mcp::probe;
     use wyrd_spec::vala::api::{AlterTableRequest, PhysicalLayoutEdit};
     use wyrd_testing::WyrdTestServer;
     use wyrd_testing::bifrost::canonical_signals;
     use wyrd_testing::bifrost::seed_query_fixture;
 
-    /// The exact catalog an ordinary Wyrd server advertises over `/mcp` to a
-    /// caller that also holds tenant administration (`*`), `verifier:run`,
-    /// `operators:write`, `gateway:write`, and `gateway:delete`: every read
-    /// tool, then that caller's write tools.
-    const ADVERTISED_TOOLS: [&str; 71] = [
+    /// The exact compact catalog an ordinary Wyrd server advertises over
+    /// `/mcp` to a caller eligible for at least one write: the seven direct
+    /// tools, then search, describe, read, and write.
+    const WRITER_TOOLS: [&str; 11] = [
+        "wyrd.guide",
+        "cards.list",
+        "cards.get",
+        "bifrost.list_tables",
+        "bifrost.describe_table",
+        "bifrost.query",
+        "verification.get_execution",
+        "wyrd.search_operations",
+        "wyrd.describe_operation",
+        "wyrd.read",
+        "wyrd.write",
+    ];
+
+    /// Every operation a caller holding tenant administration (`*`),
+    /// `verifier:run`, `operators:write`, `gateway:write`, and
+    /// `gateway:delete` can discover: every read, then that caller's writes.
+    const CATALOG: [&str; 71] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
@@ -151,7 +174,7 @@ mod pg_tests {
                 .as_object()
                 .ok_or("tool arguments are an object")?
                 .clone();
-            let request = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
+            let request = crate::connectivity::operation(name, arguments);
             structured(self.agent.call_tool(request).await?)
         }
 
@@ -162,7 +185,12 @@ mod pg_tests {
         async fn catalog(&self) -> Result<Vec<Tool>, McpJourneyError> {
             let info = self.agent.peer_info().ok_or("server discovery info")?;
             let instructions = info.instructions.as_deref().ok_or("server instructions")?;
-            assert!(instructions.contains("tools/list"));
+            assert!(
+                instructions.contains(
+                    "wyrd.search_operations -> wyrd.describe_operation -> wyrd.read or wyrd.write"
+                ),
+                "first contact teaches on-demand discovery: {instructions}"
+            );
             assert!(
                 instructions.contains(r#"wyrd.guide {"topic":"start"}"#),
                 "first contact leads to onboarding: {instructions}"
@@ -190,22 +218,22 @@ mod pg_tests {
                     );
                 }
             }
-            assert_eq!(
-                tools.len(),
-                ADVERTISED_TOOLS.len(),
-                "the checked catalog is the complete every-scope catalog"
-            );
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            assert_eq!(names, WRITER_TOOLS, "first contact is the compact catalog");
+            let catalog = browse(&self.agent, json!({})).await?;
             // Declaration, bundle pull, local check, and file upload stay CLI
             // and SDK operations; onboarding adds no MCP write capability. The
             // operation's leading word names it, so a pull request review is
             // not a bundle pull.
-            for tool in &tools {
-                let operation = tool.name.rsplit('.').next().unwrap_or_default();
+            for entry in &catalog {
+                let id = entry["operation"]
+                    .as_str()
+                    .ok_or("search names operations")?;
+                let operation = id.rsplit('.').next().unwrap_or_default();
                 for owned_elsewhere in ["declare", "pull", "check", "upload", "get_by_ref"] {
                     assert!(
                         !operation.starts_with(owned_elsewhere),
-                        "{} is not an MCP capability",
-                        tool.name
+                        "{id} is not an MCP capability"
                     );
                 }
             }
@@ -224,21 +252,20 @@ mod pg_tests {
                 );
                 assert!(tool.output_schema.is_some());
             }
-            // The principal tools publish the self-profile, Role list and
-            // Role PUT fields their HTTP operations carry.
-            let tool = |name: &str| tools.iter().find(|tool| tool.name == name);
-            let me = tool("principals.me").ok_or("principals.me is advertised")?;
-            let me_output = json!(me.output_schema.as_deref()).to_string();
+            // The principal operations publish the self-profile, Role list
+            // and Role PUT fields their HTTP operations carry.
+            let me = describe(&self.agent, "principals.me").await?;
+            let me_output = me["output_schema"].to_string();
             for field in ["display_name", "email", "google", "github"] {
                 assert!(me_output.contains(field), "principals.me returns {field}");
             }
-            let roles = tool("principals.list_roles").ok_or("list_roles is advertised")?;
-            let roles_output = json!(roles.output_schema.as_deref()).to_string();
+            let roles = describe(&self.agent, "principals.list_roles").await?;
+            let roles_output = roles["output_schema"].to_string();
             for field in ["description", "member_count"] {
                 assert!(roles_output.contains(field), "list_roles returns {field}");
             }
-            let put_role = tool("principals.put_role").ok_or("put_role is advertised")?;
-            let put_role_input = json!(&*put_role.input_schema).to_string();
+            let put_role = describe(&self.agent, "principals.put_role").await?;
+            let put_role_input = put_role["input_schema"].to_string();
             assert!(
                 put_role_input.contains("description"),
                 "put_role accepts a description"
@@ -263,6 +290,16 @@ mod pg_tests {
                         tools.iter().any(|tool| tool.name == name),
                         "example names a shipped tool: {example}"
                     );
+                    if name == "wyrd.read" {
+                        let operation = example["arguments"]["operation"]
+                            .as_str()
+                            .ok_or("a wyrd.read example names its operation")?;
+                        assert_eq!(
+                            describe(&self.agent, operation).await?["invoke_with"],
+                            "wyrd.read",
+                            "{example}"
+                        );
+                    }
                     assert!(example["purpose"].as_str().is_some());
                     assert!(example["arguments"].is_object());
                     if name == "bifrost.query" {
@@ -451,16 +488,12 @@ mod pg_tests {
         let tools = client.list_all_tools().await?;
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         assert_eq!(
-            names, ADVERTISED_TOOLS,
-            "an ordinary server advertises the Bifrost, principal, Card, verification, \
-             and gateway tools, and no test probe"
+            names, WRITER_TOOLS,
+            "an ordinary server advertises the compact catalog and no test probe"
         );
-        let list_connections = tools
-            .iter()
-            .find(|tool| tool.name == "operator_connections.list")
-            .ok_or("the catalog advertises the Operator connection list tool")?;
+        let list_connections = describe(&client, "operator_connections.list").await?;
         assert_eq!(
-            list_connections.description.as_deref(),
+            list_connections["description"].as_str(),
             Some(
                 "List this tenant's Operator provider connections as redacted metadata: ID, \
                  provider, name, status, and nonsecret config. Secrets are never returned. \
@@ -471,7 +504,10 @@ mod pg_tests {
 
         let listed = structured(
             client
-                .call_tool(CallToolRequestParams::new("bifrost.list_tables"))
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.list_tables",
+                    serde_json::Map::new(),
+                ))
                 .await?,
         )?;
         let tables = listed["tables"]
@@ -507,17 +543,16 @@ mod pg_tests {
 
         let described = structured(
             client
-                .call_tool(
-                    CallToolRequestParams::new("bifrost.describe_table").with_arguments(
-                        serde_json::json!({
-                            "namespace": "bifrost.bifrost",
-                            "name": authorized,
-                        })
-                        .as_object()
-                        .ok_or("describe arguments are an object")?
-                        .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.describe_table",
+                    serde_json::json!({
+                        "namespace": "bifrost.bifrost",
+                        "name": authorized,
+                    })
+                    .as_object()
+                    .ok_or("describe arguments are an object")?
+                    .clone(),
+                ))
                 .await?,
         )?;
         assert_eq!(described["entry"]["name"], serde_json::json!(authorized));
@@ -636,14 +671,13 @@ mod pg_tests {
         for viewer in [&client, &reader_client] {
             let edited = structured(
                 viewer
-                    .call_tool(
-                        CallToolRequestParams::new("bifrost.describe_table").with_arguments(
-                            json!({"namespace": "bifrost.bifrost", "name": authorized})
-                                .as_object()
-                                .ok_or("describe arguments are an object")?
-                                .clone(),
-                        ),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        "bifrost.describe_table",
+                        json!({"namespace": "bifrost.bifrost", "name": authorized})
+                            .as_object()
+                            .ok_or("describe arguments are an object")?
+                            .clone(),
+                    ))
                     .await?,
             )?;
             assert_eq!(
@@ -665,14 +699,13 @@ mod pg_tests {
         ] {
             let refusal = problem(
                 client
-                    .call_tool(
-                        CallToolRequestParams::new("bifrost.describe_table").with_arguments(
-                            serde_json::json!({"namespace": "bifrost.bifrost", "name": absent})
-                                .as_object()
-                                .ok_or("describe arguments are an object")?
-                                .clone(),
-                        ),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        "bifrost.describe_table",
+                        serde_json::json!({"namespace": "bifrost.bifrost", "name": absent})
+                            .as_object()
+                            .ok_or("describe arguments are an object")?
+                            .clone(),
+                    ))
                     .await?,
             )?;
             assert_eq!(
@@ -711,8 +744,8 @@ mod pg_tests {
         .ok_or("describe arguments are an object")?
         .clone();
         let refusals = [
-            CallToolRequestParams::new("bifrost.list_tables"),
-            CallToolRequestParams::new("bifrost.describe_table").with_arguments(describe_arguments),
+            crate::connectivity::operation("bifrost.list_tables", serde_json::Map::new()),
+            crate::connectivity::operation("bifrost.describe_table", describe_arguments),
         ];
         for parameters in refusals {
             let tool = parameters.name.clone();
@@ -725,6 +758,414 @@ mod pg_tests {
         }
         denied_client.cancel().await?;
 
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// One call of a discovery control with an object argument.
+    ///
+    /// # Errors
+    /// Returns an error when `arguments` is not a JSON object.
+    fn control(
+        name: &'static str,
+        arguments: JsonValue,
+    ) -> Result<CallToolRequestParams, McpJourneyError> {
+        Ok(CallToolRequestParams::new(name)
+            .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
+    }
+
+    /// Every `wyrd.search_operations` result for `request`, following
+    /// `next_cursor` to the end.
+    ///
+    /// # Errors
+    /// Returns transport failures or a malformed search page.
+    async fn browse(
+        agent: &RunningService<RoleClient, ()>,
+        mut request: JsonValue,
+    ) -> Result<Vec<JsonValue>, McpJourneyError> {
+        let mut found = Vec::new();
+        loop {
+            let page = structured(
+                agent
+                    .call_tool(control("wyrd.search_operations", request.clone())?)
+                    .await?,
+            )?;
+            found.extend(
+                page["operations"]
+                    .as_array()
+                    .ok_or("search returns operations")?
+                    .iter()
+                    .cloned(),
+            );
+            match page.get("next_cursor").and_then(JsonValue::as_str) {
+                Some(cursor) => request["cursor"] = json!(cursor),
+                None => return Ok(found),
+            }
+        }
+    }
+
+    /// The exact definition `wyrd.describe_operation` returns for `operation`.
+    ///
+    /// # Errors
+    /// Returns transport failures or a refusal.
+    async fn describe(
+        agent: &RunningService<RoleClient, ()>,
+        operation: &str,
+    ) -> Result<JsonValue, McpJourneyError> {
+        structured(
+            agent
+                .call_tool(control(
+                    "wyrd.describe_operation",
+                    json!({ "operation": operation }),
+                )?)
+                .await?,
+        )
+    }
+
+    /// The `reason` of the invalid-parameter refusal `name` must return.
+    ///
+    /// # Errors
+    /// Returns an error when the call succeeded or failed another way.
+    async fn refused(
+        agent: &RunningService<RoleClient, ()>,
+        name: &'static str,
+        arguments: JsonValue,
+    ) -> Result<String, McpJourneyError> {
+        match agent.call_tool(control(name, arguments.clone())?).await {
+            Err(ServiceError::McpError(error)) if error.code == ErrorCode::INVALID_PARAMS => {
+                Ok(error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["reason"].as_str())
+                    .ok_or("a discovery refusal names its reason")?
+                    .to_owned())
+            }
+            other => Err(format!("{name} {arguments} was not refused: {other:?}").into()),
+        }
+    }
+
+    /// The operations the caller should discover, in identifier order.
+    fn expected(writes: bool) -> Vec<&'static str> {
+        let mut ids: Vec<&str> = CATALOG
+            .into_iter()
+            .filter(|id| writes || !WRITES.contains(id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The tool that invokes `operation`.
+    fn invoke_with(operation: &str) -> &str {
+        if DIRECT.contains(&operation) {
+            operation
+        } else if WRITES.contains(&operation) {
+            "wyrd.write"
+        } else {
+            "wyrd.read"
+        }
+    }
+
+    /// A reader and a writer start from the compact catalog, browse and
+    /// search every operation they may call, describe exact schemas, and
+    /// invoke known IDs; every malformed, hidden, recursive, or wrong-effect
+    /// request is refused before any operation runs.
+    ///
+    /// # Errors
+    /// Returns fixture, MCP, or shutdown failures.
+    ///
+    /// # Panics
+    /// Panics when a catalog, page, definition, or refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn agent_discovers_and_reads_every_operation_on_demand() -> Result<(), McpJourneyError> {
+        let server = WyrdTestServer::start_bound().await?;
+        let connect = |role: &'static str| {
+            let server = &server;
+            async move {
+                let key = server
+                    .bootstrap_service(&format!("mcp-catalog-{role}"), &[role])
+                    .await?
+                    .api_key()
+                    .ok_or("service bootstrap carries a key")?
+                    .clone();
+                Ok::<_, McpJourneyError>(
+                    ().serve_with_lifecycle(
+                        transport(server, ResolvedCredential::ApiKey(key), None)?,
+                        discover(),
+                    )
+                    .await?,
+                )
+            }
+        };
+        let writer = connect("admin").await?;
+        let reader = connect("viewer").await?;
+        let names = |tools: Vec<Tool>| -> Vec<String> {
+            tools
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+
+        // A known ID works with no prior search or describe.
+        let roles = structured(
+            writer
+                .call_tool(crate::connectivity::operation(
+                    "principals.list_roles",
+                    serde_json::Map::new(),
+                ))
+                .await?,
+        )?;
+        assert!(roles["roles"].is_array(), "{roles}");
+
+        let first_writer = names(writer.list_all_tools().await?);
+        let first_reader = names(reader.list_all_tools().await?);
+        assert_eq!(first_writer, WRITER_TOOLS, "a writer sees eleven tools");
+        assert_eq!(
+            first_reader,
+            WRITER_TOOLS[..10],
+            "a reader sees no wyrd.write"
+        );
+
+        for (agent, writes) in [(&writer, true), (&reader, false)] {
+            let catalog = browse(agent, json!({})).await?;
+            let ids: Vec<&str> = catalog
+                .iter()
+                .filter_map(|entry| entry["operation"].as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                expected(writes),
+                "browsing pages the whole visible catalog"
+            );
+            for entry in &catalog {
+                let id = entry["operation"].as_str().unwrap_or_default();
+                assert_eq!(entry["invoke_with"], invoke_with(id), "{entry}");
+                let effect = if WRITES.contains(&id) {
+                    "write"
+                } else {
+                    "read"
+                };
+                assert_eq!(entry["effect"], effect, "{entry}");
+                assert_eq!(entry["namespace"].as_str(), id.split('.').next(), "{entry}");
+                assert!(
+                    entry.get("input_schema").is_none(),
+                    "search returns no schema"
+                );
+            }
+            let experiments = browse(agent, json!({ "namespace": "experiments" })).await?;
+            let experiment_ids: Vec<&str> = experiments
+                .iter()
+                .filter_map(|entry| entry["operation"].as_str())
+                .collect();
+            let expected_experiments: Vec<&str> = expected(writes)
+                .into_iter()
+                .filter(|id| id.starts_with("experiments."))
+                .collect();
+            assert_eq!(experiment_ids, expected_experiments);
+        }
+
+        let exact = browse(&writer, json!({ "query": "experiments.record" })).await?;
+        assert_eq!(
+            exact[0]["operation"], "experiments.record",
+            "an exact ID ranks first"
+        );
+        let ranked = browse(&writer, json!({ "query": "metric history" })).await?;
+        assert_eq!(ranked[0]["operation"], "experiments.get_metric_history");
+        let gateway_writes = browse(
+            &writer,
+            json!({ "namespace": "gateway", "effect": "write" }),
+        )
+        .await?;
+        assert!(!gateway_writes.is_empty());
+        assert!(
+            gateway_writes
+                .iter()
+                .all(|entry| entry["effect"] == "write" && entry["namespace"] == "gateway")
+        );
+        assert_eq!(
+            names(writer.list_all_tools().await?),
+            first_writer,
+            "search never changes tools/list"
+        );
+
+        let record = describe(&writer, "experiments.record").await?;
+        assert_eq!(record["operation"], "experiments.record");
+        assert_eq!(record["effect"], "write");
+        assert_eq!(record["invoke_with"], "wyrd.write");
+        assert_eq!(record["scopes"], json!([["cards:write"]]));
+        assert_eq!(record["authorization"], "evaluated_on_call");
+        assert_eq!(record["input_schema"]["type"], "object");
+        assert!(record["input_schema"]["properties"].is_object());
+        let history = describe(&reader, "experiments.get_metric_history").await?;
+        assert_eq!(history["invoke_with"], "wyrd.read");
+        assert_eq!(history["scopes"], json!([]));
+
+        // Invalid searches.
+        let page = structured(
+            writer
+                .call_tool(control("wyrd.search_operations", json!({ "limit": 1 }))?)
+                .await?,
+        )?;
+        let cursor = page["next_cursor"]
+            .as_str()
+            .ok_or("a one-item page continues")?;
+        for search in [
+            json!({ "cursor": "not-a-cursor" }),
+            json!({ "query": "gateway", "limit": 1, "cursor": cursor }),
+            json!({ "limit": 21 }),
+            json!({ "limit": 0 }),
+            json!({ "query": "x".repeat(257) }),
+        ] {
+            assert_eq!(
+                refused(&writer, "wyrd.search_operations", search.clone()).await?,
+                "invalid_search",
+                "{search}"
+            );
+        }
+        assert_eq!(
+            refused(
+                &writer,
+                "wyrd.search_operations",
+                json!({ "tenant": "other" })
+            )
+            .await?,
+            "invalid_arguments"
+        );
+
+        // Unknown, hidden, and recursive IDs are unavailable.
+        for operation in [
+            "nothing.here",
+            "wyrd.read",
+            "wyrd.write",
+            "wyrd.search_operations",
+            "wyrd.describe_operation",
+            probe::TOOL_NAME,
+        ] {
+            assert_eq!(
+                refused(
+                    &writer,
+                    "wyrd.describe_operation",
+                    json!({ "operation": operation })
+                )
+                .await?,
+                "operation_unavailable",
+                "{operation}"
+            );
+            for facade in ["wyrd.read", "wyrd.write"] {
+                assert_eq!(
+                    refused(
+                        &writer,
+                        facade,
+                        json!({ "operation": operation, "arguments": {} })
+                    )
+                    .await?,
+                    "operation_unavailable",
+                    "{facade} {operation}"
+                );
+            }
+        }
+        let capture = json!({ "mode": "everything", "payload_fields": [] });
+        assert_eq!(
+            refused(
+                &reader,
+                "wyrd.describe_operation",
+                json!({ "operation": "gateway.put_capture_policy" })
+            )
+            .await?,
+            "operation_unavailable",
+            "a write the caller cannot see is not described"
+        );
+        assert_eq!(
+            refused(
+                &reader,
+                "wyrd.write",
+                json!({ "operation": "gateway.put_capture_policy", "arguments": capture }),
+            )
+            .await?,
+            "operation_unavailable",
+            "a write the caller cannot see is not invoked"
+        );
+
+        // Wrong effect never runs the operation.
+        let before = structured(
+            writer
+                .call_tool(crate::connectivity::operation(
+                    "gateway.get_capture_policy",
+                    serde_json::Map::new(),
+                ))
+                .await?,
+        )?;
+        assert_eq!(
+            refused(
+                &writer,
+                "wyrd.read",
+                json!({ "operation": "gateway.put_capture_policy", "arguments": capture }),
+            )
+            .await?,
+            "wrong_effect"
+        );
+        assert_eq!(
+            refused(
+                &writer,
+                "wyrd.write",
+                json!({ "operation": "principals.me", "arguments": {} })
+            )
+            .await?,
+            "wrong_effect"
+        );
+        let after = structured(
+            writer
+                .call_tool(crate::connectivity::operation(
+                    "gateway.get_capture_policy",
+                    serde_json::Map::new(),
+                ))
+                .await?,
+        )?;
+        assert_eq!(before, after, "a refused write changed nothing");
+
+        // Envelopes and nested arguments are validated against the selected
+        // operation's own schema, naming paths and never echoing values.
+        for (envelope, label) in [
+            (
+                json!({ "operation": "principals.list_roles" }),
+                "missing arguments",
+            ),
+            (
+                json!({ "operation": "principals.list_roles", "arguments": {}, "extra": 1 }),
+                "extra field",
+            ),
+            (
+                json!({ "operation": "principals.list_credentials", "arguments": { "principal_id": 4711 } }),
+                "wrong nested type",
+            ),
+            (
+                json!({ "operation": "experiments.get_metric_history", "arguments": { "secret-sentinel": true } }),
+                "unknown nested field",
+            ),
+        ] {
+            let failure = match reader.call_tool(control("wyrd.read", envelope)?).await {
+                Err(ServiceError::McpError(error)) if error.code == ErrorCode::INVALID_PARAMS => {
+                    error
+                }
+                other => return Err(format!("{label} was not refused: {other:?}").into()),
+            };
+            assert_eq!(
+                failure
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["reason"].as_str()),
+                Some("invalid_arguments"),
+                "{label}"
+            );
+            assert!(
+                !failure.message.contains("4711"),
+                "{label}: {}",
+                failure.message
+            );
+        }
+
+        writer.cancel().await?;
+        reader.cancel().await?;
         server.shutdown().await?;
         Ok(())
     }

@@ -268,80 +268,20 @@ mod pg_tests {
         assert_eq!(
             names,
             vec![
+                "wyrd.guide",
+                "cards.list",
+                "cards.get",
                 "bifrost.list_tables",
                 "bifrost.describe_table",
                 "bifrost.query",
-                "bifrost.validate_predicate",
-                "principals.list_credentials",
-                "principals.me",
-                "principals.access",
-                "principals.list_roles",
-                "principals.list_bindings",
-                "principals.list_groups",
-                "cards.get",
-                "cards.list",
-                "verification.get_binding",
                 "verification.get_execution",
-                "verification.list_invocations",
-                "verification.list_publications",
-                "verification.get_publication",
-                "verification.download_publication",
-                "verification.get_execution_details",
-                "experiments.get_run",
-                "experiments.search_runs",
-                "experiments.get_metric_history",
-                "experiments.list_artifacts",
-                "operator_connections.list",
-                "operator_connections.get",
-                "github_connection.get",
-                "gateway.list_provider_credentials",
-                "gateway.list_provider_deployments",
-                "gateway.get_fallback_policy",
-                "gateway.get_governance_policy",
-                "gateway.get_capture_policy",
-                "gateway.get_provider_credential",
-                "gateway.get_provider_deployment",
-                "wyrd.guide",
-                "principals.revoke_credential",
-                "principals.set_workload_restriction",
-                "principals.put_role",
-                "principals.delete_role",
-                "principals.bind",
-                "principals.unbind",
-                "principals.create_group",
-                "principals.delete_group",
-                "principals.add_group_member",
-                "principals.remove_group_member",
-                "verification.evidence",
-                "verification.publish_evidence",
-                "verification.execute",
-                "verification.enqueue",
-                "verification.cancel",
-                "github_connection.review_pull_request",
-                "verification.decide_approval",
-                "experiments.start",
-                "experiments.resume",
-                "experiments.record",
-                "experiments.end",
-                "operator_connections.create",
-                "operator_connections.update",
-                "operator_connections.disable",
-                "github_connection.connect",
-                "github_connection.disconnect",
-                "gateway.put_provider_credential",
-                "gateway.put_provider_deployment",
-                "gateway.apply_provider_deployments",
-                "gateway.put_fallback_policy",
-                "gateway.put_governance_policy",
-                "gateway.put_capture_policy",
-                "gateway.revoke_provider_credential",
-                "gateway.delete_provider_credential",
-                "gateway.delete_provider_deployment",
-                "gateway.delete_fallback_policy",
-                "gateway.delete_governance_policy",
+                "wyrd.search_operations",
+                "wyrd.describe_operation",
+                "wyrd.read",
+                "wyrd.write",
                 probe::TOOL_NAME,
             ],
-            "an opted-in fixture advertises the context probe after the ordinary catalog"
+            "an opted-in fixture advertises the context probe after the compact catalog"
         );
 
         let result = client
@@ -707,4 +647,143 @@ pub(crate) fn refusal(
         Err(error) => error.to_string(),
         Ok(result) => problem(result)?.to_string(),
     })
+}
+
+/// The production tools every caller sees directly, in advertised order.
+pub(crate) const DIRECT: [&str; 7] = [
+    "wyrd.guide",
+    "cards.list",
+    "cards.get",
+    "bifrost.list_tables",
+    "bifrost.describe_table",
+    "bifrost.query",
+    "verification.get_execution",
+];
+
+/// Every catalogued operation that may change state; the rest only read.
+pub(crate) const WRITES: [&str; 37] = [
+    "principals.revoke_credential",
+    "principals.set_workload_restriction",
+    "principals.put_role",
+    "principals.delete_role",
+    "principals.bind",
+    "principals.unbind",
+    "principals.create_group",
+    "principals.delete_group",
+    "principals.add_group_member",
+    "principals.remove_group_member",
+    "verification.evidence",
+    "verification.publish_evidence",
+    "verification.execute",
+    "verification.enqueue",
+    "verification.cancel",
+    "github_connection.review_pull_request",
+    "verification.decide_approval",
+    "experiments.start",
+    "experiments.resume",
+    "experiments.record",
+    "experiments.end",
+    "operator_connections.create",
+    "operator_connections.update",
+    "operator_connections.disable",
+    "github_connection.connect",
+    "github_connection.disconnect",
+    "gateway.put_provider_credential",
+    "gateway.put_provider_deployment",
+    "gateway.apply_provider_deployments",
+    "gateway.put_fallback_policy",
+    "gateway.put_governance_policy",
+    "gateway.put_capture_policy",
+    "gateway.revoke_provider_credential",
+    "gateway.delete_provider_credential",
+    "gateway.delete_provider_deployment",
+    "gateway.delete_fallback_policy",
+    "gateway.delete_governance_policy",
+];
+
+/// Call one Wyrd operation the way a compact-catalog client does: a direct
+/// tool by its own name, any other operation through `wyrd.read` or
+/// `wyrd.write` with `{operation, arguments}`.
+pub(crate) fn operation(
+    name: &str,
+    arguments: serde_json::Map<String, serde_json::Value>,
+) -> rmcp::model::CallToolRequestParams {
+    if DIRECT.contains(&name) {
+        return rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
+    }
+    let facade = if WRITES.contains(&name) {
+        "wyrd.write"
+    } else {
+        "wyrd.read"
+    };
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("operation".to_owned(), name.into());
+    envelope.insert("arguments".to_owned(), arguments.into());
+    rmcp::model::CallToolRequestParams::new(facade).with_arguments(envelope)
+}
+
+/// Every operation `agent` may call, as the exact definitions
+/// `wyrd.describe_operation` returns, in identifier order.
+///
+/// This is what a compact-catalog client can discover: it pages
+/// `wyrd.search_operations` to the end and describes each result, so a
+/// journey asserting that an operation is offered observes discovery, not the
+/// first-contact `tools/list`.
+///
+/// # Errors
+///
+/// Returns transport failures, a refused search or describe, or a definition
+/// that is not a valid MCP tool.
+pub(crate) async fn offered(
+    agent: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+) -> Result<Vec<rmcp::model::Tool>, McpJourneyError> {
+    let mut ids = Vec::new();
+    let mut request = serde_json::json!({ "limit": wyrd_spec::discovery::MAX_SEARCH_LIMIT });
+    loop {
+        let page = structured(
+            agent
+                .call_tool(
+                    rmcp::model::CallToolRequestParams::new("wyrd.search_operations")
+                        .with_arguments(request.as_object().cloned().unwrap_or_default()),
+                )
+                .await?,
+        )?;
+        for entry in page["operations"]
+            .as_array()
+            .ok_or("search returns operations")?
+        {
+            ids.push(
+                entry["operation"]
+                    .as_str()
+                    .ok_or("an operation ID")?
+                    .to_owned(),
+            );
+        }
+        match page.get("next_cursor").and_then(serde_json::Value::as_str) {
+            Some(cursor) => request["cursor"] = cursor.into(),
+            None => break,
+        }
+    }
+    let mut tools = Vec::with_capacity(ids.len());
+    for id in ids {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("operation".to_owned(), id.into());
+        let definition = structured(
+            agent
+                .call_tool(
+                    rmcp::model::CallToolRequestParams::new("wyrd.describe_operation")
+                        .with_arguments(arguments),
+                )
+                .await?,
+        )?;
+        tools.push(serde_json::from_value(serde_json::json!({
+            "name": definition["operation"],
+            "title": definition.get("title"),
+            "description": definition["description"],
+            "inputSchema": definition["input_schema"],
+            "outputSchema": definition.get("output_schema"),
+            "annotations": definition.get("annotations"),
+        }))?);
+    }
+    Ok(tools)
 }

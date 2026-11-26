@@ -34,13 +34,15 @@ mod pg_tests {
         name: &'static str,
         arguments: &serde_json::Value,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name)
-            .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
+        Ok(crate::connectivity::operation(
+            name,
+            arguments.as_object().cloned().ok_or("an object")?,
+        ))
     }
 
     /// The tool `name` with no arguments.
     fn call(name: &'static str) -> CallToolRequestParams {
-        CallToolRequestParams::new(name).with_arguments(serde_json::Map::new())
+        crate::connectivity::operation(name, serde_json::Map::new())
     }
 
     /// Render `result` and assert none of `mock`'s secrets appear in it.
@@ -104,7 +106,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = admin_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&admin_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in [
             "github_connection.get",
@@ -180,7 +182,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = writer_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&writer_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(names.contains(&"github_connection.get"), "{names:?}");
         assert!(!names.contains(&"github_connection.connect"), "{names:?}");
@@ -194,10 +196,12 @@ mod pg_tests {
             "github_connection.disconnect",
         ] {
             let refusal = refused(writer_client.call_tool(call(tool)).await)?;
-            assert!(
-                refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-                "{tool}: {refusal}"
-            );
+            let expected = if tool == "github_connection.get" {
+                "WYRD_PERMISSION_403_DENIED_RBAC"
+            } else {
+                "operation_unavailable"
+            };
+            assert!(refusal.contains(expected), "{tool}: {refusal}");
         }
         writer_client.cancel().await?;
         server.shutdown().await?;
@@ -266,14 +270,13 @@ mod pg_tests {
 
         let read = structured(
             agent
-                .call_tool(
-                    CallToolRequestParams::new("cards.get").with_arguments(
-                        json!({ "card_ref": declared.root })
-                            .as_object()
-                            .cloned()
-                            .ok_or("an object")?,
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "cards.get",
+                    json!({ "card_ref": declared.root })
+                        .as_object()
+                        .cloned()
+                        .ok_or("an object")?,
+                ))
                 .await?,
         )?;
         let card = &read["card"];
@@ -295,14 +298,13 @@ mod pg_tests {
         );
         let listed = structured(
             agent
-                .call_tool(
-                    CallToolRequestParams::new("cards.list").with_arguments(
-                        json!({ "kind": "Repository" })
-                            .as_object()
-                            .cloned()
-                            .ok_or("an object")?,
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "cards.list",
+                    json!({ "kind": "Repository" })
+                        .as_object()
+                        .cloned()
+                        .ok_or("an object")?,
+                ))
                 .await?,
         )?;
         let names: Vec<_> = listed["items"]
@@ -366,7 +368,7 @@ mod pg_tests {
         assert_eq!(superseded["error"]["code"], "pull_request_superseded");
         assert_eq!(superseded["pull_request"]["head"]["sha"], "a1");
 
-        let tools = agent.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent).await?;
         assert!(
             tools
                 .iter()
@@ -417,7 +419,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = watcher.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&watcher).await?;
         assert!(
             !tools
                 .iter()
@@ -431,10 +433,7 @@ mod pg_tests {
                 .call_tool(call_with("github_connection.review_pull_request", &other)?)
                 .await,
         )?;
-        assert!(
-            refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{refusal}"
-        );
+        assert!(refusal.contains("operation_unavailable"), "{refusal}");
         assert_eq!(
             newest().await?,
             members[0],
@@ -642,8 +641,7 @@ mod pg_tests {
     ///
     /// Returns MCP failures.
     async fn tools(agent: &RunningService<RoleClient, ()>) -> Result<Vec<String>, McpJourneyError> {
-        Ok(agent
-            .list_all_tools()
+        Ok(crate::connectivity::offered(agent)
             .await?
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -773,16 +771,13 @@ mod pg_tests {
             "a viewer is not offered the decision"
         );
         let denied = refused(viewer.call_tool(decide(Some("looks fine"))?).await)?;
-        assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{denied}"
-        );
+        assert!(denied.contains("operation_unavailable"), "{denied}");
         viewer.cancel().await?;
 
         let editor = opened.agent("mcp-signoff-editor", "editor").await?;
         let denied = refused(editor.call_tool(decide(Some("looks fine"))?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "an editor cannot approve: {denied}"
         );
         editor.cancel().await?;

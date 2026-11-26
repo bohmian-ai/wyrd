@@ -5,15 +5,14 @@
 //! replaces and deletes configuration through the real MCP endpoint, and a
 //! caller without gateway permission is denied with the canonical problem.
 
-use crate::connectivity::{McpJourneyError, discover, problem, structured, transport};
+use crate::connectivity::{McpJourneyError, discover, problem, refusal, structured, transport};
 
 mod pg_tests {
-    use super::{McpJourneyError, discover, problem, structured, transport};
+    use super::{McpJourneyError, discover, problem, refusal, structured, transport};
 
     use std::sync::Arc;
 
     use rmcp::ClientServiceExt as _;
-    use rmcp::model::CallToolRequestParams;
     use secrecy::SecretString;
     use wyrd_client::auth::AuthMiddleware;
     use wyrd_client::config::ClientConfig;
@@ -21,6 +20,7 @@ mod pg_tests {
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_client::transport::{HttpConfig, HttpTransport};
     use wyrd_client::{Gateway, WyrdClient};
+    use wyrd_runtime::Permission;
     use wyrd_testing::WyrdTestServer;
     use wyrd_testing::server::TEST_GATEWAY_CREDENTIAL_BINDING;
 
@@ -139,8 +139,9 @@ mod pg_tests {
             .await?;
         let credentials = structured(
             client
-                .call_tool(CallToolRequestParams::new(
+                .call_tool(crate::connectivity::operation(
                     "gateway.list_provider_credentials",
+                    serde_json::Map::new(),
                 ))
                 .await?,
         )?;
@@ -152,8 +153,9 @@ mod pg_tests {
         assert_eq!(credentials["items"][0]["state"], "active");
         let deployments = structured(
             client
-                .call_tool(CallToolRequestParams::new(
+                .call_tool(crate::connectivity::operation(
                     "gateway.list_provider_deployments",
+                    serde_json::Map::new(),
                 ))
                 .await?,
         )?;
@@ -165,7 +167,10 @@ mod pg_tests {
         assert_eq!(deployments["items"][0]["access"], "granted");
         let capture = structured(
             client
-                .call_tool(CallToolRequestParams::new("gateway.get_capture_policy"))
+                .call_tool(crate::connectivity::operation(
+                    "gateway.get_capture_policy",
+                    serde_json::Map::new(),
+                ))
                 .await?,
         )?;
         assert_eq!(
@@ -174,10 +179,10 @@ mod pg_tests {
         );
         let credential = structured(
             client
-                .call_tool(
-                    CallToolRequestParams::new("gateway.get_provider_credential")
-                        .with_arguments(object(serde_json::json!({"name": "primary"}))?),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "gateway.get_provider_credential",
+                    object(serde_json::json!({"name": "primary"}))?,
+                ))
                 .await?,
         )?;
         assert_eq!(credential, credentials["items"][0]);
@@ -186,14 +191,14 @@ mod pg_tests {
             let client = &client;
             async move {
                 let answer = client
-                    .call_tool(
-                        CallToolRequestParams::new("gateway.put_provider_credential")
-                            .with_arguments(object(serde_json::json!({
-                                "name": "managed",
-                                "provider": "openai",
-                                "source": {"managed_secret": {"secret": secret}},
-                            }))?),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        "gateway.put_provider_credential",
+                        object(serde_json::json!({
+                            "name": "managed",
+                            "provider": "openai",
+                            "source": {"managed_secret": {"secret": secret}},
+                        }))?,
+                    ))
                     .await?;
                 assert!(
                     !serde_json::to_string(&answer)?.contains(secret),
@@ -222,10 +227,10 @@ mod pg_tests {
             async move {
                 Ok::<_, McpJourneyError>(
                     client
-                        .call_tool(
-                            CallToolRequestParams::new("gateway.apply_provider_deployments")
-                                .with_arguments(object(document)?),
-                        )
+                        .call_tool(crate::connectivity::operation(
+                            "gateway.apply_provider_deployments",
+                            object(document)?,
+                        ))
                         .await?,
                 )
             }
@@ -293,21 +298,20 @@ mod pg_tests {
         ] {
             structured(
                 client
-                    .call_tool(
-                        CallToolRequestParams::new(tool)
-                            .with_arguments(object(serde_json::json!({"name": "applied"}))?),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        tool,
+                        object(serde_json::json!({"name": "applied"}))?,
+                    ))
                     .await?,
             )?;
         }
 
         let written = structured(
             client
-                .call_tool(
-                    CallToolRequestParams::new("gateway.put_capture_policy").with_arguments(
-                        object(serde_json::json!({"mode": "metadata", "payload_fields": []}))?,
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "gateway.put_capture_policy",
+                    object(serde_json::json!({"mode": "metadata", "payload_fields": []}))?,
+                ))
                 .await?,
         )?;
         assert_eq!(written["mode"], "metadata");
@@ -316,25 +320,25 @@ mod pg_tests {
             serde_json::to_value(gateway.capture_policy().await?)?,
             "an MCP replacement is visible over HTTP"
         );
-        let invalid = problem(
+        let invalid = refusal(
             client
-                .call_tool(
-                    CallToolRequestParams::new("gateway.put_capture_policy")
-                        .with_arguments(object(serde_json::json!({"mode": "everything"}))?),
-                )
-                .await?,
+                .call_tool(crate::connectivity::operation(
+                    "gateway.put_capture_policy",
+                    object(serde_json::json!({"mode": "everything"}))?,
+                ))
+                .await,
         )?;
-        assert_eq!(
-            invalid["code"], "WYRD_GATEWAY_400_INVALID_CONFIGURATION",
-            "{invalid}"
+        assert!(
+            invalid.contains("invalid_arguments") && !invalid.contains("everything"),
+            "the operation's own schema refuses the mode without echoing it: {invalid}"
         );
 
         let conflict = problem(
             client
-                .call_tool(
-                    CallToolRequestParams::new("gateway.delete_provider_credential")
-                        .with_arguments(object(serde_json::json!({"name": "primary"}))?),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "gateway.delete_provider_credential",
+                    object(serde_json::json!({"name": "primary"}))?,
+                ))
                 .await?,
         )?;
         assert_eq!(conflict["status"], 409, "{conflict}");
@@ -344,10 +348,10 @@ mod pg_tests {
         ] {
             let deleted = structured(
                 client
-                    .call_tool(
-                        CallToolRequestParams::new(tool)
-                            .with_arguments(object(serde_json::json!({"name": "primary"}))?),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        tool,
+                        object(serde_json::json!({"name": "primary"}))?,
+                    ))
                     .await?,
             )?;
             assert_eq!(deleted, serde_json::json!({}), "{tool}");
@@ -374,34 +378,97 @@ mod pg_tests {
             .await?;
         let denied = problem(
             reader_client
-                .call_tool(CallToolRequestParams::new(
+                .call_tool(crate::connectivity::operation(
                     "gateway.list_provider_credentials",
+                    serde_json::Map::new(),
                 ))
                 .await?,
         )?;
         assert_eq!(denied["status"], 403, "{denied}");
-        let denied_write = problem(
+        let denied_write = refusal(
             reader_client
-                .call_tool(CallToolRequestParams::new("gateway.delete_fallback_policy"))
-                .await?,
+                .call_tool(crate::connectivity::operation(
+                    "gateway.delete_fallback_policy",
+                    serde_json::Map::new(),
+                ))
+                .await,
         )?;
-        assert_eq!(denied_write["status"], 403, "{denied_write}");
-        let denied_apply = problem(
+        assert!(
+            denied_write.contains("operation_unavailable"),
+            "{denied_write}"
+        );
+        let denied_apply = refusal(
             reader_client
-                .call_tool(
-                    CallToolRequestParams::new("gateway.apply_provider_deployments")
-                        .with_arguments(object(serde_json::json!({
-                            "deployments": [{
-                                "name": "denied",
-                                "adapter": "openai",
-                                "auth": {"bearer": {"credential": "primary"}},
-                            }],
-                        }))?),
-                )
-                .await?,
+                .call_tool(crate::connectivity::operation(
+                    "gateway.apply_provider_deployments",
+                    object(serde_json::json!({
+                        "deployments": [{
+                            "name": "denied",
+                            "adapter": "openai",
+                            "auth": {"bearer": {"credential": "primary"}},
+                        }],
+                    }))?,
+                ))
+                .await,
         )?;
-        assert_eq!(denied_apply["status"], 403, "{denied_apply}");
+        assert!(
+            denied_apply.contains("operation_unavailable"),
+            "{denied_apply}"
+        );
         reader_client.cancel().await?;
+
+        // Another mutation group's scope shows that group's writes, never
+        // the gateway's: naming a gateway write runs nothing.
+        server
+            .seed_role("mcp_operators_only", &[Permission::operators_write()])
+            .await?;
+        let operator = server
+            .bootstrap_service("mcp-gateway-operator", &["mcp_operators_only"])
+            .await?;
+        let operator_client = ()
+            .serve_with_lifecycle(
+                transport(
+                    &server,
+                    ResolvedCredential::ApiKey(
+                        operator
+                            .api_key()
+                            .ok_or("service bootstrap carries a key")?
+                            .clone(),
+                    ),
+                    None,
+                )?,
+                discover(),
+            )
+            .await?;
+        let offered = crate::connectivity::offered(&operator_client).await?;
+        assert!(
+            offered
+                .iter()
+                .any(|tool| tool.name == "operator_connections.create")
+        );
+        assert!(
+            !offered
+                .iter()
+                .any(|tool| tool.name.starts_with("gateway.put_")
+                    || tool.name.starts_with("gateway.delete_")),
+            "an operators:write caller is offered no gateway write"
+        );
+        let before = gateway.capture_policy().await?;
+        let crossed = refusal(
+            operator_client
+                .call_tool(crate::connectivity::operation(
+                    "gateway.put_capture_policy",
+                    object(serde_json::json!({"mode": "disabled", "payload_fields": []}))?,
+                ))
+                .await,
+        )?;
+        assert!(crossed.contains("operation_unavailable"), "{crossed}");
+        assert_eq!(
+            gateway.capture_policy().await?,
+            before,
+            "the refused cross-group write changed nothing"
+        );
+        operator_client.cancel().await?;
         server.shutdown().await?;
         Ok(())
     }

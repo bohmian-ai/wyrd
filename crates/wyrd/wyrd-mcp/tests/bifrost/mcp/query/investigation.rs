@@ -239,7 +239,8 @@ impl EvidenceInvestigation {
     /// # Errors
     /// Returns malformed fixture arguments or MCP transport failures.
     fn request(name: &str, arguments: &Value) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name.to_owned()).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("tool arguments are an object")?

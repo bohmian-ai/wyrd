@@ -29,7 +29,7 @@ const CHECKED_IN_URL: &str = "https://mlflow.internal.example/mcp";
 pub(crate) const REMOTE_TOOL: &str = "search_runs";
 
 /// The base64 PNG every [`REMOTE_TOOL`] result carries beside its cells.
-pub(crate) const REMOTE_IMAGE: &str = "iVBORw0KGgo=";
+pub(crate) const REMOTE_IMAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 /// Text every [`REMOTE_TOOL`] result carries that its cells do not repeat.
 pub(crate) const REMOTE_NOTE: &str = "runs are provisional until the nightly backfill";

@@ -4,7 +4,6 @@
 //! access token, or a Wyrd API key ingress exchanges for one, reaching the
 //! shared local upstream through the built-in adapters.
 
-
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};

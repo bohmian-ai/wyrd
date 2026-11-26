@@ -458,3 +458,7 @@ apply them (see Implementer invocation), and each Codex task review checks them
 - 2026-11-25, TASK-001 r2 (FIND-TASK-001-17): showing the binding cadence on the Model Drift
   section needs one Card read per owning Service. The maintainer's original ruling, the
   "last 30d" note, is restored; the cadence is not shown.
+- 2026-11-25, maintainer, TASK-004 FIND-8: the Usage chart keeps adaptive units
+  (bytes/kB/MB/GB chosen from the data's range) in place of the mock's fixed GB axis.
+- 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
+  TASK-002 are released against it.

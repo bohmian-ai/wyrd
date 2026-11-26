@@ -147,7 +147,15 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    step identity; selecting another invocation does not misattribute the aggregate.
    Tier: real-server/client plus portable loader/component proof. First failure:
    ordinary output is omitted from completed details presentation.
-   **Evidence:** NOT RUN.
+   **Evidence:** PASS. Commit 91979b0e9. Captured `null` step outputs were
+   decoded as absent (`StepResult.output`, `Option<Value>`); fixed in wyrd-spec
+   with unit test `verification::execution::tests::a_captured_null_output_is_not_a_missing_output`
+   (RED `left: None, right: Some(Null)`, then GREEN; wyrd-spec 817/817). Real-server
+   UI test `ui-library.integration.test.ts` "a completed execution shows each
+   step's captured value apart from publications, through every host" (Node and
+   MCP executors): 0/false/null/list/fanout values in details and each step's
+   "Final step output"; the fanout item 1 invocation keeps its producer while the
+   aggregate stays `[2,4]`; no publication shown. Rendering preceded its test (TDD gap).
 
 2. **The PR opens its exact readable review.** Basis: REQ-025/AC-018 and REQ-002/004/005/012;
    design Reader journey. From actual accepted multi-member/current/historical
@@ -159,7 +167,14 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    another. Preserve independent member verdicts and exact source/result identity.
    Tier: production BFF/browser over real records and portable-host integration.
    First failure: the connected report/findings experience is missing.
-   **Evidence:** NOT RUN.
+   **Evidence:** PARTIAL. Server: `pg_github_delivery` (15/15 PASS) proves the
+   PR execution's selected report, finding placement and pinned PR citations;
+   component: `ui-library.test.ts` review-set and PR tests (12/12 PASS with the
+   report tests). NOT RUN: the production-browser walk from the PR page through
+   the review set into the report and findings with retained source. The TS GitHub
+   mock cannot serve PR file contents in a committed revision (`serveRepository`
+   exists only as another contributor's uncommitted change), so that journey is
+   blocked on it.
 
 3. **Selection, evidence and unavailable states are authoritative.** Basis:
    REQ-024/AC-017 and REQ-005/006/009/014/021; design Authoritative review inspection. Drive the
@@ -173,7 +188,14 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    remain readable; no provider IO, rerun or changed verdict occurs. Tier: existing
    pure selector/source tests plus real-server details and connected UI journeys
    across shipped consumers. First failure: no authoritative UI inspection projection.
-   **Evidence:** NOT RUN.
+   **Evidence:** PASS at server and component tier. wyrd-spec report selector units
+   (5/5); `pg_github_delivery::each_execution_selects_its_report_from_its_accepted_final_outputs`
+   (no report, two envelopes, consumed envelope, fanout, malformed, final repeat,
+   discarded speculation) and `a_code_review_report_becomes_one_check_and_one_comment_review`
+   (commit mismatch, out-of-range and unknown-path anchors; retained source pointer);
+   `ui-library.test.ts` "each review inspection state the server returns reads as
+   itself" and "a code review report reads as findings with retained excerpts".
+   Not separately run: rename/context-offset placement in a browser.
 
 4. **Review content and delivery remain distinct.** Basis: REQ-025/AC-018 and REQ-009/021; design
    Comments and delivery. Open retained reviews with delivery pending/delivered/
@@ -183,7 +205,12 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    neither posts a comment nor changes delivery or verdict. Tier: existing delivery/
    retention server journeys plus actual browser presentation. Existing delivery
    behavior requires regression proof, not duplicate delivery implementation.
-   **Evidence:** NOT RUN.
+   **Evidence:** PASS. `pg_github_delivery` delivery journeys (pending, delivered,
+   permanent refusal, lost answer, removed access, waiting, cancelled, and
+   `a_delivered_execution_reads_the_same_after_queue_cleanup`), 15/15; the main
+   journey asserts feedback and inspection never re-deliver the review or change
+   the outcome. Browser (commit ab31793d1): report content and the GitHub placement
+   line render for a completed execution, and its verdict is unchanged after feedback.
 
 5. **Feedback works on the real finding.** Basis: REQ-027/AC-020 and REQ-014; agreed structured-feedback contract. User and Service principals save,
    reload and revise their own assessment through real server/storage; authorized
@@ -197,7 +224,17 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    matching HTTP/SDK/CLI/MCP operations and the portable/host UI flow. No report,
    verdict or delivery mutation occurs. Tier: real Postgres/server/client journeys
    plus production browser. First failure: durable feedback and controls are absent.
-   **Evidence:** NOT RUN.
+   **Evidence:** PASS. HTTP+MCP: `pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review`
+   (user save, identical replay, conflict without revision, revise, stale conflict,
+   unknown finding, editor read-only, MCP read and save). TS SDK
+   `finding-feedback.test.ts` (1/1) and Python `test_finding_feedback.py` (1/1);
+   MCP journeys 4/4. CLI (commit bb0105162):
+   `github_journey::pg_tests::a_person_assesses_a_review_finding_through_the_cli`
+   (Service principal; replay, conflict, stale, note bound, unknown finding, viewer
+   refused). Browser (commit ab31793d1): required choice, save, reload, revise,
+   stale-page conflict leaves the newer value, viewer's save refused and nothing
+   stored, unknown finding opens nothing, verdict unchanged. Run twice, both PASS.
+   Ruling needed: a viewer sees the form until the server refuses the save.
 
 6. **Retained reads and feedback preserve access boundaries.** Basis: REQ-024/027, AC-017/020 and REQ-003/005/014/021. Reopen actual review/report/
    feedback after queue cleanup and author deactivation. A Repository-authorized
@@ -207,7 +244,15 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    permissions through real reads/writes; metadata/counts/source/feedback do not
    leak. Unavailable evidence is not an empty success or authority to create new
    feedback. Tier: managed-Postgres server/SDK/MCP and connected browser journeys.
-   **Evidence:** NOT RUN.
+   **Evidence:** PASS over HTTP (commit 017e2e3b2):
+   `pg_github_delivery::feedback_keeps_its_boundaries`, called from the main
+   delivery journey. Covers queue cleanup and author revocation, a
+   Repository-only reader (reads, cannot save), and Verifier-only,
+   other-Repository-family and foreign-tenant readers (`EXECUTION_NOT_FOUND` on
+   read and save). Empty targets are refused, the same finding ID on another
+   execution is not found, and no refusal changes the feedback. Mutation check:
+   removing the save authorization fails the journey. NOT RUN: the same boundaries
+   through SDK/MCP and the browser.
 
 7. **Production UI matches the agreed design.** Basis: REQ-026/AC-019 and REQ-004/006/014, AC-009;
    design/mock and agreed severity/highlighting decisions. Capture actual PR and
@@ -218,7 +263,15 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    List any remaining mock differences for maintainer disposition. Tier: brand/
    component checks plus real browser screenshots and visual inspection. A screenshot
    of a mock, gallery or inert fixture does not establish production completion.
-   **Evidence:** NOT RUN.
+   **Evidence:** PARTIAL. Production captures at 1440/390 in light and dark from
+   the browser journey (`execution-report-feedback-saved`, `-viewer`); mock
+   captured with `selfcheck.mjs --shots`. Differences for maintainer ruling:
+   (a) summary counts are inline badges, the mock uses a boxed count grid;
+   (b) the feedback block sits flush with the finding border, the mock indents it
+   with the body; (c) the step graph shows a directly-run completed step as
+   "not run" because direct runs record no invocations. The PR-backed comparison
+   (locations, evidence, suggestions, Reviewed source/GitHub delivery side panels,
+   retained analysis) is NOT RUN, blocked with scenario 2.
 
 8. **Canonical stages demonstrate the delivered UI.** Basis: REQ-028/AC-021 and REQ-017/AC-011;
    design Canonical authored example. Extend the shipped and canonical review with
@@ -231,7 +284,13 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    canonical delivered revision and actual dev pin consistent. Tier: existing
    server/extraction/delivery and canonical app journeys. YAML formatting is not
    proof of execution. This supplies representative records, not a new engine.
-   **Evidence:** NOT RUN.
+   **Evidence:** PARTIAL. `pg_github_delivery::the_review_example_requires_three_sweeps_to_publish_a_finding`,
+   `the_review_example_fails_on_a_high_finding_and_comments_its_fix`, and
+   `the_review_example_cites_the_pinned_pull_request_it_passes` (PASS): real engine
+   and extraction with controlled providers, eight sweeps, critic, two versus
+   three distinct supporters, clean, high and incomplete reports. NOT RUN:
+   duplicate/invalid references, complete candidate accounting in the UI, and
+   canonical revision/dev pin consistency.
 
 9. **Maintainer can inspect implementation through dev:full.** Basis: REQ-029/AC-022 and AC-009. Start normal mise run dev:full
    without external GitHub/model credentials. It automatically executes the local
@@ -244,7 +303,10 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    inserted result or new signup substitutes. Failures stay visible. Tier:
    development startup and actual production browser/backend walkthrough. This is
    one inspection/verification scenario, not TASK-008's primary outcome.
-   **Evidence:** NOT RUN.
+   **Evidence:** NOT RUN. `dev:full` registers the demo repository only against a
+   real GitHub App; running the canonical review automatically needs a GitHub App
+   and model mock inside `dev:full`. Not built: maintainer decision pending (the
+   uncommitted `dev:review` harness uses a test server and is not adopted).
 
 10. **Preserve live acceptance and honest closeout.** Basis: existing AC-009/011
     and TASK-004A's live developer scenario. Record actual GitHub App/installation/

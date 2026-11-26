@@ -1633,20 +1633,17 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
     rows: ['V1', 'V2', 'V3'].map((uid) => [0, 0, 0, 0, uid, '1.0.0', 'Agent', 'a', '1.0.0', 'A1', 'card_Service_support-api_1.0.0', 0, 1, 0, 1, RANGE.to, RANGE.to]),
     terminal: { outcome: 'success', row_count: 3, warnings: [] }
   };
-  // One drift report recorded under owner Service S1.
+  // Drift reports recorded under seven distinct owner Services, more than any per-owner cap: S1–S6 by D1, which the Model's relationships name, and S7 by tail, which they do not.
+  const tail = 'card_Verifier_tail_1.0.0';
   const drift = JSON.stringify({ requirements: [{ id: 'latency', detail: { drift: { verdict: 'Pass', features: { latency: { score: 0.1, threshold: 0.2, verdict: 'Pass' } } } } }] });
   const driftRows = {
     columns: ['verifier_card_uid', 'workload_card_uid', 'binding_id', 'ended_at', 'window_start', 'window_end', 'output'].map((name) => column(name)),
-    rows: [['D1', 'S1', 'binding-1', RANGE.to, RANGE.from, RANGE.to, drift]],
-    terminal: { outcome: 'success', row_count: 1, warnings: [] }
+    rows: [1, 2, 3, 4, 5, 6, 7].map((n) => [n < 7 ? 'D1' : tail, `S${n}`, `binding-${n}`, RANGE.to, RANGE.from, RANGE.to, drift]),
+    terminal: { outcome: 'success', row_count: 7, warnings: [] }
   };
-  const owner = {
-    apiVersion: 'wyrd/v1',
-    kind: 'Service',
-    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
-    spec: { components: [{ alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'drift', version: '1.0.0' }, runs_on: { kind: 'schedule', cron: '0 0 * * *' } }] }] },
-    relationships: { outbound_refs: [{ alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0', uid: 'M1' } }, { ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }], inbound_refs: [] }
-  };
+  // Data's drift read names its baseline Verifier, so only D1's reports can answer it.
+  const baselineOnly = (request: WireRequest) =>
+    request.op === 'bifrost.query' && request.sql.includes('verifier_card_uid IN') ? { ...driftRows, rows: driftRows.rows.filter((row) => row[0] === 'D1') } : driftRows;
   const isVerification = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('grouping(verifier_version)');
   const isActivity = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((workload_card_uid, at)');
   // Home's inventory and Observe reads answer only once its verification and activity reads were issued: neither may wait on them.
@@ -1654,11 +1651,12 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
   const released = new Promise<void>((resolve) => (release = resolve));
   const requests: WireRequest[] = [];
   const answer = (request: WireRequest) => {
-    if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : request.sql.includes('execution_outputs') ? driftRows : EMPTY };
+    if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : request.sql.includes('execution_outputs') ? baselineOnly(request) : EMPTY };
     if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
-    if (request.op === 'cards.get_by_uid') return { ok: true, value: owner };
-    if (request.op === 'cards.list')
-      return { ok: true, value: { items: request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : [], next_cursor: null } };
+    if (request.op === 'cards.list') {
+      const items = request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : request.filter?.includes(tail) ? [summary('1.0.0', 'active', 'Verifier', 'tail')] : [];
+      return { ok: true, value: { items, next_cursor: null } };
+    }
     return { ok: false, problem: notFound };
   };
   const executor: Executor = {
@@ -1722,10 +1720,12 @@ test('Home, Service, Model and Data overviews read Bifrost a fixed number of tim
       spec: {},
       relationships: { outbound_refs: [], inbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
     }) as never;
-  // Drift once, and spans, logs and metric points in one read; the one owner Service the drift names is read once for its binding.
+  // Drift once, and spans, logs and metric points in one read. Seven owners read no owner Card: the only Card read names the one Verifier the relationships do not.
   let sections: Awaited<ReturnType<typeof loadSubjectSections>>;
-  expect(await issued(async () => (sections = await loadSubjectSections(context, subject('Model'))))).toEqual({ queries: 2, cards: ['cards.get_by_uid'] });
-  expect(sections!.bindings['S1:D1']).toEqual({ state: 'populated', data: { service: { kind: 'Service', name: 'support-api', version: '1.0.0', uid: 'S1' }, runsOn: 'schedule 0 0 * * *' } });
+  expect(await issued(async () => (sections = await loadSubjectSections(context, subject('Model'))))).toEqual({ queries: 2, cards: ['cards.list'] });
+  expect(requests.find((request) => request.op === 'cards.list')).toMatchObject({ kind: 'Verifier', filter: `card_uid in ["${tail}"]`, limit: 1 });
+  expect(sections!.drift.state === 'populated' && sections!.drift.data.map((window) => window.workload_card_uid)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
+  expect(Object.fromEntries(Object.entries(sections!.verifiers).map(([uid, ref]) => [uid, ref.name]))).toEqual({ D1: 'drift', [tail]: 'tail' });
   expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: [] });
 });
 
@@ -1869,7 +1869,6 @@ test('a Data Schema shows every check that judged a column, each with its own la
     drift: { state: 'populated', data: drift, query: noQuery },
     driftWindow: RANGE,
     verifiers: { D1: { kind: 'Verifier', name: 'shape-drift', version: '1.0.0', uid: 'D1' }, D2: { kind: 'Verifier', name: 'tail-drift', version: '1.0.0', uid: 'D2' } },
-    bindings: {},
     telemetry: undefined,
     telemetryWindow: RANGE
   };

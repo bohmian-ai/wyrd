@@ -4992,8 +4992,8 @@ judged('Model and Data pages show their declaration, then only the drift and tel
     expect(drift).toContain(`threshold ${feature.threshold.toFixed(3)}`);
     expect(drift).toContain(feature.verdict);
     expect(drift).toContain('latency-drift');
-    // The Drift note names where the series ran: its Verifier, the Service binding it and the binding's declared cadence.
-    expect(await text(/^Drift/)).toContain('latency-drift · bound on Service assistant · schedule 0 0 * * *');
+    // The Drift note states the read horizon; the Verifier is named by the series itself.
+    expect(await text(/^Drift/)).toContain('reported by the Verifiers judging this Model · last 30d');
     // The Model plot draws the recorded scores only: no threshold line.
     expect(await page.locator('[data-feature="latency"] svg .threshold').count()).toBe(0);
     const source = new URL((await page.getByRole('region', { name: /^Drift/ }).getByRole('link', { name: 'Open in Query ↗' }).getAttribute('href')) ?? '', bff.url);

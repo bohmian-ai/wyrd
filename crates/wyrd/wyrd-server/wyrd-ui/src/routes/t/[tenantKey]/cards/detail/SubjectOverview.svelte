@@ -10,7 +10,7 @@
   import type { CardTypes } from 'wyrd-ai';
   import { writeDetail } from '$lib/cards-host';
   import { queryHref, type DriftWindow, type Query } from '$lib/overview';
-  import { DRIFT_WINDOW, TELEMETRY_WINDOW, driftBindingKey, type SubjectSections } from '$lib/subject-host';
+  import { DRIFT_WINDOW, TELEMETRY_WINDOW, type SubjectSections } from '$lib/subject-host';
   import Vitals from '$lib/Vitals.svelte';
 
   interface Props {
@@ -55,32 +55,6 @@
   const latest = (column: string) => features.filter((each) => each.feature === column).map((each) => each.windows.at(-1)!);
   const verifier = (uid: string) => sections?.verifiers[uid];
 
-  /**
-   * Where each Model drift series ran, as its owner Service declares it: the
-   * Verifier, the Service it is bound on and the binding's cadence. A refused
-   * or missing context says so; the read horizon is the source line's.
-   */
-  const driftContext = $derived.by(() => {
-    if (drift?.state !== 'populated' || !sections) return '';
-    const said = new Map<string, string>();
-    for (const window of drift.data) {
-      const key = driftBindingKey(window);
-      if (said.has(key)) continue;
-      const name = verifier(window.verifier_card_uid)?.name ?? window.verifier_card_uid;
-      const binding = sections.bindings[key];
-      said.set(
-        key,
-        !window.workload_card_uid || !binding
-          ? `${name} · no binding owner recorded`
-          : binding.state === 'populated'
-            ? `${name} · bound on Service ${binding.data.service.name} · ${binding.data.runsOn ?? 'binding not declared'}`
-            : binding.state === 'denied' || binding.state === 'error'
-              ? `${name} · binding context unavailable (${binding.problem.code})`
-              : name
-      );
-    }
-    return [...said.values()].join('; ');
-  });
   const tone = (verdict: string) => (verdict === 'Drift' || verdict === 'Failed' ? ('danger' as const) : verdict === 'NoDrift' || verdict === 'Passed' ? ('ok' as const) : ('neutral' as const));
   const score = (value: number | null) => (value === null ? '—' : value.toFixed(3));
   const method = (window: DriftWindow) => window.method ?? 'drift';
@@ -143,7 +117,7 @@
     {/if}
     {#if telemetry}{@render source('traces.spans, logs.records, metrics.points WHERE subject_card_uid = this Model', telemetry.query)}{/if}
   </Panel>
-  <Panel title="Drift" note={driftContext || undefined}>
+  <Panel title="Drift" note="reported by the Verifiers judging this Model · last {DRIFT_WINDOW}">
     {#if drift?.state === 'populated'}
       {#each features as feature (`${feature.verifier}:${feature.requirement}:${feature.feature}`)}
         {@const newest = feature.windows.at(-1)!}

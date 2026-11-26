@@ -8,12 +8,13 @@
 //! of the work, and translating public [`WyrdError`] values into
 //! protocol-correct MCP errors.
 //!
-//! The production catalog exposes three read-only Bifrost tools for table
-//! discovery, schema/layout description, and bounded terminal-safe queries,
-//! the Card read, Verification status, Operator connection, and tenant
-//! gateway read tools, and per-caller write tools for credential revocation,
-//! manual Verifier runs, Operator connection management, and tenant gateway
-//! administration.
+//! `tools/list` advertises a compact catalog: seven direct investigation
+//! tools (`wyrd.guide`, `cards.list`, `cards.get`, `bifrost.list_tables`,
+//! `bifrost.describe_table`, `bifrost.query`, `verification.get_execution`)
+//! plus `wyrd.search_operations`, `wyrd.describe_operation`, `wyrd.read`,
+//! and, for a caller qualifying for any mutation, `wyrd.write`. Every other
+//! existing operation keeps its ID and is discovered and invoked on demand
+//! through those (see [`discovery`]), with its own authorization and audit.
 //! A test-support context probe is available only through explicit fixture opt-in.
 
 use std::borrow::Cow;
@@ -66,6 +67,7 @@ impl Mcp {
 
 pub(crate) mod bifrost;
 pub(crate) mod cards;
+mod discovery;
 pub(crate) mod experiments;
 pub mod external;
 mod gateway;
@@ -169,34 +171,12 @@ impl WyrdMcpHandler {
         Ok(Caller::from_authenticated(&principal, request_id))
     }
 
-    /// The tools this handler advertises to every authenticated caller.
-    ///
-    /// Ordinary startup — production and an ordinary `WyrdTestServer` alike —
-    /// advertises the three read-only Bifrost tools, the read-only principal
-    /// credential listing, the Card, Verification, Experiment tracking, Operator
-    /// connection and GitHub connection read tools, and the gateway tools, whose replacement and delete
-    /// operations require explicit gateway write or delete scopes at dispatch.
-    /// Principal write tools are per caller and the test-support probe is
-    /// opt-in, so neither belongs here.
-    fn catalog() -> Vec<Tool> {
-        let mut catalog = bifrost::descriptors();
-        catalog.extend(principals::descriptors_unscoped());
-        catalog.extend(cards::descriptors());
-        catalog.extend(verification::descriptors_unscoped());
-        catalog.extend(experiments::descriptors_unscoped());
-        catalog.extend(operators::descriptors_unscoped());
-        catalog.extend(github::descriptors_unscoped());
-        catalog.extend(gateway::descriptors_unscoped());
-        catalog.push(guide::descriptor());
-        catalog
-    }
-
     /// The test-support context probe, when this server opted into it.
     ///
-    /// Kept out of [`Self::catalog`] so the probe trails the complete shipped
-    /// catalog — read tools, then the caller's write tools — rather than
-    /// splitting it. Compiling `test-support` is not enough to expose it; a
-    /// test server must ask for it explicitly.
+    /// Kept out of the operation catalog, so it is never searchable or
+    /// dispatchable, and trails the advertised tools. Compiling
+    /// `test-support` is not enough to expose it; a test server must ask for
+    /// it explicitly.
     fn probe_descriptors(&self) -> Vec<Tool> {
         #[cfg(feature = "test-support")]
         if self.state.test_hooks.mcp_context_probe {
@@ -217,7 +197,7 @@ impl ServerHandler for WyrdMcpHandler {
                 .build(),
         );
         info.protocol_version = WYRD_MCP_PROTOCOL_VERSION;
-        info.instructions = Some(r#"New to Wyrd? The setup prompt adds Wyrd to the current project and confirms a first verification. Call wyrd.guide {"topic":"start"} for the Declare -> Observe -> Verify workflow on an application you own, then use tools/list for the current caller-dependent tool catalog and schemas. Call wyrd.guide with overview, cards, verification, or bifrost_sql for investigation workflows. Discovery grants no permission; attribute answers to exact evidence and report refusals or incomplete queries."#.to_owned());
+        info.instructions = Some(r#"New to Wyrd? The setup prompt adds Wyrd to the current project and confirms a first verification. Call wyrd.guide {"topic":"start"} for the Declare -> Observe -> Verify workflow on an application you own, then use the direct tools, or wyrd.search_operations -> wyrd.describe_operation -> wyrd.read or wyrd.write for every other operation, such as execution details, history, Experiments, and administration. Call wyrd.guide with overview, cards, verification, or bifrost_sql for investigation workflows. Discovery grants no permission; attribute answers to exact evidence and report refusals or incomplete queries."#.to_owned());
         info
     }
 
@@ -226,24 +206,16 @@ impl ServerHandler for WyrdMcpHandler {
         Cow::Owned(vec![WYRD_MCP_PROTOCOL_VERSION])
     }
 
-    /// Resolve only tools in this process's configured Wyrd catalog.
+    /// Resolve only tools this process may advertise.
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        Self::catalog()
-            .into_iter()
-            .chain(principals::write_descriptors())
-            .chain(principals::admin_descriptors())
-            .chain(verification::write_descriptors())
-            .chain(verification::approve_descriptors())
-            .chain(experiments::write_descriptors())
-            .chain(operators::write_descriptors())
-            .chain(github::write_descriptors())
-            .chain(github::review_descriptors())
-            .chain(gateway::descriptors())
-            .chain(self.probe_descriptors())
-            .find(|tool| tool.name == name)
+        discovery::descriptor(name).or_else(|| {
+            self.probe_descriptors()
+                .into_iter()
+                .find(|tool| tool.name == name)
+        })
     }
 
-    /// Return the complete bounded catalog after public-edge authentication.
+    /// Return the compact catalog after public-edge authentication.
     ///
     /// # Errors
     /// This hook is infallible; authentication failures are handled by the
@@ -253,36 +225,11 @@ impl ServerHandler for WyrdMcpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        // The advertised catalog is per caller, not per process: a write tool
-        // appears only to a caller whose verified token already carries the
-        // permission it needs. An agent therefore never discovers a capability
-        // it cannot use, and naming one anyway is still refused at dispatch.
-        let mut catalog = Self::catalog();
-        if let Ok(caller) = Self::caller(&context) {
-            if principals::may_administer(&caller) {
-                catalog.extend(principals::write_descriptors());
-            }
-            if principals::may_administer_tenant(&caller) {
-                catalog.extend(principals::admin_descriptors());
-            }
-            if verification::may_run_verifiers(&caller) {
-                catalog.extend(verification::write_descriptors());
-                catalog.extend(github::review_descriptors());
-            }
-            if verification::may_approve(&caller) {
-                catalog.extend(verification::approve_descriptors());
-            }
-            if experiments::may_record(&caller) {
-                catalog.extend(experiments::write_descriptors());
-            }
-            if operators::may_manage(&caller) {
-                catalog.extend(operators::write_descriptors());
-            }
-            if github::may_manage(&caller) {
-                catalog.extend(github::write_descriptors());
-            }
-            catalog.extend(gateway::write_descriptors(&caller));
-        }
+        // The advertised catalog is per caller only in `wyrd.write`, shown
+        // when the verified token qualifies for any existing mutation; every
+        // operation behind it still authorizes its exact target at dispatch.
+        let caller = Self::caller(&context).ok();
+        let mut catalog = discovery::advertised(caller.as_ref());
         catalog.extend(self.probe_descriptors());
         // Protocol 2026-07-28 requires cache metadata on list results. The
         // catalog depends on the caller's permissions, which can change at
@@ -368,96 +315,145 @@ impl WyrdMcpHandler {
                 .map(CallToolResponse::Complete)
                 .map_err(wyrd_error_to_mcp);
         }
-        // Every Bifrost tool holds an MCP tracker token for its whole path, so
+        // Every tool holds an MCP tracker token for its whole path, so
         // process shutdown waits for the work it cancelled rather than racing
         // the result back out.
         let _token = self.state.mcp.tasks.token();
-        let outcome = match request.name.as_ref() {
+        let name: &str = request.name.as_ref();
+        let outcome = match name {
+            discovery::SEARCH => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                discovery::search(&caller, request.arguments)
+            }
+            discovery::DESCRIBE => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                discovery::describe(&caller, request.arguments)
+            }
+            discovery::READ | discovery::WRITE => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let effect = if name == discovery::READ {
+                    wyrd_spec::discovery::Effect::Read
+                } else {
+                    wyrd_spec::discovery::Effect::Write
+                };
+                let (operation, arguments) =
+                    discovery::envelope(name, effect, &caller, request.arguments)?;
+                self.invoke_operation(&operation, Some(arguments), &context)
+                    .await
+            }
+            direct if discovery::DIRECT.contains(&direct) => {
+                self.invoke_operation(direct, request.arguments, &context)
+                    .await
+            }
+            unknown => Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown Wyrd MCP tool: {unknown}"),
+                None,
+            )),
+        }?;
+        Ok(CallToolResponse::Complete(outcome))
+    }
+
+    /// Run catalogued operation `name` with `arguments` through its existing
+    /// typed adapter, which authorizes, audits, and decodes them as it does
+    /// for any caller.
+    ///
+    /// # Errors
+    /// Returns invalid parameters for an uncatalogued name, mapped context
+    /// errors when trusted extensions are missing, or the owning operation's
+    /// protocol error. Domain failures remain structured tool results.
+    async fn invoke_operation(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match name {
             guide::GUIDE => {
-                let _caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                guide::invoke(request.arguments).map_err(wyrd_error_to_mcp)
+                let _caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                guide::invoke(arguments).map_err(wyrd_error_to_mcp)
             }
             bifrost::LIST_TABLES => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.list_tables(caller, request.arguments).await
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.list_tables(caller, arguments).await
             }
             bifrost::DESCRIBE_TABLE => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.describe_table(caller, request.arguments).await
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.describe_table(caller, arguments).await
             }
             bifrost::QUERY => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.query(caller, request.arguments, &context).await
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.query(caller, arguments, context).await
             }
             bifrost::VALIDATE_PREDICATE => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.validate_predicate(caller, request.arguments).await
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.validate_predicate(caller, arguments).await
             }
             principals::LIST_CREDENTIALS => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_list_credentials(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_list_credentials(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             principals::ME => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_me(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_me(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             principals::REVOKE_CREDENTIAL => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // No scope check here. The operation this dispatches to
                 // authorizes the same permission and records that decision in
                 // the transaction that acts on it; a second check in front of
                 // it would refuse identically while auditing nothing, so it
                 // would only be a place for the two to drift apart.
-                self.mcp_revoke_credential(caller, request.arguments)
+                self.mcp_revoke_credential(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             principals::SET_WORKLOAD_RESTRICTION => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // As above: the operation authorizes and audits tenant
                 // administration itself.
-                self.mcp_set_workload_restriction(caller, request.arguments)
+                self.mcp_set_workload_restriction(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             name if principals::ACCESS_TOOLS.contains(&name) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // As above: each operation authorizes and audits itself.
-                self.mcp_access(name, caller, request.arguments)
+                self.mcp_access(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             cards::GET => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_get_card(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_get_card(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             cards::LIST => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_list_cards(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_list_cards(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             verification::GET_BINDING => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_get_binding(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_get_binding(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             verification::GET_EXECUTION => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_get_execution(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_get_execution(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             verification::GET_EXECUTION_DETAILS => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_get_execution_details(caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_get_execution_details(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
@@ -465,8 +461,8 @@ impl WyrdMcpHandler {
             | verification::LIST_PUBLICATIONS
             | verification::GET_PUBLICATION
             | verification::DOWNLOAD_PUBLICATION) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.mcp_verification_inspect(name, caller, request.arguments)
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_verification_inspect(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
@@ -476,50 +472,47 @@ impl WyrdMcpHandler {
             | verification::ENQUEUE
             | verification::CANCEL
             | verification::DECIDE_APPROVAL) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation, like revocation.
-                self.mcp_verification_write(name, caller, request.arguments)
+                self.mcp_verification_write(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             name if experiments::TOOLS.contains(&name) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation.
-                self.mcp_experiments(name, caller, request.arguments)
+                self.mcp_experiments(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             name if gateway::TOOLS.contains(&name) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
-                self.gateway_tool(name, caller, request.arguments).await
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.gateway_tool(name, caller, arguments).await
             }
             name @ (operators::LIST
             | operators::GET
             | operators::CREATE
             | operators::UPDATE
             | operators::DISABLE) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation, like revocation.
-                self.mcp_operator_connections(name, caller, request.arguments)
+                self.mcp_operator_connections(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
             name @ (github::GET | github::CONNECT | github::DISCONNECT | github::REVIEW) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation.
-                self.mcp_github(name, caller, request.arguments)
+                self.mcp_github(name, caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
-            unknown => {
-                return Err(ErrorData::new(
-                    ErrorCode::INVALID_PARAMS,
-                    format!("unknown Wyrd MCP tool: {unknown}"),
-                    None,
-                ));
-            }
-        };
-        outcome.map(CallToolResponse::Complete)
+            unknown => Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown Wyrd MCP operation: {unknown}"),
+                None,
+            )),
+        }
     }
 }
 
@@ -591,35 +584,28 @@ pub(crate) fn wyrd_error_to_mcp(error: WyrdError) -> ErrorData {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WyrdMcpHandler, experiments, gateway, github, operators, principals, verification,
-    };
+    use super::{discovery, operators};
 
     /// Top-level input keywords OpenAI function tools refuse, rejecting the
     /// whole tool list when any advertised tool carries one.
     const ROOT_COMBINATORS: [&str; 6] = ["oneOf", "anyOf", "allOf", "enum", "const", "not"];
 
-    /// Proves every tool a caller holding every scope can be shown has a plain
-    /// object input root and an object output root, so common MCP clients and
-    /// model tool-calling accept the complete catalog.
+    /// Proves every advertised tool and every on-demand operation has a
+    /// plain object input root and an object output root, so common MCP
+    /// clients and model tool-calling accept the facade and the schemas
+    /// `wyrd.describe_operation` returns.
     ///
     /// # Panics
     ///
-    /// Panics when the operator connection create tool is missing from the
-    /// catalog, or when any tool's input or output root is not a plain object.
+    /// Panics when the operator connection create operation is missing from
+    /// the catalog, or when any input or output root is not a plain object.
     #[test]
     fn every_tool_schema_is_accepted_by_common_tool_callers() {
-        let catalog: Vec<_> = WyrdMcpHandler::catalog()
-            .into_iter()
-            .chain(principals::write_descriptors())
-            .chain(principals::admin_descriptors())
-            .chain(verification::write_descriptors())
-            .chain(verification::approve_descriptors())
-            .chain(experiments::write_descriptors())
-            .chain(operators::write_descriptors())
-            .chain(github::write_descriptors())
-            .chain(github::review_descriptors())
-            .chain(gateway::descriptors())
+        let catalog: Vec<_> = discovery::operations()
+            .iter()
+            .map(|(_, op)| op.tool.clone())
+            .chain(discovery::advertised(None))
+            .chain(discovery::descriptor(discovery::WRITE))
             .collect();
         assert!(catalog.iter().any(|tool| tool.name == operators::CREATE));
         for tool in &catalog {

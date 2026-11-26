@@ -24,7 +24,7 @@ pub(super) fn descriptor() -> Tool {
         "Guide Wyrd onboarding or an investigation",
         "Explain the start onboarding workflow, or the overview, cards, verification, or \
          bifrost_sql investigation workflows, with bounded tool examples. Contains no tenant data and grants no permissions. Replace example \
-         placeholders with exact discovered identifiers; consult tools/list for current schemas.",
+         placeholders with exact discovered identifiers; an example naming wyrd.read passes {operation, arguments}, and wyrd.describe_operation returns that operation's exact schema.",
         true,
     )
 }
@@ -100,6 +100,15 @@ fn example(tool: &str, purpose: &str, arguments: Value) -> GuideExample {
     }
 }
 
+/// An example invoking on-demand read `operation` through `wyrd.read`.
+fn read_example(operation: &str, purpose: &str, arguments: Value) -> GuideExample {
+    example(
+        super::discovery::READ,
+        purpose,
+        json!({ "operation": operation, "arguments": arguments }),
+    )
+}
+
 /// A bounded SQL example uses Oracle's existing result ceilings.
 fn sql_example(purpose: &str, sql: &str) -> GuideExample {
     example(
@@ -149,16 +158,28 @@ fn response(topic: GuideTopic) -> GuideResponse {
         ),
         GuideTopic::Overview => (
             vec![
-                "Use tools/list to inspect the current caller-dependent catalog and each tool's input/output schema. Discovery does not grant permission; a named call can still be refused.",
+                "tools/list advertises the direct tools wyrd.guide, cards.list, cards.get, bifrost.list_tables, bifrost.describe_table, bifrost.query, and verification.get_execution. Every other operation, such as execution details and history, publications, Experiments, principals, Operator and GitHub connections, and gateway administration, is found with wyrd.search_operations (query words, namespace, or effect), inspected with wyrd.describe_operation for its exact input_schema, and called with wyrd.read or, for a caller with a write scope, wyrd.write as {operation, arguments}. Discovery does not grant permission; a call can still be refused.",
                 "For a Service name, start with cards.list. For a request or trace, discover and describe Bifrost tables. For a Verifier execution, read verification.get_execution. Choose the investigation path from the evidence.",
-                "Use wyrd.guide topic start to declare, observe, and verify an application, and topics cards, verification, and bifrost_sql for those investigations. Consult tool descriptors for principal credentials, Operator connections, and gateway administration.",
+                "Use wyrd.guide topic start to declare, observe, and verify an application, and topics cards, verification, and bifrost_sql for those investigations. Search operations for principal credentials, Operator connections, and gateway administration.",
                 "Cite exact Card UIDs and versions, result IDs, table names, and returned rows. State empty evidence, uncertainty, refusals, and failed queries explicitly.",
             ],
-            vec![example(
-                GUIDE,
-                "Learn bounded SQL",
-                json!({ "topic": "bifrost_sql" }),
-            )],
+            vec![
+                example(
+                    GUIDE,
+                    "Learn bounded SQL",
+                    json!({ "topic": "bifrost_sql" }),
+                ),
+                example(
+                    super::discovery::SEARCH,
+                    "Find execution history operations",
+                    json!({ "query": "execution invocations", "namespace": "verification" }),
+                ),
+                example(
+                    super::discovery::DESCRIBE,
+                    "Read one operation's exact argument schema",
+                    json!({ "operation": "verification.get_execution_details" }),
+                ),
+            ],
         ),
         GuideTopic::Cards => (
             vec![
@@ -182,7 +203,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
         ),
         GuideTopic::Verification => (
             vec![
-                "Read the owner Card's status.verification.binding_ids and call verification.get_binding for the exact owner, subject, Verifier, readiness, and last_execution_id.",
+                "Only verification.get_execution is a direct tool; call the other verification operations named here through wyrd.read or wyrd.write as {operation, arguments}, after wyrd.describe_operation shows their exact arguments. Read the owner Card's status.verification.binding_ids and call verification.get_binding for the exact owner, subject, Verifier, readiness, and last_execution_id.",
                 "Call verification.get_execution for execution status, its result, execution errors, and Operator dispatches. A failed judgment differs from an execution failure. Pending, errored, and timed-out executions do not establish a completed judgment. A just-enqueued execution may read as not found until the queue accepts it. Its result is the compact decision: the verdict and each requirement's outcome, reason, actual, citations, data, and detail. Call verification.get_execution_details only to read what a completed execution ran: each requirement's authored check and provenance, its steps, and its pinned evidence.",
                 "Persisted judgment history lives in Bifrost SQL: query bifrost.verification.results by result_id, or by exact subject_card_uid or workload_card_uid within a suitable time window. The summary holds no payload: read requirement and step detail, including Drift feature scores, from bifrost.verification.execution_outputs by matching result_id, and the execution's inputs from bifrost.verification.execution_inputs by matching execution_id.",
                 "subject_card_uid identifies the Card verified, workload_card_uid the owner Service, and verifier_card_uid the Verifier; sub_principal_id and act_principal_id record who the work was for and who performed it. Verification details follow table query permission. Gateway request/response payload columns additionally require gateway_payload:read. Empty evidence is not proof of a passing judgment.",
@@ -192,7 +213,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
                 "A Verifier step with action {kind: approval, message} waits for a person. The execution reads as status waiting and lists each reached occurrence in approvals with its approval_id, step_id, message and status pending; independent work keeps running, and the occurrence expires with the execution's original deadline (no actor). verification.decide_approval approves or rejects one pending occurrence with an optional reason and needs verifier:approve on the execution's Verifier and executions:read on its trusted parent, the Repository for pull request work; the receipt returns once the decision is durable and the same execution continues. The step's output is the receipt, so a requirement asserting steps.<id>.output.status equals approved passes only an approval; a rejection fails it as a verdict. The same decision and reason by the same person replays; anything else is refused as approval not pending.",
             ],
             vec![
-                example(
+                read_example(
                     "verification.get_binding",
                     "Read a discovered binding",
                     json!({ "binding_id": "<binding_id>" }),
@@ -202,7 +223,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
                     "Read an execution's status and result",
                     json!({ "execution_id": "<execution_id>" }),
                 ),
-                example(
+                read_example(
                     "verification.get_execution_details",
                     "Read what a completed execution ran",
                     json!({ "execution_id": "<execution_id>" }),
@@ -232,7 +253,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
                     "Read telemetry fields and types",
                     json!({ "namespace": "bifrost.traces", "name": "spans" }),
                 ),
-                example(
+                read_example(
                     "bifrost.validate_predicate",
                     "Check a WHERE filter before using it",
                     json!({ "namespace": "bifrost.logs", "name": "records", "expression": "severity_number >= 17" }),

@@ -167,7 +167,7 @@ impl Effect {
 ///
 /// Panics if an input schema is not a JSON object, which the static literals
 /// and derived request-struct schemas never are.
-fn gated() -> Vec<(Tool, Permission)> {
+pub(super) fn gated() -> Vec<(Tool, Permission)> {
     [
         (
             LIST_CREDENTIALS,
@@ -349,54 +349,6 @@ fn gated() -> Vec<(Tool, Permission)> {
         (tool, permission)
     })
     .collect()
-}
-
-/// Every gateway tool in [`TOOLS`] order, for name resolution and catalog checks.
-///
-/// # Panics
-///
-/// Panics, through [`gated`], if a gateway input schema is not a JSON object,
-/// which the static literals and derived request-struct schemas never are.
-#[must_use]
-pub(super) fn descriptors() -> Vec<Tool> {
-    gated().into_iter().map(|(tool, _)| tool).collect()
-}
-
-/// The gateway read tools every authenticated caller may be shown.
-///
-/// # Panics
-///
-/// Panics, through [`gated`], if a gateway input schema is not a JSON object,
-/// which the static literals and derived request-struct schemas never are.
-#[must_use]
-pub(super) fn descriptors_unscoped() -> Vec<Tool> {
-    gated()
-        .into_iter()
-        .filter(|(_, permission)| *permission == Permission::gateway_read())
-        .map(|(tool, _)| tool)
-        .collect()
-}
-
-/// The gateway write, revoke, reset, and delete tools shown to `caller`.
-///
-/// A tool is listed only when the caller's verified permissions already grant
-/// what its operation enforces, so an agent is never offered a change it
-/// cannot make.
-///
-/// # Panics
-///
-/// Panics, through [`gated`], if a gateway input schema is not a JSON object,
-/// which the static literals and derived request-struct schemas never are.
-#[must_use]
-pub(super) fn write_descriptors(caller: &Caller) -> Vec<Tool> {
-    gated()
-        .into_iter()
-        .filter(|(_, permission)| {
-            *permission != Permission::gateway_read()
-                && caller.principal.effective_permissions.contains(permission)
-        })
-        .map(|(tool, _)| tool)
-        .collect()
 }
 
 impl WyrdMcpHandler {
@@ -628,7 +580,9 @@ async fn structured<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{TOOLS, descriptors};
+    use rmcp::model::Tool;
+
+    use super::{TOOLS, gated};
 
     /// Proves the catalog advertises every gateway tool once, in order, with
     /// object input schemas and effect annotations matching its operation.
@@ -643,7 +597,7 @@ mod tests {
     /// schema title or required fields.
     #[test]
     fn gateway_catalog_annotates_every_administration_operation() {
-        let tools = descriptors();
+        let tools: Vec<Tool> = gated().into_iter().map(|(tool, _)| tool).collect();
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert_eq!(names, TOOLS);
         for tool in &tools {

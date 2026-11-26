@@ -27,11 +27,13 @@ export interface ActionItem extends Attention {
 
 /**
  * Home for this tenant's viewer. The Card inventory, the Service families and
- * the last hour of spans are read at once; then, for the listed Services, one
- * verification read gives both the failed groups and each Service's verdicts,
- * beside one read of their root-span activity. One refused or failed read is
- * its sections' state only. A session without a server client (local
- * development sign-in) reads nothing.
+ * the last hour of spans are requested at once. As soon as the Service
+ * listing arrives, one verification read for the listed Services gives both
+ * the failed groups and each Service's verdicts, beside one read of their
+ * root-span activity; the failed groups' Verifiers are named as soon as that
+ * read arrives. Neither waits for the inventory or Observe. One refused or
+ * failed read is its sections' state only. A session without a server client
+ * (local development sign-in) reads nothing.
  */
 export const load: PageServerLoad = async ({ locals, request }) => {
   const session = locals.browserSession;
@@ -41,13 +43,9 @@ export const load: PageServerLoad = async ({ locals, request }) => {
   const window = resolveRange({ last: HOME_WINDOW }, now);
   const observeWindow = resolveRange({ last: OBSERVE_WINDOW }, now);
 
-  const [inventoryRead, servicesRead, observe] = await Promise.all([
-    context.executor.run([{ op: 'cards.inventory' }], request.signal).then(([read]) => read),
-    context.executor.run([{ op: 'cards.list', kind: 'Service', limit: 200 }], request.signal).then(([read]) => read),
-    readObserved(context, observeWindow, bucketFor(observeWindow))
-  ]);
-
-  const inventory: Loaded<CardTypes.CardInventoryResponse> = inventoryRead.ok ? { state: 'populated', data: inventoryRead.value } : failed(inventoryRead.problem);
+  const inventoryRead = context.executor.run([{ op: 'cards.inventory' }], request.signal).then(([read]) => read);
+  const observed = readObserved(context, observeWindow, bucketFor(observeWindow));
+  const [servicesRead] = await context.executor.run([{ op: 'cards.list', kind: 'Service', limit: 200 }], request.signal);
 
   // The newest readable version of each family, newest family first; a refused listing lists none.
   const newest = new Map<string, CardSummary>();
@@ -58,11 +56,17 @@ export const load: PageServerLoad = async ({ locals, request }) => {
   const families = [...newest.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const shown = families.slice(0, HOME_SERVICES);
   const uids = shown.map((card) => card.card_uid);
-  const [{ query: verificationQuery, ...verification }, { query: activityQuery, ...activity }] = await Promise.all([
-    readVerification(context, window, { by: { workload_card_uid: uids } }),
-    readActivity(context, window, bucketFor(window), uids)
+  const verificationRead = readVerification(context, window, { by: { workload: uids } });
+  const attentionRead = verificationRead.then((read) => (read.state === 'populated' ? actions(context, read.data.attention, shown) : read.state === 'empty' ? { ...read, data: [] } : read));
+  const [{ query: verificationQuery, ...verification }, { query: activityQuery, ...activity }, attention, inventoryResult, observe] = await Promise.all([
+    verificationRead,
+    readActivity(context, window, bucketFor(window), uids),
+    attentionRead,
+    inventoryRead,
+    observed
   ]);
 
+  const inventory: Loaded<CardTypes.CardInventoryResponse> = inventoryResult.ok ? { state: 'populated', data: inventoryResult.value } : failed(inventoryResult.problem);
   let services: Loaded<{ readonly rows: readonly ServiceRow[]; readonly families: number; readonly truncated: boolean }>;
   // A refused activity or verdict read is said beside the rows, never drawn as no activity.
   const signals = [activity, verification].find((read) => read.state === 'denied' || read.state === 'error') as Extract<Loaded<never>, { state: 'denied' | 'error' }> | undefined;
@@ -71,12 +75,11 @@ export const load: PageServerLoad = async ({ locals, request }) => {
     const rows = shown.map((card) => ({
       card,
       activity: activity.state === 'populated' ? activity.data.get(card.card_uid) : undefined,
-      verdicts: verification.state === 'populated' ? verification.data.verdicts.workload_card_uid.get(card.card_uid) : undefined
+      verdicts: verification.state === 'populated' ? verification.data.verdicts.workload.get(card.card_uid) : undefined
     }));
     const data = { rows, families: families.length, truncated: servicesRead.value.next_cursor != null };
     services = rows.length ? { state: 'populated', data } : { state: 'empty', data, reason: 'No Service Card is registered that you may read.' };
   }
-  const attention = verification.state === 'populated' ? await actions(context, verification.data.attention, shown) : verification.state === 'empty' ? { ...verification, data: [] } : verification;
   const queries: Readonly<Record<'attention' | 'services', Query>> = { attention: verificationQuery, services: activityQuery };
   return { home: { window, checked: new Date(now).toISOString(), inventory, services, signals, attention, observe, queries } };
 };

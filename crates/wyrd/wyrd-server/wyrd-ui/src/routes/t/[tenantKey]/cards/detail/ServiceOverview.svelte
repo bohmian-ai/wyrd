@@ -10,7 +10,7 @@
   import { EmptyState, Panel, StatusPill, fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui';
   import type { CardTypes } from 'wyrd-ai';
   import { writeDetail } from '$lib/cards-host';
-  import { failedHref, queryHref, type ComponentActivity, type Verdicts } from '$lib/overview';
+  import { failedHref, occurrenceKey, queryHref, type GatewayUse, type Verdicts } from '$lib/overview';
   import { SERVICE_WINDOW, type ServiceSections, type ServiceSelection } from '$lib/service-host';
   import Vitals from '$lib/Vitals.svelte';
 
@@ -33,8 +33,13 @@
   /** The component each recorded subject UID names, for the By component rows. */
   const byUid = $derived(new Map(components.flatMap((component) => (component.uid ? [[component.uid, component] as const] : []))));
   const failing = $derived(sections.attention.state === 'populated' ? sections.attention.data.length : 0);
-  const telemetry = $derived(sections.telemetry.read);
-  const whole = $derived(telemetry.state === 'populated' ? telemetry.data.service : undefined);
+  const { spans, logs, gateway } = $derived(sections.telemetry);
+  const spanRows = $derived(spans.state === 'populated' ? spans.data.bySubject : undefined);
+  const callRows = $derived(gateway.state === 'populated' ? gateway.data.bySubject : undefined);
+  /** Every subject key either source recorded, for the By component rows. */
+  const recordedBy = $derived(new Set([...(spanRows?.keys() ?? []), ...(callRows?.keys() ?? [])]));
+  /** Whether every telemetry source was refused or failed: then the sections say so instead of drawing values. */
+  const unread = $derived([spans, logs, gateway].every((read) => read.state === 'denied' || read.state === 'error'));
 
   /** Verify over the Service window, filtered to `where`. */
   const verify = (where: readonly { column: string; value: string }[]) =>
@@ -50,20 +55,22 @@
   const percent = (part: number | null, whole: number | null) => (part === null || !whole ? '—' : `${((part / whole) * 100).toFixed(1)}%`);
   const duration = (nano: number | null) => (nano === null ? '—' : fmtDuration(Math.round(nano / 1e6)));
   const amount = (value: string) => value.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
-  const tokens = (row: ComponentActivity) => (row.tokens === null ? '—' : `${fmtNumber(Number(row.tokens))} tok`);
-  const cost = (row: ComponentActivity) => row.cost.map((each) => `${amount(each.amount)} ${each.currency}`).join(' · ');
+  const tokens = (use: GatewayUse | undefined) => (use?.tokens == null ? '—' : `${fmtNumber(Number(use.tokens))} tok`);
+  const cost = (use: GatewayUse | undefined) => (use?.cost ?? []).map((each) => `${amount(each.amount)} ${each.currency}`).join(' · ');
+  /** A refused or failed source's stable code, said where its value would be. */
+  const problem = (read: { state: string; problem?: { code: string } }) => (read.state === 'denied' || read.state === 'error' ? read.problem?.code : undefined);
 
-  const signals = $derived(
-    whole
-      ? [
-          { label: 'Requests', value: whole.requests === null ? '—' : fmtNumber(whole.requests), sub: 'root spans · traces.spans' },
-          { label: 'Errors', value: percent(whole.errors, whole.spans), sub: `${whole.errors === null ? '—' : fmtNumber(whole.errors)} · status_code ERROR`, tone: whole.errors ? ('danger' as const) : undefined },
-          { label: 'p95', value: duration(whole.rootP95), sub: 'root span duration_nano' },
-          { label: 'Error logs', value: telemetry.state === 'populated' && telemetry.data.errorLogs !== null ? fmtNumber(telemetry.data.errorLogs) : '—', sub: 'severity ≥ ERROR · logs.records' },
-          { label: 'Model usage', value: tokens(whole), sub: `${cost(whole) || '—'} · gateway.calls` }
-        ]
-      : []
-  );
+  const signals = $derived.by(() => {
+    const whole = spans.state === 'populated' ? spans.data.service : undefined;
+    const use = gateway.state === 'populated' ? gateway.data.service : undefined;
+    return [
+      { label: 'Requests', value: whole ? fmtNumber(whole.requests) : '—', sub: problem(spans) ?? 'root spans · traces.spans' },
+      { label: 'Errors', value: whole ? percent(whole.errors, whole.spans) : '—', sub: problem(spans) ?? `${whole ? fmtNumber(whole.errors) : '—'} · status_code ERROR`, tone: whole?.errors ? ('danger' as const) : undefined },
+      { label: 'p95', value: duration(whole?.rootP95 ?? null), sub: problem(spans) ?? 'root span duration_nano' },
+      { label: 'Error logs', value: logs.state === 'populated' && logs.data !== null ? fmtNumber(logs.data) : '—', sub: problem(logs) ?? 'severity ≥ ERROR · logs.records' },
+      { label: 'Model usage', value: tokens(use), sub: problem(gateway) ?? `${cost(use) || '—'} · gateway.calls` }
+    ];
+  });
 </script>
 
 <Panel title="Needs attention{failing ? ` · ${failing}` : ''}" note="from failed verification · last {SERVICE_WINDOW}">
@@ -89,11 +96,11 @@
 </Panel>
 
 <Panel title="Signals · last {SERVICE_WINDOW}" note="workload_card_uid = this Service">
-  {#snippet tools()}<a href={queryHref(base, sections.telemetry.spans, back)}>Open in Query ↗</a>{/snippet}
-  {#if whole}
+  {#snippet tools()}<a href={queryHref(base, spans.query, back)}>Open in Query ↗</a>{/snippet}
+  {#if unread && (spans.state === 'denied' || spans.state === 'error')}
+    <EmptyState state={spans.state} problem={spans.problem} />
+  {:else}
     <Vitals label="Signals" items={signals} />
-  {:else if telemetry.state === 'denied' || telemetry.state === 'error'}
-    <EmptyState state={telemetry.state} problem={telemetry.problem} />
   {/if}
 </Panel>
 
@@ -102,10 +109,10 @@
     <EmptyState state={sections.subjects.state} title="Verification is unavailable" problem={sections.subjects.problem} />
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-  <div class="scroll" role="region" aria-label="Component graph" tabindex="0">
+  <div class="scroll flush" role="region" aria-label="Component graph" tabindex="0">
     <div class="graph" class:direct={agents.length === 0}>
       <div class="node self">
-        <span class="top"><span class="kind">Entry</span>{@render badge(service.uid)}</span>
+        <span class="top"><span class="kind">Entry</span></span>
         <span>{spec.entry_point ?? `${service.ref.name} v${service.ref.version}`}</span>
         <small>{spec.entry_point ? 'entry_point' : 'no entry_point declared'}</small>
       </div>
@@ -123,51 +130,51 @@
 </Panel>
 
 <Panel title="By component" note="same records, grouped by subject_card_uid">
-  {#snippet tools()}<a href={queryHref(base, sections.telemetry.spans, back)}>Open in Query ↗</a>{/snippet}
-  {#if telemetry.state === 'populated'}
+  {#snippet tools()}<a href={queryHref(base, spans.query, back)}>Open in Query ↗</a>{/snippet}
+  {#if (spans.state === 'denied' || spans.state === 'error') && (gateway.state === 'denied' || gateway.state === 'error')}
+    <EmptyState state={spans.state} problem={spans.problem} />
+  {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-    <div class="scroll" role="region" aria-label="Records by component" tabindex="0">
+    <div class="scroll flush" role="region" aria-label="Records by component" tabindex="0">
       <table>
         <thead><tr><th>card_uid</th><th>Spans</th><th>Errors</th><th>p95</th><th>Gateway calls</th><th>Tokens · cost</th></tr></thead>
         <tbody>
           {#each components as component (`${component.alias}:${component.ref.name}`)}
-            {@const row = component.uid ? telemetry.data.bySubject.get(component.uid) : undefined}
             <tr data-component={component.alias}>
               <td><span class="kind">{component.ref.kind}</span> <a href="{base}/cards/detail{writeDetail(component.ref)}">{component.ref.name}</a></td>
-              {#if row}{@render activity(row)}{:else}<td colspan="5" class="sub">no records carry this card_uid · records name a component only when they set wyrd.card_uid</td>{/if}
+              {#if component.uid && (recordedBy.has(component.uid) || !spanRows || !callRows)}{@render activity(component.uid)}{:else}<td colspan="5" class="sub">no records carry this card_uid · records name a component only when they set wyrd.card_uid</td>{/if}
             </tr>
           {/each}
-          {#if telemetry.data.bySubject.has(service.uid)}
-            <tr><td class="sub">this Service</td>{@render activity(telemetry.data.bySubject.get(service.uid)!)}</tr>
+          {#if recordedBy.has(service.uid)}
+            <tr><td class="sub">this Service</td>{@render activity(service.uid)}</tr>
           {/if}
-          {#each [...telemetry.data.bySubject].filter(([uid]) => uid !== null && uid !== service.uid && !byUid.has(uid)) as [uid, row] (uid)}
-            <tr><td class="sub">other subject {uid}</td>{@render activity(row)}</tr>
+          {#each [...recordedBy].filter((uid) => uid !== null && uid !== service.uid && !byUid.has(uid)) as uid (uid)}
+            <tr><td class="sub">other subject {uid}</td>{@render activity(uid)}</tr>
           {/each}
-          {#if telemetry.data.bySubject.has(null)}
-            <tr><td class="sub">no component</td>{@render activity(telemetry.data.bySubject.get(null)!)}</tr>
+          {#if recordedBy.has(null)}
+            <tr><td class="sub">no component</td>{@render activity(null)}</tr>
           {/if}
         </tbody>
       </table>
     </div>
-  {:else if telemetry.state === 'denied' || telemetry.state === 'error'}
-    <EmptyState state={telemetry.state} problem={telemetry.problem} />
   {/if}
 </Panel>
 
 <Panel title="Verification" note="pass rate · verification.results · last {SERVICE_WINDOW}">
   {#snippet tools()}<a href={queryHref(base, sections.verification, back)}>Open in Query ↗</a>{/snippet}
   {#if sections.bindings.length}
-    {#if sections.verifiers.state === 'denied' || sections.verifiers.state === 'error'}
-      <EmptyState state={sections.verifiers.state} title="Results are unavailable" problem={sections.verifiers.problem} />
+    {#if sections.occurrences.state === 'denied' || sections.occurrences.state === 'error'}
+      <EmptyState state={sections.occurrences.state} title="Results are unavailable" problem={sections.occurrences.problem} />
     {/if}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling region must be reachable by keyboard -->
-    <div class="scroll" role="region" aria-label="Verification bindings" tabindex="0">
+    <div class="scroll flush" role="region" aria-label="Verification bindings" tabindex="0">
       <table>
         <thead><tr><th>Verifier</th><th>Bound on</th><th>Runs on</th><th>On failure</th><th>Latest</th></tr></thead>
         <tbody>
           {#each sections.bindings as binding, index (index)}
-            {@const recorded = binding.verifier?.uid && sections.verifiers.state === 'populated' ? sections.verifiers.data.get(binding.verifier.uid) : undefined}
-            <tr data-verifier={binding.verifier?.name ?? binding.authored}>
+            {@const occurrence = binding.verifier?.uid && binding.subject ? { verifier: binding.verifier.uid, subject: binding.subject } : undefined}
+            {@const recorded = occurrence && sections.occurrences.state === 'populated' ? sections.occurrences.data.get(occurrenceKey(occurrence)) : undefined}
+            <tr data-verifier={binding.verifier?.name ?? binding.authored} data-alias={binding.alias ?? ''}>
               <td>
                 {#if binding.verifier}<a href="{base}/cards/detail{writeDetail(binding.verifier)}">{binding.verifier.name}</a>{:else}{binding.authored}{/if}
               </td>
@@ -175,11 +182,18 @@
               <td class="sub">{binding.runsOn}</td>
               <td class="sub">{binding.onFailure.length ? binding.onFailure.join(', ') : '—'}</td>
               <td>
-                {#if recorded && binding.verifier?.uid}
+                {#if recorded && occurrence}
                   {@const shown = pill(recorded)}
-                  <a href={verify([{ column: 'verifier_card_uid', value: binding.verifier.uid }])} title={shown.title}><StatusPill tone={shown.tone} label={shown.label} /></a>
+                  <a
+                    href={verify([
+                      { column: 'verifier_card_uid', value: occurrence.verifier },
+                      { column: 'subject_card_uid', value: occurrence.subject },
+                      { column: 'workload_card_uid', value: service.uid }
+                    ])}
+                    title={shown.title}><StatusPill tone={shown.tone} label={shown.label} /></a
+                  >
                 {:else}
-                  <StatusPill label={sections.verifiers.state === 'populated' ? 'no results' : 'unavailable'} />
+                  <StatusPill label={sections.occurrences.state === 'populated' ? 'no results' : 'unavailable'} />
                 {/if}
               </td>
             </tr>
@@ -210,12 +224,22 @@
   {/if}
 {/snippet}
 
-{#snippet activity(row: ComponentActivity)}
-  <td>{row.spans === null ? '—' : fmtNumber(row.spans)}</td>
-  <td>{percent(row.errors, row.spans)}</td>
-  <td>{duration(row.p95)}</td>
-  <td>{row.calls === null ? '—' : fmtNumber(row.calls)}</td>
-  <td>{tokens(row)}{#if row.cost.length} · {cost(row)}{/if}</td>
+{#snippet activity(uid: string | null)}
+  {@const span = spanRows?.get(uid)}
+  {@const use = callRows?.get(uid)}
+  {#if problem(spans)}
+    <td colspan="3" class="sub">{problem(spans)}</td>
+  {:else}
+    <td>{span ? fmtNumber(span.spans) : '—'}</td>
+    <td>{span ? percent(span.errors, span.spans) : '—'}</td>
+    <td>{duration(span?.p95 ?? null)}</td>
+  {/if}
+  {#if problem(gateway)}
+    <td colspan="2" class="sub">{problem(gateway)}</td>
+  {:else}
+    <td>{use ? fmtNumber(use.calls) : '—'}</td>
+    <td>{tokens(use)}{#if use?.cost.length} · {cost(use)}{/if}</td>
+  {/if}
 {/snippet}
 
 <style>
@@ -223,21 +247,7 @@
     overflow-x: auto;
   }
   table {
-    width: 100%;
     min-width: 600px;
-    border-collapse: collapse;
-    font: 12px var(--font-mono);
-  }
-  th,
-  td {
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: top;
-  }
-  th {
-    color: var(--muted);
-    font-weight: 500;
   }
   a {
     color: var(--declare);
@@ -263,7 +273,7 @@
     grid-template-columns: minmax(0, 180px) 40px minmax(0, 220px) 40px minmax(220px, 1fr);
     align-items: center;
     min-width: 600px;
-    padding: 10px 0;
+    padding: 24px 16px;
   }
   .graph.direct {
     grid-template-columns: minmax(0, 180px) 40px minmax(220px, 1fr);
@@ -271,10 +281,8 @@
   }
   .top {
     display: flex;
-    flex-wrap: wrap;
     justify-content: space-between;
     gap: 6px;
-    width: 100%;
   }
   .column {
     display: flex;
@@ -284,11 +292,11 @@
   .node {
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+    gap: 3px;
+    min-width: 0;
     border: 1px solid var(--border);
     border-radius: var(--r);
-    padding: 8px 10px;
+    padding: 9px 12px;
     background: var(--surface);
     color: var(--text);
     font: 12px var(--font-mono);
@@ -301,7 +309,10 @@
     border: 2px solid var(--declare);
     background: var(--declare-soft);
   }
-  .node small,
+  .node small {
+    color: var(--muted);
+    font-size: 10.5px;
+  }
   .sub {
     margin: 0;
     color: var(--muted);

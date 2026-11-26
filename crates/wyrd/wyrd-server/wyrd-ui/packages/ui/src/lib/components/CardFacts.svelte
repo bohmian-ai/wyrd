@@ -16,9 +16,11 @@
      * a shortened hash with a copy button.
      */
     extra?: readonly (readonly [string, string | undefined, boolean?])[];
+    /** The server-managed rows to show after `extra`, by term, for a page whose design names them; every one by default. */
+    only?: readonly string[];
   }
 
-  let { input, result, extra = [] }: CardFactsProps & Props = $props();
+  let { input, result, extra = [], only }: CardFactsProps & Props = $props();
 
   const card = $derived(result.state === 'populated' ? result.data : undefined);
   const facts = $derived.by(() => {
@@ -37,7 +39,8 @@
       ['origin', metadata.origin ? JSON.stringify(metadata.origin) : undefined]
     ];
     const kept = new Set(['labels', ...extra.map(([term]) => term)]);
-    return rows.filter(([term, value]) => kept.has(term) || value !== undefined);
+    const declared = new Set(extra.map(([term]) => term));
+    return rows.filter(([term, value]) => (kept.has(term) || value !== undefined) && (!only || declared.has(term) || only.includes(term)));
   });
 </script>
 

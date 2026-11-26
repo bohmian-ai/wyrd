@@ -7,20 +7,20 @@
   import { Panel, StatusPill, fmtYaml } from 'wyrd-ai-ui';
   import type { CardTypes } from 'wyrd-ai';
   import type { Loaded } from 'wyrd-ai-ui/loaders';
-  import type { ServiceTelemetry } from '$lib/overview';
+  import type { BySubject, SpanActivity } from '$lib/overview';
   import { SERVICE_WINDOW, type ServiceSelection } from '$lib/service-host';
 
   interface Props {
     spec: CardTypes.ServiceSpec;
     selection: ServiceSelection;
-    /** The Service's telemetry read: whether any span names it is what the pill says. */
-    telemetry: Loaded<ServiceTelemetry>;
+    /** The Service's span read: whether any span names it is what the pill says. */
+    spans: Loaded<BySubject<SpanActivity>>;
   }
 
-  let { spec, selection, telemetry }: Props = $props();
+  let { spec, selection, spans }: Props = $props();
 
   /** Whether spans recorded this Service in the window: what was observed, never inferred from the declaration. */
-  const receiving = $derived(telemetry.state === 'populated' ? (telemetry.data.service.spans ?? 0) > 0 : undefined);
+  const receiving = $derived(spans.state === 'populated' ? spans.data.service !== undefined : undefined);
 
   /** The declared deployment facts, in the mock's order; an undeclared one is absent. */
   const facts = $derived(

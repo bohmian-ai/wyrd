@@ -6,7 +6,7 @@
  */
 import { resolveRange, runsWhen, type AbsoluteRange, type CardRef, type Loaded, type RegisteredCard } from 'wyrd-ai-ui/loaders';
 import type { CardTypes } from 'wyrd-ai';
-import { nameVerifiers, readServiceTelemetry, readVerification, type Attention, type Query, type ReadContext, type ServiceTelemetryRead, type Verdicts } from '$lib/overview';
+import { nameVerifiers, occurrenceKey, readServiceTelemetry, readVerification, type Attention, type Occurrence, type Query, type ReadContext, type ServiceTelemetry, type Verdicts } from '$lib/overview';
 
 /** One directly declared component: the alias its Service gave it and its exact reference. */
 export interface ServiceComponentRef {
@@ -55,6 +55,8 @@ export interface ServiceBinding {
   readonly authored: string;
   /** The component alias the binding is attached to; null on the Service itself. */
   readonly alias: string | null;
+  /** The exact UID of the subject the binding judges: the Service itself or its component; null when the server returned none. */
+  readonly subject: string | null;
   readonly kind: string;
   readonly runsOn: string;
   readonly onFailure: readonly string[];
@@ -66,12 +68,12 @@ export interface ServiceSections {
   readonly attention: Loaded<readonly (Attention & { readonly verifier: CardRef | undefined })[]>;
   /** Recorded verdicts per judged subject UID among the population. */
   readonly subjects: Loaded<ReadonlyMap<string, Verdicts>>;
-  /** Recorded verdicts per bound Verifier UID among results judging the population. */
-  readonly verifiers: Loaded<ReadonlyMap<string, Verdicts>>;
+  /** Recorded verdicts per binding occurrence, keyed by {@link occurrenceKey}: one Verifier judging one subject under this Service. */
+  readonly occurrences: Loaded<ReadonlyMap<string, Verdicts>>;
   /** The one query every verification section came from. */
   readonly verification: Query;
-  /** The records whose `workload_card_uid` is this Service. */
-  readonly telemetry: ServiceTelemetryRead;
+  /** The records whose `workload_card_uid` is this Service, one read per source. */
+  readonly telemetry: ServiceTelemetry;
   readonly bindings: readonly ServiceBinding[];
 }
 
@@ -87,9 +89,10 @@ function authored(ref: unknown): string {
 
 /**
  * The declared verification bindings of the Service and each component, each
- * Verifier resolved to the exact UID its server-derived relationship names.
+ * Verifier resolved to the exact UID its server-derived relationship names and
+ * each binding to the exact subject UID of its occurrence in `selection`.
  */
-export function serviceBindings(card: RegisteredCard): ServiceBinding[] {
+export function serviceBindings(card: RegisteredCard, selection: ServiceSelection): ServiceBinding[] {
   const spec = card.spec as CardTypes.ServiceSpec;
   const verifiers = (card.relationships?.outbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Verifier');
   const binding = (alias: string | null, kind: string) => (each: CardTypes.VerificationBinding): ServiceBinding => {
@@ -98,6 +101,7 @@ export function serviceBindings(card: RegisteredCard): ServiceBinding[] {
       verifier: ref && verifiers.find((found) => found.name === ref.name && found.version === ref.version),
       authored: authored(each.verifier),
       alias,
+      subject: alias === null ? selection.service.uid : (selection.components.find((component) => component.alias === alias)?.uid ?? null),
       kind,
       runsOn: runsWhen(each.runs_on),
       onFailure: (each.on_failure ?? []).map(authored)
@@ -114,9 +118,9 @@ export function serviceBindings(card: RegisteredCard): ServiceBinding[] {
 
 /**
  * Read every Service Overview section for `selection` over the last
- * {@link SERVICE_WINDOW}: one verification read of the results judging the
- * population, giving the failed groups and the verdicts per subject and per
- * bound Verifier, and the telemetry reads of records whose
+ * {@link SERVICE_WINDOW}: one verification read of the results this Service
+ * owns judging the population, giving the failed groups, the verdicts per
+ * subject and per binding occurrence, and the telemetry reads of records whose
  * `workload_card_uid` is the Service, all concurrent. A Verifier a failed
  * group names is named from the bindings; only one no binding names is read.
  * Each read is independent, so one refusal is only its sections' state.
@@ -124,16 +128,22 @@ export function serviceBindings(card: RegisteredCard): ServiceBinding[] {
 export async function loadServiceSections(context: ReadContext, card: RegisteredCard, selection: ServiceSelection): Promise<ServiceSections> {
   const window = resolveRange({ last: SERVICE_WINDOW });
   const population = populationUids(selection);
-  const bindings = serviceBindings(card);
+  const bindings = serviceBindings(card, selection);
   const bound = new Map(bindings.flatMap((binding) => (binding.verifier?.uid ? [[binding.verifier.uid, binding.verifier] as const] : [])));
+  const occurrences = new Map<string, Occurrence>();
+  for (const binding of bindings)
+    if (binding.verifier?.uid && binding.subject) {
+      const occurrence = { verifier: binding.verifier.uid, subject: binding.subject };
+      occurrences.set(occurrenceKey(occurrence), occurrence);
+    }
   const [verification, telemetry] = await Promise.all([
-    readVerification(context, window, { subjects: population, by: { subject_card_uid: population, verifier_card_uid: [...bound.keys()] } }),
+    readVerification(context, window, { workload: selection.service.uid, subjects: population, by: { subject: population, binding: [...occurrences.values()] } }),
     readServiceTelemetry(context, window, selection.service.uid)
   ]);
   const { query, ...read } = verification;
   if (read.state !== 'populated') {
     const refused = read.state === 'empty' ? { ...read, data: [] } : read;
-    return { window, attention: refused, subjects: read as Loaded<never>, verifiers: read as Loaded<never>, verification: query, telemetry, bindings };
+    return { window, attention: refused, subjects: read as Loaded<never>, occurrences: read as Loaded<never>, verification: query, telemetry, bindings };
   }
   const { attention, verdicts } = read.data;
   const unnamed = attention.map((item) => item.verifier_card_uid).filter((uid) => !bound.has(uid));
@@ -143,8 +153,8 @@ export async function loadServiceSections(context: ReadContext, card: Registered
     attention: attention.length
       ? { state: 'populated', data: attention.map((item) => ({ ...item, verifier: names.get(item.verifier_card_uid) })) }
       : { state: 'empty', data: [], reason: 'No result judging this Service or a component failed in this range.' },
-    subjects: { state: 'populated', data: verdicts.subject_card_uid },
-    verifiers: { state: 'populated', data: verdicts.verifier_card_uid },
+    subjects: { state: 'populated', data: verdicts.subject },
+    occurrences: { state: 'populated', data: verdicts.binding },
     verification: query,
     telemetry,
     bindings

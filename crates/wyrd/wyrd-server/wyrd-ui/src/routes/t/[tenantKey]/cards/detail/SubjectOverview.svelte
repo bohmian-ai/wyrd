@@ -5,12 +5,12 @@
   An absent report or record is said, never drawn as a zero.
 -->
 <script lang="ts">
-  import { EmptyState, Panel, StatusPill, fmtBytes, fmtDuration, fmtNumber, fmtShortId, fmtYaml, type ArtifactTableProps } from 'wyrd-ai-ui';
+  import { EmptyState, Panel, StatusPill, fmtDuration, fmtNumber, fmtShortId, fmtYaml, type ArtifactTableProps } from 'wyrd-ai-ui';
   import type { RegisteredCard } from 'wyrd-ai-ui/loaders';
   import type { CardTypes } from 'wyrd-ai';
   import { writeDetail } from '$lib/cards-host';
   import { queryHref, type DriftWindow, type Query } from '$lib/overview';
-  import { DRIFT_WINDOW, TELEMETRY_WINDOW, type SubjectSections } from '$lib/subject-host';
+  import { DRIFT_WINDOW, TELEMETRY_WINDOW, driftBindingKey, type SubjectSections } from '$lib/subject-host';
   import Vitals from '$lib/Vitals.svelte';
 
   interface Props {
@@ -51,28 +51,55 @@
       }
     return [...byFeature.values()];
   });
-  const latest = (feature: string) => features.find((each) => each.feature === feature)?.windows.at(-1);
+  /** The newest recorded report of every Verifier and requirement that judged `column`, in first-reported order; never one overall verdict. */
+  const latest = (column: string) => features.filter((each) => each.feature === column).map((each) => each.windows.at(-1)!);
   const verifier = (uid: string) => sections?.verifiers[uid];
+
+  /**
+   * Where each Model drift series ran, as its owner Service declares it: the
+   * Verifier, the Service it is bound on and the binding's cadence. A refused
+   * or missing context says so; the read horizon is the source line's.
+   */
+  const driftContext = $derived.by(() => {
+    if (drift?.state !== 'populated' || !sections) return '';
+    const said = new Map<string, string>();
+    for (const window of drift.data) {
+      const key = driftBindingKey(window);
+      if (said.has(key)) continue;
+      const name = verifier(window.verifier_card_uid)?.name ?? window.verifier_card_uid;
+      const binding = sections.bindings[key];
+      said.set(
+        key,
+        !window.workload_card_uid || !binding
+          ? `${name} · no binding owner recorded`
+          : binding.state === 'populated'
+            ? `${name} · bound on Service ${binding.data.service.name} · ${binding.data.runsOn ?? 'binding not declared'}`
+            : binding.state === 'denied' || binding.state === 'error'
+              ? `${name} · binding context unavailable (${binding.problem.code})`
+              : name
+      );
+    }
+    return [...said.values()].join('; ');
+  });
   const tone = (verdict: string) => (verdict === 'Drift' || verdict === 'Failed' ? ('danger' as const) : verdict === 'NoDrift' || verdict === 'Passed' ? ('ok' as const) : ('neutral' as const));
   const score = (value: number | null) => (value === null ? '—' : value.toFixed(3));
   const method = (window: DriftWindow) => window.method ?? 'drift';
   const day = (instant: string | null) => (instant ? instant.slice(5, 10) : '—');
 
   /**
-   * A polyline over the recorded scores in a 160-wide box, nulls skipped; the
-   * threshold as its own line when one was reported. A single recorded window
-   * is a point at the newest edge, never a drawn trend.
+   * A polyline over the recorded scores in a 160-wide box, nulls skipped, as
+   * the approved plots draw it: the threshold is said beside the plot, never
+   * drawn. A single recorded window is a point at the newest edge, never a
+   * drawn trend.
    */
-  function plot(windows: readonly { score: number | null; threshold: number | null }[], height: number) {
+  function plot(windows: readonly { score: number | null }[], height: number) {
     const scores = windows.flatMap((each) => (each.score === null ? [] : [each.score]));
-    const threshold = windows.at(-1)?.threshold ?? null;
-    const top = Math.max(...scores, threshold ?? 0) || 1;
+    const top = Math.max(...scores, 0) || 1;
     const y = (value: number) => (height - 4 - (value / top) * (height - 8)).toFixed(1);
     const step = scores.length > 1 ? 160 / (scores.length - 1) : 0;
     return {
       single: scores.length === 1,
-      path: scores.length === 1 ? `M158 ${y(scores[0])} h0.01` : scores.map((value, index) => `${index ? 'L' : 'M'}${(index * step).toFixed(1)} ${y(value)}`).join(' '),
-      threshold: threshold === null ? undefined : y(threshold)
+      path: scores.length === 1 ? `M158 ${y(scores[0])} h0.01` : scores.map((value, index) => `${index ? 'L' : 'M'}${(index * step).toFixed(1)} ${y(value)}`).join(' ')
     };
   }
 
@@ -116,7 +143,7 @@
     {/if}
     {#if telemetry}{@render source('traces.spans, logs.records, metrics.points WHERE subject_card_uid = this Model', telemetry.query)}{/if}
   </Panel>
-  <Panel title="Drift" note="reported by the Verifiers judging this Model · last {DRIFT_WINDOW}">
+  <Panel title="Drift" note={driftContext || undefined}>
     {#if drift?.state === 'populated'}
       {#each features as feature (`${feature.verifier}:${feature.requirement}:${feature.feature}`)}
         {@const newest = feature.windows.at(-1)!}
@@ -130,7 +157,6 @@
           </div>
           <div class="chart">
             <svg width="100%" height="60" viewBox="0 0 160 60" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
-              {#if line.threshold}<path d="M0 {line.threshold} L160 {line.threshold}" class="threshold" vector-effect="non-scaling-stroke" />{/if}
               <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
             </svg>
             <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>window_end</span><span>{day(newest.at.window_end)}</span></div>
@@ -140,7 +166,7 @@
     {:else}
       {@render driftAbsent()}
     {/if}
-    {#if drift}{@render source('verification.results JOIN execution_outputs WHERE subject_card_uid = this Model', drift.query)}{/if}
+    {#if drift}{@render source(`verification.results JOIN execution_outputs WHERE subject_card_uid = this Model · last ${DRIFT_WINDOW}`, drift.query)}{/if}
   </Panel>
 {:else if data}
   <Panel title="Schema" note="spec.schema · drift from the latest window of each Verifier that uses this Data as baseline">
@@ -150,13 +176,17 @@
       <thead><tr><th>Column</th><th>dtype</th><th>Drift check</th><th>Latest</th></tr></thead>
       <tbody>
         {#each data.schema.columns ?? [] as column (column.name)}
-          {@const report = latest(column.name)}
+          {@const reports = latest(column.name)}
           <tr data-column={column.name}>
             <td>{column.name}</td>
             <td class="sub">{column.dtype}</td>
-            {#if report}
-              <td class="sub">{@render verifierLink(report.at.verifier_card_uid)} · {method(report.at)}{report.threshold === null ? '' : ` · threshold ${score(report.threshold)}`}</td>
-              <td><StatusPill tone={tone(report.verdict)} label="{method(report.at)} {score(report.score)} · {report.verdict}" /></td>
+            {#if reports.length}
+              <td class="sub">
+                {#each reports as report, index (index)}<div data-check={report.at.requirement}>{@render verifierLink(report.at.verifier_card_uid)} · {method(report.at)}{report.threshold === null ? '' : ` · threshold ${score(report.threshold)}`}</div>{/each}
+              </td>
+              <td>
+                {#each reports as report, index (index)}<div><StatusPill tone={tone(report.verdict)} label="{method(report.at)} {score(report.score)} · {report.verdict}" /></div>{/each}
+              </td>
             {:else}
               <td colspan="2" class="sub">{drift?.state === 'populated' || drift?.state === 'empty' ? 'no drift report names this column' : 'unavailable'}</td>
             {/if}
@@ -176,7 +206,6 @@
     <Panel title="{feature.feature} · {method(newest.at)} per window" note="{verifier(feature.verifier)?.name ?? feature.verifier} · requirement {feature.requirement}">
       <div class="chart" data-feature={feature.feature}>
         <svg width="100%" height="80" viewBox="0 0 160 80" preserveAspectRatio="none" role="img" aria-label="{feature.feature} {method(newest.at)} score per window">
-          {#if line.threshold}<path d="M0 {line.threshold} L160 {line.threshold}" class="threshold" vector-effect="non-scaling-stroke" />{/if}
           <path d={line.path} class="score" class:point={line.single} vector-effect="non-scaling-stroke" />
         </svg>
         <div class="axis"><span>{day(feature.windows[0].at.window_end)}</span><span>{newest.threshold === null ? 'window_end' : `threshold ${score(newest.threshold)} ─ ─`}</span><span>{day(newest.at.window_end)}</span></div>
@@ -204,10 +233,10 @@
 {/snippet}
 
 {#snippet files()}
-  <Panel title="Artifacts" note="content-addressed · recorded at registration">
+  <Panel title="Artifacts" note="content-addressed">
     {#if artifacts.result.state === 'populated'}
       <table>
-        <thead><tr><th>File</th><th>Type</th><th>Hash</th><th>Size</th></tr></thead>
+        <thead><tr><th>File</th><th>Type</th><th>Hash</th><th><span class="visually-hidden">Download</span></th></tr></thead>
         <tbody>
           {#each artifacts.result.data as file (file.relative_path)}
             <tr>
@@ -216,7 +245,9 @@
               <td class="sub" title={file.sha256}>
                 sha256 {fmtShortId(file.sha256)} <button type="button" class="copy" aria-label="Copy sha256 of {file.relative_path}" onclick={() => navigator.clipboard.writeText(file.sha256).catch(() => {})}>⧉</button>
               </td>
-              <td class="sub" title="{file.size_bytes} bytes">{fmtBytes(file.size_bytes)}</td>
+              <td class="download">
+                {#if card.metadata.uid}<a href="{base}/cards/artifact?{new URLSearchParams({ uid: card.metadata.uid, path: file.relative_path })}" download>Download</a>{/if}
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -347,10 +378,6 @@
     stroke-linecap: round;
     stroke-width: 6;
   }
-  .threshold {
-    stroke: var(--danger);
-    stroke-dasharray: 4 3;
-  }
   .empty {
     display: flex;
     flex-direction: column;
@@ -398,6 +425,16 @@
   .sub {
     color: var(--muted);
     font-size: 11px;
+  }
+  .download {
+    text-align: right;
+  }
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .copy {
     border: 0;

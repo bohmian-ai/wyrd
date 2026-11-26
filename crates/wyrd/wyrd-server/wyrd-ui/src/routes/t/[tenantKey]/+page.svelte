@@ -17,7 +17,7 @@
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   const home = $derived(data.home);
 
-  /** Kind order and token per kind for the inventory bar; any other kind uses the neutral border. */
+  /** Token per kind for the inventory bar; any other kind uses the neutral border. The order is the server's. */
   const KIND_TOKENS: Record<string, string> = {
     Verifier: 'var(--declare)',
     Service: 'var(--observe)',
@@ -28,7 +28,7 @@
   };
 
   const total = $derived(home?.inventory.state === 'populated' ? home.inventory.data.counts.reduce((sum, each) => sum + each.count, 0) : undefined);
-  const counts = $derived(home?.inventory.state === 'populated' ? [...home.inventory.data.counts].sort((a, b) => b.count - a.count) : []);
+  const counts = $derived(home?.inventory.state === 'populated' ? home.inventory.data.counts : []);
   const services = $derived(home?.services.state === 'populated' ? home.services.data : undefined);
   const failing = $derived(home?.attention.state === 'populated' ? home.attention.data.length : undefined);
 
@@ -103,7 +103,7 @@
         <Panel title="Requires your action{failing ? ` · ${failing}` : ''}" note="failed verdicts · verification.results · by workload_card_uid · last 6h">
           {#snippet tools()}<a href={queryHref(base, home.queries.attention, back)}>Open in Query ↗</a>{/snippet}
           {#if home.attention.state === 'populated'}
-            <ul class="actions">
+            <ul class="actions flush">
               {#each home.attention.data as item (`${item.verifier_card_uid}:${item.subject_card_uid}:${item.workload_card_uid}:${item.verifier_version}`)}
                 <li>
                   <a href={failedHref(base, item, '6h')}>
@@ -135,7 +135,7 @@
         {#if home.services.state === 'populated'}
           {#if home.signals}<EmptyState state={home.signals.state} title="Activity and verification are unavailable" problem={home.signals.problem} />{/if}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrolling table must be reachable by keyboard -->
-          <div class="scroll" role="region" aria-label="Services table" tabindex="0">
+          <div class="scroll flush" role="region" aria-label="Services table" tabindex="0">
             <table>
               <thead><tr><th>Service</th><th>Requests · 6h</th><th>Errors</th><th>p95</th><th>Verification</th></tr></thead>
               <tbody>
@@ -143,12 +143,10 @@
                   <tr data-service={row.card.name}>
                     <td>
                       <a href="{base}/cards/detail{writeDetail({ kind: 'Service', name: row.card.name, version: row.card.version, uid: row.card.card_uid })}">{row.card.name}</a>
-                      <span class="sub">v{row.card.version}</span>
                     </td>
                     {#if row.activity}
-                      <td class="trend">
-                        <span>{fmtNumber(row.activity.requests)}</span>
-                        <Sparkline points={row.activity.trend} label="{row.card.name} requests per bucket" width={100} height={20} />
+                      <td class="trend" title="{fmtNumber(row.activity.requests)} root spans">
+                        <Sparkline points={row.activity.trend} label="{row.card.name}: {fmtNumber(row.activity.requests)} root spans, per bucket" width={120} height={20} />
                       </td>
                       <td class:danger={row.activity.errors > 0}>{row.activity.requests ? percent(row.activity.errors, row.activity.requests) : '—'}</td>
                       <td>{row.activity.p95 === null ? '—' : fmtDuration(Math.round(row.activity.p95 / 1e6))}</td>
@@ -167,7 +165,7 @@
                 {/each}
               </tbody>
             </table>
-            {#if home.services.data.truncated}<p class="sub">Only the first 200 Service versions are listed; open Cards for every one.</p>{/if}
+            {#if home.services.data.truncated}<p class="sub more-rows">Only the first 200 Service versions are listed; open Cards for every one.</p>{/if}
           </div>
         {:else if home.services.state === 'empty'}
           <EmptyState state="empty" title="No Services" detail={home.services.reason} />
@@ -227,7 +225,7 @@
             <ul class="recent" aria-label="Recently registered">
               {#each home.inventory.data.recent as card (card.card_uid)}
                 <li>
-                  <a href="{base}/cards/detail{writeDetail({ kind: card.kind, name: card.name, version: card.version, uid: card.card_uid })}">{card.name}@{card.version}</a>
+                  <a href="{base}/cards/detail{writeDetail({ kind: card.kind, name: card.name, version: card.version, uid: card.card_uid })}">{card.name}</a>
                   <span class="sub">· {card.kind} · {fmtAgo(parseInstant(card.created_at))}</span>
                 </li>
               {/each}
@@ -309,7 +307,7 @@
     grid-template-columns: 24px minmax(0, 1fr) auto;
     gap: 10px;
     align-items: center;
-    padding: 11px 0;
+    padding: 11px 16px;
     border-bottom: 1px solid var(--border-soft);
     color: var(--text);
     text-decoration: none;
@@ -332,21 +330,10 @@
     overflow-x: auto;
   }
   table {
-    width: 100%;
     min-width: 560px;
-    border-collapse: collapse;
-    font: 13px var(--font-sans);
   }
-  th,
-  td {
-    padding: 8px;
-    border-bottom: 1px solid var(--border-soft);
-    text-align: left;
-    vertical-align: middle;
-  }
-  th {
-    color: var(--muted);
-    font: 500 12px var(--font-sans);
+  .more-rows {
+    margin: 10px 16px;
   }
   td a,
   .more,
@@ -355,9 +342,7 @@
     color: var(--declare);
   }
   .trend {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    width: 130px;
   }
   .more {
     display: inline-block;

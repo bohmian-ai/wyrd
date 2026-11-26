@@ -30,6 +30,7 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
+  import { queryHref } from '$lib/overview';
   import ServiceDeclared from './ServiceDeclared.svelte';
   import ServiceOverview from './ServiceOverview.svelte';
   import SubjectOverview from './SubjectOverview.svelte';
@@ -99,6 +100,9 @@
     return [];
   });
 
+  /** The server-managed Metadata rows a Model or Data page's design names; every page else shows them all. */
+  const metadataRows = $derived(data.cardRef?.kind === 'Model' ? ['spec hash', 'updated'] : data.cardRef?.kind === 'Data' ? [] : undefined);
+
   /** Navigating to another version clears this version's content until the new one loads. */
   const switching = $derived.by(() => {
     const to = navigating.to?.url;
@@ -151,7 +155,7 @@
   </div>
 {:else if data.header}
   <section class="hero">
-    <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : undefined} />
+    <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : data.cardRef?.kind === 'Data' ? openInQuery : undefined} />
   </section>
   {#if data.files}
     <div class="content"><ArtifactTable {...data.files} /></div>
@@ -203,9 +207,9 @@
       </div>
       <aside>
         {#if data.verifier}<RunsOn {...data.verifier.runsOn} {actions} onaction={onaction('RunsOn')} />{/if}
-        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} telemetry={data.service.sections.telemetry.read} />{/if}
+        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} spans={data.service.sections.telemetry.spans} />{/if}
         <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} label={relationshipLabel} />
-        {#if data.prompt || data.verifier || data.service || data.artifacts}<CardFacts {...data.facts} extra={declaredFacts} />{/if}
+        {#if data.prompt || data.verifier || data.service || data.artifacts}<CardFacts {...data.facts} extra={declaredFacts} only={metadataRows} />{/if}
       </aside>
     </div>
   {/if}
@@ -213,6 +217,12 @@
 
 {#snippet resultsInVerify()}
   <a class="results" href="{base}/verify?{new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifierUid }]) })}">Results in Verify</a>
+{/snippet}
+
+{#snippet openInQuery()}
+  <!-- Query opens on this exact Data version's drift source: the results of the Verifiers reading it as their baseline. A version no Verifier reads opens Query empty. -->
+  {@const drift = data.subject?.drift}
+  <a class="results" href={drift && drift.query.params.length > 2 ? queryHref(base, drift.query, `${page.url.pathname}${page.url.search}`) : `${base}/query`}>Open in Query ↗</a>
 {/snippet}
 
 {#snippet openAgent()}

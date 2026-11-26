@@ -44,7 +44,8 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const tab = tabs.find((each) => each.id === url.searchParams.get('tab'))?.id ?? 'overview';
   const compare = url.searchParams.get('compare') ?? undefined;
   const session = locals.browserSession ?? reject('unauthenticated');
-  const context = { executor: nodeExecutor(session.client()), signal: request.signal };
+  // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   const panel = (component: ComponentName, input: object) => loadPanel(component, input, context);
 
   const header = (await panel('CardHeader', { cardRef, tabs, tab })) as CardHeaderProps;

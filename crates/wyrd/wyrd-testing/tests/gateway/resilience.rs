@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PLATFORM_AUDIT_PRINCIPAL;
 use wyrd_testing::Bootstrap;
@@ -297,22 +297,41 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
     );
 }
 
+/// Key a tenant administrator rotates the managed credential to while a cold
+/// configuration load is held.
+const ROTATED_KEY: &str = "sk-rotated-upstream";
+
 /// Proves a cold server serves a tenant whose managed secret opens through a
-/// slow remote key service, sharing one preparation across concurrent calls.
+/// slow remote key service, sharing one preparation across concurrent calls,
+/// and that a credential rotation committed while a cold configuration load
+/// is held reaches the requests waiting on that load.
 ///
+/// The tenant's budget pins a catalog revision older than the one in force,
+/// so a cold load reads the pinned revision after reading the configuration.
 /// After a restart over a Transit endpoint that answers each request late,
 /// four concurrent first calls on the managed credential all answer `200`
 /// with the submitted key, and the restarted process asks Transit to open the
-/// envelope once.
+/// envelope once. After another restart, four more first calls start while
+/// the catalog table is locked; once their load waits on the pinned read,
+/// the administrator rotates the credential, and the lock is released only
+/// after the server has received the rotation's notification. Each of those
+/// original requests still answers `200`, and the provider receives only the
+/// rotated key from them.
 ///
 /// # Panics
 /// Panics when a call is refused, Transit opens the envelope other than
-/// once, or the upstream receives another key.
+/// once, the upstream receives another key, or a race step is not observed
+/// within ten seconds.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn gateway_cache_remote_preparation() {
     let transit = TransitFixture::start_delayed(Duration::from_millis(300)).await;
-    let journey = Journey::start_on(Some(transit.config("gateway", &[]))).await;
+    let prices = MockServer::start().await;
+    serve_prices(&prices, 5).await;
+    let source = format!("{}/prices.json", prices.uri())
+        .parse()
+        .expect("catalog URL parses");
+    let journey = Journey::start_priced(Some(transit.config("gateway", &[])), Some(source)).await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
@@ -321,6 +340,21 @@ async fn gateway_cache_remote_preparation() {
     journey
         .deploy("openai", "authorization", &["chat_completions"])
         .await;
+    let pinned = revision_after(&journey, None).await;
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [],
+                "budgets": [{"subject": "tenant", "period": "calendar_day_utc",
+                             "amount": "100", "currency": "USD"}],
+                "pricing": [],
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
+    serve_prices(&prices, 10).await;
+    revision_after(&journey, Some(&pinned)).await;
 
     let journey = journey.restart().await;
     let opened = transit.requests("decrypt").await;
@@ -335,7 +369,148 @@ async fn gateway_cache_remote_preparation() {
         1,
         "concurrent cold calls share one preparation"
     );
-    let keys: Vec<String> = journey
+    assert_eq!(
+        upstream_keys(&journey).await,
+        vec![format!("Bearer {PROVIDER_KEY}"); 4]
+    );
+
+    let journey = journey.restart().await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let operator = journey.server.operator_pool();
+    let mut lock = operator
+        .pool()
+        .begin()
+        .await
+        .expect("lock transaction begins");
+    sqlx::query("LOCK TABLE platform.gateway_price_catalogs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("catalog table locks");
+    let calls = (0..4).map(|_| journey.post_once("/v1/chat/completions", &bearer, &body));
+    // The administrator's write answers once its own post-commit reload,
+    // which also reads the pinned revision, completes, so the lock is
+    // released on the rotation's delivered notification, not its answer.
+    let rotate = async {
+        catalog_read_blocked(&journey).await;
+        let invalidations = journey.invalidations();
+        let rotation = journey.put(
+            "provider-credentials/openai-key",
+            json!({
+                "name": "openai-key",
+                "provider": "openai",
+                "source": {"managed_secret": {"secret": ROTATED_KEY}},
+            }),
+        );
+        let release = async {
+            within_ten_seconds("the rotation's notification arrives", || {
+                journey.invalidations() > invalidations
+            })
+            .await;
+            lock.rollback().await.expect("catalog table unlocks");
+        };
+        tokio::join!(rotation, release);
+    };
+    let (answers, ()) = tokio::join!(futures_util::future::join_all(calls), rotate);
+    for answer in answers {
+        assert_eq!(answer.status().as_u16(), 200, "the held request is served");
+    }
+    assert_eq!(
+        upstream_keys(&journey).await[4..],
+        vec![format!("Bearer {ROTATED_KEY}"); 4],
+        "the held requests dispatch only the rotated key"
+    );
+}
+
+/// Serves only a price catalog valuing `gpt-4o` input at `input_mtok` from
+/// `prices`, so each value is a distinct revision.
+async fn serve_prices(prices: &MockServer, input_mtok: u32) {
+    let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
+        {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
+         "prices": {"input_mtok": input_mtok, "output_mtok": 15}}
+    ]}]);
+    prices.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(document.to_string()))
+        .mount(prices)
+        .await;
+}
+
+/// The catalog revision in force on `journey`'s server once it differs from
+/// `previous`.
+///
+/// # Panics
+/// Panics when the status cannot be read or no other revision is in force
+/// within ten seconds.
+async fn revision_after(journey: &Journey, previous: Option<&str>) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = journey
+            .http
+            .get(format!("{}/v1/admin/gateway/status", journey.base))
+            .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+            .send()
+            .await
+            .expect("status request sends")
+            .json()
+            .await
+            .expect("status json");
+        if let Some(revision) = status["catalog"]["revision"].as_str()
+            && Some(revision) != previous
+        {
+            return revision.to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no newer catalog revision came into force"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until a read of a pinned catalog revision waits on a lock.
+///
+/// # Panics
+/// Panics when the activity read fails or no such read waits within ten
+/// seconds.
+async fn catalog_read_blocked(journey: &Journey) {
+    let operator = journey.server.operator_pool();
+    within_ten_seconds_async("the cold load never read the pinned revision", || async {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock'
+                AND query LIKE '%FROM platform.gateway_price_catalogs%WHERE revision%'",
+        )
+        .fetch_one(operator.pool())
+        .await
+        .expect("activity reads");
+        waiting > 0
+    })
+    .await;
+}
+
+/// Polls `observed` until it holds.
+///
+/// # Panics
+/// Panics with `what` when it does not hold within ten seconds.
+async fn within_ten_seconds(what: &str, observed: impl Fn() -> bool) {
+    within_ten_seconds_async(what, || std::future::ready(observed())).await;
+}
+
+/// Polls the observation `observed` resolves to until it holds.
+///
+/// # Panics
+/// Panics with `what` when it does not hold within ten seconds.
+async fn within_ten_seconds_async<F: Future<Output = bool>>(what: &str, observed: impl Fn() -> F) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !observed().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The `authorization` header of every call the upstream received, in order.
+async fn upstream_keys(journey: &Journey) -> Vec<String> {
+    journey
         .upstream_calls()
         .await
         .iter()
@@ -346,8 +521,7 @@ async fn gateway_cache_remote_preparation() {
                 .unwrap_or_default()
                 .to_owned()
         })
-        .collect();
-    assert_eq!(keys, vec![format!("Bearer {PROVIDER_KEY}"); 4]);
+        .collect()
 }
 
 /// Requests every server has persisted against `tenant`'s limit windows.

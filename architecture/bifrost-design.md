@@ -75,6 +75,9 @@ subject_name and subject_version. Registered UIDs determine identity labels;
 accepted workload context determines environment. Existing signal columns occur
 once. Dynamic tables keep the seven universal fields without these mandatory
 dimensions; audit targets remain separate from observation subjects.
+`bifrost.rum.events` carries the same six dimensions, with `subject_card_uid`
+the exact Service version a browser batch's release names; the server's RUM
+component owns it ([Browser RUM](wyrd-design.md#browser-rum)).
 
 All eight use environment ASC NULLS FIRST, Service name ASC NULLS FIRST,
 Service version ASC NULLS FIRST and their existing time axis DESC NULLS LAST.
@@ -2228,7 +2231,7 @@ strict equality checks. Native input remains subject to structural/type/
 nullability/reserved-field/value checks, including built-in contracts.
 
 Observation namespaces such as `bifrost.traces`, `bifrost.metrics`, `bifrost.logs`,
-`bifrost.drift`, `bifrost.verification`, `bifrost.gateway`, and
+`bifrost.drift`, `bifrost.verification`, `bifrost.gateway`, `bifrost.rum`, and
 `bifrost.system` remain tenant-qualified Bifrost tables. Canonical SQL is their
 only read contract;
 the namespace does not create another storage or authorization model.
@@ -2240,8 +2243,9 @@ Permissions are scoped through `BifrostTable`, `BifrostRecord`, and
 `bifrost.verification.execution_outputs`,
 `bifrost.verification.execution_events`,
 `bifrost.verification.evidence`, and `bifrost.verification.approvals`), the `bifrost.storage.objects`
-inventory, and the `bifrost.metrics.series` index, which Scribe derives from
-admitted points, accept no public write at all: Gate refuses every principal. Only
+inventory, the `bifrost.metrics.series` index, which Scribe derives from
+admitted points, and `bifrost.rum.events`, which only the server's RUM ingest
+stages under its batch fence, accept no public write at all: Gate refuses every principal. Only
 the server-internal capture writer writes them, together with
 the capture spans in `bifrost.traces.spans`, and the tenant copies of server
 spans join them there through the same outbox; result rows carry the verified

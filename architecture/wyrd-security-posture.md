@@ -1018,6 +1018,19 @@ unattributed telemetry stay table-scoped; captured gateway payloads need separat
 permission even in predicates, and audit history needs explicit tenant audit read.
 See [Bifrost public surface](bifrost-design.md#public-surface) for source enforcement.
 
+Browser RUM keeps three separate authorities. A RUM application is
+configuration on its Service family: writing one needs `cards:write` on that
+family. Ingest is a relay, never the browser: it needs `bifrost_record:write`
+and a credential rooted at the application's Service, so the tenant, Service,
+release and environment come from the credential and the stored application,
+never from browser JSON or Origin; another Service's root is refused with
+`WYRD_VALA_403_BIFROST_CARD_SCOPE` and a rootless runtime credential with
+`WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED`. Reading events needs `cards:read`
+on the Service family and `bifrost_query:read`. Uploading or deleting a private
+source map needs `rum_source:write`; seeing its original frames or listing artifacts needs
+`rum_source:read`, which event read never implies. Browser records are tenant
+data and never enter platform diagnostics.
+
 ### Access administration
 
 Settings → Access exposes Users, Service accounts, Roles and optional Groups

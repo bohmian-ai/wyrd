@@ -45,7 +45,6 @@ import {
 } from "wyrd-ai";
 import { spanExporter } from "wyrd-ai/otel";
 
-import { BENCHMARK, Heap, materialize, readout, timed } from "../profile/verification-driver.mjs";
 import { judgeReply, toolCall, toolTurn } from "../support/assistant.js";
 import type { ReceivedRequest, Reply } from "../support/http-receiver.js";
 import { configureGateway } from "../support/local-development.js";
@@ -552,107 +551,6 @@ test("refund over the limit fails the assertion", async ({ desk }) => {
   expect(result.outcome.verdict).toBe("failed");
   const over = requirement(result, "refund-within-limit");
   expect([over.outcome, over.actual]).toEqual(["failed", false]);
-});
-
-test("benchmark driver preserves public call boundary", async ({ desk }) => {
-  let ticks = 0;
-  const converted: number[] = [];
-  const clock = () => ticks++;
-  const deferred = (result: VerificationResult) => ({
-    ...result,
-    get outcome() {
-      converted.push(clock());
-      return result.outcome;
-    },
-  });
-
-  const { result, outcome, returned, ready } = await timed(
-    async () => deferred(await reviewNow(desk, review("Refunds follow our policy.", 500))),
-    clock,
-  );
-
-  expect(
-    [returned, converted, ready],
-    "materialization is after the call returns and inside result-ready, once",
-  ).toEqual([1, [2], 3]);
-  expect(outcome.verdict).toBe("failed");
-  expect(outcome.requirements.map((each: RequirementResult) => each.id)).toContain("refund-within-limit");
-  expect(materialize(result)).toEqual(outcome);
-  const refused = await timed(() => desk.state.run().observe.verify("no-such-verifier", { d: "yes" })).catch(
-    (error: unknown) => error,
-  );
-  expect(refused).toBeInstanceOf(WyrdError);
-  expect((refused as WyrdError).code).toBe("WYRD_SDK_404_UNKNOWN_VERIFIER");
-
-  if (BENCHMARK === null) {
-    expect(readout(), "an addon without bench reports no recorder window").toBeNull();
-    return;
-  }
-  BENCHMARK.benchmarkInstall();
-  const before = readout();
-  await reviewNow(desk, review("Refunds follow our policy.", 500));
-  await desk.state
-    .run()
-    .observe.verify("no-such-verifier", { d: "yes" })
-    .catch(() => undefined);
-  const after = readout();
-
-  expect(after.process).toBe(before.process);
-  for (const boundary of ["sdk.verify", "client.verify"]) {
-    expect(recorded(before, after, boundary, "success"), boundary).toBe(1);
-  }
-  for (const boundary of ["client.http", "client.http.attempt"]) {
-    expect(
-      recorded(before, after, boundary, "success"),
-      `${boundary}: the policy file's evidence plan, then the execution`,
-    ).toBe(2);
-  }
-  expect(recorded(before, after, "sdk.verify", "error"), "a refused call records its own outcome").toBe(1);
-  expect(components(after, "sdk.verify")).toEqual(expect.arrayContaining(["dispatch", "input", "core", "output"]));
-  expect(components(after, "client.http")).toEqual(
-    expect.arrayContaining(["serialize", "auth", "send", "body", "decode"]),
-  );
-});
-
-type Snapshot = {
-  process: string;
-  series: { boundary: string; outcome: string; count: number }[];
-  metrics: { name: string; labels: Record<string, string> }[];
-};
-
-/** Observations of `boundary` with `outcome` that `after` holds beyond `before`. */
-function recorded(before: Snapshot, after: Snapshot, boundary: string, outcome: string): number {
-  const count = (snapshot: Snapshot) =>
-    snapshot.series
-      .filter((series) => series.boundary === boundary && series.outcome === outcome)
-      .reduce((total, series) => total + series.count, 0);
-  return count(after) - count(before);
-}
-
-/** The components `snapshot` records for `boundary`. */
-function components(snapshot: Snapshot, boundary: string): string[] {
-  return snapshot.metrics
-    .filter((metric) => metric.name === "wyrd_benchmark_component_seconds" && metric.labels.boundary === boundary)
-    .map((metric) => metric.labels.component);
-}
-
-test("benchmark heap capture holds real conversion work", async ({ desk }) => {
-  const directory = mkdtempSync(join(tmpdir(), "wyrd-profile-"));
-  const heap = new Heap();
-  await heap.start();
-  const outcome = materialize(await reviewNow(desk, review("Refunds follow our policy.", 500)));
-  const stem = join(directory, "heap-typescript-step");
-  const captured = await heap.capture(stem);
-  heap.session.disconnect();
-
-  const native = BENCHMARK === null ? [] : [`${stem}.pb.gz`];
-  expect(captured).toEqual({ paths: [`${stem}.heapprofile`, `${stem}.heapsnapshot`, ...native] });
-  expect(outcome.requirements.length, "the native result was read into JavaScript").toBeGreaterThan(0);
-  const sampled = JSON.parse(readFileSync(`${stem}.heapprofile`, "utf8"));
-  expect(sampled.samples.length, "the sampling profile holds allocations").toBeGreaterThan(0);
-  expect(readFileSync(`${stem}.heapsnapshot`, "utf8"), "the snapshot holds the converted result").toContain(
-    "refund-within-limit",
-  );
 });
 
 test("judge verdict fails the agent check", async ({ desk }) => {

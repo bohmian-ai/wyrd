@@ -36,7 +36,6 @@
   const vital = (value: number | null | undefined, unit: CardTypes.RumVitalUnit) => (value == null ? 'Unknown' : unit === 'ms' ? duration(value) : fmtNumber(value));
   /** Milliseconds from the session's first event to `at`. */
   const offset = (at: string, first: string) => `+${duration(Math.max(0, parseInstant(at) - parseInstant(first)))}`;
-  /** The Observe trace a correlated resource request continued. */
   // Selector pages the reader asked for after the first; the first page stays the server's.
   let extra = $state.raw<CardTypes.RumApplication[]>([]);
   let after = $state<string | null | undefined>(undefined);
@@ -56,6 +55,7 @@
       loadingMore = false;
     }
   }
+  /** The Observe trace a correlated resource request continued. */
   const traceHref = (trace: string) => `${base}/observe?${new URLSearchParams({ trace, from: data.window.from, to: data.window.to })}`;
   /** Whether `problem` is an authorization refusal rather than a failure. */
   const denied = (problem: { status: number }) => problem.status === 403;

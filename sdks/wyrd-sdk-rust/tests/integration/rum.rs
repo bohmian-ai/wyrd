@@ -1252,9 +1252,7 @@ async fn performance_bounds_its_rates_and_counts_them_exactly() {
 async fn an_error_read_matches_maps_once_and_resolves_the_reader_once() {
     let statements = wyrd_testing::StatementCapture::installed(&["get_error", "get_performance"]);
     let (deployment, rum, release) = registered().await;
-    let frames: String = (0..20)
-        .map(|_| format!("\n    at add ({ASSET}:1:11)"))
-        .collect();
+    let frames = format!("\n    at add ({ASSET}:1:11)").repeat(20);
     let error = event(
         Uuid::now_v7(),
         1,

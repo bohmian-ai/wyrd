@@ -1,9 +1,9 @@
 ---
 id: TASK-008
 kind: implementation
-status: ready
+status: review
 spec: SPEC-verification-workflow-ui
-spec_revision: 11
+spec_revision: 13
 requirements: [REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-009, REQ-012, REQ-014, REQ-017, REQ-021, REQ-023, REQ-024, REQ-025, REQ-026, REQ-027, REQ-028, REQ-029, AC-016, AC-017, AC-018, AC-019, AC-020, AC-021, AC-022, AC-002, AC-007, AC-008, AC-009, AC-011, AC-014]
 depends_on: [TASK-002, TASK-005, TASK-007]
 ---
@@ -312,7 +312,7 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    canonical delivered revision and actual dev pin consistent. Tier: existing
    server/extraction/delivery and canonical app journeys. YAML formatting is not
    proof of execution. This supplies representative records, not a new engine.
-   **Evidence:** PARTIAL. `pg_github_delivery::the_review_example_requires_three_sweeps_to_publish_a_finding`,
+   **Evidence:** PASS. `pg_github_delivery::the_review_example_requires_three_sweeps_to_publish_a_finding`,
    `the_review_example_fails_on_a_high_finding_and_comments_its_fix`, and
    `the_review_example_cites_the_pinned_pull_request_it_passes` (PASS): real engine
    and extraction with controlled providers, eight sweeps, critic, two versus
@@ -326,7 +326,10 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    `F-1-s0i1`, instead of the consensus discarding the review. Pin: `wyrd-example-py`
    main is `a0763ff`, and `scripts/dev/example-app.sh` pins it; `review/code-review.yaml`,
    `reviewer.yaml` and `critic.yaml` at that commit are byte-identical (`cmp`) to
-   `examples/review-a-pull-request/{verifier,reviewer,critic}.yaml`.
+   `examples/review-a-pull-request/{verifier,reviewer,critic}.yaml`. Scenario 9's
+   `dev:full` run executes that pinned pipeline for real: `pr`, eight `sweeps`
+   items, `critic`, `consensus` and `report` all succeed and the report reads in
+   the production UI.
 
 9. **Maintainer can inspect implementation through dev:full.** Basis: REQ-029/AC-022 and AC-009. Start normal mise run dev:full
    without external GitHub/model credentials. It automatically executes the local
@@ -410,7 +413,7 @@ External canonical example publishing/pin delivery requires a concrete available
 revision; this planning request authorizes no commit/push. No implementation or
 whole-UI acceptance is claimed by task authoring or comprehension review.
 
-Contract status: approved spec revision 11 and synchronized authorities govern
+Contract status: approved spec revision 13 and synchronized authorities govern
 this task. All product decisions, including idempotent feedback saves and stale
 edit handling, are settled. Status ready means implementation can proceed under
 this contract; it does not claim implementation or acceptance evidence.

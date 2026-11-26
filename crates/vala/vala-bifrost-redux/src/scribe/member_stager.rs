@@ -473,18 +473,19 @@ mod tests {
     /// Builds one frozen bucket with the managed columns the encoder requires.
     fn frozen_member(tenant: DataTenantId, rows: usize) -> FrozenMemtable {
         let row_count = i64::try_from(rows).expect("test row count fits i64");
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(
-                TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
-            )],
-        )
-        .expect("frozen member fixture");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]));
+        let times: arrow::array::ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
+            .expect("frozen member fixture");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&batch);
         FrozenMemtable {
             seal_id: 11,

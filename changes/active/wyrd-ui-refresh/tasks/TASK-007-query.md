@@ -369,6 +369,34 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
+## r5 remediation verification (TASK-007-R3; merged change/wyrd-ui-refresh at 31cae14b7)
+
+- FIND-TASK-007-7. `writeQuery` now writes `ranged=1` beside the params of authored range-following SQL. `readQuery` honours it: `$1`/`$2`/`$3` resolve from the current range again, and the stale timestamps are never taken as a handed-off range. A manual bind edit still sets `ranged=false`, which writes exact values. Owners are `query-host.ts` `readQuery`/`writeQuery`. A page opened as `?sql=` with no params was already range-following (its Run bound the range), so the existing "Query authoring" assertion now expects the address to say so.
+- FIND-TASK-007-9. `loadWorkbench` takes an optional promise of the reopened state. `list_tables` and the optional `query_profile` start at once, and only `describe_table` chains on the restored SQL. The load awaits the asset, the restored state and the reads with one `Promise.all`. A URL carrying draft `sql=` passes no promise, so its whole batch starts immediately. The pinned revision GET stays behind the chart GET in `reopen`.
+- FIND-TASK-007-8. "Query saved assets: …" in `ui-pages.test.ts` asserts:
+  - an unresolved asset GET with list and profile already started and no describe;
+  - after it resolves, exactly one describe of the restored table;
+  - the pinned chart's exact two GETs;
+  - a refused reopen;
+  - one POST and one PUT with exact bodies;
+  - zero `bifrost.query` throughout.
+  The page-to-queries table has the new rows, including the associated-asset EXPLAIN case.
+- RED, with only `query-host.ts` and `query/+page.server.ts` reverted to 3ff8fdfd1:
+  - browser `-t 'saves its work'` failed `expected [ 'variable', 'variable' ] to deeply equal [ 'range_start', 'range_end' ]` at the reread after reload and resave (`ui-pages.integration.test.ts:5167`);
+  - unit `-t 'Query'` failed at `ui-pages.test.ts:1846` (URL round trip) and `:1874` (`expected [] to deeply equal [ 'bifrost.list_tables', …]`, nothing started before the asset answered).
+- GREEN:
+  - `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts` → 48 passed.
+  - `mise run ui:check` → svelte-check 0 errors (660 and 1313 files); vitest 14 files, 161 tests passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|Service Charts'` → 6 passed, 36 skipped. The save journey now also saves range-following SQL, reopens it, runs it (URL sync), reloads, saves revision 2 and rereads `['range_start', 'range_end']` through `Analytics.get`. The stale-draft, Service reopen and scoped-cancel assertions are unchanged and pass.
+  - `CARGO_BUILD_JOBS=8 mise run fmt` → pass. `git diff --check` → clean. No generator input changed.
+- `CARGO_BUILD_JOBS=8 mise run lints` → pass. Log:
+  ```
+  [lints] $ cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.62s
+  [lints] $ cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.35s
+  ```
+
 ## S03b verification (merged change/wyrd-ui-refresh at 7a875f1fb, a fast-forward)
 
 - `mise run ts:build ::: ts:build:testing ::: build:server` → pass. It is needed after the merge for the SDK and testing dist.
@@ -466,8 +494,13 @@ Recorded on the merged candidate (`change/wyrd-ui-refresh` at 64c0668ab merged a
 | Reload / shared link to a profile | `bifrost.query_profile` once (in the load batch) | request id | batched with load |
 | Open a table in the schema | one `bifrost.describe_table` (`?/describe`), cached per table for the page | one table | one |
 | Results/Chart/Details tabs, examples, Limit, range, bind edits, graph select/pan/zoom | none (local state plus `replaceState`) | — | — |
+| Reopen a saved query or inline chart (`asset=`) | 1 analytics `GET /analytics/assets/{id}` (Postgres); Bifrost: `list_tables` and the optional `query_profile`, started alongside the GET; then 1 `describe_table` for the restored SQL's table; 0 `bifrost.query` | tenant and access by the asset API; describe is one table | list/profile overlap the GET; only describe waits for the restored SQL |
+| Reopen a chart pinning a saved query revision | 2 dependent analytics GETs: the chart, then `/revisions/{n}` of the referenced query; same Bifrost metadata; 0 `bifrost.query` | exact revision | the revision GET waits for the chart; metadata as above |
+| Reopen refused (missing or forbidden asset) | the 1 GET; `list_tables` plus the page's own SQL's describe; 0 `bifrost.query` | — | as above |
+| Save new work (`?/save`) | 1 analytics `POST /analytics/assets`; 0 Bifrost | — | one |
+| Save a revision, or a stale save refused 409 (`?/save`) | 1 analytics `PUT /analytics/assets/{id}` with `base_revision`; 0 Bifrost, except that a Service-family-associated asset's server-side update plans its bindable query once with a planning-only EXPLAIN (no rows read; 0 if binding fails). New UI saves carry no association. | — | one |
 
-The user's query never runs on load. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" in `ui-pages.test.ts`.
+The user's query never runs on load or save. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" and "Query saved assets: …" (call lists, start order and zero `bifrost.query`) in `ui-pages.test.ts`.
 
 ## Mock differences and maintainer rulings
 

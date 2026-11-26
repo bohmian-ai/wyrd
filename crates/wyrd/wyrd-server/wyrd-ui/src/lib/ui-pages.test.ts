@@ -1838,6 +1838,79 @@ test('Query save: the work becomes a shared saved query or chart and reopens wit
   expect(opened.asset).toBe(REQUEST);
   expect(writeQuery(opened).get('asset')).toBe(REQUEST);
   expect(readQuery(new URL('http://ui.test/t/acme/query?asset=nope')).asset).toBeUndefined();
+
+  // Range-following authored SQL keeps following through the address: its roles resolve from the range again and save as roles.
+  const now = Date.parse('2026-11-24T14:00:00Z');
+  const following = { ...opened, sql: 'SELECT $1, $2, $3, $4 FROM bifrost.traces.spans', example: undefined, params: ['2026-11-24T08:00:00.000Z', '2026-11-24T14:00:00.000Z', '5 minutes', 7], ranged: true };
+  const reloaded = readQuery(new URL(`http://ui.test/t/acme/query?${writeQuery(following)}`), now);
+  expect(reloaded).toMatchObject({ sql: following.sql, ranged: true, params: following.params, range: { last: '6h' } });
+  expect(queryDefinition(reloaded.sql, reloaded.params, reloaded.ranged).parameters?.map((each) => each.binding)).toEqual(['range_start', 'range_end', 'bucket', 'variable']);
+  // A different range resolves the roles to it and keeps the variable.
+  expect(readQuery(new URL(`http://ui.test/t/acme/query?${writeQuery({ ...following, range: { last: '1h' } })}`), now).params).toEqual(['2026-11-24T13:00:00.000Z', '2026-11-24T14:00:00.000Z', '1 minute', 7]);
+  // Binds edited by hand stop following and stay exact values.
+  const manual = readQuery(new URL(`http://ui.test/t/acme/query?${writeQuery({ ...following, ranged: false })}`), now);
+  expect(manual).toMatchObject({ ranged: false, params: following.params });
+});
+
+test('Query saved assets: reopening reads the asset beside the table list and profile, describes the restored SQL, and a save writes once', async () => {
+  const OTHER = '01a216c7-0000-7000-8000-000000000002';
+  const sql = 'SELECT count(*) FROM bifrost.traces.spans WHERE t >= $1 AND t < $2 AND b = $3';
+  const query = { sql, parameters: [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }] };
+  const asset = (kind: 'query' | 'chart', spec: unknown) => ({ summary: { id: REQUEST }, revision: 2, title: 'Spans', definition: { kind, spec } });
+  const api = vi.fn<(method: string, path: string, body?: unknown) => Promise<Response>>();
+  const event = (search: string, form?: Record<string, string>) => {
+    const url = new URL(`http://ui.test/t/acme/query${search}`);
+    const body = form && new FormData();
+    for (const [key, value] of Object.entries(form ?? {})) body!.set(key, value);
+    return { locals: { browserSession: { client: () => ({}), api } }, url, request: new Request(url, body ? { method: 'POST', body } : undefined) } as never;
+  };
+
+  // While the asset is unanswered, the table list and the profile have already started; the describe has not.
+  let answer!: (response: Response) => void;
+  api.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  const opened = workbench();
+  host.executor = opened.executor;
+  const loading = loadQuery(event(`?asset=${REQUEST}&request=${REQUEST}`));
+  await vi.waitFor(() => expect(opened.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.query_profile']));
+  expect(api.mock.calls).toEqual([['GET', `/analytics/assets/${REQUEST}`, undefined, expect.any(AbortSignal)]]);
+  answer(Response.json(asset('query', query)));
+  const data = (await loading) as { state: { sql: string; ranged: boolean }; described?: { key: string } };
+  // Then exactly one describe of the restored SQL's table; no SQL runs.
+  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables' }, { op: 'bifrost.query_profile', request_id: REQUEST }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
+  expect([data.state.sql, data.state.ranged, data.described?.key]).toEqual([sql, true, 'bifrost.traces.spans']);
+
+  // A chart pinning a saved query revision reads that exact revision after the chart, and nothing more.
+  api.mockReset();
+  api.mockResolvedValueOnce(Response.json(asset('chart', { visualization: { type: 'table' }, query: { saved: { id: OTHER, revision: 4 } } })));
+  api.mockResolvedValueOnce(Response.json({ ...asset('query', query), summary: { id: OTHER }, revision: 4 }));
+  const pinned = workbench();
+  host.executor = pinned.executor;
+  await loadQuery(event(`?asset=${REQUEST}`));
+  expect(api.mock.calls.map(([method, path]) => `${method} ${path}`)).toEqual([`GET /analytics/assets/${REQUEST}`, `GET /analytics/assets/${OTHER}/revisions/4`]);
+  expect(pinned.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.describe_table']);
+
+  // A refused reopen keeps the page's own SQL and still describes it once.
+  api.mockReset();
+  api.mockResolvedValueOnce(Response.json({ type: 'about:blank', title: 'Not found', status: 404, code: 'not_found' }, { status: 404 }));
+  const refused = workbench();
+  host.executor = refused.executor;
+  const missing = (await loadQuery(event(`?asset=${REQUEST}`))) as { saved: { problem: { status: number } } };
+  expect(missing.saved.problem.status).toBe(404);
+  expect(refused.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.describe_table']);
+
+  // Save is one POST for new work and one PUT on the reopened revision; neither runs SQL.
+  const saving = workbench();
+  host.executor = saving.executor;
+  const form = { sql, params: '["2026-11-24T08:00:00.000Z","2026-11-24T14:00:00.000Z","5 minutes"]', limit: '1000', ranged: 'true', title: 'Spans', kind: 'query' };
+  api.mockReset();
+  api.mockImplementation(() => Promise.resolve(Response.json(asset('query', query))));
+  expect(await queryActions.save(event('?/save', form))).toEqual({ saved: { id: REQUEST, kind: 'query', revision: 2, title: 'Spans' } });
+  await queryActions.save(event('?/save', { ...form, asset: REQUEST, asset_kind: 'query', base_revision: '2' }));
+  expect(api.mock.calls.map(([method, path, body]) => [method, path, body])).toEqual([
+    ['POST', '/analytics/assets', { title: 'Spans', definition: { kind: 'query', spec: query } }],
+    ['PUT', `/analytics/assets/${REQUEST}`, { base_revision: 2, title: 'Spans', definition: { kind: 'query', spec: query } }]
+  ]);
+  expect(saving.calls).toHaveLength(0);
 });
 
 test('Query reads: the page never runs SQL, a run sends one profiled bounded query, and views read nothing', async () => {
@@ -1911,7 +1984,8 @@ test('Query authoring: SQL and typed binds follow the URL without a read, and ch
   const shown = () => readQuery(new URL(`http://ui.test/t/acme/query${vi.mocked(replaceState).mock.lastCall?.[0]}`));
   const sql = 'SELECT $1, $2, $3, $4';
   await fireEvent.input(page.getByRole('textbox', { name: 'SQL' }), { target: { value: sql } });
-  expect(shown()).toMatchObject({ sql, params: [null, null, null, null] });
+  // Opened without binds, the SQL follows the range: $1–$3 resolve from it, the rest are null.
+  expect(shown()).toMatchObject({ sql, ranged: true, params: [expect.any(String), expect.any(String), expect.any(String), null] });
   // Each bind takes its own type; the URL and the Run form carry the typed values.
   await fireEvent.change(page.getByLabelText('Bind $1 type'), { target: { value: 'number' } });
   await fireEvent.input(page.getByLabelText('Bind $1'), { target: { value: '42' } });

@@ -5143,6 +5143,31 @@ test('the Query workbench saves its work as shared queries and charts, reopens t
   expect(await settings.getByRole('button', { name: 'Stat' }).getAttribute('aria-pressed')).toBe('true');
   expect(await settings.getByLabel('Unit').inputValue()).toBe('spans');
   expect(await settings.getByLabel('Title').inputValue()).toBe('Span count chart');
+
+  // Range-following SQL saves its binds as range roles, and they stay roles through a run, a reload of the
+  // address it writes, and the next revision.
+  await page.goto(at({}));
+  const roles = (await page.getByRole('textbox', { name: 'SQL' }).inputValue()) + '\n';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(roles);
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await save.getByLabel('Title').fill('Spans in range');
+  await save.getByRole('button', { name: 'Save query' }).click();
+  await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Spans in range · query revision 1');
+  const rangedId = new URL(page.url()).searchParams.get('asset') as string;
+  const declared = async () => {
+    const { definition } = await analytics.get(rangedId);
+    return definition.kind === 'query' ? definition.spec.parameters?.map((each) => each.binding) : definition.kind;
+  };
+  expect(await declared()).toEqual(['range_start', 'range_end']);
+  await page.goto(at({ asset: rangedId }));
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').filter({ hasText: /✓ success/ }).count(), { timeout: 30_000 }).toBe(1);
+  await expect.poll(() => new URL(page.url()).searchParams.get('sql')).toBe(roles);
+  await page.reload();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await save.getByRole('button', { name: 'Save query revision' }).click();
+  await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Spans in range · query revision 2');
+  expect(await declared()).toEqual(['range_start', 'range_end']);
 });
 
 test('the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers', async ({ ui }) => {

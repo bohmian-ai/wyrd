@@ -176,9 +176,11 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   } catch {
     // Malformed binds fall back to the range's.
   }
+  // Authored SQL whose binds follow the range says so; its $1/$2 (and $3) resolve from the range again.
+  const following = params === undefined || search.get('ranged') === '1';
   // Handed-off binds carry their own range as $1/$2; the picker shows that range, not a default it never applied.
   const [lower, upper] = params ?? [];
-  const bound = !search.has('from') && !search.has('last') && typeof lower === 'string' && typeof upper === 'string' && ISO.test(lower) && ISO.test(upper) && Date.parse(lower) < Date.parse(upper);
+  const bound = !following && !search.has('from') && !search.has('last') && typeof lower === 'string' && typeof upper === 'string' && ISO.test(lower) && ISO.test(upper) && Date.parse(lower) < Date.parse(upper);
   const limit = LIMITS.find((each) => String(each) === search.get('limit')) ?? 1000;
   const view = VIEWS.find((each) => each === search.get('view')) ?? 'table';
   const request = search.get('request') ?? undefined;
@@ -188,8 +190,8 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   return {
     sql,
     example,
-    params: params ?? rangeBinds(sql, [], range, now),
-    ranged: params === undefined,
+    params: following ? rangeBinds(sql, params ?? [], range, now) : params!,
+    ranged: following,
     range: bound ? { from: lower, to: upper } : range,
     limit,
     view,
@@ -206,7 +208,10 @@ export function writeQuery(state: QueryState): URLSearchParams {
   if (state.example && state.sql === state.example.sql) {
     if (state.example !== EXAMPLES[0]) search.set('q', state.example.id);
   } else search.set('sql', state.sql);
-  if (!state.ranged || !(state.example && state.sql === state.example.sql)) search.set('params', JSON.stringify(state.params));
+  if (!state.ranged || !(state.example && state.sql === state.example.sql)) {
+    search.set('params', JSON.stringify(state.params));
+    if (state.ranged) search.set('ranged', '1');
+  }
   if ('from' in state.range) {
     search.set('from', state.range.from);
     search.set('to', state.range.to);
@@ -306,15 +311,24 @@ export function workbenchReads(state: QueryState): WireRequest[] {
   ];
 }
 
-/** Read what the page opens with as one batch. */
-export async function loadWorkbench(executor: Executor, state: QueryState, signal?: AbortSignal): Promise<Workbench> {
-  const reads = workbenchReads(state);
-  const results = await executor.run(reads, signal);
+/**
+ * Read what the page opens with as one batch. When `opening` still restores
+ * the SQL (a saved query reopening), the table list and profile start at once
+ * and only the queried table's describe waits for that SQL.
+ */
+export async function loadWorkbench(executor: Executor, state: QueryState, signal?: AbortSignal, opening?: Promise<QueryState>): Promise<Workbench> {
+  const reads = workbenchReads(opening ? { ...state, sql: '' } : state);
+  const describing = opening?.then(async (opened) => {
+    const table = queriedTable(opened.sql);
+    return table && { key: `${table.namespace}.${table.name}`, result: (await executor.run([{ op: 'bifrost.describe_table', ...table }], signal))[0] as never };
+  });
+  const [results, late] = await Promise.all([executor.run(reads, signal), describing]);
   const table = queriedTable(state.sql);
   const at = (op: WireRequest['op']) => results[reads.findIndex((read) => read.op === op)];
+  const described = opening ? late || undefined : table && { key: `${table.namespace}.${table.name}`, result: at('bifrost.describe_table') as never };
   return {
     tables: results[0] as Workbench['tables'],
-    ...(table ? { described: { key: `${table.namespace}.${table.name}`, result: at('bifrost.describe_table') as never } } : {}),
+    ...(described ? { described } : {}),
     ...(state.request ? { history: at('bifrost.query_profile') as Workbench['history'] } : {})
   };
 }

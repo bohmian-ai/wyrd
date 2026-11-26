@@ -33,16 +33,22 @@ async function reopen(session: BrowserSession, asset: string, signal: AbortSigna
  * Open the workbench as this tenant's browser session: the authorized
  * tables, the queried table's columns and, when the URL names one, the
  * retained profile, in one concurrent batch. The SQL itself never runs here.
- * A URL naming a saved query or chart reads it first and opens its SQL,
- * binds and chart, unless the URL already carries edited SQL.
+ * A URL naming a saved query or chart reads it alongside that batch and opens
+ * its SQL, binds and chart, unless the URL already carries edited SQL; only
+ * the describe of the restored SQL's table waits for it.
  */
 export const load: PageServerLoad = async ({ locals, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
-  let state = readQuery(url);
-  const saved = state.asset ? await reopen(session, state.asset, request.signal) : undefined;
-  if (saved && !('problem' in saved) && !url.searchParams.has('sql'))
-    state = { ...state, sql: saved.sql, example: undefined, params: saved.ranged ? rangeBinds(saved.sql, saved.params, state.range) : saved.params, ranged: saved.ranged };
-  return { state, saved, ...(await loadWorkbench(nodeExecutor(session.client()), state, request.signal)) };
+  const state = readQuery(url);
+  const saving = state.asset ? reopen(session, state.asset, request.signal) : undefined;
+  const opening =
+    saving && !url.searchParams.has('sql')
+      ? saving.then((saved) =>
+          'problem' in saved ? state : { ...state, sql: saved.sql, example: undefined, params: saved.ranged ? rangeBinds(saved.sql, saved.params, state.range) : saved.params, ranged: saved.ranged }
+        )
+      : undefined;
+  const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(nodeExecutor(session.client()), state, request.signal, opening)]);
+  return { state: opened, saved, ...workbench };
 };
 
 export const actions: Actions = {

@@ -282,9 +282,9 @@ pub(crate) async fn list_repositories_for(
         visible,
     };
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
-    let mut rows = list_repositories(&mut conn, &query).await?;
+    let page = list_repositories(&mut conn, &query).await?;
     conn.commit().await.map_err(registry_db_error)?;
-    let total = rows.first().map_or(0, |row| row.total);
+    let (mut rows, total) = (page.rows, page.total);
     let next_cursor = if rows.len() > limit as usize {
         rows.truncate(limit as usize);
         rows.last()

@@ -86,12 +86,14 @@ const outcome = (answer: HeldAnswer) => Promise.race([answer.ended, Promise.reso
 async function supportGate(target: string) {
   const held: HeldAnswer[] = [];
   const supporting: string[] = [];
+  const cardReads: { method: string; url: string; body: string }[] = [];
   let holding: false | 'head' | 'body' = false;
   const server = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
+      if (/^\/v1\/cards(\/lookup)?(\?|$)/.test(req.url ?? '')) cardReads.push({ method: req.method ?? '', url: req.url ?? '', body: body.toString() });
       const sql = req.method === 'POST' && req.url === '/v1/query' ? String((JSON.parse(body.toString()) as { sql?: string }).sql ?? '') : '';
       const grouped = /GROUPING SETS|grouping\(at\)/.test(sql);
       if (grouped) supporting.push(sql);
@@ -137,6 +139,8 @@ async function supportGate(target: string) {
     held,
     /** How many supporting queries reached the gate so far. */
     supporting: () => supporting.length,
+    /** Every Card list and lookup request that reached the gate, in order. */
+    cardReads,
     /** Hold supporting answers after their head (`true`), before it (`'head'`), or not at all. */
     hold: (on: boolean | 'head') => void (holding = on === true ? 'body' : on),
     stop: () => server.close()
@@ -2102,6 +2106,25 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     { timeout: 90_000, interval: 1_000 }
   );
 
+  // 201 Verifiers no execution names, sorted by name ahead of the judged ones: a first page of 200 Verifiers by name would hold none of the shown ones.
+  const unrelatedDir = mkdtempSync(join(tmpdir(), 'wyrd-ui-verify-unrelated-'));
+  const unrelated = new Set<string>();
+  for (let first = 1; first <= 201; first += 20) {
+    const batch = Array.from({ length: Math.min(20, 202 - first) }, (_, offset) => first + offset);
+    const receipts = await Promise.all(
+      batch.map((index) => {
+        const path = join(unrelatedDir, `unrelated-${index}.yaml`);
+        writeFileSync(
+          path,
+          ['apiVersion: wyrd/v1', 'kind: Verifier', `metadata: {name: aaa-unrelated-${String(index).padStart(3, '0')}, version: 1.0.0}`, 'spec:', '  inputs: {answer: {type: json}}', '  requirements:', '    - id: says-yes', '      statement: The answer is "yes"', '      check: {kind: assert, path: inputs.answer, operator: equals, expected: "yes"}', ''].join('\n')
+        );
+        return cards.declareFromPath(path);
+      })
+    );
+    for (const receipt of receipts) unrelated.add(declared(receipt).uid);
+  }
+  expect(unrelated.size).toBe(201);
+
   const tenant = 'test-tenant-1';
   buildUi();
   // Every server read passes through the support gate, which holds supporting queries only when asked.
@@ -2125,6 +2148,7 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     server.flushBifrost();
 
     // Verify is a destination of the tenant shell; it opens on the newest page of every accepted execution.
+    gate.cardReads.length = 0;
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Verify' }).click();
     await page.waitForURL(list);
     await expect.poll(() => rows.count()).toBe(50);
@@ -2133,6 +2157,15 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     for (const title of ['Executions', 'By Verifier']) await expect.poll(() => page.getByRole('region', { name: title }).locator('svg.plot').count()).toBe(1);
     // The Verifier is named from its Card; the pending execution is counted under its recorded status.
     await expect.poll(() => rail.getByRole('button', { name: /turn-check@1\.0\.0/ }).count()).toBe(1);
+    await expect.poll(() => rail.getByRole('button', { name: /answer-check@/ }).count()).toBe(1);
+    // Past 201 unrelated Verifiers, the names come from one lookup of only the UIDs the page shows, never a Verifier listing.
+    const lookups = gate.cardReads.filter((read) => read.url === '/v1/cards/lookup');
+    expect(lookups).toHaveLength(1);
+    expect(gate.cardReads.filter((read) => read.method === 'GET' && read.url.startsWith('/v1/cards?'))).toEqual([]);
+    const asked = (JSON.parse(lookups[0].body) as { uids: string[] }).uids;
+    expect(asked).toContain(assistant.answerCheck.uid);
+    expect(new Set(asked).size).toBe(asked.length);
+    expect(asked.filter((uid) => unrelated.has(uid))).toEqual([]);
     const unfinished = rail.getByRole('button', { name: /^(queued|pending) 1$/ });
     await expect.poll(() => unfinished.count()).toBe(1);
     await captureExecution(page, 'verify-dashboard');

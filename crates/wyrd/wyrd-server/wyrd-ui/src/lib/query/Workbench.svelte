@@ -22,13 +22,15 @@
     queriedTable,
     rangeBinds,
     writeQuery,
+    type ChartSettings,
     type DescribedColumns,
     type Example,
     type QueryState,
     type QueryView,
+    type Reopened,
     type Workbench
   } from '$lib/query-host';
-  import ChartBuilder, { type ChartSettings } from './ChartBuilder.svelte';
+  import ChartBuilder from './ChartBuilder.svelte';
   import ProfileView from './ProfileView.svelte';
   import SchemaBrowser from './SchemaBrowser.svelte';
   import SqlEditor from './SqlEditor.svelte';
@@ -44,7 +46,10 @@
     population?: { service: { kind: string; name: string; version: string }; component_uids: readonly string[] } | null;
   } | null | undefined;
 
-  let { data, form }: { data: Workbench & { state: QueryState }; form: Ran } = $props();
+  /** What a Save answered: the saved asset at its new revision, or its refusal. */
+  type Saved = { id: string; kind: 'query' | 'chart'; revision: number; title: string };
+
+  let { data, form }: { data: Workbench & { state: QueryState; saved?: Reopened | { problem: Problem } }; form: Ran } = $props();
 
   const TABS: readonly [QueryView, string][] = [
     ['table', 'Results'],
@@ -70,7 +75,7 @@
   const shownBinds = $derived(Array.from({ length: bindCount(sql) }, (_, at) => binds[at] ?? null));
 
   function sync() {
-    const state: QueryState = { sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service };
+    const state: QueryState = { sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service, asset: savedAs?.id };
     try {
       replaceState(`?${writeQuery(state)}`, {});
     } catch {
@@ -78,7 +83,7 @@
     }
   }
   const href = (state: Partial<QueryState>) =>
-    `?${writeQuery({ sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service, ...state })}`;
+    `?${writeQuery({ sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service, asset: savedAs?.id, ...state })}`;
 
   function pickExample(event: MouseEvent, next: Example) {
     event.preventDefault();
@@ -153,7 +158,21 @@
   });
 
   // The chart settings of the current result, kept across views; a new run or example starts them again.
-  let chart = $state<ChartSettings>();
+  // A reopened chart's settings are where each run's chart starts.
+  const reopenedAs = $derived(data.saved && !('problem' in data.saved) ? data.saved : undefined);
+  // svelte-ignore state_referenced_locally: the page opens with the saved chart; Save keeps it current
+  let chart = $state<ChartSettings | undefined>(reopenedAs?.chart);
+
+  // Save: the asset this work was reopened from or last saved as.
+  // svelte-ignore state_referenced_locally: the asset the page opened with; Save replaces it
+  let savedAs = $state<Saved | undefined>(reopenedAs && { id: reopenedAs.id, kind: reopenedAs.kind, revision: reopenedAs.revision, title: reopenedAs.title });
+  // svelte-ignore state_referenced_locally: the chart the page opened with; Save chart replaces it
+  let savedChart = $state<ChartSettings | undefined>(reopenedAs?.chart);
+  let saveOpen = $state(false);
+  // svelte-ignore state_referenced_locally: the title the page opened with; the reader edits it
+  let saveTitle = $state(reopenedAs?.title ?? '');
+  let saveProblem = $state<Problem>();
+  let saving = $state(false);
 
   // Run and cancel.
   let runner = $state<HTMLFormElement>();
@@ -222,6 +241,7 @@
         </select>
       </label>
       <button class="btn" type="button" onclick={copy}>⧉ Copy SQL</button>
+      <button class="btn" type="button" aria-expanded={saveOpen} aria-controls="query-save" onclick={() => (saveOpen = !saveOpen)}>Save</button>
       {#if running}
         <button class="btn" type="button" onclick={cancel}>■ Cancel</button>
         <button class="btn primary" type="button" disabled>Running…</button>
@@ -229,6 +249,54 @@
         <button class="btn primary" type="submit" form="query-run">▶ Run <kbd>⌘↵</kbd></button>
       {/if}
     </header>
+
+    {#if data.saved && 'problem' in data.saved}
+      <p class="saveline mono" role="alert">The saved query could not be opened: {data.saved.problem.code}</p>
+    {/if}
+    {#if saveOpen}
+      <form
+        id="query-save"
+        class="saveline"
+        method="POST"
+        action="?/save"
+        aria-label="Save"
+        use:enhance={({ formData }) => {
+          saving = true;
+          saveProblem = undefined;
+          const kind = formData.get('kind');
+          return async ({ result: answer }) => {
+            saving = false;
+            const value = (answer.type === 'success' || answer.type === 'failure' ? answer.data : undefined) as { saved?: Saved; problem?: Problem } | undefined;
+            if (answer.type === 'success' && value?.saved) {
+              savedAs = value.saved;
+              if (kind === 'chart') savedChart = chart;
+              sync();
+            } else saveProblem = value?.problem ?? wyrdProblem('upstream', 'The save was not answered');
+          };
+        }}
+      >
+        <label>Title <input name="title" bind:value={saveTitle} required maxlength="200" /></label>
+        <input type="hidden" name="sql" value={sql} />
+        <input type="hidden" name="params" value={JSON.stringify(shownBinds)} />
+        <input type="hidden" name="ranged" value={String(ranged)} />
+        <input type="hidden" name="limit" value={limit} />
+        {#if chart}<input type="hidden" name="chart" value={JSON.stringify(chart)} />{/if}
+        {#if savedAs}
+          <input type="hidden" name="asset" value={savedAs.id} />
+          <input type="hidden" name="asset_kind" value={savedAs.kind} />
+          <input type="hidden" name="base_revision" value={savedAs.revision} />
+        {/if}
+        <button class="btn sm" name="kind" value="query" disabled={saving}>{savedAs?.kind === 'query' ? 'Save query revision' : 'Save query'}</button>
+        <button class="btn sm" name="kind" value="chart" disabled={saving || !chart} title={chart ? undefined : 'Run the query and open Chart first'}
+          >{savedAs?.kind === 'chart' ? 'Save chart revision' : 'Save chart'}</button
+        >
+        {#if saveProblem}
+          <span class="mono" role="alert">{saveProblem.code}{saveProblem.status === 409 ? ': saved by someone else since you opened it; your draft is kept' : ''}</span>
+        {:else if savedAs}
+          <span class="vs" role="status">Saved {savedAs.title} · {savedAs.kind} revision {savedAs.revision}</span>
+        {/if}
+      </form>
+    {/if}
 
     <form
       id="query-run"
@@ -240,7 +308,7 @@
         cancelled = false;
         return async ({ result: answer, update }) => {
           running = undefined;
-          chart = undefined;
+          chart = savedAs?.kind === 'chart' ? savedChart : undefined;
           await update({ reset: false, invalidateAll: false });
           if (answer.type === 'success') {
             const id = (answer.data as Ran)?.result?.terminal.profile?.request_id;
@@ -480,6 +548,32 @@
   }
   .grow {
     flex: 1;
+  }
+  .saveline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    font: 12px var(--font-sans);
+  }
+  .saveline label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .saveline input {
+    min-width: 0;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
   }
   .btn {
     height: 34px;

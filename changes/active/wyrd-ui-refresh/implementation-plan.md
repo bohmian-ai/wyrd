@@ -507,3 +507,18 @@ apply them (see Implementer invocation), and each Codex task review checks them
     to precise stubs for the shapes this task added, with no fixture framework.
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.
+- 2026-11-26: TASK-008 has no approved RUM mock (`design/observe-rum-dashboards.md`
+  says so). Orchestrator decision, pending maintainer review: the Browser page is judged
+  against the existing approved idioms (crumbs, pagehead, tabs, `.seg` range, tables,
+  Drawer, EmptyState) and the spec. The Browser tab is added to Observe, and a RUM 404
+  shows the generic not-found problem.
+- 2026-11-26: TASK-008 r1 dispositions (orchestrator, under the proportionality rule):
+  FIND-1, 2, 3, 6 and 8 are accepted as written. FIND-4 is accepted and narrowed: the fix
+  is conventional bounded offload, meaning CPU-bound map decoding and resolution run on
+  the blocking pool (`spawn_blocking`) behind a small fixed concurrency limit at the RUM
+  owner, with no queue, cache or new coordination. FIND-5 is narrowed: identify and
+  document the real configured cleanup owner for source artifacts. If it is in-repo,
+  prove one connected cleanup. If it is bucket lifecycle, which is external, the
+  configuration guidance plus FIND-3's missing-artifact proof closes it, and no
+  real-storage lifecycle seam is required. FIND-7 is narrowed to precise authored
+  TypedDicts checked by `py:typecheck`, matching TASK-003 FIND-15.

@@ -234,7 +234,29 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence:
-AWAITING_DEPENDENCY: TASK-003 owns save and the Service handoff (contract at 24d4f5ea5, not merged here). The History tab stays disabled with the title "Query history is not available yet".
+Implemented on TASK-003's real owners: the analytics asset API (`POST /analytics/assets`, `GET`/`PUT /analytics/assets/{id}` with `base_revision`, `GET …/revisions/{n}`) and its `AnalyticsDefinition` query and chart specs. There is no new durable state or route.
+- The header's `Save` opens a form with `Save query` and `Save chart` (`… revision` once saved). The route's `save` action (`query/+page.server.ts`) builds the definition through `queryDefinition`/`chartDefinition` in `query-host.ts`:
+  - Range-following binds keep their `range_start`/`range_end`/`bucket` roles. Every other bind is a typed `variable` whose default is its exact value.
+  - A chart carries its visualization, unit and the query inline.
+  - It PUTs the next revision of the reopened asset of the same kind, and POSTs otherwise.
+- `asset=` in the address reopens the work. The load reads the asset, and the chart's referenced revision when there is one. It restores the SQL, the binds and the chart settings through `reopened`, and runs nothing. A draft `sql=` in the address overrides the saved SQL but keeps the base revision, so a stale save is refused with 409 and the draft stays on the page and in the address.
+- `service_uid` is carried beside `asset`, so a reopened query runs against the same release population.
+- History stays disabled with the title "Query history is not available yet".
+
+RED, with only the four implementation files reverted to 7a875f1fb and the new journeys kept: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'saves its work|Service Charts'` → 2 failed. Both failed at `TimeoutError: locator.click: Timeout 30000ms exceeded … waiting for getByRole('button', { name: 'Save', exact: true })` (lines 5081 and 5700).
+
+GREEN journeys:
+- "the Query workbench saves its work as shared queries and charts, reopens them exactly, and keeps a stale draft":
+  - Save query → `Saved Span count · query revision 1`. The SDK `Analytics.get` returns the exact SQL and `[{binding: variable, name: p1, value_type: integer, default: 2}]`.
+  - `asset=` reopen restores the SQL and typed bind with zero `?/run` requests.
+  - An edit saves revision 2. After an SDK update to revision 3, a further save is refused with "saved by someone else since you opened it; your draft is kept". The draft stays in the editor and `sql=`, and the server keeps revision 3 unchanged.
+  - Save chart creates a separate shared chart, listed by `Analytics.list({kind: 'chart'})`, with `{visualization: {type: stat, y: spans}, unit: spans, query: {inline: …}}`. Reopening it and running once shows Stat, the unit and the title.
+- "a Service Charts tab reads only its exact release…": after S03d's scoped run, saving from the Service handoff stores the handed-off SQL and its exact binds. Reopening with `asset=` and `service_uid` restores both, and the Run reports `chart-desk@2.0.0 · 1 declared component`.
+- Service-scoped cancellation, in the same journey:
+  - The slow query is admitted or running on the server. `■ Cancel` shows "Cancelled; no result was kept.", the server's running list drops it, and no rows land.
+  - The next scoped Run answers 5 rows' count for that release's population.
+  - The slow query is a 14-way self cross join of the scoped spans. The recursive CTE used on the unscoped path is correctly refused there by the Oracle ("Oracle refused a Service-scoped query over a table without a population column"), and the population filter keeps statistics from answering the count.
+- Unit: `ui-pages.test.ts` "Query save: …" covers the definition and reopen round trips: ranged and variable binds, chart mapping, and the `asset=` URL state with invalid ids dropped.
 
 ### S04a — Graph selection
 
@@ -347,6 +369,49 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
+## r5 remediation verification (TASK-007-R3; merged change/wyrd-ui-refresh at 31cae14b7)
+
+- FIND-TASK-007-7. `writeQuery` now writes `ranged=1` beside the params of authored range-following SQL. `readQuery` honours it: `$1`/`$2`/`$3` resolve from the current range again, and the stale timestamps are never taken as a handed-off range. A manual bind edit still sets `ranged=false`, which writes exact values. Owners are `query-host.ts` `readQuery`/`writeQuery`. A page opened as `?sql=` with no params was already range-following (its Run bound the range), so the existing "Query authoring" assertion now expects the address to say so.
+- FIND-TASK-007-9. `loadWorkbench` takes an optional promise of the reopened state. `list_tables` and the optional `query_profile` start at once, and only `describe_table` chains on the restored SQL. The load awaits the asset, the restored state and the reads with one `Promise.all`. A URL carrying draft `sql=` passes no promise, so its whole batch starts immediately. The pinned revision GET stays behind the chart GET in `reopen`.
+- FIND-TASK-007-8. "Query saved assets: …" in `ui-pages.test.ts` asserts:
+  - an unresolved asset GET with list and profile already started and no describe;
+  - after it resolves, exactly one describe of the restored table;
+  - the pinned chart's exact two GETs;
+  - a refused reopen;
+  - one POST and one PUT with exact bodies;
+  - zero `bifrost.query` throughout.
+  The page-to-queries table has the new rows, including the associated-asset EXPLAIN case.
+- RED, with only `query-host.ts` and `query/+page.server.ts` reverted to 3ff8fdfd1:
+  - browser `-t 'saves its work'` failed `expected [ 'variable', 'variable' ] to deeply equal [ 'range_start', 'range_end' ]` at the reread after reload and resave (`ui-pages.integration.test.ts:5167`);
+  - unit `-t 'Query'` failed at `ui-pages.test.ts:1846` (URL round trip) and `:1874` (`expected [] to deeply equal [ 'bifrost.list_tables', …]`, nothing started before the asset answered).
+- GREEN:
+  - `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts` → 48 passed.
+  - `mise run ui:check` → svelte-check 0 errors (660 and 1313 files); vitest 14 files, 161 tests passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|Service Charts'` → 6 passed, 36 skipped. The save journey now also saves range-following SQL, reopens it, runs it (URL sync), reloads, saves revision 2 and rereads `['range_start', 'range_end']` through `Analytics.get`. The stale-draft, Service reopen and scoped-cancel assertions are unchanged and pass.
+  - `CARGO_BUILD_JOBS=8 mise run fmt` → pass. `git diff --check` → clean. No generator input changed.
+- `CARGO_BUILD_JOBS=8 mise run lints` → pass. Log:
+  ```
+  [lints] $ cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.62s
+  [lints] $ cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.35s
+  ```
+
+## S03b verification (merged change/wyrd-ui-refresh at 7a875f1fb, a fast-forward)
+
+- `mise run ts:build ::: ts:build:testing ::: build:server` → pass. It is needed after the merge for the SDK and testing dist.
+- `CARGO_BUILD_JOBS=8 mise run fmt` → pass, no changes. `CARGO_BUILD_JOBS=8 mise run codegen:check` → pass.
+- `mise run ui:check` → svelte-check 0 errors; vitest 14 files, 160 tests passed. A `ui-library.test.ts:339` `mark` error seen with plain svelte-check came from a stale `packages/ui/dist` built before the merge. `ui:check` rebuilds it and the error is gone; no source change.
+- `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|Service Charts'` → 6 passed, 36 skipped.
+- `git diff --check` → clean.
+- `CARGO_BUILD_JOBS=8 mise run lints` → pass. Log:
+  ```
+  [lints] $ cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 27s
+  [lints] $ cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 57s
+  ```
+
 ## Cancel journey regression (candidate 30acc7289)
 
 Merged `change/wyrd-ui-refresh` at bcf54e2bc (TASK-006 and TASK-004), a fast-forward. The browser journey "the Query workbench cancels an executing query…" timed out clicking `■ Cancel` because the query finished first.
@@ -429,8 +494,13 @@ Recorded on the merged candidate (`change/wyrd-ui-refresh` at 64c0668ab merged a
 | Reload / shared link to a profile | `bifrost.query_profile` once (in the load batch) | request id | batched with load |
 | Open a table in the schema | one `bifrost.describe_table` (`?/describe`), cached per table for the page | one table | one |
 | Results/Chart/Details tabs, examples, Limit, range, bind edits, graph select/pan/zoom | none (local state plus `replaceState`) | — | — |
+| Reopen a saved query or inline chart (`asset=`) | 1 analytics `GET /analytics/assets/{id}` (Postgres); Bifrost: `list_tables` and the optional `query_profile`, started alongside the GET; then 1 `describe_table` for the restored SQL's table; 0 `bifrost.query` | tenant and access by the asset API; describe is one table | list/profile overlap the GET; only describe waits for the restored SQL |
+| Reopen a chart pinning a saved query revision | 2 dependent analytics GETs: the chart, then `/revisions/{n}` of the referenced query; same Bifrost metadata; 0 `bifrost.query` | exact revision | the revision GET waits for the chart; metadata as above |
+| Reopen refused (missing or forbidden asset) | the 1 GET; `list_tables` plus the page's own SQL's describe; 0 `bifrost.query` | — | as above |
+| Save new work (`?/save`) | 1 analytics `POST /analytics/assets`; 0 Bifrost | — | one |
+| Save a revision, or a stale save refused 409 (`?/save`) | 1 analytics `PUT /analytics/assets/{id}` with `base_revision`; 0 Bifrost, except that a Service-family-associated asset's server-side update plans its bindable query once with a planning-only EXPLAIN (no rows read; 0 if binding fails). New UI saves carry no association. | — | one |
 
-The user's query never runs on load. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" in `ui-pages.test.ts`.
+The user's query never runs on load or save. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" and "Query saved assets: …" (call lists, start order and zero `bifrost.query`) in `ui-pages.test.ts`.
 
 ## Mock differences and maintainer rulings
 
@@ -461,8 +531,11 @@ The user's query never runs on load. No describe fan-out: other tables are descr
 11. The range picker shows the applied or handed-off range. Data-driven under the standing rule.
 12. Server type names (`Bool`, `Binary(16)`). Server data under the standing rule.
 13. A type select beside each bind (r1). The mock shows bind values only; the spec's typed binds need a way to choose the type, so each bind carries a small muted select.
+14. Save control (S03b). The mock has no Save. `Save` sits in the header beside `⧉ Copy SQL` and opens a one-line form below it (title plus `Save query`/`Save chart`). History stays disabled.
 
 ## Shared files touched
+
+S03b: `wyrd-ui` `src/lib/query-host.ts` (`ChartSettings` moved here from `ChartBuilder.svelte`, plus the save/reopen mapping), `src/lib/query/{Workbench,ChartBuilder}.svelte`, `src/routes/t/[tenantKey]/query/+page.server.ts` (`save` action and `asset=` load; the run action is unchanged), `src/lib/ui-pages.test.ts`, and `src/lib/ui-pages.integration.test.ts` (new Query save journey; the TASK-003 Service Charts journey gains the S03b save/reopen and the scoped cancel after S03d).
 
 Shared Oracle seams, to be checked when integrating with TASK-003:
 - `crates/vala/vala-bifrost-redux/src/oracle/mod.rs`: the `OracleBuildConfig.profiles` field and the engine recorder, `prepare_query_attempt` `.recorded_by`, the `classify_one_build` `classified` line, the `run_sql_query` error-path `finish_unopened`, the extracted `query_attribution`, and `authorize_resolved_tables` source permissions. No entry-point signature changed.

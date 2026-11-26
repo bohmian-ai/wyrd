@@ -8,7 +8,12 @@
  * only the table the SQL reads, and reopens a retained profile when the URL
  * names one, all in one concurrent batch. Run sends exactly one profiled
  * query, and the Profile view reads that run's own terminal profile.
+ *
+ * Save stores the work as a shared saved query or chart, and `asset=` in the
+ * URL reopens it: range-following binds keep their range roles and every
+ * other bind is a typed variable with its value as the default.
  */
+import type { AnalyticsAsset, AnalyticsDefinition } from 'wyrd-ai';
 import type { PickedRange } from './TimePicker.svelte';
 import {
   bucketFor,
@@ -40,6 +45,9 @@ export interface ExampleChart {
   readonly series?: string;
   readonly unit?: string;
 }
+
+/** What the chart builder edits: the chart's type, axes, unit and title. */
+export type ChartSettings = { type: ExampleChart['type']; x?: string; y: string[]; series?: string; unit: string; title: string };
 
 /** One example query: the SQL, the tables it reads and the chart it suggests. */
 export interface Example {
@@ -116,6 +124,8 @@ export interface QueryState {
   readonly back?: string;
   /** The exact Service version whose population every scan of a Run keeps, when one handed the query off. */
   readonly service?: string;
+  /** The saved query or chart this work was reopened from or saved as. */
+  readonly asset?: string;
 }
 
 const PARAM = (value: unknown): value is QueryParam => value === null || ['string', 'number', 'boolean'].includes(typeof value);
@@ -166,25 +176,29 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   } catch {
     // Malformed binds fall back to the range's.
   }
+  // Authored SQL whose binds follow the range says so; its $1/$2 (and $3) resolve from the range again.
+  const following = params === undefined || search.get('ranged') === '1';
   // Handed-off binds carry their own range as $1/$2; the picker shows that range, not a default it never applied.
   const [lower, upper] = params ?? [];
-  const bound = !search.has('from') && !search.has('last') && typeof lower === 'string' && typeof upper === 'string' && ISO.test(lower) && ISO.test(upper) && Date.parse(lower) < Date.parse(upper);
+  const bound = !following && !search.has('from') && !search.has('last') && typeof lower === 'string' && typeof upper === 'string' && ISO.test(lower) && ISO.test(upper) && Date.parse(lower) < Date.parse(upper);
   const limit = LIMITS.find((each) => String(each) === search.get('limit')) ?? 1000;
   const view = VIEWS.find((each) => each === search.get('view')) ?? 'table';
   const request = search.get('request') ?? undefined;
   const back = search.get('back') ?? undefined;
   const service = search.get('service_uid') ?? undefined;
+  const asset = search.get('asset') ?? undefined;
   return {
     sql,
     example,
-    params: params ?? rangeBinds(sql, [], range, now),
-    ranged: params === undefined,
+    params: following ? rangeBinds(sql, params ?? [], range, now) : params!,
+    ranged: following,
     range: bound ? { from: lower, to: upper } : range,
     limit,
     view,
     request: request && UUID.test(request) ? request : undefined,
     back: back?.startsWith('/t/') && !back.startsWith('//') ? back : undefined,
-    service: service && UUID.test(service) ? service : undefined
+    service: service && UUID.test(service) ? service : undefined,
+    asset: asset && UUID.test(asset) ? asset : undefined
   };
 }
 
@@ -194,7 +208,10 @@ export function writeQuery(state: QueryState): URLSearchParams {
   if (state.example && state.sql === state.example.sql) {
     if (state.example !== EXAMPLES[0]) search.set('q', state.example.id);
   } else search.set('sql', state.sql);
-  if (!state.ranged || !(state.example && state.sql === state.example.sql)) search.set('params', JSON.stringify(state.params));
+  if (!state.ranged || !(state.example && state.sql === state.example.sql)) {
+    search.set('params', JSON.stringify(state.params));
+    if (state.ranged) search.set('ranged', '1');
+  }
   if ('from' in state.range) {
     search.set('from', state.range.from);
     search.set('to', state.range.to);
@@ -204,7 +221,71 @@ export function writeQuery(state: QueryState): URLSearchParams {
   if (state.request) search.set('request', state.request);
   if (state.back) search.set('back', state.back);
   if (state.service) search.set('service_uid', state.service);
+  if (state.asset) search.set('asset', state.asset);
   return search;
+}
+
+type QuerySpec = Extract<AnalyticsDefinition, { kind: 'query' }>['spec'];
+type ChartSpec = Extract<AnalyticsDefinition, { kind: 'chart' }>['spec'];
+
+/** `$n`'s bind as a typed variable of a saved or draft query, its value the default. */
+export const variable = (value: QueryParam, index: number) => ({
+  binding: 'variable' as const,
+  name: `p${index + 1}`,
+  value_type: typeof value === 'boolean' ? ('boolean' as const) : typeof value === 'number' ? (Number.isInteger(value) ? ('integer' as const) : ('float' as const)) : ('string' as const),
+  default: value
+});
+
+const ROLES = ['range_start', 'range_end', 'bucket'] as const;
+
+/** The saved query for this work: a range-following `$1`/`$2`/`$3` keeps its role, every other bind is a variable. */
+export function queryDefinition(sql: string, params: readonly QueryParam[], ranged: boolean): QuerySpec {
+  return { sql, parameters: Array.from({ length: bindCount(sql) }, (_, at) => (ranged && at < ROLES.length ? { binding: ROLES[at] } : variable(params[at] ?? null, at))) };
+}
+
+/** The saved chart for these settings, carrying its query inline. */
+export function chartDefinition(chart: ChartSettings, query: QuerySpec): ChartSpec {
+  const visualization =
+    chart.type === 'timeseries'
+      ? { type: 'timeseries' as const, x: chart.x ?? '', y: chart.y, ...(chart.series ? { series: chart.series } : {}) }
+      : chart.type === 'bar'
+        ? { type: 'bar' as const, x: chart.x ?? '', y: chart.y }
+        : chart.type === 'stat'
+          ? { type: 'stat' as const, ...(chart.y[0] ? { y: chart.y[0] } : {}) }
+          : { type: 'table' as const };
+  return { visualization, ...(chart.unit ? { unit: chart.unit } : {}), query: { inline: query } };
+}
+
+/** A saved query or chart as the workbench reopens it. */
+export interface Reopened {
+  readonly id: string;
+  readonly kind: 'query' | 'chart';
+  readonly revision: number;
+  readonly title: string;
+  readonly sql: string;
+  /** Variable defaults by position; range roles read null until the page's range binds them. */
+  readonly params: readonly QueryParam[];
+  readonly ranged: boolean;
+  readonly chart?: ChartSettings;
+}
+
+/** `asset` reopened over `query`, the chart's own query or the revision it references. */
+export function reopened(asset: AnalyticsAsset, query: QuerySpec): Reopened {
+  const parameters = query.parameters ?? [];
+  const ranged = parameters[0]?.binding === 'range_start' && parameters[1]?.binding === 'range_end';
+  const params = parameters.map((each) => (each.binding === 'variable' ? (each.default ?? null) : null));
+  const base = { id: asset.summary.id, revision: asset.revision, title: asset.title, sql: query.sql, params, ranged };
+  if (asset.definition.kind !== 'chart') return { ...base, kind: 'query' };
+  const { visualization: shown, unit } = asset.definition.spec;
+  const chart: ChartSettings =
+    shown.type === 'timeseries'
+      ? { type: 'timeseries', x: shown.x, y: [...shown.y], series: shown.series ?? undefined, unit: unit ?? '', title: asset.title }
+      : shown.type === 'bar'
+        ? { type: 'bar', x: shown.x, y: [...shown.y], unit: unit ?? '', title: asset.title }
+        : shown.type === 'stat'
+          ? { type: 'stat', y: shown.y ? [shown.y] : [], unit: unit ?? '', title: asset.title }
+          : { type: 'table', y: [], unit: unit ?? '', title: asset.title };
+  return { ...base, kind: 'chart', chart };
 }
 
 /** The `bifrost.<namespace>.<table>` the SQL reads first, as listed. */
@@ -230,15 +311,24 @@ export function workbenchReads(state: QueryState): WireRequest[] {
   ];
 }
 
-/** Read what the page opens with as one batch. */
-export async function loadWorkbench(executor: Executor, state: QueryState, signal?: AbortSignal): Promise<Workbench> {
-  const reads = workbenchReads(state);
-  const results = await executor.run(reads, signal);
+/**
+ * Read what the page opens with as one batch. When `opening` still restores
+ * the SQL (a saved query reopening), the table list and profile start at once
+ * and only the queried table's describe waits for that SQL.
+ */
+export async function loadWorkbench(executor: Executor, state: QueryState, signal?: AbortSignal, opening?: Promise<QueryState>): Promise<Workbench> {
+  const reads = workbenchReads(opening ? { ...state, sql: '' } : state);
+  const describing = opening?.then(async (opened) => {
+    const table = queriedTable(opened.sql);
+    return table && { key: `${table.namespace}.${table.name}`, result: (await executor.run([{ op: 'bifrost.describe_table', ...table }], signal))[0] as never };
+  });
+  const [results, late] = await Promise.all([executor.run(reads, signal), describing]);
   const table = queriedTable(state.sql);
   const at = (op: WireRequest['op']) => results[reads.findIndex((read) => read.op === op)];
+  const described = opening ? late || undefined : table && { key: `${table.namespace}.${table.name}`, result: at('bifrost.describe_table') as never };
   return {
     tables: results[0] as Workbench['tables'],
-    ...(table ? { described: { key: `${table.namespace}.${table.name}`, result: at('bifrost.describe_table') as never } } : {}),
+    ...(described ? { described } : {}),
     ...(state.request ? { history: at('bifrost.query_profile') as Workbench['history'] } : {})
   };
 }

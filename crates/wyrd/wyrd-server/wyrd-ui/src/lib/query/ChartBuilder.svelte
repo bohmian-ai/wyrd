@@ -3,15 +3,9 @@
   builder that edits only chart-definition fields. Nothing is re-queried or
   re-aggregated: the chart plots the rows as returned.
 -->
-<script lang="ts" module>
-  import type { ExampleChart } from '$lib/query-host';
-
-  /** What the builder edits: the chart's type, axes, unit and title. */
-  export type ChartSettings = { type: ExampleChart['type']; x?: string; y: string[]; series?: string; unit: string; title: string };
-</script>
-
 <script lang="ts">
   import { Chart, type QueryParam, type QueryResult } from 'wyrd-ai-ui';
+  import type { ChartSettings, ExampleChart } from '$lib/query-host';
 
   /** `chart` is bindable so the host keeps the settings while this view is closed; unset, they start from `start`. */
   let {

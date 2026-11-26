@@ -1322,7 +1322,7 @@ impl Workspace {
     /// # Errors
     /// Returns a busy host stop, issuing nothing, when process memory cannot
     /// hold one more reference now.
-    fn issue(
+    pub(super) fn issue(
         &self,
         references: &EvidenceReferences,
         citation: &Citation,

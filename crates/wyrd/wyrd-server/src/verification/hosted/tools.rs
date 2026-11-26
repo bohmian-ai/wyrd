@@ -53,10 +53,10 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactFile, ArtifactFileRef, ArtifactSource, DownloadArtifactRequest, DownloadedArtifact,
     ExternalFile, ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest,
-    OpenArtifactRequest, OpenArtifactResult, ReadKind,
+    OpenArtifactRequest, OpenArtifactResult, OpenedContent, ReadKind, TextUnit,
 };
-use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::execution::Producer;
+use wyrd_spec::verification::execution::{Citation, InputDeclaration};
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
@@ -745,6 +745,10 @@ impl Invocation {
                 .read(selection)
             })
             .await??;
+        let mut content = selected.content;
+        if let (Some(original), OpenedContent::Text(text)) = (&original, &mut content) {
+            self.cite_units(original, &mut text.units)?;
+        }
         let value = to_value(Ok(OpenArtifactResult {
             source: request.source,
             original,
@@ -753,7 +757,7 @@ impl Invocation {
             size_bytes,
             format,
             selection: selected.selection,
-            content: selected.content,
+            content,
             next_cursor: selected.next_cursor,
             limitations: selected.limitations,
         }))?;
@@ -761,6 +765,42 @@ impl Invocation {
             value,
             media: selected.media.into_iter().collect(),
         })
+    }
+
+    /// Issue each text unit of exact Artifact file `original` the reference
+    /// a Verdict cites it by: the unit's locator under the slot
+    /// [`TenantEvidence::consume`] admits for the file, so the check accepts
+    /// the citation and the outcome records the original it names.
+    ///
+    /// # Errors
+    /// Returns a busy host stop when process memory cannot hold another
+    /// reference; units already referenced keep theirs.
+    fn cite_units(
+        &self,
+        original: &ArtifactFileRef,
+        units: &mut [TextUnit],
+    ) -> Result<(), ToolError> {
+        let slot = self.evidence.consume(&original.card, &original.path);
+        for unit in units {
+            let citation = Citation {
+                slot: slot.clone(),
+                locator: Some(unit.locator.clone()),
+                quote: None,
+            };
+            let emit = |id: &str| {
+                unit.reference = Some(id.to_owned());
+                true
+            };
+            match &self.workspace {
+                Some(workspace) => {
+                    workspace.issue(&self.references, &citation, emit)?;
+                }
+                None => {
+                    self.references.issue_with(&citation, emit);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// File `path` of exact Artifact `card`, after the caller's audited

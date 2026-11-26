@@ -370,6 +370,10 @@ pub struct TextUnit {
     pub locator: Locator,
     /// The unit's text.
     pub text: String,
+    /// The evidence reference a Verdict cites this unit by, issued when the
+    /// source is an exact Artifact original; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// The image delivered to the model.

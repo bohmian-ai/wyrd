@@ -478,6 +478,18 @@ def script_call(call: dict, index: int) -> dict:
     }
 
 
+def quoted(value: object, returned: list[str]) -> object:
+    """``value`` with each ``{"from_result": i, "at": [key, ...]}`` replaced by that value of ``returned[i]``."""
+    if isinstance(value, dict) and "from_result" in value:
+        found: Any = json.loads(returned[value["from_result"]])
+        for key in value["at"]:
+            found = found[key]
+        return found
+    if isinstance(value, dict):
+        return {key: quoted(each, returned) for key, each in value.items()}
+    return value
+
+
 def probe_turn(messages: list[dict]) -> dict:
     """The file probe's next turn: the next call of its prompt's script, else every result.
 
@@ -491,20 +503,10 @@ def probe_turn(messages: list[dict]) -> dict:
     prompt = next(each["content"] for each in messages if each.get("role") == "user")
     script = json.loads(prompt.split("FS PROBE: ", 1)[1])
     returned = [each["content"] for each in messages if each.get("role") == "tool"]
-
-    def quoted(value: object) -> object:
-        if isinstance(value, dict) and "from_result" in value:
-            found: Any = json.loads(returned[value["from_result"]])
-            for key in value["at"]:
-                found = found[key]
-            return found
-        if isinstance(value, dict):
-            return {key: quoted(each) for key, each in value.items()}
-        return value
-
     if len(returned) < len(script):
         call = script[len(returned)]
-        return script_call({**call, "arguments": quoted(call["arguments"])}, len(returned))
+        arguments = quoted(call["arguments"], returned)
+        return script_call({**call, "arguments": arguments}, len(returned))
     results: list[object] = []
     for content in returned:
         try:
@@ -518,25 +520,32 @@ def judge_turn(messages: list[dict]) -> dict:
     """The evidence judge's next turn: the next call of its script, else a verdict citing its choices.
 
     The prompt carries ``FS JUDGE: <judge>``, a JSON object whose ``calls``
-    are made one per turn as in ``probe_turn``. Once each has returned, the
-    judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, or
-    ``{"result", "item"}`` naming the reference of that tool result's match or
-    unit, so it cites only what a tool actually returned. A citation
+    are made one per turn as in ``probe_turn``, quoting earlier results the same way. Once each has returned, the
+    judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, a
+    direct ``{"slot", "locator"}``, or ``{"result", "item"}`` naming the
+    reference of that tool result's match or unit, an ``artifacts.open``
+    text unit included, so it cites only what a tool actually returned. A citation
     correction arrives as a later user message; the judge answers it with the
     same verdict.
     """
     prompt = next(each["content"] for each in messages if each.get("role") == "user")
     judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
-    returned = [json.loads(each["content"]) for each in messages if each.get("role") == "tool"]
+    raw = [each["content"] for each in messages if each.get("role") == "tool"]
+    returned = [json.loads(each) for each in raw]
     if len(returned) < len(judge["calls"]):
-        return script_call(judge["calls"][len(returned)], len(returned))
+        call = judge["calls"][len(returned)]
+        return script_call({**call, "arguments": quoted(call["arguments"], raw)}, len(returned))
     citations = []
     for cite in judge["cite"]:
         if "reference" in cite:
             citations.append({"reference": cite["reference"], "quote": None})
             continue
+        if "slot" in cite:
+            citations.append({**cite, "quote": None})
+            continue
         found = returned[cite["result"]]
-        items = found.get("matches", found.get("units", []))
+        opened = found.get("content", {}).get("text", {}).get("units", [])
+        items = found.get("matches", found.get("units", opened))
         citations.append({"reference": items[cite["item"]]["reference"], "quote": None})
     verdict = {
         "outcome": "passed",

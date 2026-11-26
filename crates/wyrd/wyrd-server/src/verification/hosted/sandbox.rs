@@ -1345,6 +1345,7 @@ impl CheckExecutor for CodeExecutor {
             actual: None,
             detail: None,
             provenance: Some(provenance),
+            consumed: std::collections::BTreeSet::new(),
         })
     }
 }

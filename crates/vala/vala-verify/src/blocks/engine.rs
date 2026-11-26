@@ -942,8 +942,20 @@ impl VerificationEngine {
             requirements,
             steps,
             // Every block has settled and readers keep only a weak view, so
-            // this is the last owner and the evidence moves out uncopied.
-            evidence: Arc::unwrap_or_clone(evidence),
+            // this is the last owner and the evidence moves out uncopied,
+            // joined by the sources tools read beyond it.
+            evidence: {
+                let mut evidence = Arc::unwrap_or_clone(evidence);
+                for (slot, declaration) in self
+                    .evidence
+                    .as_ref()
+                    .map(|reader| reader.consumed())
+                    .unwrap_or_default()
+                {
+                    evidence.entry(slot).or_insert(declaration);
+                }
+                evidence
+            },
         })
     }
 
@@ -2124,7 +2136,9 @@ impl VerificationEngine {
                 let result = match self.checks.execute(call).await {
                     Ok(mut output) => {
                         let supplied = std::mem::take(&mut output.verdict.citations);
-                        self.classify(supplied, &sources, pull_request.as_deref())
+                        let mut reachable = sources.clone();
+                        reachable.extend(output.consumed.iter().cloned());
+                        self.classify(supplied, &reachable, pull_request.as_deref())
                             .await
                             .map(|(accepted, rejected)| {
                                 output.verdict.citations = accepted;

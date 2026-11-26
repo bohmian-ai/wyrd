@@ -1,0 +1,17 @@
+# Finds prior Runs and opens their outputs as its script names, one per turn, then answers a verdict citing the references it chose.
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: opened-judge
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [experiments.search_runs, experiments.list_artifacts, artifacts.open]
+  run_config: {max_iterations: 24}
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: "FS JUDGE: {{judge}}"
+    response_format: verdict

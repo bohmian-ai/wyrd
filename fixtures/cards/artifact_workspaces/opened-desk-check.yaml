@@ -1,0 +1,17 @@
+# Binds no evidence: its judge must cite a prior Run output that artifacts.open showed it.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: opened-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+  requirements:
+    - id: supported
+      statement: The opened notes support the claim
+      check:
+        kind: agent
+        agent: ./opened-judge.yaml
+        inputs: {judge: inputs.judge}
+        citations_required: true

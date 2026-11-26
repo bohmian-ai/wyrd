@@ -470,6 +470,7 @@ fn verdict(outcome: VerificationVerdict, citations: Value) -> CheckOutput {
         actual: None,
         detail: None,
         provenance: None,
+        consumed: std::collections::BTreeSet::new(),
     }
 }
 

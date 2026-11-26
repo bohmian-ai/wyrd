@@ -412,8 +412,14 @@ impl Selection<'_> {
         let (mut spent, mut stopped) = (0_usize, false);
         let mut kept = Vec::with_capacity(found.len());
         for (locator, text) in found {
-            let unit = TextUnit { locator, text };
-            let size = serde_json::to_vec(&unit).map_or(usize::MAX, |json| json.len());
+            let unit = TextUnit {
+                locator,
+                text,
+                reference: None,
+            };
+            let size = serde_json::to_vec(&unit).map_or(usize::MAX, |json| {
+                json.len().saturating_add(REFERENCE_BYTES)
+            });
             if spent.saturating_add(size) > budget {
                 stopped = true;
                 break;
@@ -546,6 +552,10 @@ pub(super) fn bound_images(
     }
     Ok((bounded, limitations))
 }
+
+/// Room each text unit keeps for the `"reference"` field an exact source's
+/// open attaches after selection: the key and a `ref-<scope>-<index>` ID.
+const REFERENCE_BYTES: usize = 64;
 
 /// Where a text open continues: the exact source, next unit, and page size.
 #[derive(Clone, Serialize, Deserialize)]

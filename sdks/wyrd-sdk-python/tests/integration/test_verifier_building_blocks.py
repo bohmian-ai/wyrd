@@ -2189,6 +2189,86 @@ def test_an_extracted_page_is_cited_as_the_original_page(
     assert "rejected_citations" not in supported
 
 
+def test_a_judge_cites_a_prior_run_output_it_opened(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    experiment = f"cited-review-{secrets.token_hex(4)}"
+    outputs = tree(tmp_path / "outputs", {"tables/predictions.csv": PREDICTIONS})
+    with start_run(experiment, run_name="candidate") as run:
+        run.log_artifact(outputs, path="outputs")
+    finished: RunQuery = {
+        "experiment": experiment,
+        "statuses": ["finished"],
+        "include_pending": False,
+    }
+    visible_runs(finished, 1)
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "opened-desk")
+
+    # The judge finds the Run, lists its output, and opens the predictions it never had bound.
+    discover: list[dict[str, object]] = [
+        {"tool": "experiments.search_runs", "arguments": {**finished, "limit": 1}},
+        {
+            "tool": "experiments.list_artifacts",
+            "arguments": {"run_id": {"from_result": 0, "at": ["items", 0, "run_id"]}},
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {
+                "source": {
+                    "artifact": {
+                        "card": {"from_result": 1, "at": ["items", 0, "card"]},
+                        "path": "tables/predictions.csv",
+                    }
+                },
+                "selection": {"text": {}},
+            },
+        },
+    ]
+
+    def judged(calls: list[dict[str, object]], *cite: dict[str, object]) -> RequirementResult:
+        result = probe.state.run().observe.verify(
+            probe.verifier, judge={"calls": calls, "cite": list(cite)}
+        )
+        return requirement(result, "supported")
+
+    asked = len(receiver.to("/v1/chat/completions"))
+    supported = judged(discover, {"result": 2, "item": 1})
+    *_, opened = [
+        json.loads(each["content"])
+        for each in receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+        if each.get("role") == "tool"
+    ]
+
+    # Each unit of the exact original carries its own reference.
+    assert opened["original"]["path"] == "tables/predictions.csv"
+    assert opened["sha256"] == hashlib.sha256(PREDICTIONS.encode()).hexdigest()
+    units = opened["content"]["text"]["units"]
+    references = [unit["reference"] for unit in units]
+    assert len(set(references)) == len(units) > 1, units
+
+    # The required citation is accepted as the original's line under the slot the open consumed.
+    assert supported["outcome"] == "passed", supported
+    line_two = {"lines": {"start": 2, "end": 2}}
+    [cited] = supported["citations"]
+    assert cited["locator"] == line_two and cited["slot"].startswith("consumed_"), cited
+    assert "rejected_citations" not in supported
+
+    # A reference from that earlier attempt, or one never issued, names nothing in a later one.
+    refused = {
+        "expired": judged(discover, {"reference": references[1]}),
+        "invented": judged(discover, {"reference": "ref-0000000000000000-1"}),
+    }
+    for case, result in refused.items():
+        assert result["outcome"] == "inconclusive", (case, result)
+        assert "did not return" in result["reason"], (case, result)
+        assert result.get("citations", []) == [], (case, result)
+
+    # A run that opened nothing cannot cite the consumed slot directly.
+    unopened = judged([], {"slot": cited["slot"], "locator": line_two})
+    assert unopened["outcome"] == "inconclusive", unopened
+    assert unopened.get("citations", []) == [], unopened
+
+
 def test_artifact_workspace_refusals_preserve_authority(
     cards: Cards,
     wyrd_server: WyrdTestServer,
@@ -2743,9 +2823,9 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
         "<h1>Scores</h1>",
         "<p>auc 0.91</p>",
     ]
-    assert ranged["content"]["text"]["units"] == [
-        {"locator": {"lines": {"start": 2, "end": 2}}, "text": "line2"}
-    ]
+    [ranged_unit] = ranged["content"]["text"]["units"]
+    assert ranged_unit.pop("reference").startswith("ref-"), "an exact original's unit is citable"
+    assert ranged_unit == {"locator": {"lines": {"start": 2, "end": 2}}, "text": "line2"}
     assert rows["content"]["table"]["rows"] == [
         {"row": 2, "cells": ["0", "0.0"]},
         {"row": 3, "cells": ["1", "0.1"]},
@@ -2798,9 +2878,9 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     )[0]
     assert [each["path"] for each in rest["files"]] == sorted(many)[200:]
     assert rest["next_cursor"] is None
-    assert more["content"]["text"]["units"] == [
-        {"locator": {"lines": {"start": 3, "end": 3}}, "text": "line3"}
-    ]
+    [more_unit] = more["content"]["text"]["units"]
+    assert more_unit.pop("reference").startswith("ref-"), "an exact original's unit is citable"
+    assert more_unit == {"locator": {"lines": {"start": 3, "end": 3}}, "text": "line3"}
     assert after["content"]["table"]["rows"] == [
         {"row": 4, "cells": ["2", "0.2"]},
         {"row": 5, "cells": ["3", "0.3"]},

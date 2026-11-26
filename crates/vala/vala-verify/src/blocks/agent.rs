@@ -174,6 +174,17 @@ pub trait EvidenceReader: Send + Sync {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+
+    /// The exact sources this execution's tools read beyond its pinned
+    /// evidence, each under the slot their issued references name.
+    ///
+    /// [`VerificationEngine::run`](super::VerificationEngine::run) adds them
+    /// to the outcome's evidence once every block has settled, so a
+    /// recorded citation of one keeps naming the exact original. The
+    /// default reads none.
+    fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
+        BTreeMap::new()
+    }
 }
 
 /// Runs Agent step actions and Agent requirement checks.
@@ -485,10 +496,11 @@ impl AgentExecutor {
         // a raw schema keeps its authored citation contract.
         let by_reference = verdict
             && resolved.prompt.native().named_format() == Some(VERDICT_FORMAT)
-            && !call.workspace.is_empty()
-            && declared
-                .iter()
-                .any(|tool| matches!(tool, BuiltinTool::FsSearch | BuiltinTool::FsRead));
+            && ((!call.workspace.is_empty()
+                && declared
+                    .iter()
+                    .any(|tool| matches!(tool, BuiltinTool::FsSearch | BuiltinTool::FsRead)))
+                || declared.contains(&BuiltinTool::ArtifactsOpen));
         let started = phase_end("resolve", started);
         let Bound {
             prompt,
@@ -559,13 +571,15 @@ impl AgentExecutor {
         let mut run = run
             .expect("the loop only stops early for a stopped session")
             .map_err(block_error)?;
-        if by_reference {
+        let consumed = if by_reference {
             // The references expire with the session, so they resolve first.
             resolve_references(
                 run.structured_output.as_mut(),
                 session.as_ref().and_then(ToolSession::references),
-            )?;
-        }
+            )?
+        } else {
+            BTreeSet::new()
+        };
         drop(session);
         phase_end("run", started);
         Ok(Invoked {
@@ -574,6 +588,7 @@ impl AgentExecutor {
             prompt,
             final_response: run.final_response,
             verdict_schema,
+            consumed,
             _media_guards: media_guards,
             provenance: CallProvenance::Agent {
                 agent: resolved.agent_ref,
@@ -662,6 +677,7 @@ impl CheckExecutor for AgentExecutor {
                 actual: Some(actual),
                 detail: None,
                 provenance: Some(invoked.provenance),
+                consumed: invoked.consumed,
             });
         }
         let answer = invoked
@@ -687,6 +703,7 @@ impl CheckExecutor for AgentExecutor {
             actual: None,
             detail: None,
             provenance: Some(invoked.provenance),
+            consumed: invoked.consumed,
         })
     }
 }
@@ -733,6 +750,8 @@ struct Invoked {
     /// The declared Verdict schema of a check citing by reference, whose
     /// resolved answer decodes against it rather than the reference form.
     verdict_schema: Option<SharedSchema>,
+    /// The slots of the references the answer's citations resolved to.
+    consumed: BTreeSet<SlotName>,
     /// Guards of the media `prompt` carries, released with it.
     _media_guards: Vec<Box<dyn Any + Send + Sync>>,
     /// Agent, Prompt, and effective route.
@@ -753,10 +772,14 @@ struct Bound {
 
 /// Replace each `{reference}` citation of a reference-citing check's
 /// `answer` with the canonical citation `references` issued under it, in
-/// the declared form, a whole-source citation spelling its `null` locator.
+/// the declared form, a whole-source citation spelling its `null` locator,
+/// and return the slots those citations name.
 ///
 /// Anything that is not a reference object is left for the declared schema
-/// to refuse.
+/// to refuse. An issued reference names a passage this attempt's own tools
+/// showed it, so its slot is evidence the check reached, even one its
+/// bindings did not supply, such as an Artifact original it discovered and
+/// opened.
 ///
 /// # Errors
 /// Returns [`BlockError::Terminal`], which makes the requirement
@@ -766,12 +789,13 @@ struct Bound {
 fn resolve_references(
     answer: Option<&mut Map<String, Value>>,
     references: Option<&EvidenceReferences>,
-) -> Result<(), BlockError> {
+) -> Result<BTreeSet<SlotName>, BlockError> {
+    let mut consumed = BTreeSet::new();
     let Some(citations) = answer
         .and_then(|answer| answer.get_mut("citations"))
         .and_then(Value::as_array_mut)
     else {
-        return Ok(());
+        return Ok(consumed);
     };
     for citation in citations {
         let Some(reference) = citation.get("reference").and_then(Value::as_str) else {
@@ -788,8 +812,9 @@ fn resolve_references(
             .map_or(Value::Null, |locator| serde_json::json!(locator));
         let quote = citation.get("quote").cloned().unwrap_or(Value::Null);
         *citation = serde_json::json!({"slot": resolved.slot, "locator": locator, "quote": quote});
+        consumed.insert(resolved.slot);
     }
-    Ok(())
+    Ok(consumed)
 }
 
 /// The rejection reason of each of `citations`, in order, `None` for an
@@ -868,8 +893,9 @@ const CITATION_REQUIRED: &str = "This check requires at least one citation of yo
     the judgment.";
 
 /// The reviewer of a check Agent's schema-valid Verdict: it refuses the
-/// answer while any citation fails [`citation_reasons`] against `sources`,
-/// or names a reference `references` did not issue, and sends every refused
+/// answer while any citation fails [`citation_reasons`] against `sources`
+/// and the slots of the issued references it cites, or names a reference
+/// `references` did not issue, and sends every refused
 /// citation back in one correction, each by its index and reason, which
 /// the Agent loop cuts only at its bound on a correction turn. With
 /// `required` an answer citing nothing is sent back too. The correction
@@ -899,12 +925,17 @@ fn citation_review(
             }
             let mut refused: Vec<(usize, String)> = Vec::new();
             let mut cited = Vec::new();
+            // A slot an issued reference names is evidence this attempt reached.
+            let mut reachable = BTreeSet::clone(&sources);
             for (at, value) in supplied.into_iter().enumerate() {
                 let reference = value.get("reference").and_then(Value::as_str);
                 let citation = match reference {
                     Some(reference) => references
                         .as_ref()
                         .and_then(|references| references.resolve(reference))
+                        .inspect(|resolved| {
+                            reachable.insert(resolved.slot.clone());
+                        })
                         .map(|resolved| Citation {
                             quote: value
                                 .get("quote")
@@ -921,13 +952,14 @@ fn citation_review(
                     Some(citation) => cited.push((at, citation)),
                     None => refused.push((
                         at,
-                        "the reference was not returned by fs.read or fs.search in this run"
+                        "the reference was not returned by fs.read, fs.search, or artifacts.open \
+                         in this run"
                             .to_owned(),
                     )),
                 }
             }
             let (indexes, citations): (Vec<usize>, Vec<Citation>) = cited.into_iter().unzip();
-            let reasons = citation_reasons(evidence.as_deref(), &citations, &sources, None)
+            let reasons = citation_reasons(evidence.as_deref(), &citations, &reachable, None)
                 .await
                 .ok()?;
             refused.extend(

@@ -303,6 +303,10 @@ pub struct CheckOutput {
     pub detail: Option<RequirementDetail>,
     /// What executed the check.
     pub provenance: Option<CallProvenance>,
+    /// Original slots the check's own tools showed it beyond its bindings,
+    /// named by the issued references its citations resolved; the engine
+    /// counts them as evidence the check reaches.
+    pub consumed: BTreeSet<SlotName>,
 }
 
 /// Why a block produced no output. Never a judgment about the subject.

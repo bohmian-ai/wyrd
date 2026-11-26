@@ -24,7 +24,7 @@
 //! publications that execution's steps accepted, which workspaces stage the
 //! same way through `steps.<id>.publications` references.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -79,6 +79,13 @@ pub struct TenantEvidence {
     /// backing; this reader keeps only a weak view, so the evidence returns
     /// to the engine uncopied once the run settles. Empty before admission.
     slots: Mutex<Weak<BTreeMap<SlotName, InputDeclaration>>>,
+    /// The Verifier's declared slot names, supplied or not, which no
+    /// consumed source may take.
+    declared_slots: Mutex<BTreeSet<SlotName>>,
+    /// Exact Artifact files this execution's tools read beyond its pinned
+    /// evidence, each under the `consumed_<n>` slot its issued references
+    /// name; [`EvidenceReader::consumed`] hands them to the outcome.
+    consumed: Mutex<BTreeMap<SlotName, InputDeclaration>>,
     /// Each File's recorded location by declared digest and size, resolved
     /// once for this execution.
     files: Mutex<HashMap<(Sha256Hex, u64), ValidatedPath>>,
@@ -124,6 +131,8 @@ impl TenantEvidence {
             state,
             caller,
             slots: Mutex::default(),
+            declared_slots: Mutex::default(),
+            consumed: Mutex::default(),
             files: Mutex::default(),
             artifacts: Mutex::default(),
             limits,
@@ -561,6 +570,60 @@ impl TenantEvidence {
         self.stored(&file.object, file.size, &file.sha256).await
     }
 
+    /// The evidence slot citations of file `path` of exact Artifact `card`
+    /// name: its pinned slot when the execution already holds that file,
+    /// else a `consumed_<n>` slot admitted for it now, so a check its tools
+    /// showed the file can cite it and the engine outcome's evidence holds
+    /// the original it names.
+    ///
+    /// Callers pass an original they read under the caller's own audited
+    /// `card:read`; the same file always returns the same slot.
+    pub(super) fn consume(&self, card: &CardRef, path: &str) -> SlotName {
+        let same = |pinned: &InputDeclaration| {
+            matches!(pinned, InputDeclaration::Artifact { artifact, path: Some(file) }
+                if artifact.same_identity(card) && file == path)
+        };
+        let pinned = lock(&self.slots).upgrade();
+        if let Some((slot, _)) = pinned
+            .iter()
+            .flat_map(|pinned| pinned.iter())
+            .find(|(_, declaration)| same(declaration))
+        {
+            return slot.clone();
+        }
+        let mut consumed = lock(&self.consumed);
+        if let Some((slot, _)) = consumed.iter().find(|(_, declaration)| same(declaration)) {
+            return slot.clone();
+        }
+        let declared = lock(&self.declared_slots);
+        let taken = |slot: &SlotName| {
+            consumed.contains_key(slot)
+                || declared.contains(slot)
+                || pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.contains_key(slot))
+        };
+        // Each taken name blocks at most one candidate, so one more
+        // candidate than names taken always holds a free one.
+        let held =
+            consumed.len() + declared.len() + pinned.as_ref().map_or(0, |pinned| pinned.len());
+        let slot = (1..=held + 1)
+            .map(|next| {
+                SlotName::new(format!("consumed_{next}"))
+                    .expect("consumed_<n> is a valid slot name")
+            })
+            .find(|slot| !taken(slot))
+            .expect("one more candidate than names taken holds a free slot");
+        consumed.insert(
+            slot.clone(),
+            InputDeclaration::Artifact {
+                artifact: card.clone(),
+                path: Some(path.to_owned()),
+            },
+        );
+        slot
+    }
+
     /// The declaration pinned under `slot` for the admitted execution, if
     /// any.
     pub(super) fn declared(&self, slot: &SlotName) -> Option<InputDeclaration> {
@@ -844,7 +907,14 @@ impl EvidenceReader for TenantEvidence {
             }
         }
         *lock(&self.slots) = Arc::downgrade(evidence);
+        *lock(&self.declared_slots) = slots.keys().cloned().collect();
         Ok(())
+    }
+
+    /// The exact Artifact files tools read beyond the pinned evidence, by
+    /// the slots [`TenantEvidence::consume`] gave them.
+    fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
+        lock(&self.consumed).clone()
     }
 
     /// Read `evidence` as inline provider-native media, returned with the
@@ -920,10 +990,12 @@ impl EvidenceReader for TenantEvidence {
         let pinned = lock(&self.slots).upgrade();
         let mut located: BTreeMap<&SlotName, Option<Vec<(Locator, String)>>> = BTreeMap::new();
         let mut reasons = Vec::with_capacity(citations.len());
+        let consumed = lock(&self.consumed).clone();
         for citation in citations {
             let Some(declaration) = pinned
                 .as_ref()
                 .and_then(|pinned| pinned.get(&citation.slot))
+                .or_else(|| consumed.get(&citation.slot))
             else {
                 reasons.push(Some(format!(
                     "slot {} is not pinned evidence of this execution",

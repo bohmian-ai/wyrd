@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Error as SqlxError;
 use wyrd_gateway::{
-    GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot, ManagedSecretBinding,
+    GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot,
+    ManagedSecretBinding, PriceBook,
 };
 use wyrd_kms::{KmsError, WyrdKms};
 use wyrd_runtime::Permission;
@@ -24,7 +25,11 @@ use wyrd_spec::gateway::{
     GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayModelPricing,
     ProviderCredentialSourceView, ProviderCredentialState, ProviderCredentialView,
     ProviderCredentialWrite, ProviderCredentialWriteSource, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    ProviderDeploymentsApplied, ProviderDeploymentsApply, UnknownCostPolicy,
+};
+use wyrd_spec::gateway::{
+    GatewayDeploymentHealthView, GatewayModelPriceView, GatewayPriceInForce, GatewayPriceSource,
+    GatewayStatusView, ModelRef,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, ProviderId};
 use wyrd_sql::queries::gateway::{
@@ -38,6 +43,8 @@ use wyrd_sql::queries::gateway::{
 use wyrd_sql::row_types::gateway::{GatewayCredentialRow, GatewayPricingRow};
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
+use super::GatewayPriceCatalogs;
+use super::ledger::GatewayLedger;
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::config::GatewayConfig;
@@ -591,7 +598,10 @@ impl<'a> GatewayAdministration<'a> {
     /// Submitted pricing versions must match any stored version exactly
     /// (only `active` may change). Omitted versions are retained inactive so
     /// admitted calls and accounting history keep the version they hold. The
-    /// merged policy is validated as a whole.
+    /// merged policy is validated as a whole. A policy with a budget or that
+    /// rejects unknown cost pins the price catalog revision active now for
+    /// enforcement; any other policy pins none. A submitted
+    /// `catalog_revision` is ignored.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:write`,
@@ -600,8 +610,14 @@ impl<'a> GatewayAdministration<'a> {
     pub async fn put_governance(
         &self,
         caller: &Caller,
-        policy: GatewayGovernancePolicy,
+        mut policy: GatewayGovernancePolicy,
     ) -> Result<GatewayGovernancePolicy, WyrdError> {
+        let monetary =
+            !policy.budgets.is_empty() || policy.unknown_cost == UnknownCostPolicy::Reject;
+        policy.catalog_revision = monetary
+            .then(|| self.state.gateway.catalogs().active())
+            .flatten()
+            .map(|catalog| catalog.revision().to_owned());
         self.audited(
             caller,
             &Permission::gateway_write(),
@@ -748,6 +764,87 @@ impl<'a> GatewayAdministration<'a> {
             .snapshots()
             .load_through(self.postgres.wyrd(), self.config, tenant)
             .await
+    }
+
+    /// The tenant's Gateway status as this replica's enforcement owners hold
+    /// it: catalog freshness, the analytics and enforcement price in force
+    /// for every model the tenant prices or lists on a deployment, quota
+    /// consumption, deployment cooldown, and metadata recording health.
+    ///
+    /// Reads memory and the cached snapshot only; no provider or catalog is
+    /// contacted. Values the replica does not hold are null.
+    ///
+    /// # Errors
+    /// Returns a permission error without `gateway:read`, and
+    /// `ServiceUnavailable` or `Internal` when the snapshot cannot load.
+    pub async fn status(&self, caller: &Caller) -> Result<GatewayStatusView, WyrdError> {
+        audit::authorize(
+            self.state,
+            caller,
+            &Permission::gateway_read(),
+            "gateway.status.get",
+            "gateway_status",
+        )?;
+        let tenant = caller.data_tenant_id;
+        let snapshot = self.snapshot(tenant).await?;
+        let gateway = &self.state.gateway;
+        let now = chrono::Utc::now();
+        let active = gateway.catalogs().active();
+        let governance = &snapshot.governance;
+        let analytics = PriceBook::new(governance, &snapshot.deployments, active.as_deref());
+        let enforcement = PriceBook::new(
+            governance,
+            &snapshot.deployments,
+            snapshot.enforcement_prices.as_deref(),
+        );
+        let mut models: BTreeSet<ModelRef> = governance
+            .pricing
+            .iter()
+            .map(|entry| entry.model.clone())
+            .collect();
+        for deployment in &snapshot.deployments {
+            for model in deployment.models.iter().flatten() {
+                models.insert(ModelRef {
+                    deployment: deployment.name.clone(),
+                    model: model.clone(),
+                });
+            }
+        }
+        let in_force = |book: &PriceBook<'_>, model: &ModelRef| {
+            book.select(model, now).map(|priced| GatewayPriceInForce {
+                source: if priced.is_catalog() {
+                    GatewayPriceSource::Catalog
+                } else {
+                    GatewayPriceSource::Tenant
+                },
+                version: priced.version().to_owned(),
+                currency: priced.currency().clone(),
+                rates: priced.rates().to_vec(),
+            })
+        };
+        let health = gateway.engine().health();
+        Ok(GatewayStatusView {
+            catalog: gateway.catalogs().status(),
+            enforcement_catalog_revision: governance.catalog_revision.clone(),
+            prices: models
+                .into_iter()
+                .map(|model| GatewayModelPriceView {
+                    analytics: in_force(&analytics, &model),
+                    enforcement: in_force(&enforcement, &model),
+                    model,
+                })
+                .collect(),
+            quotas: GatewayLedger::new(gateway.usage()).quotas(tenant, governance, now)?,
+            deployments: snapshot
+                .deployments
+                .iter()
+                .map(|deployment| GatewayDeploymentHealthView {
+                    deployment: deployment.name.clone(),
+                    cooling_down: !health.is_healthy(tenant, &deployment.name),
+                })
+                .collect(),
+            recording: gateway.recorder().health(tenant),
+        })
     }
 
     /// Makes `tenant`'s committed configuration and a shared usage view
@@ -1074,7 +1171,9 @@ struct StoredCredential {
 ///
 /// With `kms`, each managed secret's envelope is opened after the statement's
 /// transaction commits, so no key-service wait holds a connection or lock;
-/// without it, managed secrets stay unprepared. Returns the snapshot and
+/// without it, managed secrets stay unprepared. The price catalog revision
+/// the governance policy pins is resolved from `catalogs`, so admission
+/// values enforcement without reading storage. Returns the snapshot and
 /// whether an open failed retryably, so the caller can load again.
 ///
 /// # Errors
@@ -1085,6 +1184,7 @@ pub(super) async fn load_snapshot(
     config: &GatewayConfig,
     tenant: DataTenantId,
     kms: Option<&WyrdKms>,
+    catalogs: &GatewayPriceCatalogs,
 ) -> Result<(GatewayTenantSnapshot, bool), WyrdError> {
     let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
     let row = gateway_snapshot(&mut conn).await.map_err(unavailable)?;
@@ -1092,6 +1192,10 @@ pub(super) async fn load_snapshot(
     let stored: Vec<StoredCredential> = decode(row.credentials)?;
     let mut governance: GatewayGovernancePolicy = decode_or_default(row.governance)?;
     governance.pricing = decode(row.pricing)?;
+    let enforcement_prices = match &governance.catalog_revision {
+        Some(revision) => catalogs.pinned(postgres, revision).await?,
+        None => None,
+    };
     let mut retry = false;
     let mut credentials = Vec::with_capacity(stored.len());
     for credential in stored {
@@ -1106,6 +1210,7 @@ pub(super) async fn load_snapshot(
             fallback: decode_or_default(row.fallback)?,
             governance,
             capture: capture_from(row.capture)?,
+            enforcement_prices,
         },
         retry,
     ))

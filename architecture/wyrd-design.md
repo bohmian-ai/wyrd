@@ -706,7 +706,12 @@ is a server-internal write holding no token, role, or grant; Scribe stamps
 each captured row with the verified pair the call ran under. Each `wyrd-server` process stages captures on its one
 Scribe outbox, which submits in-process when Scribe runs in the pod
 (`WYRD_TARGET`) and otherwise over the peer plane to a live, ready Scribe,
-retrying Scribe backpressure. A standalone capturing call reserves its outbox slot during
+retrying Scribe backpressure. Every terminal call, including one policy refuses
+after authentication, stages one non-content `bifrost.gateway.calls` row whatever the
+capture policy says. A call recording metadata alone reserves no slot and never
+waits: its row is staged unreserved and, when the outbox is full, shed and
+counted lost under the tenant, and `GET /admin/gateway/status` reports the
+replica's staged and lost counts. A standalone call that captures payload content reserves its outbox slot during
 admission, before it is charged or dispatched; while the outbox is full,
 admission backs off and retries until the call's deadline, and then refuses the
 call with the retryable `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`. A reserved
@@ -1201,6 +1206,41 @@ an expired shutdown deadline may lose unflushed usage.
 
 These approximate quota rules never relax permission checks, tenant isolation,
 credential handling, or the capture-slot reservation required before dispatch.
+
+#### Gateway pricing and status
+
+The server refreshes the genai-prices catalog in the background on
+`[gateway.price_catalog]`'s interval (hourly by default), validates each
+document, stores each content revision once, and activates the newest for
+analytics on every replica; a replica that cannot reach the source adopts the
+newest revision another stored. A failed refresh keeps the last-good revision
+and its age. No request fetches a price.
+
+Each call is valued twice from memory at admission. Analytics uses the tenant's
+active pricing versions, which override the catalog, then the active catalog
+revision; it fills `cost`, `currency` and `pricing_versions`. Enforcement uses
+the same tenant versions, then the catalog revision `catalog_revision` the
+governance policy pinned: a governance `PUT` with a budget or with
+`unknown_cost: reject` pins the revision active at that moment and any other
+policy pins none, so a catalog refresh never changes what an existing budget
+charges until the policy is saved again. `budget_cost`, `budget_currency` and
+`budget_pricing_versions` are set only when enforcement differs from
+analytics. A call with no usable price keeps a null cost, never zero; budget-
+covered or `reject` work without one is refused before dispatch. Tiered rates
+apply by input token count. A usage dimension no rate names leaves the call
+unpriced, except a subset such as cached input, which its parent's rate
+already charges; a subset with its own rate is charged at it and removed from
+its parent, so nothing is counted twice.
+
+`GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
+and each SDK) needs `gateway:read` and reports what this replica's enforcement
+owners hold: catalog source, state (`current`, `stale` past two intervals, or
+`unavailable`), revision and age; the pinned enforcement revision; the
+analytics and enforcement price in force per model; one quota entry per limit
+measure and budget with limit, consumption, remaining, reset, currency and the
+refusal code a covered call meets, always labelled approximate with its
+refresh time; replica-local deployment cooldown; and recording counts.
+Unknown values stay null. Status is not a strict cluster-wide total.
 
 #### Request correlator — `Wyrd-Request-Id`
 

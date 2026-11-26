@@ -76,9 +76,11 @@
       <tbody>
         {#each data.secrets as secret (rowId(secret))}
           {@const [tone, label] = STATE[secret.state]}
-          <tr>
+          <tr class:selected={secret.owner === 'provider' && secret.key === page.url.searchParams.get('key')} data-secret={secret.name}>
             <td class="nowrap"><b>{secret.name}</b><br /><span class="muted small">{secret.kind}</span></td>
-            <td>{secret.usedBy}</td>
+            <td>
+              {#each secret.deployments as name, i (name)}{#if i}<br />{/if}<a href="{tenantPath}/settings/gateway?tab=deployments&d={encodeURIComponent(name)}">Gateway: {name}</a>{:else}{secret.usedBy}{/each}
+            </td>
             <td><span class="muted">{secret.rotated ? fmtInstant(Date.parse(secret.rotated)) : '—'}</span></td>
             <td><Pill {tone} {label} /></td>
             <td class="right nowrap">

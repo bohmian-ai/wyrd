@@ -45,6 +45,9 @@ pub(super) const GET_GOVERNANCE: &str = "gateway.get_governance_policy";
 /// Wire name of the effective capture policy read.
 pub(super) const GET_CAPTURE: &str = "gateway.get_capture_policy";
 
+/// Wire name of the Gateway status read.
+pub(super) const GET_STATUS: &str = "gateway.get_status";
+
 /// Wire name of the single redacted provider credential read.
 pub(super) const GET_CREDENTIAL: &str = "gateway.get_provider_credential";
 
@@ -86,12 +89,13 @@ pub(super) const DELETE_GOVERNANCE: &str = "gateway.delete_governance_policy";
 
 /// Every gateway tool in catalog order: reads, replacements, then destructive
 /// operations.
-pub(super) const TOOLS: [&str; 18] = [
+pub(super) const TOOLS: [&str; 19] = [
     LIST_CREDENTIALS,
     LIST_DEPLOYMENTS,
     GET_FALLBACK,
     GET_GOVERNANCE,
     GET_CAPTURE,
+    GET_STATUS,
     GET_CREDENTIAL,
     GET_DEPLOYMENT,
     PUT_CREDENTIAL,
@@ -202,6 +206,19 @@ fn gated() -> Vec<(Tool, Permission)> {
             "Get gateway governance policy",
             "Read this tenant's effective gateway limits, budgets, pricing, and unknown-cost \
              policy. Requires gateway read permission.",
+            literal(NO_INPUT),
+            Effect::Read,
+            Permission::gateway_read(),
+        ),
+        (
+            GET_STATUS,
+            "Get gateway status",
+            "Read this tenant's price catalog freshness, analytics and enforcement prices in \
+             force, quota limits with consumption, remaining allowance, reset and refusal code, \
+             replica-local deployment cooldown, and metadata recording health, as the answering \
+             replica's enforcement owners hold them. Consumption is approximate across replicas \
+             and labelled with its refresh time; null means unknown. Requires gateway read \
+             permission.",
             literal(NO_INPUT),
             Effect::Read,
             Permission::gateway_read(),
@@ -441,6 +458,10 @@ impl WyrdMcpHandler {
             GET_CAPTURE => {
                 no_arguments(name, arguments)?;
                 Ok(structured(gateway.capture(caller)).await)
+            }
+            GET_STATUS => {
+                no_arguments(name, arguments)?;
+                Ok(structured(Box::pin(gateway.status(caller))).await)
             }
             DELETE_FALLBACK => {
                 no_arguments(name, arguments)?;

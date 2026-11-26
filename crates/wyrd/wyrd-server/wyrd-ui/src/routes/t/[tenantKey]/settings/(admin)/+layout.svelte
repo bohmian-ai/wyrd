@@ -30,6 +30,7 @@
       'Workspace',
       [
         ['integrations', 'Integrations', ICONS.integrations, null],
+        ['gateway', 'LLM Gateway', ICONS.gateway, null],
         ['usage', 'Usage', ICONS.usage, null],
         ['expiration', 'Data expiration', ICONS.expiration, null]
       ]

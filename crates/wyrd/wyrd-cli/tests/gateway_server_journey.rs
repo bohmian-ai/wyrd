@@ -122,9 +122,9 @@ fn document(dir: &Path, name: &str, value: &Value) -> String {
 }
 
 /// An administrator drives the credential, deployment, and capture lifecycle
-/// through the compiled CLI, renewing a managed credential's encryption without
-/// rotating it; a reader is denied and a referenced credential cannot be
-/// deleted.
+/// through the compiled CLI and reads Gateway status, renewing a managed
+/// credential's encryption without rotating it; a reader is denied and a
+/// referenced credential cannot be deleted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the serialized Postgres-backed CLI journey lane"]
 async fn gateway_commands_manage_redacted_tenant_configuration() {
@@ -237,6 +237,21 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
         written
     );
 
+    // Status reads what enforcement holds: no catalog answers this server,
+    // no quota is configured, and no call has been recorded.
+    let status = ok_json(&gateway(&endpoint, &token, &["status"]));
+    assert_eq!(status["catalog"]["source"], "genai-prices", "{status}");
+    assert_eq!(status["catalog"]["state"], "unavailable", "{status}");
+    assert_eq!(status["quotas"], json!([]), "{status}");
+    assert_eq!(
+        (
+            &status["recording"]["staged"],
+            &status["recording"]["dropped"]
+        ),
+        (&json!(0), &json!(0)),
+        "{status}"
+    );
+
     // A managed secret is submitted on stdin, rotated the same way, and is
     // never echoed by the command or the server's answer.
     let submission = |secret: &str| {
@@ -337,6 +352,12 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
         &["credential", "list"],
     ));
     assert_eq!(denied["status"], 403, "{denied}");
+    let denied_status = problem(&gateway(
+        &endpoint,
+        reader.jwt().expect("reader jwt"),
+        &["status"],
+    ));
+    assert_eq!(denied_status["status"], 403, "{denied_status}");
     server.shutdown().await.expect("test server shuts down");
 }
 

@@ -4,6 +4,8 @@
 //! gateway executes against them unchanged, so a concurrent administrative
 //! replacement affects only newly admitted calls.
 
+use std::sync::Arc;
+
 use secrecy::SecretString;
 use serde::Deserialize;
 use url::Url;
@@ -18,6 +20,8 @@ use wyrd_spec::ids::{
 };
 use wyrd_spec::security::SecretRef;
 
+use crate::PriceCatalog;
+
 /// Complete gateway configuration of one tenant at call admission.
 #[derive(Debug, Clone)]
 pub struct GatewayTenantSnapshot {
@@ -31,6 +35,12 @@ pub struct GatewayTenantSnapshot {
     pub governance: GatewayGovernancePolicy,
     /// Capture policy with its version.
     pub capture: GatewayCapturePolicy,
+    /// The price catalog revision `governance.catalog_revision` pins for
+    /// budget and unknown-cost enforcement, loaded with the snapshot so
+    /// admission never reads storage; `None` when nothing is pinned or the
+    /// pinned revision is unavailable, which leaves catalog-only models
+    /// unpriced for enforcement.
+    pub enforcement_prices: Option<Arc<PriceCatalog>>,
 }
 
 impl GatewayTenantSnapshot {

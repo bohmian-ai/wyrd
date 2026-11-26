@@ -316,14 +316,17 @@ impl<'s> ObjectInventory<'s> {
         let outbox = self.state.bifrost.scribe_outbox();
         for fact in facts {
             match fact.row() {
-                Ok(row) => outbox.stage(
-                    tenant,
-                    ScribeWrite::Object {
-                        row,
-                        attribution,
-                        acked: Mutex::new(None),
-                    },
-                ),
+                Ok(row) => {
+                    // A shed row is counted by the outbox itself.
+                    outbox.stage(
+                        tenant,
+                        ScribeWrite::Object {
+                            row,
+                            attribution,
+                            acked: Mutex::new(None),
+                        },
+                    );
+                }
                 Err(error) => {
                     tracing::warn!(%error, "an object inventory fact does not project; it is dropped");
                 }

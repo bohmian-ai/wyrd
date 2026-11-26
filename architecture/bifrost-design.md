@@ -2368,7 +2368,10 @@ other table, and for the reserved system tenant unless the table is
 permission governs every column, including GenAI fields stored on trace spans,
 except that any use of `bifrost.gateway.calls` request or response payload
 columns, including predicates, also requires explicit gateway payload-read
-permission. Gateway records retain their deployment boundary. Audit history
+permission. `bifrost.gateway.calls` holds one row per terminal call whatever the
+capture policy, so outcome, refusal, timing, attempts, usage and both
+valuations read under the table grant alone; its payload columns are null when
+nothing was captured. Gateway records retain their deployment boundary. Audit history
 requires explicit tenant audit read; a table grant alone is insufficient for
 these protected records.
 

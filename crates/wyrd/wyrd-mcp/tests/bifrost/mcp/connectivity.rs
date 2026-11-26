@@ -295,6 +295,7 @@ mod pg_tests {
                 "gateway.get_fallback_policy",
                 "gateway.get_governance_policy",
                 "gateway.get_capture_policy",
+                "gateway.get_status",
                 "gateway.get_provider_credential",
                 "gateway.get_provider_deployment",
                 "usage.read",

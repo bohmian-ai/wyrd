@@ -255,6 +255,7 @@ mod tests {
                 json!({"mode": "disabled", "payload_fields": [], "version": 1}),
             )
             .expect("capture"),
+            enforcement_prices: None,
         }
     }
 

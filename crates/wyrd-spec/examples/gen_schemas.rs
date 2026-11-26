@@ -56,7 +56,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, ProviderCredentialView,
+    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayStatusView, ProviderCredentialView,
     ProviderCredentialWrite, ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
@@ -299,6 +299,7 @@ fn contracts() -> Value {
         GatewayAccountingEntryV1,
         GatewayCallPayloadV1,
         GatewayAttemptSpanFieldsV1,
+        GatewayStatusView,
         BifrostTableEntry,
         BifrostTableDescription,
         TableStatus,

@@ -221,9 +221,14 @@ class AnalyticsAssetSummary(TypedDict):
     access: AssetAccess
 
 class AnalyticsAssetList(TypedDict):
-    """The assets the caller may read."""
+    """One page of the assets the caller may read, most recently saved first.
+
+    A page examines at most 100 assets and returns the readable ones, so it
+    may hold fewer, even none, while ``next_cursor`` is present.
+    """
 
     assets: list[AnalyticsAssetSummary]
+    next_cursor: NotRequired[str]
 
 class AnalyticsAsset(TypedDict):
     """One asset at one immutable revision."""
@@ -244,6 +249,7 @@ class CreateAnalyticsAssetRequest(TypedDict):
     definition: AnalyticsDefinition
     association: NotRequired[AnalyticsAssociation]
     provenance: NotRequired[AssetProvenance]
+    place_on_family_dashboard: NotRequired[bool]
 
 class UpdateAnalyticsAssetRequest(TypedDict):
     """Save a new revision; a stale ``base_revision`` is refused with the current one."""
@@ -289,12 +295,15 @@ class ExecuteDashboardRequest(TypedDict, total=False):
     revision: int
     panels: list[str]
     selections: ExecutionSelections
+    variable_text: dict[str, str]
 
 class ExecuteDashboardDefinitionRequest(TypedDict):
-    """Run one unsaved dashboard definition."""
+    """Run unsaved dashboard definitions, and with ``family`` the scoped Service's family dashboard."""
 
     definition: DashboardDefinition
+    batches: NotRequired[list[DashboardDefinition]]
     selections: NotRequired[ExecutionSelections]
+    family: NotRequired[bool]
 
 ResolvedRange = TypedDict("ResolvedRange", {"from": str, "to": str})
 """The absolute RFC 3339 range an execution read."""
@@ -312,6 +321,7 @@ class ExecutedQuery(TypedDict):
     sql: str
     params: list[QueryParam]
     population: NotRequired[ResolvedPopulation]
+    range: NotRequired[ResolvedRange]
 
 class Problem(TypedDict):
     """A stable RFC 9457 problem."""
@@ -375,6 +385,8 @@ class DashboardExecution(TypedDict):
     """A dashboard's panel executions; ``dashboard`` is absent for an unsaved definition."""
 
     dashboard: NotRequired[AssetRevisionRef]
+    asset: NotRequired[AnalyticsAsset]
+    family: NotRequired[DashboardExecution]
     range: ResolvedRange
     bucket: str
     panels: list[PanelExecution]
@@ -462,8 +474,9 @@ class Analytics:
         kind: AnalyticsAssetKind | None = None,
         service_family: str | None = None,
         service_uid: str | None = None,
+        after: str | None = None,
     ) -> AnalyticsAssetList:
-        """List the assets the caller may read as ``{"assets": [...]}``.
+        """List one page of the assets the caller may read as ``{"assets": [...]}``.
 
         Args:
             include_archived: whether archived assets are listed too.
@@ -471,6 +484,7 @@ class Analytics:
             service_family: only assets associated with this Service family.
             service_uid: only assets associated with this exact Service
                 release's family; a reader of just that release sees them.
+            after: the previous page's ``next_cursor``; the first page when omitted.
 
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` for a malformed filter or a

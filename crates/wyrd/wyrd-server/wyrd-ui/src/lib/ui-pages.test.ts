@@ -23,6 +23,9 @@ import {
   type WireResult
 } from 'wyrd-ai-ui/loaders';
 import { presetLabel, rangeLabel, readInstant } from './TimePicker.svelte';
+import { actions as dashboardActions, load as loadDashboard } from '../routes/t/[tenantKey]/observe/dashboards/[id]/+page.server';
+import { load as loadDashboards } from '../routes/t/[tenantKey]/observe/dashboards/+page.server';
+import { actions as cardDetailActions } from '../routes/t/[tenantKey]/cards/detail/+page.server';
 import { DETAIL_PARAMS, closed, groupColumns, listInputs, listParams, moved, readState, selectedMetric, step, writeState, zoomed } from './observe-host';
 
 const RANGE = { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' };
@@ -2972,4 +2975,107 @@ test('a platform trace reads one bounded page, draws its spans and links the nex
   const missing = await loadTrace({ locals: { platformSession: telemetrySession(() => json(examples.notFound, 404)).session }, params: { traceId: detail.trace_id }, url: new URL('http://ui.test/x'), request: new Request('http://ui.test/x') } as never);
   const absent = render(TracePage, { data: missing } as never);
   expect(absent.getByRole('alert')).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
+});
+
+/** A browser session answering each `/v1` call with `answer` and recording it. */
+function bffSession(answer: (method: string, path: string) => Response) {
+  const calls: [string, string, unknown][] = [];
+  return { calls, session: { api: async (method: string, path: string, body?: unknown) => (calls.push([method, path, body]), answer(method, path)) } };
+}
+
+const BOARD = {
+  summary: { id: 'board-1', revision: 2, archived_at: null, access: { read: true, edit: true, manage: true } },
+  revision: 2,
+  title: 'Board',
+  definition: { kind: 'dashboard', spec: { default_range: { last: '6h' }, variables: [{ name: 'n', value_type: 'integer' }], panels: [] } }
+};
+
+test('opening a dashboard is one execution that answers its definition, typing URL variables on the server', async () => {
+  const { calls, session } = bffSession(() => Response.json({ dashboard: { id: 'board-1', revision: 2 }, asset: BOARD, range: {}, bucket: '1 minute', panels: [] }));
+  const url = new URL('http://ui.test/t/acme/observe/dashboards/board-1?last=15m&var.n=42&env=prod');
+  const loaded = await loadDashboard({ locals: { browserSession: session }, params: { id: 'board-1' }, url, request: new Request(url), untrack: (read: () => unknown) => read() } as never);
+  expect(calls).toEqual([['POST', '/analytics/dashboards/board-1/execute', { selections: { environment: 'prod', range: { last: '15m' } }, variable_text: { n: '42' } }]]);
+  expect(loaded).toMatchObject({ asset: BOARD, dashboard: BOARD.definition.spec, ran: 'env=prod&last=15m&var.n=42' });
+  expect(loaded).not.toHaveProperty('charts');
+
+  // A refused execution reads the definition once, so the page still shows what it could not run.
+  const refused = bffSession((method) => (method === 'POST' ? Response.json({ code: 'WYRD_SPEC_400_VALIDATION', title: 'bad', status: 400 }, { status: 400 }) : Response.json(BOARD)));
+  const shown = await loadDashboard({ locals: { browserSession: refused.session }, params: { id: 'board-1' }, url, request: new Request(url), untrack: (read: () => unknown) => read() } as never);
+  expect(refused.calls.map(([method, path]) => `${method} ${path}`)).toEqual(['POST /analytics/dashboards/board-1/execute', 'GET /analytics/assets/board-1']);
+  expect(shown).toMatchObject({ asset: BOARD, execution: { problem: { code: 'WYRD_SPEC_400_VALIDATION' } } });
+});
+
+test('the dashboard library reads one page per request and names the next', async () => {
+  const { calls, session } = bffSession(() => Response.json({ assets: [], next_cursor: 'c1' }));
+  const url = new URL('http://ui.test/t/acme/observe/dashboards?archived=1&after=c0');
+  expect(await loadDashboards({ locals: { browserSession: session }, url } as never)).toMatchObject({ next: 'c1' });
+  expect(calls).toEqual([['GET', '/analytics/assets?kind=dashboard&include_archived=true&after=c0', undefined]]);
+});
+
+test('saving and archiving a dashboard each make one call', async () => {
+  for (const [action, form, expected] of [
+    ['save', { base_revision: '2', title: 'Board', definition: JSON.stringify(BOARD.definition.spec) }, 'PUT /analytics/assets/board-1'],
+    ['archive', {}, 'POST /analytics/assets/board-1/archive']
+  ] as const) {
+    const { calls, session } = bffSession(() => Response.json(BOARD));
+    const body = new FormData();
+    for (const [name, value] of Object.entries(form)) body.set(name, value);
+    const url = new URL(`http://ui.test/t/acme/observe/dashboards/board-1?/${action}`);
+    const event = { locals: { browserSession: session }, params: { id: 'board-1' }, url, request: new Request(url, { method: 'POST', body }) };
+    expect(await dashboardActions[action](event as never)).toMatchObject({ done: expect.any(String) });
+    expect(calls.map(([method, path]) => `${method} ${path}`)).toEqual([expected]);
+  }
+});
+
+test('a grant and a revoke each make one call and answer the access list it returned', async () => {
+  const access = { maintainer: 'p1', grants: [] };
+  for (const [action, form, expected] of [
+    ['grant', { kind: 'user', subject: 'u1', level: 'read' }, 'POST /analytics/assets/board-1/access'],
+    ['revoke', { binding_id: 'b1' }, 'DELETE /analytics/assets/board-1/access/b1']
+  ] as const) {
+    const { calls, session } = bffSession(() => Response.json(access));
+    const body = new FormData();
+    for (const [name, value] of Object.entries(form)) body.set(name, value);
+    const url = new URL(`http://ui.test/t/acme/observe/dashboards/board-1?/${action}`);
+    const event = { locals: { browserSession: session }, params: { id: 'board-1' }, url, request: new Request(url, { method: 'POST', body }) };
+    expect(await dashboardActions[action](event as never)).toMatchObject({ access });
+    expect(calls.map(([method, path]) => `${method} ${path}`)).toEqual([expected]);
+  }
+});
+
+test('saving a Service chart is one create that places it on the family dashboard', async () => {
+  const { calls, session } = bffSession(() => Response.json({ summary: { id: 'chart-1' }, revision: 1, title: 'Errors' }));
+  const body = new FormData();
+  for (const [name, value] of Object.entries({ service: 'checkout', title: 'Errors', sql: 'SELECT 1 AS n', type: 'stat', y: 'n' })) body.set(name, value);
+  const url = new URL('http://ui.test/t/acme/cards/detail?/chart');
+  const event = { locals: { browserSession: session }, url, request: new Request(url, { method: 'POST', body }) };
+  expect(await cardDetailActions.chart(event as never)).toMatchObject({ done: 'Saved “Errors” to the checkout family.' });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject(['POST', '/analytics/assets', { association: { service_family: { name: 'checkout' } }, place_on_family_dashboard: true }]);
+});
+
+test('editing a declared chart reads the Card once, declares once and stages its file without blocking', async () => {
+  const { Cards } = await import('wyrd-ai');
+  const { access, readFile } = await import('node:fs/promises');
+  const declared: unknown[] = [];
+  const get = vi.fn(async () => ({ metadata: { name: 'checkout', version: '1.2.0' }, spec: { charts: [{ name: 'errors', title: 'Errors', chart: { visualization: { type: 'stat', y: 'n' }, query: { inline: { sql: 'SELECT 1 AS n' } } } }] } }));
+  let staged = '';
+  const declareFromPath = vi.fn(async (file: string) => {
+    staged = file;
+    declared.push(JSON.parse(await readFile(file, 'utf8')));
+  });
+  const connect = vi.spyOn(Cards, 'connect').mockResolvedValue({ get, declareFromPath } as never);
+  try {
+    const body = new FormData();
+    for (const [name, value] of Object.entries({ name: 'checkout', version: '1.2.0', index: '0', title: 'Failures', sql: 'SELECT 2 AS n', type: 'stat', y: 'n' })) body.set(name, value);
+    const url = new URL('http://ui.test/t/acme/cards/detail?/declare');
+    const event = { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url, { method: 'POST', body }) };
+    await expect(cardDetailActions.declare(event as never)).rejects.toMatchObject({ status: 303, location: '/t/acme/cards/detail?kind=Service&name=checkout&version=1.3.0&tab=charts' });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(declareFromPath).toHaveBeenCalledTimes(1);
+    expect(declared).toMatchObject([{ kind: 'Service', metadata: { name: 'checkout', version: '1.3.0' }, spec: { charts: [{ title: 'Failures', chart: { query: { inline: { sql: 'SELECT 2 AS n' } } } }] } }]);
+    await expect(access(staged)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    connect.mockRestore();
+  }
 });

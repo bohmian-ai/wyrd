@@ -14,7 +14,7 @@
   import { Chart, EmptyState, fmtInstant, type ActionIntent, type ChartProps, type Problem } from 'wyrd-ai-ui';
   import { resolveRange } from 'wyrd-ai-ui/loaders';
   import { WyrdView } from 'wyrd-ai-ui/view';
-  import type { AssetAccessList, DashboardExecution } from 'wyrd-ai';
+  import type { AnalyticsAssetList, AnalyticsAssetSummary, AssetAccessList, DashboardExecution } from 'wyrd-ai';
   import { guidance } from '$lib/Entry.svelte';
   import { ICONS } from '$lib/icons';
   import Icon from '$lib/Icon.svelte';
@@ -49,7 +49,17 @@
   let title = $state<string | undefined>();
   const panels = $derived(draft ?? data.dashboard?.panels ?? []);
   const execution = $derived(data.execution && !('problem' in data.execution) ? (data.execution as DashboardExecution) : undefined);
-  const newer = $derived(updates(panels, data.charts ?? []));
+  /** The saved charts the picker offers: read once each time editing starts, never in view mode. */
+  let charts = $state<AnalyticsAssetSummary[]>([]);
+  $effect(() => {
+    if (!editing) return void (charts = []);
+    const controller = new AbortController();
+    fetch(`${page.url.pathname.replace(/[^/]+$/, '')}charts`, { headers: { accept: 'application/json' }, signal: controller.signal })
+      .then(async (response) => response.ok && (charts = ((await response.json()) as AnalyticsAssetList).assets.filter((chart) => !chart.archived_at)))
+      .catch(() => {});
+    return () => controller.abort();
+  });
+  const newer = $derived(updates(panels, charts));
 
   /** The viewer's range and selections, read from the query string; the load's execution answers the ones it ran with. */
   const ran = $derived(ranWith(here));
@@ -126,7 +136,7 @@
 
   let adding = $state('');
   function addChart() {
-    const chart = data.charts?.find((each) => each.id === adding);
+    const chart = charts.find((each) => each.id === adding);
     if (chart) draft = addPanel(panels, chart);
     adding = '';
   }
@@ -289,7 +299,7 @@
             <label for="add-chart">Add a saved chart</label>
             <select id="add-chart" class="app-input" bind:value={adding} disabled={panels.length >= 24}>
               <option value="">Choose a chart…</option>
-              {#each data.charts ?? [] as each (each.id)}<option value={each.id}>{each.title} · r{each.revision}</option>{/each}
+              {#each charts as each (each.id)}<option value={each.id}>{each.title} · r{each.revision}</option>{/each}
             </select>
             <span class="hint">Placed at its current revision; later revisions never change this dashboard until you update the panel.</span>
           </div>
@@ -429,9 +439,21 @@
     display: grid;
     gap: 16px;
   }
+  /*
+   * The editor sits beside the grid only while the grid keeps the 720px the
+   * view needs to stay editable; narrower, it wraps below at full width.
+   */
   .work.editing {
-    grid-template-columns: minmax(0, 1fr) 340px;
-    align-items: start;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .work.editing > .grid {
+    flex: 999 1 720px;
+    min-width: 0;
+  }
+  .work.editing > .editor {
+    flex: 1 0 340px;
   }
   .editor .row {
     flex-wrap: wrap;
@@ -471,10 +493,5 @@
   :global(.drawer) form {
     display: grid;
     gap: 14px;
-  }
-  @media (max-width: 899px) {
-    .work.editing {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 </style>

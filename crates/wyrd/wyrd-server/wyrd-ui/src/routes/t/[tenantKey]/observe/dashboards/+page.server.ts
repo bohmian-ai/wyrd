@@ -5,18 +5,21 @@ import { safeProblem } from '$lib/server/problem';
 import type { Actions, PageServerLoad } from './$types';
 
 /**
- * Observe → Dashboards: the dashboards this session may read, most recently
- * saved first, in one Postgres-backed list read. Nothing here reads Bifrost.
+ * Observe → Dashboards: one page of the dashboards this session may read,
+ * most recently saved first, in one Postgres-backed list read; `after` names
+ * where the page starts. Nothing here reads Bifrost.
  */
 export const load: PageServerLoad = async ({ locals, url }) => {
   const session = signedIn(locals);
   const archived = url.searchParams.get('archived') === '1';
+  const after = url.searchParams.get('after');
+  const query = new URLSearchParams({ kind: 'dashboard', ...(archived ? { include_archived: 'true' } : {}), ...(after ? { after } : {}) });
   try {
-    const list = await read<AnalyticsAssetList>(session, `/analytics/assets?kind=dashboard${archived ? '&include_archived=true' : ''}`);
-    return { archived, dashboards: list.assets, problem: undefined };
+    const list = await read<AnalyticsAssetList>(session, `/analytics/assets?${query}`);
+    return { archived, dashboards: list.assets, next: list.next_cursor, problem: undefined };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { archived, dashboards: [], problem: safeProblem(cause) };
+    return { archived, dashboards: [], next: undefined, problem: safeProblem(cause) };
   }
 };
 

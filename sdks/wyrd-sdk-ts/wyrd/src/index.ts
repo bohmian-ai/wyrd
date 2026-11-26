@@ -2346,10 +2346,11 @@ export class Analytics {
   }
 
   /**
-   * List the assets the caller may read.
+   * List one page of the assets the caller may read, most recently saved first.
    *
-   * @param query - Optional kind, Service family and archived filters.
-   * @returns The readable asset summaries.
+   * @param query - Optional kind, Service family and archived filters, and
+   * `after`, the previous page's `next_cursor`.
+   * @returns The page's readable asset summaries and, when more remain, `next_cursor`.
    * @throws {@link WyrdError} for a transport or authorization failure.
    */
   async list(query: ListAnalyticsAssetsQuery = {}): Promise<AnalyticsAssetList> {

@@ -134,6 +134,10 @@ pub(crate) struct QueryArguments {
     /// read; never accepted from tool arguments.
     #[serde(skip)]
     pub(crate) population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    /// Range the server bounds every scan to for a chart read; never
+    /// accepted from tool arguments.
+    #[serde(skip)]
+    pub(crate) range: Option<wyrd_spec::analytics::ResolvedRange>,
     /// Whether the result's terminal carries this run's executed profile.
     #[serde(default)]
     pub(crate) profile: bool,
@@ -256,6 +260,7 @@ impl BoundedQuery {
                 arguments.to_request(),
                 None,
                 arguments.population.clone(),
+                arguments.range,
             ));
             controls
                 .open_cancellable(

@@ -4762,14 +4762,14 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.getByRole('link', { name: 'Agent overview' }).waitFor();
     expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=dashboard']);
 
-    // Opening it runs every panel in one execution beside the definition and the chart picker; the browser reads nothing more.
+    // Opening it is one execution of every panel that answers the definition too; the browser reads nothing more.
     // Its two panels run the same query, so the execution is one Bifrost read.
     let before = reads();
     await page.getByRole('link', { name: 'Agent overview' }).click();
     await page.waitForURL(`${root}/${board.id}`);
     await page.getByRole('region', { name: 'Span table table' }).waitFor();
     await page.getByRole('application', { name: /^Spans: / }).waitFor();
-    expect(tap.take().sort()).toEqual([`GET /v1/analytics/assets/${board.id}`, 'GET /v1/analytics/assets?kind=chart', `POST /v1/analytics/dashboards/${board.id}/execute`].sort());
+    expect(tap.take()).toEqual([`POST /v1/analytics/dashboards/${board.id}/execute`]);
     expect(runs).toBe(0);
     expect(reads() - before).toBe(1);
 
@@ -4782,7 +4782,7 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
     expect(reads() - before).toBe(1);
 
-    // Editing reads nothing: moving or resizing a panel and placing a saved chart change only the draft.
+    // Editing reads the chart picker once and no data: moving or resizing a panel and placing a saved chart change only the draft.
     before = reads();
     await page.getByRole('link', { name: 'Edit', exact: true }).click();
     await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
@@ -4793,7 +4793,7 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Save the dashboard to run this panel.').waitFor();
-    expect(tap.take()).toEqual([]);
+    expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=chart']);
     expect(runs).toBe(1);
     expect(reads() - before).toBe(0);
 
@@ -4802,9 +4802,12 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await page.getByText('Revision 2 was saved while you edited.').waitFor();
     expect(await page.locator('[data-panel]').count()).toBe(3);
+    // Saving is one mutation and the page then reads itself in one execution.
+    tap.take();
     await page.getByRole('button', { name: 'Save over r2' }).click();
     await page.waitForURL((url) => !url.searchParams.has('edit'));
     await page.getByRole('region', { name: 'Spare', exact: true }).waitFor();
+    expect(tap.take()).toEqual([`PUT /v1/analytics/assets/${board.id}`, `POST /v1/analytics/dashboards/${board.id}/execute`]);
     const saved = await analytics.get(board.id);
     expect(saved.revision).toBe(3);
     const panels = saved.definition.kind === 'dashboard' ? saved.definition.spec.panels : [];
@@ -4830,9 +4833,13 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
     await page.goto(`${root}/${board.id}`);
     await page.getByRole('link', { name: 'Duplicate', exact: true }).click();
     await page.getByLabel('Name').fill('Agent overview, mine');
+    // Duplicating is one copy and the copy then reads itself in one execution.
+    tap.take();
     await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
     await page.waitForURL((url) => url.pathname.startsWith(`/t/${TENANT}/observe/dashboards/`) && !url.pathname.endsWith(board.id));
     await page.getByRole('heading', { name: 'Agent overview, mine' }).waitFor();
+    const copy = new URL(page.url()).pathname.split('/').pop();
+    expect(tap.take()).toEqual([`POST /v1/analytics/assets/${board.id}/copy`, `POST /v1/analytics/dashboards/${copy}/execute`]);
 
     // A caller who was never shared it cannot tell it exists.
     const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
@@ -5849,8 +5856,8 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     const declaredStat = (on: Page) => on.getByRole('region', { name: 'Declared charts' }).locator('[data-chart="span-count"] .stat');
     const familyCharts = (on: Page) => on.getByRole('region', { name: 'Family charts' }).locator('section.chart');
 
-    // S03a: each release's built-in and declared charts read only its own population, in one execution per load:
-    // the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
+    // S03a: each release's built-in and declared charts and its family dashboard read only its own population, in one
+    // execution per load: the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
     tap.take();
     const reads = () => server.bifrostReadDecisionCount();
     let before = reads();
@@ -5859,7 +5866,7 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     expect(reads() - before).toBe(5);
     expect(await page.getByLabel('Population').textContent()).toContain('workload_card_uid = chart-desk@1.0.0');
     expect(await page.getByRole('region', { name: 'Built-in charts' }).locator('section.chart').count()).toBe(3);
-    expect(tap.take().map((request) => request.split('?')[0])).toEqual(['GET /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
     expect(await page.getByRole('region', { name: 'Custom metrics' }).locator('section.chart').getAttribute('aria-label')).toBe('queue.depth');
     await page.goto(charts('2.0.0'));
     await expect.poll(() => declaredStat(page).textContent()).toBe('5');
@@ -5867,7 +5874,7 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     expect(await page.locator('main').textContent()).toContain('No metric points carry this Service');
     tap.take();
 
-    // S03b: + New chart saves to the family; every release shows it, still one list and two executions per load.
+    // S03b: + New chart saves to the family in one request; every release shows it, still one execution per load.
     await page.goto(charts('1.0.0'));
     tap.take();
     await page.getByRole('button', { name: '+ New chart' }).click();
@@ -5884,17 +5891,15 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     await editor.getByRole('button', { name: 'Save to the chart-desk family' }).click();
     await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved “Family spans” to the chart-desk family.' }).count()).toBe(1);
     await expect.poll(() => familyCharts(page).count()).toBe(1);
-    tap.take();
+    // One create places the chart on the new family dashboard; the page then reads itself once.
+    expect(tap.take()).toEqual(['POST /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
     before = reads();
     await page.goto(charts('2.0.0'));
     await expect.poll(() => familyCharts(page).count()).toBe(1);
     expect(await familyCharts(page).first().getAttribute('aria-label')).toBe('Family spans');
     // The same five queries plus the family chart's one.
     expect(reads() - before).toBe(6);
-    const load = tap.take().map((request) => request.split('?')[0]);
-    expect(load.filter((request) => request.startsWith('GET /v1/analytics/assets'))).toHaveLength(1);
-    expect(load.filter((request) => request.endsWith('/execute'))).toHaveLength(2);
-    expect(load).toHaveLength(3);
+    expect(tap.take()).toEqual(['POST /v1/analytics/dashboards/execute']);
 
     // S03d: Open in Query carries the chart's exact SQL, its binds and this release's scope.
     await page.getByRole('region', { name: 'Signals · records per bucket' }).getByRole('button', { name: /Open in Query/ }).click();

@@ -16,9 +16,6 @@ use uuid::Uuid;
 
 use crate::{SqlError, TenantConn};
 
-/// Most assets one list returns before the caller filters by access.
-pub const LIST_LIMIT: i64 = 2_000;
-
 /// Columns of one asset joined to its current revision.
 macro_rules! asset_columns {
     () => {
@@ -37,63 +34,108 @@ macro_rules! asset_from {
     };
 }
 
-/// Create one asset row at revision 1.
+/// Columns of one pinned revision, `NULL` when the pin names none.
+macro_rules! pinned_columns {
+    () => {
+        ", p.revision AS pinned_revision, p.title AS pinned_title, \
+         p.description AS pinned_description, p.definition AS pinned_definition, \
+         p.created_by AS pinned_created_by, p.created_at AS pinned_created_at"
+    };
+}
+
+/// Create one asset at revision 1 with its first revision and references,
+/// in one statement; answers the shared creation instant.
 const INSERT_ASSET_SQL: &str = r"
-INSERT INTO wyrd.analytics_assets
-    (data_tenant_id, id, kind, current_revision, service_family, provenance, created_by, maintainer)
-VALUES (wyrd.current_tenant(), $1, $2, 1, $3, $4, $5, $5)
+WITH asset AS (
+    INSERT INTO wyrd.analytics_assets
+        (data_tenant_id, id, kind, current_revision, service_family, provenance, created_by, maintainer)
+    VALUES (wyrd.current_tenant(), $1, $2, 1, $3, $4, $5, $5)
+    RETURNING created_at
+), revision AS (
+    INSERT INTO wyrd.analytics_asset_revisions
+        (data_tenant_id, asset_id, revision, title, description, definition, created_by)
+    VALUES (wyrd.current_tenant(), $1, 1, $6, $7, $8, $5)
+    RETURNING created_at
+), refs AS (
+    INSERT INTO wyrd.analytics_asset_references
+        (data_tenant_id, asset_id, revision, target_id, target_revision)
+    SELECT wyrd.current_tenant(), $1, 1, t.id, t.revision
+      FROM unnest($9::uuid[], $10::integer[]) AS t(id, revision)
+    ON CONFLICT DO NOTHING
+)
+SELECT asset.created_at FROM asset, revision
 ";
 
-/// Insert one revision row.
-const INSERT_REVISION_SQL: &str = r"
-INSERT INTO wyrd.analytics_asset_revisions
-    (data_tenant_id, asset_id, revision, title, description, definition, created_by)
-VALUES (wyrd.current_tenant(), $1, $2, $3, $4, $5, $6)
+/// Advance the current revision only from the editor's base, inserting the
+/// new revision and its references in the same statement; no row when the
+/// base is stale or the asset archived.
+const APPEND_SQL: &str = r"
+WITH advanced AS (
+    UPDATE wyrd.analytics_assets
+       SET current_revision = current_revision + 1, updated_at = statement_timestamp()
+     WHERE id = $1 AND current_revision = $2 AND archived_at IS NULL
+    RETURNING current_revision, updated_at
+), revision AS (
+    INSERT INTO wyrd.analytics_asset_revisions
+        (data_tenant_id, asset_id, revision, title, description, definition, created_by)
+    SELECT wyrd.current_tenant(), $1, current_revision, $3, $4, $5, $6 FROM advanced
+    RETURNING revision, created_at
+), refs AS (
+    INSERT INTO wyrd.analytics_asset_references
+        (data_tenant_id, asset_id, revision, target_id, target_revision)
+    SELECT wyrd.current_tenant(), $1, advanced.current_revision, t.id, t.revision
+      FROM advanced, unnest($7::uuid[], $8::integer[]) AS t(id, revision)
+    ON CONFLICT DO NOTHING
+)
+SELECT revision.revision, revision.created_at, advanced.updated_at FROM revision, advanced
 ";
 
-/// Insert one revision's pinned references.
-const INSERT_REFERENCES_SQL: &str = r"
-INSERT INTO wyrd.analytics_asset_references
-    (data_tenant_id, asset_id, revision, target_id, target_revision)
-SELECT wyrd.current_tenant(), $1, $2, t.id, t.revision
-  FROM unnest($3::uuid[], $4::integer[]) AS t(id, revision)
-ON CONFLICT DO NOTHING
-";
-
-/// Advance the current revision only from the editor's base.
-const ADVANCE_SQL: &str = r"
-UPDATE wyrd.analytics_assets
-   SET current_revision = current_revision + 1, updated_at = statement_timestamp()
- WHERE id = $1 AND current_revision = $2 AND archived_at IS NULL
-RETURNING current_revision
-";
-
-/// Read one asset with its current revision's text.
-const ASSET_SQL: &str = concat!(
+/// Read one asset with its current revision's text and one of its revisions,
+/// the current one when `$2` is `NULL`.
+const ASSET_AT_SQL: &str = concat!(
     "SELECT ",
     asset_columns!(),
+    pinned_columns!(),
+    ", COALESCE($2, a.current_revision) AS requested_revision",
     asset_from!(),
-    " WHERE a.id = $1"
+    " LEFT JOIN wyrd.analytics_asset_revisions p
+        ON p.data_tenant_id = a.data_tenant_id AND p.asset_id = a.id
+       AND p.revision = COALESCE($2, a.current_revision)
+     WHERE a.id = $1"
 );
 
-/// List assets, newest change first.
-const LIST_SQL: &str = concat!(
+/// Read every distinct pinned `(asset, revision)` with its asset and current
+/// text, by the primary keys.
+const PINS_SQL: &str = concat!(
     "SELECT ",
     asset_columns!(),
-    asset_from!(),
-    " WHERE ($1::text IS NULL OR a.kind = $1)
-        AND ($2::text IS NULL OR a.service_family = $2)
-        AND ($3 OR a.archived_at IS NULL)
-      ORDER BY a.updated_at DESC, a.id
-      LIMIT $4"
+    pinned_columns!(),
+    ", k.revision AS requested_revision",
+    " FROM unnest($1::uuid[], $2::integer[]) AS k(id, revision)
+      JOIN wyrd.analytics_assets a ON a.id = k.id
+      JOIN wyrd.analytics_asset_revisions r
+        ON r.data_tenant_id = a.data_tenant_id AND r.asset_id = a.id
+       AND r.revision = a.current_revision
+      LEFT JOIN wyrd.analytics_asset_revisions p
+        ON p.data_tenant_id = a.data_tenant_id AND p.asset_id = a.id
+       AND p.revision = k.revision"
 );
 
-/// Read one revision.
-const REVISION_SQL: &str = r"
-SELECT revision, title, description, definition, created_by, created_at
-  FROM wyrd.analytics_asset_revisions
- WHERE asset_id = $1 AND revision = $2
-";
+/// The family's most recently saved active dashboard with its current
+/// definition, by the family listing index.
+const LATEST_FAMILY_DASHBOARD_SQL: &str = concat!(
+    "SELECT ",
+    asset_columns!(),
+    pinned_columns!(),
+    ", a.current_revision AS requested_revision",
+    asset_from!(),
+    " JOIN wyrd.analytics_asset_revisions p
+        ON p.data_tenant_id = a.data_tenant_id AND p.asset_id = a.id
+       AND p.revision = a.current_revision
+     WHERE a.service_family = $1 AND a.kind = 'dashboard' AND a.archived_at IS NULL
+     ORDER BY a.updated_at DESC, a.id DESC
+     LIMIT 1"
+);
 
 /// List one asset's revisions, newest first.
 const REVISIONS_SQL: &str = r"
@@ -121,6 +163,7 @@ const ARCHIVE_SQL: &str = r"
 UPDATE wyrd.analytics_assets
    SET archived_at = COALESCE(archived_at, statement_timestamp())
  WHERE id = $1
+RETURNING archived_at
 ";
 
 /// Reassign one asset's maintainer.
@@ -179,6 +222,73 @@ pub struct AnalyticsRevisionRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// One asset joined to its current text and to one pinned revision.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AnalyticsPinRow {
+    /// The asset at its current revision.
+    #[sqlx(flatten)]
+    pub asset: AnalyticsAssetRow,
+    /// The revision number asked for.
+    pub requested_revision: i32,
+    /// Pinned revision number; `None` when the asset has no such revision.
+    pub pinned_revision: Option<i32>,
+    /// Pinned revision title.
+    pub pinned_title: Option<String>,
+    /// Pinned revision description.
+    pub pinned_description: Option<String>,
+    /// Pinned revision's serialized definition.
+    pub pinned_definition: Option<Value>,
+    /// Account that saved the pinned revision.
+    pub pinned_created_by: Option<Uuid>,
+    /// When the pinned revision was saved.
+    pub pinned_created_at: Option<DateTime<Utc>>,
+}
+
+impl AnalyticsPinRow {
+    /// The pinned revision, or `None` when the asset has no such revision.
+    #[must_use]
+    pub fn pinned(&self) -> Option<AnalyticsRevisionRow> {
+        Some(AnalyticsRevisionRow {
+            revision: self.pinned_revision?,
+            title: self.pinned_title.clone()?,
+            description: self.pinned_description.clone(),
+            definition: self.pinned_definition.clone()?,
+            created_by: self.pinned_created_by?,
+            created_at: self.pinned_created_at?,
+        })
+    }
+}
+
+/// Which assets one list page reads.
+#[derive(Debug, Clone, Copy)]
+pub struct AssetListFilter<'a> {
+    /// Only this kind.
+    pub kind: Option<&'a str>,
+    /// Only this Service family.
+    pub service_family: Option<&'a str>,
+    /// Include archived assets.
+    pub include_archived: bool,
+    /// Only assets saved before this `(updated_at, id)` in list order.
+    pub after: Option<(DateTime<Utc>, Uuid)>,
+    /// Only assets the caller may possibly read; every asset when `None`.
+    pub visible: Option<Visible<'a>>,
+    /// Most rows to return.
+    pub limit: i64,
+}
+
+/// A superset of the assets one caller may read: the caller decides exact
+/// access on each returned row.
+#[derive(Debug, Clone, Copy)]
+pub struct Visible<'a> {
+    /// The caller, as maintainer.
+    pub maintainer: Uuid,
+    /// Assets the caller holds a grant at.
+    pub granted: &'a [Uuid],
+    /// Service families whose associated assets the caller may read; every
+    /// associated asset when `None`.
+    pub families: Option<&'a [String]>,
+}
+
 /// One referencing asset and the revision of the target it pins.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct AnalyticsReferenceRow {
@@ -217,129 +327,196 @@ pub struct NewAsset<'a> {
     pub provenance: Option<&'a Value>,
 }
 
-/// Insert one revision and its references.
-///
-/// # Errors
-/// The database error when either write fails.
-async fn insert_revision(
-    conn: &mut TenantConn<'_>,
-    asset_id: Uuid,
-    revision: i32,
-    content: NewRevision<'_>,
-) -> Result<(), SqlError> {
-    sqlx::query(INSERT_REVISION_SQL)
-        .bind(asset_id)
-        .bind(revision)
-        .bind(content.title)
-        .bind(content.description)
-        .bind(Json(content.definition))
-        .bind(content.created_by)
-        .execute(&mut **conn.transaction())
-        .await?;
-    if !content.references.is_empty() {
-        let (ids, revisions): (Vec<Uuid>, Vec<i32>) = content.references.iter().copied().unzip();
-        sqlx::query(INSERT_REFERENCES_SQL)
-            .bind(asset_id)
-            .bind(revision)
-            .bind(ids)
-            .bind(revisions)
-            .execute(&mut **conn.transaction())
-            .await?;
-    }
-    Ok(())
+/// The references of `content` as parallel id and revision arrays.
+fn reference_arrays(content: &NewRevision<'_>) -> (Vec<Uuid>, Vec<i32>) {
+    content.references.iter().copied().unzip()
 }
 
-/// Create one asset at revision 1, maintained by its creator.
+/// Create one asset at revision 1, maintained by its creator, with its
+/// first revision and references, in one statement. Returns the creation
+/// instant, which is also its `updated_at` and the revision's `created_at`.
 ///
 /// # Errors
-/// Returns [`SqlError`] when Postgres rejects a statement, including a
+/// Returns [`SqlError`] when Postgres rejects the statement, including a
 /// foreign-key violation for a reference to a revision that does not exist.
 pub async fn insert_asset(
     conn: &mut TenantConn<'_>,
     asset: NewAsset<'_>,
     content: NewRevision<'_>,
-) -> Result<(), SqlError> {
-    sqlx::query(INSERT_ASSET_SQL)
+) -> Result<DateTime<Utc>, SqlError> {
+    let (ids, revisions) = reference_arrays(&content);
+    Ok(sqlx::query_scalar(INSERT_ASSET_SQL)
         .bind(asset.id)
         .bind(asset.kind)
         .bind(asset.service_family)
         .bind(asset.provenance.map(Json))
         .bind(content.created_by)
-        .execute(&mut **conn.transaction())
-        .await?;
-    insert_revision(conn, asset.id, 1, content).await
+        .bind(content.title)
+        .bind(content.description)
+        .bind(Json(content.definition))
+        .bind(ids)
+        .bind(revisions)
+        .fetch_one(&mut **conn.transaction())
+        .await?)
 }
 
-/// Append revision `base + 1` when `base` is still current and the asset is
-/// not archived; `None` when it is not.
+/// One appended revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct AppendedRevision {
+    /// The new current revision.
+    pub revision: i32,
+    /// When it was saved; also the asset's new `updated_at`.
+    pub created_at: DateTime<Utc>,
+    /// The asset's new `updated_at`.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Append revision `base + 1` with its references when `base` is still
+/// current and the asset is not archived, in one statement; `None` when it
+/// is not.
 ///
 /// # Errors
-/// Returns [`SqlError`] when Postgres rejects a statement.
+/// Returns [`SqlError`] when Postgres rejects the statement.
 pub async fn append_revision(
     conn: &mut TenantConn<'_>,
     asset_id: Uuid,
     base: i32,
     content: NewRevision<'_>,
-) -> Result<Option<i32>, SqlError> {
-    let advanced: Option<i32> = sqlx::query_scalar(ADVANCE_SQL)
+) -> Result<Option<AppendedRevision>, SqlError> {
+    let (ids, revisions) = reference_arrays(&content);
+    Ok(sqlx::query_as(APPEND_SQL)
         .bind(asset_id)
         .bind(base)
-        .fetch_optional(&mut **conn.transaction())
-        .await?;
-    let Some(revision) = advanced else {
-        return Ok(None);
-    };
-    insert_revision(conn, asset_id, revision, content).await?;
-    Ok(Some(revision))
-}
-
-/// Read one asset with its current revision's text.
-///
-/// # Errors
-/// Returns [`SqlError`] when Postgres rejects the read.
-pub async fn analytics_asset(
-    conn: &mut TenantConn<'_>,
-    id: Uuid,
-) -> Result<Option<AnalyticsAssetRow>, SqlError> {
-    Ok(sqlx::query_as(ASSET_SQL)
-        .bind(id)
+        .bind(content.title)
+        .bind(content.description)
+        .bind(Json(content.definition))
+        .bind(content.created_by)
+        .bind(ids)
+        .bind(revisions)
         .fetch_optional(&mut **conn.transaction())
         .await?)
 }
 
-/// List up to [`LIST_LIMIT`] assets, newest change first.
+/// Read one asset with its current text and its revision `revision`, the
+/// current one when `None`, in one statement.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn analytics_asset_at(
+    conn: &mut TenantConn<'_>,
+    id: Uuid,
+    revision: Option<i32>,
+) -> Result<Option<AnalyticsPinRow>, SqlError> {
+    Ok(sqlx::query_as(ASSET_AT_SQL)
+        .bind(id)
+        .bind(revision)
+        .fetch_optional(&mut **conn.transaction())
+        .await?)
+}
+
+/// Read every pinned `(asset, revision)` in one statement; an asset that
+/// does not exist in the tenant returns no row. Callers pass distinct pins.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn analytics_pins(
+    conn: &mut TenantConn<'_>,
+    pins: &[(Uuid, i32)],
+) -> Result<Vec<AnalyticsPinRow>, SqlError> {
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (ids, revisions): (Vec<Uuid>, Vec<i32>) = pins.iter().copied().unzip();
+    Ok(sqlx::query_as(PINS_SQL)
+        .bind(ids)
+        .bind(revisions)
+        .fetch_all(&mut **conn.transaction())
+        .await?)
+}
+
+/// The family's most recently saved active dashboard with its current
+/// definition as the pinned revision.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn latest_family_dashboard(
+    conn: &mut TenantConn<'_>,
+    family: &str,
+) -> Result<Option<AnalyticsPinRow>, SqlError> {
+    Ok(sqlx::query_as(LATEST_FAMILY_DASHBOARD_SQL)
+        .bind(family)
+        .fetch_optional(&mut **conn.transaction())
+        .await?)
+}
+
+/// One page of assets in list order, most recently saved first, as one
+/// statement whose predicates are only the filters given, so it walks the
+/// tenant-leading `(kind, updated_at, id)` or family listing index.
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the read.
 pub async fn list_analytics_assets(
     conn: &mut TenantConn<'_>,
-    kind: Option<&str>,
-    service_family: Option<&str>,
-    include_archived: bool,
+    filter: AssetListFilter<'_>,
 ) -> Result<Vec<AnalyticsAssetRow>, SqlError> {
-    Ok(sqlx::query_as(LIST_SQL)
-        .bind(kind)
-        .bind(service_family)
-        .bind(include_archived)
-        .bind(LIST_LIMIT)
+    Ok(list_query(filter)
+        .build_query_as()
         .fetch_all(&mut **conn.transaction())
         .await?)
 }
 
-/// Read one revision.
-///
-/// # Errors
-/// Returns [`SqlError`] when Postgres rejects the read.
-pub async fn analytics_revision(
-    conn: &mut TenantConn<'_>,
-    asset_id: Uuid,
-    revision: i32,
-) -> Result<Option<AnalyticsRevisionRow>, SqlError> {
-    Ok(sqlx::query_as(REVISION_SQL)
-        .bind(asset_id)
-        .bind(revision)
-        .fetch_optional(&mut **conn.transaction())
-        .await?)
+/// The listing statement for `filter`, binding in order: kind, family,
+/// cursor time and id, maintainer, grants, families, limit, each only when
+/// the filter names it.
+fn list_query(filter: AssetListFilter<'_>) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(concat!(
+        "SELECT ",
+        asset_columns!(),
+        asset_from!(),
+        " WHERE TRUE"
+    ));
+    if let Some(kind) = filter.kind {
+        query.push(" AND a.kind = ").push_bind(kind);
+    }
+    if let Some(family) = filter.service_family {
+        query.push(" AND a.service_family = ").push_bind(family);
+    }
+    if !filter.include_archived {
+        query.push(" AND a.archived_at IS NULL");
+    }
+    if let Some((updated_at, id)) = filter.after {
+        query
+            .push(" AND (a.updated_at, a.id) < (")
+            .push_bind(updated_at)
+            .push(", ")
+            .push_bind(id)
+            .push(")");
+    }
+    if let Some(visible) = filter.visible {
+        query
+            .push(" AND (a.maintainer = ")
+            .push_bind(visible.maintainer)
+            .push(" OR a.id = ANY(")
+            .push_bind(visible.granted)
+            .push(")");
+        match visible.families {
+            None => {
+                query.push(" OR a.service_family IS NOT NULL");
+            }
+            Some([]) => {}
+            Some(families) => {
+                query
+                    .push(" OR a.service_family = ANY(")
+                    .push_bind(families)
+                    .push(")");
+            }
+        }
+        query.push(")");
+    }
+    query
+        .push(" ORDER BY a.updated_at DESC, a.id DESC LIMIT ")
+        .push_bind(filter.limit);
+    query
 }
 
 /// List one asset's revisions, newest first.
@@ -370,19 +547,20 @@ pub async fn analytics_referencing(
         .await?)
 }
 
-/// Archive one asset; `false` when it does not exist.
+/// Archive one asset, answering its archive instant; `None` when it does
+/// not exist.
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the write.
 pub async fn archive_analytics_asset(
     conn: &mut TenantConn<'_>,
     id: Uuid,
-) -> Result<bool, SqlError> {
-    let result = sqlx::query(ARCHIVE_SQL)
+) -> Result<Option<DateTime<Utc>>, SqlError> {
+    Ok(sqlx::query_scalar::<_, Option<DateTime<Utc>>>(ARCHIVE_SQL)
         .bind(id)
-        .execute(&mut **conn.transaction())
-        .await?;
-    Ok(result.rows_affected() > 0)
+        .fetch_optional(&mut **conn.transaction())
+        .await?
+        .flatten())
 }
 
 /// Reassign one asset's maintainer; `false` when it does not exist.
@@ -411,4 +589,143 @@ pub async fn analytics_asset_exists(conn: &mut TenantConn<'_>, id: Uuid) -> Resu
         .bind(id)
         .fetch_one(&mut **conn.transaction())
         .await?)
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{AssetListFilter, LATEST_FAMILY_DASHBOARD_SQL, Visible, list_query};
+
+    /// Seed 60,000 assets of every kind across 50 Service families and
+    /// none, each with its current revision, after analyzing the tables
+    /// empty, so the statistics are stale as on a tenant that filled after
+    /// its last analyze.
+    ///
+    /// # Panics
+    /// Panics when analyzing, seeding, or committing fails.
+    async fn seed(fixture: &PgFixture) {
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query("ANALYZE wyrd.analytics_assets, wyrd.analytics_asset_revisions")
+            .execute(&superuser)
+            .await
+            .expect("empty tables analyze");
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        sqlx::query(
+            "INSERT INTO wyrd.analytics_assets (data_tenant_id, id, kind, current_revision,
+                 service_family, created_by, maintainer, updated_at)
+             SELECT $1, gen_random_uuid(), (ARRAY['query', 'chart', 'dashboard'])[g % 3 + 1], 1,
+                    CASE WHEN g % 2 = 0 THEN 'family-' || g % 50 END, $2, $2,
+                    now() - g * INTERVAL '1 second'
+               FROM generate_series(1, 60000) AS g",
+        )
+        .bind(tenant)
+        .bind(Uuid::now_v7())
+        .execute(&mut *seed)
+        .await
+        .expect("assets seed");
+        sqlx::query(
+            "INSERT INTO wyrd.analytics_asset_revisions (data_tenant_id, asset_id, revision,
+                 title, definition, created_by)
+             SELECT data_tenant_id, id, 1, 'asset', '{}', created_by
+               FROM wyrd.analytics_assets WHERE data_tenant_id = $1",
+        )
+        .bind(tenant)
+        .execute(&mut *seed)
+        .await
+        .expect("revisions seed");
+        seed.commit().await.expect("seed commits");
+    }
+
+    /// Every node of `plan` with the node types and the index each read of
+    /// `analytics_assets` uses.
+    fn nodes(plan: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut types, mut indexes) = (Vec::new(), Vec::new());
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            types.push(node["Node Type"].clone());
+            if node["Relation Name"] == "analytics_assets" {
+                indexes.push(node["Index Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (types, indexes)
+    }
+
+    /// A library page, a Service family page and the latest family
+    /// dashboard walk their listing index in list order: no read of
+    /// `analytics_assets` other than through it and no sort, however many
+    /// assets of other kinds and families the tenant holds.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan sorts or reads assets other than through its listing index.
+    #[tokio::test]
+    async fn listings_walk_their_index_in_order_however_large_the_tenant() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        seed(&fixture).await;
+        let caller = Uuid::now_v7();
+        let granted = [Uuid::now_v7()];
+        // A caller reading no family's assets binds no family list.
+        let families: [String; 0] = [];
+        let visible = Some(Visible {
+            maintainer: caller,
+            granted: &granted,
+            families: Some(&families),
+        });
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        for (family, index) in [
+            (None, "analytics_assets_listing"),
+            (Some("family-4"), "analytics_assets_family_listing"),
+        ] {
+            let sql = list_query(AssetListFilter {
+                kind: Some("dashboard"),
+                service_family: family,
+                include_archived: false,
+                after: None,
+                visible,
+                limit: 101,
+            })
+            .sql();
+            let explain = format!("EXPLAIN (FORMAT JSON) {}", sql.as_str());
+            let mut query =
+                sqlx::query_as::<_, (Json<Value>,)>(AssertSqlSafe(explain)).bind("dashboard");
+            if let Some(family) = family {
+                query = query.bind(family);
+            }
+            let (Json(plan),) = query
+                .bind(caller)
+                .bind(&granted[..])
+                .bind(101_i64)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("listing explains");
+            let (types, indexes) = nodes(&plan);
+            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            assert_eq!(indexes, [Value::from(index)], "{plan}");
+        }
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {LATEST_FAMILY_DASHBOARD_SQL}"
+        )))
+        .bind("family-4")
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("latest family dashboard explains");
+        let (types, indexes) = nodes(&plan);
+        assert!(!types.contains(&Value::from("Sort")), "{plan}");
+        assert_eq!(
+            indexes,
+            [Value::from("analytics_assets_family_listing")],
+            "{plan}"
+        );
+    }
 }

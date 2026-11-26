@@ -47,6 +47,11 @@ pub const MAX_STRING_VALUE_BYTES: usize = 1_024;
 pub const MAX_CONCURRENT_PANEL_READS: usize = 4;
 /// Most rows one chart execution returns.
 pub const MAX_RESULT_ROWS: u32 = 5_000;
+/// Most assets one list page returns.
+pub const LIST_PAGE_SIZE: usize = 100;
+/// Most definitions one unsaved dashboard execution runs: `definition` plus
+/// its `batches`.
+pub const MAX_EXECUTION_DEFINITIONS: usize = 8;
 
 /// Which of the three asset forms one asset is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -114,6 +119,19 @@ pub enum ScalarType {
 }
 
 impl ScalarType {
+    /// The value `text` spells as this type, or `None` when it does not
+    /// parse or falls outside [`Self::accepts`], as a URL selection reads.
+    #[must_use]
+    pub fn parse(self, text: &str) -> Option<QueryParam> {
+        let value = match self {
+            Self::String => QueryParam::String(text.to_owned()),
+            Self::Integer => QueryParam::Int(text.trim().parse().ok()?),
+            Self::Float => QueryParam::Float(text.trim().parse().ok()?),
+            Self::Boolean => QueryParam::Bool(text.parse().ok()?),
+        };
+        self.accepts(&value).then_some(value)
+    }
+
     /// True when `value` is a non-null value of this type within bounds.
     #[must_use]
     pub fn accepts(self, value: &QueryParam) -> bool {
@@ -1016,6 +1034,11 @@ pub struct CreateAnalyticsAssetRequest {
     /// Declared-chart provenance; the server checks the declaration exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<AssetProvenance>,
+    /// For a Service-associated chart: also place it, in the same
+    /// transaction, on the family's most recently saved dashboard, or on a
+    /// new family dashboard titled `<family> charts` when it has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place_on_family_dashboard: bool,
 }
 
 /// Save one new revision on top of `base_revision`.
@@ -1071,15 +1094,25 @@ pub struct ListAnalyticsAssetsQuery {
     /// Include archived assets.
     #[serde(default)]
     pub include_archived: bool,
+    /// The previous page's `next_cursor`; the first page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
-/// Assets the caller may read, newest first, at most 500.
+/// One page of assets the caller may read, most recently saved first.
+///
+/// A page examines at most [`LIST_PAGE_SIZE`] assets and returns the
+/// readable ones among them, so a page may hold fewer, even none, while
+/// `next_cursor` is present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AnalyticsAssetList {
     /// Readable assets.
     pub assets: Vec<AnalyticsAssetSummary>,
+    /// Pass as `after` for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// One revision without its definition.
@@ -1296,6 +1329,12 @@ pub struct ExecuteDashboardRequest {
     /// Common selections.
     #[serde(default)]
     pub selections: ExecutionSelections,
+    /// Variable values as text, as a URL carries them, typed by the
+    /// dashboard's declarations; a text that names no declared variable or
+    /// does not parse as its type is ignored. A typed value in
+    /// `selections.variables` wins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variable_text: BTreeMap<String, String>,
 }
 
 /// Execute one unsaved dashboard definition's panels.
@@ -1308,9 +1347,20 @@ pub struct ExecuteDashboardRequest {
 pub struct ExecuteDashboardDefinitionRequest {
     /// The dashboard run; its saved panel pins are read-checked for the caller.
     pub definition: DashboardDefinition,
+    /// Further definitions run in the same execution, each validated like
+    /// `definition`; their panels follow its panels in the response, so panel
+    /// ids must be unique across all of them. At most
+    /// [`MAX_EXECUTION_DEFINITIONS`] definitions in all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batches: Vec<DashboardDefinition>,
     /// Common selections.
     #[serde(default)]
     pub selections: ExecutionSelections,
+    /// With `selections.scope`: also run the Service family's most recently
+    /// saved dashboard, returned as `family`. Every read of both shares one
+    /// deduplication and concurrency bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub family: bool,
 }
 
 /// The exact population a scoped execution read.
@@ -1338,6 +1388,10 @@ pub struct ExecutedQuery {
     /// Population restriction applied at every scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub population: Option<ResolvedPopulation>,
+    /// Range every scan was bounded to on its table's time column, for a
+    /// chart or dashboard panel; a query run alone is unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<ResolvedRange>,
 }
 
 /// How one chart or panel execution ended.
@@ -1414,6 +1468,17 @@ pub struct DashboardExecution {
     /// Exact dashboard revision executed; absent for an unsaved definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard: Option<AssetRevisionRef>,
+    /// The executed saved revision with its definition, read once for this
+    /// execution; absent for an unsaved definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<Box<AnalyticsAsset>>,
+    /// The Service family dashboard's execution an unsaved execution asked
+    /// for with `family`, absent when the family has none.
+    // `no_recursion` stops OpenAPI schema collection from re-entering
+    // `DashboardExecution`; the field still references it by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", schema(no_recursion))]
+    pub family: Option<Box<DashboardExecution>>,
     /// Range resolved once for every panel.
     pub range: ResolvedRange,
     /// Bucket bound for the range.

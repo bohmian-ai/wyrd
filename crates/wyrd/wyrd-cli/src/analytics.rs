@@ -5,6 +5,7 @@
 //! HTTP contract defines it; responses are the server's views, printed as
 //! JSON. A refused run is printed as its `outcome`, not a failure.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -73,6 +74,9 @@ pub struct ListArgs {
     /// Include archived assets.
     #[arg(long)]
     pub include_archived: bool,
+    /// The previous page's `next_cursor`; the first page when absent.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
     /// Deployment; the credential comes from the ambient chain.
     #[command(flatten)]
     pub endpoint: TenantEndpoint,
@@ -177,6 +181,7 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
                 service_family: args.service_family,
                 service_uid: args.service_uid,
                 include_archived: args.include_archived,
+                after: args.after,
             };
             print_json(&connect(&args.endpoint).await?.list(&query).await?)
         }
@@ -238,6 +243,7 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
                     revision: None,
                     panels: None,
                     selections: ExecutionSelections::default(),
+                    variable_text: BTreeMap::new(),
                 },
             };
             let analytics = connect(&asset.endpoint).await?;

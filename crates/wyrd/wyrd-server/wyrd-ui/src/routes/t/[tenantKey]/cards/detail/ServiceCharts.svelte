@@ -26,13 +26,11 @@
     selection: ServiceSelection;
     spec: CardTypes.ServiceSpec;
     defined: DashboardExecution | { problem: Problem };
-    declaredProblem?: Problem;
     family?: { summary: AnalyticsAssetSummary; execution?: DashboardExecution | { problem: Problem } };
-    listProblem?: Problem;
     form?: { problem?: Problem; done?: string } | null;
   }
 
-  let { base, back, range, selection, spec, defined, declaredProblem, family, listProblem, form }: Props = $props();
+  let { base, back, range, selection, spec, defined, family, form }: Props = $props();
   const service = $derived(selection.service.ref);
   const execution = $derived('problem' in defined ? undefined : defined);
   const saved = $derived(family?.execution && !('problem' in family.execution) ? family.execution : undefined);
@@ -159,9 +157,7 @@
     {/if}
 
     <div class="sec"><h2>Saved to the {service.name} family · {savedRuns.length}</h2><span class="vs">shared by every version · needs family write to change</span></div>
-    {#if listProblem}
-      <EmptyState state={listProblem.status === 403 ? 'denied' : 'error'} problem={listProblem} />
-    {:else if family?.execution && 'problem' in family.execution}
+    {#if family?.execution && 'problem' in family.execution}
       <EmptyState state={family.execution.problem.status === 403 ? 'denied' : 'error'} problem={family.execution.problem} />
     {:else if savedRuns.length}
       <section class="grid" aria-label="Family charts">
@@ -182,7 +178,7 @@
             class:selected={editing && 'index' in editing && editing.index === index}
             data-chart={chart.name}
           >
-            {#if run}<Chart {...run} {onaction} note="ServiceSpec.charts · {chart.name}" />{:else if declaredProblem}<EmptyState state={declaredProblem.status === 403 ? 'denied' : 'error'} problem={declaredProblem} />{/if}
+            {#if run}<Chart {...run} {onaction} note="ServiceSpec.charts · {chart.name}" />{/if}
             <button type="button" class="app-control edit" onclick={() => edit({ index })}>Edit {chart.title}</button>
           </div>
         {/each}
@@ -210,7 +206,6 @@
           <input type="hidden" name="name" value={service.name} />
           <input type="hidden" name="version" value={service.version} />
           {#if editing && 'index' in editing}<input type="hidden" name="index" value={editing.index} />{/if}
-          {#if family}<input type="hidden" name="dashboard" value={family.summary.id} />{/if}
           <label>Title<input class="app-input" name="title" required bind:value={fields.title} /></label>
           <label>SQL<textarea class="app-input mono" name="sql" rows="8" required bind:value={fields.sql}></textarea></label>
           <div class="row">

@@ -77,11 +77,11 @@ pub use refresh_tokens::{
 };
 pub use revocation::{suspend_service_account_principal, suspend_user_principal};
 pub use role_bindings::{
-    AUTHORIZATION_CHANNEL, MembershipRow, RoleBindingRow, SubjectColumns,
+    AUTHORIZATION_CHANNEL, MembershipRow, RoleBindingRow, ScopeBindingRow, SubjectColumns,
     advance_authorization_revision, current_authorization_revision, delete_group,
-    delete_group_membership, delete_role_binding, insert_group, insert_group_membership,
-    insert_role_binding, list_group_memberships, list_groups, list_role_bindings,
-    replace_idp_user_bindings,
+    delete_group_membership, delete_role_binding, delete_scope_binding, insert_group,
+    insert_group_membership, insert_role_binding, insert_role_bindings, list_group_memberships,
+    list_groups, list_role_bindings, list_scope_bindings, replace_idp_user_bindings,
 };
 pub use roles::{
     RoleListRow, RoleRow, delete_role, insert_role, list_roles, role_by_id, role_by_name,

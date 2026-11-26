@@ -64,8 +64,9 @@ impl Analytics {
         }
     }
 
-    /// List the assets the caller may read, optionally narrowed to one kind,
-    /// one Service family, or the family of one exact Service release.
+    /// List one page of the assets the caller may read, optionally narrowed
+    /// to one kind, one Service family, or the family of one exact Service
+    /// release; pass the page's `next_cursor` as `after` for the next page.
     ///
     /// `service_uid` also lets a reader authorized only for that release see
     /// the family's associated assets.
@@ -73,9 +74,10 @@ impl Analytics {
     /// # Errors
     /// Raises `WyrdError` with `WYRD_SPEC_400_VALIDATION` when a filter does
     /// not match the wire contract, `WYRD_REGISTRY_404_CARD_NOT_FOUND` when
-    /// `service_uid` names no Service the caller may read, and the server's
+    /// `service_uid` names no Service the caller may read or `after` is not a
+    /// returned cursor, and the server's
     /// stable error when the request otherwise fails.
-    #[pyo3(signature = (include_archived=false, *, kind=None, service_family=None, service_uid=None))]
+    #[pyo3(signature = (include_archived=false, *, kind=None, service_family=None, service_uid=None, after=None))]
     fn list(
         &self,
         py: Python<'_>,
@@ -83,6 +85,7 @@ impl Analytics {
         kind: Option<&str>,
         service_family: Option<&str>,
         service_uid: Option<&str>,
+        after: Option<String>,
     ) -> WyrdPyResult<Py<PyAny>> {
         let query = ListAnalyticsAssetsQuery {
             kind: kind
@@ -95,6 +98,7 @@ impl Analytics {
                 .map(|uid| decode("service_uid", Value::from(uid)))
                 .transpose()?,
             include_archived,
+            after,
         };
         let value = crate::trace::block_on(py, self.handle(py)?.list(&query))?;
         to_python(py, &value)

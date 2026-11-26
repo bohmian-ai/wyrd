@@ -6,11 +6,101 @@
 //! never publishes a private dependency, archive and maintainer recovery, and
 //! execution as the viewer with per-panel outcomes.
 
+use std::sync::{Mutex, OnceLock};
+use std::thread::ThreadId;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use uuid::Uuid;
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
+
+/// Every SQL statement sqlx executes in this test process, with its thread.
+///
+/// Installed once as the global subscriber, before the server starts: a
+/// callsite caches one interest for the whole process, so a scoped
+/// subscriber would miss statements whose callsite was reached first.
+static STATEMENTS: OnceLock<&'static StatementCapture> = OnceLock::new();
+
+/// Global layer recording the text of every sqlx statement.
+#[derive(Default)]
+struct StatementCapture(Mutex<Vec<(ThreadId, String)>>);
+
+/// The SQL text of the statements one captured request executed.
+struct StatementLog(Vec<String>);
+
+impl StatementLog {
+    /// Install the capture; call before [`start`] so the server's own
+    /// subscriber setup finds one already installed.
+    ///
+    /// # Panics
+    /// Panics when another global subscriber is already installed.
+    fn install() -> &'static StatementCapture {
+        STATEMENTS.get_or_init(|| {
+            let capture: &'static StatementCapture = Box::leak(Box::default());
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
+                .expect("install the statement capture");
+            capture
+        })
+    }
+
+    /// Run `work` and return its output with the statements it executed on
+    /// this thread; a `current_thread` test serves its in-process requests
+    /// on its own thread.
+    ///
+    /// # Panics
+    /// Panics when the capture lock is poisoned.
+    async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
+        let capture = Self::install();
+        let start = capture.0.lock().expect("statement log lock").len();
+        let output = work.await;
+        let thread = std::thread::current().id();
+        let statements = capture.0.lock().expect("statement log lock")[start..]
+            .iter()
+            .filter(|(executed_on, _)| *executed_on == thread)
+            .map(|(_, sql)| sql.clone())
+            .collect();
+        (output, Self(statements))
+    }
+
+    /// Counts the statements naming `table`, so the server's background
+    /// work on the same thread is not counted.
+    fn count(&self, table: &str) -> usize {
+        self.0.iter().filter(|sql| sql.contains(table)).count()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for &'static StatementCapture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        /// Extracts the `db.statement` field of one sqlx statement event.
+        struct Statement(Option<String>);
+        impl Visit for Statement {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "db.statement" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "db.statement" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut statement = Statement(None);
+        event.record(&mut statement);
+        if let Some(sql) = statement.0 {
+            self.0
+                .lock()
+                .expect("statement log lock")
+                .push((std::thread::current().id(), sql));
+        }
+    }
+}
 
 /// Send one request as `jwt`, with `body` as JSON when given, and split the
 /// answer into status and JSON body.
@@ -947,4 +1037,768 @@ async fn unsaved_definitions_run_in_one_request() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
+}
+
+/// Save `count` charts, each pinning its own saved query, and return the
+/// chart ids.
+///
+/// # Panics
+/// Panics when the server refuses one.
+async fn pinned_charts(server: &WyrdTestServer, jwt: &str, count: usize) -> Vec<String> {
+    let mut charts = Vec::new();
+    for index in 0..count {
+        let saved = created(server, jwt, &format!("q{index}"), query(SPANS)).await;
+        charts.push(
+            created(
+                server,
+                jwt,
+                &format!("c{index}"),
+                chart(json!({"saved": {"id": saved, "revision": 1}}), "n"),
+            )
+            .await,
+        );
+    }
+    charts
+}
+
+/// Opening, saving, copying and archiving a dashboard read its pins in a
+/// constant number of statements: one with 1 chart and one with 24
+/// distinct charts each pinning a distinct saved query issue the same
+/// analytics statements, and 24 placements of one chart add none. The 24
+/// panels' identical reads still run once, and an empty dashboard reads only
+/// itself.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "pc-alice", &["editor"]).await;
+    let charts = pinned_charts(&server, &alice, 24).await;
+    let pins = |count: usize| -> Vec<(&str, u64)> {
+        charts
+            .iter()
+            .take(count)
+            .map(|id| (id.as_str(), 1))
+            .collect()
+    };
+    let one = created(&server, &alice, "one", dashboard(&pins(1))).await;
+    let many = created(&server, &alice, "many", dashboard(&pins(24))).await;
+    let same = created(
+        &server,
+        &alice,
+        "same",
+        dashboard(&[(charts[0].as_str(), 1); 24]),
+    )
+    .await;
+
+    let mut costs = Vec::new();
+    for (id, panels) in [
+        (&one, pins(1)),
+        (&many, pins(24)),
+        (&same, vec![(charts[0].as_str(), 1); 24]),
+    ] {
+        let reads_before = server.bifrost_read_decision_count().await.expect("reads");
+        let ((status, run), executed) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::POST,
+            &format!("/v1/analytics/dashboards/{id}/execute"),
+            Some(json!({})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(
+            run["asset"]["summary"]["id"],
+            json!(id),
+            "the execution carries its definition"
+        );
+        assert!(
+            run["panels"]
+                .as_array()
+                .expect("panels")
+                .iter()
+                .all(|panel| panel["outcome"]["state"] == "populated"),
+            "{run}"
+        );
+        let reads = server.bifrost_read_decision_count().await.expect("reads") - reads_before;
+        assert_eq!(reads, 1, "identical panel reads run once");
+        let ((status, saved), save) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::PUT,
+            &format!("/v1/analytics/assets/{id}"),
+            Some(json!({"base_revision": 1, "title": "moved", "definition": dashboard(&panels)})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["summary"]["revision"], 2);
+        assert_eq!(
+            saved["definition"]["spec"]["panels"],
+            dashboard(&panels)["spec"]["panels"],
+            "the save answers the saved definition"
+        );
+        let ((status, copied), copy) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::POST,
+            &format!("/v1/analytics/assets/{id}/copy"),
+            Some(json!({"title": "copy"})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{copied}");
+        let ((status, archived), archive) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::POST,
+            &format!("/v1/analytics/assets/{id}/archive"),
+            None,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{archived}");
+        assert!(archived["archived_at"].is_string(), "{archived}");
+        costs.push([
+            executed.count("analytics_"),
+            save.count("analytics_"),
+            copy.count("analytics_"),
+            archive.count("analytics_"),
+        ]);
+        let references = "INSERT INTO wyrd.analytics_asset_references";
+        assert_eq!(
+            [save.count(references), copy.count(references)],
+            [1, 1],
+            "one reference write"
+        );
+    }
+    // Execute: the dashboard, its chart pins, their query pins. Save: the
+    // base, the pins, the revision write. Copy: the source, the pins, the
+    // asset write. Archive: the asset, the archive write.
+    assert_eq!(costs, [[3, 3, 3, 2], [3, 3, 3, 2], [3, 3, 3, 2]]);
+
+    let empty = created(&server, &alice, "empty", dashboard(&[])).await;
+    let ((status, run), executed) = StatementLog::capture(send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/dashboards/{empty}/execute"),
+        Some(json!({})),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["asset"]["summary"]["id"], json!(empty));
+    assert_eq!(
+        executed.count("analytics_"),
+        1,
+        "an empty dashboard reads only itself"
+    );
+}
+
+/// A list page holds the readable assets in saved order however many newer
+/// assets the caller cannot read, even past the 2,000 a candidate window
+/// once stopped at, in one listing statement, and a cursor walks the rest.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a page differs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "lp-alice", &["editor"]).await;
+    let (bob, bob_jwt) = user(&server, "lp-bob", &["viewer"]).await;
+    let shared = created(&server, &alice, "shared", query(SPANS)).await;
+    for index in 0..2001 {
+        created(&server, &alice, &format!("private {index}"), query(SPANS)).await;
+    }
+    let (status, granted) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{shared}/access"),
+        Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+
+    let ((status, page), listed) = StatementLog::capture(send(
+        &server,
+        &bob_jwt,
+        Method::GET,
+        "/v1/analytics/assets",
+        None,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["assets"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(page["assets"][0]["id"], json!(shared));
+    assert!(page.get("next_cursor").is_none(), "{page}");
+    assert_eq!(listed.count("analytics_"), 1, "one listing statement");
+
+    let (_, first) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    assert_eq!(first["assets"].as_array().map(Vec::len), Some(100));
+    assert_eq!(
+        first["assets"][0]["title"], "private 2000",
+        "most recently saved first"
+    );
+    let mut titles: Vec<String> = Vec::new();
+    let mut page = first;
+    loop {
+        titles.extend(
+            page["assets"]
+                .as_array()
+                .expect("assets")
+                .iter()
+                .map(|asset| asset["title"].as_str().expect("title").to_owned()),
+        );
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        let (status, next) = send(
+            &server,
+            &alice,
+            Method::GET,
+            &format!("/v1/analytics/assets?after={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        page = next;
+    }
+    assert_eq!(titles.len(), 2002, "every page holds 100 until the last");
+    assert_eq!(titles.last().map(String::as_str), Some("shared"));
+    let (status, refused) = send(
+        &server,
+        &alice,
+        Method::GET,
+        "/v1/analytics/assets?after=nope",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}
+
+/// The access list is one joined grant read whether it names one Service
+/// account or fifty, and a grant or revoke answers the updated list.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "al-alice", &["editor"]).await;
+    let asset = created(&server, &alice, "shared", query(SPANS)).await;
+    let access = format!("/v1/analytics/assets/{asset}/access");
+    let mut costs = Vec::new();
+    for index in 0..50 {
+        let Bootstrap::Machine { id, .. } = server
+            .bootstrap_service(&format!("al-svc-{index}"), &["viewer"])
+            .await
+            .expect("service account bootstraps")
+        else {
+            panic!("a service bootstrap returned a user");
+        };
+        let (status, granted) = send(
+            &server,
+            &alice,
+            Method::POST,
+            &access,
+            Some(json!({"subject": {"principal": {"id": id, "kind": "service"}}, "level": "read"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        assert_eq!(
+            granted["grants"].as_array().map(Vec::len),
+            Some(index + 1),
+            "the grant answers the list"
+        );
+        if index == 0 || index == 49 {
+            let ((status, list), read) =
+                StatementLog::capture(send(&server, &alice, Method::GET, &access, None)).await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            assert_eq!(list["grants"], granted["grants"]);
+            costs.push([
+                read.count(""),
+                read.count("analytics_"),
+                read.count("scope = ANY"),
+            ]);
+        }
+    }
+    // One grant listing joins every account's kind: fifty accounts cost
+    // every statement one does, with no account read per grant.
+    assert_eq!(costs[0], costs[1], "the account count adds no statement");
+    assert_eq!(
+        costs[0][1..],
+        [1, 1],
+        "one asset read and one joined grant read"
+    );
+    let (_, list) = send(&server, &alice, Method::GET, &access, None).await;
+    let binding = list["grants"][0]["binding_id"].as_str().expect("binding");
+    let ((status, revoked), revoke) = StatementLog::capture(send(
+        &server,
+        &alice,
+        Method::DELETE,
+        &format!("{access}/{binding}"),
+        None,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(
+        revoked["grants"].as_array().map(Vec::len),
+        Some(49),
+        "the revoke answers the list"
+    );
+    assert_eq!(
+        revoke.count("scope = ANY"),
+        1,
+        "one joined grant read after the delete"
+    );
+}
+
+/// A Service chart saved with `place_on_family_dashboard` lands on its
+/// family's dashboard in the same request: the first creates
+/// `<family> charts`, the next is placed below it on that dashboard.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
+    let server = start().await;
+    let (_, alice) = user(&server, "fp-alice", &["editor"]).await;
+    let place = |title: &str| {
+        json!({
+            "title": title,
+            "definition": chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+            "association": {"service_family": {"name": "checkout"}},
+            "place_on_family_dashboard": true
+        })
+    };
+    for (title, panels) in [("first", 1), ("second", 2)] {
+        let (status, saved) = send(
+            &server,
+            &alice,
+            Method::POST,
+            "/v1/analytics/assets",
+            Some(place(title)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, listed) = send(
+            &server,
+            &alice,
+            Method::GET,
+            "/v1/analytics/assets?kind=dashboard&service_family=checkout",
+            None,
+        )
+        .await;
+        let boards = listed["assets"].as_array().expect("assets");
+        assert_eq!(boards.len(), 1, "{listed}");
+        assert_eq!(boards[0]["title"], "checkout charts");
+        let (_, board) = send(
+            &server,
+            &alice,
+            Method::GET,
+            &format!(
+                "/v1/analytics/assets/{}",
+                boards[0]["id"].as_str().expect("id")
+            ),
+            None,
+        )
+        .await;
+        let placed = board["definition"]["spec"]["panels"]
+            .as_array()
+            .expect("panels");
+        assert_eq!(placed.len(), panels, "{board}");
+        assert_eq!(
+            placed[panels - 1]["chart"]["saved"]["id"],
+            saved["summary"]["id"]
+        );
+    }
+    let (status, refused) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({"title": "q", "definition": query(SPANS), "place_on_family_dashboard": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}
+
+/// Declare Service `checkout` 1.0.0 as `jwt` and return its UID.
+///
+/// # Panics
+/// Panics when the declaration is refused.
+async fn declare_checkout(server: &WyrdTestServer, jwt: &str) -> Value {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cards")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "checkout-1.0.0")
+        .body(Body::from(
+            json!({"submissions": [{
+                "apiVersion": "wyrd/v1", "kind": "Service",
+                "metadata": {"name": "checkout", "version": "1.0.0"},
+                "spec": {"service_type": "agent"},
+                "artifacts": []
+            }]})
+            .to_string(),
+        ))
+        .expect("declaration builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("declaration responds");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.expect("body"))
+            .expect("declaration JSON");
+    body["outcomes"][0]["card_ref"]["uid"].clone()
+}
+
+/// The Service Charts execution of `uid`: 4 built-in and 21 declared charts
+/// over two definitions, as the Card page chunks them, with the family
+/// dashboard. Built-in 0 reads [`SPANS`]; every other chart reads its own.
+fn service_charts(uid: &Value) -> Value {
+    let panel = |id: String, sql: &str| {
+        json!({
+            "id": id,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            "chart": {"inline": chart(json!({"inline": query(sql)["spec"]}), "n")["spec"]}
+        })
+    };
+    let panels: Vec<Value> = (0..4)
+        .map(|index| (format!("builtin-{index}"), index))
+        .chain((0..21).map(|index| (format!("declared-{index}"), 4 + index)))
+        .map(|(id, index)| match index {
+            0 => panel(id, SPANS),
+            _ => panel(id, &format!("{SPANS} WHERE '{index}' <> ''")),
+        })
+        .collect();
+    json!({
+        "definition": {"default_range": {"last": "6h"}, "panels": panels[..24]},
+        "batches": [{"default_range": {"last": "6h"}, "panels": panels[24..]}],
+        "selections": {"range": {"last": "1h"}, "scope": {"service_uid": uid}},
+        "family": true
+    })
+}
+
+/// Save a `checkout` family chart reading [`SPANS`], placed on the family
+/// dashboard.
+///
+/// # Panics
+/// Panics when the save is refused.
+async fn place_family_chart(server: &WyrdTestServer, jwt: &str, title: &str) {
+    let (status, saved) = send(
+        server,
+        jwt,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({
+            "title": title,
+            "definition": chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+            "association": {"service_family": {"name": "checkout"}},
+            "place_on_family_dashboard": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+}
+
+/// A Service's 4 built-in and 21 declared charts, spanning two definitions,
+/// and its family dashboard run in one request whose scope, family selection
+/// and pins cost a constant number of statements however many family charts
+/// there are, and family charts repeating a built-in read share its single
+/// Bifrost read.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn service_charts_and_their_family_dashboard_run_in_one_request() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "sc-alice", &["editor"]).await;
+    let body = service_charts(&declare_checkout(&server, &alice).await);
+
+    let mut costs = Vec::new();
+    for (title, placed) in [("first", 1), ("second", 2), ("third", 3)] {
+        place_family_chart(&server, &alice, title).await;
+        let reads_before = server.bifrost_read_decision_count().await.expect("reads");
+        let ((status, run), executed) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::POST,
+            "/v1/analytics/dashboards/execute",
+            Some(body.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        let ran = run["panels"].as_array().expect("panels");
+        assert_eq!(ran.len(), 25, "{run}");
+        assert!(
+            ran.iter()
+                .all(|panel| panel["outcome"]["state"] == "populated"),
+            "{run}"
+        );
+        assert_eq!(run["family"]["asset"]["title"], "checkout charts", "{run}");
+        assert_eq!(
+            run["family"]["panels"].as_array().map(Vec::len),
+            Some(placed),
+            "{run}"
+        );
+        let reads = server.bifrost_read_decision_count().await.expect("reads") - reads_before;
+        assert_eq!(reads, 25, "the family charts repeat built-in 0's read");
+        costs.push([
+            executed.count("FROM wyrd.cards"),
+            executed.count("analytics_"),
+        ]);
+    }
+    // The Service once; the family dashboard and its chart pins once each.
+    assert_eq!(costs, [[1, 2], [1, 2], [1, 2]]);
+}
+
+/// A saved chart that names no time bound reads only the files of the
+/// dashboard's range: one span inside the last 15 minutes and one three days
+/// old sit in different hourly partitions. For a plain scan, a CTE, a cross
+/// join and a UNION ALL, the 15-minute run counts only the recent span in every
+/// scan, in one statement, and opens one file fewer than the 4-day run, which
+/// counts both: no scan reads the old partition's file.
+///
+/// # Panics
+/// Panics when seeding, a route or telemetry fails, or a count differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dashboard_range_prunes_the_partitions_a_chart_scans() {
+    use wyrd_testing::bifrost::canonical_signals::trace_spans;
+    use wyrd_testing::bifrost::shared_process_telemetry_for_test;
+
+    let (_telemetry_guard, telemetry) = shared_process_telemetry_for_test().expect("telemetry");
+    // The writer ingests over gRPC, so this server binds real sockets.
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    let (_, alice) = user(&server, "rp-alice", &["editor"]).await;
+    let writer_principal = server
+        .bootstrap_service("rp-writer", &["admin"])
+        .await
+        .expect("writer bootstraps");
+    let writer = wyrd_testing::bifrost::BifrostWriter::connect(
+        wyrd_client::config::ClientConfig {
+            grpc: wyrd_client::transport::GrpcConfig {
+                endpoint: server.grpc_url().expect("gRPC URL"),
+                connect_retries: 0,
+                ..wyrd_client::transport::GrpcConfig::default()
+            },
+            http: wyrd_client::transport::HttpConfig {
+                base_url: server.base_url().expect("HTTP URL").to_owned(),
+                ..wyrd_client::transport::HttpConfig::default()
+            },
+            credential: writer_principal.api_key().cloned(),
+            ..wyrd_client::config::ClientConfig::default()
+        },
+        writer_principal
+            .card_ref()
+            .expect("machine principal")
+            .clone(),
+    )
+    .await
+    .expect("writer connects");
+    let described =
+        wyrd_client::bifrost::TableConfig::describe_with(writer.client(), "bifrost.traces.spans")
+            .await
+            .expect("spans describe");
+    let now = chrono::Utc::now().timestamp_nanos_opt().expect("nanos");
+    let minute = 60_000_000_000_i64;
+    writer
+        .write_batch(
+            "bifrost.traces.spans",
+            &trace_spans(
+                described.user_schema(),
+                &[7; 16],
+                &[
+                    (1, "recent", now - 5 * minute),
+                    (2, "old", now - 3 * 24 * 60 * minute),
+                ],
+            ),
+        )
+        .await
+        .expect("spans write");
+    server.flush_bifrost().await.expect("flush");
+
+    let scanned =
+        |delta: &wyrd_testing::bifrost::telemetry::BifrostTelemetryDelta, family: &str| -> f64 {
+            delta
+                .metrics
+                .iter()
+                .filter(|sample| sample.family == family)
+                .map(|sample| sample.value)
+                .sum()
+        };
+    // Each shape and the counts its 15-minute and 4-day runs see. A scan left
+    // unbounded would count the old span: the cross join would see 2, not 1,
+    // and the UNION ALL 3, not 2.
+    let from = "FROM bifrost.traces.spans";
+    for (sql, counts) in [
+        (format!("SELECT count(*) AS n {from}"), (1, 2)),
+        (
+            format!("WITH s AS (SELECT name {from}) SELECT count(*) AS n FROM s"),
+            (1, 2),
+        ),
+        (
+            format!("SELECT count(*) AS n {from} a CROSS JOIN bifrost.traces.spans b"),
+            (1, 4),
+        ),
+        (
+            format!(
+                "SELECT count(*) AS n FROM (SELECT name {from} UNION ALL SELECT name {from}) u"
+            ),
+            (2, 4),
+        ),
+    ] {
+        let saved = created(
+            &server,
+            &alice,
+            "spans query",
+            json!({"kind": "query", "spec": {"sql": sql}}),
+        )
+        .await;
+        let counted = created(
+            &server,
+            &alice,
+            "span count",
+            json!({"kind": "chart", "spec": {"visualization": {"type": "stat", "y": "n"}, "query": {"saved": {"id": saved, "revision": 1}}}}),
+        )
+        .await;
+        let board = created(
+            &server,
+            &alice,
+            "spans",
+            dashboard(&[(counted.as_str(), 1)]),
+        )
+        .await;
+        let mut runs = Vec::new();
+        for last in ["15m", "4d"] {
+            let window = telemetry.checkpoint().expect("checkpoint");
+            let reads_before = server.bifrost_read_decision_count().await.expect("reads");
+            let (status, run) = send(
+                &server,
+                &alice,
+                Method::POST,
+                &format!("/v1/analytics/dashboards/{board}/execute"),
+                Some(json!({"selections": {"range": {"last": last}}})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{sql}: {run}");
+            assert_eq!(
+                run["panels"][0]["outcome"]["state"], "populated",
+                "{sql}: {run}"
+            );
+            let reads = server.bifrost_read_decision_count().await.expect("reads") - reads_before;
+            assert_eq!(reads, 1, "{sql}: one statement per run");
+            let delta = telemetry.delta_since(&window).expect("delta");
+            runs.push((
+                run["panels"][0]["outcome"]["result"]["rows"][0][0].clone(),
+                scanned(&delta, "oracle_query_files_scanned_total"),
+            ));
+        }
+        let [(recent, recent_files), (all, all_files)] = runs.as_slice() else {
+            panic!("two runs");
+        };
+        assert_eq!(
+            (recent, all),
+            (&json!(counts.0), &json!(counts.1)),
+            "{sql}: {runs:?}"
+        );
+        // Files are counted once per plan, so one fewer means no scan opened
+        // the old partition's file.
+        assert_eq!(
+            all_files - recent_files,
+            1.0,
+            "{sql}: no scan opens the old partition's file: {runs:?}"
+        );
+    }
+}
+
+/// A Service-associated dashboard whose inline panels repeat one query plans
+/// that query once when saved: three identical panels and one other cost two
+/// population plans.
+///
+/// # Panics
+/// Panics when the save is refused or the plan count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn an_associated_save_plans_each_distinct_query_once() {
+    let server = start().await;
+    let (_, alice) = user(&server, "ap-alice", &["editor"]).await;
+    let panel = |id: &str, sql: &str| {
+        json!({
+            "id": id,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            "chart": {"inline": chart(json!({"inline": query(sql)["spec"]}), "n")["spec"]}
+        })
+    };
+    let other = format!("{SPANS} WHERE TRUE");
+    let reads_before = server.bifrost_read_decision_count().await.expect("reads");
+    let (status, saved) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(json!({
+            "title": "checkout board",
+            "definition": {"kind": "dashboard", "spec": {"default_range": {"last": "6h"}, "panels": [
+                panel("a", SPANS), panel("b", SPANS), panel("c", SPANS), panel("d", &other)
+            ]}},
+            "association": {"service_family": {"name": "checkout"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let plans = server.bifrost_read_decision_count().await.expect("reads") - reads_before;
+    assert_eq!(plans, 2, "each distinct query plans once");
+}
+
+/// Sharing a dashboard with its dependencies costs the same statements for
+/// 1 chart as for 24 charts each pinning its own saved query: each pin layer
+/// is read in one statement and its existing grants in one more, and every
+/// grant is written in one statement. The recipient then reads all of them.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly or a count differs.
+#[tokio::test(flavor = "current_thread")]
+async fn sharing_dependencies_costs_the_same_however_many_there_are() {
+    StatementLog::install();
+    let server = start().await;
+    let (_, alice) = user(&server, "sd-alice", &["editor"]).await;
+    let mut costs = Vec::new();
+    for (index, count) in [1, 24].into_iter().enumerate() {
+        let (bob, bob_jwt) = user(&server, &format!("sd-bob-{index}"), &["viewer"]).await;
+        let charts = pinned_charts(&server, &alice, count).await;
+        let pins: Vec<(&str, u64)> = charts.iter().map(|id| (id.as_str(), 1)).collect();
+        let board = created(&server, &alice, "board", dashboard(&pins)).await;
+        let ((status, granted), grant) = StatementLog::capture(send(
+            &server,
+            &alice,
+            Method::POST,
+            &format!("/v1/analytics/assets/{board}/access"),
+            Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": true})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        costs.push([
+            grant.count(""),
+            grant.count("INSERT INTO wyrd.auth_role_bindings"),
+        ]);
+        let (_, readable) =
+            send(&server, &bob_jwt, Method::GET, "/v1/analytics/assets", None).await;
+        assert_eq!(
+            readable["assets"].as_array().map(Vec::len),
+            Some(1 + 2 * count),
+            "{readable}"
+        );
+    }
+    assert_eq!(costs[0], costs[1], "24 dependencies cost what one does");
+    assert_eq!(costs[0][1], 1, "one grant write");
 }

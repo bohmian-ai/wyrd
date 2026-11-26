@@ -311,13 +311,21 @@ export type AnalyticsAssetId = string;
 export type AnalyticsAssetKind = "query" | "chart" | "dashboard";
 
 /**
- * Assets the caller may read, newest first, at most 500.
+ * One page of assets the caller may read, most recently saved first.
+ *
+ * A page examines at most [`LIST_PAGE_SIZE`] assets and returns the
+ * readable ones among them, so a page may hold fewer, even none, while
+ * `next_cursor` is present.
  */
 export interface AnalyticsAssetList {
   /**
    * Readable assets.
    */
   readonly assets: readonly AnalyticsAssetSummary[];
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -1861,6 +1869,12 @@ export interface CreateAnalyticsAssetRequest {
    */
   readonly description?: string | null;
   /**
+   * For a Service-associated chart: also place it, in the same
+   * transaction, on the family's most recently saved dashboard, or on a
+   * new family dashboard titled `<family> charts` when it has none.
+   */
+  readonly place_on_family_dashboard?: boolean;
+  /**
    * Declared-chart provenance; the server checks the declaration exists.
    */
   readonly provenance?: AssetProvenance | null;
@@ -2219,6 +2233,11 @@ export interface DashboardDefinition {
  */
 export interface DashboardExecution {
   /**
+   * The executed saved revision with its definition, read once for this
+   * execution; absent for an unsaved definition.
+   */
+  readonly asset?: AnalyticsAsset | null;
+  /**
    * Bucket bound for the range.
    */
   readonly bucket: string;
@@ -2226,6 +2245,11 @@ export interface DashboardExecution {
    * Exact dashboard revision executed; absent for an unsaved definition.
    */
   readonly dashboard?: AssetRevisionRef | null;
+  /**
+   * The Service family dashboard's execution an unsaved execution asked
+   * for with `family`, absent when the family has none.
+   */
+  readonly family?: DashboardExecution | null;
   /**
    * Executed panels, in dashboard order.
    */
@@ -3163,9 +3187,22 @@ export interface ExecuteAnalyticsRequest {
  */
 export interface ExecuteDashboardDefinitionRequest {
   /**
+   * Further definitions run in the same execution, each validated like
+   * `definition`; their panels follow its panels in the response, so panel
+   * ids must be unique across all of them. At most
+   * [`MAX_EXECUTION_DEFINITIONS`] definitions in all.
+   */
+  readonly batches?: readonly DashboardDefinition[];
+  /**
    * The dashboard run; its saved panel pins are read-checked for the caller.
    */
   readonly definition: DashboardDefinition;
+  /**
+   * With `selections.scope`: also run the Service family's most recently
+   * saved dashboard, returned as `family`. Every read of both shares one
+   * deduplication and concurrency bound.
+   */
+  readonly family?: boolean;
   /**
    * Common selections.
    */
@@ -3188,6 +3225,13 @@ export interface ExecuteDashboardRequest {
    * Common selections.
    */
   readonly selections?: ExecutionSelections;
+  /**
+   * Variable values as text, as a URL carries them, typed by the
+   * dashboard's declarations; a text that names no declared variable or
+   * does not parse as its type is ignored. A typed value in
+   * `selections.variables` wins.
+   */
+  readonly variable_text?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -3202,6 +3246,11 @@ export interface ExecutedQuery {
    * Population restriction applied at every scan.
    */
   readonly population?: ResolvedPopulation | null;
+  /**
+   * Range every scan was bounded to on its table's time column, for a
+   * chart or dashboard panel; a query run alone is unbounded.
+   */
+  readonly range?: ResolvedRange | null;
   /**
    * SQL run unchanged.
    */
@@ -5179,6 +5228,10 @@ export interface LightningMeta {
  * List filters.
  */
 export interface ListAnalyticsAssetsQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
   /**
    * Include archived assets.
    */

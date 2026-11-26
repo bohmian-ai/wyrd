@@ -14,20 +14,20 @@ use std::collections::BTreeMap;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
-use chrono::{DateTime, Datelike as _, Months, NaiveDate, Utc};
+use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
+use vala_sql::queries::table_expiration;
 use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::usage::{
-    DEFAULT_USAGE_RETENTION_MONTHS, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket,
-    UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
-    UsageStorage,
+    USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageFreshness, UsageGranularity,
+    UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
@@ -91,21 +91,25 @@ impl<'s> UsageReports<'s> {
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
         let now = Utc::now();
-        let retained_from = retained_from(now, DEFAULT_USAGE_RETENTION_MONTHS);
-        let (accounting_start, backlog, batches, storage) = tokio::try_join!(
+        let (accounting_start, (backlog, retained_from, batches), storage) = tokio::try_join!(
             async {
                 custody
                     .accounting_start()
                     .await
                     .map_err(|error| unavailable(&error))
             },
-            self.backlog(tenant),
-            self.rows(
-                tenant,
-                query.granularity,
-                query.from.max(retained_from),
-                query.to,
-            ),
+            async {
+                let (backlog, retained_from) = self.tenant_state(tenant).await?;
+                let batches = self
+                    .rows(
+                        tenant,
+                        query.granularity,
+                        query.from.max(retained_from),
+                        query.to,
+                    )
+                    .await?;
+                Ok((backlog, retained_from, batches))
+            },
             self.storage(tenant),
         )?;
         let sums = fold(&batches)?;
@@ -185,12 +189,23 @@ impl<'s> UsageReports<'s> {
         })
     }
 
-    /// `tenant`'s recording backlog, read on its own RLS-bound connection.
+    /// `tenant`'s recording backlog and the first hour its history still
+    /// serves, read in one transaction on its own RLS-bound connection.
+    ///
+    /// The history bound is the start of the UTC day holding the cutoff Forge
+    /// enforces for the tenant's usage table, its stored horizon or else the
+    /// 13-month default, derived by `PostgreSQL` exactly as Forge derives it.
+    /// Forge removes only whole daily partitions that end before the cutoff,
+    /// so every hour from that day on is still retained, and a read never
+    /// reports an expired hour as zero.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
-    /// read.
-    async fn backlog(&self, tenant: DataTenantId) -> Result<UsageBacklog, WyrdError> {
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when either cannot
+    /// be read.
+    async fn tenant_state(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<(UsageBacklog, DateTime<Utc>), WyrdError> {
         let mut conn = self
             .state
             .postgres
@@ -201,8 +216,15 @@ impl<'s> UsageReports<'s> {
         let backlog = UsageCustody::freshness(&mut conn, tenant)
             .await
             .map_err(|error| unavailable(&error))?;
+        let policy = table_expiration::stored_horizon(&mut conn, USAGE_HOURLY_TABLE)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let horizons = UsageHourlyTable::EXPIRATION.bounding_horizons(policy);
+        let cutoff = table_expiration::earliest_cutoff(&mut conn, &horizons)
+            .await
+            .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
-        Ok(backlog)
+        Ok((backlog, cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start)))
     }
 
     /// `tenant`'s sums per `granularity` bucket and source over the hours in
@@ -293,13 +315,9 @@ fn unavailable(error: &dyn std::fmt::Display) -> WyrdError {
     WyrdError::from(BifrostError::QueryVisibilityUnavailable)
 }
 
-/// The first hour the configured history retention serves at `now`: the
-/// start of the UTC calendar month `months` before the current one.
-fn retained_from(now: DateTime<Utc>, months: u32) -> DateTime<Utc> {
-    NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
-        .and_then(|first| first.checked_sub_months(Months::new(months)))
-        .and_then(|first| first.and_hms_opt(0, 0, 0))
-        .map_or(DateTime::<Utc>::MIN_UTC, |first| first.and_utc())
+/// The start of the UTC day holding `at`, the daily partition it lies in.
+fn day_start(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.duration_trunc(TimeDelta::days(1)).unwrap_or(at)
 }
 
 /// Collect bucket rows by start, then source.
@@ -367,19 +385,20 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    /// Retention serves whole calendar months back from the current one.
+    /// History is served from the start of the daily partition holding the
+    /// expiry cutoff, which Forge never removes.
     ///
     /// # Panics
     /// Panics when the first retained hour is wrong.
     #[test]
-    fn retention_starts_at_a_calendar_month() {
+    fn retention_starts_at_the_cutoffs_day() {
         assert_eq!(
-            retained_from(at("2026-11-25T10:15:00Z"), 13),
-            at("2025-10-01T00:00:00Z")
+            day_start(at("2025-10-25T10:15:00.5Z")),
+            at("2025-10-25T00:00:00Z")
         );
         assert_eq!(
-            retained_from(at("2026-01-01T00:00:00Z"), 13),
-            at("2024-12-01T00:00:00Z")
+            day_start(at("2025-10-25T00:00:00Z")),
+            at("2025-10-25T00:00:00Z")
         );
     }
 

@@ -1396,8 +1396,9 @@ mod tests {
     use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
     use wyrd_types::variant::variant_field;
 
-    /// Every built-in is retained today, every dataset is tenant-owned with
-    /// no bound or default, and an unknown name is retained.
+    /// Usage history keeps 13 calendar months by default and at least, every
+    /// other built-in is retained, every dataset is tenant-owned with no bound
+    /// or default, and an unknown name is retained.
     ///
     /// # Panics
     ///
@@ -1413,6 +1414,14 @@ mod tests {
                 definition.expiration
             );
         }
+        let thirteen_months = Some(wyrd_spec::vala::expiration::ExpirationHorizon::months(13));
+        assert_eq!(
+            table_expiration(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            ExpirationDeclaration::Tenant {
+                minimum: thirteen_months,
+                default: thirteen_months,
+            }
+        );
         assert_eq!(
             table_expiration(BifrostNamespace::Datasets, "events"),
             ExpirationDeclaration::TENANT

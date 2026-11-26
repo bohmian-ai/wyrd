@@ -341,9 +341,21 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
         );
     }
     let (status, list) = call(&server, &outsider, "GET", "/v1/bifrost/expiration", None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    // Another tenant lists only its own expirable tables, never this one's.
     assert_eq!(
-        (status, list["tables"].clone()),
-        (StatusCode::OK, json!([]))
+        list["tables"]
+            .as_array()
+            .ok_or("a table list")?
+            .iter()
+            .map(|table| format!(
+                "{}.{}",
+                table["namespace"].as_str().unwrap_or(""),
+                table["name"].as_str().unwrap_or("")
+            ))
+            .collect::<Vec<_>>(),
+        ["bifrost.system.usage_hourly"],
+        "{list}"
     );
 
     let (status, after) = call(&server, &jwt, "GET", &uri, None).await?;

@@ -1207,11 +1207,8 @@ reconstructed value, shredded or not) by UTC
 `wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
 table itself are excluded. Object completion meters accepted content length
 through the same outbox → memtable path: an inventory row with an intake
-identity counts its content once. An upload records its intake once:
-`wyrd.storage_multipart_uploads.intake_recorded_at` is set after its inventory
-row is acknowledged, and a replayed completion stages its row without an
-intake, so it never charges again whatever Scribe's receipt history keeps.
-Each retained Gateway capture object stages its own `gateway_capture`
+identity counts its content once, and Scribe's batch fence absorbs a replayed
+completion within its receipt retry history. Each retained Gateway capture object stages its own `gateway_capture`
 inventory row whose intake is the call and digest. The append path gains no traversal,
 lock, send, WAL field, SQL or wait.
 
@@ -1237,14 +1234,19 @@ land in their original hour.
 
 `UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
 over `usage_hourly`. The query is bounded by the requested range and the
-retained-from bound (13 calendar months), both bound as parameters, and it
+retained-from bound, both bound as parameters, and it
 reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
 freshness on an RLS tenant connection. In parallel, it measures stored bytes:
 the alive data files of each table's current Iceberg snapshot, read through one
 cut statement for every table and the shared metadata and manifest caches, plus
 completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
-as pending backlog, never as zero. Physical expiry of `usage_hourly` belongs to
-Forge background expiration.
+as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+expiration with a 13-calendar-month default and minimum, so a tenant
+administrator may keep longer history and Forge background expiration removes
+its whole daily partitions past the effective cutoff. The retained-from bound
+is the start of the UTC day holding that cutoff, which `PostgreSQL` derives from
+the tenant's stored horizon in the backlog transaction, so a read never serves
+an expired hour as zero.
 
 ## Query: Oracle
 

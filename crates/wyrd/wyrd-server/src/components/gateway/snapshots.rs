@@ -29,7 +29,7 @@
 //! because every Wyrd-owned buffer is bounded. A tenant whose reload the full
 //! queue cannot hold stops serving until a later cache miss queues it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -39,159 +39,77 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_gateway::GatewayTenantSnapshot;
 use wyrd_kms::WyrdKms;
+use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::CardUid;
+use wyrd_sql::queries::cards::get_card_by_uid;
 
 use super::GatewayPriceCatalogs;
-use super::service::load_snapshot;
+use super::service::{load_snapshot, unavailable};
 use crate::config::GatewayConfig;
 
 /// Postgres channel the snapshot triggers notify on.
 pub(crate) const SNAPSHOT_CHANNEL: &str = "wyrd_gateway_snapshot";
 
-/// One keyed in-flight miss load, whose result every call that missed the
-/// key meanwhile shares.
-type Load<V> = Arc<tokio::sync::OnceCell<Result<V, WyrdError>>>;
-
-/// Keyed in-flight miss loads: concurrent misses of one key share one load
-/// and its result.
-///
-/// The tenant snapshot cache, the API-key exchange cache, the price catalog
-/// revisions and the per-tenant metadata slots each keep one of these. An
-/// entry lives only while a call participates in it: it is removed once its
-/// load ends, and when its last participant stops waiting first, as a
-/// cancelled call does. A cancelled participant with live peers leaves the
-/// entry, and the initialization of a cancelled initializer passes to a
-/// remaining peer. A failure is shared only with the calls already waiting,
-/// never kept, so the next miss loads again.
-pub(crate) struct Flights<K, V> {
-    /// The in-flight loads by key, held only to join or leave a load, never
-    /// across one.
-    loads: Mutex<HashMap<K, Load<V>>>,
-}
-
-impl<K, V> Default for Flights<K, V> {
-    /// No load in flight.
-    fn default() -> Self {
-        Self {
-            loads: Mutex::default(),
-        }
-    }
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> Flights<K, V> {
-    /// Runs `load` as `key`'s one miss load unless one is already in flight,
-    /// whose result this call then shares.
-    ///
-    /// # Errors
-    /// Returns the shared load's error.
-    pub(crate) async fn share(
-        &self,
-        key: K,
-        load: impl Future<Output = Result<V, WyrdError>>,
-    ) -> Result<V, WyrdError> {
-        let participant = Participant::join(&self.loads, key);
-        let loaded = participant.load().get_or_init(|| load).await.clone();
-        participant.finish();
-        loaded
-    }
-
-    /// The participants holding `key`'s in-flight load, or zero when none
-    /// is in flight.
-    #[cfg(test)]
-    pub(crate) fn participants(&self, key: &K) -> usize {
-        self.loads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .map_or(0, |load| Arc::strong_count(load) - 1)
-    }
-
-    /// How many keys have a load in flight.
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> usize {
-        self.loads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
-    }
-}
-
-/// One call's participation in its key's in-flight miss load.
-///
-/// Every clone of a [`Load`] except the map's own belongs to a
-/// participant and is taken or dropped only under the map's lock, so the
-/// participant that drops the last of them sees it and removes the map
-/// entry; a cancelled last caller therefore leaves no entry behind.
-struct Participant<'a, K: Eq + std::hash::Hash, V> {
-    /// The in-flight loads by key.
-    loads: &'a Mutex<HashMap<K, Load<V>>>,
-    /// The key whose load this call shares.
-    key: K,
-    /// This call's share of the load, taken when the participant ends.
-    load: Option<Load<V>>,
-}
-
-impl<'a, K: Eq + std::hash::Hash + Clone, V> Participant<'a, K, V> {
-    /// Joins `key`'s in-flight load in `loads`, starting a new one when
-    /// none is in flight.
-    fn join(loads: &'a Mutex<HashMap<K, Load<V>>>, key: K) -> Self {
-        let mut map = loads.lock().unwrap_or_else(PoisonError::into_inner);
-        let load = Arc::clone(map.entry(key.clone()).or_default());
-        Self {
-            loads,
-            key,
-            load: Some(load),
-        }
-    }
-
-    /// The shared load.
-    ///
-    /// # Panics
-    /// Panics if called after the participant ended, which its owner
-    /// cannot do because ending consumes it.
-    fn load(&self) -> &Load<V> {
-        self.load
-            .as_ref()
-            .expect("a participant holds its load until it ends")
-    }
-
-    /// Ends a participant whose load completed, removing the load's entry
-    /// even while peers still hold it, so a later miss starts afresh
-    /// rather than sharing an ended result such as a failure.
-    fn finish(mut self) {
-        self.leave(true);
-    }
-}
-
-impl<K: Eq + std::hash::Hash, V> Participant<'_, K, V> {
-    /// Releases this participant's share under the map's lock, removing
-    /// the key's entry when it is still this load and either `ended` or
-    /// no other participant holds it; a replacement load is never removed.
-    fn leave(&mut self, ended: bool) {
-        let Some(load) = self.load.take() else {
-            return;
-        };
-        let mut map = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&self.key).is_some_and(|current| {
-            Arc::ptr_eq(current, &load) && (ended || Arc::strong_count(&load) == 2)
-        }) {
-            map.remove(&self.key);
-        }
-        drop(load);
-    }
-}
-
-impl<K: Eq + std::hash::Hash, V> Drop for Participant<'_, K, V> {
-    /// Leaves the load as a participant that stopped waiting before it
-    /// ended, such as a cancelled call.
-    fn drop(&mut self) {
-        self.leave(false);
-    }
-}
-
 /// Most tenants whose snapshots one process retains.
 const CACHE_TENANTS: NonZeroUsize = NonZeroUsize::new(4_096).expect("4096 is non-zero");
+
+/// Most entries one tenant's metadata slot of one kind retains.
+const SLOT_ENTRIES: usize = 4_096;
+
+/// How many independently invalidated slot domains there are.
+const DOMAINS: usize = 1;
+
+/// Which committed changes invalidate a metadata slot, and which listener's
+/// liveness it serves under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Domain {
+    /// Card existence and kind, invalidated by [`CARD_CHANNEL`].
+    Cards = 0,
+}
+
+/// Postgres channel Card triggers notify on with `<tenant>|<card uid>`.
+pub(crate) const CARD_CHANNEL: &str = "wyrd_verification_target";
+
+/// One tenant's metadata answers, each kind bounded at [`SLOT_ENTRIES`]
+/// least recently used entries, with the epoch of each domain's last
+/// invalidation. An evicted entry is an ordinary miss.
+struct TenantSlots {
+    /// The epoch of each domain's last invalidation of this tenant.
+    fences: [u64; DOMAINS],
+    /// Card UID to its kind, or `None` for a UID no Card of the tenant has.
+    kinds: LruCache<uuid::Uuid, Option<CardKind>>,
+}
+
+impl Default for TenantSlots {
+    /// No answers and no invalidation.
+    fn default() -> Self {
+        Self {
+            fences: [0; DOMAINS],
+            kinds: LruCache::unbounded(),
+        }
+    }
+}
+
+impl TenantSlots {
+    /// Forgets every answer of `domain`.
+    fn clear(&mut self, domain: Domain) {
+        match domain {
+            Domain::Cards => self.kinds.clear(),
+        }
+    }
+}
+
+/// Puts `value` under `key` in `slot`, evicting the least recently used
+/// entries beyond [`SLOT_ENTRIES`].
+fn bounded_put<K: Eq + std::hash::Hash, V>(slot: &mut LruCache<K, V>, key: K, value: V) {
+    slot.put(key, value);
+    while slot.len() > SLOT_ENTRIES {
+        slot.pop_lru();
+    }
+}
 
 /// Cache state guarded by one lock, so a fill and an invalidation are ordered
 /// by it.
@@ -208,6 +126,17 @@ struct Entries {
     /// Whether the reload worker holds tenants it took from `reloads` and
     /// has not yet finished reloading.
     draining: bool,
+    /// Per-tenant metadata answers that change independently of the
+    /// configuration snapshot; see [`TenantSlots`].
+    slots: LruCache<DataTenantId, TenantSlots>,
+    /// Advanced by every slot invalidation; see [`Slots::stale`].
+    slot_epoch: u64,
+    /// A slot fill begun before this epoch, per domain, is stale for every
+    /// tenant: the last reset, or a tenant fence the bounded map forgot.
+    slot_floor: [u64; DOMAINS],
+    /// Whether this node is listening for Card changes, which Card slots
+    /// serve only while it is.
+    cards_live: bool,
 }
 
 impl Default for Entries {
@@ -219,11 +148,69 @@ impl Default for Entries {
             live: false,
             reloads: HashSet::new(),
             draining: false,
+            slots: LruCache::new(CACHE_TENANTS),
+            slot_epoch: 0,
+            slot_floor: [0; DOMAINS],
+            cards_live: false,
         }
     }
 }
 
 impl Entries {
+    /// The fence an in-flight `domain` fill for `tenant` must still match
+    /// to be cached: the later of the tenant's last invalidation and the
+    /// domain's floor.
+    fn slot_fence(&mut self, tenant: DataTenantId, domain: Domain) -> u64 {
+        let floor = self.slot_floor[domain as usize];
+        self.slots
+            .peek(&tenant)
+            .map_or(floor, |slots| slots.fences[domain as usize].max(floor))
+    }
+
+    /// Whether `domain` slots serve, which they do only while their
+    /// listener hears every change.
+    const fn slot_live(&self, domain: Domain) -> bool {
+        match domain {
+            Domain::Cards => self.cards_live,
+        }
+    }
+
+    /// The tenant's slots, created empty when absent; a tenant evicted to
+    /// make room raises the floor to its fences, so a fill that began before
+    /// its last invalidation still cannot install.
+    fn tenant_slots(&mut self, tenant: DataTenantId) -> &mut TenantSlots {
+        if !self.slots.contains(&tenant)
+            && let Some((_, evicted)) = self.slots.push(tenant, TenantSlots::default())
+        {
+            for (floor, fence) in self.slot_floor.iter_mut().zip(evicted.fences) {
+                *floor = (*floor).max(fence);
+            }
+        }
+        self.slots
+            .get_mut(&tenant)
+            .expect("the tenant's slots were just ensured")
+    }
+
+    /// Forgets `domain`'s answers for `tenant`, or for every tenant when
+    /// `None`, and fences fills in flight for them.
+    fn invalidate_slots(&mut self, tenant: Option<DataTenantId>, domain: Domain) {
+        self.slot_epoch += 1;
+        let epoch = self.slot_epoch;
+        match tenant {
+            Some(tenant) => {
+                let slots = self.tenant_slots(tenant);
+                slots.fences[domain as usize] = epoch;
+                slots.clear(domain);
+            }
+            None => {
+                self.slot_floor[domain as usize] = epoch;
+                for (_, slots) in &mut self.slots {
+                    slots.clear(domain);
+                }
+            }
+        }
+    }
+
     /// Queues `tenant` for reload, or forgets its snapshot when the full
     /// queue cannot hold it, so a cached policy never outlives its owed
     /// reload; a forgotten tenant is queued again by its next cache miss.
@@ -248,12 +235,14 @@ pub struct GatewaySnapshots {
     /// Whether the listener is live, for waiters.
     live: watch::Sender<bool>,
     /// The miss load in flight for each tenant; see [`Flights`].
-    loads: Flights<DataTenantId, Arc<GatewayTenantSnapshot>>,
+    loads: Flights<DataTenantId, Result<Arc<GatewayTenantSnapshot>, WyrdError>>,
     /// Facade that opens managed secrets while a snapshot loads; `None`
     /// without `[kms]`, which leaves them unprepared.
     kms: Option<Arc<WyrdKms>>,
     /// Price catalog revisions a load resolves a pinned revision from.
     catalogs: Arc<GatewayPriceCatalogs>,
+    /// The Card-kind read in flight for each tenant, UID and fence.
+    kind_loads: Flights<(DataTenantId, uuid::Uuid, u64), Result<Option<CardKind>, WyrdError>>,
 }
 
 impl Default for GatewaySnapshots {
@@ -279,6 +268,7 @@ impl GatewaySnapshots {
             loads: Flights::default(),
             kms,
             catalogs,
+            kind_loads: Flights::default(),
         }
     }
 
@@ -582,6 +572,105 @@ impl GatewaySnapshots {
         self.entries().generation
     }
 
+    /// The kind of `tenant`'s Card `uid`, `None` when the tenant has no such
+    /// Card: memory while the Card listener hears every change, otherwise
+    /// one read through `postgres` that concurrent misses of the same Card
+    /// share and that fills the slot.
+    ///
+    /// Only existence and kind are kept, never a permission verdict. An
+    /// insert, update or delete of the Card, or any Card notification for the
+    /// tenant, drops the tenant's answers, and a read that began before such
+    /// a drop is returned to its waiters but not kept.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when storage is unavailable and the
+    /// registry's error for a read that fails, shared only with the calls
+    /// waiting on that read.
+    pub(crate) async fn card_kind(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        tenant: DataTenantId,
+        uid: &CardUid,
+    ) -> Result<Option<CardKind>, WyrdError> {
+        let key = uid.as_uuid();
+        let (hit, fence) = {
+            let mut entries = self.entries();
+            let hit = self.slot_get(&mut entries, tenant, Domain::Cards, |slots| {
+                slots.kinds.get(&key).cloned()
+            });
+            (hit, entries.slot_fence(tenant, Domain::Cards))
+        };
+        if let Some(kind) = hit {
+            return Ok(kind);
+        }
+        self.kind_loads
+            .share((tenant, key, fence), async {
+                let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
+                let kind = match get_card_by_uid(&mut conn, uid).await {
+                    Ok(row) => Some(row.kind),
+                    Err(WyrdError::RegistryCardNotFound { .. }) => None,
+                    Err(error) => return Err(error),
+                };
+                drop(conn.commit().await);
+                let mut entries = self.entries();
+                if self.slot_current(&mut entries, tenant, Domain::Cards, fence) {
+                    bounded_put(&mut entries.tenant_slots(tenant).kinds, key, kind.clone());
+                }
+                Ok(kind)
+            })
+            .await
+    }
+
+    /// The answer `read` finds in `tenant`'s slots, served only while
+    /// `domain`'s listener is live.
+    fn slot_get<T>(
+        &self,
+        entries: &mut Entries,
+        tenant: DataTenantId,
+        domain: Domain,
+        read: impl FnOnce(&mut TenantSlots) -> Option<T>,
+    ) -> Option<T> {
+        if !entries.slot_live(domain) {
+            return None;
+        }
+        entries.slots.get_mut(&tenant).and_then(read)
+    }
+
+    /// Whether a `domain` fill for `tenant` that began under `fence` may
+    /// still be kept: its listener is live and nothing invalidated it since.
+    fn slot_current(
+        &self,
+        entries: &mut Entries,
+        tenant: DataTenantId,
+        domain: Domain,
+        fence: u64,
+    ) -> bool {
+        entries.slot_live(domain) && entries.slot_fence(tenant, domain) == fence
+    }
+
+    /// Applies a Card notification `<tenant>|<card uid>`, or `<tenant>`, by
+    /// dropping that tenant's Card answers, or every tenant's for a payload
+    /// naming none.
+    ///
+    /// Returns the tenant the payload names.
+    pub(crate) fn cards_changed(&self, payload: &str) -> Option<DataTenantId> {
+        let tenant = payload
+            .split('|')
+            .next()
+            .and_then(|tenant| Uuid::parse_str(tenant).ok())
+            .and_then(|tenant| DataTenantId::new(tenant).ok());
+        self.entries().invalidate_slots(tenant, Domain::Cards);
+        tenant
+    }
+
+    /// Forgets every Card answer and records whether the Card listener is
+    /// now live.
+    pub(crate) fn cards_listening(&self, live: bool) {
+        let mut entries = self.entries();
+        entries.invalidate_slots(None, Domain::Cards);
+        entries.cards_live = live;
+    }
+
     /// Listens for snapshot invalidations from `postgres` until `shutdown`.
     ///
     /// Snapshots serve only while the listener is subscribed and its
@@ -607,7 +696,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::oneshot;
+    use tokio::sync::Notify;
     use wyrd_gateway::GatewayTenantSnapshot;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::error::WyrdError;
@@ -768,129 +857,54 @@ mod tests {
         assert!(cache.cached(a).is_some(), "a recovers to current policy");
     }
 
-    /// Yields until `ready` holds, letting spawned calls make progress.
-    async fn until(ready: impl Fn() -> bool) {
-        while !ready() {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    /// A miss load counted in `started` once it runs, which completes with
-    /// a snapshot only when its returned sender fires.
-    fn held(
-        started: &Arc<AtomicUsize>,
-    ) -> (
-        oneshot::Sender<()>,
-        impl Future<Output = Result<GatewayTenantSnapshot, WyrdError>> + Send + 'static,
-    ) {
-        let (release, released) = oneshot::channel();
-        let started = Arc::clone(started);
-        (release, async move {
-            started.fetch_add(1, Ordering::SeqCst);
-            let _ = released.await;
-            Ok(snapshot())
-        })
-    }
-
-    /// Spawns one call sharing `tenant`'s miss load through `load`.
-    fn call(
-        cache: &Arc<GatewaySnapshots>,
-        tenant: DataTenantId,
-        load: impl Future<Output = Result<GatewayTenantSnapshot, WyrdError>> + Send + 'static,
-    ) -> tokio::task::JoinHandle<Result<Arc<GatewayTenantSnapshot>, WyrdError>> {
-        let cache = Arc::clone(cache);
-        tokio::spawn(async move { cache.share(tenant, load).await })
-    }
-
-    /// The participants holding `tenant`'s in-flight load, or zero when
-    /// none is in flight.
-    fn participants(cache: &GatewaySnapshots, tenant: DataTenantId) -> usize {
-        cache.loads.participants(&tenant)
-    }
-
-    /// A cancelled miss caller leaves its peers sharing one load, the last
-    /// participant's cancellation retires only that tenant's entry, cancelled
-    /// tenants never accumulate entries, and a failed load is not kept so a
-    /// retry loads again and then serves warm.
+    /// Concurrent misses of one tenant run one load and share its
+    /// snapshot, which then serves warm without loading.
     ///
     /// # Panics
-    /// Panics when peers stop sharing one load, a cancelled last caller or
-    /// an ended load leaves an entry, another tenant's entry is removed, or
-    /// a failure is served to a later miss.
+    /// Panics when concurrent misses load more than once or the result is
+    /// not cached.
     #[tokio::test]
-    async fn miss_loads_retire_with_their_last_caller() {
+    async fn concurrent_misses_load_once_and_fill() {
         let cache = Arc::new(GatewaySnapshots::default());
         cache.reset(true);
-        let started = Arc::new(AtomicUsize::new(0));
-        let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
-
-        let (_other_release, other_load) = held(&started);
-        let other_call = call(&cache, other, other_load);
-        let (_first_release, first_load) = held(&started);
-        let first = call(&cache, tenant, first_load);
-        until(|| started.load(Ordering::SeqCst) == 2).await;
-        let (second_release, second_load) = held(&started);
-        let second = call(&cache, tenant, second_load);
-        until(|| participants(&cache, tenant) == 2).await;
-
-        first.abort();
-        assert!(first.await.is_err_and(|error| error.is_cancelled()));
-        until(|| started.load(Ordering::SeqCst) == 3).await;
-        assert_eq!(
-            participants(&cache, tenant),
-            1,
-            "the survivor keeps the load"
-        );
-        let (_unused, third_load) = held(&started);
-        let third = call(&cache, tenant, third_load);
-        until(|| participants(&cache, tenant) == 2).await;
-        second_release.send(()).expect("the survivor loads");
-        let (second, third) = (
-            second.await.expect("joined").expect("loaded"),
-            third.await.expect("joined").expect("loaded"),
-        );
-        assert!(Arc::ptr_eq(&second, &third), "peers share one result");
-        assert_eq!(started.load(Ordering::SeqCst), 3, "the joiner did not load");
-        assert_eq!(participants(&cache, tenant), 0, "an ended load retires");
-        assert!(cache.cached(tenant).is_some(), "the load serves warm");
-
-        for _ in 0..8 {
-            let cancelled = DataTenantId::new_v7();
-            let before = started.load(Ordering::SeqCst);
-            let (_release, load) = held(&started);
-            let last = call(&cache, cancelled, load);
-            until(|| started.load(Ordering::SeqCst) == before + 1).await;
-            last.abort();
-            assert!(last.await.is_err_and(|error| error.is_cancelled()));
-            assert_eq!(
-                participants(&cache, cancelled),
-                0,
-                "the last caller retires"
-            );
-        }
-        assert_eq!(
-            cache.loads.in_flight(),
-            1,
-            "only the other tenant's live load remains"
-        );
-        assert_eq!(participants(&cache, other), 1, "other tenants keep theirs");
-        other_call.abort();
-        assert!(other_call.await.is_err_and(|error| error.is_cancelled()));
-
-        let failing = DataTenantId::new_v7();
-        let failure = cache
-            .share(failing, async {
-                Err(WyrdError::ServiceUnavailable {
-                    message: "storage is down".to_owned(),
-                    details: serde_json::json!({}),
+        let tenant = DataTenantId::new_v7();
+        let (loads, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                let (cache, loads, release) =
+                    (Arc::clone(&cache), Arc::clone(&loads), Arc::clone(&release));
+                tokio::spawn(async move {
+                    cache
+                        .share(tenant, async {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            release.notified().await;
+                            Ok(snapshot())
+                        })
+                        .await
                 })
             })
-            .await;
-        assert!(failure.is_err());
-        assert_eq!(participants(&cache, failing), 0, "a failed load retires");
-        assert!(cache.share(failing, async { Ok(snapshot()) }).await.is_ok());
-        assert!(cache.cached(failing).is_some(), "the retry serves warm");
-        assert_eq!(cache.loads.in_flight(), 0);
+            .collect();
+        while loads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        let first = calls
+            .into_iter()
+            .map(|call| async { call.await.expect("joined").expect("loaded") });
+        let shared = futures_util::future::join_all(first).await;
+        assert!(
+            shared
+                .iter()
+                .all(|snapshot| Arc::ptr_eq(snapshot, &shared[0])),
+            "one shared result"
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "one load for four misses");
+        assert!(
+            cache
+                .cached(tenant)
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &shared[0])),
+            "it serves warm"
+        );
     }
 
     /// The cache retains at most [`CACHE_TENANTS`] tenants, evicting the

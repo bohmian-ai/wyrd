@@ -44,7 +44,6 @@ use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::RunId;
-use wyrd_sql::queries::cards::get_card_by_uid;
 
 use super::capture::{
     CallCapture, CallFacts, CaptureDrop, PayloadObjects, error_code, operation_name, record,
@@ -1165,17 +1164,13 @@ impl<'a> GatewayInvocation<'a> {
         tenant: DataTenantId,
         uid: &CardUid,
     ) -> Result<bool, WyrdError> {
-        let mut conn = self
+        Ok(self
             .state
-            .postgres
-            .tenant_conn(tenant)
-            .await
-            .map_err(unavailable)?;
-        match get_card_by_uid(&mut conn, uid).await {
-            Ok(row) => Ok(row.kind.is_observation_target()),
-            Err(WyrdError::RegistryCardNotFound { .. }) => Ok(false),
-            Err(error) => Err(error),
-        }
+            .gateway
+            .snapshots()
+            .card_kind(self.state.postgres.wyrd(), tenant, uid)
+            .await?
+            .is_some_and(|kind| kind.is_observation_target()))
     }
 
     /// Admits `call` against its limits and budgets.

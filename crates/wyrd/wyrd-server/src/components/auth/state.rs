@@ -123,6 +123,10 @@ impl ServerAuth {
     /// bounds propagation when a notification is missed and is the only
     /// renewal of a snapshot's freshness. Requests never renew it.
     ///
+    /// A Card listener drops cached workload root graphs of the tenant a
+    /// Card change names, and every graph on a reset or a payload naming no
+    /// tenant; graphs serve only while it listens.
+    ///
     /// The same notification evicts the tokens gateway ingress exchanged for
     /// the named tenant's API keys from `api_keys`; a malformed notification
     /// or a listener reset evicts them all, so a committed credential or
@@ -147,6 +151,12 @@ impl ServerAuth {
                         None => api_keys.evict_all(),
                     },
                 );
+                let card_listener = postgres.listener(crate::components::gateway::CARD_CHANNEL);
+                let cards = card_listener.watch(
+                    shutdown.clone(),
+                    |live| authority.cards_listening(live),
+                    |payload| authority.cards_changed(payload),
+                );
                 let confirm = async {
                     let mut ticks = tokio::time::interval(wyrd_auth::authority::CONFIRM_INTERVAL);
                     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -158,6 +168,7 @@ impl ServerAuth {
                 tokio::select! {
                     () = shutdown.cancelled() => {}
                     () = listen => {}
+                    () = cards => {}
                     () = confirm => {}
                 }
             }),

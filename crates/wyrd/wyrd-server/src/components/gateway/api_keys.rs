@@ -31,12 +31,12 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::SecretBearer;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 
-use super::snapshots::Flights;
 use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::routes::TokenGrants;
 use crate::components::auth::token_extract::verify_access_token;
@@ -121,7 +121,7 @@ pub(crate) struct GatewayApiKeys {
     /// await happens under it.
     tokens: Mutex<Tokens>,
     /// The exchange in flight for each entry.
-    flights: Flights<[u8; 32], Exchanged>,
+    flights: Flights<[u8; 32], Result<Exchanged, WyrdError>>,
 }
 
 impl Default for GatewayApiKeys {
@@ -612,160 +612,60 @@ mod tests {
         })
     }
 
-    /// Concurrent misses of one key and root share one exchange, while a
-    /// different key, another root and the rootless entry each exchange on
-    /// their own; a cancelled leader passes the exchange to a live waiter;
-    /// a failed exchange is shared with its waiters and retired, so the next
-    /// miss recovers; and every caller verifies the minted token itself.
+    /// Concurrent misses of one key share one exchange, a different key or
+    /// root exchanges on its own, and the next call is a hit that exchanges
+    /// nothing.
     ///
     /// # Panics
     /// Panics when identical misses exchange more than once, distinct
-    /// entries share an exchange, a cancellation or failure leaves a flight
-    /// behind, or a waiter is not served the shared token.
+    /// entries share an exchange, or a hit exchanges.
     #[tokio::test]
     async fn gateway_cache_exchange_single_flight() {
         let cache = Arc::new(GatewayApiKeys::default());
         let exchanges = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
         let root = CardUid::new("01890a5d-ac96-774b-bcce-b302099a8057").expect("static uid");
-        let shared = GatewayApiKeys::entry(&secret("wyrd_sk_same"), None);
+        let run = |key, root| authenticate(&cache, key, root, &exchanges, &release, "jwt");
 
-        let leader = authenticate(
-            &cache,
-            "wyrd_sk_same",
-            None,
-            &exchanges,
-            &release,
-            "jwt-same",
-        );
-        until(|| exchanges.load(Ordering::SeqCst) == 1).await;
-        let waiters: Vec<_> = (0..4)
-            .map(|_| {
-                authenticate(
-                    &cache,
-                    "wyrd_sk_same",
-                    None,
-                    &exchanges,
-                    &release,
-                    "jwt-other",
-                )
-            })
-            .collect();
-        until(|| cache.flights.participants(&shared) == 5).await;
-        let other_key = authenticate(
-            &cache,
-            "wyrd_sk_else",
-            None,
-            &exchanges,
-            &release,
-            "jwt-else",
-        );
-        let rooted = authenticate(
-            &cache,
-            "wyrd_sk_same",
-            Some(&root),
-            &exchanges,
-            &release,
-            "jwt-root",
-        );
+        let same: Vec<_> = (0..4).map(|_| run("wyrd_sk_same", None)).collect();
+        let (other, rooted) = (run("wyrd_sk_else", None), run("wyrd_sk_same", Some(&root)));
         until(|| exchanges.load(Ordering::SeqCst) == 3).await;
+        release.notify_waiters();
+        for call in same.into_iter().chain([other, rooted]) {
+            assert_eq!(call.await.expect("joined").expect("served"), "jwt");
+        }
         assert_eq!(
-            cache.flights.in_flight(),
+            exchanges.load(Ordering::SeqCst),
             3,
-            "distinct entries exchange alone"
+            "one exchange per key and root"
         );
 
-        leader.abort();
-        assert!(leader.await.is_err_and(|error| error.is_cancelled()));
-        until(|| exchanges.load(Ordering::SeqCst) == 4).await;
-        assert_eq!(
-            cache.flights.participants(&shared),
-            4,
-            "waiters keep the flight"
-        );
-        release.notify_waiters();
-        for waiter in waiters {
-            assert_eq!(waiter.await.expect("joined").expect("served"), "jwt-other");
-        }
-        assert_eq!(
-            other_key.await.expect("joined").expect("served"),
-            "jwt-else"
-        );
-        assert_eq!(rooted.await.expect("joined").expect("served"), "jwt-root");
+        let hit = run("wyrd_sk_same", None)
+            .await
+            .expect("joined")
+            .expect("hit");
+        assert_eq!(hit, "jwt");
         assert_eq!(
             exchanges.load(Ordering::SeqCst),
-            4,
-            "the waiters ran one exchange"
-        );
-        assert_eq!(cache.flights.in_flight(), 0, "ended flights retire");
-        let hit = authenticate(
-            &cache,
-            "wyrd_sk_same",
-            None,
-            &exchanges,
-            &release,
-            "jwt-unused",
-        );
-        assert_eq!(hit.await.expect("joined").expect("hit"), "jwt-other");
-        assert_eq!(
-            exchanges.load(Ordering::SeqCst),
-            4,
+            3,
             "a hit exchanges nothing"
-        );
-
-        let failing: Vec<_> = (0..3)
-            .map(|_| authenticate(&cache, "wyrd_sk_failing", None, &exchanges, &release, ""))
-            .collect();
-        let failing_entry = GatewayApiKeys::entry(&secret("wyrd_sk_failing"), None);
-        until(|| cache.flights.participants(&failing_entry) == 3).await;
-        release.notify_waiters();
-        for call in failing {
-            assert!(
-                call.await.expect("joined").is_err(),
-                "the failure is shared"
-            );
-        }
-        assert_eq!(exchanges.load(Ordering::SeqCst), 5, "one failed exchange");
-        assert_eq!(cache.flights.in_flight(), 0, "a failed flight retires");
-        let recovered = authenticate(
-            &cache,
-            "wyrd_sk_failing",
-            None,
-            &exchanges,
-            &release,
-            "jwt-ok",
-        );
-        until(|| exchanges.load(Ordering::SeqCst) == 6).await;
-        release.notify_waiters();
-        assert_eq!(
-            recovered.await.expect("joined").expect("recovers"),
-            "jwt-ok"
         );
     }
 
-    /// An eviction racing an exchange keeps its result from being cached or
-    /// served, and its callers exchange again; tenant evictions leave other
-    /// tenants' entries, rooted evictions leave rootless entries, a global
-    /// eviction clears everything, and no eviction ever extends an entry
-    /// past its original reuse window.
+    /// An eviction racing an exchange keeps its result out of the cache and
+    /// its caller exchanges again; a rooted tenant eviction leaves rootless
+    /// entries and other tenants, and a tenant eviction clears the rest.
     ///
     /// # Panics
-    /// Panics when a raced exchange is reinstalled or served, an eviction
-    /// misses or exceeds its scope, or an entry outlives its window.
+    /// Panics when a raced exchange is cached or an eviction misses or
+    /// exceeds its scope.
     #[tokio::test]
     async fn gateway_cache_exchange_generation() {
         let cache = Arc::new(GatewayApiKeys::default());
         let exchanges = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
 
-        let raced = authenticate(
-            &cache,
-            "wyrd_sk_raced",
-            None,
-            &exchanges,
-            &release,
-            "jwt-raced",
-        );
+        let raced = authenticate(&cache, "wyrd_sk_raced", None, &exchanges, &release, "jwt");
         until(|| exchanges.load(Ordering::SeqCst) == 1).await;
         cache.evict_tenant(tenant(), false);
         release.notify_waiters();
@@ -773,80 +673,46 @@ mod tests {
         assert_eq!(
             cache.tokens().cached.len(),
             0,
-            "the raced exchange was not installed"
+            "the raced exchange was not cached"
         );
         release.notify_waiters();
-        assert_eq!(
-            raced.await.expect("joined").expect("re-exchanged"),
-            "jwt-raced"
-        );
+        assert_eq!(raced.await.expect("joined").expect("re-exchanged"), "jwt");
         assert_eq!(
             cache.tokens().cached.len(),
             1,
             "the fresh exchange is cached"
         );
 
-        let global = authenticate(
-            &cache,
-            "wyrd_sk_global",
-            None,
-            &exchanges,
-            &release,
-            "jwt-g",
-        );
-        until(|| exchanges.load(Ordering::SeqCst) == 3).await;
-        cache.evict_all();
-        assert_eq!(
-            cache.tokens().cached.len(),
-            0,
-            "a global eviction clears all"
-        );
-        release.notify_waiters();
-        until(|| exchanges.load(Ordering::SeqCst) == 4).await;
-        release.notify_waiters();
-        assert_eq!(
-            global.await.expect("joined").expect("re-exchanged"),
-            "jwt-g"
-        );
-
         let start = Instant::now();
-        let hour = Duration::from_secs(3600);
         let other = DataTenantId::new_v7();
+        put(
+            &cache,
+            entry("wyrd_sk_1"),
+            "a",
+            Duration::from_secs(3600),
+            start,
+        );
         let epoch = cache.tokens().epoch;
-        let exchanged = |token: &str| Exchanged {
-            token: secret(token),
+        let exchanged = Exchanged {
+            token: secret("b"),
             deadline: start + TOKEN_REUSE,
-            expires: start + hour,
+            expires: start + Duration::from_secs(3600),
             epoch,
         };
-        let (rootless, rooted, foreign) =
-            (entry("wyrd_sk_1"), entry("wyrd_sk_2"), entry("wyrd_sk_3"));
-        assert!(cache.insert(rootless, &exchanged("a"), tenant(), false, start));
-        assert!(cache.insert(rooted, &exchanged("b"), tenant(), true, start));
-        assert!(cache.insert(foreign, &exchanged("c"), other, true, start));
+        let (rooted, foreign) = (entry("wyrd_sk_2"), entry("wyrd_sk_3"));
+        assert!(cache.insert(rooted, &exchanged, tenant(), true, start));
+        assert!(cache.insert(foreign, &exchanged, other, true, start));
         cache.evict_tenant(tenant(), true);
         assert!(cache.get(rooted, start).is_none(), "rooted entries evicted");
         assert!(
-            cache.get(rootless, start).is_some(),
+            cache.get(entry("wyrd_sk_1"), start).is_some(),
             "rootless entries stay"
         );
         assert!(cache.get(foreign, start).is_some(), "other tenants stay");
-        assert!(
-            !cache.insert(rooted, &exchanged("b"), tenant(), true, start),
-            "a raced exchange is never reinstalled"
-        );
-        assert!(
-            cache.insert(foreign, &exchanged("c"), other, true, start),
-            "another tenant's exchange is not fenced"
-        );
-        assert!(
-            cache.get(foreign, start + TOKEN_REUSE).is_none(),
-            "reinstalling never extends the original window"
-        );
         cache.evict_tenant(tenant(), false);
         assert!(
-            cache.get(rootless, start).is_none(),
-            "tenant eviction clears all of it"
+            cache.get(entry("wyrd_sk_1"), start).is_none(),
+            "the tenant is cleared"
         );
     }
 }

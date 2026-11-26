@@ -16,6 +16,7 @@ use wyrd_gateway::GatewayEngine;
 use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
+use super::snapshots::CARD_CHANNEL;
 use super::{
     GatewayApiKeys, GatewayPriceCatalogs, GatewayRecorder, GatewaySnapshots, GatewayUsage,
 };
@@ -168,8 +169,12 @@ impl Gateway {
 
     /// The gateway's background work over `postgres` until `shutdown`: the
     /// snapshot invalidation listener, snapshot reloads, quota usage
-    /// persistence and refresh, and price catalog refresh. Snapshots serve only while the listener
-    /// listens.
+    /// persistence and refresh, and price catalog refresh. Snapshots serve
+    /// only while the listener listens.
+    ///
+    /// A Card listener on [`CARD_CHANNEL`] drops a named tenant's cached Card
+    /// kinds and its API-key exchanges that selected a workload root; a
+    /// payload naming no tenant, or a listener reset, drops them all.
     pub(crate) fn refresh_worker(
         &self,
         postgres: &WyrdPostgres,
@@ -180,6 +185,7 @@ impl Gateway {
         let snapshots = Arc::clone(&self.snapshots);
         let usage = Arc::clone(&self.usage);
         let catalogs = Arc::clone(&self.catalogs);
+        let api_keys = Arc::clone(&self.api_keys);
         (
             "gateway_snapshot_cache",
             Box::pin(async move {
@@ -195,9 +201,22 @@ impl Gateway {
                         }
                     }
                 };
+                let card_listener = postgres.listener(CARD_CHANNEL);
+                let cards = card_listener.watch(
+                    shutdown.clone(),
+                    |live| {
+                        snapshots.cards_listening(live);
+                        api_keys.evict_all();
+                    },
+                    |payload| match snapshots.cards_changed(payload) {
+                        Some(tenant) => api_keys.evict_tenant(tenant, true),
+                        None => api_keys.evict_all(),
+                    },
+                );
                 tokio::select! {
                     () = shutdown.cancelled() => {}
                     () = snapshots.watch(&postgres, shutdown.clone()) => {}
+                    () = cards => {}
                     () = usage.run(&postgres, shutdown.clone()) => {}
                     () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}

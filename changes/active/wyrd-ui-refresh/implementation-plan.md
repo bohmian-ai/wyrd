@@ -395,7 +395,8 @@ apply them (see Implementer invocation), and each Codex task review checks them
    per-row fan-outs are defects too. Each task enumerates the per-page-load and
    per-interaction requests and SQL statements of every route it adds or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
    runs independent reads concurrently, and proves partition-pruning predicates and
-   exact aggregates. It adds a query-count regression test and records a
+   exact aggregates. Queries follow the conventional standard and use Bifrost's built-in
+   columns where they apply. It adds a query-count regression test and records a
    page → queries table in evidence. At integration the orchestrator audits the
    remaining UI Bifrost routes that no task touched.
 - 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant
@@ -525,3 +526,5 @@ apply them (see Implementer invocation), and each Codex task review checks them
   real-storage lifecycle seam is required. FIND-7 is narrowed to precise authored
   TypedDicts checked by `py:typecheck`, matching TASK-003 FIND-15.
 
+- 2026-11-26, maintainer: keep the Usage report's retained physical storage ("stored now", REQ-016) for now. It is computed per read from the Iceberg catalog pointers and snapshot manifests, as TASK-004's remediation left it. That is separate from the ingestion and object-completion meter in `usage_hourly`. Computing it at snapshot commit instead, or dropping it along with the backlog note, stays open for a later decision.
+- 2026-11-26, maintainer: after every task's UI performance remediation is integrated, Codex diagnosticians review the change's SQL and Bifrost queries before closeout. Each review asks three things: (1) is each query optimized, (2) does it reuse existing Bifrost conventions and built-in columns where they apply, and (3) is the data the UI shows correct against its source records. Correctness outranks latency: a fast page with wrong figures is a failure.

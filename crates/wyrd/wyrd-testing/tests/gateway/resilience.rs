@@ -245,7 +245,7 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         .await
         .expect("tenant conn");
     sqlx::query(
-        "LOCK TABLE wyrd.gateway_accounting_entries, wyrd.gateway_usage_windows, \
+        "LOCK TABLE wyrd.gateway_usage_spend, wyrd.gateway_usage_windows, \
          wyrd.gateway_usage_concurrency IN SHARE MODE",
     )
     .execute(&mut **held.transaction())

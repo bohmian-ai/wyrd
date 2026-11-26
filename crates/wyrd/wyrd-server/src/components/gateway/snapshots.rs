@@ -35,7 +35,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lru::LruCache;
 use tokio::sync::{Notify, watch};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_gateway::GatewayTenantSnapshot;
 use wyrd_kms::WyrdKms;
@@ -528,7 +527,7 @@ impl GatewaySnapshots {
     /// Queues the tenant a notification names for reload, or every cached
     /// tenant for a payload that names none; cached snapshots keep serving
     /// until their reload installs.
-    fn invalidate(&self, payload: &str) {
+    pub(crate) fn invalidate(&self, payload: &str) {
         tracing::debug!(payload, "gateway snapshot invalidated");
         let mut entries = self.entries();
         entries.generation = entries.generation.wrapping_add(1);
@@ -549,7 +548,7 @@ impl GatewaySnapshots {
 
     /// Forgets every snapshot, queues each forgotten tenant for reload, and
     /// records whether the node is now listening.
-    fn reset(&self, live: bool) {
+    pub(crate) fn reset(&self, live: bool) {
         let mut entries = self.entries();
         entries.generation = entries.generation.wrapping_add(1);
         let forgotten: Vec<DataTenantId> = entries.snapshots.iter().map(|(t, _)| *t).collect();
@@ -669,23 +668,6 @@ impl GatewaySnapshots {
         let mut entries = self.entries();
         entries.invalidate_slots(None, Domain::Cards);
         entries.cards_live = live;
-    }
-
-    /// Listens for snapshot invalidations from `postgres` until `shutdown`.
-    ///
-    /// Snapshots serve only while the listener is subscribed and its
-    /// heartbeat answers, so a lost or silently stalled listener stops
-    /// serving within the heartbeat bound; see
-    /// [`wyrd_sql::NotificationListener::watch`].
-    pub async fn watch(&self, postgres: &wyrd_sql::WyrdPostgres, shutdown: CancellationToken) {
-        postgres
-            .listener(SNAPSHOT_CHANNEL)
-            .watch(
-                shutdown,
-                |live| self.reset(live),
-                |payload| self.invalidate(payload),
-            )
-            .await;
     }
 }
 

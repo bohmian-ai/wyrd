@@ -43,11 +43,10 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::GatewayAccess;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
-    CurrencyCode, FALLBACK_HEADER, GatewayAccountingEntryId, GatewayAccountingEntryV1,
-    GatewayBudgetReservationId, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
+    FALLBACK_HEADER, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
     GatewayCapturePolicyWrite, GatewayDecimal, GatewayFallbackOverride, GatewayLimit,
-    GatewayLimitSubject, GatewayOperation, GatewayPayloadField, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayUsageAmount, ModelRef, ProviderDeployment,
+    GatewayLimitSubject, GatewayOperation, GatewayPayloadField, GatewayPolicyTarget,
+    GatewayUsageAmount, ModelRef, ProviderDeployment,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
@@ -410,56 +409,50 @@ async fn body_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("json body")
 }
 
-/// Reads and decodes every budget reservation entry of `call_id`, the only
-/// ledger entries Postgres keeps; a call's attempt and call entries travel
-/// with its capture instead, which [`captured`] reads.
-async fn entries(
-    fixture: &PgFixture,
-    tenant: DataTenantId,
-    call_id: GatewayCallId,
-) -> Vec<GatewayAccountingEntryV1> {
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT entry FROM wyrd.gateway_accounting_entries WHERE call_id = $1 \
-         ORDER BY recorded_at, entry_id",
-    )
-    .bind(call_id.as_uuid())
-    .fetch_all(&mut **conn.transaction())
-    .await
-    .expect("ledger reads");
-    conn.commit().await.expect("ledger read commits");
-    rows.into_iter()
-        .map(|row| serde_json::from_value(row).expect("ledger entry decodes"))
-        .collect()
-}
-
-/// Appends a raw ledger document as `kind`, returning whether it was new.
+/// Every server's committed spend of `tenant`'s one-day budget periods,
+/// summed: reserved cost of unsettled calls plus actual cost of settled ones.
 ///
 /// # Panics
-/// Panics when the tenant connection, append, or commit fails.
-async fn append_raw(
+/// Panics when the tenant connection, read, or commit fails.
+async fn day_spend(fixture: &PgFixture, tenant: DataTenantId) -> GatewayCost {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let spend: String = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(spend), 0)::text FROM wyrd.gateway_usage_spend \
+         WHERE period_end - period_start = interval '1 day'",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("spend reads");
+    conn.commit().await.expect("spend read commits");
+    GatewayCost::parse(&spend).expect("spend decodes")
+}
+
+/// Stores another server's committed tenant spend of `[start, end)`, as a
+/// server that stopped with that spend would have left it.
+///
+/// # Panics
+/// Panics when the tenant connection, write, or commit fails.
+async fn seed_spend(
     fixture: &PgFixture,
     tenant: DataTenantId,
-    kind: &str,
-    call_id: Uuid,
-    entry: &Value,
-) -> bool {
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+    spend: &str,
+) {
     let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let inserted = sqlx::query(
-        "INSERT INTO wyrd.gateway_accounting_entries (data_tenant_id, entry_id, call_id, kind, entry) \
-         VALUES (wyrd.current_tenant(), $1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    sqlx::query(
+        "INSERT INTO wyrd.gateway_usage_spend \
+         (data_tenant_id, subject, period_start, period_end, server_id, spend) \
+         VALUES (wyrd.current_tenant(), '\"tenant\"', $1, $2, $3, $4::numeric)",
     )
+    .bind(start)
+    .bind(end)
     .bind(Uuid::now_v7())
-    .bind(call_id)
-    .bind(kind)
-    .bind(entry)
+    .bind(spend)
     .execute(&mut **conn.transaction())
     .await
-    .expect("ledger append")
-    .rows_affected()
-        == 1;
-    conn.commit().await.expect("ledger append commits");
-    inserted
+    .expect("spend seeds");
+    conn.commit().await.expect("spend seed commits");
 }
 
 /// Stores the `Metadata` capture policy, so every later call's usage, cost,
@@ -600,21 +593,6 @@ fn assert_cost(actual: &GatewayDecimal, expected: &str) {
         "{} != {expected}",
         actual.as_str()
     );
-}
-
-/// The settlement entry among `entries`, as `(actual, released)`.
-fn settlement(entries: &[GatewayAccountingEntryV1]) -> (&GatewayDecimal, &GatewayDecimal) {
-    entries
-        .iter()
-        .find_map(|entry| match entry {
-            GatewayAccountingEntryV1::BudgetReservationSettled {
-                actual_cost,
-                released_cost,
-                ..
-            } => Some((actual_cost, released_cost)),
-            _ => None,
-        })
-        .expect("reservation settled")
 }
 
 /// Dispatch recording the resolved provider key of every attempt, so a test
@@ -1239,15 +1217,16 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
     );
 
     first.release.notify_one();
-    let settled = parked
+    parked
         .await
         .expect("parked task joins")
         .expect("parked call completes");
     drain_gateway(&a).await;
-    let ledger = entries(&fixture, tenant, settled.call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.0006");
-    assert_cost(released, "0.0114");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0006").expect("cost"),
+        "settlement replaces the hold with the actual cost"
+    );
 
     second.push(Step::Return(completed(100, 50)));
     second.push(Step::Return(completed(100, 50)));
@@ -1264,17 +1243,17 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
     drain_gateway(&b).await;
 }
 
-/// Admission never assumes an unloaded tenant is unlimited and recovers in
-/// the background: a replica started after configuration refuses its first
-/// call with `ServiceUnavailable` before any dispatch and then admits once
-/// its snapshot and usage load; a restarted replica sees a running call's
+/// Admission never assumes an unloaded tenant is unlimited and never
+/// refuses it for being unloaded: a replica started after configuration
+/// reads the tenant's snapshot and usage through on its first call and
+/// admits it without a retry; a restarted replica sees a running call's
 /// committed concurrency; and a policy change another replica writes
 /// applies once its notification reloads the snapshot.
 ///
 /// # Panics
 ///
-/// Panics when the fixture or a call fails, a cold call dispatches or is
-/// refused otherwise, or a limit applies differently.
+/// Panics when the fixture or a call fails, a cold call is refused or
+/// dispatches more than once, or a limit applies differently.
 #[tokio::test]
 async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
     let fixture = PgFixture::start().await.expect("fixture starts");
@@ -1296,26 +1275,11 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
     let call = || request("dep-a/a", None, Duration::from_secs(30));
 
     let cold = replica(&fixture, cold_dispatch.clone()).await;
-    let refused = GatewayInvocation::new(&cold)
+    cold_dispatch.push(Step::Return(completed(10, 5)));
+    GatewayInvocation::new(&cold)
         .invoke(&caller, call())
         .await
-        .expect_err("an unloaded tenant is refused");
-    assert!(
-        matches!(refused, WyrdError::ServiceUnavailable { .. }),
-        "{refused:?}"
-    );
-    cold_dispatch.push(Step::Return(completed(10, 5)));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match GatewayInvocation::new(&cold).invoke(&caller, call()).await {
-                Ok(_) => break,
-                Err(WyrdError::ServiceUnavailable { .. }) => tokio::task::yield_now().await,
-                Err(error) => panic!("a loading tenant is only refused as unavailable: {error:?}"),
-            }
-        }
-    })
-    .await
-    .expect("background work loads the tenant");
+        .expect("an unloaded tenant's first call reads through and is admitted");
     assert_eq!(
         cold_dispatch.seen(),
         ["dep-a"],
@@ -1361,13 +1325,14 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
 }
 
 /// A warm tenant whose covering limit cannot be checked because its shared
-/// usage is unusable is refused with the retryable 503 before dispatch, and
-/// the refusal is still recorded as one refused metadata row with the stable
-/// code and no attempts under the metadata policy, which captures no
-/// payload; once usage loads the next call runs.
+/// usage cannot be read is refused with the retryable 503 before dispatch,
+/// and the refusal is still recorded as one refused metadata row with the
+/// stable code and no attempts under the metadata policy, which captures no
+/// payload; once storage recovers the next call reads through and runs.
 ///
-/// The unusable usage is a replica whose snapshot was reloaded directly,
-/// without the usage synchronization `warm` also runs.
+/// The unreadable usage is a replica whose snapshot was reloaded directly,
+/// without the usage synchronization `warm` also runs, while the shared
+/// window table is renamed away.
 ///
 /// # Panics
 /// Panics when the fixture or a call fails, the refused call dispatches, or
@@ -1400,28 +1365,33 @@ async fn warm_unhealthy_policy_refusal_is_recorded() {
     assert!(snapshots.cached(tenant).is_some(), "the snapshot is warm");
     let caller = invoker(tenant, 1, [open_access()]);
     let call = || request("dep-a/a", None, Duration::from_secs(30));
+    let superuser = fixture.superuser_pool().expect("superuser pool");
+    let rename = |sql: &'static str| {
+        let superuser = superuser.clone();
+        async move {
+            sqlx::query(sql)
+                .execute(&superuser)
+                .await
+                .expect("usage window table renames");
+        }
+    };
+    rename("ALTER TABLE wyrd.gateway_usage_windows RENAME TO gateway_usage_windows_hidden").await;
     let refused = GatewayInvocation::new(&state)
         .invoke(&caller, call())
         .await
-        .expect_err("unusable usage refuses the covered call");
+        .expect_err("unreadable usage refuses the covered call");
     assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
     assert!(
         dispatch.seen().is_empty(),
         "a refused call never dispatches"
     );
 
+    rename("ALTER TABLE wyrd.gateway_usage_windows_hidden RENAME TO gateway_usage_windows").await;
     dispatch.push(Step::Return(completed(10, 5)));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match GatewayInvocation::new(&state).invoke(&caller, call()).await {
-                Ok(_) => break,
-                Err(WyrdError::ServiceUnavailable { .. }) => tokio::task::yield_now().await,
-                Err(error) => panic!("loading usage is only refused as unavailable: {error:?}"),
-            }
-        }
-    })
-    .await
-    .expect("background work loads the usage");
+    GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect("recovered storage admits the next call");
     assert_eq!(
         dispatch.seen(),
         ["dep-a"],
@@ -1644,49 +1614,26 @@ async fn gateway_drain_retries_usage_writes_until_commit_or_deadline() {
     );
 }
 
-/// The ledger fences replayed reservations, an abandoned expired reservation
-/// is never settled and so keeps counting at its full reserved cost, and a
-/// deadline-exceeded call captures unknown usage and cost and settles at the
-/// reservation.
+/// Another server's committed spend keeps counting after that server
+/// stops, and a deadline-exceeded call captures unknown usage and cost and
+/// keeps its full reserved cost.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test]
-async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
+async fn gateway_ledger_settles_unknown_cost_at_reservation() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let (state, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
     configure(&state, tenant, json!([]), daily_budget("0.01"), "reject").await;
     capture_metadata(&state, tenant).await;
-
-    let now = Utc::now();
-    let period_start = now
+    let day = Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .expect("midnight")
         .and_utc();
-    let abandoned_call = GatewayCallId::new_v7();
-    let abandoned = serde_json::to_value(GatewayAccountingEntryV1::BudgetReservationCreated {
-        entry_id: GatewayAccountingEntryId::new_v7(),
-        reservation_id: GatewayBudgetReservationId::new_v7(),
-        call_id: abandoned_call,
-        data_tenant_id: tenant,
-        subject: GatewayPolicySubject::Tenant,
-        reserved_cost: GatewayDecimal::new("0.005").expect("reserved"),
-        currency: CurrencyCode::new("USD").expect("currency"),
-        created_at: now - TimeDelta::seconds(2),
-        period_start,
-        period_end: period_start + TimeDelta::days(1),
-        expires_at: now - TimeDelta::seconds(1),
-    })
-    .expect("reservation encodes");
-    let kind = "budget_reservation_created";
-    assert!(append_raw(&fixture, tenant, kind, abandoned_call.as_uuid(), &abandoned).await);
-    assert!(
-        !append_raw(&fixture, tenant, kind, abandoned_call.as_uuid(), &abandoned).await,
-        "a replayed reservation is fenced"
-    );
+    seed_spend(&fixture, tenant, day, day + TimeDelta::days(1), "0.005").await;
 
     dispatch.push(Step::Hang);
     let error = GatewayInvocation::new(&state)
@@ -1702,12 +1649,6 @@ async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
     let call_id: GatewayCallId =
         serde_json::from_value(details["call_id"].clone()).expect("call id detail");
 
-    assert_eq!(
-        entries(&fixture, tenant, abandoned_call).await.len(),
-        1,
-        "an abandoned reservation stays unsettled"
-    );
-
     drain_gateway(&state).await;
     let row = captured(&scribe, call_id);
     assert_eq!(row["outcome"], "timed_out", "{row}");
@@ -1715,14 +1656,15 @@ async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
         row.get("usage").is_none() && row.get("cost").is_none(),
         "{row}"
     );
-    let ledger = entries(&fixture, tenant, call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.002");
-    assert_cost(released, "0");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.007").expect("cost"),
+        "the stopped server's spend plus the full 0.002 hold"
+    );
 }
 
 /// A reservation covers every billable `(candidate, deployment)` attempt, a
-/// longer period's reservation sharing the day's start never counts against the
+/// longer period's spend sharing the day's start never counts against the
 /// day budget, and a call that bills nothing releases its whole reservation.
 ///
 /// # Panics
@@ -1734,53 +1676,28 @@ async fn gateway_budget_reservations_cover_attempts_in_exact_periods() {
     let dispatch = Scripted::shared();
     let state = replica(&fixture, dispatch.clone()).await;
     configure(&state, tenant, json!([]), daily_budget("0.03"), "reject").await;
-    let now = Utc::now();
-    let day_start = now
+    let day = Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .expect("midnight")
         .and_utc();
-    let month_call = GatewayCallId::new_v7();
-    let month = serde_json::to_value(GatewayAccountingEntryV1::BudgetReservationCreated {
-        entry_id: GatewayAccountingEntryId::new_v7(),
-        reservation_id: GatewayBudgetReservationId::new_v7(),
-        call_id: month_call,
-        data_tenant_id: tenant,
-        subject: GatewayPolicySubject::Tenant,
-        reserved_cost: GatewayDecimal::new("0.025").expect("reserved"),
-        currency: CurrencyCode::new("USD").expect("currency"),
-        created_at: now,
-        period_start: day_start,
-        period_end: day_start + TimeDelta::days(31),
-        expires_at: now + TimeDelta::hours(1),
-    })
-    .expect("reservation encodes");
-    let kind = "budget_reservation_created";
-    assert!(append_raw(&fixture, tenant, kind, month_call.as_uuid(), &month).await);
+    seed_spend(&fixture, tenant, day, day + TimeDelta::days(31), "0.025").await;
+    warm(&state, [tenant]).await;
     let caller = invoker(tenant, 1, [open_access()]);
     let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(10));
 
     dispatch.push(Step::Return(failed(1000, 500)));
     dispatch.push(Step::Return(completed(1000, 500)));
-    let billed = GatewayInvocation::new(&state)
+    GatewayInvocation::new(&state)
         .invoke(&caller, bounded())
         .await
         .expect("the day budget ignores the longer period's spend");
     drain_gateway(&state).await;
-    let ledger = entries(&fixture, tenant, billed.call_id).await;
-    let reserved = ledger
-        .iter()
-        .find_map(|entry| match entry {
-            GatewayAccountingEntryV1::BudgetReservationCreated { reserved_cost, .. } => {
-                Some(reserved_cost)
-            }
-            _ => None,
-        })
-        .expect("reservation created");
-    assert_cost(reserved, "0.012");
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.012");
-    assert_cost(released, "0");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.012").expect("cost"),
+        "both billable attempts are charged"
+    );
 
     // A fresh replica attempts both deployments.
     let fresh = replica(&fixture, dispatch.clone()).await;
@@ -1791,18 +1708,17 @@ async fn gateway_budget_reservations_cover_attempts_in_exact_periods() {
         .invoke(&caller, bounded())
         .await
         .expect_err("no attempt reaches a provider");
-    let WyrdError::GatewayUpstreamUnavailable { details, .. } = &error else {
-        panic!("expected upstream unavailable: {error:?}");
-    };
-    let call_id: GatewayCallId =
-        serde_json::from_value(details["call_id"].clone()).expect("call id detail");
+    assert!(
+        matches!(error, WyrdError::GatewayUpstreamUnavailable { .. }),
+        "{error:?}"
+    );
     drain_gateway(&fresh).await;
-    let ledger = entries(&fixture, tenant, call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0");
-    assert_cost(released, "0.012");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.012").expect("cost"),
+        "an unbilled call releases its whole reservation"
+    );
     drain_gateway(&state).await;
-    drain_gateway(&fresh).await;
 }
 
 /// A token limit holds the call's bounded token exposure at admission so a
@@ -1892,7 +1808,6 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         catalog: None,
         usage_bound: Some(&usage_bound),
         admitted_at,
-        expires_at: admitted_at + TimeDelta::minutes(1),
     };
     let mut plan = CallPlan::new(
         &snapshot,
@@ -1902,7 +1817,10 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         None,
     );
     let ledger = GatewayLedger::new(state.gateway.usage());
-    let mut admission = ledger.admit(&call, &mut plan).expect("past admission");
+    let mut admission = ledger
+        .admit(&call, &mut plan)
+        .expect("past admission")
+        .expect("the view is current");
     let execution = CallExecution {
         outcome: GatewayCallOutcome::Succeeded,
         response: None,
@@ -2040,7 +1958,6 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             catalog: None,
             usage_bound: Some(&usage_bound),
             admitted_at,
-            expires_at: admitted_at + TimeDelta::minutes(1),
         };
         let mut plan = CallPlan::new(
             &snapshot,
@@ -2050,7 +1967,10 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             None,
         );
         let ledger = GatewayLedger::new(state.gateway.usage());
-        let mut admission = ledger.admit(&call, &mut plan).expect("admission");
+        let mut admission = ledger
+            .admit(&call, &mut plan)
+            .expect("admission")
+            .expect("the view is current");
         let mut accounted = Accounted::new(
             &call,
             &admission,
@@ -2103,7 +2023,7 @@ async fn race_admissions(limits: Value, budgets: Value) -> (usize, Vec<WyrdError
     let superuser = fixture.superuser_pool().expect("superuser pool");
     let mut barrier = superuser.begin().await.expect("barrier begins");
     sqlx::query(
-        "LOCK TABLE wyrd.gateway_accounting_entries, wyrd.gateway_usage_windows, \
+        "LOCK TABLE wyrd.gateway_usage_spend, wyrd.gateway_usage_windows, \
          wyrd.gateway_usage_concurrency IN SHARE MODE",
     )
     .execute(&mut *barrier)
@@ -6398,19 +6318,19 @@ async fn gateway_terminal_spans_classify_every_call_and_attempt() {
 /// counts a charge twice: a buffered call answers, and its request metric and
 /// published Metadata call row say `succeeded`, while persistence of its
 /// settlement is refused; the refused batch keeps its charges and the next
-/// synchronization commits each reservation entry once; a replayed
-/// (uncertain) write of the same absolute rows and entries adds nothing; two
+/// synchronization commits its spend total once; a replayed (uncertain)
+/// write of the same absolute rows and totals adds nothing; two
 /// servers' window tokens accumulate rather than overwrite; and a call ended
 /// by its deadline frees its local concurrency for the next call.
 ///
 /// Persistence is refused by a `NOT VALID` check constraint on the fixture's
-/// own database refusing reservation settlements.
+/// own database refusing any spend.
 ///
 /// # Panics
 ///
 /// Panics when a fixture or the fault fails, an answered call fails, or a
-/// metric series, published row, log line, persisted window, or ledger entry
-/// differs from those outcomes.
+/// metric series, published row, log line, persisted window, or spend
+/// total differs from those outcomes.
 #[tokio::test]
 async fn background_usage_reconciles_retries_and_remote_updates() {
     let recorder = SeriesRecorder::default();
@@ -6444,8 +6364,8 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
 
     let superuser = fixture.superuser_pool().expect("superuser pool");
     sqlx::query(
-        "ALTER TABLE wyrd.gateway_accounting_entries ADD CONSTRAINT settlement_fault \
-         CHECK (kind <> 'budget_reservation_settled') NOT VALID",
+        "ALTER TABLE wyrd.gateway_usage_spend ADD CONSTRAINT settlement_fault \
+         CHECK (spend = 0) NOT VALID",
     )
     .execute(&superuser)
     .await
@@ -6483,40 +6403,24 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
         row["outcome"] == "succeeded" && row["usage"].is_array(),
         "{row}"
     );
-    assert!(
-        !entries(&fixture, tenant, response.call_id)
-            .await
-            .iter()
-            .any(|entry| matches!(
-                entry,
-                GatewayAccountingEntryV1::BudgetReservationSettled { .. }
-            )),
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0").expect("cost"),
         "nothing settled is persisted while refused"
     );
 
-    sqlx::query("ALTER TABLE wyrd.gateway_accounting_entries DROP CONSTRAINT settlement_fault")
+    sqlx::query("ALTER TABLE wyrd.gateway_usage_spend DROP CONSTRAINT settlement_fault")
         .execute(&superuser)
         .await
         .expect("settlement fault removes");
     persist(&a).await;
     persist(&a).await;
-    let ledger = entries(&fixture, tenant, response.call_id).await;
-    assert!(
-        matches!(
-            ledger.as_slice(),
-            [
-                GatewayAccountingEntryV1::BudgetReservationCreated { .. },
-                GatewayAccountingEntryV1::BudgetReservationSettled { .. }
-            ]
-        ),
-        "the retried batch commits each entry once: {ledger:?}"
-    );
-    let (actual, _) = settlement(&ledger);
-    assert_cost(actual, "0.00006");
+    let settled = GatewayCost::parse("0.00006").expect("cost");
+    assert_eq!(day_spend(&fixture, tenant).await, settled, "committed once");
     assert_eq!(window_tokens(&fixture, tenant).await, 15);
 
-    // An uncertain commit is retried with the same absolute rows and entries.
-    let replayed = {
+    // An uncertain commit is retried with the same absolute rows and totals.
+    {
         let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
         let rows: Vec<(Uuid, chrono::DateTime<Utc>, i64, i64)> = sqlx::query_as(
             "SELECT server_id, window_start, requests, tokens FROM wyrd.gateway_usage_windows",
@@ -6528,18 +6432,13 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
         let key = serde_json::to_value((GatewayLimitSubject::Tenant, GatewayPolicyTarget::All))
             .expect("key encodes")
             .to_string();
-        let created: Value = sqlx::query_scalar(
-            "SELECT entry FROM wyrd.gateway_accounting_entries WHERE kind = 'budget_reservation_created'",
+        let spend: Vec<wyrd_sql::queries::gateway_admission::GatewayBudgetSpend> = sqlx::query_as(
+            "SELECT subject, period_start, period_end, spend::text AS spend \
+                 FROM wyrd.gateway_usage_spend",
         )
-        .fetch_one(&mut **conn.transaction())
+        .fetch_all(&mut **conn.transaction())
         .await
-        .expect("entry reads");
-        let entry_id: Uuid = sqlx::query_scalar(
-            "SELECT entry_id FROM wyrd.gateway_accounting_entries WHERE kind = 'budget_reservation_created'",
-        )
-        .fetch_one(&mut **conn.transaction())
-        .await
-        .expect("entry id reads");
+        .expect("spend reads");
         wyrd_sql::queries::gateway_admission::sync_gateway_usage(
             &mut conn,
             &wyrd_sql::queries::gateway_admission::GatewayUsageWrite {
@@ -6553,24 +6452,18 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
                 window_floor: window_start,
                 concurrency: &[],
                 concurrency_lease_seconds: 30.0,
-                entries: &[wyrd_sql::queries::gateway_admission::GatewayUsageEntry {
-                    entry_id: Uuid::now_v7(),
-                    call_id: response.call_id.as_uuid(),
-                    kind: "budget_reservation_created",
-                    entry: created,
-                }],
+                spend: &spend,
+                publish: true,
             },
         )
         .await
         .expect("replay writes");
         conn.commit().await.expect("replay commits");
-        entry_id
-    };
-    let ledger = entries(&fixture, tenant, response.call_id).await;
+    }
     assert_eq!(
-        ledger.len(),
-        2,
-        "a replayed reservation is fenced: {replayed}"
+        day_spend(&fixture, tenant).await,
+        settled,
+        "a replay adds no spend"
     );
     assert_eq!(
         window_tokens(&fixture, tenant).await,
@@ -7669,7 +7562,12 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
     assert_eq!(workloads.workload_bytes(Workload::Verification), 0);
 
     let custody = BodyCustody::new(state.resources.memory().charge_infallible(4096));
-    let clock = IngressClock::authenticated(None, std::time::Instant::now(), Some(custody.clone()));
+    let clock = IngressClock::authenticated(
+        None,
+        std::time::Instant::now(),
+        Some(custody.clone()),
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    );
     let running = tokio::spawn({
         let (state, caller) = (state.clone(), caller.clone());
         async move {

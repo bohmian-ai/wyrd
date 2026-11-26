@@ -1,23 +1,28 @@
-//! Durable proof that Gateway quota usage is counted once across a rolling
-//! deployment.
+//! Durable proof that Gateway quota usage and budget spend are counted once
+//! across servers and across the drained cutover from the call-linked
+//! reservation ledger.
 //!
-//! The previous release charges shared counters and leases through
-//! `wyrd.gateway_admit` and `wyrd.gateway_settle`; current servers persist
-//! absolute per-server rows through `sync_gateway_usage`. Each reader must
-//! count the other's committed usage once, and only its own tenant's.
+//! Each server persists absolute per-server rows through
+//! `sync_gateway_usage`; every reader counts the other servers' committed
+//! rows once, and only its own tenant's.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
+use sqlx::types::Json;
 use uuid::Uuid;
-use wyrd_dev_fixtures::pg::PgFixture;
+use wyrd_dev_fixtures::pg::{PgFixture, UnmigratedDatabase};
 use wyrd_spec::DataTenantId;
+use wyrd_spec::gateway::GatewayPolicySubject;
 use wyrd_sql::queries::gateway_admission::{
-    GatewayUsageConcurrency, GatewayUsageView, GatewayUsageWindow, GatewayUsageWrite,
-    sync_gateway_usage,
+    GatewayBudgetSpend, GatewayUsageConcurrency, GatewayUsageView, GatewayUsageWindow,
+    GatewayUsageWrite, sync_gateway_usage,
 };
 
 /// The one limit key these proofs charge.
 const KEY: &str = "k";
+
+/// Version of the migration immediately before the spend-total migration.
+const PRE_SPEND_VERSION: i64 = 20_261_126_020_000;
 
 /// Start of the minute containing now.
 ///
@@ -28,74 +33,35 @@ fn this_minute() -> DateTime<Utc> {
     DateTime::from_timestamp(now - now.rem_euclid(60), 0).expect("minute start is valid")
 }
 
-/// One previous-release limit document for [`KEY`].
-fn limit(requests: Option<u64>, concurrent: Option<u64>, hold: i64, lease: bool) -> Value {
-    json!([{
-        "key": KEY,
-        "requests": requests,
-        "tokens": null,
-        "concurrent": concurrent,
-        "hold": hold,
-        "lease": lease,
-    }])
-}
-
-/// Admits `call` against `limits` in `window` the way the previous release
-/// does, returning the exhausted keys and whether a budget was exceeded.
+/// Today's one-day budget period, `[midnight, midnight + 1 day)`.
 ///
 /// # Panics
-/// Panics when the tenant connection, the admission, or its commit fails.
-async fn old_admit(
-    fixture: &PgFixture,
-    tenant: DataTenantId,
-    call: Uuid,
-    window: DateTime<Utc>,
-    limits: Value,
-) -> (Vec<String>, bool) {
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let outcome = sqlx::query_as(
-        "SELECT * FROM wyrd.gateway_admit($1, $2, $3, now(), now() + interval '30 seconds', \
-         $4, '[]'::jsonb)",
-    )
-    .bind(tenant.as_uuid())
-    .bind(call)
-    .bind(window)
-    .bind(limits)
-    .fetch_one(&mut **conn.transaction())
-    .await
-    .expect("previous-release admission runs");
-    conn.commit().await.expect("admission commits");
-    outcome
+/// Never panics: midnight of the current date is a valid time.
+fn today() -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc();
+    (start, start + TimeDelta::days(1))
 }
 
-/// Settles `call` the way the previous release does: corrects its [`KEY`]
-/// token hold by `delta` and releases its leases.
-///
-/// # Panics
-/// Panics when the tenant connection, the settlement, or its commit fails.
-async fn old_settle(
-    fixture: &PgFixture,
-    tenant: DataTenantId,
-    call: Uuid,
-    window: DateTime<Utc>,
-    delta: i64,
-) {
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    sqlx::query("SELECT wyrd.gateway_settle($1, $2, $3, $4, now(), $5, '[]'::jsonb, true)")
-        .bind(tenant.as_uuid())
-        .bind(call)
-        .bind(window)
-        .bind(window - TimeDelta::minutes(1))
-        .bind(json!([{"key": KEY, "delta": delta}]))
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("previous-release settlement runs");
-    conn.commit().await.expect("settlement commits");
+/// A tenant budget's spend `total` in `period`.
+fn spend(
+    (period_start, period_end): (DateTime<Utc>, DateTime<Utc>),
+    total: &str,
+) -> GatewayBudgetSpend {
+    GatewayBudgetSpend {
+        subject: Json(GatewayPolicySubject::Tenant),
+        period_start,
+        period_end,
+        spend: total.to_owned(),
+    }
 }
 
-/// Persists `server`'s absolute `requests` and `tokens` in `window` and its
-/// `running` calls under [`KEY`] lasting `lease_seconds`, returning the
-/// committed shared view.
+/// Persists `server`'s absolute `requests` and `tokens` in `window`, its
+/// `running` calls under [`KEY`] lasting `lease_seconds`, and its `spend`
+/// totals, returning the committed shared view.
 ///
 /// # Panics
 /// Panics when the tenant connection, the synchronization, or its commit
@@ -107,6 +73,7 @@ async fn sync(
     window: DateTime<Utc>,
     (requests, tokens): (i64, i64),
     (running, lease_seconds): (i64, f64),
+    spend: &[GatewayBudgetSpend],
 ) -> GatewayUsageView {
     let windows = [GatewayUsageWindow {
         limit_key: KEY.to_owned(),
@@ -127,7 +94,8 @@ async fn sync(
             window_floor: window - TimeDelta::minutes(1),
             concurrency: if running > 0 { &concurrency } else { &[] },
             concurrency_lease_seconds: lease_seconds,
-            entries: &[],
+            spend,
+            publish: true,
         },
     )
     .await
@@ -152,15 +120,28 @@ fn counted(view: &GatewayUsageView, window: DateTime<Utc>) -> (i64, i64, i64) {
     (requests, tokens, running)
 }
 
-/// Previous-release and current usage are each counted once by both
-/// readers, settlement and expiry change each count once, and neither
-/// reader counts another tenant's usage.
+/// The spend totals of `rows`, as `(period_end, total)` pairs in order.
+fn totals(rows: &[GatewayBudgetSpend]) -> Vec<(DateTime<Utc>, String)> {
+    let mut totals: Vec<_> = rows
+        .iter()
+        .map(|row| (row.period_end, row.spend.clone()))
+        .collect();
+    totals.sort();
+    totals
+}
+
+/// Two servers' window, concurrency, and spend totals are each counted once
+/// by the other: a server's total replaces its own row, never adds to it or
+/// overwrites another server's, may decrease when a hold settles lower, and
+/// a server reads its own rows back separately; a read that does not
+/// publish writes nothing; ended periods are pruned; neither reader counts
+/// another tenant's usage.
 ///
 /// # Panics
 /// Panics when the fixture or a statement fails, or a reader counts usage
 /// other than once.
 #[tokio::test]
-async fn previous_and_current_usage_count_once_in_both_readers() {
+async fn gateway_cache_spend_server_totals() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let other = fixture
@@ -168,77 +149,359 @@ async fn previous_and_current_usage_count_once_in_both_readers() {
         .await
         .expect("other tenant seeds");
     let window = this_minute();
-    let (current, observer) = (Uuid::new_v4(), Uuid::new_v4());
-    let admitted = (Vec::new(), false);
-    let exhausted = (vec![KEY.to_owned()], false);
+    let day = today();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
 
-    let old_call = Uuid::new_v4();
-    let charge = limit(None, None, 5, true);
+    let view = sync(
+        &fixture,
+        tenant,
+        a,
+        window,
+        (2, 7),
+        (1, 30.0),
+        &[spend(day, "0.006")],
+    )
+    .await;
+    assert_eq!(counted(&view, window), (0, 0, 0), "a reads no other server");
+    assert_eq!(totals(&view.own), [(day.1, "0.006".to_owned())]);
+    let view = sync(
+        &fixture,
+        tenant,
+        b,
+        window,
+        (1, 3),
+        (1, 30.0),
+        &[spend(day, "0.004")],
+    )
+    .await;
+    assert_eq!(counted(&view, window), (2, 7, 1), "b counts a once");
+    assert_eq!(totals(&view.spend), [(day.1, "0.006".to_owned())]);
+
+    for _ in 0..2 {
+        let view = sync(
+            &fixture,
+            tenant,
+            a,
+            window,
+            (2, 7),
+            (1, 30.0),
+            &[spend(day, "0.006")],
+        )
+        .await;
+        assert_eq!(counted(&view, window), (1, 3, 1), "a counts b once");
+        assert_eq!(
+            totals(&view.spend),
+            [(day.1, "0.004".to_owned())],
+            "a excludes its own spend and counts b's once"
+        );
+    }
+    let view = sync(
+        &fixture,
+        tenant,
+        b,
+        window,
+        (1, 3),
+        (1, 30.0),
+        &[spend(day, "0.004")],
+    )
+    .await;
     assert_eq!(
-        old_admit(&fixture, tenant, old_call, window, charge).await,
-        admitted
-    );
-    let view = sync(&fixture, tenant, current, window, (2, 7), (1, 30.0)).await;
-    assert_eq!(
-        counted(&view, window),
-        (1, 5, 1),
-        "current reads the previous release"
-    );
-    let view = sync(&fixture, tenant, observer, window, (0, 0), (0, 30.0)).await;
-    assert_eq!(
-        counted(&view, window),
-        (3, 12, 2),
-        "each representation counts once"
+        totals(&view.spend),
+        [(day.1, "0.006".to_owned())],
+        "a replayed absolute total replaces, never adds"
     );
 
-    let requests = || limit(Some(4), None, 0, false);
-    let first = old_admit(&fixture, tenant, Uuid::new_v4(), window, requests()).await;
+    sync(
+        &fixture,
+        tenant,
+        a,
+        window,
+        (2, 7),
+        (0, 30.0),
+        &[spend(day, "0.002")],
+    )
+    .await;
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let view = sync_gateway_usage(
+        &mut conn,
+        &GatewayUsageWrite {
+            server_id: a,
+            windows: &[],
+            window_floor: window - TimeDelta::minutes(1),
+            concurrency: &[],
+            concurrency_lease_seconds: 30.0,
+            spend: &[spend(day, "0.009")],
+            publish: false,
+        },
+    )
+    .await
+    .expect("read-only synchronization");
+    conn.commit().await.expect("read commits");
     assert_eq!(
-        first, admitted,
-        "1 previous plus 2 current requests leave room under 4"
+        totals(&view.own),
+        [(day.1, "0.002".to_owned())],
+        "a read writes nothing"
     );
-    let second = old_admit(&fixture, tenant, Uuid::new_v4(), window, requests()).await;
+    let ended = (day.0 - TimeDelta::days(1), day.0);
+    let view = sync(
+        &fixture,
+        tenant,
+        b,
+        window,
+        (1, 3),
+        (1, 30.0),
+        &[spend(ended, "1")],
+    )
+    .await;
     assert_eq!(
-        second, exhausted,
-        "2 previous plus 2 current requests reach 4"
+        totals(&view.spend),
+        [(day.1, "0.002".to_owned())],
+        "a lower settled total replaces the hold; an ended period is not counted"
     );
-    let calls = limit(None, Some(2), 0, true);
-    let running = old_admit(&fixture, tenant, Uuid::new_v4(), window, calls).await;
-    assert_eq!(running, exhausted, "1 lease plus 1 current call reach 2");
+    assert_eq!(counted(&view, window), (2, 7, 0), "a's call ended");
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let ended_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wyrd.gateway_usage_spend WHERE period_end <= statement_timestamp()",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("ended rows read");
+    assert_eq!(ended_rows, 0, "ended periods are pruned");
+    drop(conn);
 
-    old_settle(&fixture, tenant, old_call, window, -5).await;
-    sync(&fixture, tenant, current, window, (2, 7), (0, 30.0)).await;
-    let view = sync(&fixture, tenant, observer, window, (0, 0), (0, 30.0)).await;
-    assert_eq!(
-        counted(&view, window),
-        (4, 7, 0),
-        "settlement releases the hold and lease, and the current call ended"
-    );
-
-    let one_call = || limit(None, Some(1), 0, true);
-    let leased = old_admit(&fixture, tenant, Uuid::new_v4(), window, one_call()).await;
-    assert_eq!(leased, admitted, "no call runs");
-    sync(&fixture, tenant, current, window, (2, 7), (1, 0.0)).await;
-    let two_calls = limit(None, Some(2), 0, true);
-    let beside = old_admit(&fixture, tenant, Uuid::new_v4(), window, two_calls).await;
-    assert_eq!(beside, admitted, "an expired current call is not counted");
-    let view = sync(&fixture, tenant, observer, window, (0, 0), (0, 30.0)).await;
-    assert_eq!(
-        counted(&view, window).2,
-        2,
-        "both leases count, the expired call does not"
-    );
-
-    let view = sync(&fixture, other, observer, window, (0, 0), (0, 30.0)).await;
+    let view = sync(&fixture, other, b, window, (0, 0), (0, 30.0), &[]).await;
     assert_eq!(
         counted(&view, window),
         (0, 0, 0),
         "another tenant reads nothing"
     );
-    let isolated = limit(Some(1), Some(1), 0, true);
-    let other_admit = old_admit(&fixture, other, Uuid::new_v4(), window, isolated).await;
-    assert_eq!(
-        other_admit, admitted,
-        "another tenant's admission counts nothing"
+    assert!(
+        view.spend.is_empty() && view.own.is_empty(),
+        "another tenant reads no spend"
     );
+}
+
+/// Inserts a tenant directly, as the platform does before any Gateway use.
+///
+/// # Panics
+/// Panics when the insert fails.
+async fn insert_tenant(pool: &sqlx::PgPool, tenant: DataTenantId, slug: &str) {
+    sqlx::query(
+        "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status) \
+         VALUES ($1, $2, $2, 'active')",
+    )
+    .bind(tenant.as_uuid())
+    .bind(slug)
+    .execute(pool)
+    .await
+    .expect("tenant inserts");
+}
+
+/// Appends one previous-release reservation document as the operator.
+///
+/// # Panics
+/// Panics when the append fails.
+async fn append_old(conn: &mut sqlx::PgConnection, tenant: DataTenantId, kind: &str, entry: Value) {
+    sqlx::query(
+        "INSERT INTO wyrd.gateway_accounting_entries \
+         (data_tenant_id, entry_id, call_id, kind, entry) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(kind)
+    .bind(entry)
+    .execute(conn)
+    .await
+    .expect("previous-release entry appends");
+}
+
+/// A previous-release reservation of `reserved` in `period`, settled at
+/// `actual` when given; returns its creation and settlement documents.
+fn old_reservation(
+    tenant: DataTenantId,
+    (start, end): (DateTime<Utc>, DateTime<Utc>),
+    reserved: &str,
+    actual: Option<&str>,
+) -> (Value, Option<Value>) {
+    let reservation = Uuid::now_v7();
+    let created = json!({"budget_reservation_created": {
+        "entry_id": Uuid::now_v7(),
+        "reservation_id": reservation,
+        "call_id": Uuid::now_v7(),
+        "data_tenant_id": tenant.as_uuid(),
+        "subject": "tenant",
+        "reserved_cost": reserved,
+        "currency": "USD",
+        "created_at": start,
+        "period_start": start,
+        "period_end": end,
+        "expires_at": end,
+    }});
+    let settled = actual.map(|actual| {
+        json!({"budget_reservation_settled": {
+            "entry_id": Uuid::now_v7(),
+            "reservation_id": reservation,
+            "call_id": Uuid::now_v7(),
+            "data_tenant_id": tenant.as_uuid(),
+            "actual_cost": actual,
+            "released_cost": "0",
+            "currency": "USD",
+            "settled_at": start,
+        }})
+    });
+    (created, settled)
+}
+
+/// The drained cutover folds each tenant's unfinished budget periods from
+/// the previous-release ledger into one aggregate under the reserved
+/// migration server, charging settled actual cost and otherwise the full
+/// reserved cost, so total spend is conserved; ended periods are not
+/// carried; the old ledger with its priced entry and pricing foreign key,
+/// and both old functions, are gone, and the price version the entry
+/// referenced is untouched.
+///
+/// The schema stops at the version before the migration, the ledger is
+/// staged there, and then the repository migration runs.
+///
+/// # Panics
+/// Panics when a migration or statement fails, or the migrated state
+/// differs from the conserved spend.
+#[tokio::test]
+async fn gateway_cache_spend_cutover() {
+    let database = UnmigratedDatabase::create()
+        .await
+        .expect("empty database creates");
+    let pool = database.migrator_pool();
+    let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
+    let day = today();
+    let month = (day.0, day.0 + TimeDelta::days(31));
+    let ended = (day.0 - TimeDelta::days(1), day.0);
+    {
+        let mut conn = pool.acquire().await.expect("migrator connects");
+        for statement in [
+            "CREATE SCHEMA IF NOT EXISTS platform",
+            "CREATE SCHEMA IF NOT EXISTS wyrd",
+            "SET search_path TO wyrd, platform, public",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *conn)
+                .await
+                .expect("migration bootstrap runs");
+        }
+        sqlx::migrate!("./migrations")
+            .run_to(PRE_SPEND_VERSION, &mut *conn)
+            .await
+            .expect("migrates through the version before the spend totals");
+        conn.close().await.expect("bootstrap connection closes");
+    }
+    insert_tenant(pool, tenant, "spend-cutover").await;
+    insert_tenant(pool, other, "spend-cutover-other").await;
+    {
+        let mut tx = pool.begin().await.expect("seed begins");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *tx)
+            .await
+            .expect("operator session");
+        let staged = [
+            (tenant, day, "0.010", Some("0.004")),
+            (tenant, day, "0.003", None),
+            (tenant, month, "0.020", Some("0.025")),
+            (tenant, ended, "5", None),
+            (other, day, "0.007", None),
+        ];
+        for (owner, period, reserved, actual) in staged {
+            let (created, settled) = old_reservation(owner, period, reserved, actual);
+            append_old(&mut tx, owner, "budget_reservation_created", created).await;
+            if let Some(settled) = settled {
+                append_old(&mut tx, owner, "budget_reservation_settled", settled).await;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_model_pricing \
+             (data_tenant_id, deployment, model, version, effective_at, active, entry) \
+             VALUES ($1, 'dep', 'm', 'v1', now(), true, '{}')",
+        )
+        .bind(tenant.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("price version seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_accounting_entries \
+             (data_tenant_id, entry_id, call_id, kind, deployment, model, pricing_version, entry) \
+             VALUES ($1, $2, $3, 'attempt_accounted', 'dep', 'm', 'v1', '{}')",
+        )
+        .bind(tenant.as_uuid())
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await
+        .expect("priced entry appends");
+        tx.commit().await.expect("seed commits");
+    }
+
+    let mut lease = wyrd_sql::OperatorPool::from(pool.clone())
+        .migration_lease(wyrd_sql::MIGRATION_LEASE_WAIT)
+        .await
+        .expect("migration lease");
+    let migrated = wyrd_sql::migrate(&mut lease).await;
+    lease.release().await.expect("lease releases");
+    migrated.expect("the spend migration folds the ledger");
+
+    let mut tx = pool.begin().await.expect("read begins");
+    sqlx::query("SET LOCAL app.operator = 'on'")
+        .execute(&mut *tx)
+        .await
+        .expect("operator session");
+    let rows: Vec<(Uuid, Value, DateTime<Utc>, DateTime<Utc>, Uuid, String)> = sqlx::query_as(
+        "SELECT data_tenant_id, subject, period_start, period_end, server_id, spend::text \
+           FROM wyrd.gateway_usage_spend ORDER BY data_tenant_id = $1 DESC, period_end",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .expect("spend reads");
+    let migration = Uuid::from_u128(1);
+    let row = |owner: DataTenantId, (start, end): (DateTime<Utc>, DateTime<Utc>), total: &str| {
+        (
+            owner.as_uuid(),
+            json!("tenant"),
+            start,
+            end,
+            migration,
+            total.to_owned(),
+        )
+    };
+    let mut expected = vec![
+        row(tenant, day, "0.007"),
+        row(tenant, month, "0.025"),
+        row(other, day, "0.007"),
+    ];
+    expected.sort_by_key(|r| (r.0 != tenant.as_uuid(), r.3));
+    assert_eq!(
+        rows, expected,
+        "settled actual plus unsettled reserve, per tenant and period"
+    );
+
+    let (ledger, admit, settle): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT to_regclass('wyrd.gateway_accounting_entries')::text, \
+                to_regprocedure('wyrd.gateway_admit(uuid,uuid,timestamptz,timestamptz,timestamptz,jsonb,jsonb)')::text, \
+                to_regprocedure('wyrd.gateway_settle(uuid,uuid,timestamptz,timestamptz,timestamptz,jsonb,jsonb,boolean)')::text",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("catalog reads");
+    assert_eq!(
+        (ledger, admit, settle),
+        (None, None, None),
+        "the old ledger and functions are gone"
+    );
+    let prices: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wyrd.gateway_model_pricing WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .expect("prices read");
+    assert_eq!(prices, 1, "the referenced price version is untouched");
 }

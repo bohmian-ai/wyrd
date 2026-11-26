@@ -17,7 +17,8 @@ use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
 use super::catalog::CATALOG_CHANNEL;
-use super::snapshots::CARD_CHANNEL;
+use super::snapshots::{CARD_CHANNEL, SNAPSHOT_CHANNEL};
+use super::usage::USAGE_CHANNEL;
 use super::{
     GatewayApiKeys, GatewayPriceCatalogs, GatewayRecorder, GatewaySnapshots, GatewayUsage,
 };
@@ -177,7 +178,10 @@ impl Gateway {
     /// kinds and its API-key exchanges that selected a workload root; a
     /// payload naming no tenant, or a listener reset, drops them all. A
     /// catalog listener on [`CATALOG_CHANNEL`] queues adoption of the latest
-    /// stored price catalog revision on each change and reconnect.
+    /// stored price catalog revision on each change and reconnect, and a
+    /// usage listener on [`USAGE_CHANNEL`] makes a tenant's shared usage view
+    /// due for a read when another server's usage of it commits, and every
+    /// retained tenant's on reconnect.
     pub(crate) fn refresh_worker(
         &self,
         postgres: &WyrdPostgres,
@@ -204,33 +208,37 @@ impl Gateway {
                         }
                     }
                 };
-                let card_listener = postgres.listener(CARD_CHANNEL);
-                let cards = card_listener.watch(
+                // One connection hears every Gateway cache's channel, so
+                // snapshots serve only while all of them are heard.
+                let listener = postgres
+                    .listener(SNAPSHOT_CHANNEL)
+                    .with_channel(CARD_CHANNEL)
+                    .with_channel(CATALOG_CHANNEL)
+                    .with_channel(USAGE_CHANNEL);
+                let changes = listener.watch_channels(
                     shutdown.clone(),
                     |live| {
+                        snapshots.reset(live);
                         snapshots.cards_listening(live);
                         api_keys.evict_all();
-                    },
-                    |payload| match snapshots.cards_changed(payload) {
-                        Some(tenant) => api_keys.evict_tenant(tenant, true),
-                        None => api_keys.evict_all(),
-                    },
-                );
-                let catalog_listener = postgres.listener(CATALOG_CHANNEL);
-                let catalog_changes = catalog_listener.watch(
-                    shutdown.clone(),
-                    |live| {
                         if live {
                             catalogs.changed();
                         }
+                        usage.listening(live);
                     },
-                    |_| catalogs.changed(),
+                    |channel, payload| match channel {
+                        SNAPSHOT_CHANNEL => snapshots.invalidate(payload),
+                        CARD_CHANNEL => match snapshots.cards_changed(payload) {
+                            Some(tenant) => api_keys.evict_tenant(tenant, true),
+                            None => api_keys.evict_all(),
+                        },
+                        CATALOG_CHANNEL => catalogs.changed(),
+                        _ => usage.changed(payload),
+                    },
                 );
                 tokio::select! {
                     () = shutdown.cancelled() => {}
-                    () = snapshots.watch(&postgres, shutdown.clone()) => {}
-                    () = cards => {}
-                    () = catalog_changes => {}
+                    () = changes => {}
                     () = usage.run(&postgres, shutdown.clone()) => {}
                     () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}

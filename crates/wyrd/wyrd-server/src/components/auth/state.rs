@@ -142,20 +142,25 @@ impl ServerAuth {
         (
             "authorization_cache",
             Box::pin(async move {
-                let listener = postgres.listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL);
-                let listen = listener.watch(
+                let listener = postgres
+                    .listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL)
+                    .with_channel(crate::components::gateway::CARD_CHANNEL);
+                let listen = listener.watch_channels(
                     shutdown.clone(),
-                    |_| api_keys.evict_all(),
-                    |payload| match authority.notify(payload) {
-                        Some(tenant) => api_keys.evict_tenant(tenant, false),
-                        None => api_keys.evict_all(),
+                    |live| {
+                        api_keys.evict_all();
+                        authority.cards_listening(live);
                     },
-                );
-                let card_listener = postgres.listener(crate::components::gateway::CARD_CHANNEL);
-                let cards = card_listener.watch(
-                    shutdown.clone(),
-                    |live| authority.cards_listening(live),
-                    |payload| authority.cards_changed(payload),
+                    |channel, payload| {
+                        if channel == crate::components::gateway::CARD_CHANNEL {
+                            authority.cards_changed(payload);
+                            return;
+                        }
+                        match authority.notify(payload) {
+                            Some(tenant) => api_keys.evict_tenant(tenant, false),
+                            None => api_keys.evict_all(),
+                        }
+                    },
                 );
                 let confirm = async {
                     let mut ticks = tokio::time::interval(wyrd_auth::authority::CONFIRM_INTERVAL);
@@ -168,7 +173,6 @@ impl ServerAuth {
                 tokio::select! {
                     () = shutdown.cancelled() => {}
                     () = listen => {}
-                    () = cards => {}
                     () = confirm => {}
                 }
             }),

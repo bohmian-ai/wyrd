@@ -771,12 +771,15 @@ impl<'a> GatewayAdministration<'a> {
     /// for every model the tenant prices or lists on a deployment, quota
     /// consumption, deployment cooldown, and metadata recording health.
     ///
-    /// Reads memory and the cached snapshot only; no provider or catalog is
-    /// contacted. Values the replica does not hold are null.
+    /// Reads memory and the cached snapshot, reading each through once on a
+    /// miss, including the shared usage view of a tenant with limits or
+    /// budgets; no provider or catalog is contacted. Values the replica does
+    /// not hold are null.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:read`, and
-    /// `ServiceUnavailable` or `Internal` when the snapshot cannot load.
+    /// `ServiceUnavailable` or `Internal` when the snapshot or usage view
+    /// cannot load.
     pub async fn status(&self, caller: &Caller) -> Result<GatewayStatusView, WyrdError> {
         audit::authorize(
             self.state,
@@ -791,6 +794,9 @@ impl<'a> GatewayAdministration<'a> {
         let now = chrono::Utc::now();
         let active = gateway.catalogs().active();
         let governance = &snapshot.governance;
+        if !governance.limits.is_empty() || !governance.budgets.is_empty() {
+            gateway.usage().ready(self.postgres.wyrd(), tenant).await?;
+        }
         let analytics = PriceBook::new(governance, &snapshot.deployments, active.as_deref());
         let enforcement = PriceBook::new(
             governance,

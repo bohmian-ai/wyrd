@@ -153,7 +153,15 @@ test("table configuration preserves versions and values", async ({ server }) => 
   const described = await scored.describeTable("bifrost.datasets", "scored");
   expect(described.table_version).toBe(1n);
   // The managed envelope is its own class, every column in stored order, never a user field.
-  const envelope = ["workload_card_uid", "subject_card_uid", "run_id", "sub_principal_id", "act_principal_id", "wyrd_request_id", "wyrd_ingested_at"];
+  const envelope = [
+    "workload_card_uid",
+    "subject_card_uid",
+    "run_id",
+    "sub_principal_id",
+    "act_principal_id",
+    "wyrd_request_id",
+    "wyrd_ingested_at",
+  ];
   expect(described.envelope_fields.map((field) => field.name)).toEqual(envelope);
   expect(described.user_fields.filter((field) => envelope.includes(field.name))).toEqual([]);
 

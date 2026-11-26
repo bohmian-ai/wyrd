@@ -17,6 +17,7 @@ from wyrd.testing import WyrdTestServer, cli
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
+    from wyrd.gateway_admin import DeploymentTarget
     from wyrd.observe import Run
 
 from .gateway.support import PROVIDER_KEY, calls, deploy
@@ -178,7 +179,7 @@ def test_status_reports_the_request_quota_a_refused_call_met(
 ) -> None:
     deploy(server, "openai", name="openai-limited")
     gateway = Gateway(admin)
-    target = {"deployment": {"deployment": "openai-limited"}}
+    target: DeploymentTarget = {"deployment": {"deployment": "openai-limited"}}
     gateway.put_governance_policy(
         {
             "limits": [

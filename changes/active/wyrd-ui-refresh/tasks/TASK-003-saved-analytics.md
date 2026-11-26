@@ -256,7 +256,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: same journey. Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4), each under its own workload, both with the same agent component. The declared CTE stat reads `2` on 1.0.0, `4` on 2.0.0 and `0` on the new 2.1.0: the execution's `selections.scope.service_uid` restricts every scan to the exact release. Joins, subqueries and CTEs: Oracle unit `service_scoped_reads_see_only_the_selected_population` (`cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/service_scoped_reads_see_only_the_selected_population/)'`). Attachment refusal: create or update with a family association plans the query once (EXPLAIN with a stand-in population, nothing executed) and refuses a source without population columns with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`. Limit: every admitted `bifrost.*` source carries the managed population columns, and table functions are refused at admission, so no real source reaches that refusal. `pg_analytics::unsaved_definitions_run_in_one_request` pins that a family-associated `generate_series` query and a spans query both save. The refusal is proven at the Oracle unit plus its wiring.
+Evidence: same journey. Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4), each under its own workload, both declaring the same agent component; one span per trace names that agent as `subject_card_uid`. A row belongs when `workload_card_uid` is the release or `subject_card_uid` is one of its declared components (r1 population ruling: one OR predicate per scan). The declared CTE stat reads `4` on 1.0.0 (2 own + 2 agent spans of 2.0.0), `5` on 2.0.0 (4 + 1) and `3` on the new 2.1.0 (its declared agent's spans only): the execution's `selections.scope.service_uid` restricts every scan to that population. The Oracle unit adds a table carrying both columns: a row whose workload is another release but whose subject is a declared component is included, a row matching neither is not. Joins, subqueries and CTEs: Oracle unit `service_scoped_reads_see_only_the_selected_population` (`cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/service_scoped_reads_see_only_the_selected_population/)'`). Attachment refusal: create or update with a family association plans the query once (EXPLAIN with a stand-in population, nothing executed) and refuses a source without population columns with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`. Limit: every admitted `bifrost.*` source carries the managed population columns, and table functions are refused at admission, so no real source reaches that refusal. `pg_analytics::unsaved_definitions_run_in_one_request` pins that a family-associated `generate_series` query and a spans query both save. The refusal is proven at the Oracle unit plus its wiring.
 
 ### S03d — Query handoff
 
@@ -342,10 +342,11 @@ Measured by the journey's request tap (BFF → server, `/v1/analytics*` and `/v1
 
 | Interaction | Server requests | Bifrost reads |
 |---|---|---|
-| Open the Charts tab, no family dashboard | `GET /analytics/assets?kind=dashboard&service_uid=…` and `POST /analytics/dashboards/execute`, concurrent | one execution: built-ins, metrics and declared charts, scoped to the exact release |
-| Open the Charts tab, with a family dashboard | as above, then `POST /analytics/dashboards/{id}/execute` | two executions, both scoped |
+| Open the Charts tab, no family dashboard | `GET /analytics/assets?kind=dashboard&service_uid=…` and `POST /analytics/dashboards/execute` (one per 24 panels: built-ins and metrics plus 20 declared charts in the first), concurrent | 4 + distinct declared reads; the journey measures 5 Bifrost read decisions for 1 declared chart |
+| Open the Charts tab, with a family dashboard | as above; the family `POST /analytics/dashboards/{id}/execute` starts when the list answers, beside the unsaved execution | plus the family's distinct reads; the journey measures 6 |
 | Change range | one reload, as above | as above |
-| + New chart, Edit (editor open) | none | 0 |
+| + New chart, Edit (editor open, fields edited) | none | 0 (journey: no tapped request) |
+| Preview in the editor | one `POST /analytics/execute`, scoped to the release | 1 (journey-measured) |
 | Save to family | `POST /analytics/assets` (chart), `GET` + `PUT` (or `POST` on first chart) of the family dashboard, then one reload | one EXPLAIN per associated create/update, then the reload |
 | Save a declared edit | `GET /cards/…`, `POST /cards` (next minor), then the new version's load | as a load |
 | Open in Query | none until Query runs | 0 |
@@ -359,7 +360,7 @@ Mock differences (coordinator rulings recorded in implementation-plan.md):
 6. A "Saved to the {family} family" section shows the family dashboard's charts (diff 6, accepted).
 7. The population note names `workload_card_uid`, or `subject_card_uid` among the components, as the server applies it (diff 7, accepted).
 8. There is no NEEDS ATTENTION pill on the header (TASK-001 ruling).
-9. The mock places the declared charts two per row with the edited one outlined; production uses the shared grid, and the Edit button sits under each declared chart.
+9. Declared charts follow the mock's proportions (r1 FIND-11): a wrapping row where a chart takes `flex: 2` with a 320px minimum and a stat `flex: 1` with a 200px minimum; the edited one is outlined and the Edit button sits under each declared chart.
 
 ### Dashboards UI: page → queries and mock differences
 
@@ -377,6 +378,32 @@ Measured by the journey's request tap (BFF → server, `/v1/analytics*` and `/v1
 | Chart preview | one `POST /analytics/execute` | one read |
 
 Mock differences: there is no approved Dashboards mock. The pages are composed only from existing vocabulary (Observe crumbs/tabs, console list/table/drawer, TimePicker, WyrdView, Chart). Ruling requested at the midpoint check-in; pending. Screenshots: light and dark at 1280 and 390 for library, view and edit (captured by the journey with `WYRD_UI_CAPTURE_DIR`). The journey's Spare panel binds a timestamp as a bar's x and shows the per-panel validation error beside working panels.
+
+## r1 remediation
+
+Review records: `review/TASK-003-r1/` (verdict.md, findings-validation.md) and the coordinator's dispositions.
+
+| Finding | Disposition | Change | Proof |
+|---|---|---|---|
+| Population | Fix to the union in REQ-010 and the design | Oracle `restrict_service_population` adds one predicate per scan: `workload_card_uid = release OR subject_card_uid IN components`, using whichever column the table has, refusing a table with neither; `bifrost-design.md` and the Query page say the same | Oracle unit `service_scoped_reads_see_only_the_selected_population` (both-columns table, rows 1/2/4 kept); browser S03c stats 4/5/3 |
+| FIND-1 | Fix | `RangeSpec::resolve` parses the suffix with `strip_suffix` over ASCII `m`/`h`/`d` and 1–5 ASCII digits, no leading zero; never slices bytes | spec unit `wire_shape_and_bucket_rule` (`"é"`, `"1é"`, `"+5m"`, `"100000d"`, …); `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions` creates `default_range.last: "1é"` → 400 `WYRD_ANALYTICS_400_INVALID_DEFINITION`, list empty |
+| FIND-2 | Fix | server `conform` applies the UI `shapeChart` rules: temporal x and numeric y for timeseries, text x for bar, text series, one numeric column and at most one row for a stat | unit `schema_drift_is_reported_without_touching_the_definition`; `pg_analytics::unsaved_definitions_run_in_one_request`: integer x → `x column "n" is Int64`, a two-row stat → `a stat reads one row; the result has 2`, a one-row stat populates. Journey fixtures now select `max(wyrd_ingested_at) AS t` |
+| FIND-3 | Fix | `update` first runs the audited `bifrost_query:read` save check, as create does | `pg_analytics::archive_blocks_new_placements_and_recovery_grants_no_data`: the recovering analytics manager PUTs → 403, revision stays 1 |
+| FIND-4 | Fix | `check_references` counts the base revision's placements per archived pin; an update may keep that many, never add one | `pg_analytics::an_update_keeps_archived_placements_but_adds_none`: rearranged archived placement → revision 2; adding a second placement → 409 `WYRD_ANALYTICS_409_ASSET_ARCHIVED`, definition unchanged |
+| FIND-5 | Fix | grant traversal keys on `(asset, revision)`, so two pinned revisions of one chart contribute both query trees | `pg_analytics::sharing_never_publishes_a_private_dependency`: the recipient reads the chart and its current query; a dashboard pinning revisions 1 and 2 → 409 naming only the older query; with dependencies it is shared |
+| FIND-6 | Fix | a declared edit keeps the chart's own typed bindings while its SQL is unchanged (`editedBindings`); new SQL that would drop a typed variable is refused with 400 and nothing registers; the editor lists typed binds as `name: type = default · declared` | unit `service-charts.test.ts`; browser S05a: the declared stat binds `offset: integer = 0`; changing its SQL → alert, no version; a title-only edit registers 2.1.0 with the identical query and bindings |
+| FIND-7 | Fix | `chartsDefinitions` batches built-ins and every declared chart into executions of at most 24 panels; no declaration is dropped; a later batch's refusal is shown in place of its charts | unit: 20 declared → `[24]`, 21 → `[24, 1]` with `declared-20` in the second |
+| FIND-8 | Fix | `run_panels` memoizes each exact saved chart and saved query pin within the request | `pg_analytics::dashboard_panels_run_independently_as_the_viewer`: a chart placed three times → 4 `analytics.dashboard.execute` decisions (dashboard + 3 distinct charts) |
+| FIND-9 | Fix | the family execution chains from the list, beside the unsaved execution | browser load counts unchanged (one list, two executes) |
+| FIND-10 | Rejected by ruling | the cost total stays summed from the fetched buckets | — |
+| FIND-11 | Fix | mock proportions for declared panels (mock difference 9) | captures `core-service-charts-*` and `core-service-charts-editor-*` at 320/390/768/1000/1440, light and dark |
+| FIND-12 | Fix | the editor's Preview reuses the dashboards preview route, which now forwards an optional `scope`; it runs once in the release's scope and never gates saving | browser: + New chart Preview draws the chart with 1 read and one `POST /v1/analytics/execute`; a declared edit mapping `y: missing` previews `y column "missing" is not in the result` and changes nothing |
+| FIND-13 | Narrowed: query counts only | the TS harness gains one probe, `bifrostReadDecisionCount`, over the existing Rust `bifrost_read_decision_count` | browser: 5 reads per load, 6 with the family dashboard, 0 for editor open/fill, 1 per Preview. Cap test `components::analytics::service::tests::panel_reads_never_exceed_the_concurrency_cap` passed |
+| FIND-14 | Fix | Python `Analytics.list` takes keyword-only `kind`, `service_family`, `service_uid` | `test_saved_analytics.py::test_a_release_reader_lists_its_family_assets` |
+| FIND-15 | Narrowed | precise TypedDicts for the shapes this task added | `mise run py:lints` (stub check) |
+| FIND-16 | Fix | rustdoc with `# Errors` on every new fallible item, private helpers included; `# Panics` on the spec test helper | review of the diff |
+
+Merge of `change/wyrd-ui-refresh` (TASK-007): `QueryArguments` keeps both `population` and `profile`; the analytics read runs unprofiled. TASK-007's Query workbench now carries `service_uid` in its state (`readQuery`/`writeQuery`), shows the population note, and a Run with it executes as a scoped draft query through `/analytics/execute`; the browser journey runs the handed-off query and reads `chart-desk@2.0.0 · 1 declared component`. The MCP discovery list has 80 tools, including `bifrost.query_profile` and `gateway.get_status` before `gateway.get_capture_policy`.
 
 ## Verification and handoff
 

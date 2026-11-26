@@ -1706,7 +1706,7 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
 });
 
-import { EXAMPLES, rangeBinds, readQuery, workbenchReads, writeQuery } from '$lib/query-host';
+import { EXAMPLES, chartDefinition, queryDefinition, rangeBinds, readQuery, reopened, workbenchReads, writeQuery } from '$lib/query-host';
 import { computeRanking, insights, layout, statistics } from '$lib/query-profile';
 import { actions as queryActions, load as loadQuery } from '../routes/t/[tenantKey]/query/+page.server';
 import QueryPage from '../routes/t/[tenantKey]/query/+page.svelte';
@@ -1800,6 +1800,44 @@ test('Query state round-trips through the URL, and an example binds its range', 
   expect(readQuery(new URL(`http://ui.test/t/acme/query?sql=SELECT+%241%2C%242&params=${encodeURIComponent('["2026-10-19T00:00:00.000Z","2026-10-19T12:00:00.000Z"]')}`), now).range).toEqual({ from: '2026-10-19T00:00:00.000Z', to: '2026-10-19T12:00:00.000Z' });
   // A foreign back link, an unknown limit, view or request id fall back to the defaults.
   expect(readQuery(new URL('http://ui.test/t/acme/query?back=https%3A%2F%2Fevil.test&limit=7&view=x&request=nope'), now)).toMatchObject({ back: undefined, limit: 1000, view: 'table', request: undefined });
+});
+
+test('Query save: the work becomes a shared saved query or chart and reopens with the same binds and chart', () => {
+  // Range-following binds keep their roles; every other bind is a typed variable whose default is its value.
+  const ranged = queryDefinition('SELECT $1, $2, $3, $4', ['2026-10-19T00:00:00.000Z', '2026-10-19T12:00:00.000Z', '5 minutes', 7], true);
+  expect(ranged).toEqual({
+    sql: 'SELECT $1, $2, $3, $4',
+    parameters: [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }, { binding: 'variable', name: 'p4', value_type: 'integer', default: 7 }]
+  });
+  const exact = queryDefinition('SELECT $1, $2, $3', ['42', 1.5, true], false);
+  expect(exact.parameters).toEqual([
+    { binding: 'variable', name: 'p1', value_type: 'string', default: '42' },
+    { binding: 'variable', name: 'p2', value_type: 'float', default: 1.5 },
+    { binding: 'variable', name: 'p3', value_type: 'boolean', default: true }
+  ]);
+  // A chart carries only its type's fields and its query inline.
+  const chart = chartDefinition({ type: 'stat', y: ['n'], unit: 'ms', title: 'Latency' }, exact);
+  expect(chart).toEqual({ visualization: { type: 'stat', y: 'n' }, unit: 'ms', query: { inline: exact } });
+  expect(chartDefinition({ type: 'bar', x: 'service_name', y: ['spans'], series: 'ignored', unit: '', title: 'By service' }, exact).visualization).toEqual({ type: 'bar', x: 'service_name', y: ['spans'] });
+
+  // Reopening gives back the SQL, the binds and the chart; range roles wait for the page's range.
+  const asset = (kind: 'query' | 'chart', spec: unknown) => ({ summary: { id: REQUEST }, revision: 3, title: 'Latency', definition: { kind, spec } }) as never;
+  expect(reopened(asset('chart', chart), exact)).toEqual({
+    id: REQUEST,
+    kind: 'chart',
+    revision: 3,
+    title: 'Latency',
+    sql: 'SELECT $1, $2, $3',
+    params: ['42', 1.5, true],
+    ranged: false,
+    chart: { type: 'stat', y: ['n'], unit: 'ms', title: 'Latency' }
+  });
+  expect(reopened(asset('query', ranged), ranged)).toMatchObject({ kind: 'query', ranged: true, params: [null, null, null, 7] });
+  // The reopened asset is part of the URL state.
+  const opened = readQuery(new URL(`http://ui.test/t/acme/query?asset=${REQUEST}`));
+  expect(opened.asset).toBe(REQUEST);
+  expect(writeQuery(opened).get('asset')).toBe(REQUEST);
+  expect(readQuery(new URL('http://ui.test/t/acme/query?asset=nope')).asset).toBeUndefined();
 });
 
 test('Query reads: the page never runs SQL, a run sends one profiled bounded query, and views read nothing', async () => {

@@ -5057,6 +5057,94 @@ test('the Query workbench keeps authored SQL, typed binds and chart settings acr
   expect(runs).toHaveLength(1);
 });
 
+test('the Query workbench saves its work as shared queries and charts, reopens them exactly, and keeps a stale draft', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  const runs: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/run') && runs.push(request.url()));
+  const at = (search: Record<string, string>) => `${ui.base}/t/${TENANT}/query?${new URLSearchParams({ from: RANGE.from, to: RANGE.to, ...search })}`;
+  const save = page.getByRole('form', { name: 'Save' });
+  const ran = page.getByRole('status').filter({ hasText: /✓ success · 1 rows/ });
+  const views = page.getByRole('navigation', { name: 'Result views' });
+  const settings = page.getByRole('form', { name: 'Chart settings' });
+
+  // Authored SQL with one typed bind, run once.
+  await page.goto(at({}));
+  const sql = 'SELECT count(*) + $1 AS spans FROM bifrost.traces.spans';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(sql);
+  await page.getByLabel('Bind $1 type').selectOption('number');
+  await page.getByLabel('Bind $1', { exact: true }).fill('2');
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => ran.count(), { timeout: 30_000 }).toBe(1);
+
+  // Save query: a shared saved query whose definition is the exact SQL and its typed variable; the address names it.
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await save.getByLabel('Title').fill('Span count');
+  await save.getByRole('button', { name: 'Save query' }).click();
+  await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Span count · query revision 1');
+  await expect.poll(() => new URL(page.url()).searchParams.get('asset')).toBeTruthy();
+  const queryId = new URL(page.url()).searchParams.get('asset') as string;
+  const stored = await analytics.get(queryId);
+  expect([stored.title, stored.revision]).toEqual(['Span count', 1]);
+  expect(stored.definition).toEqual({ kind: 'query', spec: { sql, parameters: [{ binding: 'variable', name: 'p1', value_type: 'integer', default: 2 }] } });
+
+  // Reopening it by address alone restores the SQL and its typed bind from the server, running nothing.
+  const before = runs.length;
+  await page.goto(at({ asset: queryId }));
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(sql);
+  expect([await page.getByLabel('Bind $1 type').inputValue(), await page.getByLabel('Bind $1', { exact: true }).inputValue()]).toEqual(['number', '2']);
+  expect(runs.length).toBe(before);
+
+  // An edit saves as the next revision of the same query.
+  const edited = 'SELECT count(*) + $1 AS spans, 1 AS one FROM bifrost.traces.spans';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(edited);
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await save.getByRole('button', { name: 'Save query revision' }).click();
+  await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Span count · query revision 2');
+  expect((await analytics.get(queryId)).definition).toMatchObject({ kind: 'query', spec: { sql: edited } });
+
+  // Someone else saves it meanwhile: this save is refused and the draft stays on the page and in the address.
+  await analytics.update(queryId, { base_revision: 2, title: 'Span count', definition: stored.definition });
+  const draft = 'SELECT count(*) + $1 AS spans, 2 AS two FROM bifrost.traces.spans';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(draft);
+  await save.getByRole('button', { name: 'Save query revision' }).click();
+  await expect.poll(() => save.getByRole('alert').textContent()).toContain('saved by someone else since you opened it; your draft is kept');
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(draft);
+  await expect.poll(() => new URL(page.url()).searchParams.get('sql')).toBe(draft);
+  const kept = await analytics.get(queryId);
+  expect([kept.revision, kept.definition]).toEqual([3, stored.definition]);
+
+  // Save chart: the result's chart settings and its query become a shared chart, separate from the saved query.
+  await page.goto(at({ sql, params: '[2]' }));
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => ran.count(), { timeout: 30_000 }).toBe(1);
+  await views.getByRole('link', { name: 'Chart' }).click();
+  await settings.getByRole('button', { name: 'Stat' }).click();
+  await settings.getByLabel('Unit').fill('spans');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await save.getByLabel('Title').fill('Span count chart');
+  await save.getByRole('button', { name: 'Save chart' }).click();
+  await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Span count chart · chart revision 1');
+  const chartId = new URL(page.url()).searchParams.get('asset') as string;
+  expect(chartId).not.toBe(queryId);
+  const shared = (await analytics.list({ kind: 'chart' })).assets.find((asset) => asset.title === 'Span count chart');
+  expect(shared?.id).toBe(chartId);
+  expect((await analytics.get(chartId)).definition).toEqual({
+    kind: 'chart',
+    spec: { visualization: { type: 'stat', y: 'spans' }, unit: 'spans', query: { inline: stored.definition.spec } }
+  });
+
+  // Reopening the chart restores its query; its first Run shows the saved chart settings.
+  await page.goto(at({ asset: chartId }));
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(sql);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => ran.count(), { timeout: 30_000 }).toBe(1);
+  await views.getByRole('link', { name: 'Chart' }).click();
+  expect(await settings.getByRole('button', { name: 'Stat' }).getAttribute('aria-pressed')).toBe('true');
+  expect(await settings.getByLabel('Unit').inputValue()).toBe('spans');
+  expect(await settings.getByLabel('Title').inputValue()).toBe('Span count chart');
+});
+
 test('the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers', async ({ ui }) => {
   const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
   const bifrost = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
@@ -5604,6 +5692,50 @@ judged('a Service Charts tab reads only its exact release, saves new charts to t
     await expect.poll(() => page.getByLabel('Population').textContent()).toContain(second);
     await page.getByRole('button', { name: /^▶ Run/ }).click();
     await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
+    // S03b: saving it there keeps its exact SQL and binds as a shared query; reopening it in this release's scope
+    // restores both and runs it against the same population.
+    const openedSql = opened.get('sql') as string;
+    const openedParams = JSON.parse(opened.get('params') ?? '[]') as unknown[];
+    const save = page.getByRole('form', { name: 'Save' });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await save.getByLabel('Title').fill('Release signals');
+    await save.getByRole('button', { name: 'Save query' }).click();
+    await expect.poll(() => save.getByRole('status').textContent()).toBe('Saved Release signals · query revision 1');
+    const savedId = new URL(page.url()).searchParams.get('asset') as string;
+    const savedQuery = await (await Analytics.connect()).get(savedId);
+    expect(savedQuery.definition).toEqual({
+      kind: 'query',
+      spec: { sql: openedSql, parameters: openedParams.map((value, at) => ({ binding: 'variable', name: `p${at + 1}`, value_type: expect.any(String), default: value })) }
+    });
+    await page.goto(`${bff.url}/t/${tenant}/query?${new URLSearchParams({ asset: savedId, service_uid: second })}`);
+    expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(openedSql);
+    for (const [at, value] of openedParams.entries()) expect(await page.getByLabel(`Bind $${at + 1}`, { exact: true }).inputValue()).toBe(String(value));
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
+
+    // Cancel on the release-scoped path: the server stops the scoped execution and the next scoped Run answers.
+    const bifrost = await Bifrost.connect();
+    // A Service-scoped query may read only tables carrying the population, so no recursive CTE here: the release's
+    // five spans joined with themselves fourteen times are 5^14 rows, and the population filter keeps statistics from
+    // answering the count, so it executes far longer than this test runs.
+    const slow = `SELECT count(*) AS steps FROM ${Array.from({ length: 14 }, (_, at) => `bifrost.traces.spans s${at}`).join(', ')}`;
+    await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    let executing: string | undefined;
+    await expect
+      .poll(async () => {
+        executing = (await bifrost.running()).find((query) => query.state === 'admitted' || query.state === 'running')?.requestId;
+        return executing;
+      }, { timeout: 30_000 })
+      .toBeDefined();
+    await page.getByRole('button', { name: '■ Cancel' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Cancelled; no result was kept.' }).count()).toBe(1);
+    await expect.poll(async () => (await bifrost.running()).some((query) => query.requestId === executing), { timeout: 30_000 }).toBe(false);
+    expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
+    await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans');
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    await expect.poll(() => page.getByRole('region', { name: 'Query rows' }).getByRole('row').nth(1).textContent(), { timeout: 30_000 }).toMatch(/^1\s*5$/);
+    expect(await page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
 
     // S03c: a principal who may edit only release 1.0.0 reads the family chart but cannot save one.
     const version = { card: { version: { kind: 'Service', name: 'chart-desk', uid: first } } };

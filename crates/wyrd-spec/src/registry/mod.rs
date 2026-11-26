@@ -15,10 +15,10 @@ pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
 pub use inspection::{
     ArtifactFile, ArtifactFileRef, ArtifactSelection, ArtifactSource, Crop, DEFAULT_PAGE,
-    DownloadArtifactRequest, DownloadedArtifact, ImageSelection, ListArtifactFilesRequest,
-    ListArtifactFilesResponse, MAX_PAGE, OpenArtifactRequest, OpenArtifactResult, OpenedContent,
-    OpenedImage, OpenedTable, OpenedText, ReadKind, TableRow, TableSelection, TextSelection,
-    TextUnit,
+    DownloadArtifactRequest, DownloadedArtifact, ExternalFile, ImageSelection,
+    ListArtifactFilesRequest, ListArtifactFilesResponse, MAX_PAGE, OpenArtifactRequest,
+    OpenArtifactResult, OpenedContent, OpenedImage, OpenedTable, OpenedText, ReadKind, TableRow,
+    TableSelection, TextSelection, TextUnit,
 };
 pub use reads::{
     ArtifactInventoryResponse, CardLocator, CardSummary, DeleteCardResponse, GetCardResponse,

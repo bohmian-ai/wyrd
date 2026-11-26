@@ -78,6 +78,7 @@ async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
         work: TaskTracker::new(),
         envelopes: Envelopes::default(),
         references: EvidenceReferences::new(),
+        external: Arc::default(),
     }
 }
 

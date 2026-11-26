@@ -21,18 +21,19 @@
 //! descriptions and argument schemas are the MCP catalog's, so both surfaces
 //! advertise one contract.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use monty_types::MontyObject;
 use monty_types::format::StringRepr;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use skald_spec::{MediaKind, MediaRef, MediaSource};
+use skald_spec::{MediaFormat, MediaKind, MediaRef, MediaSource};
 use skald_tool::{AgentTool, ToolError, ToolOutput, ToolRegistry};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -51,8 +52,8 @@ use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactFile, ArtifactFileRef, ArtifactSource, DownloadArtifactRequest, DownloadedArtifact,
-    ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest, OpenArtifactRequest,
-    OpenArtifactResult, ReadKind,
+    ExternalFile, ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest,
+    OpenArtifactRequest, OpenArtifactResult, ReadKind,
 };
 use wyrd_spec::verification::execution::InputDeclaration;
 use wyrd_spec::verification::execution::Producer;
@@ -271,6 +272,7 @@ impl AgentToolset for HostedTools {
             limits: self.limits,
             work: TaskTracker::new(),
             envelopes: self.envelopes.clone(),
+            external: Arc::default(),
         });
         let registry = ToolRegistry::new();
         for &tool in tools {
@@ -359,6 +361,8 @@ struct Invocation {
     /// The execution's evidence reader, through which every Artifact file
     /// is listed and read under the caller's audited `card:read`.
     evidence: Arc<TenantEvidence>,
+    /// Files registered MCP servers returned to this attempt.
+    external: Arc<ExternalFiles>,
 }
 
 impl Invocation {
@@ -639,30 +643,53 @@ impl Invocation {
         to_value(Ok(placed))
     }
 
-    /// `artifacts.open`: one bounded selection of an Artifact file or a
-    /// workspace file, with the source's digest and, when the bytes are an
-    /// exact Artifact file's, that original; an image's pixels are media.
+    /// `artifacts.open`: one bounded selection of an Artifact file, a
+    /// workspace file, or an admitted external file, with the source's
+    /// digest and, when the bytes are an exact Artifact file's, that
+    /// original, or the external file's provenance; an image's pixels are
+    /// media.
     ///
     /// An Artifact source is read through [`TenantEvidence`], verified
     /// against its stored size and digest. A workspace `/inputs` file, or a
     /// `/work` file `artifacts.download` placed, reports its Artifact
     /// original only after a fresh audited `card:read` and only while its
-    /// bytes still match that original.
+    /// bytes still match that original. An external handle resolves only
+    /// among the files this attempt's own remote calls admitted.
     ///
     /// # Errors
-    /// Returns the Card read refusal, workspace path refusals, and the
-    /// selection refusals of [`Selection::read`].
+    /// Returns the Card read refusal, workspace path refusals, an
+    /// `external_source` refusal for a handle this attempt never received,
+    /// and the selection refusals of [`Selection::read`].
     async fn open(&self, request: OpenArtifactRequest) -> Result<ToolOutput, ToolError> {
         // The source's charge travels with its bytes into the selection
         // worker and returns only when both drop, after the read or, for a
         // cancelled call, once the worker finishes.
-        let (bytes, charge, sha256, original, format) = match &request.source {
+        let (bytes, charge, sha256, original, format, external) = match &request.source {
             ArtifactSource::Artifact(file) => {
                 let (original, stored) = self.original(&file.card, &file.path).await?;
                 let Loaded { bytes, charge } =
                     self.evidence.load(&stored).await.map_err(blocked)?;
                 let format = stored.listed;
-                (bytes, Some(charge), stored.sha256, Some(original), format)
+                let bytes = Arc::new(bytes);
+                (
+                    bytes,
+                    Some(charge),
+                    stored.sha256,
+                    Some(original),
+                    format,
+                    None,
+                )
+            }
+            ArtifactSource::External { handle } => {
+                let (file, format, bytes) = self.external.get(handle).ok_or_else(|| {
+                    refused(
+                        "external_source",
+                        "source",
+                        "no file a registered server returned to this step has that handle"
+                            .to_owned(),
+                    )
+                })?;
+                (bytes, None, file.sha256, None, format, Some(file))
             }
             ArtifactSource::Workspace { path } => {
                 let workspace = Arc::clone(self.workspace()?);
@@ -696,7 +723,7 @@ impl Invocation {
                     }
                     _ => None,
                 };
-                (bytes, charge, sha256, original, format)
+                (Arc::new(bytes), charge, sha256, original, format, None)
             }
         };
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -721,6 +748,7 @@ impl Invocation {
         let value = to_value(Ok(OpenArtifactResult {
             source: request.source,
             original,
+            external,
             sha256,
             size_bytes,
             format,
@@ -773,13 +801,15 @@ impl Invocation {
     ///
     /// The decision is made and audited before anything is sent, so a
     /// refused call reaches no server. The server's structured content, or
-    /// else its text, is the value; its images are returned as media.
+    /// else its text, is the value; its images are returned as media, and
+    /// each embedded resource is admitted as an [`ExternalFile`] the value
+    /// lists for `artifacts.open`.
     ///
     /// # Errors
     /// Returns the tool-invoke denial, the registration and connection
     /// failures of [`crate::mcp::external::ExternalMcp::call`], the
-    /// failure the server reports, and a refusal of content that is neither
-    /// text nor an image.
+    /// failure the server reports, and the refusals of [`remote_output`]
+    /// and [`ExternalFiles::admit`].
     async fn remote(
         &self,
         id: &ExternalTool,
@@ -813,8 +843,26 @@ impl Invocation {
             .map_err(|error| tool_error(&error))?;
         let (result_max_bytes, limits) = (self.limits.tool_result_max_bytes, self.limits.extract());
         let memory = self.evidence.memory().clone();
+        let (files, file_max_bytes) = (Arc::clone(&self.external), self.limits.file_max_bytes);
+        let (mcp, tool) = (card.clone(), id.tool.clone());
         self.blocking(None, move || {
-            remote_output(result, result_max_bytes, limits, &memory)
+            remote_output(
+                result,
+                result_max_bytes,
+                limits,
+                &memory,
+                |uri, mime_type, bytes| {
+                    files.admit(Resource {
+                        memory: &memory,
+                        file_max_bytes,
+                        mcp: &mcp,
+                        tool: &tool,
+                        uri,
+                        mime_type,
+                        bytes,
+                    })
+                },
+            )
         })
         .await?
     }
@@ -1391,16 +1439,20 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
         ),
         BuiltinTool::ArtifactsOpen => (
             "Open a bounded selection of one file and see it: `source` is exactly one of \
-             `artifact` (an exact Artifact `card` and file `path`) or `workspace` (an /inputs \
-             or /work `path`). `selection` is the string \"auto\", the default selection of the \
-             file's first read kind, or exactly one of: `image` (PNG, JPEG, GIF: optional \
-             one-based `page`, a GIF's frame, and pixel `crop` {x, y, width, height}), whose \
+             `artifact` (an exact Artifact `card` and file `path`), `workspace` (an /inputs \
+             or /work `path`), or `external` (the `handle` of a file a registered server's \
+             tool returned in this step, listed in that result's `files`). `selection` is the \
+             string \"auto\", the default selection of the file's first read kind, or exactly \
+             one of: `image` (PNG, JPEG, GIF, TIFF, PDF: optional one-based `page`, a GIF's \
+             frame, a TIFF's image or a rendered PDF page, and pixel `crop` {x, y, width, \
+             height}), whose \
              actual pixels you receive as an image; `table` (CSV or XLSX: optional XLSX \
              `sheet`, `columns` by header name and `limit` rows, default 50, at most 200; or \
              only the `cursor` a previous open returned); or `text` (one PDF `page` or PPTX \
              slide; or `start` unit and `limit` units, default 50, at most 200; or only a \
              returned `cursor`). Returns the source's `sha256`, `size_bytes`, `format`, its \
-             exact Artifact `original` when the bytes are one, the `selection` read, the \
+             exact Artifact `original` when the bytes are one, the `external` server, tool and \
+             resource URI of an external source, the `selection` read, the \
              `content` (image dimensions, table `columns` and `rows` with one-based source \
              `row` numbers, the header being row 1, or text `units` with their locators), \
              `next_cursor`, and `limitations`, such as an image downscaled to fit the result \
@@ -1411,7 +1463,10 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
                         "card": card_ref(),
                         "path": {"type": "string"}
                     }, "required": ["card", "path"], "additionalProperties": false},
-                    "workspace": {"type": "object", "properties": {"path": path}, "required": ["path"], "additionalProperties": false}
+                    "workspace": {"type": "object", "properties": {"path": path}, "required": ["path"], "additionalProperties": false},
+                    "external": {"type": "object", "properties": {
+                        "handle": {"type": "string"}
+                    }, "required": ["handle"], "additionalProperties": false}
                 }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false},
                 "selection": {"anyOf": [
                     {"type": "string", "enum": ["auto"]},
@@ -1498,27 +1553,34 @@ pub(super) fn host_stop(error: BlockError) -> ToolError {
 }
 
 /// The shared tool output of one remote MCP `result`: its text, its
-/// structured content and its images, all kept, each image bounded as
-/// `artifacts.open` bounds one within a `result_max_bytes` result.
+/// structured content, its images, and its embedded resources, all kept,
+/// each image bounded as `artifacts.open` bounds one within a
+/// `result_max_bytes` result and each resource handed to `admit` as its
+/// URI, declared MIME type, and bytes.
 ///
 /// Structured content alone is the value, as is text alone. A result with
 /// both is `{"text", "structured"}`, unless a text block is only the
 /// serialized copy of the structured content the protocol recommends for
-/// older clients, which adds nothing and is not repeated. What bounding an
-/// image could not show, such as a downscale, joins the text.
+/// older clients, which adds nothing and is not repeated. A result with
+/// resources is that object with `files`, the admitted [`ExternalFile`]s,
+/// and never carries their bytes. What bounding an image could not show,
+/// such as a downscale, joins the text.
 ///
 /// # Errors
 /// Returns the server's own text when it reports a tool failure, a refusal
-/// of content that is neither text nor an image, and the image refusals of
-/// [`bound_images`].
+/// of content that is neither text, an image, nor an embedded resource, a
+/// blob that is not base64, the image refusals of [`bound_images`], and
+/// `admit`'s failure.
 fn remote_output(
     result: rmcp::model::CallToolResult,
     result_max_bytes: usize,
     limits: wyrd_loader::ExtractLimits,
     memory: &wyrd_runtime::resources::ByteLedger,
+    mut admit: impl FnMut(String, Option<String>, Vec<u8>) -> Result<ExternalFile, ToolError>,
 ) -> Result<ToolOutput, ToolError> {
     let mut text = String::new();
     let mut media = Vec::new();
+    let mut files = Vec::new();
     for block in result.content {
         match block {
             rmcp::model::ContentBlock::Text(part) => {
@@ -1540,9 +1602,44 @@ fn remote_output(
                     data: image.data,
                 },
             }),
+            rmcp::model::ContentBlock::Resource(_) if result.is_error == Some(true) => {}
+            rmcp::model::ContentBlock::Resource(embedded) => {
+                let (uri, mime_type, bytes) = match embedded.resource {
+                    rmcp::model::ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        ..
+                    } => (uri, mime_type, text.into_bytes()),
+                    rmcp::model::ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        blob,
+                        ..
+                    } => {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(blob)
+                            .map_err(|error| {
+                                invocation(format!(
+                                    "the server's {uri} blob is not base64: {error}"
+                                ))
+                            })?;
+                        (uri, mime_type, bytes)
+                    }
+                    _ => {
+                        return Err(invocation(
+                            "the server returned a resource that is neither text nor a blob"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                files.push(admit(uri, mime_type, bytes)?);
+            }
             _ => {
                 return Err(invocation(
-                    "the server returned content that is neither text nor an image".to_owned(),
+                    "the server returned content that is neither text, an image, nor an \
+                     embedded resource"
+                        .to_owned(),
                 ));
             }
         }
@@ -1557,12 +1654,134 @@ fn remote_output(
         }
         text.push_str(&limitation);
     }
-    let value = match result.structured_content {
-        Some(structured) if text.is_empty() => structured,
-        Some(structured) => json!({"text": text, "structured": structured}),
-        None => Value::String(text),
+    let value = match (result.structured_content, files.is_empty()) {
+        (Some(structured), true) if text.is_empty() => structured,
+        (None, true) => Value::String(text),
+        (structured, _) => {
+            let mut object = serde_json::Map::new();
+            if !text.is_empty() || files.is_empty() {
+                object.insert("text".to_owned(), Value::String(text));
+            }
+            if let Some(structured) = structured {
+                object.insert("structured".to_owned(), structured);
+            }
+            if !files.is_empty() {
+                let files = serde_json::to_value(files)
+                    .map_err(|error| ToolError::OutputSerialization(error.to_string()))?;
+                object.insert("files".to_owned(), files);
+            }
+            Value::Object(object)
+        }
     };
     Ok(ToolOutput { value, media })
+}
+
+/// The files registered MCP servers returned to one Agent step attempt,
+/// each under the opaque random handle its [`ExternalFile`] carries and
+/// charged to process memory until the attempt's tools drop.
+///
+/// The map lives on the attempt's [`Invocation`], so a handle names
+/// nothing in any other attempt, invocation, or tenant.
+#[derive(Default)]
+struct ExternalFiles {
+    /// Admitted files by handle.
+    files: Mutex<HashMap<String, Admitted>>,
+}
+
+/// One admitted external file.
+struct Admitted {
+    /// Its provenance and digest.
+    file: ExternalFile,
+    /// The format its declared MIME type or URI extension names.
+    format: Option<MediaFormat>,
+    /// The bytes the server returned.
+    bytes: Arc<Vec<u8>>,
+    /// Holds the bytes' process memory while the file stays admitted.
+    _charge: wyrd_runtime::resources::ByteCharge,
+}
+
+/// One embedded resource a registered server's tool returned, with what
+/// admitting it needs.
+struct Resource<'a> {
+    /// The process ledger the bytes are charged to.
+    memory: &'a wyrd_runtime::resources::ByteLedger,
+    /// The largest file admitted.
+    file_max_bytes: u64,
+    /// The exact pinned Mcp Card of the server.
+    mcp: &'a CardRef,
+    /// The server tool whose result carried the resource.
+    tool: &'a str,
+    /// The resource URI.
+    uri: String,
+    /// The declared MIME type.
+    mime_type: Option<String>,
+    /// The resource's bytes.
+    bytes: Vec<u8>,
+}
+
+impl ExternalFiles {
+    /// Admit `resource` under a fresh random handle and describe it.
+    ///
+    /// # Errors
+    /// Returns a tool failure for a file over `file_max_bytes`, and a busy
+    /// host stop, admitting nothing, when process memory cannot hold it.
+    fn admit(&self, resource: Resource<'_>) -> Result<ExternalFile, ToolError> {
+        let size_bytes = u64::try_from(resource.bytes.len()).unwrap_or(u64::MAX);
+        if size_bytes > resource.file_max_bytes {
+            return Err(invocation(format!(
+                "the server's {} is {size_bytes} bytes, over the {}-byte file limit",
+                resource.uri, resource.file_max_bytes
+            )));
+        }
+        let charge = resource.memory.try_charge(size_bytes).map_err(|_| {
+            host_stop(BlockError::Busy {
+                reason: "process memory cannot hold the server's file now".to_owned(),
+            })
+        })?;
+        let format = resource
+            .mime_type
+            .as_deref()
+            .and_then(|mime| mime.parse::<MediaFormat>().ok())
+            .or_else(|| super::evidence::extension_format(&resource.uri));
+        let file = ExternalFile {
+            handle: format!("ext-{}", uuid::Uuid::new_v4().simple()),
+            mcp: resource.mcp.clone(),
+            tool: resource.tool.to_owned(),
+            sha256: Sha256Hex::digest(&resource.bytes),
+            size_bytes,
+            uri: resource.uri,
+            mime_type: resource.mime_type,
+        };
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                file.handle.clone(),
+                Admitted {
+                    file: file.clone(),
+                    format,
+                    bytes: Arc::new(resource.bytes),
+                    _charge: charge,
+                },
+            );
+        Ok(file)
+    }
+
+    /// The admitted file `handle` names: its description, format, and
+    /// bytes; `None` for a handle this attempt never admitted.
+    fn get(&self, handle: &str) -> Option<(ExternalFile, Option<MediaFormat>, Arc<Vec<u8>>)> {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(handle)
+            .map(|admitted| {
+                (
+                    admitted.file.clone(),
+                    admitted.format,
+                    Arc::clone(&admitted.bytes),
+                )
+            })
+    }
 }
 
 /// A plain tool failure with `detail`.
@@ -1607,6 +1826,7 @@ mod tests {
             for source in [
                 json!({"artifact": {"card": card, "path": "a.gif"}}),
                 json!({"workspace": {"path": "/work/a.gif"}}),
+                json!({"external": {"handle": "ext-0"}}),
             ] {
                 let request = json!({"source": source, "selection": selection});
                 serde_json::from_value::<OpenArtifactRequest>(request.clone())
@@ -1673,6 +1893,7 @@ mod tests {
                 HostedLimits::default().tool_result_max_bytes,
                 HostedLimits::default().extract(),
                 &wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+                |_, _, _| unreachable!("these results carry no resource"),
             )
         };
 
@@ -1716,6 +1937,100 @@ mod tests {
         assert!(
             matches!(&failed, Err(ToolError::Invocation { detail, .. }) if detail == "no such run"),
             "{failed:?}"
+        );
+    }
+
+    /// An embedded resource a server returns is admitted under a random
+    /// handle that only its own attempt's files resolve; the value lists its
+    /// provenance and digest, never its bytes; the bytes stay charged while
+    /// admitted; and a file process memory cannot hold is a busy stop that
+    /// admits nothing.
+    ///
+    /// # Panics
+    /// Panics when a handle resolves elsewhere, the bytes leak into the
+    /// value, or the charge is not held and returned.
+    #[test]
+    fn remote_resources_are_admitted_under_attempt_scoped_handles() {
+        use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+        use wyrd_runtime::resources::ByteLedger;
+
+        let csv = b"id,score\n1,0.91\n".to_vec();
+        let blob = base64::engine::general_purpose::STANDARD.encode(&csv);
+        let result = || {
+            CallToolResult::success(vec![
+                ContentBlock::text("one report"),
+                ContentBlock::resource(ResourceContents::BlobResourceContents {
+                    uri: "mlflow-artifacts:/run/report.csv".to_owned(),
+                    mime_type: Some("text/csv".to_owned()),
+                    blob: blob.clone(),
+                    meta: None,
+                }),
+            ])
+        };
+        let mcp: CardRef =
+            serde_json::from_value(json!({"kind": "Mcp", "name": "mlflow", "version": "1.0.0"}))
+                .expect("an exact Mcp reference");
+        let convert = |files: &ExternalFiles, memory: &ByteLedger| {
+            remote_output(
+                result(),
+                HostedLimits::default().tool_result_max_bytes,
+                HostedLimits::default().extract(),
+                memory,
+                |uri, mime_type, bytes| {
+                    files.admit(Resource {
+                        memory,
+                        file_max_bytes: 1024,
+                        mcp: &mcp,
+                        tool: "get_artifact",
+                        uri,
+                        mime_type,
+                        bytes,
+                    })
+                },
+            )
+        };
+
+        let (mine, other) = (ExternalFiles::default(), ExternalFiles::default());
+        let memory = ByteLedger::new(1024);
+        let output = convert(&mine, &memory).expect("a resource result converts");
+        let [file]: [ExternalFile; 1] =
+            serde_json::from_value(output.value["files"].clone()).expect("files");
+        assert_eq!(output.value["text"], "one report");
+        assert!(
+            !output.value.to_string().contains(&blob),
+            "no bytes in the value"
+        );
+        assert_eq!(
+            (file.sha256, file.size_bytes, file.tool.as_str()),
+            (Sha256Hex::digest(&csv), csv.len() as u64, "get_artifact")
+        );
+        let (_, format, bytes) = mine.get(&file.handle).expect("its own attempt resolves it");
+        assert_eq!(
+            (format, bytes.as_slice()),
+            (Some(MediaFormat::Csv), csv.as_slice())
+        );
+        assert!(
+            other.get(&file.handle).is_none(),
+            "another attempt resolves nothing"
+        );
+        assert_eq!(
+            memory.used(),
+            csv.len() as u64,
+            "admitted bytes stay charged"
+        );
+        drop(mine);
+        assert_eq!(memory.used(), 0, "the charge returns with the attempt");
+
+        let cramped = ByteLedger::new(4);
+        let refused = convert(&other, &cramped);
+        assert!(
+            matches!(&refused, Err(ToolError::Invocation { cause: Some(cause), .. })
+                if matches!(cause.downcast_ref(), Some(BlockError::Busy { .. }))),
+            "{refused:?}"
+        );
+        assert!(
+            other.files.lock().expect("lock").is_empty(),
+            "nothing admitted"
         );
     }
 

@@ -11,6 +11,7 @@ spec:
       name: mlflow
       version: 1.0.0
       only: [search_runs, list_artifacts, get_artifact]
+  tool_names: [artifacts.open]
   run_config: {max_iterations: 24}
   prompt:
     provider: openai

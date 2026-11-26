@@ -19,6 +19,7 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from wyrd.bifrost import Bifrost, TableConfig
@@ -481,15 +482,29 @@ def probe_turn(messages: list[dict]) -> dict:
     """The file probe's next turn: the next call of its prompt's script, else every result.
 
     The prompt carries ``FS PROBE: <script>``, a JSON list of
-    ``{"tool", "arguments"}`` calls made one per turn. Once each has
-    returned, the probe answers ``done`` with every tool message's content,
-    decoded when it is JSON.
+    ``{"tool", "arguments"}`` calls made one per turn. An argument
+    ``{"from_result": i, "at": [key, ...]}`` is replaced by that value of the
+    ``i``-th tool result, so a call can quote what an earlier one returned.
+    Once each has returned, the probe answers ``done`` with every tool
+    message's content, decoded when it is JSON.
     """
     prompt = next(each["content"] for each in messages if each.get("role") == "user")
     script = json.loads(prompt.split("FS PROBE: ", 1)[1])
     returned = [each["content"] for each in messages if each.get("role") == "tool"]
+
+    def quoted(value: object) -> object:
+        if isinstance(value, dict) and "from_result" in value:
+            found: Any = json.loads(returned[value["from_result"]])
+            for key in value["at"]:
+                found = found[key]
+            return found
+        if isinstance(value, dict):
+            return {key: quoted(each) for key, each in value.items()}
+        return value
+
     if len(returned) < len(script):
-        return script_call(script[len(returned)], len(returned))
+        call = script[len(returned)]
+        return script_call({**call, "arguments": quoted(call["arguments"])}, len(returned))
     results: list[object] = []
     for content in returned:
         try:
@@ -773,6 +788,9 @@ MLFLOW_THUMB = mlflow_png(4)
 MLFLOW_SCORES = {"columns": ["id", "score"], "rows": [["1", "0.91"], ["2", "0.12"]]}
 """The external Run's ``scores.csv`` as the server's own structured table."""
 
+MLFLOW_REPORT = b"id,score,label\n1,0.91,churn\n2,0.12,stay\n"
+"""The external Run's ``report.csv``, which the server returns as an embedded file."""
+
 MLFLOW_PAGES = {
     None: {"files": [{"path": "roc.png"}, {"path": "thumb.png"}], "next_page_token": "page-2"},
     "page-2": {"files": [{"path": "scores.csv"}], "next_page_token": None},
@@ -785,8 +803,8 @@ def mlflow_call(params: dict) -> dict:
 
     ``search_runs`` answers ``MLFLOW_RUNS``; ``list_artifacts`` pages the
     Run's files by its own ``page_token``; ``get_artifact`` returns a plot as
-    image content and the score table as structured content, and reports a
-    path it does not hold as a tool error.
+    image content, the score table as structured content and the report as an
+    embedded CSV resource, and reports a path it does not hold as a tool error.
     """
     arguments = params.get("arguments") or {}
 
@@ -806,6 +824,13 @@ def mlflow_call(params: dict) -> dict:
         files = {"roc.png": image(MLFLOW_PLOT), "thumb.png": image(MLFLOW_THUMB)}
         if arguments.get("path") == "scores.csv":
             return structured(MLFLOW_SCORES)
+        if arguments.get("path") == "report.csv":
+            blob = {
+                "uri": f"mlflow-artifacts:/{arguments.get('run_id')}/report.csv",
+                "mimeType": "text/csv",
+                "blob": base64.b64encode(MLFLOW_REPORT).decode(),
+            }
+            return {"content": [{"type": "resource", "resource": blob}]}
         return files.get(
             arguments.get("path"),
             {"content": [{"type": "text", "text": "artifact not found"}], "isError": True},

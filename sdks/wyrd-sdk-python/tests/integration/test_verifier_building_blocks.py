@@ -71,6 +71,7 @@ from .conftest import (
     LINE_TWO,
     MLFLOW_PAGES,
     MLFLOW_PLOT,
+    MLFLOW_REPORT,
     MLFLOW_RUN,
     MLFLOW_RUNS,
     MLFLOW_SCORES,
@@ -2897,6 +2898,59 @@ def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
     assert MLFLOW_RUN not in [item.run_id for item in search_runs({"experiment": "churn"}).items], (
         "an external Run is never imported as a native Run"
     )
+
+    handle = {"from_result": 0, "at": ["files", 0, "handle"]}
+    asked = len(receiver.to("/v1/chat/completions"))
+
+    [fetched, opened], _ = probe.play(
+        ("mlflow.get_artifact", {"run_id": MLFLOW_RUN, "path": "report.csv"}),
+        (
+            "artifacts.open",
+            {
+                "source": {"external": {"handle": handle}},
+                "selection": {"table": {"columns": ["score"]}},
+            },
+        ),
+    )
+    bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
+
+    # The fetch admits the server's file under a handle, naming its server, tool, URI and digest.
+    digest = hashlib.sha256(MLFLOW_REPORT).hexdigest()
+    mcp = {"kind": "Mcp", "name": "mlflow", "version": "1.0.0", "uid": str(registered.uid)}
+    [file] = fetched["files"]
+    assert file == {
+        "handle": file["handle"],
+        "mcp": mcp,
+        "tool": "get_artifact",
+        "uri": f"mlflow-artifacts:/{MLFLOW_RUN}/report.csv",
+        "mime_type": "text/csv",
+        "sha256": digest,
+        "size_bytes": len(MLFLOW_REPORT),
+    }
+    assert "0.91,churn" not in json.dumps(bodies[1]["messages"]), "the fetch sent no file bytes"
+
+    # Opening the handle reads the selected column of exactly those bytes and shows it to the model.
+    assert opened["source"] == {"external": {"handle": file["handle"]}}
+    assert (opened["external"], opened["original"]) == (file, None)
+    assert (opened["sha256"], opened["format"]) == (digest, "csv")
+    assert opened["content"]["table"] == {
+        "columns": ["score"],
+        "rows": [{"row": 2, "cells": ["0.91"]}, {"row": 3, "cells": ["0.12"]}],
+    }
+    assert "0.12" in json.dumps(bodies[-1]["messages"])
+
+    # Another run cannot read the handle: it names nothing there and no bytes reach its model.
+    asked = len(receiver.to("/v1/chat/completions"))
+    [elsewhere], record = probe.play(
+        (
+            "artifacts.open",
+            {"source": {"external": {"handle": file["handle"]}}, "selection": "auto"},
+        )
+    )
+    assert tool_refusal(elsewhere) == (VALIDATION, "external_source")
+    assert recorded_codes(record) == [VALIDATION]
+    later = json.dumps([each.body for each in receiver.to("/v1/chat/completions")[asked:]])
+    assert "0.12" not in later and "churn" not in later
 
     narrow = wyrd_server.scoped_api_key(
         "external_narrow", grants({"tool": {"mcp_card_uid": uid, "tool": "search_runs"}})

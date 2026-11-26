@@ -169,6 +169,39 @@ pub enum ArtifactSource {
         /// Absolute `/inputs` or `/work` path.
         path: String,
     },
+    /// A file a registered MCP server returned to this step attempt.
+    External {
+        /// The [`ExternalFile::handle`] the server's tool result carried.
+        handle: String,
+    },
+}
+
+/// A file a registered MCP server's tool returned as embedded resource
+/// content, admitted for the receiving Agent step attempt.
+///
+/// The handle is opaque and random. It names the file only inside the step
+/// attempt whose tool call received it: another attempt, invocation, or
+/// tenant resolves it to nothing. The bytes stay as the server sent them,
+/// held in managed memory until the attempt ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalFile {
+    /// What `artifacts.open` reads the file by, as an `external` source.
+    pub handle: String,
+    /// The exact Mcp Card whose server returned the file.
+    pub mcp: CardRef,
+    /// The server tool whose result carried the file.
+    pub tool: String,
+    /// The resource URI the server gave.
+    pub uri: String,
+    /// The MIME type the server declared, when it declared one.
+    pub mime_type: Option<String>,
+    /// SHA-256 of the bytes the server returned.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub sha256: Sha256Hex,
+    /// Length of those bytes.
+    pub size_bytes: u64,
 }
 
 /// `artifacts.open`: one source and one selection of it.
@@ -284,6 +317,9 @@ pub struct OpenArtifactResult {
     /// The exact Artifact file the bytes are, when known: the source itself,
     /// or the original a workspace file still holds unchanged.
     pub original: Option<ArtifactFileRef>,
+    /// The registered server, tool, and resource an `external` source came
+    /// from; `null` for every other source.
+    pub external: Option<ExternalFile>,
     /// SHA-256 of the whole source file.
     #[cfg_attr(feature = "server", schema(value_type = String))]
     pub sha256: Sha256Hex,

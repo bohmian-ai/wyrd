@@ -1339,6 +1339,7 @@ __all__ = [
     "PromptCardRegistry",
     "CardSummary",
     "CardList",
+    "CardInventory",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

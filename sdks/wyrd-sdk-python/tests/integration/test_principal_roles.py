@@ -440,7 +440,13 @@ def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer
     two = declare(cards, "cards/repository_declaration/code-review-2.yaml")["code-review"]
     family = server.scoped_api_key(
         "inventory_family",
-        [{"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}}}],
+        [
+            {
+                "resource": "cards",
+                "action": "read",
+                "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}},
+            }
+        ],
     )
     version = server.scoped_api_key(
         "inventory_version",
@@ -448,7 +454,11 @@ def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer
             {
                 "resource": "cards",
                 "action": "read",
-                "scope": {"card": {"version": {"kind": "Verifier", "name": "code-review", "uid": str(one.uid)}}},
+                "scope": {
+                    "card": {
+                        "version": {"kind": "Verifier", "name": "code-review", "uid": str(one.uid)}
+                    }
+                },
             }
         ],
     )
@@ -461,15 +471,22 @@ def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer
     assert [summary.uid for summary in by_version.recent] == [str(one.uid)]
     admin = cards.inventory()
     listed = cards.list(kind="Verifier", include_prerelease=True, limit=200)
-    assert [count for kind, count in admin.counts if kind == CardKind.Verifier] == [len(listed.items)]
+    assert [count for kind, count in admin.counts if kind == CardKind.Verifier] == [
+        len(listed.items)
+    ]
     ours = [str(two.uid), str(other.uid), str(one.uid)]
     assert [summary.uid for summary in admin.recent if summary.uid in ours] == ours
 
     with pytest.raises(WyrdError) as refused:
-        Cards(client_of(server, server.scoped_api_key("inventory_no_cards", ["executions:read"]))).inventory()
+        Cards(
+            client_of(server, server.scoped_api_key("inventory_no_cards", ["executions:read"]))
+        ).inventory()
     assert refused.value.code == DENIED
     outsider = Cards(
-        client_of(server, server.bootstrap_service_in_tenant(server.seed_tenant("inventory-other"), ["admin"]))
+        client_of(
+            server,
+            server.bootstrap_service_in_tenant(server.seed_tenant("inventory-other"), ["admin"]),
+        )
     ).inventory()
     assert all(kind != CardKind.Verifier for kind, _ in outsider.counts)
     assert not {summary.uid for summary in outsider.recent} & set(ours)

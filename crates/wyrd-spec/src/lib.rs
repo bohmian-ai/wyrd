@@ -12,6 +12,7 @@ pub mod actor;
 pub mod api_version;
 pub mod auth;
 pub mod card;
+pub mod discovery;
 pub mod envelope;
 pub mod error;
 pub mod experiment;

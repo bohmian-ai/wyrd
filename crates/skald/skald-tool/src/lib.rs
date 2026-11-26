@@ -4,6 +4,7 @@
 //! message fragments. It does not execute tools or call providers.
 
 pub mod def;
+pub mod discovery;
 pub mod error;
 pub mod helpers;
 pub mod registry;

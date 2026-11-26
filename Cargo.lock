@@ -11665,6 +11665,7 @@ name = "wyrd-skald-tool"
 version = "0.4.2"
 dependencies = [
  "async-trait",
+ "jsonschema",
  "schemars 1.2.1",
  "serde",
  "serde_json",

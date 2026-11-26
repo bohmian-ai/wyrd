@@ -26,7 +26,13 @@
         ['secrets', 'Secrets', ICONS.secrets, null]
       ]
     ],
-    ['Workspace', [['integrations', 'Integrations', ICONS.integrations, null]]]
+    [
+      'Workspace',
+      [
+        ['integrations', 'Integrations', ICONS.integrations, null],
+        ['expiration', 'Data expiration', ICONS.expiration, null]
+      ]
+    ]
   ] as const);
   const here = (key: string) => page.url.pathname === `${base}/${key}` || page.url.pathname.startsWith(`${base}/${key}/`);
 </script>

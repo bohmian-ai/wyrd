@@ -68,11 +68,12 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
-    CardLocator, CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan,
-    DeclarationOperationId, DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed,
-    DeclareCardRequest, DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest,
-    ListCardsResponse, ListVersionsResponse, RelativeArtifactPath, StoredArtifactEntry,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
+    CardInventoryResponse, CardLifecycleStatus, CardLocator, CardSubmission, CardSummary,
+    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    RelativeArtifactPath, StoredArtifactEntry,
 };
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
@@ -81,6 +82,7 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
     BifrostTableDescription, BifrostTableEntry, CancelRunningQueryRequest,
@@ -94,6 +96,7 @@ use wyrd_spec::vala::api::{
 use wyrd_spec::vala::query_profile::{
     GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
+use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
     ApprovalDecision, ApprovalReceipt, CancelExecutionResponse, EnqueueVerificationResponse,
@@ -254,6 +257,7 @@ fn contracts() -> Value {
         CardSummary,
         ListCardsRequest,
         ListCardsResponse,
+        CardInventoryResponse,
         ListVersionsResponse,
         CardLocator,
         ArtifactInventoryResponse,
@@ -491,6 +495,35 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
                 message: String::new(),
                 details: json!({}),
             },
+        ),
+        (
+            "expirationNotSupported",
+            BifrostError::ExpirationNotSupported {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationDeploymentOwned",
+            BifrostError::ExpirationDeploymentOwned {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationHorizonInvalid",
+            BifrostError::ExpirationHorizonInvalid {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationBelowMinimum",
+            BifrostError::ExpirationBelowMinimum {
+                table: String::new(),
+                minimum: ExpirationHorizon::days(1),
+            }
+            .into(),
         ),
         (
             "internal",

@@ -6,8 +6,17 @@ use wyrd_spec::query::{FieldRef, QueryFieldErrorDetail, ValueType};
 
 use crate::query::{FieldColumn, FieldResolver};
 
-/// Reserved columns the card query surface accepts.
-const CARD_RESERVED_FIELDS: &[&str] = &["created_at", "updated_at", "status", "name", "kind"];
+/// Reserved columns the card query surface accepts. `card_uid` compares as
+/// the canonical lowercase UUID text, so `card_uid in [...]` names a bounded
+/// set of exact versions in one listing.
+const CARD_RESERVED_FIELDS: &[&str] = &[
+    "created_at",
+    "updated_at",
+    "status",
+    "name",
+    "kind",
+    "card_uid",
+];
 
 /// Resolves reserved card columns for metadata-query compilation.
 pub struct CardFieldResolver;
@@ -44,6 +53,10 @@ impl FieldResolver for CardFieldResolver {
                     column: "kind",
                     ty: ValueType::Str,
                 }),
+                "card_uid" => Ok(FieldColumn::Typed {
+                    column: "card_uid::text",
+                    ty: ValueType::Str,
+                }),
                 other => Err(WyrdError::query_invalid_field_detail(
                     format!("unknown card field {other:?}"),
                     QueryFieldErrorDetail {
@@ -68,5 +81,30 @@ impl FieldResolver for CardFieldResolver {
                 unreachable!("labels/annotations are lowered by the compiler")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{Execute, Postgres, QueryBuilder};
+    use wyrd_spec::query::MetadataQuery;
+
+    use super::CardFieldResolver;
+    use crate::query::compile_query;
+
+    /// A set of exact Card UIDs compiles to one bound array comparison on the
+    /// UUID's text form.
+    ///
+    /// # Panics
+    /// Panics when the filter does not parse or compiles differently.
+    #[test]
+    fn card_uid_in_compiles_to_one_bound_array() {
+        let query = MetadataQuery::parse(
+            r#"card_uid in ["0190f5f4-0000-7000-8000-000000000001", "0190f5f4-0000-7000-8000-000000000002"]"#,
+        )
+        .expect("the filter parses");
+        let mut qb = QueryBuilder::<Postgres>::new("");
+        compile_query(&query, &CardFieldResolver, &mut qb).expect("the filter compiles");
+        assert_eq!(qb.build().sql().as_str(), "card_uid::text = ANY($1)");
     }
 }

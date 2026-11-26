@@ -8,6 +8,7 @@ use crate::card::{
 };
 use crate::evidence::EvidenceCommand;
 use crate::execution::ExecutionCommand;
+use crate::expiration::ExpirationCommand;
 use crate::gateway::GatewayCommand;
 use crate::github::GithubCommand;
 use crate::init::InitArgs;
@@ -70,6 +71,9 @@ impl Cli {
             Command::Evidence(command) => {
                 crate::evidence::dispatch(command).await.map_err(Into::into)
             }
+            Command::Expiration(command) => crate::expiration::dispatch(command)
+                .await
+                .map_err(Into::into),
             Command::Gateway(command) => command.dispatch().await,
             Command::Init(args) => args.run().await.map_err(Into::into),
             Command::Server(command) => command.dispatch().await.map_err(Into::into),
@@ -123,6 +127,9 @@ pub enum Command {
     /// commit.
     #[command(subcommand)]
     Evidence(EvidenceCommand),
+    /// Read, set and clear the tenant's table expiration policies.
+    #[command(subcommand)]
+    Expiration(ExpirationCommand),
     /// Administer tenant gateway credentials, deployments, and policies.
     Gateway(GatewayCommand),
     /// Migrate, start, and configure a local Wyrd server, then hand off the

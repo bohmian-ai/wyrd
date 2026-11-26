@@ -21,6 +21,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(register, list))
         .routes(routes!(describe, alter))
+        .merge(crate::bifrost::expiration::router())
 }
 
 #[utoipa::path(

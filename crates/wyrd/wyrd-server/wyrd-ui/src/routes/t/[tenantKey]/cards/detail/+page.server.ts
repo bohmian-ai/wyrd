@@ -17,7 +17,9 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
-import { CARD_TABS, PROMPT_TABS, VERIFIER_TABS } from '$lib/cards-host';
+import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS } from '$lib/cards-host';
+import { loadServiceSections, serviceSelection } from '$lib/service-host';
+import { loadSubjectSections } from '$lib/subject-host';
 import type { PageServerLoad } from './$types';
 
 /**
@@ -36,11 +38,14 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     return { problem: wyrdProblem('validation', `The Card URL ${issue.path.join('.') || 'reference'}: ${issue.message}`) };
   }
   const cardRef = parsed.data;
-  const tabs = cardRef.kind === 'Prompt' ? PROMPT_TABS : cardRef.kind === 'Verifier' ? VERIFIER_TABS : CARD_TABS;
+  const kind = cardRef.kind;
+  const tabs =
+    kind === 'Prompt' ? PROMPT_TABS : kind === 'Verifier' ? VERIFIER_TABS : kind === 'Service' ? SERVICE_TABS : kind === 'Model' || kind === 'Data' ? SUBJECT_TABS : CARD_TABS;
   const tab = tabs.find((each) => each.id === url.searchParams.get('tab'))?.id ?? 'overview';
   const compare = url.searchParams.get('compare') ?? undefined;
   const session = locals.browserSession ?? reject('unauthenticated');
-  const context = { executor: nodeExecutor(session.client()), signal: request.signal };
+  // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
+  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
   const panel = (component: ComponentName, input: object) => loadPanel(component, input, context);
 
   const header = (await panel('CardHeader', { cardRef, tabs, tab })) as CardHeaderProps;
@@ -48,6 +53,8 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const one = { cardRef };
   if (tab === 'files') return { cardRef, tab, compare, header, files: (await panel('ArtifactTable', one)) as ArtifactTableProps };
   if (tab === 'yaml') return { cardRef, tab, compare, header, yaml: (await panel('CardFacts', { cardRef, yaml: true })) as CardFactsProps };
+  // Only a Prompt compares versions field by field; every other kind's Versions tab lists the header's versions.
+  if (tab === 'versions' && cardRef.kind !== 'Prompt') return { cardRef, tab, compare, header };
   if (tab === 'versions')
     return { cardRef, tab, compare, header, diff: (await panel('VersionDiff', compare ? { cardRef, otherVersion: compare } : one)) as VersionDiffProps | Problem };
   const [facts, relationships] = (await Promise.all([panel('CardFacts', one), panel('RelationshipList', one)])) as [CardFactsProps, RelationshipListProps];
@@ -60,6 +67,13 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     const refs = relationships.result.state === 'populated' ? relationships.result.data.outbound.filter((each) => each.ref.kind === 'Prompt') : [];
     const prompts = (await Promise.all(refs.map((each) => panel('PromptMessages', { cardRef: each.ref })))) as PromptMessagesProps[];
     return { cardRef, tab, compare, header, facts, relationships, prompts };
+  }
+  const selection = serviceSelection(header.result.data.card, cardRef.version);
+  if (selection)
+    return { cardRef, tab, compare, header, facts, relationships, service: { selection, sections: await loadServiceSections(context, header.result.data.card, selection) } };
+  if (cardRef.kind === 'Model' || cardRef.kind === 'Data') {
+    const [subject, artifacts] = await Promise.all([loadSubjectSections(context, header.result.data.card), panel('ArtifactTable', one) as Promise<ArtifactTableProps>]);
+    return { cardRef, tab, compare, header, facts, relationships, subject, artifacts };
   }
   if (cardRef.kind !== 'Prompt') return { cardRef, tab, compare, header, facts, relationships };
   const [messages, variables, usedBy, diff] = (await Promise.all([

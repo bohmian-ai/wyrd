@@ -1022,6 +1022,32 @@ impl PromotionIntegrationFixture {
         dimensions: Vec<wyrd_spec::vala::api::PartitionFieldWire>,
         batches: &[RecordBatch],
     ) -> Self {
+        Self::start_with_layout(
+            FixtureLayout {
+                namespace: BifrostNamespace::Bifrost,
+                time: wyrd_spec::vala::api::PartitionTransformWire::Day,
+                dimensions,
+            },
+            table_name,
+            user_fields,
+            batches,
+        )
+        .await
+    }
+
+    /// [`Self::start_with`] for a table in `layout`'s namespace, partitioned
+    /// by its time transform and then by its dimensions.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`Self::start_with`] does, or when the layout is not valid
+    /// over `user_fields`.
+    pub(crate) async fn start_with_layout(
+        layout: FixtureLayout,
+        table_name: &str,
+        user_fields: Vec<Field>,
+        batches: &[RecordBatch],
+    ) -> Self {
         ProcessTelemetry::shared();
         let database = wyrd_dev_fixtures::pg::PgFixture::start()
             .await
@@ -1057,7 +1083,7 @@ impl PromotionIntegrationFixture {
         )
         .await;
 
-        let binding = create_table(&catalog, tenant, table_name, user_fields, dimensions).await;
+        let binding = create_table(&catalog, tenant, table_name, user_fields, &layout).await;
         let operator_pool = database.operator_pool().clone();
 
         let fixture = Self {
@@ -1525,7 +1551,14 @@ impl PromotionIntegrationFixture {
         name: &str,
         count: usize,
     ) {
-        let binding = create_table(&self.catalog, tenant, name, value_fields(), Vec::new()).await;
+        let binding = create_table(
+            &self.catalog,
+            tenant,
+            name,
+            value_fields(),
+            &FixtureLayout::default(),
+        )
+        .await;
         let seeded_at = Utc::now();
         let schema = ingress_schema();
         for number in 0..count {
@@ -1544,13 +1577,40 @@ impl PromotionIntegrationFixture {
         age_files(&self.operator_pool, tenant, &binding, seeded_at).await;
     }
 
+    /// Registers a table in `layout` under `tenant` and seals one hot object
+    /// per batch into it, returning its binding.
+    ///
+    /// # Panics
+    /// Panics when registration, sealing, or eligibility aging fails.
+    pub(crate) async fn register_and_seal_layout_for(
+        &self,
+        tenant: DataTenantId,
+        layout: &FixtureLayout,
+        name: &str,
+        batches: &[RecordBatch],
+    ) -> TenantTableBinding {
+        let binding = create_table(&self.catalog, tenant, name, value_fields(), layout).await;
+        let seeded_at = Utc::now();
+        for batch in batches {
+            append_and_seal(&self.scribe, &self.catalog, tenant, &binding, batch).await;
+        }
+        age_files(&self.operator_pool, tenant, &binding, seeded_at).await;
+        binding
+    }
+
     /// Registers a sibling and seals real inputs through this fixture's Scribe.
     ///
     /// # Panics
     /// Panics when registration, sealing, or eligibility aging fails.
     pub(crate) async fn register_and_seal_table(&self, name: &str, count: usize) {
-        let binding =
-            create_table(&self.catalog, self.tenant, name, value_fields(), Vec::new()).await;
+        let binding = create_table(
+            &self.catalog,
+            self.tenant,
+            name,
+            value_fields(),
+            &FixtureLayout::default(),
+        )
+        .await;
         let seeded_at = Utc::now();
         let schema = ingress_schema();
         for number in 0..count {
@@ -2989,6 +3049,28 @@ async fn register_scribe_fence(
 /// # Panics
 ///
 /// Panics when midnight is not representable, which cannot happen for a UTC day.
+/// Namespace and partition layout of one dynamic fixture table.
+#[derive(Debug, Clone)]
+pub(crate) struct FixtureLayout {
+    /// Logical namespace the table registers in.
+    pub(crate) namespace: BifrostNamespace,
+    /// Time transform over [`FIXTURE_TIME_COLUMN`], the spec's first field.
+    pub(crate) time: wyrd_spec::vala::api::PartitionTransformWire,
+    /// Additional partition dimensions, in spec order after the time field.
+    pub(crate) dimensions: Vec<wyrd_spec::vala::api::PartitionFieldWire>,
+}
+
+impl Default for FixtureLayout {
+    /// The default fixture layout: `bifrost.bifrost`, daily, no dimensions.
+    fn default() -> Self {
+        Self {
+            namespace: BifrostNamespace::Bifrost,
+            time: wyrd_spec::vala::api::PartitionTransformWire::Day,
+            dimensions: Vec::new(),
+        }
+    }
+}
+
 pub(crate) fn fixture_day() -> chrono::NaiveDate {
     Utc::now().date_naive() - chrono::Duration::days(1)
 }
@@ -3011,14 +3093,14 @@ pub(crate) fn fixture_time_field() -> Field {
 
 /// User-visible ingress schema for the fixture table: its `value` column and
 /// the time column [`create_table`] declares.
-fn ingress_schema() -> Arc<ArrowSchema> {
+pub(crate) fn ingress_schema() -> Arc<ArrowSchema> {
     let mut fields = value_fields();
     fields.push(fixture_time_field());
     Arc::new(ArrowSchema::new(fields))
 }
 
 /// User fields of the default fixture table: one non-null `value` column.
-fn value_fields() -> Vec<Field> {
+pub(crate) fn value_fields() -> Vec<Field> {
     vec![Field::new("value", DataType::Int64, false)]
 }
 
@@ -3181,16 +3263,16 @@ async fn create_table(
     tenant: DataTenantId,
     table_name: &str,
     mut user_fields: Vec<Field>,
-    dimensions: Vec<wyrd_spec::vala::api::PartitionFieldWire>,
+    layout: &FixtureLayout,
 ) -> TenantTableBinding {
     user_fields.push(fixture_time_field());
     let mut partition_by = vec![wyrd_spec::vala::api::PartitionFieldWire::new(
         FIXTURE_TIME_COLUMN,
-        wyrd_spec::vala::api::PartitionTransformWire::Day,
+        layout.time,
     )];
-    partition_by.extend(dimensions);
+    partition_by.extend(layout.dimensions.iter().cloned());
     let binding =
-        TenantTableBinding::resolve((tenant, TableRef::new(BifrostNamespace::Bifrost, table_name)))
+        TenantTableBinding::resolve((tenant, TableRef::new(layout.namespace, table_name)))
             .expect("fixture table binding");
     catalog
         .create_table(CreateTableRequest {

@@ -54,6 +54,8 @@ use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, ProviderCredentialName, ProviderId};
 use wyrd_sql::queries::cards::get_card_by_uid;
+use wyrd_sql::queries::gateway::{gateway_batch, gateway_batch_file, gateway_batches};
+use wyrd_sql::row_types::gateway::{GatewayBatchFileRow, GatewayBatchRow};
 
 use super::GatewayPriceCatalogs;
 use super::service::{load_snapshot, unavailable};
@@ -69,7 +71,7 @@ const CACHE_TENANTS: NonZeroUsize = NonZeroUsize::new(4_096).expect("4096 is non
 const SLOT_ENTRIES: usize = 4_096;
 
 /// How many independently invalidated slot domains there are.
-const DOMAINS: usize = 1;
+const DOMAINS: usize = 2;
 
 /// Which committed changes invalidate a metadata slot, and which listener's
 /// liveness it serves under.
@@ -77,6 +79,51 @@ const DOMAINS: usize = 1;
 pub(crate) enum Domain {
     /// Card existence and kind, invalidated by [`CARD_CHANNEL`].
     Cards = 0,
+    /// Batch, batch input file and batch list rows, invalidated by
+    /// [`SNAPSHOT_CHANNEL`] and by the writing server after its commit.
+    Batches = 1,
+}
+
+/// One batch list read: the cursor, the SQL limit, and the caller's
+/// sorted, deduplicated deployment, model and open-except reach, so callers
+/// with the same reach share one cached page.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BatchPage {
+    /// Batch the page starts after, newest first.
+    pub(crate) after: Option<Uuid>,
+    /// Rows read, one more than the page holds.
+    pub(crate) limit: i64,
+    /// Deployments every model of which the caller reaches.
+    pub(crate) deployments: Vec<String>,
+    /// Exact `<deployment>/<model>` addresses the caller reaches.
+    pub(crate) models: Vec<String>,
+    /// With an `all` grant, the deployments it does not reach; `None`
+    /// without one, which differs from an empty list.
+    pub(crate) open_except: Option<Vec<String>>,
+}
+
+impl BatchPage {
+    /// The page key of a read with these bounds and this reach.
+    pub(crate) fn new(
+        after: Option<Uuid>,
+        limit: i64,
+        deployments: Vec<String>,
+        models: Vec<String>,
+        open_except: Option<Vec<String>>,
+    ) -> Self {
+        let canonical = |mut names: Vec<String>| {
+            names.sort_unstable();
+            names.dedup();
+            names
+        };
+        Self {
+            after,
+            limit,
+            deployments: canonical(deployments),
+            models: canonical(models),
+            open_except: open_except.map(canonical),
+        }
+    }
 }
 
 /// Postgres channel Card triggers notify on with `<tenant>|<card uid>`.
@@ -90,6 +137,12 @@ struct TenantSlots {
     fences: [u64; DOMAINS],
     /// Card UID to its kind, or `None` for a UID no Card of the tenant has.
     kinds: LruCache<uuid::Uuid, Option<CardKind>>,
+    /// Batch input file id to its row, or `None` for an unknown id.
+    files: LruCache<Uuid, Option<GatewayBatchFileRow>>,
+    /// Batch id to its row, pending or created, or `None` for an unknown id.
+    batches: LruCache<Uuid, Option<GatewayBatchRow>>,
+    /// Batch list reads to their rows.
+    pages: LruCache<BatchPage, Vec<GatewayBatchRow>>,
 }
 
 impl Default for TenantSlots {
@@ -98,6 +151,9 @@ impl Default for TenantSlots {
         Self {
             fences: [0; DOMAINS],
             kinds: LruCache::unbounded(),
+            files: LruCache::unbounded(),
+            batches: LruCache::unbounded(),
+            pages: LruCache::unbounded(),
         }
     }
 }
@@ -107,6 +163,11 @@ impl TenantSlots {
     fn clear(&mut self, domain: Domain) {
         match domain {
             Domain::Cards => self.kinds.clear(),
+            Domain::Batches => {
+                self.files.clear();
+                self.batches.clear();
+                self.pages.clear();
+            }
         }
     }
 }
@@ -204,6 +265,7 @@ impl Entries {
     const fn slot_live(&self, domain: Domain) -> bool {
         match domain {
             Domain::Cards => self.cards_live,
+            Domain::Batches => self.live,
         }
     }
 
@@ -283,6 +345,12 @@ pub struct GatewaySnapshots {
     catalogs: Arc<GatewayPriceCatalogs>,
     /// The Card-kind read in flight for each tenant, UID and fence.
     kind_loads: Flights<(DataTenantId, uuid::Uuid, u64), Result<Option<CardKind>, WyrdError>>,
+    /// The batch input file read in flight for each tenant, file and fence.
+    file_loads: Flights<(DataTenantId, Uuid, u64), Result<Option<GatewayBatchFileRow>, WyrdError>>,
+    /// The batch read in flight for each tenant, batch and fence.
+    batch_loads: Flights<(DataTenantId, Uuid, u64), Result<Option<GatewayBatchRow>, WyrdError>>,
+    /// The batch list read in flight for each tenant, page and fence.
+    page_loads: Flights<(DataTenantId, BatchPage, u64), Result<Vec<GatewayBatchRow>, WyrdError>>,
 }
 
 impl Default for GatewaySnapshots {
@@ -311,6 +379,9 @@ impl GatewaySnapshots {
             opens: Flights::default(),
             catalogs,
             kind_loads: Flights::default(),
+            file_loads: Flights::default(),
+            batch_loads: Flights::default(),
+            page_loads: Flights::default(),
         }
     }
 
@@ -650,10 +721,11 @@ impl GatewaySnapshots {
         tracing::debug!(payload, "gateway snapshot invalidated");
         let mut entries = self.entries();
         entries.generation = entries.generation.wrapping_add(1);
-        if let Some(tenant) = Uuid::parse_str(payload)
+        let tenant = Uuid::parse_str(payload)
             .ok()
-            .and_then(|tenant| DataTenantId::new(tenant).ok())
-        {
+            .and_then(|tenant| DataTenantId::new(tenant).ok());
+        entries.invalidate_slots(tenant, Domain::Batches);
+        if let Some(tenant) = tenant {
             entries.queue(tenant);
         } else {
             let cached: Vec<DataTenantId> = entries.snapshots.iter().map(|(t, _)| *t).collect();
@@ -675,6 +747,7 @@ impl GatewaySnapshots {
             entries.queue(tenant);
         }
         entries.snapshots.clear();
+        entries.invalidate_slots(None, Domain::Batches);
         entries.live = live;
         drop(entries);
         self.live.send_replace(live);
@@ -711,18 +784,13 @@ impl GatewaySnapshots {
         uid: &CardUid,
     ) -> Result<Option<CardKind>, WyrdError> {
         let key = uid.as_uuid();
-        let (hit, fence) = {
-            let mut entries = self.entries();
-            let hit = self.slot_get(&mut entries, tenant, Domain::Cards, |slots| {
-                slots.kinds.get(&key).cloned()
-            });
-            (hit, entries.slot_fence(tenant, Domain::Cards))
-        };
-        if let Some(kind) = hit {
-            return Ok(kind);
-        }
-        self.kind_loads
-            .share((tenant, key, fence), async {
+        self.slot(
+            tenant,
+            Domain::Cards,
+            &self.kind_loads,
+            key,
+            |slots| &mut slots.kinds,
+            async {
                 let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
                 let kind = match get_card_by_uid(&mut conn, uid).await {
                     Ok(row) => Some(row.kind),
@@ -730,11 +798,160 @@ impl GatewaySnapshots {
                     Err(error) => return Err(error),
                 };
                 drop(conn.commit().await);
-                let mut entries = self.entries();
-                if self.slot_current(&mut entries, tenant, Domain::Cards, fence) {
-                    bounded_put(&mut entries.tenant_slots(tenant).kinds, key, kind.clone());
-                }
                 Ok(kind)
+            },
+        )
+        .await
+    }
+
+    /// `tenant`'s batch input file `file_id`, `None` when it has none, read
+    /// through like [`Self::card_kind`] and dropped by every batch change.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when storage fails, shared only with the
+    /// calls waiting on that read.
+    pub(crate) async fn batch_file(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        tenant: DataTenantId,
+        file_id: Uuid,
+    ) -> Result<Option<GatewayBatchFileRow>, WyrdError> {
+        let read = async {
+            let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
+            let row = gateway_batch_file(&mut conn, file_id)
+                .await
+                .map_err(unavailable)?;
+            conn.commit().await.map_err(unavailable)?;
+            Ok(row)
+        };
+        self.slot(
+            tenant,
+            Domain::Batches,
+            &self.file_loads,
+            file_id,
+            |slots| &mut slots.files,
+            read,
+        )
+        .await
+    }
+
+    /// `tenant`'s batch `batch_id`, pending or created, `None` when it has
+    /// none, read through like [`Self::card_kind`] and dropped by every batch
+    /// change.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when storage fails, shared only with the
+    /// calls waiting on that read.
+    pub(crate) async fn batch(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        tenant: DataTenantId,
+        batch_id: Uuid,
+    ) -> Result<Option<GatewayBatchRow>, WyrdError> {
+        let read = async {
+            let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
+            let row = gateway_batch(&mut conn, batch_id)
+                .await
+                .map_err(unavailable)?;
+            conn.commit().await.map_err(unavailable)?;
+            Ok(row)
+        };
+        self.slot(
+            tenant,
+            Domain::Batches,
+            &self.batch_loads,
+            batch_id,
+            |slots| &mut slots.batches,
+            read,
+        )
+        .await
+    }
+
+    /// `tenant`'s created batches `page` reads, newest first, read through
+    /// like [`Self::card_kind`] and dropped by every batch change. Only rows
+    /// are kept; each caller's invoke decisions run on every read.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when storage fails, shared only with the
+    /// calls waiting on that read.
+    pub(crate) async fn batch_page(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        tenant: DataTenantId,
+        page: &BatchPage,
+    ) -> Result<Vec<GatewayBatchRow>, WyrdError> {
+        let read = async {
+            let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
+            let rows = gateway_batches(
+                &mut conn,
+                page.after,
+                page.limit,
+                &page.deployments,
+                &page.models,
+                page.open_except.as_deref(),
+            )
+            .await
+            .map_err(unavailable)?;
+            conn.commit().await.map_err(unavailable)?;
+            Ok(rows)
+        };
+        self.slot(
+            tenant,
+            Domain::Batches,
+            &self.page_loads,
+            page.clone(),
+            |slots| &mut slots.pages,
+            read,
+        )
+        .await
+    }
+
+    /// Drops `tenant`'s batch, file and list answers once its own batch write
+    /// committed, so this server never serves its own stale answer before
+    /// the write's notification arrives.
+    pub(crate) fn batches_changed(&self, tenant: DataTenantId) {
+        self.entries()
+            .invalidate_slots(Some(tenant), Domain::Batches);
+    }
+
+    /// The answer `tenant`'s `domain` slot that `slot` selects holds under
+    /// `key`: memory while `domain`'s listener is live, otherwise `read`,
+    /// which concurrent misses of the same key and fence share and which
+    /// fills the slot unless an invalidation began after the miss.
+    ///
+    /// # Errors
+    /// Returns the error of `read`, shared only with the calls waiting on it.
+    async fn slot<K, T>(
+        &self,
+        tenant: DataTenantId,
+        domain: Domain,
+        loads: &Flights<(DataTenantId, K, u64), Result<T, WyrdError>>,
+        key: K,
+        slot: fn(&mut TenantSlots) -> &mut LruCache<K, T>,
+        read: impl Future<Output = Result<T, WyrdError>>,
+    ) -> Result<T, WyrdError>
+    where
+        K: Eq + std::hash::Hash + Clone,
+        T: Clone,
+    {
+        let (hit, fence) = {
+            let mut entries = self.entries();
+            let hit = self.slot_get(&mut entries, tenant, domain, |slots| {
+                slot(slots).get(&key).cloned()
+            });
+            (hit, entries.slot_fence(tenant, domain))
+        };
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+        loads
+            .share((tenant, key.clone(), fence), async {
+                let value = read.await?;
+                let mut entries = self.entries();
+                if self.slot_current(&mut entries, tenant, domain, fence) {
+                    bounded_put(slot(entries.tenant_slots(tenant)), key, value.clone());
+                }
+                Ok(value)
             })
             .await
     }
@@ -1091,5 +1308,111 @@ mod tests {
             cache.cached(second).is_none(),
             "the least recently served tenant is evicted"
         );
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::json;
+    use tracing::Instrument as _;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_sql::queries::gateway::{claim_gateway_batch, record_gateway_batch};
+    use wyrd_sql::row_types::gateway::GatewayBatchRow;
+    use wyrd_testing::StatementCapture;
+
+    use super::{GatewaySnapshots, SNAPSHOT_CHANNEL};
+
+    /// Concurrent misses of one batch read its row once, a warm read issues
+    /// no SQL, and a batch change committed on another connection reaches
+    /// the next read through the real snapshot listener.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, the misses read more than once, a
+    /// warm read issues SQL, or the committed change is not read.
+    #[tokio::test]
+    async fn gateway_cache_batch_rows() {
+        let capture = StatementCapture::installed(&["gateway_cache"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let postgres = fixture.wyrd_postgres().clone();
+        let tenant = fixture.data_tenant_id();
+        let claim = GatewayBatchRow {
+            batch_id: uuid::Uuid::now_v7(),
+            file_id: uuid::Uuid::now_v7(),
+            model: "openai/gpt-4o".to_owned(),
+            deployment: "openai".to_owned(),
+            upstream_batch_id: None,
+            batch: None,
+        };
+        let record = |status: &'static str| {
+            let (fixture, batch) = (&fixture, claim.batch_id);
+            async move {
+                let mut conn = fixture.tenant_conn().await.expect("conn");
+                let object = json!({"id": "b-up", "status": status});
+                let recorded = record_gateway_batch(&mut conn, batch, "b-up", &object).await;
+                assert!(recorded.expect("records"), "the batch is bound");
+                conn.commit().await.expect("commits");
+            }
+        };
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        assert!(
+            claim_gateway_batch(&mut conn, &claim, "digest")
+                .await
+                .expect("claims")
+        );
+        conn.commit().await.expect("commits");
+        record("validating").await;
+
+        let cache = GatewaySnapshots::default();
+        let (live, heard) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let listening = tokio_util::sync::CancellationToken::new();
+        let listener = postgres.listener(SNAPSHOT_CHANNEL);
+        let watch = listener.watch(
+            listening.clone(),
+            |up| {
+                cache.reset(up);
+                if up {
+                    live.notify_one();
+                }
+            },
+            |payload| {
+                cache.invalidate(payload);
+                heard.notify_waiters();
+            },
+        );
+        let status = || async {
+            let row = cache
+                .batch(&postgres, tenant, claim.batch_id)
+                .instrument(tracing::info_span!("gateway_cache_batch"))
+                .await
+                .expect("reads")
+                .expect("the batch exists");
+            row.batch.expect("bound")["status"].clone()
+        };
+        let run = async {
+            live.notified().await;
+            capture.take();
+            let misses = (0..4).map(|_| status());
+            for read in futures_util::future::join_all(misses).await {
+                assert_eq!(read, "validating");
+            }
+            let reads = capture.take_touching(&["gateway_batches"]);
+            assert_eq!(reads.len(), 1, "four misses read once: {reads:?}");
+            assert_eq!(status().await, "validating");
+            assert_eq!(capture.take(), Vec::new(), "a warm read issues no SQL");
+
+            let delivered = heard.notified();
+            record("cancelling").await;
+            delivered.await;
+            assert_eq!(
+                status().await,
+                "cancelling",
+                "the commit reaches the next read"
+            );
+        };
+        tokio::select! {
+            () = watch => panic!("the listener stopped"),
+            () = run => {}
+        }
+        listening.cancel();
     }
 }

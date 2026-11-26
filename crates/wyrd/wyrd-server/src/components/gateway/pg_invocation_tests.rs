@@ -5864,7 +5864,7 @@ async fn gateway_batch_listing_is_one_bounded_pruned_read() {
             &mut conn,
             foreign.batch_id,
             "up-500",
-            &json!({"object": "batch", "status": "completed"}),
+            &json!({"id": "up-500", "object": "batch", "status": "completed"}),
         )
         .await
         .expect("record")
@@ -5897,7 +5897,7 @@ async fn gateway_batch_listing_is_one_bounded_pruned_read() {
                 &mut conn,
                 row.batch_id,
                 &format!("up-{id}"),
-                &json!({"object": "batch", "status": "completed"}),
+                &json!({"id": format!("up-{id}"), "object": "batch", "status": "completed"}),
             )
             .await
             .expect("record")

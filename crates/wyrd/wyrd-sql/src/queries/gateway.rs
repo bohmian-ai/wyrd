@@ -604,8 +604,8 @@ const BATCHES_SQL: &str = r"
      LIMIT $2
 ";
 
-/// Records the provider batch id, when first known, and the last observed
-/// provider batch object.
+/// Records the provider batch id, when first known, and the stored
+/// projection of the last observed provider batch object.
 const RECORD_BATCH_SQL: &str = r"
     UPDATE wyrd.gateway_batches
        SET upstream_batch_id = $2, batch = $3
@@ -754,13 +754,17 @@ pub async fn gateway_batches(
         .await
 }
 
-/// Records a batch's provider id and last observed provider object.
+/// Records a batch's provider id and the stored projection of its last
+/// observed provider object: `id` equal to `upstream_batch_id`, and only
+/// `object`, `status`, `input_file_id`, `output_file_id` and `error_file_id`
+/// as strings or nulls.
 ///
 /// Returns `false`, changing nothing, when the batch is absent or already
 /// bound to a different provider id.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects the update.
+/// Returns a SQLx error when Postgres rejects the update, including the
+/// table's `CHECK` refusing a `batch` that is not that projection.
 pub async fn record_gateway_batch(
     conn: &mut TenantConn<'_>,
     batch_id: Uuid,

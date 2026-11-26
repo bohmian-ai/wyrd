@@ -24,6 +24,9 @@ const KEY: &str = "k";
 /// Version of the migration immediately before the spend-total migration.
 const PRE_SPEND_VERSION: i64 = 20_261_126_020_000;
 
+/// Version of the migration immediately before the batch projection.
+const PRE_PROJECTION_VERSION: i64 = 20_261_126_040_000;
+
 /// Start of the minute containing now.
 ///
 /// # Panics
@@ -281,6 +284,52 @@ async fn gateway_cache_spend_server_totals() {
     );
 }
 
+/// A fresh database migrated through `version` only, so a test can stage
+/// previous-release data before the migrations after it run.
+///
+/// # Panics
+/// Panics when the database cannot be created or migrated.
+async fn migrated_to(version: i64) -> UnmigratedDatabase {
+    let database = UnmigratedDatabase::create()
+        .await
+        .expect("empty database creates");
+    let mut conn = database
+        .migrator_pool()
+        .acquire()
+        .await
+        .expect("migrator connects");
+    for statement in [
+        "CREATE SCHEMA IF NOT EXISTS platform",
+        "CREATE SCHEMA IF NOT EXISTS wyrd",
+        "SET search_path TO wyrd, platform, public",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *conn)
+            .await
+            .expect("migration bootstrap runs");
+    }
+    sqlx::migrate!("./migrations")
+        .run_to(version, &mut *conn)
+        .await
+        .expect("migrates through the staged version");
+    conn.close().await.expect("bootstrap connection closes");
+    database
+}
+
+/// Runs every remaining repository migration under the migration lease.
+///
+/// # Panics
+/// Panics when the lease or a migration fails.
+async fn migrate(pool: &sqlx::PgPool) {
+    let mut lease = wyrd_sql::OperatorPool::from(pool.clone())
+        .migration_lease(wyrd_sql::MIGRATION_LEASE_WAIT)
+        .await
+        .expect("migration lease");
+    let migrated = wyrd_sql::migrate(&mut lease).await;
+    lease.release().await.expect("lease releases");
+    migrated.expect("the remaining migrations apply");
+}
+
 /// Inserts a tenant directly, as the platform does before any Gateway use.
 ///
 /// # Panics
@@ -369,32 +418,12 @@ fn old_reservation(
 /// differs from the conserved spend.
 #[tokio::test]
 async fn gateway_cache_spend_cutover() {
-    let database = UnmigratedDatabase::create()
-        .await
-        .expect("empty database creates");
+    let database = migrated_to(PRE_SPEND_VERSION).await;
     let pool = database.migrator_pool();
     let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
     let day = today();
     let month = (day.0, day.0 + TimeDelta::days(31));
     let ended = (day.0 - TimeDelta::days(1), day.0);
-    {
-        let mut conn = pool.acquire().await.expect("migrator connects");
-        for statement in [
-            "CREATE SCHEMA IF NOT EXISTS platform",
-            "CREATE SCHEMA IF NOT EXISTS wyrd",
-            "SET search_path TO wyrd, platform, public",
-        ] {
-            sqlx::query(statement)
-                .execute(&mut *conn)
-                .await
-                .expect("migration bootstrap runs");
-        }
-        sqlx::migrate!("./migrations")
-            .run_to(PRE_SPEND_VERSION, &mut *conn)
-            .await
-            .expect("migrates through the version before the spend totals");
-        conn.close().await.expect("bootstrap connection closes");
-    }
     insert_tenant(pool, tenant, "spend-cutover").await;
     insert_tenant(pool, other, "spend-cutover-other").await;
     {
@@ -440,13 +469,7 @@ async fn gateway_cache_spend_cutover() {
         tx.commit().await.expect("seed commits");
     }
 
-    let mut lease = wyrd_sql::OperatorPool::from(pool.clone())
-        .migration_lease(wyrd_sql::MIGRATION_LEASE_WAIT)
-        .await
-        .expect("migration lease");
-    let migrated = wyrd_sql::migrate(&mut lease).await;
-    lease.release().await.expect("lease releases");
-    migrated.expect("the spend migration folds the ledger");
+    migrate(pool).await;
 
     let mut tx = pool.begin().await.expect("read begins");
     sqlx::query("SET LOCAL app.operator = 'on'")
@@ -504,4 +527,95 @@ async fn gateway_cache_spend_cutover() {
     .await
     .expect("prices read");
     assert_eq!(prices, 1, "the referenced price version is untouched");
+}
+
+/// The batch projection migration reduces each stored provider batch to its
+/// bound id and the routing and lifecycle members given as strings or nulls,
+/// keeps a pending claim's object absent, and afterwards the table refuses
+/// any write of a fuller object.
+///
+/// # Panics
+/// Panics when a migration or statement fails, the backfill keeps another
+/// member, or an unprojected write is accepted.
+#[tokio::test]
+async fn gateway_cache_batch_storage() {
+    let database = migrated_to(PRE_PROJECTION_VERSION).await;
+    let pool = database.migrator_pool();
+    let tenant = DataTenantId::new_v7();
+    insert_tenant(pool, tenant, "batch-projection").await;
+    let (bound, pending) = (Uuid::now_v7(), Uuid::now_v7());
+    let operator = || async {
+        let mut tx = pool.begin().await.expect("begins");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *tx)
+            .await
+            .expect("operator session");
+        tx
+    };
+    let mut tx = operator().await;
+    for (batch, upstream, object) in [
+        (
+            bound,
+            Some("b-up"),
+            Some(
+                json!({"id": "b-other", "object": "batch", "status": "completed",
+                        "output_file_id": "o-up", "error_file_id": null, "input_file_id": 7,
+                        "request_counts": {"total": 2}, "metadata": {"team": "a"}}),
+            ),
+        ),
+        (pending, None, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_batches (data_tenant_id, batch_id, request_sha256, \
+             file_id, model, deployment, upstream_batch_id, batch) \
+             VALUES ($1, $2, $3, $4, 'openai/m', 'openai', $5, $6)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(batch)
+        .bind(batch.to_string())
+        .bind(Uuid::now_v7())
+        .bind(upstream)
+        .bind(object)
+        .execute(&mut *tx)
+        .await
+        .expect("previous-release batch inserts");
+    }
+    tx.commit().await.expect("seed commits");
+
+    migrate(pool).await;
+
+    let mut tx = operator().await;
+    let stored: Vec<(Uuid, Option<Value>)> = sqlx::query_as(
+        "SELECT batch_id, batch FROM wyrd.gateway_batches ORDER BY batch_id = $1 DESC",
+    )
+    .bind(bound)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("batches read");
+    assert_eq!(
+        stored,
+        vec![
+            (
+                bound,
+                Some(
+                    json!({"id": "b-up", "object": "batch", "status": "completed",
+                            "output_file_id": "o-up", "error_file_id": null})
+                )
+            ),
+            (pending, None),
+        ]
+    );
+    let refused = sqlx::query(
+        "UPDATE wyrd.gateway_batches \
+            SET batch = batch || '{\"request_counts\": {\"total\": 2}}' WHERE batch_id = $1",
+    )
+    .bind(bound)
+    .execute(&mut *tx)
+    .await;
+    assert!(
+        refused.is_err_and(|error| error
+            .to_string()
+            .contains("gateway_batches_batch_projection")),
+        "a fuller object is refused"
+    );
 }

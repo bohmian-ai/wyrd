@@ -61,9 +61,9 @@ spec:
                     accepted = group["accepted"] and len(support) >= 3
                     decisions.append({"primary": primary, "supporting_sweeps": sorted(support), "accepted": accepted, "reason": group["reason"] if not group["accepted"] or accepted else "Fewer than three independent sweeps support this finding."})
                     if accepted:
-                        finding = sweeps[key[0]]["findings"][key[1]]
+                        finding = dict(sweeps[key[0]]["findings"][key[1]])
                         if finding["id"] in ids:
-                            raise ValueError("Canonical finding ids must be unique.")
+                            finding["id"] = f'{finding["id"]}-s{key[0]}i{key[1]}'
                         ids.add(finding["id"])
                         findings.append(finding)
                 expected = {(sweep, index) for sweep, analysis in enumerate(sweeps) for index in range(len(analysis["findings"]))}

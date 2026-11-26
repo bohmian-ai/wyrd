@@ -1730,6 +1730,50 @@ async fn the_review_example_requires_three_sweeps_to_publish_a_finding() {
     }
 }
 
+/// Sweeps number their own findings, so two accepted findings can share an
+/// ID. The authored consensus keeps both in the one report, renaming the
+/// later one after its sweep and index, rather than dropping either or
+/// discarding the review.
+///
+/// # Panics
+/// Panics when the report does not hold both findings under distinct IDs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_example_keeps_accepted_findings_that_share_an_id() {
+    let finding = |title: &str| {
+        json!({"id": "F-1", "severity": "medium", "confidence": "high",
+        "title": title, "explanation": "Explained.", "locations": [], "evidence": [], "remediation": null})
+    };
+    let findings = json!([
+        finding("Ids are not lower-cased"),
+        finding("No test covers trimming")
+    ]);
+    let (deployment, Delivered { served, .. }) =
+        review_example(&example_report(true, &findings), 3).await;
+    let execution = served["execution_id"].as_str().expect("execution id");
+    let details = deployment.get(&details_uri(execution)).await;
+    let report = details["outcome"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["id"] == "report")
+        .expect("the report step");
+    let kept: Vec<(&Value, &Value)> = report["output"]["findings"]
+        .as_array()
+        .expect("report findings")
+        .iter()
+        .map(|each| (&each["id"], &each["title"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (&json!("F-1"), &json!("Ids are not lower-cased")),
+            (&json!("F-1-s0i1"), &json!("No test covers trimming")),
+        ],
+        "{report}"
+    );
+    assert_eq!(served["result"]["outcome"]["verdict"], "passed", "{served}");
+}
+
 /// The authored consensus refuses a critic that misaccounts the sweeps'
 /// candidates: a candidate in two groups, a reference to no candidate, a
 /// candidate in no group, and a representative outside its own support.

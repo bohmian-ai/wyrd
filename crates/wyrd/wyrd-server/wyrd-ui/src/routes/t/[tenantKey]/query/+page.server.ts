@@ -23,12 +23,22 @@ export const actions: Actions = {
    * Profile view shows this same execution. The server authorizes every
    * table it names; cancelling the submission aborts the stream.
    */
-  run: async ({ locals, request }) => {
+  run: async ({ locals, request, platform }) => {
     const session = locals.browserSession ?? reject('unauthenticated');
     const run = readRun(await request.formData());
     if ('code' in run) return fail(400, { problem: run });
-    const [result] = await nodeExecutor(session.client()).run([runRequest(run)], request.signal);
-    return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
+    // SvelteKit aborts `request.signal` only while the body is still arriving.
+    // A reader who cancels after sending it closes the connection instead.
+    const closed = new AbortController();
+    const abort = () => closed.abort();
+    const socket = platform?.req.socket;
+    socket?.once('close', abort);
+    try {
+      const [result] = await nodeExecutor(session.client()).run([runRequest(run)], AbortSignal.any([request.signal, closed.signal]));
+      return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
+    } finally {
+      socket?.off('close', abort);
+    }
   },
   /** Describe one table the reader opened in the schema browser. */
   describe: async ({ locals, request }) => {

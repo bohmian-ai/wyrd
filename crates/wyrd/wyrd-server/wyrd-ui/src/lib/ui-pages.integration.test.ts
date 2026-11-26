@@ -4919,8 +4919,8 @@ test('the Query workbench cancels an executing query: the server settles it, no 
   const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
   const bifrost = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
   await page.goto(`${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`);
-  // A nine-way self cross join counts every span to the ninth power: it executes far longer than this test runs.
-  const slow = `SELECT count(*) AS combinations FROM ${Array.from({ length: 9 }, (_, at) => `bifrost.traces.spans s${at}`).join(', ')}`;
+  // A recursion of a billion one-row steps, seeded from one span: statistics cannot answer it and it never materializes much, so it executes far longer than this test runs.
+  const slow = 'WITH RECURSIVE steps(i) AS (SELECT 1 FROM (SELECT 1 FROM bifrost.traces.spans LIMIT 1) UNION ALL SELECT i + 1 FROM steps WHERE i < 1000000000) SELECT count(*) AS steps FROM steps';
   await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
   await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
 

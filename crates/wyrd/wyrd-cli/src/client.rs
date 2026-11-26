@@ -21,7 +21,7 @@ use wyrd_client::config::ClientConfig;
 use wyrd_client::error::WyrdClientError;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::{
-    Analytics, Evidence, GithubConnection, GlobalConfig, OperatorConnections, Principals,
+    Analytics, Evidence, GithubConnection, GlobalConfig, OperatorConnections, Principals, Rum,
     WyrdClient,
 };
 
@@ -120,6 +120,17 @@ pub async fn analytics(server: &str) -> Result<Analytics, WyrdCliError> {
 /// Returns the same construction errors as [`from_global`], or the stable error of a refused required credential exchange.
 pub async fn github(server: &str) -> Result<GithubConnection, WyrdCliError> {
     Ok(GithubConnection::connect_with(&from_global(Some(server))?).await?)
+}
+
+/// Build the browser RUM handle for one deployment.
+///
+/// The caller's credential comes from the ambient chain; `server` re-points
+/// only the endpoint.
+///
+/// # Errors
+/// Returns the same construction errors as [`from_global`], or the stable error of a refused required credential exchange.
+pub async fn rum(server: &str) -> Result<Rum, WyrdCliError> {
+    Ok(Rum::connect_with(&from_global(Some(server))?).await?)
 }
 
 /// Build the deferred evidence publisher for one deployment.

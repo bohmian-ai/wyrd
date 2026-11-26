@@ -22,6 +22,8 @@ pub mod github_installations;
 pub mod operator_connections;
 pub mod operator_dispatches;
 pub mod platform;
+/// Browser RUM applications, event receipts, and the source-artifact index.
+pub mod rum;
 pub mod storage;
 pub mod verification;
 pub mod verification_target;

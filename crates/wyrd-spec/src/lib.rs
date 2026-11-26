@@ -33,6 +33,7 @@ pub mod reference;
 pub mod refs;
 pub mod registry;
 pub mod request_id;
+pub mod rum;
 pub mod run;
 pub mod schema;
 pub mod security;

@@ -91,8 +91,8 @@ use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, SpansTable,
-    UsageHourlyTable,
+    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, RumEventsTable,
+    SpansTable, UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -361,6 +361,25 @@ pub enum ScribeWrite {
         /// sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
+    /// One accepted browser RUM batch's newly claimed events, staged as
+    /// their `bifrost.rum.events` rows.
+    ///
+    /// The batch is its own frame and its own Scribe batch, identified by
+    /// `batch`, which the tenant's application and client batch id derive, so
+    /// a retried browser batch re-selects the same claimed events under the
+    /// same identity and Scribe's batch-id dedup absorbs it.
+    Rum {
+        /// The batch identity.
+        batch: Uuid,
+        /// One row per claimed event; never empty.
+        rows: Vec<StagedRow>,
+        /// The application's Service version and the relay caller, which
+        /// Scribe stamps on every row.
+        attribution: Attribution,
+        /// Fired once Scribe acknowledges the batch's frame, and only then; a
+        /// refused, unprojectable, or dropped write drops the sender instead.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
     /// One persisted usage delivery: a tenant's aggregate
     /// `bifrost.system.usage_hourly` rows, sent as one frame.
     ///
@@ -597,6 +616,13 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Row(row.clone()),
             }]),
+            Self::Rum {
+                rows, attribution, ..
+            } => Ok(vec![Rows {
+                table: ScribeTable::RumEvents,
+                attribution: *attribution,
+                part: Part::Batch(StagedRow::project(rows).map_err(|_| "projection")?),
+            }]),
             Self::Status { row, attribution } => Ok(vec![Rows {
                 table: ScribeTable::ExecutionEvents,
                 attribution: *attribution,
@@ -696,6 +722,7 @@ impl ScribeWrite {
             | Self::Object { .. }
             | Self::ExecutionState { .. }
             | Self::Fenced { .. }
+            | Self::Rum { .. }
             | Self::UsageDelivery { .. }
             | Self::Status { .. } => {
                 return None;
@@ -743,6 +770,8 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.rum.events`, one row per accepted browser event.
+    RumEvents,
     /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
     /// source, and meter version of a usage delivery.
     UsageHourly,
@@ -750,7 +779,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -762,6 +791,7 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::RumEvents,
         Self::UsageHourly,
     ];
 
@@ -780,6 +810,7 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::RumEvents => "bifrost.rum.events",
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
         }
     }
@@ -815,6 +846,7 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::RumEvents => TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME),
             Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
         }
     }
@@ -1674,7 +1706,7 @@ impl ScribeSink {
                 {
                     Some(payload.result_id().as_uuid())
                 }
-                ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                ScribeWrite::Fenced { batch, .. } | ScribeWrite::Rum { batch, .. } => Some(*batch),
                 ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
                 // An object intake travels under its own stable fence, so a
                 // retried completion is absorbed rather than counted again.
@@ -2208,6 +2240,7 @@ impl ScribeSink {
                             ScribeWrite::Object { acked, .. }
                             | ScribeWrite::ExecutionState { acked, .. }
                             | ScribeWrite::Fenced { acked, .. }
+                            | ScribeWrite::Rum { acked, .. }
                             | ScribeWrite::UsageDelivery { acked, .. },
                         ) = items.get(position)
                             && let Some(sender) = acked
@@ -2286,6 +2319,9 @@ impl OutboxSink for ScribeSink {
                 Some(execution.as_str())
             }
             ScribeWrite::Status { row: Some(row), .. } => row.text("execution_id"),
+            ScribeWrite::Rum { rows, .. } => {
+                rows.first().and_then(|row| row.text("application_id"))
+            }
             ScribeWrite::Audit(None)
             | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
@@ -2314,6 +2350,7 @@ impl OutboxSink for ScribeSink {
             }
             ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
+            ScribeWrite::Rum { rows, .. } => rows.iter().map(StagedRow::owned_bytes).sum(),
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
             ScribeWrite::UsageDelivery { rows, .. } => rows.get_array_memory_size(),

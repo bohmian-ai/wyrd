@@ -412,6 +412,7 @@ fn inclusion_excludes_bookkeeping_and_keeps_sources_closed() {
         (BifrostNamespace::Datasets, UsageSource::CustomData),
         (BifrostNamespace::Storage, UsageSource::OtherManaged),
         (BifrostNamespace::Audit, UsageSource::OtherManaged),
+        (BifrostNamespace::Rum, UsageSource::OtherManaged),
     ];
     for (namespace, source) in cases {
         assert_eq!(

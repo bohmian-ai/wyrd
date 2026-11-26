@@ -1460,6 +1460,120 @@ export declare class NativeQueryStart {
   get errorDetailsJson(): string | null
 }
 
+/** Browser RUM handle over the shared `wyrd_client` handle. */
+export declare class NativeRum {
+  /**
+   * Creates or replaces application `name` from a serialized
+   * `RumApplicationWrite`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized; a
+   * malformed argument or server refusal is returned in the result.
+   */
+  putApplication(name: string, applicationJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  application(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists the caller tenant's applications.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  applications(): Promise<NativeLifecycleResult>
+  /**
+   * Deletes application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  deleteApplication(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Relays one serialized browser `RumBatch` to application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the receipt cannot be serialized; a
+   * malformed batch or server refusal is returned in the result.
+   */
+  ingest(name: string, batchJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Uploads one private source map of application `name` under a
+   * serialized `RumSourceArtifactIdentity`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the artifact cannot be serialized; a
+   * malformed identity or server refusal is returned in the result.
+   */
+  uploadSource(name: string, identityJson: string, sourceMap: Uint8Array): Promise<NativeLifecycleResult>
+  /**
+   * Lists application `name`'s live source artifacts.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  sources(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Deletes source artifact `artifact_id` of application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  deleteSource(name: string, artifactId: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists application `name`'s sessions inside a serialized `RumRange`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  sessions(name: string, rangeJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one session's ordered timeline inside a serialized `RumRange`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  session(name: string, sessionId: string, rangeJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists application `name`'s error groups inside a serialized `RumRange`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  errors(name: string, rangeJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one error event with its mapping inside a serialized `RumRange`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  error(name: string, eventId: string, rangeJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Summarizes application `name`'s view vitals and resources inside a
+   * serialized `RumRange`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  performance(name: string, rangeJson: string): Promise<NativeLifecycleResult>
+}
+
 /**
  * One invocation, or one Card-scoped view of it, over the shared `Run`.
  *
@@ -1774,6 +1888,17 @@ export declare class NativeWyrdClient {
    * Never returns a napi error; failures are carried in the result.
    */
   principals(): Promise<NativePrincipalsConnection>
+  /**
+   * Connects one RUM handle that calls the server as this client.
+   *
+   * Completes any credential exchange this client requires before
+   * resolving, as `Rum::connect_with` does.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  rum(): Promise<NativeRumConnection>
   /**
    * Connects one usage handle that calls the server as this client.
    *
@@ -2227,6 +2352,14 @@ export interface NativeQueryStep {
   errorRemediation?: string
   /** Serialized JSON-safe structured details for a failed native step. */
   errorDetailsJson?: string
+}
+
+/** Closed result of connecting one RUM handle: the handle or a catalog error. */
+export interface NativeRumConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeRum
+  /** Catalog failure otherwise. */
+  error?: NativeWyrdError
 }
 
 /**

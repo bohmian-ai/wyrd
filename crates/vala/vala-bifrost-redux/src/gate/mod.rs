@@ -45,8 +45,8 @@ use crate::tables::logs::LogInput;
 use crate::tables::traces::TraceInput;
 use crate::tables::{
     ApprovalsTable, CallsTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, ResultsTable, SeriesTable,
-    TableError,
+    ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, ResultsTable, RumEventsTable,
+    SeriesTable, TableError,
 };
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_spec::auth::Attribution;
@@ -643,6 +643,7 @@ impl<A: GateAudit + 'static> Gate<A> {
         if is_verification_result_table(table)
             || (table.namespace == BifrostNamespace::Gateway && table.name == CallsTable::NAME)
             || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
+            || (table.namespace == BifrostNamespace::Rum && table.name == RumEventsTable::NAME)
             || (table.namespace == BifrostNamespace::Metrics && table.name == SeriesTable::NAME)
         {
             return Ok(Err(IngestError::ReservedBuiltinWriteDenied {

@@ -12,6 +12,7 @@ pub mod health;
 pub mod operators;
 pub mod platform;
 pub mod principals;
+pub mod rum;
 pub mod storage;
 /// Tenant ingress accounting reads and the background usage projector.
 pub mod usage;

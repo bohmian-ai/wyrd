@@ -128,9 +128,9 @@
 
 pub use wyrd_client::{
     Analytics, Bifrost, Gateway, GithubConnection, GlobalConfig, OperatorConnections, Platform,
-    Principals, QueueConfig, Usage, WyrdClient, analytics, bifrost, cards, client, config,
+    Principals, QueueConfig, Rum, Usage, WyrdClient, analytics, bifrost, cards, client, config,
     environment, error, gateway_admin, github, global_config, observe, operator_connections,
-    platform, state, usage, verify,
+    platform, rum, state, usage, verify,
 };
 
 /// Tenant principal administration: the [`auth::Principals`] handle and its

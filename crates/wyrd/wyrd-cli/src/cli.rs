@@ -18,6 +18,7 @@ use crate::operator_connection::OperatorConnectionCommand;
 use crate::platform::PlatformCommand;
 use crate::principal::PrincipalCommand;
 use crate::query::QueryCommand;
+use crate::rum::RumCommand;
 use crate::server::ServerCommand;
 
 /// Wyrd command-line interface.
@@ -79,6 +80,7 @@ impl Cli {
                 .await
                 .map_err(Into::into),
             Command::Gateway(command) => command.dispatch().await,
+            Command::Rum(command) => crate::rum::dispatch(command).await.map_err(Into::into),
             Command::Init(args) => args.run().await.map_err(Into::into),
             Command::Server(command) => command.dispatch().await.map_err(Into::into),
             Command::Mcp(command) => command.dispatch().await,
@@ -139,6 +141,9 @@ pub enum Command {
     Expiration(ExpirationCommand),
     /// Administer tenant gateway credentials, deployments, and policies.
     Gateway(GatewayCommand),
+    /// Prepare and upload private browser RUM source maps.
+    #[command(subcommand)]
+    Rum(RumCommand),
     /// Migrate, start, and configure a local Wyrd server, then hand off the
     /// guided setup prompt; stays in the foreground until interrupted.
     /// PostgreSQL is supplied externally. `wyrd init guided` also starts the

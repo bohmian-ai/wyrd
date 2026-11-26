@@ -33,6 +33,7 @@ pub mod gateway;
 pub mod logs;
 pub mod managed_columns;
 pub mod metrics;
+pub mod rum;
 pub mod signal;
 pub mod staged;
 pub mod storage;
@@ -47,6 +48,7 @@ pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
+pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
@@ -1288,8 +1290,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of sixteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 16] = [
+/// The single canonical list of seventeen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 17] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1305,12 +1307,13 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 16] = [
     definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
+    definition::<RumEventsTable>(),
     definition::<UsageHourlyTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 16] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 17] {
     &BUILTIN_TABLES
 }
 
@@ -1389,7 +1392,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the sixteen built-in logical FQNs in canonical order.
+/// Return the seventeen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1448,6 +1451,11 @@ mod tests {
         assert_eq!(
             table_expiration(BifrostNamespace::Datasets, "events"),
             ExpirationDeclaration::TENANT
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Rum, RumEventsTable::NAME),
+            ExpirationDeclaration::TENANT,
+            "browser events retain until a tenant administrator sets a horizon"
         );
         assert_eq!(
             table_expiration(BifrostNamespace::Traces, "not_a_table"),
@@ -1655,6 +1663,11 @@ mod tests {
                         "recorded_at",
                         PartitionTransformWire::Day,
                         &["storage_path", "sha256"],
+                    ),
+                    ("rum", "events") => (
+                        "ingested_at",
+                        PartitionTransformWire::Hour,
+                        &["application_id", "session_id", "event_id", "trace_id"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
                     ("system", "query_profiles") => (

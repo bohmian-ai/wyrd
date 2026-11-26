@@ -82,6 +82,11 @@ use wyrd_spec::registry::{
     DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
     RelativeArtifactPath, StoredArtifactEntry,
 };
+use wyrd_spec::rum::{
+    RumApplication, RumApplicationList, RumApplicationWrite, RumBatch, RumBatchReceipt,
+    RumErrorDetail, RumErrorGroupList, RumPerformance, RumRange, RumSessionList,
+    RumSessionTimeline, RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
+};
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
 use wyrd_spec::storage::{
@@ -370,6 +375,20 @@ fn contracts() -> Value {
         UsageQuery,
         UsageReport,
         SpanRecord,
+        RumApplicationWrite,
+        RumApplication,
+        RumApplicationList,
+        RumBatch,
+        RumBatchReceipt,
+        RumSourceArtifactIdentity,
+        RumSourceArtifact,
+        RumSourceArtifactList,
+        RumRange,
+        RumSessionList,
+        RumSessionTimeline,
+        RumErrorGroupList,
+        RumErrorDetail,
+        RumPerformance,
         AnalyticsAsset,
         AnalyticsAssetList,
         AnalyticsAssetSummary,

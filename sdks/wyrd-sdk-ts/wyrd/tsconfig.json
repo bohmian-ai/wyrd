@@ -10,5 +10,6 @@
     "target": "ES2023",
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src", "tests", "index.d.ts"]
+  "include": ["src", "tests", "index.d.ts"],
+  "exclude": ["src/browser.ts", "tests/unit/browser-rum.test.ts"]
 }

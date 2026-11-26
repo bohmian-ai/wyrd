@@ -3694,8 +3694,9 @@ fn batch_texts(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>, ServerJo
 /// With no runner, a Service enqueues one assertion over the public route
 /// and cancels it over the public route. Verify's newest-status query lists
 /// it `cancelled`; its one status row carries `sequence` 0, the execution's
-/// Verifier and stored subject and actor, and no other content or
-/// correlation; the public execution view agrees. Cancelling it again answers `cancelled` and records
+/// Verifier and stored subject and actor, the cancellation error in
+/// `value`, and no other content or correlation; the public execution view
+/// agrees. Cancelling it again answers `cancelled` and records
 /// no second row.
 ///
 /// # Errors
@@ -3742,7 +3743,7 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
     ];
     expected.extend(std::iter::repeat_n(None, 11));
     expected.extend([Some(journey.subject.to_string()), None]);
-    expected.push(Some("true".to_owned()));
+    expected.push(Some("false".to_owned()));
     expect_eq("the cancelled status row", &rows, &vec![expected])?;
     if journey.inspected(execution).await? != "cancelled" {
         return Err("the execution view disagrees with the listed status".into());

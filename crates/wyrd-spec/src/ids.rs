@@ -67,6 +67,11 @@ macro_rules! id_type {
 
 id_type!(CardName, "Human-visible Card name.", validate_token);
 id_type!(CardUid, "Resolved immutable Card UID.", validate_uuid7);
+id_type!(
+    RumApplicationName,
+    "Tenant-unique name of one browser RUM application.",
+    validate_token
+);
 
 impl CardUid {
     /// Build a [`CardUid`] from a UUIDv7 value.
@@ -345,6 +350,14 @@ macro_rules! uuid7_id_type {
         }
     };
 }
+
+uuid7_id_type!(
+    /// Server-minted identity of one uploaded RUM source artifact.
+    ///
+    /// Keys the artifact's `wyrd.rum_source_artifacts` row and its private
+    /// object; replacing the map for the same identity mints a new one.
+    RumSourceArtifactId
+);
 
 uuid7_id_type!(
     /// Durable identity of one projected verification binding.

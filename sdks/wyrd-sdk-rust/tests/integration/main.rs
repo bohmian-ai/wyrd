@@ -34,6 +34,8 @@ mod query_bifrost;
 mod query_coverage;
 /// A connected repository's review policy, declared and selected.
 mod repository_declaration;
+/// Browser RUM ingest, reads, and private source-map resolution.
+mod rum;
 /// Saved queries, charts and dashboards shared and run as each viewer.
 mod saved_analytics;
 mod saved_user_auth;

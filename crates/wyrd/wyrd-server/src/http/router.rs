@@ -34,6 +34,7 @@ use crate::components::platform::{
     platform_stored_secrets_router, platform_telemetry_router,
 };
 use crate::components::principals::principals_router;
+use crate::components::rum::rum_router;
 use crate::components::storage::storage_router;
 use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
@@ -89,6 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin_router())
         .merge(identity_router())
         .merge(gateway_router())
+        .merge(rum_router())
         .merge(github_router())
         .merge(usage_router())
         .layer(middleware::from_fn_with_state(

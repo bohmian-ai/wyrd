@@ -1084,6 +1084,34 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A RUM application, batch, source artifact, or read range is malformed.
+    #[error("[WYRD_RUM_400_INVALID_REQUEST] {message}")]
+    #[wyrd_error(
+        code = "WYRD_RUM_400_INVALID_REQUEST",
+        status = 400,
+        title = "RUM request is invalid",
+        remediation = "Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments."
+    )]
+    RumInvalidRequest {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A RUM application, event, or source artifact does not exist in the tenant.
+    #[error("[WYRD_RUM_404_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_RUM_404_NOT_FOUND",
+        status = 404,
+        title = "RUM resource not found in tenant",
+        remediation = "List RUM applications or source artifacts to confirm the name exists in the current tenant."
+    )]
+    RumNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// A named gateway credential or deployment does not exist in the tenant.
     #[error("[WYRD_GATEWAY_404_RESOURCE_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -4364,6 +4392,8 @@ impl WyrdError {
             | Self::UnsupportedClientAuth { message, details }
             | Self::GatewayInvalidConfiguration { message, details }
             | Self::GatewayResourceNotFound { message, details }
+            | Self::RumInvalidRequest { message, details }
+            | Self::RumNotFound { message, details }
             | Self::GatewayResourceConflict { message, details }
             | Self::GatewayInvalidRequest { message, details }
             | Self::GatewayModelUnavailable { message, details }

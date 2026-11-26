@@ -171,9 +171,10 @@ pub fn usage_source(tenant: DataTenantId, table: &TableRef) -> Option<UsageSourc
     }
     Some(match table.namespace {
         BifrostNamespace::Audit if table.name == UsageHourlyTable::NAME => return None,
-        BifrostNamespace::Audit | BifrostNamespace::Bifrost | BifrostNamespace::Storage => {
-            UsageSource::OtherManaged
-        }
+        BifrostNamespace::Audit
+        | BifrostNamespace::Bifrost
+        | BifrostNamespace::Storage
+        | BifrostNamespace::Rum => UsageSource::OtherManaged,
         BifrostNamespace::Traces => UsageSource::Traces,
         BifrostNamespace::Metrics => UsageSource::Metrics,
         BifrostNamespace::Logs => UsageSource::Logs,

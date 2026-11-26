@@ -10,7 +10,8 @@ use std::borrow::Borrow;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, StringBuilder, TimestampMicrosecondBuilder,
+    ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, RecordBatch, StringBuilder,
+    TimestampMicrosecondBuilder,
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
@@ -18,7 +19,7 @@ use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
 use wyrd_types::variant::is_variant;
 
 /// One staged column value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
     /// A UTF-8 value, or null.
     Text(Option<Box<str>>),
@@ -26,6 +27,8 @@ pub enum Cell {
     Flag(bool),
     /// A 64-bit integer value, or null.
     Int(Option<i64>),
+    /// A 64-bit float value, or null.
+    Float(Option<f64>),
     /// A microsecond timestamp, or null; the column's declared type carries
     /// its time zone.
     Micros(Option<i64>),
@@ -44,7 +47,11 @@ impl Cell {
     fn is_null(&self) -> bool {
         matches!(
             self,
-            Self::Text(None) | Self::Int(None) | Self::Micros(None) | Self::Variant(None)
+            Self::Text(None)
+                | Self::Int(None)
+                | Self::Float(None)
+                | Self::Micros(None)
+                | Self::Variant(None)
         )
     }
 
@@ -54,6 +61,7 @@ impl Cell {
             Self::Text(_) => field.data_type() == &DataType::Utf8,
             Self::Flag(_) => field.data_type() == &DataType::Boolean,
             Self::Int(_) => field.data_type() == &DataType::Int64,
+            Self::Float(_) => field.data_type() == &DataType::Float64,
             Self::Micros(_) => matches!(
                 field.data_type(),
                 DataType::Timestamp(TimeUnit::Microsecond, _)
@@ -67,7 +75,7 @@ impl Cell {
         match self {
             Self::Text(value) => value.as_ref().map_or(0, |value| value.len()),
             Self::Variant(value) => value.as_ref().map_or(0, EncodedVariant::encoded_bytes),
-            Self::Flag(_) | Self::Int(_) | Self::Micros(_) => 0,
+            Self::Flag(_) | Self::Int(_) | Self::Float(_) | Self::Micros(_) => 0,
         }
     }
 }
@@ -206,6 +214,15 @@ impl StagedRow {
                 let mut column = Int64Builder::with_capacity(rows.len());
                 for cell in cells {
                     if let Cell::Int(value) = cell {
+                        column.append_option(*value);
+                    }
+                }
+                Arc::new(column.finish())
+            }
+            Cell::Float(_) => {
+                let mut column = Float64Builder::with_capacity(rows.len());
+                for cell in cells {
+                    if let Cell::Float(value) = cell {
                         column.append_option(*value);
                     }
                 }
@@ -393,6 +410,28 @@ mod tests {
             )
             .is_err(),
             "a null integer in a required column is refused"
+        );
+        let values = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let measured = [Some(0.25), None].map(|value| {
+            StagedRow::new(Arc::clone(&values), vec![Cell::Float(value)]).expect("row stages")
+        });
+        assert_eq!(
+            StagedRow::project(&measured)
+                .expect("rows project")
+                .column(0)
+                .as_primitive::<arrow::datatypes::Float64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(0.25), None],
+            "a nullable float keeps its value and its null"
+        );
+        assert!(
+            StagedRow::new(Arc::clone(&values), vec![Cell::Int(Some(1))]).is_err(),
+            "an integer cell does not fill a float column"
         );
     }
 }

@@ -48,6 +48,8 @@ pub enum ObjectOrigin {
     FileUpload,
     /// A server-written immutable Card envelope.
     CardEnvelope,
+    /// A private browser RUM source map.
+    RumSource,
     /// Binary content a Gateway capture policy retained from a call.
     GatewayCapture,
 }
@@ -60,6 +62,7 @@ impl ObjectOrigin {
             Self::CardFile => "card_file",
             Self::FileUpload => "file_upload",
             Self::CardEnvelope => "card_envelope",
+            Self::RumSource => "rum_source",
             Self::GatewayCapture => "gateway_capture",
         }
     }
@@ -71,6 +74,7 @@ impl ObjectOrigin {
             Self::CardFile,
             Self::FileUpload,
             Self::CardEnvelope,
+            Self::RumSource,
             Self::GatewayCapture,
         ]
         .into_iter()
@@ -153,6 +157,7 @@ mod tests {
             ObjectOrigin::CardFile,
             ObjectOrigin::FileUpload,
             ObjectOrigin::CardEnvelope,
+            ObjectOrigin::RumSource,
         ] {
             assert_eq!(ObjectOrigin::parse(origin.as_str()), Some(origin));
         }

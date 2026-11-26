@@ -10306,6 +10306,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "wiremock",
  "workspace-hack",
  "wyrd-ai",

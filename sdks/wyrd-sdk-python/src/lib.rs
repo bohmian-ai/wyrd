@@ -29,6 +29,9 @@ mod operators;
 mod principals;
 #[cfg(feature = "python")]
 mod prompt;
+/// `PyO3` boundary for the browser RUM handle.
+#[cfg(feature = "python")]
+mod rum;
 #[cfg(feature = "python")]
 mod state;
 #[cfg(feature = "testing")]
@@ -152,6 +155,10 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&github)?;
     register_submodule(py, "wyrd._wyrd.github", &github)?;
 
+    let rum = PyModule::new(py, "rum")?;
+    rum::register(&rum)?;
+    m.add_submodule(&rum)?;
+    register_submodule(py, "wyrd._wyrd.rum", &rum)?;
     let usage = PyModule::new(py, "usage")?;
     usage::register(&usage)?;
     m.add_submodule(&usage)?;

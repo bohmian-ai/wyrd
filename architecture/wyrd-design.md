@@ -28,7 +28,8 @@ drift, not permission for code and documentation to diverge.
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
   - [Service](#service) · [Audit](#audit)
-  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Saved analytics](#saved-analytics)
+  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Browser RUM](#browser-rum) ·
+    [Saved analytics](#saved-analytics)
   - [Trigger](#trigger) · [Operator](#operator)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
@@ -2793,6 +2794,59 @@ each row its selected published and online live sources hold exactly once,
 including rows published while it runs. A Scribe that cannot be listed yields a
 degraded terminal; losing a Scribe whose capture was accepted fails the query,
 even before its first row. `bifrost-design.md` owns the source-selection and failure details.
+
+### Browser RUM
+
+Browser RUM is customer-application execution evidence linked to a Service: a
+browser's views, requests, errors, named actions, long tasks and Web Vitals,
+stored per tenant and read beside that Service's server traces. It is not a
+Card kind, a consent or policy engine, Session Replay, or direct public
+browser ingestion.
+
+```text
+browser (wyrd-ai/browser) -> application's same-origin relay
+  -> POST /v1/rum/applications/{name}/batches as the application's Service
+  -> Postgres event claims + Scribe outbox -> bifrost.rum.events
+  -> sessions, errors, performance reads -> SDKs and the Observe Browser view
+```
+
+- **Application.** A tenant RUM application (`wyrd.rum_applications`) names a
+  Service family and its allowed environments. A batch's release must be an
+  exact version of that Service. The browser cannot choose tenant, Service or
+  authority; the relay's credential and the stored application do.
+- **Collection.** `wyrd-ai/browser` is browser-safe: no native addon, Node API
+  or `WyrdClient`. Applications configure signals, sampling, session policy,
+  route and resource normalization, `beforeSend` filtering and redaction, and
+  the origins that receive W3C `traceparent`; they may start stopped and wire
+  their own consent through `start`, `stop` and `clear`. It never captures DOM
+  text, form values, bodies, headers or cookies. Delivery is bounded and never
+  blocks the page; diagnostics report queue, retries and drops.
+- **Ingest.** Event and batch ids are UUIDv7 and stable across retries. Events
+  are claimed once per application in Postgres and staged under a fence the
+  claim derives, so a retry stores nothing twice and an event replayed in
+  another batch counts as a duplicate.
+- **Source maps.** CI injects content-derived debug ids
+  (`wyrd rum sourcemaps inject`) and uploads maps
+  (`wyrd rum sourcemaps upload`) as private storage objects indexed in
+  Postgres and recorded in the object inventory. Error reads resolve stacks by
+  debug id or by release and minified path, never by fetching frame URLs; a
+  late upload resolves earlier errors, and a deleted or expired map reports
+  `unavailable`. Original frames need `rum_source:read`.
+- **Reads.** Sessions, a session's timeline, error groups and an error with
+  its mapping, and performance (p75 of each view's final vital sample with
+  browser coverage, and request percentiles) are each one to three bounded,
+  `ingested_at`-pruned Bifrost statements. Sampling rates are reported, since
+  sampled data is not total traffic.
+- **Surfaces.** HTTP under `/v1/rum`, the `Rum` handle in `wyrd-client` with
+  Rust, Python and TypeScript projections, the CLI source-map commands, and the
+  Observe Browser view. RUM has no MCP tools.
+- **Retention.** No RUM-specific default: events follow tenant table
+  expiration, and source artifacts follow the deployment's bucket lifecycle
+  rule on the tenant's `rum/` prefix; an expired object reads as an
+  `unavailable` mapping.
+
+[`wyrd-security-posture.md`](./wyrd-security-posture.md#resource-and-retained-data-visibility)
+owns the RUM permissions.
 
 ### Saved analytics
 

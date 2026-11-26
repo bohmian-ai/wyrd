@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "include": ["src/browser.ts", "src/card-types.ts", "tests/unit/browser-rum.test.ts"],
+  "exclude": []
+}

@@ -3,7 +3,9 @@
 //! non-content `bifrost.gateway.calls` row, a call the request limit refuses
 //! is recorded as an authenticated refusal, and `Gateway::status` reports the
 //! limit, consumption, remaining allowance, reset, refusal code, freshness and
-//! recording counts the answering server holds.
+//! recording counts the answering server holds. When the server cannot stage a
+//! call's row, the call still answers and status reports the loss to the
+//! calling tenant alone.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -15,6 +17,7 @@ use wyrd_ai::gateway_admin::{
     GatewayLimit, GatewayLimitSubject, GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope,
     UnknownCostPolicy,
 };
+use wyrd_testing::server::WyrdTestServer;
 
 use super::Inference;
 
@@ -154,4 +157,82 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
     );
     let recording = gateway.status().await.expect("status reads").recording;
     assert_eq!((recording.staged, recording.dropped), (2, 0));
+}
+
+/// With capture disabled, a call made while the Scribe outbox has no room for
+/// its row still answers at once, and status reports the shed row to the
+/// calling tenant, with its reason and time, and to no other tenant.
+///
+/// The outbox holds four writes, so one write fills the share unreserved rows
+/// such as call metadata may use; a barrier holds the next audit write, the
+/// administrator's status read, in that share until the call has answered.
+///
+/// # Panics
+/// Panics when the call does not answer, or the recorded loss differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
+    let inference =
+        Inference::start_with(WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(4))
+            .await;
+    let admin = inference.deployment.admin();
+    let gateway = Gateway::connect_with(&admin)
+        .await
+        .expect("handle connects");
+    gateway
+        .put_capture_policy(&GatewayCapturePolicyWrite {
+            mode: GatewayCaptureMode::Disabled,
+            payload_fields: BTreeSet::new(),
+        })
+        .await
+        .expect("capture turns off");
+    let neighbor = Gateway::connect_with(
+        &inference.deployment.client(
+            &inference
+                .deployment
+                .other_tenant_admin("recording-neighbor")
+                .await,
+        ),
+    )
+    .await
+    .expect("neighbor handle connects");
+    let server = inference.deployment.server();
+    server.flush_bifrost().await.expect("setup settles");
+    let before = gateway.status().await.expect("status reads").recording;
+
+    let barrier = server
+        .stall_next_bifrost_write_into("bifrost.system.audit_log")
+        .expect("Scribe stalls");
+    gateway.status().await.expect("status reads");
+    barrier.wait_entered().await;
+    let (status, reply) = inference.ask_openai(&admin).await;
+    assert_eq!(
+        status, 200,
+        "the call answers while its row cannot stage: {reply}"
+    );
+    let recording = gateway.status().await.expect("status reads").recording;
+    assert_eq!(
+        (recording.staged, recording.dropped),
+        (before.staged, before.dropped + 1),
+        "the shed row is counted lost, not staged"
+    );
+    assert_eq!(recording.last_drop_reason.as_deref(), Some("shed"));
+    assert!(
+        recording
+            .last_dropped_at
+            .is_some_and(|at| before.last_staged_at.is_none_or(|staged| at >= staged)),
+        "{recording:?}"
+    );
+    let other = neighbor
+        .status()
+        .await
+        .expect("neighbor status reads")
+        .recording;
+    assert_eq!(
+        (other.dropped, other.last_dropped_at, other.last_drop_reason),
+        (0, None, None),
+        "another tenant's recording health is its own"
+    );
+    barrier.release();
+    server.flush_bifrost().await.expect("held writes settle");
 }

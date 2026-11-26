@@ -8,11 +8,6 @@ mod pg_tests {
         gateway_price_catalog, latest_gateway_price_catalog, put_gateway_price_catalog,
     };
 
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
-
     /// Revision label of test document `n`.
     fn revision(n: char) -> String {
         n.to_string().repeat(64)
@@ -24,9 +19,6 @@ mod pg_tests {
     /// writes revisions. One test, because "latest" is platform-wide.
     #[tokio::test]
     async fn catalog_revisions_are_deduplicated_pinned_and_operator_only() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let first = put_gateway_price_catalog(pool, &revision('a'), "genai-prices", b"[1]")

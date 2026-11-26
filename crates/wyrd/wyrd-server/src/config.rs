@@ -3094,6 +3094,8 @@ impl GatewayPriceCatalogConfig {
 }
 
 impl Default for GatewayPriceCatalogConfig {
+    /// The public genai-prices `data_slim.json`, refreshed hourly in the
+    /// background; calls never fetch prices themselves.
     fn default() -> Self {
         Self {
             url: Self::default_url(),

@@ -24,6 +24,8 @@ pub struct GatewayRecorder {
 }
 
 impl Default for GatewayRecorder {
+    /// A recorder with no counts, remembering up to `TENANTS` tenants; a
+    /// tenant with no counts reads as zero staged and zero dropped.
     fn default() -> Self {
         Self {
             tenants: Mutex::new(LruCache::new(TENANTS)),

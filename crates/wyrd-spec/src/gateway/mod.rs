@@ -12,6 +12,7 @@
 //! inherent `validate` methods so every surface rejects the same shapes;
 //! persistence, authorization, and lifecycle stay in `wyrd-server`.
 
+mod admin_view;
 mod credential;
 mod deployment;
 pub mod native;
@@ -25,6 +26,13 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use admin_view::{
+    GATEWAY_PRICE_HISTORY_PAGE, GATEWAY_VIEW_MAX_PAGE, GatewayControlsView, GatewayDeploymentModels,
+    GatewayDeploymentState, GatewayDeploymentsView, GatewayGovernancePatch, GatewayModelPricingSummary,
+    GatewayOverviewView, GatewayPriceHistory, GatewayPriceRetired, GatewayPriceRetirement,
+    GatewayPriceVersionWrite, GatewayPricingView, GatewayViewQuery, ProviderCredentialInventory,
+    ProviderCredentialUse,
+};
 pub use credential::{
     ExternalSecretReference, ProviderCredentialSourceView, ProviderCredentialState,
     ProviderCredentialView, ProviderCredentialWrite, ProviderCredentialWriteSource,

@@ -1,6 +1,6 @@
 //! Gateway administration owner: authorization, audit, persistence, views.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -33,12 +33,12 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, ProviderId};
 use wyrd_sql::queries::gateway::{
-    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingWrite, delete_gateway_credential,
+    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingSetRow, delete_gateway_credential,
     delete_gateway_deployment, gateway_credential, gateway_credential_for_share,
     gateway_credential_secret, gateway_credentials, gateway_deployment, gateway_deployments,
     gateway_policies, gateway_pricing, gateway_snapshot, lock_gateway_policies,
     renew_gateway_credential, revoke_gateway_credential, update_gateway_policies,
-    upsert_gateway_credential, upsert_gateway_deployment, upsert_gateway_pricing,
+    upsert_gateway_credential, upsert_gateway_deployment, upsert_gateway_pricing_set,
 };
 use wyrd_sql::row_types::gateway::{GatewayCredentialRow, GatewayPricingRow};
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -50,6 +50,8 @@ use crate::components::auth::Caller;
 use crate::config::GatewayConfig;
 use crate::postgres::ServerPostgres;
 use crate::state::AppState;
+
+mod views;
 
 /// Dependency-owning handle for every tenant gateway administration operation.
 ///
@@ -612,12 +614,7 @@ impl<'a> GatewayAdministration<'a> {
         caller: &Caller,
         mut policy: GatewayGovernancePolicy,
     ) -> Result<GatewayGovernancePolicy, WyrdError> {
-        let monetary =
-            !policy.budgets.is_empty() || policy.unknown_cost == UnknownCostPolicy::Reject;
-        policy.catalog_revision = monetary
-            .then(|| self.state.gateway.catalogs().active())
-            .flatten()
-            .map(|catalog| catalog.revision().to_owned());
+        policy.catalog_revision = self.pinned_revision(&policy);
         self.audited(
             caller,
             &Permission::gateway_write(),
@@ -625,8 +622,7 @@ impl<'a> GatewayAdministration<'a> {
             "gateway_governance_policy",
             |mut conn| async move {
                 policy.validate().map_err(invalid)?;
-                replace_governance(&mut conn, policy).await?;
-                let stored = load_governance(&mut conn).await?;
+                let stored = replace_governance(&mut conn, policy).await?;
                 conn.commit().await.map_err(unavailable)?;
                 Ok(stored)
             },
@@ -766,6 +762,18 @@ impl<'a> GatewayAdministration<'a> {
             .await
     }
 
+    /// The catalog revision a governance write pins for enforcement: the
+    /// active one when `policy` has a budget or rejects unknown cost, else
+    /// none.
+    fn pinned_revision(&self, policy: &GatewayGovernancePolicy) -> Option<String> {
+        let monetary =
+            !policy.budgets.is_empty() || policy.unknown_cost == UnknownCostPolicy::Reject;
+        monetary
+            .then(|| self.state.gateway.catalogs().active())
+            .flatten()
+            .map(|catalog| catalog.revision().to_owned())
+    }
+
     /// The tenant's Gateway status as this replica's enforcement owners hold
     /// it: catalog freshness, the analytics and enforcement price in force
     /// for every model the tenant prices or lists on a deployment, quota
@@ -810,18 +818,6 @@ impl<'a> GatewayAdministration<'a> {
                 });
             }
         }
-        let in_force = |book: &PriceBook<'_>, model: &ModelRef| {
-            book.select(model, now).map(|priced| GatewayPriceInForce {
-                source: if priced.is_catalog() {
-                    GatewayPriceSource::Catalog
-                } else {
-                    GatewayPriceSource::Tenant
-                },
-                version: priced.version().to_owned(),
-                currency: priced.currency().clone(),
-                rates: priced.rates().to_vec(),
-            })
-        };
         let health = gateway.engine().health();
         Ok(GatewayStatusView {
             catalog: gateway.catalogs().status(),
@@ -829,8 +825,8 @@ impl<'a> GatewayAdministration<'a> {
             prices: models
                 .into_iter()
                 .map(|model| GatewayModelPriceView {
-                    analytics: in_force(&analytics, &model),
-                    enforcement: in_force(&enforcement, &model),
+                    analytics: price_in_force(&analytics, &model, now),
+                    enforcement: price_in_force(&enforcement, &model, now),
                     model,
                 })
                 .collect(),
@@ -1148,6 +1144,24 @@ impl<'a> GatewayAdministration<'a> {
     }
 }
 
+/// The price `book` values `model` at `now`, as its wire view.
+fn price_in_force(
+    book: &PriceBook<'_>,
+    model: &ModelRef,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<GatewayPriceInForce> {
+    book.select(model, now).map(|priced| GatewayPriceInForce {
+        source: if priced.is_catalog() {
+            GatewayPriceSource::Catalog
+        } else {
+            GatewayPriceSource::Tenant
+        },
+        version: priced.version().to_owned(),
+        currency: priced.currency().clone(),
+        rates: priced.rates().to_vec(),
+    })
+}
+
 /// Credential object as emitted by the snapshot statement.
 #[derive(Deserialize)]
 struct StoredCredential {
@@ -1300,10 +1314,14 @@ fn sealed(ciphertext: Option<String>) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Replaces governance on the locked policy row, merging pricing history.
+/// Replaces governance on the locked policy row, merging pricing history,
+/// and returns the stored policy.
 ///
 /// Pricing is never deleted: an omitted version is retained inactive, so a
-/// call admitted on it can still append accounting that references it.
+/// call admitted on it can still append accounting that references it. Only
+/// new or changed versions are written, in one set statement, so the
+/// statement count is constant: ensure, lock, read pricing, write set,
+/// update policy.
 ///
 /// # Errors
 /// Returns `GatewayInvalidConfiguration` when a stored pricing version would
@@ -1311,7 +1329,7 @@ fn sealed(ciphertext: Option<String>) -> Vec<u8> {
 async fn replace_governance(
     conn: &mut TenantConn<'_>,
     policy: GatewayGovernancePolicy,
-) -> Result<(), WyrdError> {
+) -> Result<GatewayGovernancePolicy, WyrdError> {
     let mut policies = lock_gateway_policies(conn).await.map_err(unavailable)?;
     let existing = gateway_pricing(conn)
         .await
@@ -1319,13 +1337,15 @@ async fn replace_governance(
         .into_iter()
         .map(pricing_entry)
         .collect::<Result<Vec<_>, _>>()?;
+    let stored: HashMap<(&ModelRef, &str), &GatewayModelPricing> = existing
+        .iter()
+        .map(|entry| ((&entry.model, entry.version.as_str()), entry))
+        .collect();
     let mut merged = policy;
     for (index, entry) in merged.pricing.iter().enumerate() {
-        let changed = existing.iter().any(|stored| {
-            stored.model == entry.model
-                && stored.version == entry.version
-                && !stored.same_version_content(entry)
-        });
+        let changed = stored
+            .get(&(&entry.model, entry.version.as_str()))
+            .is_some_and(|stored| !stored.same_version_content(entry));
         if changed {
             return Err(invalid(GatewayContractError::new(
                 format!("pricing[{index}]"),
@@ -1333,45 +1353,61 @@ async fn replace_governance(
             )));
         }
     }
+    let submitted: HashSet<(&ModelRef, &str)> = merged
+        .pricing
+        .iter()
+        .map(|entry| (&entry.model, entry.version.as_str()))
+        .collect();
     let retained: Vec<GatewayModelPricing> = existing
-        .into_iter()
-        .filter(|stored| {
-            !merged
-                .pricing
-                .iter()
-                .any(|entry| entry.model == stored.model && entry.version == stored.version)
-        })
+        .iter()
+        .filter(|stored| !submitted.contains(&(&stored.model, stored.version.as_str())))
         .map(|stored| GatewayModelPricing {
             active: false,
-            ..stored
+            ..stored.clone()
         })
         .collect();
+    drop(submitted);
     merged.pricing.extend(retained);
     merged.validate().map_err(invalid)?;
 
-    for entry in &merged.pricing {
-        let document = encode(entry)?;
-        upsert_gateway_pricing(
-            conn,
-            GatewayPricingWrite {
-                deployment: entry.model.deployment.as_str(),
-                model: entry.model.model.as_str(),
-                version: &entry.version,
+    let writes = merged
+        .pricing
+        .iter()
+        .filter(|entry| {
+            stored
+                .get(&(&entry.model, entry.version.as_str()))
+                .is_none_or(|stored| stored.active != entry.active)
+        })
+        .map(|entry| {
+            Ok(GatewayPricingSetRow {
+                deployment: entry.model.deployment.as_str().to_owned(),
+                model: entry.model.model.as_str().to_owned(),
+                version: entry.version.clone(),
                 effective_at: entry.effective_at,
                 active: entry.active,
-                entry: &document,
-            },
-        )
+                entry: encode(entry)?,
+            })
+        })
+        .collect::<Result<Vec<_>, WyrdError>>()?;
+    upsert_gateway_pricing_set(conn, writes)
         .await
         .map_err(unavailable)?;
-    }
     policies.governance = Some(encode(&GatewayGovernancePolicy {
         pricing: Vec::new(),
-        ..merged
+        ..merged.clone()
     })?);
     update_gateway_policies(conn, &policies)
         .await
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+    // The stored order: deployment, model, then effective time.
+    merged.pricing.sort_by(|a, b| {
+        (a.model.deployment.as_str(), a.model.model.as_str(), a.effective_at).cmp(&(
+            b.model.deployment.as_str(),
+            b.model.model.as_str(),
+            b.effective_at,
+        ))
+    });
+    Ok(merged)
 }
 
 /// Reads governance with its pricing rows.

@@ -35,6 +35,11 @@ fn dataset() -> TableRef {
 }
 
 /// One batch of `columns` plus the managed ingestion time `ingested`.
+///
+/// # Panics
+/// Panics when the fixture batch cannot be built: a column's array length
+/// differs from `ingested`'s or from another column's, or an array's type
+/// differs from its field's.
 fn batch(columns: Vec<(Field, ArrayRef)>, ingested: &[i64]) -> RecordBatch {
     let (mut fields, mut arrays): (Vec<Field>, Vec<ArrayRef>) = columns.into_iter().unzip();
     fields.push(Field::new(
@@ -49,6 +54,11 @@ fn batch(columns: Vec<(Field, ArrayRef)>, ingested: &[i64]) -> RecordBatch {
 }
 
 /// The single entry's bytes of a one-hour dataset meter.
+///
+/// # Panics
+/// Panics when the fixture batch cannot be built, the meter refuses the
+/// column or does not meter the dataset, or the summary holds other than one
+/// hour-and-source entry.
 fn bytes_of(field: Field, array: ArrayRef) -> u64 {
     let rows = array.len();
     let summary = meter_rows(
@@ -328,6 +338,11 @@ fn variants_count_compact_canonical_json() {
 
 /// A shredded Variant, as audit details stage, counts the compact canonical
 /// JSON it reconstructs, exactly as its unshredded value does.
+///
+/// # Panics
+/// Panics when the JSON fixture cannot be encoded as a Variant, the shredding
+/// layout cannot be built, the Variant cannot be shredded, metering fails as
+/// in [`bytes_of`], or the metered bytes are not the reconstructed 30.
 #[test]
 fn shredded_variants_count_as_their_reconstructed_json() {
     use parquet_variant_compute::{ShreddedSchemaBuilder, VariantType, shred_variant};

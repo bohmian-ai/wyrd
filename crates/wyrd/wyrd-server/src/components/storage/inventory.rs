@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::DomainTable as _;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::storage::ObjectsTable;
+use vala_bifrost_redux::tables::storage::{INTAKE_ID, ObjectsTable};
 pub use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
@@ -88,6 +89,39 @@ pub struct ObjectFact {
     pub relative_path: Option<String>,
     /// Completion or deletion.
     pub state: ObjectState,
+    /// The logical completion that accepted this object, set only by its
+    /// completion owner; `None` for reconciliation, envelopes, and deletions.
+    pub intake: Option<ObjectIntake>,
+}
+
+/// The stable identity of one accepted object intake.
+///
+/// Usage accounting counts an object's content once per intake. Every retry
+/// of one completion carries the same identity and instant, so its inventory
+/// row is identical and travels under one Scribe batch fence
+/// ([`Self::batch_key`]), which absorbs the resubmission instead of counting
+/// it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectIntake {
+    /// The completing upload's id.
+    pub id: String,
+    /// The completion's durable instant, stamped as the row's `recorded_at`.
+    pub accepted_at: DateTime<Utc>,
+}
+
+impl ObjectIntake {
+    /// The Scribe batch identity every submission of intake `id` carries.
+    #[must_use]
+    pub fn batch_key(id: &str) -> uuid::Uuid {
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update(b"wyrd.storage.object-intake.v1\0")
+            .chain_update(id.as_bytes())
+            .finalize()
+            .into();
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    }
 }
 
 impl ObjectFact {
@@ -106,10 +140,12 @@ impl ObjectFact {
             card_uid: Some(card_uid.clone()),
             relative_path: None,
             state: ObjectState::Deleted,
+            intake: None,
         }
     }
 
-    /// This fact as its staged row, stamped `recorded_at` now.
+    /// This fact as its staged row, stamped `recorded_at` with its intake's
+    /// accepted instant, else now.
     ///
     /// # Errors
     /// Returns an internal error when the digest is not base64 or a value
@@ -126,6 +162,10 @@ impl ObjectFact {
             })
             .transpose()?;
         let card_uid = self.card_uid.as_ref().map(ToString::to_string);
+        let recorded_at = self
+            .intake
+            .as_ref()
+            .map_or_else(Utc::now, |intake| intake.accepted_at);
         let cells = SCHEMA
             .fields()
             .iter()
@@ -141,7 +181,8 @@ impl ObjectFact {
                 SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),
                 "relative_path" => Cell::text(self.relative_path.as_deref()),
                 "state" => Cell::text(Some(self.state.as_str())),
-                "recorded_at" => Cell::Micros(Some(Utc::now().timestamp_micros())),
+                INTAKE_ID => Cell::text(self.intake.as_ref().map(|intake| intake.id.as_str())),
+                "recorded_at" => Cell::Micros(Some(recorded_at.timestamp_micros())),
                 // Shared dimensions and the workload and run columns.
                 _ => Cell::text(None::<&str>),
             })
@@ -260,6 +301,39 @@ impl<'s> ObjectInventory<'s> {
         }
     }
 
+    /// Stage `facts` for `tenant` under `attribution` without waiting, for a
+    /// producer whose own write never waits, such as a Gateway capture.
+    ///
+    /// Each row travels like the producer's record: unreserved, so the
+    /// outbox may shed it under the same pressure, and a fact that cannot be
+    /// projected is logged and dropped.
+    pub(crate) fn stage(
+        &self,
+        tenant: DataTenantId,
+        attribution: Attribution,
+        facts: &[ObjectFact],
+    ) {
+        let outbox = self.state.bifrost.scribe_outbox();
+        for fact in facts {
+            match fact.row() {
+                Ok(row) => {
+                    // A shed row is counted by the outbox itself.
+                    outbox.stage(
+                        tenant,
+                        ScribeWrite::Object {
+                            row,
+                            attribution,
+                            acked: Mutex::new(None),
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an object inventory fact does not project; it is dropped");
+                }
+            }
+        }
+    }
+
     /// Read `card_uid`'s recorded objects in `tenant`, after the caller's
     /// Card authorization.
     ///
@@ -327,7 +401,74 @@ impl<'s> ObjectInventory<'s> {
         Self::file_fold(tenant, size_bytes, &batches)
     }
 
+    /// Stored bytes of `tenant`'s objects that still exist: each completed
+    /// path counted once, unless a deletion names its path or its Card.
+    ///
+    /// One aggregate over the whole inventory, since an object stored in
+    /// any period is still held now. A tenant that never recorded an object
+    /// holds none.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the sum is
+    /// malformed.
+    #[tracing::instrument(skip_all, fields(%tenant))]
+    pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, WyrdError> {
+        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
+        let batches = self
+            .query(
+                tenant,
+                format!(
+                    "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
+                     SELECT storage_path, MAX(size_bytes) AS size_bytes FROM {OBJECTS} \
+                     WHERE state = {completed} \
+                     AND storage_path NOT IN \
+                     (SELECT storage_path FROM {OBJECTS} WHERE state = {deleted}) \
+                     AND (subject_card_uid IS NULL OR subject_card_uid NOT IN \
+                     (SELECT subject_card_uid FROM {OBJECTS} \
+                     WHERE state = {deleted} AND subject_card_uid IS NOT NULL)) \
+                     GROUP BY storage_path)",
+                    completed = ObservationWindow::text(ObjectState::Completed.as_str()),
+                ),
+            )
+            .await?;
+        let malformed = || {
+            tracing::warn!("the object inventory sum is malformed");
+            WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+        };
+        let mut bytes = 0_u64;
+        for batch in &batches {
+            let sums = batch
+                .column_by_name("bytes")
+                .and_then(|column| column.as_primitive_opt::<Int64Type>())
+                .ok_or_else(malformed)?;
+            for row in 0..batch.num_rows() {
+                bytes += u64::try_from(sums.value(row)).map_err(|_| malformed())?;
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Read every inventory row of `tenant` matching SQL `predicate`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    async fn rows(
+        &self,
+        tenant: DataTenantId,
+        predicate: &str,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        self.query(
+            tenant,
+            format!(
+                "SELECT storage_path, sha256, size_bytes, content_type, origin, relative_path, state \
+                 FROM {OBJECTS} WHERE {predicate}"
+            ),
+        )
+        .await
+    }
+
+    /// Run `sql` over the inventory of `tenant`.
     ///
     /// The read runs under the tenant's SYSTEM principal granted only this
     /// table: the one [`Self::executed_by`] supplied, else the one the
@@ -338,10 +479,10 @@ impl<'s> ObjectInventory<'s> {
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
     /// when it fails.
-    async fn rows(
+    async fn query(
         &self,
         tenant: DataTenantId,
-        predicate: &str,
+        sql: String,
     ) -> Result<Vec<RecordBatch>, WyrdError> {
         let unavailable = |error: &dyn std::fmt::Display| {
             tracing::warn!(%error, "the object inventory cannot be read");
@@ -367,15 +508,12 @@ impl<'s> ObjectInventory<'s> {
             CancellationToken::new(),
         );
         let mut batches = Vec::new();
-        let sql = format!(
-            "SELECT storage_path, sha256, size_bytes, content_type, origin, relative_path, state \
-             FROM {OBJECTS} WHERE {predicate}"
-        );
         let run = query.run_with(
             BifrostQueryRequest {
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(i64::try_from(self.budget().as_millis()).unwrap_or(i64::MAX)),
+                profile: false,
             },
             |batch| {
                 batches.push(batch);

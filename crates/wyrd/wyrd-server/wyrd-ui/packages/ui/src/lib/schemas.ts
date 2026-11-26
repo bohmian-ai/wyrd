@@ -85,7 +85,7 @@ const chartFields = {
  * RFC 3339 bounds and `$3` as the bucket interval, casting them in SQL.
  */
 export const ChartInputSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('timeseries'), ...chartFields, x: column, y: z.array(column).min(1), series: column.optional() }).strict(),
+  z.object({ type: z.literal('timeseries'), ...chartFields, x: column, y: z.array(column).min(1), series: column.optional(), mark: z.enum(['line', 'bar']).optional() }).strict(),
   z.object({ type: z.literal('bar'), ...chartFields, x: column, y: z.array(column).min(1) }).strict(),
   z.object({ type: z.literal('stat'), ...chartFields, y: z.array(column).length(1).optional() }).strict(),
   z.object({ type: z.literal('table'), ...chartFields }).strict()

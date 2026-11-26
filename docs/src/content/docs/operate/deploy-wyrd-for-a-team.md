@@ -102,6 +102,9 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_OTLP_ENDPOINT` | Your OpenTelemetry collector's OTLP/gRPC URL, such as `http://collector:4317` | The server exports no traces to you; tenants' own timelines still work |
 | `WYRD_OTLP_SAMPLE_RATIO` | The share of traces exported to your collector, from `0` to `1` | `0.01`: 1% of traces |
 | `WYRD_TRACE_FILTER` | Which spans reach your collector, such as `info,wyrd_server=debug` | `info` |
+| `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
+| `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
+| `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash

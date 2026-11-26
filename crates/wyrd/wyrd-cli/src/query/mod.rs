@@ -125,6 +125,7 @@ fn request(command: &QueryCommand) -> Result<BifrostQueryRequest, WyrdCliError> 
         params: Vec::new(),
         sql,
         deadline_ms: None,
+        profile: false,
     })
 }
 

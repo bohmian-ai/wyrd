@@ -15,12 +15,14 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { loadExecution } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
+import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
 
 vi.setConfig({ testTimeout: 300_000 });
 
@@ -322,11 +324,11 @@ test('authenticated traces and spans', async ({ ui }) => {
   const observed = page.url();
   await list.getByRole('button', { name: 'Open in Query' }).click();
   await page.waitForURL(/\/query\?/);
-  expect(await page.locator('pre').textContent()).toContain('(status_code = 2)');
-  expect(await page.locator('.binds').textContent()).toContain(JSON.stringify(RANGE.from));
-  await page.getByRole('button', { name: 'Run again' }).click();
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('(status_code = 2)');
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(RANGE.from);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
   await expect.poll(() => page.getByRole('status').textContent()).toMatch(/success · 1 rows/);
-  await page.getByRole('link', { name: '← Back to Observe' }).click();
+  await page.getByRole('link', { name: '← Back' }).click();
   await page.waitForURL(observed);
 
   // Zoom halves the applied range around its centre for every panel; Back and reload restore the committed range.
@@ -756,7 +758,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   await page.waitForURL(`${ui.base}${base}/observe/overview`);
   expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('aria-current')).toBe('page');
   const tabs = page.getByTestId('observe-tabs');
-  expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces']);
+  expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces', 'Dashboards']);
 
   // S01a/S01b: ten observed roots over the seeded range, pooled latency, and the population and sampling named.
   await page.goto(overview);
@@ -1068,10 +1070,10 @@ async function captureLifecycle(page: Page, name: string) {
 }
 
 /** The console pages under `root` compared with the approved mock, as `<prefix>-<state>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
-async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin') {
+async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin', widths: readonly number[] = [1280, 390]) {
   const shots = process.env.WYRD_UI_CAPTURE_DIR;
   if (!shots) return;
-  for (const width of [1280, 390]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 });
     for (const state of states) {
       for (const mode of ['light', 'dark'] as const) {
@@ -3753,7 +3755,8 @@ async function expectScrollRegion(page: Page, name: string) {
   await page.setViewportSize({ width: 390, height: 844 });
   for (const mode of ['light', 'dark'] as const) {
     await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
-    const region = page.getByRole('region', { name, exact: true });
+    // The scrolling table itself, not a card section headed with the same name.
+    const region = page.locator(`[role="region"][aria-label="${name}"]`);
     await region.evaluate((node) => (node.scrollLeft = 0));
     await region.focus();
     expect(await region.evaluate((node) => node === document.activeElement), `${name} ${mode}`).toBe(true);
@@ -4232,7 +4235,7 @@ withConsole('a platform operator signs in to the console with a password', async
     expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Overview');
     expect(await page.locator('.me .who').textContent()).toContain('Platform admin');
     expect(await page.locator('.me .who b').textContent()).toBe('ops-oncall');
-    expect((await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets']);
+    expect((await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets', 'Performance']);
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Workspaces' }).click();
     await page.waitForURL(`${bff.url}/platform/ui/workspaces`);
     expect(await page.getByRole('table').textContent()).toContain(server.tenantSlug);
@@ -4664,6 +4667,603 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
   }
 });
 
+/** A loopback hop recording each saved-analytics and query request the BFF sends the server, as `METHOD /path?query`. */
+async function analyticsTap(target: string) {
+  const seen: string[] = [];
+  const server = createHttpServer((req, res) => {
+    if (/^\/v1\/(analytics|query)/.test(req.url ?? '')) seen.push(`${req.method} ${req.url}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    res.once('close', () => upstream.destroy());
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    /** The requests recorded since the last call, which it clears. */
+    take: () => seen.splice(0),
+    stop: () => server.close()
+  };
+}
+
+test('a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates', async ({ server, ui }) => {
+  const SPANS =
+    'SELECT date_bin(CAST($3 AS INTERVAL), start_time_unix_nano) AS at, count(*) AS spans FROM bifrost.traces.spans ' +
+    'WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMPTZ) AND start_time_unix_nano < CAST($2 AS TIMESTAMPTZ) GROUP BY 1 ORDER BY 1';
+  const ranged = [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }] as const;
+  const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  const chart = async (title: string, visualization: ChartDefinition['visualization']) =>
+    (await analytics.create({ title, definition: { kind: 'chart', spec: { visualization, query: { inline: { sql: SPANS, parameters: ranged } } } } })).summary;
+  const spans = await chart('Spans', { type: 'timeseries', x: 'at', y: ['spans'] });
+  const table = await chart('Span table', { type: 'table' });
+  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
+  const spec: Dashboard = {
+    default_range: RANGE,
+    variables: [],
+    panels: [
+      { id: 'spans', layout: { x: 0, y: 0, w: 6, h: 6 }, chart: { saved: { id: spans.id, revision: 1 } } },
+      { id: 'table', layout: { x: 6, y: 0, w: 6, h: 6 }, chart: { saved: { id: table.id, revision: 1 } } }
+    ]
+  };
+  const board = (await analytics.create({ title: 'Agent overview', definition: { kind: 'dashboard', spec } })).summary;
+  const tap = await analyticsTap(ui.serverUrl);
+  const bff = await startBff(tap.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    let runs = 0;
+    page.on('request', (request) => void (request.method() === 'POST' && request.url().endsWith('/run') && (runs += 1)));
+    const root = `${bff.url}/t/${TENANT}/observe/dashboards`;
+    const reads = () => server.bifrostReadDecisionCount(ui.tenant);
+    tap.take();
+
+    // The library is one list read.
+    await page.goto(root);
+    await page.getByRole('link', { name: 'Agent overview' }).waitFor();
+    expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=dashboard']);
+
+    // Opening it runs every panel in one execution beside the definition and the chart picker; the browser reads nothing more.
+    // Its two panels run the same query, so the execution is one Bifrost read.
+    let before = reads();
+    await page.getByRole('link', { name: 'Agent overview' }).click();
+    await page.waitForURL(`${root}/${board.id}`);
+    await page.getByRole('region', { name: 'Span table table' }).waitFor();
+    await page.getByRole('application', { name: /^Spans: / }).waitFor();
+    expect(tap.take().sort()).toEqual([`GET /v1/analytics/assets/${board.id}`, 'GET /v1/analytics/assets?kind=chart', `POST /v1/analytics/dashboards/${board.id}/execute`].sort());
+    expect(runs).toBe(0);
+    expect(reads() - before).toBe(1);
+
+    // A new range is one execution and one Bifrost read for every panel, kept in the URL.
+    before = reads();
+    await page.getByRole('button', { name: /^Time range:/ }).click();
+    await page.getByRole('button', { name: 'Last 15 minutes' }).click();
+    await expect.poll(() => runs).toBe(1);
+    await expect.poll(() => tap.take()).toEqual([`POST /v1/analytics/dashboards/${board.id}/execute`]);
+    expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
+    expect(reads() - before).toBe(1);
+
+    // Editing reads nothing: moving or resizing a panel and placing a saved chart change only the draft.
+    before = reads();
+    await page.getByRole('link', { name: 'Edit', exact: true }).click();
+    await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
+    await page.getByRole('button', { name: 'Move or resize table' }).focus();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByText('Save the dashboard to run this panel.').waitFor();
+    expect(tap.take()).toEqual([]);
+    expect(runs).toBe(1);
+    expect(reads() - before).toBe(0);
+
+    // Someone else saves first: the save is refused, names their revision and keeps this draft until it is saved over it.
+    await analytics.update(board.id, { base_revision: 1, title: 'Agent overview', definition: { kind: 'dashboard', spec } });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByText('Revision 2 was saved while you edited.').waitFor();
+    expect(await page.locator('[data-panel]').count()).toBe(3);
+    await page.getByRole('button', { name: 'Save over r2' }).click();
+    await page.waitForURL((url) => !url.searchParams.has('edit'));
+    await page.getByRole('region', { name: 'Spare', exact: true }).waitFor();
+    const saved = await analytics.get(board.id);
+    expect(saved.revision).toBe(3);
+    const panels = saved.definition.kind === 'dashboard' ? saved.definition.spec.panels : [];
+    expect(panels.map((each) => [each.id, each.layout.y, each.layout.h, 'saved' in each.chart ? each.chart.saved : each.chart])).toEqual([
+      ['spans', 0, 6, { id: spans.id, revision: 1 }],
+      ['table', 1, 7, { id: table.id, revision: 1 }],
+      ['panel-3', 8, 6, { id: spare.id, revision: 1 }]
+    ]);
+
+    const shots = process.env.WYRD_UI_CAPTURE_DIR;
+    if (shots)
+      for (const width of [1280, 390])
+        for (const [state, search] of [['view', ''], ['edit', '?edit=1'], ['library', null]] as const)
+          for (const mode of ['light', 'dark'] as const) {
+            await page.setViewportSize({ width, height: 900 });
+            await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: bff.url }]);
+            await page.goto(search === null ? root : `${root}/${board.id}${search}`, { waitUntil: 'networkidle' });
+            await page.screenshot({ path: join(shots, `dashboards-${state}-${mode}-${width}.png`), fullPage: true });
+          }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Duplicating opens a private copy pinning the same charts.
+    await page.goto(`${root}/${board.id}`);
+    await page.getByRole('link', { name: 'Duplicate', exact: true }).click();
+    await page.getByLabel('Name').fill('Agent overview, mine');
+    await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
+    await page.waitForURL((url) => url.pathname.startsWith(`/t/${TENANT}/observe/dashboards/`) && !url.pathname.endsWith(board.id));
+    await page.getByRole('heading', { name: 'Agent overview, mine' }).waitFor();
+
+    // A caller who was never shared it cannot tell it exists.
+    const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
+    await reader.goto(`${root}/${board.id}`);
+    await reader.getByText('WYRD_ANALYTICS_404_ASSET_NOT_FOUND').waitFor();
+    await reader.context().close();
+  } finally {
+    bff.stop();
+    tap.stop();
+  }
+});
+
+/** One Chat Completions answer from the local provider, using 100k input and 50k output tokens. */
+const COMPLETION = {
+  id: 'chatcmpl-ui',
+  object: 'chat.completion',
+  created: 1,
+  model: 'gpt-4o',
+  choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+  usage: { prompt_tokens: 100_000, completion_tokens: 50_000, total_tokens: 150_000 }
+};
+/** Whether the local provider fails every call, as an outage does. */
+let providerDown = false;
+/** A server whose Gateway upstream is a local provider answering every call with `COMPLETION`, or failing while `providerDown`. */
+const routed = serverTest({ perTest: true, provider: () => (providerDown ? { status: 503, body: { error: { message: 'overloaded' } } } : { status: 200, body: COMPLETION }) });
+
+/** Draw the Gateway page at `url` at desktop and phone width in both themes; with a capture directory set, keep each as a full-page screenshot. */
+async function captureGateway(page: Page, url: string, name: string) {
+  await page.goto(url);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    // The page never scrolls sideways once charts have measured the new width; wide tables scroll inside their own region.
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), { message: `${name} at ${width}` }).toBeLessThanOrEqual(1);
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `gateway-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.evaluate(() => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = 'light'));
+}
+
+/**
+ * An administrator reads real Gateway calls in Settings → LLM Gateway: the
+ * Overview's totals, tokens and cost come from the recorded
+ * `bifrost.gateway.calls` rows, unpriced calls stay unknown until a
+ * negotiated price applies, Controls saves limits and budgets each on its
+ * own, a deployment's key opens in Secrets and Secrets links back, and a
+ * removed price stops applying. Overview shows this server's recording
+ * health, Budgets the enforcement facts status holds for the saved budget,
+ * and a failing provider's deployment this server's cooldown, each as status
+ * reports it. A non-administrator sees the refusal and their direct post
+ * changes nothing.
+ */
+routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'gateway_ui_admin');
+  const readerKey = server.bootstrapService([], 'gateway_ui_reader');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  for (const [path, body] of [
+    ['/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } }],
+    ['/admin/gateway/provider-deployments/openai', { name: 'openai', adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['gpt-4o'] }],
+    ['/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] }]
+  ] as const) {
+    const put = await api('PUT', path, body);
+    expect(put.status, `${path} ${JSON.stringify(put.body)}`).toBeLessThan(300);
+  }
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  /** One Chat Completions call to `openai/gpt-4o` through the Gateway, as an OpenAI client sends it. */
+  const ask = async (status = 200, bound: Record<string, number> = {}) => {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...bound })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(status);
+  };
+  const status = async () => (await api('GET', '/admin/gateway/status')).body as CardTypes.GatewayStatusView;
+  const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
+  const governance = async () => (await api('GET', '/admin/gateway/governance-policy')).body as CardTypes.GatewayGovernancePolicy;
+  await ask();
+  await ask();
+  server.flushBifrost();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const gateway = `${bff.url}/t/${tenant}/settings/gateway`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const stats = page.getByTestId('gateway-stats');
+    const usage = page.getByRole('region', { name: 'Usage by deployment and model' }).locator('tr[data-model="gpt-4o"]');
+
+    // No catalog answers, so the two calls are counted and their tokens summed, and their cost stays unknown.
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('2Requests');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await stats.textContent()).not.toContain('Known cost');
+    expect(await usage.textContent()).toContain('200k100k');
+    expect(await usage.getByTestId('cost').textContent()).toContain('Unknown');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview-unpriced');
+
+    // The deployment's key opens in Secrets, which links back to the deployment.
+    await page.goto(`${gateway}?tab=deployments`);
+    const deployment = page.getByRole('region', { name: 'Deployments' }).getByRole('row').filter({ hasText: 'openai-key' });
+    expect(await deployment.textContent()).toContain('Admitting calls');
+    await deployment.getByRole('link', { name: 'openai-key' }).click();
+    await page.waitForURL(`${bff.url}/t/${tenant}/settings/secrets?key=openai-key`);
+    const key = page.locator('tr[data-secret="openai-key"]');
+    expect(await key.getAttribute('class')).toContain('selected');
+    await key.getByRole('link', { name: 'Gateway: openai' }).click();
+    await page.waitForURL(`${gateway}?tab=deployments&d=openai`);
+    expect(await page.getByTestId('deployment-detail').textContent()).toContain('openai-key');
+    await captureGateway(page, `${gateway}?tab=deployments&d=openai`, 'deployments');
+
+    // A negotiated price makes new calls known cost; the two earlier calls stay unpriced.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    const priced = page.getByRole('region', { name: 'Prices in force' }).locator('tr[data-model="openai/gpt-4o"]');
+    expect(await priced.textContent()).toContain('No price: calls unpriced');
+    await page.getByTestId('override-start').click();
+    await page.getByLabel('Input, per million tokens', { exact: true }).fill('2.50');
+    await page.getByLabel('Output, per million tokens', { exact: true }).fill('10');
+    await page.getByTestId('override-form').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => priced.textContent()).toContain('Tenant override');
+    expect(await priced.getByTestId('price-input').textContent()).toBe('$2.50');
+    expect((await governance()).pricing).toMatchObject([{ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', active: true }]);
+    await captureGateway(page, `${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`, 'pricing');
+    await ask();
+    server.flushBifrost();
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('3Requests');
+    expect(await stats.textContent()).toContain('$0.75Known cost, USD');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await usage.getByTestId('cost').textContent()).toContain('+ unknown');
+    // p95 is the exact interpolated percentile of the three calls' recorded latencies.
+    const Latency = z.object({ latency_s: z.coerce.number() });
+    const rows = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
+    const latencies = (await rows.sql("SELECT date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls", [], Latency)).map((row) => row.latency_s).sort((a, b) => a - b);
+    expect(latencies).toHaveLength(3);
+    const rank = 0.95 * (latencies.length - 1);
+    const below = Math.floor(rank);
+    const p95 = latencies[below] + (latencies[Math.ceil(rank)] - latencies[below]) * (rank - below);
+    expect(await usage.getByTestId('p95').textContent()).toBe(fmtSeconds(p95));
+    // Recording health is this server's own, as status reports it: three rows staged, none lost.
+    const recording = (await status()).recording;
+    expect(recording).toMatchObject({ staged: 3, dropped: 0 });
+    expect(await page.getByTestId('recording').textContent()).toContain('This server only');
+    expect(await page.getByTestId('recording-staged').textContent()).toBe(`3 · last ${at(recording.last_staged_at)}`);
+    expect(await page.getByTestId('recording-dropped').textContent()).toBe('0 · last never on this server');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview');
+
+    // Limits and budgets each save on their own and keep the other sections as stored.
+    await page.goto(`${gateway}?tab=controls`);
+    const limits = page.getByTestId('limits');
+    await limits.getByRole('button', { name: 'Add limit' }).click();
+    await limits.getByLabel('Requests per minute').fill('100');
+    await page.getByTestId('save-limits').click();
+    await expect.poll(() => page.getByTestId('status-limits').textContent()).toContain('Saved at');
+    expect((await governance()).limits).toEqual([{ subject: 'tenant', target: 'all', requests_per_minute: 100, tokens_per_minute: null, concurrent_calls: null }]);
+    const budgets = page.getByTestId('budgets');
+    await budgets.getByRole('button', { name: 'Add budget' }).click();
+    await budgets.getByLabel('Amount in USD').fill('50');
+    await page.getByTestId('save-budgets').click();
+    await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    const stored = await governance();
+    expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
+    expect(stored.limits).toHaveLength(1);
+    expect(stored.pricing).toHaveLength(1);
+    // A bounded, priced call is charged to the budget; the row shows enforcement's facts, which an unsaved edit leaves alone.
+    await ask(200, { max_completion_tokens: 16 });
+    await page.reload();
+    expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
+    const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
+    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
+    expect(Number(quota.consumed)).toBeGreaterThan(0);
+    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
+    const shown = async () => [(await budgets.getByTestId('spent').textContent())!.trim(), (await budgets.getByTestId('budget-enforcement').textContent())!.replace(/\s+/g, ' ').trim()];
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    await budgets.getByLabel('Amount in USD').fill('75');
+    expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    await page.reload();
+    await captureGateway(page, `${gateway}?tab=controls`, 'controls');
+
+    // Five failed calls cool the deployment on this server; its active key is not blamed.
+    providerDown = true;
+    try {
+      for (let i = 0; i < 5; i++) await ask(503, { max_completion_tokens: 16 });
+    } finally {
+      providerDown = false;
+    }
+    expect((await status()).deployments).toEqual([expect.objectContaining({ deployment: 'openai', cooling_down: true })]);
+    await page.goto(`${gateway}?tab=deployments&d=openai`);
+    expect(await deployment.textContent()).toContain('Cooling down');
+    const cooling = await page.getByTestId('deployment-state').textContent();
+    expect(cooling).toContain('Until the cooldown ends this server tries its other candidates first and calls it only when none answers');
+    expect(cooling).not.toContain('active key');
+
+    // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    await page.getByRole('button', { name: 'Remove override' }).click();
+    await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect((await governance()).pricing).toMatchObject([{ active: false }]);
+
+    // Someone without Gateway access sees the refusal, and their direct post changes nothing.
+    const reader = await signIn(browser, bff.url, tenant, readerKey);
+    await reader.goto(`${gateway}?tab=controls`);
+    expect(await reader.locator('main').textContent()).toContain("You can't manage the llm gateway in this workspace");
+    const before = await governance();
+    const refused = await reader.request.post(`${gateway}?/limits`, {
+      headers: { origin: bff.url, accept: 'text/html' },
+      form: { limits: JSON.stringify([]) }
+    });
+    expect(refused.status()).toBeGreaterThanOrEqual(400);
+    expect(refused.status()).toBeLessThan(500);
+    expect(await governance()).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+test('the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const opened = `${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`;
+  const runs: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/run') && runs.push(request.url()));
+
+  // The schema lists every visible namespace; the table the example reads is open and marked, its own fields apart from the envelope.
+  await page.goto(opened);
+  const tree = page.getByRole('tree', { name: 'bifrost tables' });
+  await expect.poll(() => tree.getByRole('treeitem', { name: /spans/ }).getAttribute('aria-selected')).toBe('true');
+  await expect.poll(() => tree.textContent()).toMatch(/Fields · \d+/);
+  // The envelope is the server's grouping: all seven managed columns, never among the table's own fields.
+  const envelope = await tree.textContent();
+  expect(envelope).toMatch(/Wyrd envelope · 7\s*workload_card_uidUtf8subject_card_uidUtf8run_idUtf8sub_principal_idUtf8act_principal_idUtf8wyrd_request_idUtf8wyrd_ingested_atTimestamp/);
+  expect(envelope!.split('Wyrd envelope')[0]).not.toMatch(/wyrd_request_id|sub_principal_id/);
+  expect(await tree.textContent()).toContain('logs');
+  // The filter narrows tables and described columns; opening another table describes it once.
+  await page.getByLabel('Filter tables and columns').fill('duration_nano');
+  await expect.poll(() => tree.getByRole('treeitem', { name: 'duration_nano' }).count()).toBe(1);
+  expect(await tree.textContent()).not.toContain('logs');
+  await page.getByLabel('Filter tables and columns').fill('');
+  await tree.getByRole('treeitem', { name: 'logs' }).click();
+  await tree.getByRole('treeitem', { name: /records/ }).click();
+  await expect.poll(() => tree.textContent()).toMatch(/records\s*\d+\s*Fields · \d+/);
+
+  // The example binds the range; Run sends it once, bounded by Limit, and Results show this tenant's rows only.
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(RANGE.from);
+  expect(await page.getByLabel('Bind $2', { exact: true }).inputValue()).toBe(RANGE.to);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows · \w+ · max_rows 1,000/);
+  expect(runs).toHaveLength(1);
+  const grid = page.getByRole('region', { name: 'Query rows' });
+  expect(await grid.textContent()).toContain('ui-agent');
+  expect(await grid.textContent()).not.toContain('foreign-agent');
+  expect(await grid.getByRole('columnheader').allTextContents()).toEqual(['Row', expect.stringMatching(/^service_nameUtf8/), expect.stringMatching(/^spansInt64/), expect.stringMatching(/^errorsInt64/), expect.stringMatching(/^p95_msFloat64/)]);
+  expect(decodeURIComponent((await page.getByRole('link', { name: '↧ CSV' }).getAttribute('href')) ?? '')).toContain('service_name,spans,errors,p95_ms\r\nui-agent,3,');
+  const request = new URL(page.url()).searchParams.get('request');
+  expect(request).toMatch(/^[0-9a-f-]{36}$/);
+
+  // Chart, Details and Profile read nothing more: they present the same run.
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Chart' }).click();
+  expect(await page.getByRole('form', { name: 'Chart settings' }).count()).toBe(1);
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Details' }).click();
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toMatch(/max_rows\s*1,000/);
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toContain('wyrd query --file query.sql --format jsonl');
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Profile' }).click();
+  const summary = page.getByRole('region', { name: 'Profile summary' });
+  expect(await summary.textContent()).toContain(request);
+  expect(await summary.textContent()).toMatch(/outcome\s*success/);
+  expect(runs).toHaveLength(1);
+
+  // An operator is selectable from the graph; Zoom, Fit and dragging move only the view.
+  const graph = page.getByRole('region', { name: 'Operator graph' });
+  const nodes = graph.locator('[data-node]');
+  expect(await nodes.count()).toBeGreaterThan(1);
+  const second = nodes.nth(1);
+  await second.click();
+  expect(await second.getAttribute('aria-pressed')).toBe('true');
+  expect(await page.getByRole('region', { name: 'Selected operator' }).textContent()).toContain((await second.getAttribute('aria-label'))!.split(',')[0]);
+  const placed = graph.locator('svg > g');
+  const fitted = await placed.getAttribute('transform');
+  await graph.getByRole('button', { name: 'Zoom in' }).click();
+  expect(await placed.getAttribute('transform')).not.toBe(fitted);
+  await graph.getByRole('button', { name: 'Fit' }).click();
+  expect(await placed.getAttribute('transform')).toBe(fitted);
+  const canvas = graph.getByRole('application');
+  const box = (await canvas.boundingBox())!;
+  await page.mouse.move(box.x + 8, box.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 68, box.y + 38);
+  await page.mouse.up();
+  expect(await placed.getAttribute('transform')).not.toBe(fitted);
+  await canvas.press('0');
+  expect(await placed.getAttribute('transform')).toBe(fitted);
+
+  // Reload reopens the recorded profile by its request id, without running the query again.
+  await page.reload();
+  await expect.poll(() => page.getByRole('region', { name: 'Profile summary' }).textContent()).toMatch(/recorded \d{4}-\d{2}-\d{2}/);
+  expect(runs).toHaveLength(1);
+  // A request with no recording says so on its own.
+  await page.goto(`${opened}&view=profile&request=0194c5a2-7e1f-7c3a-9b2d-4f6e8a1b2c3d`);
+  await expect.poll(() => page.getByRole('region', { name: 'Results' }).textContent()).toContain('No profile is retained for this request');
+
+  // Limit and another example change only local state and the URL until Run.
+  await page.goto(opened);
+  await page.getByLabel('Row limit (max_rows)').selectOption('100');
+  await expect.poll(() => new URL(page.url()).searchParams.get('limit')).toBe('100');
+  await page.getByRole('navigation', { name: 'Example queries' }).getByRole('link', { name: /p95 latency over time/ }).click();
+  await expect.poll(() => page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('date_bin');
+  expect(await page.getByLabel('Bind $3', { exact: true }).inputValue()).toBe(bucketFor(RANGE));
+  expect(runs).toHaveLength(1);
+  // An edited query runs as typed.
+  await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1 AND start_time_unix_nano < $2');
+  await page.getByRole('textbox', { name: 'SQL' }).press('Control+Enter');
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows · \w+ · max_rows 100/);
+  expect(await page.getByRole('region', { name: 'Query rows' }).textContent()).toMatch(/^RowspansInt64↕\s*13$/);
+  expect(await page.getByRole('region', { name: 'Results' }).textContent()).toContain('1 row · 1 column');
+
+  // Cancel stops a run in flight and keeps no result.
+  await page.route(/\/query\?\/run/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.continue().catch(() => {});
+  });
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toContain('Running · max_rows 100');
+  await page.getByRole('button', { name: '■ Cancel' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+  expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // At phone width the schema folds behind a keyboard disclosure, the editor resizes from the keyboard, and nothing overflows.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(opened);
+  const fold = page.getByRole('button', { name: /Schema and examples/ });
+  expect(await fold.getAttribute('aria-expanded')).toBe('false');
+  await fold.focus();
+  await page.keyboard.press('Enter');
+  expect(await fold.getAttribute('aria-expanded')).toBe('true');
+  expect(await page.getByRole('tree', { name: 'bifrost tables' }).isVisible()).toBe(true);
+  const grip = page.getByRole('separator', { name: 'Resize the SQL editor' });
+  const tall = Number(await grip.getAttribute('aria-valuenow'));
+  await grip.focus();
+  await page.keyboard.press('ArrowDown');
+  expect(Number(await grip.getAttribute('aria-valuenow'))).toBe(tall + 24);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // A principal holding no role sees the schema and the run denied with their stable code.
+  const viewer = await signIn(ui.browser, ui.base, TENANT, ui.readerKey);
+  await viewer.goto(opened);
+  await expect.poll(() => viewer.getByRole('tree', { name: 'bifrost tables' }).textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+  await viewer.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => viewer.getByRole('status').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+  expect(await viewer.getByRole('region', { name: 'Results' }).textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+});
+
+test('the Query workbench keeps authored SQL, typed binds and chart settings across reload and views, reading nothing for them', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const runs: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/run') && runs.push(request.url()));
+  await page.goto(`${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`);
+
+  // Authoring only: a new query with four placeholders, each given its own type through the editor.
+  const sql = 'SELECT $1 AS n, $2 AS b, $3 AS z, $4 AS s FROM bifrost.traces.spans LIMIT 1';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(sql);
+  await page.getByLabel('Bind $1 type').selectOption('number');
+  await page.getByLabel('Bind $1', { exact: true }).fill('42');
+  await page.getByLabel('Bind $2 type').selectOption('boolean');
+  await page.getByLabel('Bind $2', { exact: true }).selectOption('true');
+  expect(await page.getByLabel('Bind $3 type').inputValue()).toBe('null');
+  await page.getByLabel('Bind $4 type').selectOption('string');
+  await page.getByLabel('Bind $4', { exact: true }).fill('42');
+  // The address already holds the edits, typed; nothing ran.
+  await expect.poll(() => new URL(page.url()).searchParams.get('sql')).toBe(sql);
+  await expect.poll(() => JSON.parse(new URL(page.url()).searchParams.get('params') ?? 'null')).toEqual([42, true, null, '42']);
+  expect(runs).toHaveLength(0);
+
+  // Reload restores exactly what was authored, still without running it.
+  await page.reload();
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(sql);
+  expect([await page.getByLabel('Bind $1 type').inputValue(), await page.getByLabel('Bind $1', { exact: true }).inputValue()]).toEqual(['number', '42']);
+  expect([await page.getByLabel('Bind $2 type').inputValue(), await page.getByLabel('Bind $2', { exact: true }).inputValue()]).toEqual(['boolean', 'true']);
+  expect(await page.getByLabel('Bind $3 type').inputValue()).toBe('null');
+  expect([await page.getByLabel('Bind $4 type').inputValue(), await page.getByLabel('Bind $4', { exact: true }).inputValue()]).toEqual(['string', '42']);
+  expect(runs).toHaveLength(0);
+
+  // The server receives and answers the typed values: a number, a boolean, a null, and a string that looks numeric.
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows/);
+  expect(runs).toHaveLength(1);
+  const grid = page.getByRole('region', { name: 'Query rows' });
+  expect(await grid.getByRole('columnheader').allTextContents()).toEqual(['Row', expect.stringMatching(/^nInt64/), expect.stringMatching(/^bBoolean/), expect.stringMatching(/^zNull/), expect.stringMatching(/^sUtf8/)]);
+  expect(await grid.getByRole('row').nth(1).textContent()).toMatch(/^1\s*42\s*true\s*NULL\s*42$/);
+
+  // Chart settings chosen for this result survive Results and Details.
+  const views = page.getByRole('navigation', { name: 'Result views' });
+  await views.getByRole('link', { name: 'Chart' }).click();
+  const settings = page.getByRole('form', { name: 'Chart settings' });
+  await settings.getByRole('button', { name: 'Stat' }).click();
+  await settings.getByLabel('Unit').fill('spans');
+  await settings.getByLabel('Title').fill('Typed binds');
+  await views.getByRole('link', { name: 'Results' }).click();
+  await views.getByRole('link', { name: 'Details' }).click();
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toMatch(/\$142\$2true\$3null\$4"42"/);
+  await views.getByRole('link', { name: 'Chart' }).click();
+  expect(await settings.getByRole('button', { name: 'Stat' }).getAttribute('aria-pressed')).toBe('true');
+  expect(await settings.getByLabel('Unit').inputValue()).toBe('spans');
+  expect(await settings.getByLabel('Title').inputValue()).toBe('Typed binds');
+  expect(runs).toHaveLength(1);
+});
+
+test('the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const bifrost = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  await page.goto(`${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`);
+  // A recursion of a billion one-row steps, seeded from one span: statistics cannot answer it and it never materializes much, so it executes far longer than this test runs.
+  const slow = 'WITH RECURSIVE steps(i) AS (SELECT 1 FROM (SELECT 1 FROM bifrost.traces.spans LIMIT 1) UNION ALL SELECT i + 1 FROM steps WHERE i < 1000000000) SELECT count(*) AS steps FROM steps';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+
+  // The server admitted it and is executing it for this tenant.
+  let executing: string | undefined;
+  await expect
+    .poll(async () => {
+      executing = (await bifrost.running()).find((query) => query.state === 'admitted' || query.state === 'running')?.requestId;
+      return executing;
+    }, { timeout: 30_000 })
+    .toBeDefined();
+  expect(await page.getByRole('status').first().textContent()).toContain('Running · max_rows 1,000');
+
+  // Cancel closes the stream through the BFF and SDK; the server stops the query and records its unfinished profile.
+  await page.getByRole('button', { name: '■ Cancel' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+  await expect.poll(async () => (await bifrost.running()).some((query) => query.requestId === executing), { timeout: 30_000 }).toBe(false);
+  // Nothing from the cancelled run lands afterwards.
+  expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
+  expect(await page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+
+  // The workbench stays usable: the next Run answers.
+  await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans');
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows/);
+});
+
+test('Query matches the approved board at every width in light and dark', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const opened = `${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`;
+  for (const mode of ['light', 'dark'] as const) {
+    await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: ui.base }]);
+    for (const width of [320, 390, 768, 1000, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(opened);
+      expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
+      await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+      await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `query-${mode}-${width}.png`), fullPage: true });
+      await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Profile' }).click();
+      await expect.poll(() => page.getByRole('region', { name: 'Profile summary' }).count()).toBe(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `query-profile-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+});
+
 /**
  * One root span and a failing child about `subject`, ended a minute ago and
  * exported over OTLP as the exact Service release `root` that `key`'s
@@ -4836,14 +5436,16 @@ judged('Home counts what the server lists, names failed verification and Service
  * `url` at each mock breakpoint in light and dark: the page never scrolls
  * sideways (a wide table or diagram scrolls inside its own region), and, when
  * `WYRD_UI_CAPTURE_DIR` is set, a full-page capture as `core-<name>-<mode>-<width>.png`.
+ * `open`, when given, brings the loaded page to the state being checked.
  */
-async function checkLayout(page: Page, url: string, name: string) {
+async function checkLayout(page: Page, url: string, name: string, open?: (page: Page) => Promise<void>) {
   const shots = process.env.WYRD_UI_CAPTURE_DIR;
   for (const width of [320, 390, 768, 1000, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     for (const mode of ['light', 'dark'] as const) {
       await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url }]);
       await page.goto(url, { waitUntil: 'networkidle' });
+      await open?.(page);
       const { overflow, widest } = await page.evaluate(() => ({
         overflow: document.documentElement.scrollWidth - window.innerWidth,
         widest: [...document.querySelectorAll('body *')]
@@ -5035,6 +5637,184 @@ judged('a Service page binds one exact release and its own components, and each 
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+judged('a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit', async ({ server, assistant }) => {
+  const cards = await Cards.connect();
+  const agentUid = (await cards.get(assistant.agent)).metadata.uid as string;
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-charts-'));
+  // Two releases of one Service declaring the same agent and one stat chart counting its spans, offset by a typed variable.
+  const release = async (version: string) => {
+    const file = join(dir, `chart-desk-${version}.yaml`);
+    writeFileSync(
+      file,
+      [
+        'apiVersion: wyrd/v1',
+        'kind: Service',
+        `metadata: {name: chart-desk, version: ${version}}`,
+        'spec:',
+        '  service_type: agent',
+        '  components:',
+        '    - alias: agent',
+        `      ref: {kind: Agent, name: ${assistant.agent.name}, version: ${assistant.agent.version}}`,
+        '  charts:',
+        '    - name: span-count',
+        '      title: Spans recorded',
+        '      chart:',
+        '        visualization: {type: stat, y: spans}',
+        '        query: {inline: {sql: "WITH s AS (SELECT span_id FROM bifrost.traces.spans) SELECT count(*) + $1 AS spans FROM s", parameters: [{binding: variable, name: offset, value_type: integer, default: 0}]}}',
+        ''
+      ].join('\n')
+    );
+    return declared(await cards.declareFromPath(file)).uid;
+  };
+  const first = await release('1.0.0');
+  const second = await release('2.0.0');
+  // Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4 spans), each under its own workload. One span of
+  // each trace names the declared agent as its subject, so each release's population is its own spans plus every
+  // other release's agent spans: 2 + 2 = 4 for 1.0.0 and 4 + 1 = 5 for 2.0.0.
+  const { key } = await runtimeAccount({ kind: 'Service', name: 'chart-desk' });
+  await exportServiceTrace(server, key, first, agentUid);
+  for (let trace = 0; trace < 2; trace += 1) await exportServiceTrace(server, key, second, agentUid);
+  // Release 1.0.0 also records one custom gauge.
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(first).accessToken();
+  const gauge = { name: 'queue.depth', unit: '1', gauge: { dataPoints: [{ asDouble: 3, timeUnixNano: String(BigInt(Date.now() - 60_000) * 1_000_000n) }] } };
+  const metrics = await fetch(new URL('/v1/metrics', server.baseUrl), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
+    body: JSON.stringify({ resourceMetrics: [{ resource: { attributes: [] }, scopeMetrics: [{ scope: { name: 'wyrd-ui-journey' }, metrics: [gauge] }] }] })
+  });
+  expect(metrics.status).toBe(200);
+  server.flushBifrost();
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const tap = await analyticsTap(server.baseUrl);
+  const bff = await startBff(tap.url);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const charts = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'chart-desk', version, tab: 'charts' })}`;
+    const declaredStat = (on: Page) => on.getByRole('region', { name: 'Declared charts' }).locator('[data-chart="span-count"] .stat');
+    const familyCharts = (on: Page) => on.getByRole('region', { name: 'Family charts' }).locator('section.chart');
+
+    // S03a: each release's built-in and declared charts read only its own population, in one execution per load:
+    // the three built-ins, the metrics read and the one declared chart are five Bifrost queries.
+    tap.take();
+    const reads = () => server.bifrostReadDecisionCount();
+    let before = reads();
+    await page.goto(charts('1.0.0'));
+    await expect.poll(() => declaredStat(page).textContent()).toBe('4');
+    expect(reads() - before).toBe(5);
+    expect(await page.getByLabel('Population').textContent()).toContain('workload_card_uid = chart-desk@1.0.0');
+    expect(await page.getByRole('region', { name: 'Built-in charts' }).locator('section.chart').count()).toBe(3);
+    expect(tap.take().map((request) => request.split('?')[0])).toEqual(['GET /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
+    expect(await page.getByRole('region', { name: 'Custom metrics' }).locator('section.chart').getAttribute('aria-label')).toBe('queue.depth');
+    await page.goto(charts('2.0.0'));
+    await expect.poll(() => declaredStat(page).textContent()).toBe('5');
+    expect(await page.getByRole('region', { name: 'queue.depth' }).count()).toBe(0);
+    expect(await page.locator('main').textContent()).toContain('No metric points carry this Service');
+    tap.take();
+
+    // S03b: + New chart saves to the family; every release shows it, still one list and two executions per load.
+    await page.goto(charts('1.0.0'));
+    tap.take();
+    await page.getByRole('button', { name: '+ New chart' }).click();
+    const editor = page.getByRole('complementary', { name: 'Edit chart' });
+    await editor.getByLabel('Title').fill('Family spans');
+    // Opening and filling the editor reads nothing; its one Preview runs the edited chart once in this release's scope.
+    expect(tap.take()).toEqual([]);
+    before = reads();
+    await editor.getByRole('button', { name: 'Preview' }).click();
+    await expect.poll(() => editor.getByRole('region', { name: 'Family spans' }).locator('svg').count()).toBeGreaterThan(0);
+    expect(reads() - before).toBe(1);
+    expect(tap.take().map((request) => request.split('?')[0])).toEqual(['POST /v1/analytics/execute']);
+    expect(await editor.getByLabel('Chart definition').textContent()).toContain('range_start');
+    await editor.getByRole('button', { name: 'Save to the chart-desk family' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved “Family spans” to the chart-desk family.' }).count()).toBe(1);
+    await expect.poll(() => familyCharts(page).count()).toBe(1);
+    tap.take();
+    before = reads();
+    await page.goto(charts('2.0.0'));
+    await expect.poll(() => familyCharts(page).count()).toBe(1);
+    expect(await familyCharts(page).first().getAttribute('aria-label')).toBe('Family spans');
+    // The same five queries plus the family chart's one.
+    expect(reads() - before).toBe(6);
+    const load = tap.take().map((request) => request.split('?')[0]);
+    expect(load.filter((request) => request.startsWith('GET /v1/analytics/assets'))).toHaveLength(1);
+    expect(load.filter((request) => request.endsWith('/execute'))).toHaveLength(2);
+    expect(load).toHaveLength(3);
+
+    // S03d: Open in Query carries the chart's exact SQL, its binds and this release's scope.
+    await page.getByRole('region', { name: 'Signals · records per bucket' }).getByRole('button', { name: /Open in Query/ }).click();
+    await page.waitForURL((url) => url.pathname.endsWith('/query'));
+    const opened = new URL(page.url()).searchParams;
+    expect(opened.get('service_uid')).toBe(second);
+    expect(opened.get('sql')).toContain('bifrost.traces.spans');
+    expect(JSON.parse(opened.get('params') ?? '[]')).toHaveLength(3);
+    // Running it there keeps this release's population.
+    await expect.poll(() => page.getByLabel('Population').textContent()).toContain(second);
+    await page.getByRole('button', { name: /^▶ Run/ }).click();
+    await expect.poll(() => page.getByLabel('Population').getByRole('status').textContent()).toBe('chart-desk@2.0.0 · 1 declared component');
+
+    // S03c: a principal who may edit only release 1.0.0 reads the family chart but cannot save one.
+    const version = { card: { version: { kind: 'Service', name: 'chart-desk', uid: first } } };
+    const narrow = server.scopedApiKey('ui_charts_version_editor', [
+      { resource: 'cards', action: 'read', scope: version },
+      { resource: 'cards', action: 'write', scope: version },
+      'bifrost_query:read'
+    ]);
+    const editorOnly = await signIn(browser, bff.url, tenant, narrow);
+    await editorOnly.goto(charts('1.0.0'));
+    await expect.poll(() => familyCharts(editorOnly).count()).toBe(1);
+    await expect.poll(() => declaredStat(editorOnly).textContent()).toBe('4');
+    await editorOnly.getByRole('button', { name: '+ New chart' }).click();
+    await editorOnly.getByRole('complementary', { name: 'Edit chart' }).getByLabel('Title').fill('Not allowed');
+    await editorOnly.getByRole('button', { name: 'Save to the chart-desk family' }).click();
+    await expect.poll(() => editorOnly.getByRole('alert').getAttribute('data-state')).toBe('unauthorized');
+    await editorOnly.close();
+    const listed = await (await Analytics.connect()).list({ kind: 'chart' });
+    expect(listed.assets.map((asset) => asset.title)).toEqual(['Family spans']);
+
+    // S05a: editing a declared chart registers the next minor version with it changed; the edited release is untouched.
+    // A preview of a mismatched mapping reports the drift and changes nothing.
+    await page.goto(charts('2.0.0'));
+    await page.getByRole('button', { name: 'Edit Spans recorded' }).click();
+    await editor.getByLabel('y', { exact: true }).fill('missing');
+    await editor.getByRole('button', { name: 'Preview' }).click();
+    await expect.poll(() => editor.getByRole('region', { name: 'Spans recorded' }).textContent()).toContain('y column "missing" is not in the result');
+    // New SQL would drop the typed `offset` binding, which this editor cannot declare: the save is refused.
+    await editor.getByLabel('y', { exact: true }).fill('spans');
+    await editor.getByLabel('SQL').fill('SELECT count(*) + $1 AS spans FROM bifrost.traces.spans');
+    expect(await editor.getByRole('note').filter({ hasText: 'which this editor cannot declare' }).count()).toBe(1);
+    await editor.getByRole('button', { name: 'Save chart → registers chart-desk v2.1.0' }).click();
+    await expect.poll(() => page.getByRole('alert').textContent()).toContain('This chart binds typed variables');
+    // A title-only edit keeps the typed binding.
+    await page.goto(charts('2.0.0'));
+    await page.getByRole('button', { name: 'Edit Spans recorded' }).click();
+    expect(await editor.locator('dl.binds').textContent()).toContain('offset: integer = 0 · declared');
+    await editor.getByLabel('Title').fill('Spans in this release');
+    await editor.getByRole('button', { name: 'Save chart → registers chart-desk v2.1.0' }).click();
+    await page.waitForURL((url) => url.searchParams.get('version') === '2.1.0' && url.searchParams.get('tab') === 'charts');
+    await expect.poll(() => page.getByRole('region', { name: 'Declared charts' }).getByRole('button', { name: 'Edit Spans in this release' }).count()).toBe(1);
+    // The new release has exported nothing yet; its population is the three agent spans its declared component names.
+    await expect.poll(() => declaredStat(page).textContent()).toBe('3');
+    const declaredIn = async (v: string) => ((await cards.get({ kind: 'Service', name: 'chart-desk', version: v })).spec as CardTypes.ServiceSpec).charts ?? [];
+    const [older, newer] = [await declaredIn('2.0.0'), await declaredIn('2.1.0')];
+    expect([older.map((chart) => chart.title), newer.map((chart) => chart.title)]).toEqual([['Spans recorded'], ['Spans in this release']]);
+    expect(newer[0].chart.query).toEqual(older[0].chart.query);
+
+    await checkLayout(page, charts('1.0.0'), 'service-charts');
+    await checkLayout(page, charts('2.0.0'), 'service-charts-editor', async (on) => {
+      await on.getByRole('button', { name: 'Edit Spans recorded' }).click();
+      await on.getByRole('complementary', { name: 'Edit chart' }).getByRole('button', { name: 'Preview' }).click();
+      await on.getByRole('complementary', { name: 'Edit chart' }).getByRole('region', { name: 'Spans recorded' }).waitFor();
+    });
+  } finally {
+    await browser.close();
+    bff.stop();
+    tap.stop();
   }
 });
 
@@ -5244,5 +6024,324 @@ judged('Model and Data pages show their declaration, then only the drift and tel
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+/**
+ * A Prometheus-compatible backend for two replicas, `wyrd-a` and `wyrd-b`,
+ * answering `api/v1/query_range` by the registered query it is sent. Each
+ * answer's labels are the panel's closed dimensions; process metrics are not
+ * scraped, so those charts show their absent state. `fail` makes every call
+ * fail, as a backend outage does. `queries` records each query text.
+ */
+async function startFakePrometheus() {
+  const queries: string[] = [];
+  let fail = false;
+  const REPLICAS = ['wyrd-a', 'wyrd-b'];
+  const GIB = 2 ** 30;
+  const server = createHttpServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const form = new URLSearchParams(body);
+      const query = form.get('query') ?? '';
+      queries.push(query);
+      if (fail || req.url !== '/api/v1/query_range') {
+        res.writeHead(fail ? 503 : 404).end();
+        return;
+      }
+      const [start, end, step] = ['start', 'end', 'step'].map((key) => Number(form.get(key)));
+      const only = /replica="([^"]+)"/.exec(query)?.[1];
+      const replicas = only ? REPLICAS.filter((replica) => replica === only) : REPLICAS;
+      const values = (base: number) => {
+        const out: [number, string][] = [];
+        for (let t = start, i = 0; t <= end; t += step, i += 1) out.push([t, String(base * (1 + (i % 3) / 10))]);
+        return out;
+      };
+      const series = (metric: Record<string, string>, base: number) => ({ metric, values: values(base) });
+      const perReplica = (base: number, extra: Record<string, string> = {}) => replicas.map((replica) => series({ replica, ...extra }, base * (REPLICAS.indexOf(replica) + 1)));
+      let result: { metric: Record<string, string>; values: [number, string][] }[];
+      if (query.includes('process_')) result = [];
+      else if (query.startsWith('histogram_quantile') || query.includes('histogram_quantile'))
+        result = ['0.5', '0.95'].flatMap((quantile) => perReplica(quantile === '0.5' ? 0.04 : 0.3, { quantile }));
+      else if (query.includes('governed_used')) result = perReplica(3 * GIB);
+      else if (query.includes('kind="managed"')) result = replicas.map((replica) => series({ replica }, 12 * GIB));
+      else if (query.includes('acquisitions_total')) result = [series({ result: 'refused' }, 0.2)];
+      else if (query.includes('"pool"'))
+        result = ['memtable', 'immutable_memtable', 'staging', 'resources'].map((pool, i) => series({ pool }, (i + 1) * 0.5 * GIB));
+      else if (query.includes('wyrd_verification_queue_depth')) result = [series({ status: 'queued' }, 6), ...perReplica(2)];
+      else if (query.includes('run_failures_total')) result = [series({ outcome: 'timeout' }, 3)];
+      else if (query.includes('bifrost_gate_rejections_total')) result = [series({ reason: 'memory' }, 2), series({ reason: 'maintenance_failure' }, 1)];
+      else if (query.includes('wyrd_gateway_provider_failures_total')) result = [series({ class: 'upstream' }, 4), series({ class: 'credential' }, 1)];
+      else if (query.startsWith('sum by (operation)')) result = [series({ operation: 'write' }, 40), series({ operation: 'query' }, 12)];
+      else if (query.startsWith('sum by (outcome)')) result = [series({ outcome: 'ok' }, 9), series({ outcome: 'error' }, 0.5)];
+      else if (query.startsWith('sum(')) result = [series({}, 3)];
+      else if (query.startsWith('max by (replica, role) (up')) result = replicas.map((replica) => series({ replica, role: 'server' }, 1));
+      else result = perReplica(25);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'success', data: { resultType: 'matrix', result } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}/`,
+    queries,
+    fail: (next: boolean) => (fail = next),
+    stop: () => server.close()
+  };
+}
+
+const prometheus = process.env.WYRD_UI_INTEGRATION ? await startFakePrometheus() : { url: 'http://127.0.0.1:9/', queries: [] as string[], fail: (_: boolean) => {}, stop: () => {} };
+/** A deployment that keeps its own server traces and reads fleet history from the fake Prometheus. */
+const withTelemetry = serverTest({ googleIssuer: google.issuer, perTest: true, selfCollectServerTraces: true, platformMetricsUrl: prometheus.url });
+
+/**
+ * A platform administrator reads how the servers are running on
+ * Performance: every section draws served series per replica or summed, the
+ * range and replica live in the URL and apply to every chart, a visible page
+ * rereads every 15 seconds and a hidden one waits, the slowest recent traces
+ * open the platform trace view with platform spans only, a failing backend
+ * shows its problem in each panel while traces stay readable, and a
+ * withdrawn permission shows the refusal and reads nothing.
+ */
+withTelemetry('a platform administrator reads Performance and opens a platform trace', async ({ server }) => {
+  const api = await platformApi(server.baseUrl, server.initializePlatformRoot());
+  await registerOperator(api, 'ops-oncall', OPERATOR_PASSWORD);
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
+    const nav = page.getByRole('navigation', { name: 'Destinations' });
+    expect((await nav.getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets', 'Performance']);
+    await nav.getByRole('link', { name: 'Workspaces' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/workspaces`);
+    await nav.getByRole('link', { name: 'Performance' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/performance`);
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Performance');
+
+    // Overview: both replicas at their latest sample, the fleet live, and in-use memory against the shared plan.
+    expect(await page.getByTestId('perf-freshness').textContent()).toContain('Live');
+    const replicas = page.locator('[role="region"][aria-label="Replicas"]');
+    expect(await replicas.locator('tbody tr td:first-child').allTextContents()).toEqual(['wyrd-a', 'wyrd-b']);
+    expect(await replicas.locator('[data-metric="memory"]').allTextContents()).toEqual(['3.0 GiB of 12 GiB', '6.0 GiB of 12 GiB']);
+    const memory = page.getByRole('img', { name: /^Managed memory in use, GiB/ });
+    expect(await memory.getAttribute('aria-label')).toBe('Managed memory in use, GiB. wyrd-a: latest 3.0; wyrd-b: latest 6.0');
+    expect(await page.getByText('Plan, 12 GiB').count()).toBeGreaterThan(0);
+    await expectScrollRegion(page, 'Replicas');
+
+    // One replica applies to every chart: percentiles become that replica's p50 and p95.
+    prometheus.queries.length = 0;
+    await page.getByRole('combobox', { name: 'Replica' }).selectOption('wyrd-b');
+    await page.waitForURL(`${bff.url}/platform/ui/performance?replica=wyrd-b`);
+    await expect.poll(() => memory.getAttribute('aria-label')).toBe('Managed memory in use, GiB. wyrd-b: latest 6.0');
+    expect(await replicas.locator('tr.selected td:first-child').textContent()).toBe('wyrd-b');
+    await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: 'Bifrost' }).click();
+    await page.waitForURL(/section=bifrost/);
+    expect(new URL(page.url()).searchParams.get('replica')).toBe('wyrd-b');
+    const gate = page.getByRole('img', { name: /^Gate request duration/ });
+    expect(await gate.getAttribute('aria-label')).toMatch(/^Gate request duration, seconds\. p50: latest \d+ ms; p95: latest \d+ ms$/);
+    expect(await page.locator('[role="region"][aria-label="Bifrost refusals and failures"] tbody').textContent()).toContain('Maintenance task failures');
+    // The range sets every panel's window; the 7-day range asks for four-hour steps.
+    await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7 days' }).click();
+    await page.waitForURL(/range=7d/);
+    expect(await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7 days' }).getAttribute('aria-current')).toBe('true');
+
+    // Memory names its pools; process metrics this scrape lacks say so instead of drawing zero.
+    await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: 'Memory' }).click();
+    await page.waitForURL(/section=memory/);
+    expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:first-child').allTextContents()).toEqual(['Active memtable', 'Immutable memtable', 'Staging, live', 'Bifrost resources']);
+    // Each pool's peak is the server's one range peak read, not a figure of the drawn samples.
+    expect(prometheus.queries.some((query) => query.startsWith('max_over_time(('))).toBe(true);
+    expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:nth-child(3)').allTextContents()).not.toContain('—');
+    expect(await page.getByText('Process metrics not collected').count()).toBe(2);
+    for (const section of ['Verification', 'Gateway']) {
+      await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: section }).click();
+      await page.waitForURL(new RegExp(`section=${section.toLowerCase()}`));
+      expect(await page.locator('.grid2 .card').count()).toBeGreaterThanOrEqual(2);
+      expect(await page.getByRole('alert').count()).toBe(0);
+    }
+    expect(await page.locator('[role="region"][aria-label="Gateway failures by adapter"] tbody').textContent()).toContain('Credential resolution');
+
+    // A visible page rereads every 15 seconds; a hidden one waits.
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory`);
+    const reads = () => prometheus.queries.length;
+    let before = reads();
+    // The reread's data answers only once every panel read has finished.
+    await page.waitForResponse((response) => response.url().includes('/platform/ui/performance/__data.json'), { timeout: 25_000 });
+    expect(reads()).toBeGreaterThan(before);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    before = reads();
+    await page.waitForTimeout(20_000);
+    expect(reads(), 'a hidden page reads nothing').toBe(before);
+
+    // The slowest recent traces open in the platform console with platform spans only.
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory`);
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          await page.reload();
+          return page.getByTestId('platform-trace').count();
+        },
+        { timeout: 60_000 }
+      )
+      .toBeGreaterThan(0);
+    const durations = await page.locator('[role="region"][aria-label="Slowest recent traces"] tbody td.num').allTextContents();
+    expect(durations.length).toBeLessThanOrEqual(5);
+    const trace = page.getByTestId('platform-trace').first();
+    const traceId = (await trace.textContent())!.trim();
+    await trace.click();
+    await page.waitForURL(`${bff.url}/platform/ui/traces/${traceId}`);
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe(`Trace ${traceId}`);
+    expect(await page.getByRole('note').first().textContent()).toContain('platform spans only');
+    expect(await page.getByRole('alert').count()).toBe(0);
+    expect(await page.getByRole('treeitem').count()).toBeGreaterThan(0);
+    await captureAdmin(page, `${bff.url}/platform/ui`, [`traces/${traceId}`], 'perf', [1440, 390]);
+    await page.getByRole('link', { name: 'Back to Performance' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/performance`);
+    await page.goto(`${bff.url}/platform/ui/traces/00000000000000000000000000000001`);
+    expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_404_NOT_FOUND');
+
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance', 'performance?section=memory', 'performance?section=verification', 'performance?section=bifrost', 'performance?section=gateway', 'performance?replica=wyrd-a'], 'perf', [1440, 390]);
+
+    // A failing backend shows its problem in each panel; the traces source stays readable.
+    prometheus.fail(true);
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory&range=1h`);
+    expect(await page.getByRole('alert').count()).toBeGreaterThan(1);
+    expect(await page.getByRole('alert').first().textContent()).toContain('WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE');
+    expect(await page.getByTestId('platform-trace').count()).toBeGreaterThan(0);
+    prometheus.fail(false);
+
+    // Withdrawing the permission refuses the very next read; nothing else is read.
+    server.withdrawPlatformPermission('platform_telemetry');
+    prometheus.queries.length = 0;
+    await page.goto(`${bff.url}/platform/ui/performance`);
+    expect(await page.getByTestId('perf-denied').textContent()).toContain("You can't view platform performance");
+    expect(await page.getByTestId('perf-denied').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(prometheus.queries).toEqual([]);
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance'], 'perf-denied', [1440, 390]);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/** A loopback hop between a BFF and the server that records each request as `METHOD /path?query` and passes it through untouched. */
+async function recordingHop(target: string) {
+  const seen: string[] = [];
+  const hop = createHttpServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  const { port } = hop.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, seen, stop: () => hop.close() };
+}
+
+/**
+ * Settings → Data expiration (maintainer-approved layout, no mock): the
+ * administrator sets and clears a dataset's horizon inline, each load reads
+ * the tenant's tables once and runs no Bifrost query, refusals change
+ * nothing, and a principal without tenant-admin authority is refused.
+ */
+test('an administrator sets and clears a table horizon in Settings, and refusals change nothing', async ({ server, ui }) => {
+  const tenantKey = 'ui-expiration';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-expiration-admin');
+  const readerKey = server.bootstrapServiceInTenant(tenant, [], 'ui-expiration-reader');
+  const api = await tenantApi(ui.serverUrl, adminKey);
+  const name = 'ui_events';
+  const registered = await api('POST', '/bifrost/tables', { namespace: 'bifrost.datasets', name, fields: [{ name: 'value', data_type: 'Int64' }] });
+  expect(registered.status, JSON.stringify(registered.body)).toBe(200);
+  const policy = async () => ((await api('GET', `/bifrost/tables/bifrost.datasets/${name}/expiration`)).body as { policy: { horizon: unknown } | null }).policy;
+
+  const hop = await recordingHop(ui.serverUrl);
+  const bff = await startBff(hop.url);
+  const page = await signIn(ui.browser, bff.url, tenantKey, adminKey);
+  const settings = `${bff.url}/t/${tenantKey}/settings`;
+  const expiration = `${settings}/expiration`;
+  const formPost = { origin: bff.url, accept: 'text/html' };
+  const notice = page.getByRole('status').filter({ hasText: '✓' });
+  const row = () => page.getByRole('region', { name: 'Data expiration' }).getByRole('row').filter({ hasText: `bifrost.datasets.${name}` });
+  /** The Bifrost requests the BFF sent while `run` ran. */
+  const bifrost = async (run: () => Promise<unknown>) => {
+    const from = hop.seen.length;
+    await run();
+    return hop.seen.slice(from).filter((request) => /\/v1\/(bifrost|query)/.test(request));
+  };
+  try {
+    // The section is in the Settings list, and one load is one read of the tenant's tables and no query.
+    await page.goto(`${settings}/integrations`);
+    expect(
+      await bifrost(async () => {
+        await page.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: 'Data expiration' }).click();
+        await page.waitForURL(expiration);
+        await row().waitFor();
+      })
+    ).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await bifrost(() => page.goto(expiration))).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await row().textContent()).toContain('Kept');
+
+    // Set inline: the server stores the horizon and the row shows it in force.
+    await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('30');
+    await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');
+    await row().getByRole('button', { name: 'Set' }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
+    expect(await policy()).toEqual({ horizon: { amount: 30, unit: 'days' }, updated_at: expect.any(String) });
+    await page.goto(expiration);
+    expect(await row().textContent()).toContain('30 days');
+
+    // Refusals render the server's stable problem and change nothing.
+    for (const [form, code] of [
+      [{ namespace: 'bifrost.datasets', name, amount: '0', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_HORIZON_INVALID'],
+      [{ namespace: 'bifrost.traces', name: 'spans', amount: '7', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED'],
+      [{ namespace: 'bifrost.datasets', name: 'not_registered', amount: '7', unit: 'days' }, 'WYRD_SPEC_404_NOT_FOUND']
+    ] as const) {
+      const refused = await page.request.post(`${expiration}?/set`, { headers: formPost, form });
+      expect(refused.status(), code).toBeGreaterThanOrEqual(400);
+      const text = await refused.text();
+      expect(text, code).toContain(code);
+      expect(text, code).toContain('Nothing was changed.');
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Light and dark at the Settings widths, and the populated table scrolls inside its region on a phone.
+    await captureAdmin(page, settings, ['expiration'], 'expiration');
+    await page.goto(expiration);
+    await expectScrollRegion(page, 'Data expiration');
+
+    // A principal without tenant-admin authority is refused the page and a direct post.
+    const reader = await signIn(ui.browser, bff.url, tenantKey, readerKey);
+    try {
+      await reader.goto(expiration);
+      expect(await reader.locator('.app-problem').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+      expect(await reader.getByRole('region', { name: 'Data expiration' }).count()).toBe(0);
+      const denied = await reader.request.post(`${expiration}?/clear`, { headers: formPost, form: { namespace: 'bifrost.datasets', name } });
+      expect(denied.status()).toBe(403);
+      expect(await denied.text()).not.toContain('has no policy now');
+    } finally {
+      await reader.context().close();
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Clear removes the policy; the table keeps everything again.
+    await page.goto(expiration);
+    await row().getByRole('button', { name: `Clear the policy for bifrost.datasets.${name}` }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} has no policy now.`);
+    expect(await policy()).toBeNull();
+  } finally {
+    await page.context().close();
+    bff.stop();
+    hop.stop();
   }
 });

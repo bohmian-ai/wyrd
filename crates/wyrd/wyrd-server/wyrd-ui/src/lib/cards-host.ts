@@ -39,8 +39,8 @@ export const CARD_TABS = [
 ] as const;
 export const PROMPT_TABS = [CARD_TABS[0], { id: 'versions', label: 'Versions' }, CARD_TABS[1], CARD_TABS[2]] as const;
 export const VERIFIER_TABS = [{ id: 'overview', label: 'Graph' }, CARD_TABS[1], CARD_TABS[2]] as const;
-/** A Service page: its overview, every registered version and the YAML. */
-export const SERVICE_TABS = [CARD_TABS[0], PROMPT_TABS[1], CARD_TABS[2]] as const;
+/** A Service page: its overview, its charts, every registered version and the YAML. */
+export const SERVICE_TABS = [CARD_TABS[0], { id: 'charts', label: 'Charts' }, PROMPT_TABS[1], CARD_TABS[2]] as const;
 /** A Model or Data page: its overview, every registered version and the YAML. */
 export const SUBJECT_TABS = [CARD_TABS[0], PROMPT_TABS[1], CARD_TABS[2]] as const;
 

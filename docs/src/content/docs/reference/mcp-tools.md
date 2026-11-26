@@ -59,9 +59,10 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
 | `bifrost.list_tables` | `bifrost_table:read` | `{}` → `{tables}` | List readable tables |
-| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description | Read one table's schema and layout |
-| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?}` → `{columns, rows, terminal}` | Run one bounded `SELECT` |
+| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description: `user_fields`, `correlation_fields`, `envelope_fields` (the seven managed columns), layout | Read one table's schema and layout |
+| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?, profile?}` → `{columns, rows, terminal}` | Run one bounded `SELECT`; `profile: true` adds this run's executed profile as `terminal.profile` |
 | `bifrost.validate_predicate` | scoped `bifrost_query:read` | `{namespace, name, expression}` → `{expression}` | Check one `WHERE` filter over a table's columns, up to 8 KiB, and return it normalized |
+| `bifrost.query_profile` | the query's creator or `audit:read`, plus every source permission the query used | `{request_id}` → `{recorded_at, profile}` | Reopen a profiled query's executed profile without running it again |
 
 Gateway request and response payload columns also need `gateway_payload:read`.
 
@@ -115,6 +116,32 @@ A binding change reaches the subject's existing credentials within about five se
 | `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
 | `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
 
+## Saved analytics
+
+Reads and runs are listed for every caller and authorized per asset: an asset
+the caller cannot read is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`. Saves and
+sharing are listed only for a caller holding `bifrost_query:read`. Every run
+uses the caller's own data authority; a refused or failed run is its
+`outcome`, not a tool error.
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
+| `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
+| `analytics.revisions` | read | `{id}` → AssetRevisionList | List immutable revisions, newest first |
+| `analytics.references` | read | `{id}` → AssetReferenceList | List readable assets pinning this one and count hidden ones |
+| `analytics.access` | manage | `{id}` → AssetAccessList | Show maintainer, association and grants |
+| `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
+| `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |
+| `analytics.execute_dashboard_definition` | the caller's data rights | `{request: ExecuteDashboardDefinitionRequest}` → DashboardExecution | Run an unsaved dashboard definition in one request; `dashboard` is absent from the result |
+| `analytics.create` | `bifrost_query:read`; `cards:write` on an associated family | `{request: CreateAnalyticsAssetRequest}` → AnalyticsAsset | Save a new asset at revision 1 |
+| `analytics.update` | edit | `{id, request: UpdateAnalyticsAssetRequest}` → AnalyticsAsset | Save a revision; a stale `base_revision` is `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision` |
+| `analytics.copy` | read; `bifrost_query:read` | `{id, request: CopyAnalyticsAssetRequest}` → AnalyticsAsset | Copy a revision into an asset the caller maintains |
+| `analytics.archive` | edit | `{id}` → AnalyticsAssetSummary | Block new placements; existing pins keep working |
+| `analytics.grant` | manage | `{id, request: GrantAssetAccessRequest}` → AssetAccessList | Share; a private pinned dependency is `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` unless `include_dependencies` |
+| `analytics.revoke` | manage | `{id, binding_id}` → AssetAccessList | Revoke one grant |
+| `analytics.set_maintainer` | manage | `{id, request: SetMaintainerRequest}` → AnalyticsAssetSummary | Reassign the maintainer |
+
 ## GitHub connection
 
 The read is listed for every caller; connect and disconnect are listed only for
@@ -142,6 +169,7 @@ Gateway tools address resources by exact `name` and never call a model.
 | `gateway.get_fallback_policy` | `gateway:read` | `{}` → fallback policy | Read the fallback policy |
 | `gateway.get_governance_policy` | `gateway:read` | `{}` → governance policy | Read limits, budgets, and pricing |
 | `gateway.get_capture_policy` | `gateway:read` | `{}` → versioned capture policy | Read the capture policy |
+| `gateway.get_status` | `gateway:read` | `{}` → Gateway status | Read catalog freshness, prices in force, quota consumption, cooldown, and recording health |
 | `gateway.put_provider_credential` | `gateway:write` | ProviderCredentialWrite → credential view | Create or rotate a credential |
 | `gateway.put_provider_deployment` | `gateway:write` | ProviderDeployment → deployment | Create or replace a deployment |
 | `gateway.apply_provider_deployments` | `gateway:write` | ProviderDeploymentsApply → applied credentials and deployments | Write credentials and deployments in one transaction |

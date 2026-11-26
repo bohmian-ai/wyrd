@@ -685,6 +685,14 @@ impl BoundServer {
             .filter(|_| self.config.role.serves_api())
         {
             set.spawn(worker_task(
+                TaskId::Worker("usage_projector"),
+                crate::components::usage::projector::UsageProjector::new(
+                    self.state.clone(),
+                    operator.clone(),
+                )
+                .run(shutdown.clone()),
+            ));
+            set.spawn(worker_task(
                 TaskId::Worker("card_reconciler"),
                 reconciler::run(self.state.clone(), operator, shutdown.clone()),
             ));

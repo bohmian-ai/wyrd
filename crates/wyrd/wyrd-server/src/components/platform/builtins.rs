@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use vala_bifrost_redux::catalog::{BifrostCatalog, BifrostCatalogError};
-use vala_bifrost_redux::tables::{AuditLogTable, DomainTable, builtin_tables};
+use vala_bifrost_redux::tables::{AuditLogTable, DomainTable, SpansTable, builtin_tables};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_sql::queries::platform::tenants::list_active_tenant_ids;
@@ -60,9 +60,10 @@ impl BuiltinTables {
 
     /// Ensure every canonical built-in exists for one tenant.
     ///
-    /// [`DataTenantId::SYSTEM_OWNER`] receives only the audit log, the one
-    /// table the catalog lets it own: system-attributed security decisions are
-    /// published there. Each ensure is idempotent, so a repeat — a resumed provisioning or a
+    /// [`DataTenantId::SYSTEM_OWNER`] receives only the two tables the catalog
+    /// lets it own: the audit log, where system-attributed security decisions
+    /// are published, and the spans table, where the server's safe
+    /// self-collected diagnostics are written. Each ensure is idempotent, so a repeat — a resumed provisioning or a
     /// restart — registers nothing new and returns success. Tables are ensured
     /// in inventory order and the first failure stops the loop; tables ensured
     /// before it remain registered, which a retry absorbs. `attribution` is
@@ -80,8 +81,11 @@ impl BuiltinTables {
         let system_owner = tenant == DataTenantId::SYSTEM_OWNER;
         for definition in builtin_tables().iter().filter(|definition| {
             !system_owner
-                || (definition.namespace == AuditLogTable::NAMESPACE
-                    && definition.name == AuditLogTable::NAME)
+                || [
+                    (AuditLogTable::NAMESPACE, AuditLogTable::NAME),
+                    (SpansTable::NAMESPACE, SpansTable::NAME),
+                ]
+                .contains(&(definition.namespace, definition.name))
         }) {
             self.catalog
                 .ensure_builtin(tenant, definition, attribution)
@@ -100,7 +104,7 @@ impl BuiltinTables {
     /// boundary, which alone may read the directory, then ensures each
     /// tenant's inventory under that tenant's own catalog binding. Suspended
     /// and deleted tenants are skipped, matching every other startup sweep.
-    /// [`DataTenantId::SYSTEM_OWNER`] is included for its audit log. Startup
+    /// [`DataTenantId::SYSTEM_OWNER`] is included for its system-owned tables. Startup
     /// has no verified caller, so tables it creates record
     /// [`Attribution::unresolved`].
     ///

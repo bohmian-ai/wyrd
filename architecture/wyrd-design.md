@@ -28,7 +28,7 @@ drift, not permission for code and documentation to diverge.
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
   - [Service](#service) · [Audit](#audit)
-  - [Verifier](#verifier) · [Bifrost](#bifrost)
+  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Saved analytics](#saved-analytics)
   - [Trigger](#trigger) · [Operator](#operator)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
@@ -400,6 +400,16 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
+Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+`usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
+TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
+server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
+closed source, the meter version, accounting start, retained-from bound,
+recording freshness and provisional status, and the tenant's stored bytes now,
+reported apart from ingress. The caller needs `usage:read`. No surface
+regroups sources, infers compression, or owns a billing cap; mechanics are in
+`architecture/bifrost-design.md` § Ingress accounting.
+
 ---
 
 ## Kind catalog
@@ -660,6 +670,8 @@ spec:
                                  # Importing it materializes the service's locked card snapshot
                                  # at runtime. Wyrd doesn't import this; the deploy image does.
   verified_by: [VerificationBinding]
+  charts?: [DeclaredChart]       # { name, title, visualization, query: inline } — versioned with
+                                 # the Service; validated at registration, never executed there.
 ```
 
 Identity is derived from the Service's `card_ref` and bound on first deploy
@@ -696,7 +708,12 @@ is a server-internal write holding no token, role, or grant; Scribe stamps
 each captured row with the verified pair the call ran under. Each `wyrd-server` process stages captures on its one
 Scribe outbox, which submits in-process when Scribe runs in the pod
 (`WYRD_TARGET`) and otherwise over the peer plane to a live, ready Scribe,
-retrying Scribe backpressure. A standalone capturing call reserves its outbox slot during
+retrying Scribe backpressure. Every terminal call, including one policy refuses
+after authentication, stages one non-content `bifrost.gateway.calls` row whatever the
+capture policy says. A call recording metadata alone reserves no slot and never
+waits: its row is staged unreserved and, when the outbox is full, shed and
+counted lost under the tenant, and `GET /admin/gateway/status` reports the
+replica's staged and lost counts. A standalone call that captures payload content reserves its outbox slot during
 admission, before it is charged or dispatched; while the outbox is full,
 admission backs off and retries until the call's deadline, and then refuses the
 call with the retryable `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`. A reserved
@@ -1192,6 +1209,41 @@ an expired shutdown deadline may lose unflushed usage.
 These approximate quota rules never relax permission checks, tenant isolation,
 credential handling, or the capture-slot reservation required before dispatch.
 
+#### Gateway pricing and status
+
+The server refreshes the genai-prices catalog in the background on
+`[gateway.price_catalog]`'s interval (hourly by default), validates each
+document, stores each content revision once, and activates the newest for
+analytics on every replica; a replica that cannot reach the source adopts the
+newest revision another stored. A failed refresh keeps the last-good revision
+and its age. No request fetches a price.
+
+Each call is valued twice from memory at admission. Analytics uses the tenant's
+active pricing versions, which override the catalog, then the active catalog
+revision; it fills `cost`, `currency` and `pricing_versions`. Enforcement uses
+the same tenant versions, then the catalog revision `catalog_revision` the
+governance policy pinned: a governance `PUT` with a budget or with
+`unknown_cost: reject` pins the revision active at that moment and any other
+policy pins none, so a catalog refresh never changes what an existing budget
+charges until the policy is saved again. `budget_cost`, `budget_currency` and
+`budget_pricing_versions` are set only when enforcement differs from
+analytics. A call with no usable price keeps a null cost, never zero; budget-
+covered or `reject` work without one is refused before dispatch. Tiered rates
+apply by input token count. A usage dimension no rate names leaves the call
+unpriced, except a subset such as cached input, which its parent's rate
+already charges; a subset with its own rate is charged at it and removed from
+its parent, so nothing is counted twice.
+
+`GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
+and each SDK) needs `gateway:read` and reports what this replica's enforcement
+owners hold: catalog source, state (`current`, `stale` past two intervals, or
+`unavailable`), revision and age; the pinned enforcement revision; the
+analytics and enforcement price in force per model; one quota entry per limit
+measure and budget with limit, consumption, remaining, reset, currency and the
+refusal code a covered call meets, always labelled approximate with its
+refresh time; replica-local deployment cooldown; and recording counts.
+Unknown values stay null. Status is not a strict cluster-wide total.
+
 #### Request correlator — `Wyrd-Request-Id`
 
 A Wyrd-owned, request-scoped opaque ID that joins every hop of a logical
@@ -1230,7 +1282,7 @@ one. Verification, its agent checks, and their gateway calls stay in that
 trace; deferred Verifier runs link to the request that enqueued them rather
 than becoming its children.
 
-Server spans export twice from one tracer provider:
+Server spans export from one tracer provider to up to three destinations:
 
 - The operator's configured trace backend (`WYRD_OTLP_ENDPOINT`) receives
   the server spans its own sampler samples: 1% of traces by default, or the
@@ -1278,6 +1330,20 @@ Server spans export twice from one tracer provider:
   conventions); the tenant id is never a span attribute. The copy is
   non-blocking and never fails the request, and it works with or without an
   operator endpoint and at operator ratio `0`.
+- With `WYRD_SELF_COLLECT_SERVER_TRACES=true`, the operator-sampled spans of
+  request work whose names are in the registered server-operation catalog
+  (`wyrd_spec::platform_telemetry::OPERATIONS`) are also written as safe
+  platform diagnostics to the system owner's `bifrost.traces.spans`, with no
+  external endpoint needed. Each record is rebuilt from the closed
+  `DiagnosticPolicy` fields (opaque ids, timing, operation, subsystem, closed
+  outcome, HTTP method and status, stable error code) and the writer's own
+  `wyrd-server` service name, version, replica and role; nothing is copied from
+  span attributes, events, links, status text, trace state or resource. Work
+  inside `wyrd_telemetry::diagnostic_work`, which the diagnostic writer and
+  reader open, is never projected. Platform administrators read these through
+  `/platform/telemetry/traces/*` (`wyrd_client::Platform::search_traces` and
+  `server_trace`); tenants never see them, and disabling collection or the
+  operator ratio leaves the tenant copy unchanged.
 
 Operator export uses the stock OpenTelemetry batch processor and its bounded,
 non-blocking queue; a full queue drops spans rather than delaying requests.
@@ -2727,6 +2793,50 @@ each row its selected published and online live sources hold exactly once,
 including rows published while it runs. A Scribe that cannot be listed yields a
 degraded terminal; losing a Scribe whose capture was accepted fails the query,
 even before its first row. `bifrost-design.md` owns the source-selection and failure details.
+
+### Saved analytics
+
+Saved queries, charts and dashboards are tenant resources, never Cards. Each
+has a stable `AnalyticsAssetId` and immutable numbered revisions. A definition
+holds SQL, typed parameter declarations, visualization settings and layout;
+it never holds results, credentials or rendered output. `wyrd-spec::analytics`
+owns the contract and its pure structural validation; the server
+`Analytics` owner in `wyrd-server` owns persistence, authorization and
+execution; HTTP `/v1/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
+TypeScript), the `wyrd analytics` CLI and the `analytics.*` MCP tools are its
+projections.
+
+- **Revisions.** A save names the `base_revision` it edited; a stale base is
+  `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision`, so
+  the editor rereads and merges instead of overwriting.
+- **Pins.** A chart's saved query and a dashboard's panels pin an exact
+  revision. Revising a library asset never changes what already pins it.
+  Archive refuses new placements (`WYRD_ANALYTICS_409_ASSET_ARCHIVED`) and
+  keeps existing pins working. Copy makes a new asset from one readable
+  revision, recording provenance.
+- **Association.** An asset is private to its maintainer unless associated
+  with a Service family, whose Card authority then governs it. A Service's
+  own `spec.charts` are versioned with the Service and carry inline queries.
+  Saving or revising an associated asset whose query cannot be restricted to
+  a Service population (a table without population columns) is
+  `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
+  runs nothing. Listing with `service_uid` reads a family's assets as viewed
+  in that exact version, so a reader of the version alone sees them.
+- **Execution.** Every run reads through the ordinary Bifrost query service
+  as the viewer, never the author. A Service-scoped run restricts every scan
+  to the selected exact version's population
+  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)).
+  Result-schema drift is reported in the outcome and never edits the
+  definition. A dashboard runs at most 24 panels, at most
+  `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
+  identical in SQL, bindings and population within one request; nothing is
+  cached across requests or viewers. Each panel carries its own outcome, so a
+  refusal or failure never hides another panel. An unsaved definition
+  (built-in or declared charts) runs the same way through
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request.
+
+Access rules live in
+[the security posture](./wyrd-security-posture.md#saved-analytics-access).
 
 ### Coordination clock
 

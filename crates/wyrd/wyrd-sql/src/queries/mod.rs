@@ -8,6 +8,8 @@
 //! use savepoints, or coordinate transactions with Vala query modules; Vala
 //! observes committed Wyrd state directly or through the future outbox path.
 
+/// Saved analytics queries, charts, dashboards and their revisions.
+pub mod analytics;
 pub mod auth;
 pub mod cards;
 /// Code-review pipeline cache metadata: snapshot pointers, snapshot records and contexts.

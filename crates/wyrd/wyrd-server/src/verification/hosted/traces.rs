@@ -86,6 +86,7 @@ impl TraceSource for CallerTraces {
             params: Vec::new(),
             sql: Self::statement(trace_id),
             deadline_ms: i64::try_from(deadline.as_millis()).ok(),
+            profile: false,
         };
         let query = ScheduledQueryCaller::authenticated(
             self.state.clone(),

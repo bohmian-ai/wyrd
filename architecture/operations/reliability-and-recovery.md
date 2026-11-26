@@ -79,6 +79,39 @@ measurements taken there are diagnostic, not baselines. Restore the normal
 settings and restart the instance afterwards. Logs, traces, and diagnostic
 artifacts carry scrubbed fields only; never add secrets or payloads to them.
 
+## Platform performance
+
+Platform admin's Performance page reads fleet history from a
+Prometheus-compatible backend the operator already runs and server traces the
+servers collect themselves; it adds no metrics store and no host sampler.
+
+- Set `[platform_metrics] url` or `WYRD_PLATFORM_METRICS_URL` to the backend's
+  HTTP API base (`http` or `https`, no credentials, query or fragment). A
+  backend that needs a bearer token reads it from
+  `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` or
+  `WYRD_PLATFORM_METRICS_BEARER_TOKEN`, never TOML. Unset, the metric panels
+  report the source unconfigured and the trace panels still work.
+- Scrape every server's `/metrics` every 15 seconds and attach a `replica`
+  target label naming the instance and a `role` label naming its
+  `WYRD_TARGET`. Panels group only by those labels and the panel's declared
+  dimensions; a sample older than 60 seconds in a recent window is stale.
+- Process RSS and CPU come from the deployment, as
+  `process_resident_memory_bytes` and `process_cpu_seconds_total` carrying the
+  same `replica` label (for example from a process exporter or the container
+  runtime). Without them those panels say the series are missing; managed
+  memory and capacity come from Bifrost's own series.
+- `WYRD_SELF_COLLECT_SERVER_TRACES=true` makes each server write the safe
+  projection of its operator-sampled request spans to the system owner's
+  `bifrost.traces.spans`, independent of `WYRD_OTLP_ENDPOINT`. It reuses
+  `WYRD_OTLP_SAMPLE_RATIO` and `WYRD_TRACE_FILTER`. Diagnostics are visible for
+  seven days. A full or failing diagnostic sink drops and counts records
+  (`GET /platform/telemetry/status` reports this process's staged and dropped
+  counts, which reset at restart); it never delays a request.
+
+Each server answers at most four concurrent metric backend calls, with a
+five-second deadline and a ten-second cache, and two concurrent trace reads;
+more is a retryable `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE`.
+
 ## Capacity and overload
 
 Capacity planning accounts for steady traffic, rollout surge, dependency

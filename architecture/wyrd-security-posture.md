@@ -36,6 +36,7 @@ controls required to operate those boundaries.
 | `wyrd-server` replica to replica | Mutual TLS from one dedicated cluster CA with the fixed `wyrd-peer` identity; the receiver checks every operation's context against its own state |
 | Application to Postgres | Tenant traffic runs under RLS through `TenantConn` or the named single-statement owners; the operator pool is excluded from handlers by construction. Operators supply the logins; boot refuses superuser and `BYPASSRLS` logins. Production uses a separate tenant login that does not own Wyrd's objects, so RLS confines it even if compromised. One ordinary login (local and small self-hosted) keeps RLS per pool, but a process compromise could set the operator flag and reach every tenant |
 | Application to object storage | Workload identity or short-lived credentials; tenant-qualified prefixes; encryption in transit and at rest |
+| `wyrd-server` to the price catalog | One operator-configured URL (`[gateway.price_catalog]`) fetched in the background over TLS, bounded in size and time, validated before it is stored or activated, and never fetched on a request path; no tenant data is sent, and a revision is deployment-wide reference data, not tenant authority |
 | GitHub to `wyrd-server` | Webhooks are accepted only with a valid `X-Hub-Signature-256` HMAC over the raw body under the deployment's webhook secret, and name a tenant only through the one SECURITY DEFINER installation-to-tenant lookup; setup and callback parameters are hints that never confer tenant rights until GitHub confirms the installation and the authorizing user's access |
 
 ## Principal and credential lifecycle
@@ -764,6 +765,38 @@ tenant, different-operator or break-glass proof cannot authorize the mutation.
 CLI/API credentials remain their separate authorization channel; the global key
 is never sent to Node or a browser. No platform refresh-token flow is added.
 
+### Platform telemetry
+
+Platform administrators read fleet metrics and the server's own sampled
+diagnostics under `platform_telemetry:read`, part of the built-in platform
+administrator set. It is a platform-plane permission: it grants no tenant
+read, Observe, Query or archival access, and no tenant token, tenant session or
+tenant grant reaches its routes. Each of the four routes (`GET
+/platform/telemetry/status`, `POST /platform/telemetry/metrics/query`, `POST
+/platform/telemetry/traces/search`, `GET /platform/telemetry/traces/{trace_id}`)
+authenticates a platform session, rechecks the live principal and grant, and
+stages its allow or deny decision before any backend call, so a withdrawn grant
+is refused even when the metric answer is cached. One metrics query carries
+every panel a view shows (at most 16) over one window, so a page read stages
+one decision; the server fans the panels out within its four-call backend bound
+and one deadline, and a failed panel answers its own problem.
+
+No request names an owner, table, SQL or PromQL. Metric panels are fixed
+server-owned queries against the deployment-configured Prometheus-compatible
+backend; its URL and bearer token are operator configuration that never reaches
+a response or a browser, and only closed dimensions (`replica`, `role` and each
+panel's declared labels) leave the adapter. Trace reads are fixed queries over
+the system owner's `bifrost.traces.spans` under a SYSTEM read authority whose
+only grant is that table, revalidated row by row through the closed diagnostic
+policy in `wyrd-spec`. Self-collected diagnostics are a closed projection built
+from registered static operations and trusted numeric and categorical fields;
+they never copy tenant identifiers, payloads, names, paths, SQL, exceptions,
+headers, baggage, trace state or credentials. Peer-submitted diagnostic frames
+are revalidated against the same policy before Scribe admits them under the
+system owner. Diagnostic reads and writes run inside trusted diagnostic work and
+are never themselves projected; no request header can select that exclusion.
+Platform trace policy is deployment configuration, never tenant-writable.
+
 ### Delegation and federation
 
 - Cross-service delegation uses RFC 8693 token exchange: the actor presents
@@ -938,6 +971,10 @@ PermissionScope is a closed domain-tagged union:
 - `GithubConnection(GithubConnectionId)` addresses connection configuration.
 - `Tool(BuiltinTool)` addresses one exact built-in tool.
 
+`usage:read` is `All`-scoped within the verified tenant and reads only that
+tenant's accepted-ingress totals, freshness and stored bytes. Each check is
+audited; it never reads another tenant's usage or the delivery queues.
+
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
 never promote missing or incompatible scope to All. Resource, action and scope
@@ -1018,6 +1055,13 @@ unattributed telemetry stay table-scoped; captured gateway payloads need separat
 permission even in predicates, and audit history needs explicit tenant audit read.
 See [Bifrost public surface](bifrost-design.md#public-surface) for source enforcement.
 
+A retained query profile reopens only for its creator or a holder of tenant
+`audit:read`, and only while the reader currently holds every source
+permission the profiled execution recorded, respecting key ceilings; losing
+either refuses with `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`. The profile row
+itself is read as SYSTEM, so `bifrost.system.query_profiles` grants no query
+access to any tenant principal.
+
 ### Access administration
 
 Settings → Access exposes Users, Service accounts, Roles and optional Groups
@@ -1044,6 +1088,32 @@ link/identifier to request access through an existing communication channel. An
 admin responds with an ordinary binding; current sessions benefit after normal
 propagation. Help reveals no hidden target, owner, admin roster or installation
 inventory. There is no persisted request queue, notification or message sending.
+
+### Saved analytics access
+
+Definition access and data access are separate. Definition access to a saved
+query, chart or dashboard comes from its maintainer, explicit grants (role
+bindings at the `analytics:<asset id>` scope), tenant-scope `analytics:*`, or,
+for a Service-associated asset, that Service family's Card authority: family
+read reads it, family write edits it, and an exact-version reader reads it
+only when viewing that version. Built-in asset roles are `analytics_reader`
+(read), `analytics_editor` (read, save revisions) and `analytics_manager`
+(read, save, manage access). The maintainer is an account, not an owner;
+`creator` is history. Deactivating the creator leaves grants, pins and the
+maintainer unchanged; an admin reassigns the maintainer.
+
+Every save requires `bifrost_query:read`; associating requires the family's
+Card write. Sharing an asset whose pinned dependencies (walked transitively)
+include an unassociated one the recipient neither maintains nor holds a grant
+on is refused with `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` and grants nothing,
+unless the request sets `include_dependencies`; then the sharer must manage
+each such dependency, and the recipient gets read on it. An unreadable asset is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`,
+indistinguishable from a missing one; reference listings count unreadable
+referrers without naming them. Execution never borrows definition authority:
+it reads as the viewer under their own table grants, verification row
+visibility and, when Service-scoped, the Oracle population restriction. Every
+decision is audited with resource `analytics/<id>`; SQL text and parameter
+values never enter audit.
 
 ### Auth crate boundaries
 
@@ -1151,6 +1221,14 @@ is not an SSRF control.
 - `OperatorPool` is restricted to named platform operations whose owner checks
   tenant equality, lease generation, and fence before mutation. It is not a
   generic query escape hatch.
+- Table expiration policies are tenant state under forced RLS. Only
+  `table_expiration:write`, held by the tenant `admin` role, sets or clears
+  one, and `table_expiration:read` lists them; each decision is audited. A
+  tenant credential can name only its own registered tables, receives the
+  tenant-scoped *not found* for any other, and cannot change a
+  deployment-configured horizon. Forge alone enumerates policies across
+  tenants, through one named `OperatorPool` read, and re-reads a table's
+  policy under its claim before removing data.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not

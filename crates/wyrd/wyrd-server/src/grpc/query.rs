@@ -551,6 +551,7 @@ mod tests {
                 source_completion: complete_sources(),
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let response = query_stream_response(oracle_stream(expected.clone()));
@@ -590,6 +591,7 @@ mod tests {
                 source_completion: degraded_sources,
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let failed = vec![
@@ -613,6 +615,7 @@ mod tests {
                 )),
                 // A failed stream never calls `finish`, so it has no end-of-stream.
                 arrow_ipc_eos: Vec::new(),
+                profile: None,
             }),
         ];
 

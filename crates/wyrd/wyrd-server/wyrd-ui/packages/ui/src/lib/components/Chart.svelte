@@ -16,7 +16,7 @@
   muted detail, and a `note` reads under the plot. `compact` draws a headline overview tile without the
   table and footer: a 56px plot with no axis text, its time labels beneath,
   and a key when the host names several `colors`; `bars` stacks a
-  timeseries' series as bars, coloured by `colors` when the host names a
+  timeseries' series as bars, as does the input's `mark: 'bar'`, coloured by `colors` when the host names a
   colour per caption; a `transparent` colour draws a dashed outline, for a
   series that is counted without being one of the values. Series take the palette's series order by position
   unless the host names a colour, and every fill is drawn at full strength.
@@ -58,7 +58,7 @@
     trend = false,
     format,
     headline,
-    bars: stacked = false,
+    bars: stackBars = false,
     colors = {},
     heading,
     note
@@ -83,6 +83,8 @@
    * keeps its size and a host that widens or heightens the panel gets a larger
    * plot; 560×160 is the fallback before layout.
    */
+  /** Whether a timeseries draws stacked bars: the host's `bars`, or the input's own `mark`. */
+  const stacked = $derived(stackBars || (input.type === 'timeseries' && input.mark === 'bar'));
   let boxWidth = $state(0);
   let boxHeight = $state(0);
   const W = $derived(boxWidth > 64 ? boxWidth : 560);

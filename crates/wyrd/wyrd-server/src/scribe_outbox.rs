@@ -91,7 +91,8 @@ use vala_bifrost_redux::tables::storage::ObjectsTable;
 use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ResultsTable, SpansTable,
+    ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, SpansTable,
+    UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -224,6 +225,12 @@ pub enum ScribeWrite {
     /// pays for the projection; `None` when the decision could not be
     /// projected, which the sink counts lost.
     Audit(Option<StagedRow>),
+    /// One profiled query's executed profile, staged as its
+    /// `bifrost.system.query_profiles` row carrying the query's subject,
+    /// actor, and request; `None` when the profile could not be projected,
+    /// which the sink counts lost. Nothing awaits it: a lost profile leaves
+    /// the query's result unchanged and its reopen reports it not recorded.
+    QueryProfile(Option<StagedRow>),
     /// One gateway call's validated analytical record, its objects already
     /// persisted.
     Capture(Box<CallCapture>),
@@ -352,6 +359,23 @@ pub enum ScribeWrite {
         /// Fired once Scribe acknowledges the acceptance's own frame, and
         /// only then; a refused, unprojectable, or dropped write drops the
         /// sender instead.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
+    /// One persisted usage delivery: a tenant's aggregate
+    /// `bifrost.system.usage_hourly` rows, sent as one frame.
+    ///
+    /// The frame is keyed by `delivery`, the identity the projector
+    /// committed before sending, so every resend after a lost
+    /// acknowledgement or a takeover carries the identical rows under the
+    /// identical batch identity and Scribe's batch-id fence absorbs it.
+    UsageDelivery {
+        /// The persisted delivery identity.
+        delivery: Uuid,
+        /// The delivery's aggregate rows, at most one per hour, source, and
+        /// meter version.
+        rows: RecordBatch,
+        /// Fired once Scribe acknowledges the delivery's frame, and only then;
+        /// a refused, unprojectable, or dropped write drops the sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
 }
@@ -505,6 +529,11 @@ impl ScribeWrite {
                 attribution: Attribution::unresolved(),
                 part: Part::Row(row.clone().ok_or("projection")?),
             }]),
+            Self::QueryProfile(row) => Ok(vec![Rows {
+                table: ScribeTable::QueryProfiles,
+                attribution: Attribution::unresolved(),
+                part: Part::Row(row.clone().ok_or("projection")?),
+            }]),
             // Captures are projected in bulk by `ScribeSink::frames`, never
             // one call at a time.
             Self::Capture(_) => Ok(Vec::new()),
@@ -572,6 +601,12 @@ impl ScribeWrite {
                 table: ScribeTable::ExecutionEvents,
                 attribution: *attribution,
                 part: Part::Row(row.clone().ok_or("projection")?),
+            }]),
+            // The accounting writer owns usage rows; no caller is attributed.
+            Self::UsageDelivery { rows, .. } => Ok(vec![Rows {
+                table: ScribeTable::UsageHourly,
+                attribution: Attribution::unresolved(),
+                part: Part::Batch(rows.clone()),
             }]),
         }
     }
@@ -655,11 +690,13 @@ impl ScribeWrite {
                 .find(|row| ScribeTable::from_fqn(row.table) == Some(ScribeTable::Results))
                 .map(|row| &row.row)?,
             Self::Audit(_)
+            | Self::QueryProfile(_)
             | Self::Capture(_)
             | Self::ServerSpans { .. }
             | Self::Object { .. }
             | Self::ExecutionState { .. }
             | Self::Fenced { .. }
+            | Self::UsageDelivery { .. }
             | Self::Status { .. } => {
                 return None;
             }
@@ -675,13 +712,15 @@ impl ScribeWrite {
     }
 }
 
-/// The destinations the Scribe outbox writes: retained audit history, the two
-/// gateway capture tables, the four Verifier tables, and the storage object
-/// inventory.
+/// The destinations the Scribe outbox writes: retained audit history and
+/// executed query profiles, the two gateway capture tables, the four Verifier
+/// tables, the storage object inventory, and the tenant usage table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeTable {
     /// `bifrost.system.audit_log`, one row per authorization decision.
     AuditLog,
+    /// `bifrost.system.query_profiles`, one row per profiled query.
+    QueryProfiles,
     /// `bifrost.gateway.calls`, one row per captured call.
     Calls,
     /// `bifrost.traces.spans`, one span per captured attempt or server span.
@@ -704,12 +743,16 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
+    /// source, and meter version of a usage delivery.
+    UsageHourly,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::AuditLog,
+        Self::QueryProfiles,
         Self::Calls,
         Self::Spans,
         Self::Results,
@@ -719,6 +762,7 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::UsageHourly,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -726,6 +770,7 @@ impl ScribeTable {
     pub const fn fqn(self) -> &'static str {
         match self {
             Self::AuditLog => "bifrost.system.audit_log",
+            Self::QueryProfiles => "bifrost.system.query_profiles",
             Self::Calls => "bifrost.gateway.calls",
             Self::Spans => "bifrost.traces.spans",
             Self::Results => "bifrost.verification.results",
@@ -735,6 +780,7 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
         }
     }
 
@@ -753,6 +799,7 @@ impl ScribeTable {
     fn table_ref(self) -> TableRef {
         match self {
             Self::AuditLog => TableRef::new(BifrostNamespace::Audit, AuditLogTable::NAME),
+            Self::QueryProfiles => TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME),
             Self::Calls => TableRef::new(BifrostNamespace::Gateway, CallsTable::NAME),
             Self::Spans => TableRef::new(BifrostNamespace::Traces, SpansTable::NAME),
             Self::Results => TableRef::new(BifrostNamespace::Verification, ResultsTable::NAME),
@@ -768,6 +815,7 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
         }
     }
 }
@@ -1155,6 +1203,11 @@ pub(crate) struct ServerSpanSink {
     outbox: Arc<ScribeOutbox>,
     /// Permits for copies staged and not yet written, consumed, or abandoned.
     permits: Arc<Semaphore>,
+    /// This server's platform diagnostic writer, attached once boot has
+    /// composed the outbox when self-collection is enabled. Diagnostics that
+    /// end before it is attached, or on a server that does not self-collect,
+    /// are dropped.
+    diagnostics: std::sync::OnceLock<crate::components::platform::telemetry::DiagnosticWriter>,
 }
 
 impl ServerSpanSink {
@@ -1163,7 +1216,23 @@ impl ServerSpanSink {
         Self {
             outbox,
             permits: Arc::new(Semaphore::new(TENANT_SPAN_PERMITS)),
+            diagnostics: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Start self-collecting through `writer`; a second attach is ignored.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        let _ = self.diagnostics.set(writer);
+    }
+
+    /// This server's diagnostic writer, once attached.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.diagnostics.get()
     }
 }
 
@@ -1183,6 +1252,19 @@ impl wyrd_telemetry::TenantSpanSink for ServerSpanSink {
                 permit,
             },
         );
+    }
+
+    /// Stages one safe diagnostic through the attached writer, or drops it
+    /// and counts it `unattached` when no writer is attached yet.
+    fn stage_diagnostic(&self, span: ResourceSpans) {
+        match self.diagnostics.get() {
+            Some(writer) => writer.stage(&self.outbox, span),
+            None => metrics::counter!(
+                crate::components::platform::telemetry::PLATFORM_DIAGNOSTICS_DROPPED_TOTAL,
+                "reason" => "unattached"
+            )
+            .increment(1),
+        }
     }
 }
 
@@ -1593,6 +1675,12 @@ impl ScribeSink {
                     Some(payload.result_id().as_uuid())
                 }
                 ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
+                // An object intake travels under its own stable fence, so a
+                // retried completion is absorbed rather than counted again.
+                ScribeWrite::Object { row, .. } => row
+                    .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
+                    .map(crate::components::storage::inventory::ObjectIntake::batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -1760,7 +1848,7 @@ impl Chunk {
     ) -> Result<Vec<(ScribeBatch, BTreeSet<usize>)>, arrow::error::ArrowError> {
         let rows = Part::dense(self.rows())?;
         let rows = match self.table {
-            ScribeTable::AuditLog => rows,
+            ScribeTable::AuditLog | ScribeTable::QueryProfiles => rows,
             _ => self.attributed(&rows)?,
         };
         let mut ranges = Vec::new();
@@ -2119,7 +2207,8 @@ impl ScribeSink {
                         if let Some(
                             ScribeWrite::Object { acked, .. }
                             | ScribeWrite::ExecutionState { acked, .. }
-                            | ScribeWrite::Fenced { acked, .. },
+                            | ScribeWrite::Fenced { acked, .. }
+                            | ScribeWrite::UsageDelivery { acked, .. },
                         ) = items.get(position)
                             && let Some(sender) = acked
                                 .lock()
@@ -2175,7 +2264,9 @@ impl OutboxSink for ScribeSink {
         let execution;
         let key = match item {
             ScribeWrite::Capture(capture) => Some(capture.request_id()),
-            ScribeWrite::Audit(Some(row)) => row.text(WYRD_REQUEST_ID),
+            ScribeWrite::Audit(Some(row)) | ScribeWrite::QueryProfile(Some(row)) => {
+                row.text(WYRD_REQUEST_ID)
+            }
             ScribeWrite::Result { payload, .. } => payload
                 .rows()
                 .first()
@@ -2196,8 +2287,10 @@ impl OutboxSink for ScribeSink {
             }
             ScribeWrite::Status { row: Some(row), .. } => row.text("execution_id"),
             ScribeWrite::Audit(None)
+            | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
-            | ScribeWrite::ServerSpans { .. } => None,
+            | ScribeWrite::ServerSpans { .. }
+            | ScribeWrite::UsageDelivery { .. } => None,
         };
         key.map_or(0, |key| {
             let mut hasher = DefaultHasher::new();
@@ -2212,9 +2305,9 @@ impl OutboxSink for ScribeSink {
     /// [`StagedRow::owned_bytes`].
     fn weight(item: &ScribeWrite) -> usize {
         match item {
-            ScribeWrite::Audit(row) | ScribeWrite::Status { row, .. } => {
-                row.as_ref().map_or(0, StagedRow::owned_bytes)
-            }
+            ScribeWrite::Audit(row)
+            | ScribeWrite::QueryProfile(row)
+            | ScribeWrite::Status { row, .. } => row.as_ref().map_or(0, StagedRow::owned_bytes),
             ScribeWrite::Capture(capture) => capture.content_bytes(),
             ScribeWrite::Result { payload, .. } => {
                 payload.rows().iter().map(ResultRow::owned_bytes).sum()
@@ -2223,6 +2316,7 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
+            ScribeWrite::UsageDelivery { rows, .. } => rows.get_array_memory_size(),
         }
     }
 
@@ -3385,6 +3479,7 @@ mod tests {
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
             state: ObjectState::Completed,
+            intake: None,
         };
         let (sender, acked) = tokio::sync::oneshot::channel();
         let write = ScribeWrite::Object {
@@ -4023,6 +4118,78 @@ mod tests {
                 .expect("every permit returns")
                 .expect("the permit pool stays open");
         drop(permits);
+    }
+
+    /// Proves platform diagnostics have their own bounded pool: through a
+    /// sustained Scribe outage diagnostics past it, and any record over the
+    /// safe-record ceiling, are dropped and counted at once while tenant
+    /// copies still stage; a diagnostic ending before the writer is attached
+    /// is dropped and counted `unattached`; once Scribe answers, a diagnostic
+    /// lands under the system owner in the span table with the writer's
+    /// identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a bound is exceeded, a drop is not counted, a tenant copy
+    /// is refused, or the written frame is misattributed.
+    #[tokio::test]
+    async fn diagnostics_are_bounded_independently_of_tenant_spans() {
+        use wyrd_telemetry::TenantSpanSink as _;
+        let writer = || {
+            crate::components::platform::telemetry::DiagnosticWriter::new(
+                wyrd_spec::vala::api::NodeId::new(uuid::Uuid::now_v7()),
+                crate::config::ServerTarget::Combined,
+            )
+        };
+        let diagnostic = |padding: usize| {
+            let (_, mut copy) = span_copy(DataTenantId::SYSTEM_OWNER);
+            copy.scope_spans[0].spans[0].name = "x".repeat(padding.max(1));
+            copy
+        };
+        let outbox = outage_outbox();
+        let spans = ServerSpanSink::new(Arc::clone(&outbox));
+        spans.attach_diagnostics(writer());
+        for _ in 0..2_048 + 16 {
+            spans.stage_diagnostic(diagnostic(1));
+        }
+        spans.stage_diagnostic(diagnostic(wyrd_spec::platform_telemetry::RECORD_BYTES));
+        assert_eq!(outbox.pending(), 2_048, "the diagnostic cap holds");
+        assert_eq!(
+            spans
+                .diagnostics()
+                .map(crate::components::platform::telemetry::DiagnosticWriter::health),
+            Some((2_048, 17)),
+            "shed and oversize diagnostics are counted"
+        );
+        let (route, copy) = span_copy(DataTenantId::new_v7());
+        spans.stage(route, copy);
+        assert_eq!(outbox.pending(), 2_049, "tenant copies keep their own pool");
+        outbox.shutdown(Instant::now()).await;
+
+        let scribe = Arc::new(RecordingScribe::default());
+        let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
+        let spans = ServerSpanSink::new(Arc::clone(&outbox));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || spans.stage_diagnostic(diagnostic(1)));
+        let text = handle.render();
+        assert!(
+            text.contains(r#"wyrd_platform_diagnostics_dropped_total{reason="unattached"} 1"#),
+            "an unattached sink counts its drop: {text}"
+        );
+        settle(&outbox).await;
+        assert!(
+            scribe.received().is_empty(),
+            "an unattached sink drops diagnostics"
+        );
+        spans.attach_diagnostics(writer());
+        spans.stage_diagnostic(diagnostic(1));
+        settle(&outbox).await;
+        let received = scribe.received();
+        assert_eq!(received.len(), 1, "{received:?}");
+        assert_eq!(received[0].tenant, DataTenantId::SYSTEM_OWNER);
+        assert_eq!(received[0].table, "bifrost.traces.spans");
+        assert_eq!(received[0].pairs, [Attribution::unresolved()]);
     }
 
     /// Proves tenant span staging is capped through a sustained Scribe

@@ -66,6 +66,10 @@ struct PublicationManifest {
     rows: Vec<DurableFileListRow>,
     /// Elected local artifacts retained until catalog convergence.
     claims: Vec<StagedArtifactClaim>,
+    /// The claim's metered ingress, which the publication transaction
+    /// records; absent for unmetered tables and pre-metering manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Versioned staging projection of one canonical typed file-list insert.
@@ -191,6 +195,8 @@ pub(crate) struct RecoveredPublication {
     pub(crate) rows: Vec<FileListArtifactInsert>,
     /// Finalized local winners retained through publication.
     pub(crate) claims: Vec<StagedArtifactClaim>,
+    /// The claim's metered ingress, restored so recovery records it once.
+    pub(crate) usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Outcome of atomic local-stage election.
@@ -527,6 +533,7 @@ impl ScribeStaging {
         actor_stream: StreamIdentity,
         rows: &[FileListArtifactInsert],
         claims: &[StagedArtifactClaim],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> Result<(), ScribeError> {
         validate_publication(logical_identity, actor_stream, rows, claims)?;
         let manifest = PublicationManifest {
@@ -536,6 +543,7 @@ impl ScribeStaging {
             actor_writer_epoch: actor_stream.writer_epoch.as_i64(),
             rows: rows.iter().map(DurableFileListRow::from).collect(),
             claims: claims.to_vec(),
+            usage: usage.cloned(),
         };
         let final_path = self
             .root
@@ -664,6 +672,7 @@ impl ScribeStaging {
                 actor_stream,
                 rows,
                 claims: manifest.claims,
+                usage: manifest.usage,
             });
         }
         recovered.sort_by(|left, right| left.logical_identity.cmp(&right.logical_identity));
@@ -1480,7 +1489,7 @@ pub(crate) mod tests {
             ),
         }];
         staging
-            .persist_publication("generation-7", actor, &rows, &[claim])
+            .persist_publication("generation-7", actor, &rows, &[claim], None)
             .await
             .expect("publication manifest");
 

@@ -2276,6 +2276,7 @@ fn validate_request(request: &DeclareCardRequest) -> Result<(), WyrdError> {
         match &spec {
             Spec::Verifier(verifier) => verifier.validate()?,
             Spec::Artifact(artifact) => artifact.validate()?,
+            Spec::Service(service) => service.validate_charts()?,
             _ => {}
         }
         validate_artifact_manifest(&submission.artifacts)?;
@@ -3059,28 +3060,25 @@ async fn verify_card_manifests(
         };
         // ponytail: completion re-heads each object verify_manifest_storage
         // already headed; fold the checks together if Card fan-out grows.
+        let upload_id = UploadId::from_uuid(upload_id);
         let stored = reconcile_upload(
             &state.storage,
             state.postgres.wyrd(),
             &storage_caller(caller),
-            UploadId::from_uuid(upload_id),
+            upload_id.clone(),
         )
         .await?
         .stored;
-        facts.push(ObjectFact {
-            storage_path: stored.storage_path,
-            upload_id: Some(upload_id.to_string()),
-            backend: state.storage.backend().to_string(),
-            sha256: Some(stored.sha256),
-            size_bytes: i64::try_from(stored.size_bytes)
-                .map_err(|_| WyrdError::internal("stored artifact size overflows"))?,
-            content_type: stored.content_type,
-            sse_marker: stored.sse_marker,
-            origin: ObjectOrigin::CardFile,
-            card_uid: Some(card_uid.clone()),
-            relative_path: Some(manifest.relative_path.clone()),
-            state: ObjectState::Completed,
-        });
+        // Activation may be the upload's first completion, so it records the
+        // same intake the completion route does; whichever lands second is
+        // absorbed by the intake's Scribe fence.
+        facts.push(crate::components::storage::routes::completed_card_file(
+            state,
+            caller.data_tenant_id,
+            &upload_id,
+            &stored,
+            card_uid.clone(),
+        )?);
     }
     ObjectInventory::new(state)
         .record(caller.data_tenant_id, caller.attribution(), &facts)
@@ -3523,6 +3521,7 @@ async fn write_card_blob(
         card_uid: Some(card.card_uid.clone()),
         relative_path: None,
         state: ObjectState::Completed,
+        intake: None,
     };
     if let Err(error) = state.storage.put_object(&validated, bytes).await {
         let mut conn = state

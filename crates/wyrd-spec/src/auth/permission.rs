@@ -162,8 +162,22 @@ pub enum Resource {
     /// prove it. An operator may need to rotate the deployment's root
     /// credential without also being able to register new administrators.
     PlatformCredentials,
+    /// Platform-only fleet metrics and self-collected `wyrd-server` traces.
+    ///
+    /// A platform-plane resource for explaining fleet pressure. Holding it
+    /// reads safe server diagnostics under the system owner only; it confers no
+    /// tenant read, no Observe, Query, RUM or archival access, and no tenant
+    /// data the projection did not already exclude.
+    PlatformTelemetry,
     /// Bifrost table definitions (DDL: create/list/describe).
     BifrostTable,
+    /// The tenant's per-table data expiration policies.
+    ///
+    /// Separate from [`Resource::BifrostTable`] because a horizon decides when
+    /// retained evidence is removed: defining tables never confers it. The
+    /// built-in `admin` role reaches it through its wildcard; no other
+    /// built-in role grants it.
+    TableExpiration,
     /// Bifrost record ingest (the streaming write surface).
     BifrostRecord,
     /// Bifrost table reads (SQL/scan).
@@ -185,6 +199,19 @@ pub enum Resource {
     /// is checked separately against those resources, and holding them never
     /// implies this one.
     Tool,
+    /// Saved analytics definitions: queries, charts, and dashboards, scoped
+    /// to one asset.
+    ///
+    /// Definition authority only. Executing a definition always checks the
+    /// viewer's own Bifrost and Card authority, so holding this resource
+    /// never confers telemetry access.
+    Analytics,
+    /// The tenant's accepted-ingress accounting: hourly and daily usage
+    /// totals, their sources, and recording freshness.
+    ///
+    /// Reading it reveals how much data the tenant sent, never the data
+    /// itself. The built-in `admin` role reaches it through its wildcard.
+    Usage,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -226,6 +253,12 @@ pub enum Action {
     /// platform plane act on a tenant's administration is distinguishable in a
     /// grant and in audit, rather than hiding inside a general write.
     Recover,
+    /// Grant and revoke others' access to an object, and reassign who
+    /// maintains it.
+    ///
+    /// Distinct from [`Self::Write`] so editing a definition never confers
+    /// deciding who else may read it.
+    ManageAccess,
     /// One of several actions.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Action`; the variant still references it by name.
@@ -292,13 +325,17 @@ impl Resource {
             Self::Tenants => "tenants",
             Self::PlatformIdentity => "platform_identity",
             Self::PlatformCredentials => "platform_credentials",
+            Self::PlatformTelemetry => "platform_telemetry",
             Self::BifrostTable => "bifrost_table",
+            Self::TableExpiration => "table_expiration",
             Self::BifrostRecord => "bifrost_record",
             Self::BifrostQuery => "bifrost_query",
             Self::BifrostPeer => "bifrost_peer",
             Self::Gateway => "gateway",
             Self::GatewayPayload => "gateway_payload",
             Self::Tool => "tool",
+            Self::Analytics => "analytics",
+            Self::Usage => "usage",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -342,6 +379,7 @@ impl Action {
             Self::Approve => "approve",
             Self::Suspend => "suspend",
             Self::Recover => "recover",
+            Self::ManageAccess => "manage_access",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -377,6 +415,7 @@ impl Permission {
     ///   `bifrost_record:write`.
     /// - Gateway deployment/model scope: `gateway:invoke`.
     /// - Tool scope: `tool:invoke`.
+    /// - Analytics asset scope: `analytics:read|write|manage_access`.
     /// - GitHub connection scope: `github_connections:read` and `:write`.
     /// - Card family/version scope: `cards:read|write|delete`,
     ///   `executions:read`, `artifacts:read|write` on any registrable kind;
@@ -419,6 +458,9 @@ impl Permission {
                 &[Action::Read, Action::Write, Action::Delete]
             }
             (PermissionScope::Card(_), Resource::Artifacts) => &[Action::Read, Action::Write],
+            (PermissionScope::Analytics(_), Resource::Analytics) => {
+                &[Action::Read, Action::Write, Action::ManageAccess]
+            }
             (PermissionScope::Card(card), Resource::Verifier) => {
                 if *card.kind() != crate::envelope::CardKind::Verifier {
                     return refuse("scope", Some(card.kind().wire_name()));
@@ -794,6 +836,16 @@ impl Permission {
         }
     }
 
+    /// Read platform fleet metrics and self-collected server traces.
+    #[must_use]
+    pub const fn platform_telemetry_read() -> Self {
+        Self {
+            resource: Resource::PlatformTelemetry,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// List the calling User's own personal keys.
     #[must_use]
     pub const fn personal_credentials_read() -> Self {
@@ -859,6 +911,26 @@ impl Permission {
     pub const fn bifrost_table_write() -> Self {
         Self {
             resource: Resource::BifrostTable,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_read() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Set or clear the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_write() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
             action: Action::Write,
             scope: PermissionScope::All,
         }
@@ -972,6 +1044,16 @@ impl Permission {
         }
     }
 
+    /// Read the tenant's accepted-ingress usage totals and freshness.
+    #[must_use]
+    pub const fn usage_read() -> Self {
+        Self {
+            resource: Resource::Usage,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// All permissions.
     #[must_use]
     pub const fn wildcard() -> Self {
@@ -1041,12 +1123,15 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "github_connections" => Resource::GithubConnections,
         "personal_credentials" => Resource::PersonalCredentials,
         "bifrost_table" => Resource::BifrostTable,
+        "table_expiration" => Resource::TableExpiration,
         "bifrost_record" => Resource::BifrostRecord,
         "bifrost_peer" => Resource::BifrostPeer,
         "bifrost_query" => Resource::BifrostQuery,
         "gateway" => Resource::Gateway,
         "gateway_payload" => Resource::GatewayPayload,
         "tool" => Resource::Tool,
+        "analytics" => Resource::Analytics,
+        "usage" => Resource::Usage,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1062,6 +1147,7 @@ fn parse_action(value: &str) -> Result<Action, PermissionParseError> {
         "lock" => Action::Lock,
         "run" => Action::Run,
         "approve" => Action::Approve,
+        "manage_access" => Action::ManageAccess,
         "wildcard" => Action::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1288,6 +1374,7 @@ mod tests {
             Resource::Users,
             Resource::IdentityConnections,
             Resource::PersonalCredentials,
+            Resource::TableExpiration,
             Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
             Resource::Wildcard,
         ];
@@ -1323,6 +1410,11 @@ mod tests {
             (Permission::bifrost_record_write(), "bifrost_record:write"),
             (Permission::bifrost_table_read(), "bifrost_table:read"),
             (Permission::bifrost_table_write(), "bifrost_table:write"),
+            (Permission::table_expiration_read(), "table_expiration:read"),
+            (
+                Permission::table_expiration_write(),
+                "table_expiration:write",
+            ),
             (Permission::bifrost_query_read(), "bifrost_query:read"),
             (Permission::bifrost_peer_invoke(), "bifrost_peer:invoke"),
         ] {

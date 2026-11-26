@@ -5,7 +5,10 @@
 
   Only a signal list reads canonical columns: its headings are words and its
   durations, statuses, instants and services are typed cells. Authored SQL keeps
-  its returned headings and values as text, whatever its aliases are called.
+  its returned headings, whatever its aliases are called, with each column's
+  Arrow type beneath; rows are numbered in returned order, numbers are grouped
+  and right-aligned and an empty value reads NULL. Its footer counts rows and
+  columns and states the order.
 
   A live list holds what is on screen, rows and counts together, while the
   reader hovers, focuses or scrolls it, after it opens a record until the
@@ -37,8 +40,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { ActionProps, QueryResult } from '../contract.js';
-  import { EXECUTION_VERDICTS, KEY_COLUMNS, LIST_LIMIT, STATUS_NAMES, cellText, columnLabel, isInstant, listSort, severityLevel, shortId, shownColumns, signalColumns, sortColumns, type ListSort, type RecordTableProps } from '../loaders.js';
-  import { fmtCount } from '../format.js';
+  import { EXECUTION_VERDICTS, KEY_COLUMNS, LIST_LIMIT, STATUS_NAMES, cellText, rowsCsv, columnLabel, isInstant, listSort, severityLevel, shortId, shownColumns, signalColumns, sortColumns, type ListSort, type RecordTableProps } from '../loaders.js';
+  import { fmtCount, fmtNumber } from '../format.js';
   import { columnIndex, numeric } from '../plot.js';
   import ActionButton from './ActionButton.svelte';
   import ActionNote from './ActionNote.svelte';
@@ -199,6 +202,19 @@
     return [...rows.rows].sort((a, b) => (a[at] === null ? (b[at] === null ? 0 : 1) : b[at] === null ? -1 : (desc ? -1 : 1) * compare(a[at], b[at])));
   });
 
+  /** Authored SQL's returned position of each row, kept under an in-page sort. */
+  const numbers = $derived(new Map(rows?.rows.map((row, at) => [row, at + 1]) ?? []));
+  const NUMERIC = /^(U?Int|Float|Decimal)/;
+  const typeOf = (column: string) => (rows ? rows.columns[columnIndex(rows, column)]?.data_type : undefined) ?? '';
+  const isNumber = (column: string) => !signal && NUMERIC.test(typeOf(column));
+  /** An authored number grouped, at most three fraction digits; an integer too wide for a double keeps every digit. */
+  function sqlText(column: string, value: unknown): string {
+    if (!isNumber(column)) return text(column, value);
+    if (typeof value === 'number') return fmtNumber(value);
+    if (typeof value === 'string' && /^-?\d+$/.test(value)) return BigInt(value).toLocaleString('en-US');
+    return text(column, value);
+  }
+
   /**
    * Rows split by the groupBy column, groups in first-seen order. Groups are
    * keyed by the typed value; a caption shared by distinct values gains the value's
@@ -261,14 +277,7 @@
     return true;
   }
   /** The rows on screen as RFC 4180 CSV, cells as their exact returned text. */
-  const csv = $derived.by(() => {
-    if (!rows) return '';
-    const quote = (value: unknown) => {
-      const text = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
-      return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-    };
-    return [visible.map(quote).join(','), ...rows.rows.map((row) => visible.map((column) => quote(row[columnIndex(rows, column)])).join(','))].join('\r\n');
-  });
+  const csv = $derived(rows ? rowsCsv(rows, visible) : '');
 </script>
 
 {#if rows && rows.rows.length > 0}
@@ -311,9 +320,12 @@
         <table>
           <thead>
             <tr>
+              {#if !signal}<th scope="col" class="rn"><span class="sr-only">Row</span></th>{/if}
               {#each visible as column (column)}
-                {#if column === extrasBefore}{@render extraHeads()}{/if}<th scope="col" class={pinned(column)} title={column} aria-sort={order?.column === sortKey(column) ? (order.desc ? 'descending' : 'ascending') : undefined}
-                  >{#if sortable(column)}<button type="button" class="sort" onclick={() => sort(column)}
+                {#if column === extrasBefore}{@render extraHeads()}{/if}<th scope="col" class={pinned(column)} class:number={isNumber(column)} title={signal ? column : `${column} · ${typeOf(column)}`} aria-sort={order?.column === sortKey(column) ? (order.desc ? 'descending' : 'ascending') : undefined}
+                  >{#if !signal}<button type="button" class="sort typed" onclick={() => sort(column)}
+                      ><span class="hn"><span>{column}</span><span class="ht">{typeOf(column)}</span></span><span class="arrow" aria-hidden="true">{order?.column === column ? (order.desc ? '↓' : '↑') : '↕'}</span></button
+                    >{:else if sortable(column)}<button type="button" class="sort" onclick={() => sort(column)}
                       >{heading(column)}{#if order?.column === sortKey(column)}<span aria-hidden="true">{order.desc ? ' ↓' : ' ↑'}</span>{/if}</button
                     >{:else}{heading(column)}{/if}</th
                 >
@@ -345,9 +357,10 @@
                   onclick={() => open(rows, row)}
                   onkeydown={(event) => event.key === 'Enter' && open(rows, row)}
                 >
+                  {#if !signal}<td class="rn">{numbers.get(row)}</td>{/if}
                   {#each visible as column (column)}
                     {@const value = row[columnIndex(rows, column)]}
-                    {#if column === extrasBefore}{@render extras(rows, row, traceCounts)}{/if}<td class:name={signal && column === 'name'} class={pinned(column)}>
+                    {#if column === extrasBefore}{@render extras(rows, row, traceCounts)}{/if}<td class:name={signal && column === 'name'} class:number={isNumber(column)} class={pinned(column)}>
                       {#if signal === 'executions' && column === 'verdict'}
                         {#if value != null}<StatusMark value={String(value)} badge />{:else}<span class="null">none</span>{/if}
                       {:else if signal === 'executions' && column === 'status'}
@@ -362,8 +375,10 @@
                         <time datetime={String(value)} title={String(value)}>{recorded(String(value))}</time>
                       {:else if signal === 'executions' && column === 'verifier_card_uid'}
                         <span class:id={!labels[String(value)]} title={labels[String(value)] ?? String(value)}>{labels[String(value)]?.split('@')[0] ?? shortId(String(value))}</span>
-                      {:else if !signal || value === null}
-                        <span class:null={value === null} title={typeof value === 'string' && value.length > 40 ? value : undefined}>{text(column, value)}</span>
+                      {:else if !signal}
+                        {#if value === null}<span class="null sqlnull">NULL</span>{:else}<span title={typeof value === 'string' && String(value).length > 40 ? String(value) : undefined}>{sqlText(column, value)}</span>{/if}
+                      {:else if value === null}
+                        <span class="null">{text(column, value)}</span>
                       {:else if column === 'duration_nano'}
                         <DurationBar ms={Math.round(numeric(value) / 1e6)} max={longest} />
                       {:else if column === 'status_code' && STATUS_NAMES[numeric(value)]}
@@ -403,6 +418,11 @@
             </span>
           {/if}
         </nav>
+      {:else if !signal}
+        <p class="foot sqlfoot">
+          <span>{fmtCount(rows.rows.length)} {rows.rows.length === 1 ? 'row' : 'rows'} · {visible.length} {visible.length === 1 ? 'column' : 'columns'}</span>
+          <span>{local ? `sorted by ${local.column} in the page` : 'in returned order'}</span>
+        </p>
       {:else}
         <p class="foot">
           Showing {counted(rows.rows.length)}{#if limited}{' '}· newest {fmtCount(rows.rows.length)} read, older {noun} not read{/if}
@@ -813,5 +833,104 @@
   summary:focus-visible {
     outline: 2px solid var(--declare);
     outline-offset: 1px;
+  }
+  /* Authored SQL: the workbench grid. Headings carry the Arrow type, rows their returned position, columns 1px rules. */
+  [data-signal='sql'] table {
+    border-collapse: separate;
+    border-spacing: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  [data-signal='sql'] th {
+    height: 44px;
+    padding: 0;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border-soft);
+    background: var(--surface-2);
+    letter-spacing: 0;
+    text-transform: none;
+  }
+  [data-signal='sql'] td {
+    max-width: 480px;
+    padding: 0 12px;
+    border-right: 1px solid var(--border-soft);
+  }
+  [data-signal='sql'] th:last-child,
+  [data-signal='sql'] td:last-child {
+    border-right: 0;
+  }
+  [data-signal='sql'] tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  [data-signal='sql'] tbody tr:hover td {
+    background: var(--surface-hover);
+  }
+  .typed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 44px;
+    padding: 0 12px;
+    color: var(--text);
+    font: 500 12px var(--font-mono);
+  }
+  .typed:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  th.number .typed {
+    justify-content: flex-end;
+  }
+  .hn {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+  }
+  th.number .hn {
+    text-align: right;
+  }
+  .ht {
+    color: var(--muted);
+    font: 400 10.5px var(--font-mono);
+  }
+  .arrow {
+    color: var(--muted);
+    visibility: hidden;
+  }
+  .typed:hover .arrow,
+  th[aria-sort] .arrow {
+    visibility: visible;
+  }
+  th[aria-sort] .arrow {
+    color: var(--declare);
+  }
+  .rn {
+    position: sticky;
+    left: 0;
+    width: 1%;
+    padding: 0 10px;
+    background: var(--surface-2);
+    color: var(--muted);
+    text-align: right;
+  }
+  th.rn {
+    z-index: 2;
+  }
+  .sqlnull {
+    font-style: italic;
+  }
+  .sqlfoot {
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
   }
 </style>

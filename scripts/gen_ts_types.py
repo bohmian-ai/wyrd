@@ -61,6 +61,7 @@ WIRE_ROOTS = [
     "BifrostQueryRequest",
     "BifrostTableDescription",
     "CancelRunningQueryResponse",
+    "QueryProfileHistoryEntry",
     "QueryTerminalFrame",
     "RunningQuerySummary",
     "SpanRecord",
@@ -89,6 +90,7 @@ WIRE_ROOTS = [
     "GatewayCapturePolicyWrite",
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
+    "GatewayStatusView",
     "ProviderCredentialView",
     "ProviderDeployment",
     # Verification and Operator connections.
@@ -105,6 +107,8 @@ WIRE_ROOTS = [
     "GithubConnectionView",
     "GithubPullRequestReviewRequest",
     "GithubPullRequestReviewResponse",
+    "UsageQuery",
+    "UsageReport",
     "UpdateOperatorConnectionRequest",
     "ExecutionPlan",
     "VerificationDetails",
@@ -113,6 +117,24 @@ WIRE_ROOTS = [
     "PublishEvidenceResponse",
     "ApprovalDecision",
     "ApprovalReceipt",
+    # Saved analytics.
+    "AnalyticsAsset",
+    "AnalyticsAssetList",
+    "AnalyticsAssetSummary",
+    "AnalyticsExecution",
+    "AssetAccessList",
+    "AssetReferenceList",
+    "AssetRevisionList",
+    "CopyAnalyticsAssetRequest",
+    "CreateAnalyticsAssetRequest",
+    "DashboardExecution",
+    "ExecuteAnalyticsRequest",
+    "ExecuteDashboardDefinitionRequest",
+    "ExecuteDashboardRequest",
+    "GrantAssetAccessRequest",
+    "ListAnalyticsAssetsQuery",
+    "SetMaintainerRequest",
+    "UpdateAnalyticsAssetRequest",
 ]
 
 # Wire roots the SDK sends. Every definition reachable from one of these or
@@ -133,6 +155,7 @@ REQUEST_ROOTS = {
     "PublicationSelector",
     "RevokePrincipalRequest",
     "UpdateOperatorConnectionRequest",
+    "UsageQuery",
 }
 
 # Request roots that reach definitions a response also returns, such as
@@ -141,7 +164,18 @@ REQUEST_ROOTS = {
 # one whose modes differ keeps its output-mode node and gains an input-mode
 # `<Name>Input` copy that the request side references, so a defaulted request
 # field stays optional without loosening the response.
-SPLIT_REQUEST_ROOTS = {"AlterTableRequest"}
+SPLIT_REQUEST_ROOTS = {
+    "AlterTableRequest",
+    "CopyAnalyticsAssetRequest",
+    "CreateAnalyticsAssetRequest",
+    "ExecuteAnalyticsRequest",
+    "ExecuteDashboardDefinitionRequest",
+    "ExecuteDashboardRequest",
+    "GrantAssetAccessRequest",
+    "ListAnalyticsAssetsQuery",
+    "SetMaintainerRequest",
+    "UpdateAnalyticsAssetRequest",
+}
 
 # Property extension carrying the schema of the value an omitted-when-`None`
 # field holds whenever it is serialized (`wyrd_spec::schema::skipped_option`).

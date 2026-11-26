@@ -168,13 +168,18 @@ pub fn shell_owners(
             deployment_profile: DeploymentProfile::Development,
             role: ServerTarget::Combined,
             limits: LimitsConfig::default(),
+            query_profile_retention: crate::config::OracleRuntimeConfig::default()
+                .query_profile_retention(),
         },
         postgres,
         storage,
         bifrost,
         auth: ServerAuth::default(),
         gateway: Gateway::from_config(
-            GatewayConfig::default(),
+            GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..GatewayConfig::default()
+            },
             DeploymentProfile::Development,
             None,
         )
@@ -186,6 +191,7 @@ pub fn shell_owners(
         ),
         verification,
         mcp: Mcp::default(),
+        platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry::default(),
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),

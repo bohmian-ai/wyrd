@@ -810,6 +810,13 @@ pub async fn compose_bifrost(
             .as_ref()
             .and_then(|controls| controls.forge_config.clone())
             .unwrap_or(forge_config);
+        // Query history expires physically after the window its reads honour.
+        let forge_config = ForgeConfig {
+            query_profile_horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+                bifrost_config.oracle.query_profile_retention_days,
+            ),
+            ..forge_config
+        };
         #[cfg(feature = "test-support")]
         let object_store: Arc<dyn ForgeObjectStore> = test_controls
             .as_ref()
@@ -1347,6 +1354,13 @@ impl AppState {
             test_controls: bifrost_test_controls,
         })
         .await?;
+        if config.telemetry.self_collect_server_traces
+            && let Some(replica) = bifrost.node_id()
+        {
+            bifrost.attach_diagnostics(
+                crate::components::platform::telemetry::DiagnosticWriter::new(replica, config.role),
+            );
+        }
         attach_human_logins(
             &mut auth,
             &dependencies.postgres,
@@ -1401,11 +1415,28 @@ impl AppState {
                 return Err(error);
             }
         };
+        let platform_telemetry = match config.platform_metrics.endpoint().and_then(|url| {
+            crate::components::platform::telemetry::PlatformTelemetry::new(
+                url.as_ref(),
+                config.platform_metrics.bearer_token.clone(),
+                config.telemetry.operator_sample_ratio().unwrap_or_default(),
+                config.telemetry.trace_filter.clone(),
+                config.telemetry.self_collect_server_traces,
+            )
+            .map_err(|message| crate::config::ConfigError::Invalid { message })
+        }) {
+            Ok(telemetry) => telemetry,
+            Err(error) => {
+                rollback_roles(&bifrost).await;
+                return Err(error.into());
+            }
+        };
         let state = Self::assembled(crate::state::AppStateInner {
             settings: ServerSettings {
                 deployment_profile: config.deployment_profile,
                 role: config.role,
                 limits: config.limits.into_state(),
+                query_profile_retention: config.bifrost.oracle.query_profile_retention(),
             },
             postgres: dependencies.postgres,
             storage: dependencies.storage,
@@ -1415,6 +1446,7 @@ impl AppState {
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),
+            platform_telemetry,
             github,
             health: Health::default(),
             shutdown_token: shutdown,
@@ -1954,6 +1986,7 @@ impl OracleRoleBuilder<'_> {
             cluster: Arc::clone(&cluster),
             local_role: role.clone(),
             memory: OracleMemoryResources { resources },
+            profiles: crate::query::service::query_profile_recorder(Arc::clone(&audit)),
             audit,
             reservations,
             stage_authority: Some(stage_authority),

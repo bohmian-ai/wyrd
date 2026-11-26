@@ -14,4 +14,5 @@ mod source_boundary_recovery;
 mod support;
 mod sustained;
 mod telemetry;
+mod usage;
 mod write_read;

@@ -26,6 +26,7 @@ pub mod schema;
 pub mod scribe;
 pub mod storage;
 pub mod tables;
+pub mod usage;
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests.
 ///

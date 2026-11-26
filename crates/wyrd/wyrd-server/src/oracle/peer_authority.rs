@@ -1070,6 +1070,7 @@ mod tests {
                 params: Vec::new(),
                 sql: "SELECT value FROM bifrost.bifrost.events".to_owned(),
                 deadline_ms: Some(5_000),
+                profile: false,
             },
             absolute_deadline_ms: (now + chrono::Duration::seconds(30)).timestamp_millis(),
         }

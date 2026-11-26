@@ -31,6 +31,7 @@
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
   import { queryHref } from '$lib/overview';
+  import ServiceCharts from './ServiceCharts.svelte';
   import ServiceDeclared from './ServiceDeclared.svelte';
   import ServiceOverview from './ServiceOverview.svelte';
   import SubjectOverview from './SubjectOverview.svelte';
@@ -38,7 +39,7 @@
   import type { CardTypes } from 'wyrd-ai';
   import type { PageProps } from './$types';
 
-  let { data }: PageProps = $props();
+  let { data, form }: PageProps = $props();
   const base = $derived(`/t/${encodeURIComponent(data.tenant.key)}`);
   let actions = $state<Record<string, ActionState>>({});
   /** A Prompt records no telemetry; its primary action opens the first Agent that uses it. */
@@ -157,7 +158,9 @@
   <section class="hero">
     <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : data.cardRef?.kind === 'Data' ? openInQuery : undefined} />
   </section>
-  {#if data.files}
+  {#if data.charts}
+    <div class="content"><ServiceCharts {base} back="{page.url.pathname}{page.url.search}" {...data.charts} {form} /></div>
+  {:else if data.files}
     <div class="content"><ArtifactTable {...data.files} /></div>
   {:else if data.yaml}
     <div class="content"><CardFacts {...data.yaml} /></div>

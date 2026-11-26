@@ -1355,6 +1355,9 @@ pub struct QueryStreamFaultController {
     stall: Arc<std::sync::Mutex<Option<Arc<QueryStreamStall>>>>,
     /// Observer retained for the one armed passive probe capture.
     capture: Arc<std::sync::Mutex<Option<Arc<QueryStreamProbeCapture>>>>,
+    /// Replaces the configured query-history visibility window, whose
+    /// one-day granularity no journey can wait out.
+    profile_retention: Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1388,6 +1391,23 @@ impl QueryStreamFaultController {
         }
         self.set_next(QueryStreamFault::CaptureProbe);
         capture
+    }
+
+    /// Bounds query-history visibility to `retention` instead of the
+    /// configured whole days.
+    pub fn set_profile_retention(&self, retention: Duration) {
+        if let Ok(mut current) = self.profile_retention.lock() {
+            *current = Some(retention);
+        }
+    }
+
+    /// The visibility window [`Self::set_profile_retention`] set, if any.
+    #[must_use]
+    pub fn profile_retention(&self) -> Option<Duration> {
+        self.profile_retention
+            .lock()
+            .ok()
+            .and_then(|current| *current)
     }
 
     /// Claim and clear the one-shot fault atomically.
@@ -1816,6 +1836,26 @@ impl Bifrost {
             .map(|sink| Arc::clone(sink) as Arc<dyn wyrd_telemetry::TenantSpanSink>)
     }
 
+    /// Start staging this server's platform diagnostics through `writer`.
+    ///
+    /// Boot calls this once, after the outbox exists, when self-collection is
+    /// enabled; the unit-test shell has no span sink and ignores it.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        if let Some(sink) = &self.tenant_spans {
+            sink.attach_diagnostics(writer);
+        }
+    }
+
+    /// This server's platform diagnostic writer, when it self-collects.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.tenant_spans.as_ref()?.diagnostics()
+    }
+
     /// Borrows the one public Gate.
     #[must_use]
     pub const fn gate(&self) -> &ServerGate {
@@ -2207,6 +2247,8 @@ pub struct ServerSettings {
     pub role: ServerTarget,
     /// Request-shaping limits for the router middleware stack.
     pub limits: LimitsConfig,
+    /// How long an executed query profile stays reopenable from history.
+    pub query_profile_retention: std::time::Duration,
 }
 
 impl ServerSettings {
@@ -2296,6 +2338,8 @@ pub struct AppStateInner {
     pub verification: Verification,
     /// The `/mcp` surface's in-flight work.
     pub mcp: Mcp,
+    /// Platform fleet metrics and server diagnostic reads.
+    pub platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<crate::components::github::GithubApp>>,

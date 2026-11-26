@@ -504,6 +504,7 @@ pub(crate) async fn query_rows(client: &WyrdClient, table: &str) -> Result<u64, 
                 "SELECT id, filter_key, unused_payload FROM bifrost.bifrost.{table} ORDER BY id"
             ),
             deadline_ms: None,
+            profile: false,
         })
         .await?;
     let mut rows = 0_u64;
@@ -987,6 +988,7 @@ pub(crate) async fn run_rows(
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
             params: Vec::new(),
+            profile: false,
         })
         .await?;
     let mut rows = Vec::new();

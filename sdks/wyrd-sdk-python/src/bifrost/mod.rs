@@ -511,6 +511,21 @@ impl PyQueryTerminal {
         self.0.error.as_ref().map(|error| error.detail.as_str())
     }
 
+    /// The executed profile of a profiled run as its JSON document, otherwise
+    /// `None`.
+    ///
+    /// # Errors
+    ///
+    /// Raises `WyrdError` when the document cannot be converted to Python.
+    #[getter]
+    fn profile(&self, py: Python<'_>) -> WyrdPyResult<Option<Py<PyAny>>> {
+        self.0
+            .profile
+            .as_deref()
+            .map(|profile| to_python_json(py, serde_json::to_value(profile)))
+            .transpose()
+    }
+
     /// Compact debugging representation naming outcome, class, and rows.
     ///
     /// # Errors
@@ -849,16 +864,25 @@ impl Bifrost {
     /// when the response ends without its required terminal, and the catalog
     /// code for invalid SQL, the query floor's refusal, or transport and
     /// authorization failures.
-    #[pyo3(signature = (query, params=None))]
+    ///
+    /// `profile` requests the run's executed profile on its terminal; the
+    /// query still runs once.
+    #[pyo3(signature = (query, params=None, profile=false))]
     fn sql(
         &self,
         py: Python<'_>,
         query: &str,
         params: Option<Vec<Bound<'_, PyAny>>>,
+        profile: bool,
     ) -> WyrdPyResult<PyQueryResult> {
         let params = query_params(params)?;
-        let inner = crate::trace::block_on(py, self.handle(py)?.sql(query, &params))
-            .map_err(client_error)?;
+        let handle = self.handle(py)?;
+        let inner = if profile {
+            crate::trace::block_on(py, handle.sql_profiled(query, &params))
+        } else {
+            crate::trace::block_on(py, handle.sql(query, &params))
+        }
+        .map_err(client_error)?;
         Ok(PyQueryResult { inner })
     }
 
@@ -888,6 +912,7 @@ impl Bifrost {
             params: query_params(params)?,
             sql: query.to_owned(),
             deadline_ms,
+            profile: false,
         };
         let stream =
             crate::trace::block_on(py, self.handle(py)?.query(&request)).map_err(client_error)?;
@@ -922,6 +947,19 @@ impl Bifrost {
         let summary = crate::trace::block_on(py, self.handle(py)?.status(&request_id))
             .map_err(client_error)?;
         to_python_json(py, serde_json::to_value(summary))
+    }
+
+    /// Reopens one profiled query's executed profile from query history.
+    ///
+    /// # Errors
+    ///
+    /// Raises `WyrdError` for malformed IDs, a missing or forbidden profile,
+    /// transport, or server failures.
+    fn profile(&self, py: Python<'_>, request_id: &str) -> WyrdPyResult<Py<PyAny>> {
+        let request_id = parse_query_request_id(request_id).map_err(client_error)?;
+        let entry = crate::trace::block_on(py, self.handle(py)?.profile(&request_id))
+            .map_err(client_error)?;
+        to_python_json(py, serde_json::to_value(entry))
     }
 
     /// Requests server-side cancellation without closing a local stream.

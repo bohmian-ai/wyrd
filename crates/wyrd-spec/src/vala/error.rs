@@ -39,6 +39,30 @@ pub enum BifrostError {
     )]
     RunningQueryNotFound,
 
+    /// No executed profile is retained for the authenticated tenant and
+    /// request: the query was not profiled, its recording was lost, or it
+    /// aged past the deployment's profile retention.
+    #[error("query profile not found")]
+    #[wyrd_error(
+        code = "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND",
+        status = 404,
+        title = "Query profile not found",
+        remediation = "Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails."
+    )]
+    QueryProfileNotFound,
+
+    /// The caller may not reopen this executed profile: it neither created
+    /// the query nor holds query-history authority, or it no longer holds
+    /// every source permission the query relied on.
+    #[error("query profile forbidden")]
+    #[wyrd_error(
+        code = "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN",
+        status = 403,
+        title = "Query profile forbidden",
+        remediation = "Reopen a profile you created, or ask for audit:read history authority; either way you must still hold read access to every table, Card, and payload the query read."
+    )]
+    QueryProfileForbidden,
+
     /// Current Oracle owners reported contradictory lifecycle authority.
     #[error("running query ownership conflict")]
     #[wyrd_error(
@@ -433,6 +457,60 @@ pub enum BifrostError {
         table: String,
     },
 
+    /// The table declares no expiration, so it accepts no policy.
+    #[error("table does not support expiration: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED",
+        status = 400,
+        title = "Table does not support expiration",
+        remediation = "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy."
+    )]
+    ExpirationNotSupported {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The table's horizon is owned by deployment configuration.
+    #[error("table expiration is deployment-owned: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED",
+        status = 403,
+        title = "Table expiration is deployment-owned",
+        remediation = "This table's horizon is set by deployment configuration; ask the deployment operator to change it."
+    )]
+    ExpirationDeploymentOwned {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The horizon amount is outside its unit's accepted range.
+    #[error("expiration horizon out of range for table: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_HORIZON_INVALID",
+        status = 400,
+        title = "Expiration horizon out of range",
+        remediation = "Send an amount from 1 to 36500 days or 1 to 1200 months."
+    )]
+    ExpirationHorizonInvalid {
+        /// Fully-qualified table name.
+        table: String,
+    },
+
+    /// The horizon is shorter than the table's declared minimum.
+    #[error("expiration horizon below the table minimum: {table}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM",
+        status = 400,
+        title = "Expiration horizon below minimum",
+        remediation = "Send a horizon at least as long as the minimum reported for this table."
+    )]
+    ExpirationBelowMinimum {
+        /// Fully-qualified table name.
+        table: String,
+        /// Shortest horizon the table accepts.
+        minimum: crate::vala::expiration::ExpirationHorizon,
+    },
+
     /// The Arrow schema fingerprint does not match the registered table schema.
     #[error("schema fingerprint mismatch for table: {table}")]
     #[wyrd_error(
@@ -810,6 +888,17 @@ pub enum BifrostError {
         remediation = "The principal lacks bifrost_query:read for this table."
     )]
     QueryForbidden,
+
+    /// A Service-scoped query reads a table that carries neither Service
+    /// population column, so its rows cannot be restricted to the Service.
+    #[error("query population unsupported")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED",
+        status = 400,
+        title = "Query cannot be scoped to the Service",
+        remediation = "In a Service-scoped query read only tables with a workload_card_uid or subject_card_uid column, or run the query without Service scope."
+    )]
+    QueryPopulationUnsupported,
 
     /// The ingest writer's local buffer is full; the caller must retry.
     ///

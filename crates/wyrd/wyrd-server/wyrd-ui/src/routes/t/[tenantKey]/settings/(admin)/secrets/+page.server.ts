@@ -1,5 +1,6 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
+import { credentialOf } from '$lib/gateway';
 import { act, call, id, read } from '$lib/server/admin';
 import { reject } from '$lib/server/auth/session';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
@@ -18,6 +19,8 @@ export type Secret = {
   name: string;
   kind: string;
   usedBy: string;
+  /** Gateway deployments that authenticate with this provider key; Gateway owns the binding. */
+  deployments: string[];
   /** When the value was last replaced, where the owner records it. */
   rotated: string | null;
   state: 'active' | 'revoked' | 'disabled' | 'candidate';
@@ -36,7 +39,7 @@ const OWNERS = { provider: 'Gateway provider keys', operator: 'Operator connecti
 const OPERATOR = { slack: ['Slack', 'Bot token'], pager_duty: ['PagerDuty', 'Integration key'], http: ['HTTP', 'Bearer token'] } as const;
 const host = (url: string) => url.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 
-function providerRow(view: CardTypes.ProviderCredentialView): Secret {
+function providerRow(view: CardTypes.ProviderCredentialView, deployments: string[]): Secret {
   const managed = view.source === 'managed_secret';
   const live = view.state === 'active';
   const source = typeof view.source === 'string' ? '' : 'environment' in view.source ? ' · environment' : ' · external secret';
@@ -46,6 +49,7 @@ function providerRow(view: CardTypes.ProviderCredentialView): Secret {
     name: view.name,
     kind: `Gateway provider key${source}`,
     usedBy: `Gateway · ${view.provider}`,
+    deployments,
     rotated: view.rotated_at,
     state: view.state,
     replace: managed && live ? 'value' : null,
@@ -65,6 +69,7 @@ function operatorRow(view: CardTypes.OperatorConnectionView): Secret {
     name: view.name,
     kind: `Operator connection · ${label}`,
     usedBy: 'Operators',
+    deployments: [],
     rotated: null,
     state: view.status === 'active' ? 'active' : 'disabled',
     replace: auth?.scheme === 'basic' ? 'basic' : 'value',
@@ -84,6 +89,7 @@ function oidcRows(connections: Connections): Secret[] {
       name: host(view!.issuer),
       kind: 'Company SSO client secret',
       usedBy: view!.state === 'Active' ? 'Sign-in' : 'Sign-in · not on yet',
+      deployments: [],
       rotated: null,
       state: view!.state === 'Active' ? 'active' : 'candidate',
       replace: 'stage',
@@ -101,6 +107,7 @@ function issuerRow(view: TrustedIssuerView): Secret {
     name: host(view.issuer),
     kind: 'Trusted issuer client secret',
     usedBy: `Workload sign-in · ${view.client_id}`,
+    deployments: [],
     rotated: null,
     state: 'active',
     replace: 'value',
@@ -112,7 +119,8 @@ function issuerRow(view: TrustedIssuerView): Secret {
 }
 
 /**
- * One inventory composed from the four owners, each read on its own: an owner
+ * One inventory composed from the four owners, each read on its own, with the
+ * Gateway deployments that use each provider key: an owner
  * that refuses or fails shows its safe problem and lists nothing, never an
  * empty success.
  */
@@ -128,7 +136,14 @@ export const load: PageServerLoad = async ({ locals }) => {
     }
   };
   const results = await Promise.all([
-    owned('provider', async () => (await read<CardTypes.ProviderCredentialView[]>(session, '/admin/gateway/provider-credentials')).map(providerRow)),
+    owned('provider', async () => {
+      // The deployments name their credential; a session that may not list them still sees its keys.
+      const [views, deployments] = await Promise.all([
+        read<CardTypes.ProviderCredentialView[]>(session, '/admin/gateway/provider-credentials'),
+        read<CardTypes.ProviderDeployment[]>(session, '/admin/gateway/provider-deployments').catch(() => [])
+      ]);
+      return views.map((view) => providerRow(view, deployments.filter((d) => credentialOf(d) === view.name).map((d) => d.name)));
+    }),
     owned('operator', async () => (await read<CardTypes.OperatorConnectionView[]>(session, '/operator-connections')).map(operatorRow)),
     owned('oidc', async () => oidcRows(await read<Connections>(session, '/identity/oidc/connections'))),
     owned('issuer', async () =>

@@ -2,12 +2,14 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::analytics::AnalyticsCommand;
 use crate::auth::AuthCommand;
 use crate::card::{
     ArtifactCommand, DeclareArgs, DeleteArgs, GetArgs, LatestArgs, ListArgs, PullArgs,
 };
 use crate::evidence::EvidenceCommand;
 use crate::execution::ExecutionCommand;
+use crate::expiration::ExpirationCommand;
 use crate::gateway::GatewayCommand;
 use crate::github::GithubCommand;
 use crate::init::InitArgs;
@@ -62,6 +64,9 @@ impl Cli {
                 .await
                 .map_err(Into::into),
             Command::Github(command) => crate::github::dispatch(command).await.map_err(Into::into),
+            Command::Analytics(command) => crate::analytics::dispatch(command)
+                .await
+                .map_err(Into::into),
             Command::Principal(command) => crate::principal::dispatch(command)
                 .await
                 .map_err(Into::into),
@@ -70,6 +75,9 @@ impl Cli {
             Command::Evidence(command) => {
                 crate::evidence::dispatch(command).await.map_err(Into::into)
             }
+            Command::Expiration(command) => crate::expiration::dispatch(command)
+                .await
+                .map_err(Into::into),
             Command::Gateway(command) => command.dispatch().await,
             Command::Init(args) => args.run().await.map_err(Into::into),
             Command::Server(command) => command.dispatch().await.map_err(Into::into),
@@ -111,6 +119,9 @@ pub enum Command {
     /// Connect the tenant to the deployment's GitHub App, read or release it.
     #[command(subcommand)]
     Github(GithubCommand),
+    /// Save, share and run queries, charts and dashboards.
+    #[command(subcommand)]
+    Analytics(AnalyticsCommand),
     /// Manage Wyrd principals (revoke).
     #[command(subcommand)]
     Principal(PrincipalCommand),
@@ -123,6 +134,9 @@ pub enum Command {
     /// commit.
     #[command(subcommand)]
     Evidence(EvidenceCommand),
+    /// Read, set and clear the tenant's table expiration policies.
+    #[command(subcommand)]
+    Expiration(ExpirationCommand),
     /// Administer tenant gateway credentials, deployments, and policies.
     Gateway(GatewayCommand),
     /// Migrate, start, and configure a local Wyrd server, then hand off the

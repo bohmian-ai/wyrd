@@ -29,11 +29,12 @@ mod pg_tests {
     /// caller that also holds tenant administration (`*`), `verifier:run`,
     /// `operators:write`, `gateway:write`, and `gateway:delete`: every read
     /// tool, then that caller's write tools.
-    const ADVERTISED_TOOLS: [&str; 63] = [
+    const ADVERTISED_TOOLS: [&str; 81] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
         "bifrost.validate_predicate",
+        "bifrost.query_profile",
         "principals.list_credentials",
         "principals.me",
         "principals.access",
@@ -57,8 +58,18 @@ mod pg_tests {
         "gateway.get_fallback_policy",
         "gateway.get_governance_policy",
         "gateway.get_capture_policy",
+        "gateway.get_status",
         "gateway.get_provider_credential",
         "gateway.get_provider_deployment",
+        "analytics.list",
+        "analytics.get",
+        "analytics.revisions",
+        "analytics.references",
+        "analytics.access",
+        "analytics.execute",
+        "analytics.execute_dashboard",
+        "analytics.execute_dashboard_definition",
+        "usage.read",
         "wyrd.guide",
         "principals.revoke_credential",
         "principals.set_workload_restriction",
@@ -93,6 +104,13 @@ mod pg_tests {
         "gateway.delete_provider_deployment",
         "gateway.delete_fallback_policy",
         "gateway.delete_governance_policy",
+        "analytics.create",
+        "analytics.update",
+        "analytics.copy",
+        "analytics.archive",
+        "analytics.grant",
+        "analytics.revoke",
+        "analytics.set_maintainer",
     ];
 
     /// A bound MCP reader and the custom table used to execute guide examples.
@@ -541,6 +559,29 @@ mod pg_tests {
                 .as_object()
                 .is_some_and(|meta| !meta.is_empty())),
             "field metadata reaches the agent: {correlation:?}"
+        );
+        let envelope: Vec<&str> = described["envelope_fields"]
+            .as_array()
+            .ok_or("describe returns the managed envelope")?
+            .iter()
+            .filter_map(|field| field["name"].as_str())
+            .collect();
+        assert_eq!(
+            envelope,
+            [
+                "workload_card_uid",
+                "subject_card_uid",
+                "run_id",
+                "sub_principal_id",
+                "act_principal_id",
+                "wyrd_request_id",
+                "wyrd_ingested_at"
+            ],
+            "the agent sees every managed envelope column, in stored order, as its own class"
+        );
+        assert!(
+            !field_names.iter().any(|name| envelope.contains(name)),
+            "no envelope column is a user field: {field_names:?}"
         );
         let layout = &described["physical_layout"];
         assert!(

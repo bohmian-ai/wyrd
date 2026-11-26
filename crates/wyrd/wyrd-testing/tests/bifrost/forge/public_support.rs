@@ -173,7 +173,21 @@ pub(crate) async fn tenant_client(
         .bootstrap_service_in_tenant(tenant, &unique_table("forge_client"), &["admin"])
         .await
         .expect("tenant service bootstrap");
-    let api_key = bootstrap.api_key().expect("service API key").clone();
+    client_with(
+        server,
+        bootstrap.api_key().expect("service API key").clone(),
+    )
+}
+
+/// Builds one public SDK client presenting `credential` to the bound server.
+///
+/// # Panics
+///
+/// Panics when the server is not bound or the client cannot be built.
+pub(crate) fn client_with(
+    server: &WyrdTestServer,
+    credential: secrecy::SecretString,
+) -> wyrd_client::WyrdClient {
     wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
         grpc: wyrd_client::transport::GrpcConfig {
             endpoint: server.grpc_url().expect("bound gRPC URL"),
@@ -184,10 +198,10 @@ pub(crate) async fn tenant_client(
             base_url: server.base_url().expect("bound HTTP URL").to_owned(),
             ..wyrd_client::transport::HttpConfig::default()
         },
-        credential: Some(api_key),
+        credential: Some(credential),
         ..wyrd_client::config::ClientConfig::default()
     })
-    .expect("tenant SDK client")
+    .expect("public SDK client")
 }
 
 /// Encodes one batch as the native Arrow IPC stream public ingest accepts.
@@ -372,6 +386,7 @@ fn public_query(sql: String) -> BifrostQueryRequest {
         sql,
         deadline_ms: Some(120_000),
         params: Vec::new(),
+        profile: false,
     }
 }
 

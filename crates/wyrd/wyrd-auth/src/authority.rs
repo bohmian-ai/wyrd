@@ -6,8 +6,11 @@
 //! [`AuthorityCache`] keeps one per tenant in process memory, so a warm
 //! request authorizes with a map lookup and no statement. A miss, a known
 //! newer revision, or expired freshness triggers the sanctioned one-statement
-//! reload; when that fails the request is refused as unavailable, never
-//! allowed from token claims.
+//! reload, which every request missing the same tenant at once shares; when
+//! that fails the request is refused as unavailable, never allowed from token
+//! claims. A reload overtaken by a newer revision or an unknown invalidation
+//! is never installed: its waiters join a load begun under the current fence,
+//! bounded only by their own deadline.
 //!
 //! Freshness is renewed only by background confirmation that reads the
 //! committed revision. An unchanged revision renews the snapshot without
@@ -17,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -516,6 +519,85 @@ struct Entries {
     generation: u64,
 }
 
+/// One tenant's in-flight authority load: the snapshot it installed and,
+/// when it read storage rather than finding a usable snapshot, the instant
+/// its read began; `None` when the load was superseded before installing.
+type Fill = Option<(Arc<TenantAuthority>, Option<Instant>)>;
+
+/// One tenant's in-flight authority load, whose result every request that
+/// missed the tenant meanwhile shares.
+type Load = Arc<tokio::sync::OnceCell<Result<Fill, WyrdError>>>;
+
+/// One request's participation in its tenant's in-flight authority load.
+///
+/// Every clone of a [`Load`] except the map's own belongs to a participant
+/// and is taken or dropped only under the map's lock, so the participant
+/// that drops the last of them sees it and removes the entry; a cancelled
+/// last waiter therefore leaves no load behind, and a cancelled initializer
+/// passes the load to a remaining peer.
+struct Participant<'a> {
+    /// The in-flight loads by tenant.
+    loads: &'a Mutex<HashMap<DataTenantId, Load>>,
+    /// The tenant whose load this request shares.
+    tenant: DataTenantId,
+    /// This request's share of the load, taken when the participant ends.
+    load: Option<Load>,
+}
+
+impl<'a> Participant<'a> {
+    /// Joins `tenant`'s in-flight load, starting one when none is in flight.
+    fn join(loads: &'a Mutex<HashMap<DataTenantId, Load>>, tenant: DataTenantId) -> Self {
+        let mut map = loads.lock().unwrap_or_else(PoisonError::into_inner);
+        let load = Arc::clone(map.entry(tenant).or_default());
+        Self {
+            loads,
+            tenant,
+            load: Some(load),
+        }
+    }
+
+    /// The shared load.
+    ///
+    /// # Panics
+    /// Panics if called after the participant ended, which its owner cannot
+    /// do because ending consumes it.
+    fn load(&self) -> &Load {
+        self.load
+            .as_ref()
+            .expect("a participant holds its load until it ends")
+    }
+
+    /// Ends a participant whose load completed, removing the entry even while
+    /// peers still hold it, so a later miss loads afresh rather than sharing
+    /// an ended result such as a failure.
+    fn finish(mut self) {
+        self.leave(true);
+    }
+
+    /// Releases this share under the map's lock, removing the tenant's entry
+    /// when it is still this load and either `ended` or unheld by any peer.
+    fn leave(&mut self, ended: bool) {
+        let Some(load) = self.load.take() else {
+            return;
+        };
+        let mut map = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.get(&self.tenant).is_some_and(|current| {
+            Arc::ptr_eq(current, &load) && (ended || Arc::strong_count(&load) == 2)
+        }) {
+            map.remove(&self.tenant);
+        }
+        drop(load);
+    }
+}
+
+impl Drop for Participant<'_> {
+    /// Leaves the load as a participant that stopped waiting first, such as
+    /// a cancelled request.
+    fn drop(&mut self) {
+        self.leave(false);
+    }
+}
+
 /// Process-local current authority, one snapshot per tenant.
 // ponytail: an observed-only entry is kept for every notifying tenant, so
 // memory grows with tenant count; drop observed-only entries once no load
@@ -524,6 +606,11 @@ struct Entries {
 pub struct AuthorityCache {
     entries: Mutex<Entries>,
     compiles: AtomicU64,
+    /// The authority load in flight for each tenant, held only to join or
+    /// leave a load, never across one.
+    loads: Mutex<HashMap<DataTenantId, Load>>,
+    /// Authority-state reads this cache has issued.
+    reads: AtomicU64,
 }
 
 impl std::fmt::Debug for AuthorityCache {
@@ -539,6 +626,12 @@ impl AuthorityCache {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many authority-state reads this cache has issued, so tests can
+    /// prove concurrent misses share one read.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// How many snapshots this cache has compiled, so tests can prove warm
@@ -570,6 +663,8 @@ impl AuthorityCache {
     /// The tenant's usable snapshot, reloading it with one statement when
     /// [`Self::cached`] has none.
     ///
+    /// Concurrent misses of the tenant share one reload; see [`Self::reload`].
+    ///
     /// # Errors
     ///
     /// [`WyrdError::AuthorizationUnavailable`] when the reload fails.
@@ -581,34 +676,99 @@ impl AuthorityCache {
         if let Some(snapshot) = self.cached(tenant) {
             return Ok(snapshot);
         }
-        self.reload(postgres, tenant).await
+        self.reload(postgres, tenant, None)
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
-    /// Reloads the tenant's snapshot with one statement and installs it.
+    /// Joins, or starts, the tenant's one in-flight reload until one
+    /// installs a snapshot usable at the current fence, and returns it with
+    /// the instant its read began.
+    ///
+    /// A request carrying `predated` needs a snapshot that read storage
+    /// after `predated`'s instant; any other request takes a usable snapshot
+    /// as it finds it, so a reload that starts once another installed reads
+    /// nothing. A load superseded by a newer observed revision or an unknown
+    /// invalidation is never installed; its waiters join a successor begun
+    /// under the current fence. The caller's own deadline bounds the wait,
+    /// and dropping it leaves its peers' load running.
     ///
     /// # Errors
     ///
-    /// [`WyrdError::AuthorizationUnavailable`] when the reload fails, or
-    /// when a newer revision or an unknown invalidation was observed while
-    /// it ran.
+    /// [`WyrdError::AuthorizationUnavailable`] when a reload fails, shared
+    /// with every request waiting on it and never kept.
     async fn reload(
         &self,
         postgres: &WyrdPostgres,
         tenant: DataTenantId,
-    ) -> Result<Arc<TenantAuthority>, WyrdError> {
-        let generation = self.generation();
-        let loaded = async {
-            let mut conn = postgres.tenant_conn(tenant).await.ok()?;
+        predated: Option<(Instant, &VerifiedToken)>,
+    ) -> Result<(Arc<TenantAuthority>, Option<Instant>), WyrdError> {
+        self.fill(tenant, predated, || async {
+            let mut conn = postgres
+                .tenant_conn(tenant)
+                .await
+                .map_err(|_| WyrdError::authorization_unavailable("reload_failed"))?;
             let snapshot = TenantAuthority::load(&mut conn).await;
             drop(conn.commit().await);
-            snapshot
-                .inspect_err(|error| tracing::warn!(%tenant, %error, "authority reload failed"))
-                .ok()
-        }
+            snapshot.map_err(|error| {
+                tracing::warn!(%tenant, %error, "authority reload failed");
+                WyrdError::authorization_unavailable("reload_failed")
+            })
+        })
         .await
-        .ok_or_else(|| WyrdError::authorization_unavailable("reload_failed"))?;
-        self.install(tenant, generation, loaded)
-            .ok_or_else(|| WyrdError::authorization_unavailable("reload_superseded"))
+    }
+
+    /// [`Self::reload`] over `read`, the one authority-state read a load
+    /// issues.
+    ///
+    /// # Errors
+    ///
+    /// The error of the shared `read`.
+    async fn fill<F>(
+        &self,
+        tenant: DataTenantId,
+        predated: Option<(Instant, &VerifiedToken)>,
+        read: impl Fn() -> F,
+    ) -> Result<(Arc<TenantAuthority>, Option<Instant>), WyrdError>
+    where
+        F: Future<Output = Result<TenantAuthority, WyrdError>>,
+    {
+        let satisfied = |snapshot: &TenantAuthority, started: Option<Instant>| match predated {
+            None => true,
+            Some((arrived, verified)) => {
+                started.is_some_and(|started| started >= arrived) || !snapshot.predates(verified)
+            }
+        };
+        loop {
+            let participant = Participant::join(&self.loads, tenant);
+            let filled = participant
+                .load()
+                .get_or_init(|| async {
+                    if let Some(snapshot) = self.cached(tenant)
+                        && satisfied(&snapshot, None)
+                    {
+                        return Ok(Some((snapshot, None)));
+                    }
+                    let generation = self.generation();
+                    let started = Instant::now();
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    let loaded = read().await?;
+                    Ok(self
+                        .install(tenant, generation, loaded)
+                        .map(|snapshot| (snapshot, Some(started))))
+                })
+                .await
+                .clone();
+            participant.finish();
+            if let Some((snapshot, started)) = filled?
+                && self
+                    .cached(tenant)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &snapshot))
+                && satisfied(&snapshot, started)
+            {
+                return Ok((snapshot, started));
+            }
+        }
     }
 
     /// Authorizes a verified token against the tenant's current authority.
@@ -616,11 +776,11 @@ impl AuthorityCache {
     /// A token issued no earlier than the snapshot's load second may name an
     /// account, actor or key committed after the load, before this process
     /// has applied its notification; such a miss reloads once, the
-    /// sanctioned cache-miss statement. The reloaded snapshot then answers
-    /// for that token, so its later requests in the same second stay in
-    /// memory. An older token refused by the snapshot is refused without a
-    /// reload, so a removed account's tokens never cost a statement per
-    /// request.
+    /// sanctioned cache-miss statement, sharing a reload begun after this
+    /// request arrived. The reloaded snapshot then answers for that token, so
+    /// its later requests in the same second stay in memory. An older token
+    /// refused by the snapshot is refused without a reload, so a removed
+    /// account's tokens never cost a statement per request.
     ///
     /// # Errors
     ///
@@ -632,11 +792,17 @@ impl AuthorityCache {
         postgres: &WyrdPostgres,
         verified: &VerifiedToken,
     ) -> Result<Principal, WyrdError> {
+        let arrived = Instant::now();
         let tenant = verified.principal.tenant_id;
         let mut snapshot = self.acquire(postgres, tenant).await?;
         if snapshot.predates(verified) {
-            snapshot = self.reload(postgres, tenant).await?;
-            snapshot.settle(verified);
+            let (reloaded, started) = self
+                .reload(postgres, tenant, Some((arrived, verified)))
+                .await?;
+            if started.is_some_and(|started| started >= arrived) {
+                reloaded.settle(verified);
+            }
+            snapshot = reloaded;
         }
         snapshot
             .authorize(verified)
@@ -695,7 +861,10 @@ impl AuthorityCache {
     /// A malformed one names no revision, so it advances the generation and
     /// no snapshot serves until a read begun after it confirms that tenant;
     /// observed revisions still fence older loads.
-    pub fn notify(&self, payload: &str) {
+    ///
+    /// Returns the tenant a well-formed notification names, `None` for a
+    /// malformed one.
+    pub fn notify(&self, payload: &str) -> Option<DataTenantId> {
         let parsed = payload.split_once(':').and_then(|(tenant, revision)| {
             Some((
                 DataTenantId::new(tenant.parse().ok()?).ok()?,
@@ -704,9 +873,11 @@ impl AuthorityCache {
         });
         if let Some((tenant, revision)) = parsed {
             self.observe(tenant, revision);
+            Some(tenant)
         } else {
             tracing::warn!(payload, "malformed authorization notification");
             self.entries().generation += 1;
+            None
         }
     }
 
@@ -746,14 +917,10 @@ impl AuthorityCache {
                     }
                 }
                 Ok(revision) => {
-                    self.observe(tenant, revision);
-                    let loaded = TenantAuthority::load(&mut conn).await;
                     drop(conn.commit().await);
-                    match loaded {
-                        Ok(loaded) => {
-                            self.install(tenant, generation, loaded);
-                        }
-                        Err(error) => tracing::warn!(%tenant, %error, "authority reload failed"),
+                    self.observe(tenant, revision);
+                    if let Err(error) = self.reload(postgres, tenant, None).await {
+                        tracing::warn!(%tenant, %error, "authority reload failed");
                     }
                 }
                 Err(error) => {
@@ -861,7 +1028,7 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::error::WyrdError;
 
-    use super::{AuthorityCache, FRESHNESS_BOUND};
+    use super::{AuthorityCache, FRESHNESS_BOUND, TenantAuthority};
 
     /// With PostgreSQL unreachable, a confirmed snapshot keeps serving until
     /// the freshness bound and is then refused as unavailable authority, as
@@ -947,6 +1114,241 @@ mod pg_tests {
             );
         }
         assert_eq!(cache.compiles(), compiled, "no request recompiled");
+    }
+
+    /// A live user bound to `card:read`, committed with its revision
+    /// advanced, and a token it could present.
+    async fn seed_reader(
+        fixture: &PgFixture,
+        tenant: wyrd_spec::DataTenantId,
+    ) -> wyrd_auth_verify::VerifiedToken {
+        let user = uuid::Uuid::now_v7();
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        wyrd_sql::queries::auth::insert_user(
+            &mut conn,
+            user,
+            Some(&format!("{user}@test.com")),
+            "oidc",
+            None,
+        )
+        .await
+        .expect("user inserts");
+        wyrd_dev_fixtures::pg::bind_test_permissions(
+            &mut conn,
+            wyrd_sql::queries::auth::SubjectColumns {
+                user_id: Some(user),
+                ..Default::default()
+            },
+            &[wyrd_runtime::Permission::card_read()],
+        )
+        .await
+        .expect("binds");
+        conn.commit().await.expect("commits");
+        wyrd_auth_verify::VerifiedToken {
+            principal: wyrd_runtime::Principal::new(
+                wyrd_runtime::PrincipalId::new(user),
+                wyrd_runtime::PrincipalKind::User,
+                tenant,
+                wyrd_runtime::permission::PermissionSet::new(),
+            ),
+            permission_ceiling: None,
+            delegation_chain: Vec::new(),
+            exp: chrono::Utc::now() + chrono::Duration::hours(1),
+            iat: chrono::Utc::now() - chrono::Duration::hours(1),
+        }
+    }
+
+    /// Commits one more authorization revision for `tenant` and returns it.
+    async fn advance(fixture: &PgFixture) -> i64 {
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        let revision = wyrd_sql::queries::auth::advance_authorization_revision(&mut conn)
+            .await
+            .expect("advances");
+        conn.commit().await.expect("commits");
+        revision
+    }
+
+    /// Concurrent cold acquisitions, authorizations and a confirmation
+    /// reload of one tenant share one authority-state read; a later request
+    /// is served from memory; a failed shared read is refused as
+    /// unavailable and the next request recovers.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, concurrent misses read more than once,
+    /// a warm request reads, or a failure is kept.
+    #[tokio::test]
+    async fn gateway_cache_authority_single_flight() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let token = seed_reader(&fixture, tenant).await;
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        let cache = std::sync::Arc::new(AuthorityCache::default());
+
+        let calls: Vec<_> = (0..8)
+            .map(|index| {
+                let (cache, postgres, token) = (
+                    std::sync::Arc::clone(&cache),
+                    postgres.clone(),
+                    token.clone(),
+                );
+                tokio::spawn(async move {
+                    if index % 2 == 0 {
+                        cache.acquire(&postgres, tenant).await.map(|_| ())
+                    } else {
+                        cache.authorize(&postgres, &token).await.map(|_| ())
+                    }
+                })
+            })
+            .collect();
+        for call in calls {
+            call.await.expect("joined").expect("authorized");
+        }
+        assert_eq!(cache.reads(), 1, "eight cold requests shared one read");
+        cache.authorize(&postgres, &token).await.expect("warm");
+        assert_eq!(cache.reads(), 1, "a warm request reads nothing");
+
+        let revision = advance(&fixture).await;
+        cache.notify(&format!("{tenant}:{revision}"));
+        let (confirmed, acquired) =
+            tokio::join!(cache.confirm(&postgres), cache.acquire(&postgres, tenant));
+        let () = confirmed;
+        assert_eq!(acquired.expect("current").revision(), revision);
+        assert_eq!(
+            cache.reads(),
+            2,
+            "confirmation and request shared the reload"
+        );
+
+        cache.notify(&format!("{tenant}:{}", revision + 1));
+        postgres.app_pool().close().await;
+        let refused = cache
+            .acquire(&postgres, tenant)
+            .await
+            .expect_err("storage is down");
+        assert!(matches!(
+            refused,
+            WyrdError::AuthorizationUnavailable { .. }
+        ));
+        assert_eq!(
+            cache.loads.lock().expect("loads").len(),
+            0,
+            "no poisoned load"
+        );
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        advance(&fixture).await;
+        cache.authorize(&postgres, &token).await.expect("recovers");
+    }
+
+    /// A load overtaken by a committed revision and its delivered
+    /// notification is never served: its request joins a current reload and
+    /// is authorized from current grants rather than refused as superseded,
+    /// a malformed notification during the read does the same, and a
+    /// revocation committed during the read denies the caller.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, a superseded load serves or refuses
+    /// as unavailable, or a revoked caller is authorized.
+    #[tokio::test]
+    async fn gateway_cache_authority_superseded() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let token = seed_reader(&fixture, tenant).await;
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        let cache = AuthorityCache::default();
+        let listening = tokio_util::sync::CancellationToken::new();
+        let heard = std::sync::Arc::new(tokio::sync::Notify::new());
+        let live = std::sync::Arc::new(tokio::sync::Notify::new());
+        let listener = postgres.listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL);
+
+        let run = async {
+            // Each case holds the first read until a change committed by
+            // another connection has been delivered by the real listener.
+            for case in ["unrelated", "malformed", "revoked"] {
+                let held = std::sync::Arc::new(tokio::sync::Notify::new());
+                let done = std::sync::Arc::new(tokio::sync::Notify::new());
+                let read = || {
+                    let (held, done) = (std::sync::Arc::clone(&held), std::sync::Arc::clone(&done));
+                    let postgres = postgres.clone();
+                    async move {
+                        let mut conn = postgres.tenant_conn(tenant).await.expect("conn");
+                        let loaded = TenantAuthority::load(&mut conn).await.expect("loads");
+                        conn.commit().await.expect("commits");
+                        done.notify_one();
+                        held.notified().await;
+                        Ok(loaded)
+                    }
+                };
+                cache.entries().tenants.remove(&tenant);
+                let reads = cache.reads();
+                let fill = cache.fill(tenant, None, read);
+                let change = async {
+                    done.notified().await;
+                    let mut conn = fixture.tenant_conn().await.expect("conn");
+                    if case == "revoked" {
+                        wyrd_sql::queries::auth::suspend_user_principal(
+                            &mut conn,
+                            token.principal.id.as_uuid(),
+                        )
+                        .await
+                        .expect("suspends");
+                    }
+                    let waited = heard.notified();
+                    if case == "malformed" {
+                        sqlx::query("SELECT pg_notify('wyrd_authorization', 'malformed')")
+                            .execute(&mut **conn.transaction())
+                            .await
+                            .expect("notifies");
+                    }
+                    wyrd_sql::queries::auth::advance_authorization_revision(&mut conn)
+                        .await
+                        .expect("advances");
+                    conn.commit().await.expect("commits");
+                    waited.await;
+                    held.notify_one();
+                    done.notified().await;
+                    held.notify_one();
+                };
+                let (filled, ()) = tokio::join!(fill, change);
+                let (snapshot, _) = filled.expect("no supersession refusal");
+                assert_eq!(cache.reads(), reads + 2, "{case}: one successor read");
+                let authorized = snapshot.authorize(&token);
+                if case == "revoked" {
+                    assert!(authorized.is_none(), "{case}: the revoked caller is denied");
+                    let denied = cache
+                        .authorize(&postgres, &token)
+                        .await
+                        .expect_err("revoked");
+                    assert!(matches!(
+                        denied,
+                        WyrdError::PermissionUnauthenticated { .. }
+                    ));
+                } else {
+                    assert!(
+                        authorized.is_some_and(|principal| principal
+                            .effective_permissions
+                            .contains(&wyrd_runtime::Permission::card_read())),
+                        "{case}: current grants authorize"
+                    );
+                }
+            }
+        };
+        let watch = listener.watch(
+            listening.clone(),
+            |up| {
+                if up {
+                    live.notify_one();
+                }
+            },
+            |payload| {
+                cache.notify(payload);
+                heard.notify_waiters();
+            },
+        );
+        tokio::select! {
+            () = watch => panic!("the listener stopped"),
+            () = async { live.notified().await; run.await } => {}
+        }
+        listening.cancel();
     }
 }
 
@@ -1310,5 +1712,141 @@ mod tests {
                 "another account keeps its grants"
             );
         }
+    }
+
+    /// Yields until `ready` holds, letting spawned requests make progress.
+    async fn until(ready: impl Fn() -> bool) {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The participants holding `tenant`'s in-flight load.
+    fn participants(cache: &AuthorityCache, tenant: DataTenantId) -> usize {
+        cache
+            .loads
+            .lock()
+            .expect("loads lock")
+            .get(&tenant)
+            .map_or(0, |load| std::sync::Arc::strong_count(load) - 1)
+    }
+
+    /// One request filling `tenant` through `cache` with a read that
+    /// completes with revision `revision` once `release` is notified, or
+    /// fails when `revision` is negative.
+    fn request(
+        cache: &std::sync::Arc<AuthorityCache>,
+        tenant: DataTenantId,
+        user: Uuid,
+        release: &std::sync::Arc<tokio::sync::Notify>,
+        revision: &std::sync::Arc<std::sync::atomic::AtomicI64>,
+    ) -> tokio::task::JoinHandle<Result<i64, wyrd_spec::error::WyrdError>> {
+        let (cache, release, revision) = (
+            std::sync::Arc::clone(cache),
+            std::sync::Arc::clone(release),
+            std::sync::Arc::clone(revision),
+        );
+        tokio::spawn(async move {
+            cache
+                .fill(tenant, None, || {
+                    let (release, revision) = (
+                        std::sync::Arc::clone(&release),
+                        std::sync::Arc::clone(&revision),
+                    );
+                    async move {
+                        release.notified().await;
+                        let revision = revision.load(std::sync::atomic::Ordering::SeqCst);
+                        if revision < 0 {
+                            return Err(wyrd_spec::error::WyrdError::authorization_unavailable(
+                                "reload_failed",
+                            ));
+                        }
+                        Ok(TenantAuthority::compile(state(revision, user)).expect("compiles"))
+                    }
+                })
+                .await
+                .map(|(snapshot, _)| snapshot.revision())
+        })
+    }
+
+    /// Concurrent misses of one tenant share one authority read; a recheck
+    /// inside the load stops a request that joins after an install from
+    /// reading again; a cancelled leader passes the read to a live peer; a
+    /// failed read is shared and retired so the next miss recovers; and a
+    /// read superseded by a newer revision or a malformed notification is
+    /// never served, its waiters joining a successor instead of failing.
+    ///
+    /// # Panics
+    /// Panics when concurrent misses read more than once, a cancellation or
+    /// failure leaves a load behind, a superseded load serves or fails its
+    /// waiters, or a peer is cancelled with its leader.
+    #[tokio::test]
+    async fn gateway_cache_authority_participants() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicI64;
+        let cache = Arc::new(AuthorityCache::default());
+        let (tenant, user) = (DataTenantId::new_v7(), Uuid::now_v7());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let revision = Arc::new(AtomicI64::new(1));
+
+        let leader = request(&cache, tenant, user, &release, &revision);
+        until(|| cache.reads() == 1).await;
+        let peers: Vec<_> = (0..4)
+            .map(|_| request(&cache, tenant, user, &release, &revision))
+            .collect();
+        until(|| participants(&cache, tenant) == 5).await;
+        leader.abort();
+        assert!(leader.await.is_err_and(|error| error.is_cancelled()));
+        until(|| cache.reads() == 2).await;
+        assert_eq!(participants(&cache, tenant), 4, "peers survive the leader");
+        release.notify_waiters();
+        for peer in peers {
+            assert_eq!(peer.await.expect("joined").expect("served"), 1);
+        }
+        assert_eq!(cache.reads(), 2, "the peers shared one read");
+        assert_eq!(participants(&cache, tenant), 0, "the ended load retired");
+        let warm = request(&cache, tenant, user, &release, &revision);
+        assert_eq!(warm.await.expect("joined").expect("served"), 1);
+        assert_eq!(cache.reads(), 2, "the recheck read nothing");
+
+        cache.notify(&format!("{tenant}:2"));
+        revision.store(-1, std::sync::atomic::Ordering::SeqCst);
+        let failing: Vec<_> = (0..3)
+            .map(|_| request(&cache, tenant, user, &release, &revision))
+            .collect();
+        until(|| participants(&cache, tenant) == 3).await;
+        release.notify_waiters();
+        for call in failing {
+            assert!(
+                call.await.expect("joined").is_err(),
+                "the failure is shared"
+            );
+        }
+        assert_eq!(cache.reads(), 3);
+        assert_eq!(participants(&cache, tenant), 0, "a failed load retires");
+
+        revision.store(2, std::sync::atomic::Ordering::SeqCst);
+        let superseded: Vec<_> = (0..3)
+            .map(|_| request(&cache, tenant, user, &release, &revision))
+            .collect();
+        until(|| participants(&cache, tenant) == 3 && cache.reads() == 4).await;
+        cache.notify(&format!("{tenant}:3"));
+        release.notify_waiters();
+        until(|| cache.reads() == 5).await;
+        revision.store(3, std::sync::atomic::Ordering::SeqCst);
+        cache.notify("malformed");
+        release.notify_waiters();
+        until(|| cache.reads() == 6).await;
+        release.notify_waiters();
+        for call in superseded {
+            assert_eq!(
+                call.await
+                    .expect("joined")
+                    .expect("no supersession refusal"),
+                3,
+                "waiters serve the current revision"
+            );
+        }
+        assert_eq!(cache.reads(), 6, "one successor per supersession");
     }
 }

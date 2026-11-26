@@ -41,8 +41,9 @@ pub struct Gateway {
     /// [`Self::refresh_worker`].
     usage: Arc<GatewayUsage>,
     /// Tokens exchanged for Wyrd API keys presented to public gateway
-    /// ingress, reused per key for at most 60 seconds.
-    api_keys: GatewayApiKeys,
+    /// ingress, reused per key for at most 60 seconds and evicted by the
+    /// authorization listener.
+    api_keys: Arc<GatewayApiKeys>,
     /// Per-tenant call metadata recording health on this replica.
     recorder: GatewayRecorder,
     /// Price catalog revisions, refreshed by [`Self::refresh_worker`] and
@@ -66,7 +67,7 @@ impl Gateway {
             snapshots: Arc::new(GatewaySnapshots::new(kms, Arc::clone(&catalogs))),
             catalogs,
             usage: Arc::default(),
-            api_keys: GatewayApiKeys::default(),
+            api_keys: Arc::default(),
             recorder: GatewayRecorder::default(),
             tasks: TaskTracker::new(),
         }
@@ -155,7 +156,7 @@ impl Gateway {
     }
 
     /// The API-key exchange cache of public gateway ingress.
-    pub(crate) const fn api_keys(&self) -> &GatewayApiKeys {
+    pub(crate) const fn api_keys(&self) -> &Arc<GatewayApiKeys> {
         &self.api_keys
     }
 

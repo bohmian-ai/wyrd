@@ -49,34 +49,98 @@ use crate::config::GatewayConfig;
 /// Postgres channel the snapshot triggers notify on.
 pub(crate) const SNAPSHOT_CHANNEL: &str = "wyrd_gateway_snapshot";
 
-/// One tenant's in-flight miss load, whose result every call that missed
-/// the tenant meanwhile shares.
-type Load = Arc<tokio::sync::OnceCell<Result<Arc<GatewayTenantSnapshot>, WyrdError>>>;
+/// One keyed in-flight miss load, whose result every call that missed the
+/// key meanwhile shares.
+type Load<V> = Arc<tokio::sync::OnceCell<Result<V, WyrdError>>>;
 
-/// One call's participation in its tenant's in-flight miss load.
+/// Keyed in-flight miss loads: concurrent misses of one key share one load
+/// and its result.
+///
+/// The tenant snapshot cache, the API-key exchange cache, the price catalog
+/// revisions and the per-tenant metadata slots each keep one of these. An
+/// entry lives only while a call participates in it: it is removed once its
+/// load ends, and when its last participant stops waiting first, as a
+/// cancelled call does. A cancelled participant with live peers leaves the
+/// entry, and the initialization of a cancelled initializer passes to a
+/// remaining peer. A failure is shared only with the calls already waiting,
+/// never kept, so the next miss loads again.
+pub(crate) struct Flights<K, V> {
+    /// The in-flight loads by key, held only to join or leave a load, never
+    /// across one.
+    loads: Mutex<HashMap<K, Load<V>>>,
+}
+
+impl<K, V> Default for Flights<K, V> {
+    /// No load in flight.
+    fn default() -> Self {
+        Self {
+            loads: Mutex::default(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> Flights<K, V> {
+    /// Runs `load` as `key`'s one miss load unless one is already in flight,
+    /// whose result this call then shares.
+    ///
+    /// # Errors
+    /// Returns the shared load's error.
+    pub(crate) async fn share(
+        &self,
+        key: K,
+        load: impl Future<Output = Result<V, WyrdError>>,
+    ) -> Result<V, WyrdError> {
+        let participant = Participant::join(&self.loads, key);
+        let loaded = participant.load().get_or_init(|| load).await.clone();
+        participant.finish();
+        loaded
+    }
+
+    /// The participants holding `key`'s in-flight load, or zero when none
+    /// is in flight.
+    #[cfg(test)]
+    pub(crate) fn participants(&self, key: &K) -> usize {
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .map_or(0, |load| Arc::strong_count(load) - 1)
+    }
+
+    /// How many keys have a load in flight.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// One call's participation in its key's in-flight miss load.
 ///
 /// Every clone of a [`Load`] except the map's own belongs to a
 /// participant and is taken or dropped only under the map's lock, so the
 /// participant that drops the last of them sees it and removes the map
 /// entry; a cancelled last caller therefore leaves no entry behind.
-struct Participant<'a> {
-    /// The in-flight loads by tenant.
-    loads: &'a Mutex<HashMap<DataTenantId, Load>>,
-    /// The tenant whose load this call shares.
-    tenant: DataTenantId,
+struct Participant<'a, K: Eq + std::hash::Hash, V> {
+    /// The in-flight loads by key.
+    loads: &'a Mutex<HashMap<K, Load<V>>>,
+    /// The key whose load this call shares.
+    key: K,
     /// This call's share of the load, taken when the participant ends.
-    load: Option<Load>,
+    load: Option<Load<V>>,
 }
 
-impl<'a> Participant<'a> {
-    /// Joins `tenant`'s in-flight load in `loads`, starting a new one when
+impl<'a, K: Eq + std::hash::Hash + Clone, V> Participant<'a, K, V> {
+    /// Joins `key`'s in-flight load in `loads`, starting a new one when
     /// none is in flight.
-    fn join(loads: &'a Mutex<HashMap<DataTenantId, Load>>, tenant: DataTenantId) -> Self {
+    fn join(loads: &'a Mutex<HashMap<K, Load<V>>>, key: K) -> Self {
         let mut map = loads.lock().unwrap_or_else(PoisonError::into_inner);
-        let load = Arc::clone(map.entry(tenant).or_default());
+        let load = Arc::clone(map.entry(key.clone()).or_default());
         Self {
             loads,
-            tenant,
+            key,
             load: Some(load),
         }
     }
@@ -86,7 +150,7 @@ impl<'a> Participant<'a> {
     /// # Panics
     /// Panics if called after the participant ended, which its owner
     /// cannot do because ending consumes it.
-    fn load(&self) -> &Load {
+    fn load(&self) -> &Load<V> {
         self.load
             .as_ref()
             .expect("a participant holds its load until it ends")
@@ -98,25 +162,27 @@ impl<'a> Participant<'a> {
     fn finish(mut self) {
         self.leave(true);
     }
+}
 
+impl<K: Eq + std::hash::Hash, V> Participant<'_, K, V> {
     /// Releases this participant's share under the map's lock, removing
-    /// the tenant's entry when it is still this load and either `ended` or
+    /// the key's entry when it is still this load and either `ended` or
     /// no other participant holds it; a replacement load is never removed.
     fn leave(&mut self, ended: bool) {
         let Some(load) = self.load.take() else {
             return;
         };
         let mut map = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&self.tenant).is_some_and(|current| {
+        if map.get(&self.key).is_some_and(|current| {
             Arc::ptr_eq(current, &load) && (ended || Arc::strong_count(&load) == 2)
         }) {
-            map.remove(&self.tenant);
+            map.remove(&self.key);
         }
         drop(load);
     }
 }
 
-impl Drop for Participant<'_> {
+impl<K: Eq + std::hash::Hash, V> Drop for Participant<'_, K, V> {
     /// Leaves the load as a participant that stopped waiting before it
     /// ended, such as a cancelled call.
     fn drop(&mut self) {
@@ -181,10 +247,8 @@ pub struct GatewaySnapshots {
     wake: Notify,
     /// Whether the listener is live, for waiters.
     live: watch::Sender<bool>,
-    /// The miss load in flight for each tenant, removed once it ends or
-    /// its last participant stops waiting; see [`Participant`]. Held only
-    /// to join or leave a load, never across one.
-    loads: Mutex<HashMap<DataTenantId, Load>>,
+    /// The miss load in flight for each tenant; see [`Flights`].
+    loads: Flights<DataTenantId, Arc<GatewayTenantSnapshot>>,
     /// Facade that opens managed secrets while a snapshot loads; `None`
     /// without `[kms]`, which leaves them unprepared.
     kms: Option<Arc<WyrdKms>>,
@@ -212,7 +276,7 @@ impl GatewaySnapshots {
             entries: Mutex::default(),
             wake: Notify::new(),
             live: watch::Sender::new(false),
-            loads: Mutex::default(),
+            loads: Flights::default(),
             kms,
             catalogs,
         }
@@ -298,17 +362,15 @@ impl GatewaySnapshots {
         tenant: DataTenantId,
         load: impl Future<Output = Result<GatewayTenantSnapshot, WyrdError>>,
     ) -> Result<Arc<GatewayTenantSnapshot>, WyrdError> {
-        let participant = Participant::join(&self.loads, tenant);
-        let loaded = participant
-            .load()
-            .get_or_init(|| async {
+        self.loads
+            .share(tenant, async {
+                if let Some(snapshot) = self.cached(tenant) {
+                    return Ok(snapshot);
+                }
                 let generation = self.fill_generation();
                 Ok(self.insert(tenant, generation, load.await?).0)
             })
             .await
-            .clone();
-        participant.finish();
-        loaded
     }
 
     /// Takes every tenant waiting for a reload, waiting until one is queued,
@@ -742,16 +804,8 @@ mod tests {
 
     /// The participants holding `tenant`'s in-flight load, or zero when
     /// none is in flight.
-    ///
-    /// # Panics
-    /// Panics when a participant panicked while holding the loads lock.
     fn participants(cache: &GatewaySnapshots, tenant: DataTenantId) -> usize {
-        cache
-            .loads
-            .lock()
-            .expect("loads lock")
-            .get(&tenant)
-            .map_or(0, |load| Arc::strong_count(load) - 1)
+        cache.loads.participants(&tenant)
     }
 
     /// A cancelled miss caller leaves its peers sharing one load, the last
@@ -815,7 +869,7 @@ mod tests {
             );
         }
         assert_eq!(
-            cache.loads.lock().expect("loads lock").len(),
+            cache.loads.in_flight(),
             1,
             "only the other tenant's live load remains"
         );
@@ -836,7 +890,7 @@ mod tests {
         assert_eq!(participants(&cache, failing), 0, "a failed load retires");
         assert!(cache.share(failing, async { Ok(snapshot()) }).await.is_ok());
         assert!(cache.cached(failing).is_some(), "the retry serves warm");
-        assert!(cache.loads.lock().expect("loads lock").is_empty());
+        assert_eq!(cache.loads.in_flight(), 0);
     }
 
     /// The cache retains at most [`CACHE_TENANTS`] tenants, evicting the

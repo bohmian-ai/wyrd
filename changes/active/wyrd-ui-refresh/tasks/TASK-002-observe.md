@@ -139,7 +139,7 @@ Proof owner/tier: Browser → actual analytics API/Postgres → dashboard journe
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: AWAITING_DEPENDENCY on TASK-003 (analytics contract on `task/wyrd-ui-refresh/TASK-003` 24d4f5ea5, not yet reviewed or merged). Build target: `POST /v1/analytics/assets`, then `/assets/{id}/copy` (records `provenance.copy`), then `/dashboards/{id}/execute`, with each chart's `executed` portable SQL as the saved definition.
+Evidence: AWAITING_DEPENDENCY on TASK-003. It is still not integrated into `change/wyrd-ui-refresh` as of 7bbf60488. Build target: `POST /v1/analytics/assets`, then `/assets/{id}/copy` (records `provenance.copy`), then `/dashboards/{id}/execute`, with each chart's `executed` portable SQL as the saved definition.
 
 ### S04a — Navigation and visual proof
 
@@ -184,6 +184,15 @@ Authority: role names follow `RoleRef::new`, `^[a-z0-9_]{1,64}$` (`crates/shared
 - Fix: `insert_role` takes a validated `&RoleRef`. Every caller now validates: the server access component, which maps the error to the stable refusal; the harness `seed_role`, which errors with "role name must match"; dev fixtures; the capacity workload; and the `pg_admin_principals` probes, renamed `rls_probe`/`holder_probe`.
 - Test: `sdks/wyrd-sdk-ts/wyrd/tests/integration/principal-roles.test.ts` "a role name outside the role-name rule is refused wherever a role is created". RED: `scopedApiKey("ledger-reader", …)` seeded the role without throwing. GREEN after the fix. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null 2>&1; cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/principal-roles.test.ts'`.
 - The Overview journey keeps `ui_overview_traces`, because a hyphenated name is now refused at creation by design rather than accepted and broken at sign-in.
+
+## Integration with TASK-001 (merge of change/wyrd-ui-refresh at 7bbf60488)
+
+- The two conflicted test files keep both sides: TASK-001's Home/Service/Model/Data tests and the TASK-002 Overview tests. `CardSummary.description` composes with TASK-001's `CardInventoryResponse.recent`, which projects through the same `summary_from_row`.
+- Two existing journeys had gone stale after TASK-001, and are fixed in 383201b5d. Sign-in now lands on Home, so the Observe lifecycle journey counts support reads only from the point it opens Observe. Model pages have no Files tab, so both Model-files assertions read the overview's Artifacts panel.
+- Candidate checks: `mise run ui:check` passed (svelte-check 0 errors, 131 unit tests). `cargo fmt --all --check`, `mise run codegen:check` and `mise run lints` passed. Before the UI journeys ran, the native artifacts were rebuilt with `mise run py:setup` and `mise run ts:build:testing`. Then `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts src/lib/ui-pages.integration.test.ts` ran: 57 of 61 passed, and every TASK-002 test was among them. Of the four failures, two are fixed in 383201b5d. The other two are outside this task:
+  - "development environment lifecycle" fails because host port 1080 is held by a local ssh tunnel.
+  - "an exact Verifier Card page…" finds the Verifier description twice. TASK-001's `CardHeader` now prints `spec.description`, and `VerifierDefinition` prints it too. This is a TASK-001 regression on the change branch.
+- The lifecycle journey's Live step once read `[1, 3]` against `[1, 1]`. That is a timing race in the support hold, and two reruns passed.
 
 ## Verification and handoff
 

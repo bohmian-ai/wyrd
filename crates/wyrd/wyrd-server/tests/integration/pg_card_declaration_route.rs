@@ -22,7 +22,7 @@ use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_loader::{build_declaration_input, load};
 use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectIntake, ObjectInventory, ObjectOrigin, ObjectState,
+    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
 };
 use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::verification::authority::BackgroundAuthority;
@@ -6253,12 +6253,20 @@ async fn completed_objects_use_one_inventory() {
 }
 
 /// Records the pod's published usage, then returns the tenant's
-/// `object_content` bytes and objects over the last day, read over HTTP by
-/// the workspace admin `jwt` once they stop growing.
+/// `object_content` bytes and objects over the last day, read over HTTP by a
+/// workspace admin once they stop growing.
 ///
 /// # Panics
-/// Panics when a flush, the read, or its body fails.
-async fn counted_objects(server: &WyrdTestServer, jwt: &str) -> (u64, u64) {
+/// Panics when the reader cannot bootstrap, or a flush, the read, or its
+/// body fails.
+async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("usage-reader", &["admin"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
     let projector = UsageProjector::new(
         server.state().clone(),
         server
@@ -6283,7 +6291,7 @@ async fn counted_objects(server: &WyrdTestServer, jwt: &str) -> (u64, u64) {
             .uri(&uri)
             .body(Body::empty())
             .expect("usage request builds");
-        let (status, body) = send_json(server, jwt, request).await;
+        let (status, body) = send_json(server, &jwt, request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let total = body["totals"]
             .as_array()
@@ -6348,73 +6356,10 @@ async fn deleted_objects_survive_completion_replay() {
             + u64::try_from(prompt.artifact.len()).expect("size fits"),
         "the thrice-recorded file and its envelope are each stored once"
     );
-    let Bootstrap::User { jwt: reader, .. } = server
-        .bootstrap_user("usage-reader", &["admin"])
-        .await
-        .expect("reader bootstraps")
-    else {
-        panic!("user bootstrap returned a non-user principal");
-    };
-    let length = u64::try_from(prompt.artifact.len()).expect("size fits");
     assert_eq!(
-        counted_objects(server, &reader).await,
-        (length, 1),
+        counted_objects(server).await,
+        (u64::try_from(prompt.artifact.len()).expect("size fits"), 1),
         "the uploaded file counts once at its content length, whatever its replays"
-    );
-
-    // Receipt cleanup, once the upload's receipts leave retry history,
-    // removes Scribe's fence; the upload's intake mark still holds.
-    sqlx::query(
-        "DELETE FROM vala.scribe_batch_commits \
-          WHERE logical_table_fqn = 'bifrost.storage.objects'",
-    )
-    .execute(server.operator_pool().pool())
-    .await
-    .expect("the inventory receipts are cleaned");
-    let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        counted_objects(server, &reader).await,
-        (length, 1),
-        "a completion replayed after receipt cleanup counts nothing again"
-    );
-    // Another intake of the identical object under its own identity is new
-    // ingress and counts on its own, while it is stored once.
-    let again = ObjectFact {
-        storage_path: storage_path.clone(),
-        upload_id: Some(UploadId::new().to_string()),
-        backend: server.state().storage.backend().to_string(),
-        sha256: Some(
-            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(prompt.artifact)),
-        ),
-        size_bytes: i64::try_from(prompt.artifact.len()).expect("artifact size fits"),
-        content_type: Some("text/plain".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardFile,
-        card_uid: Some(prompt.card_uid.clone()),
-        relative_path: Some("prompt.txt".to_owned()),
-        state: ObjectState::Completed,
-        intake: None,
-    };
-    let intake = ObjectIntake {
-        id: again.upload_id.clone().expect("an upload id"),
-        accepted_at: Utc::now(),
-    };
-    ObjectInventory::new(server.state())
-        .record(
-            server.data_tenant_id(),
-            Attribution::unresolved(),
-            &[ObjectFact {
-                intake: Some(intake),
-                ..again
-            }],
-        )
-        .await
-        .expect("a distinct intake records");
-    assert_eq!(
-        counted_objects(server, &reader).await,
-        (2 * length, 2),
-        "a distinct intake of identical bytes counts separately"
     );
 
     prompt

@@ -347,6 +347,19 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
+## r2 remediation verification (candidate f5fa482cd)
+
+FIND-TASK-007-6: the retention bound sat in the API-only branch of `WyrdServerConfig::validate`, so a maintenance target, which runs Forge, accepted 0 or 36501 days. The `ExpirationHorizon::days(..).is_valid()` check now runs on every target before Forge starts, with the error `bifrost.oracle.query_profile_retention_days must be between 1 and 36500`. Maintenance's other API-only exemptions are unchanged. Boot and Forge propagation did not change, so the Forge journey under S02b carries forward.
+- `config::tests::maintenance_validation_ignores_api_only_settings` now also asserts that, on the peer-mode maintenance fixture, 0 and `MAX_DAYS + 1` are refused with that setting named, and 1, 2, 7 and `MAX_DAYS` are accepted.
+- `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=config::tests::query_profile_retention_defaults_overrides_and_validates) | test(=config::tests::maintenance_validation_ignores_api_only_settings) | test(=config::tests::api_roles_reject_forge_worker_only_validation_bypass) | test(=boot::tests::resolve_forge_config_defaults_match_compiled_defaults) | test(=boot::tests::resolve_forge_config_applies_supplied_overrides) | test(=boot::tests::resolve_forge_config_zero_value_is_rejected_by_validate)'` → 6 passed.
+- `mise run fmt` → pass. `git diff --check` → clean. `CARGO_BUILD_JOBS=8 mise run lints` at f5fa482cd → pass. Log:
+  ```
+  [lints] $ cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 22.46s
+  [lints] $ cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.00s
+  ```
+
 ## r1 remediation verification (candidate b4e773f88)
 
 Merged `change/wyrd-ui-refresh` (TASK-001 and TASK-009) as d42b5e31b, then c82934049 (FIND-5), b136b91dd (S02b physical expiry), b4e773f88 (FIND-1/2/3/4).

@@ -413,6 +413,19 @@ r1 final merge (change/wyrd-ui-refresh at dac45a831: TASK-005 Gateway, TASK-007 
   - `test:identity:ui`: 3 passed.
   - Python `test_usage.py`: 4 passed. TS `usage.test.ts`: 4 passed.
 
+r2 remediation (TASK-004-R2, FIND-TASK-004-7 rustdoc): `usage/tests.rs` `batch`, `bytes_of` and `shredded_variants_count_as_their_reconstructed_json` gained `# Panics` sections naming their existing fixture, metering and assertion failures. No code changed. Merged change/wyrd-ui-refresh (TASK-006):
+- the gallery keeps both `StackedBars` and TASK-006's `LineChart`;
+- `partition_expiry.rs` keeps both appended journeys;
+- `expiration.rs` takes the change branch's equivalent outsider assertion;
+- `card-types.ts` was regenerated with `codegen:regen`, so the `Resource` union carries both `platform_telemetry` and `usage`;
+- discovery `ADVERTISED_TOOLS` is the branch's 65 tools plus `usage.read`, so 66.
+
+Results, all passed:
+- `fmt`, `lints`, `codegen:check`, `git diff --check`;
+- `ui:check` (149 passed);
+- usage unit lane `cargo nextest run --locked -p vala-bifrost-redux -p wyrd-server --lib -E '(package(vala-bifrost-redux) & test(/usage::|tables::/)) | (package(wyrd-server) & test(/usage::/)) - test(/pg_/)'` (80 passed);
+- `PG -p wyrd-mcp --test mcp 'test(/discovery::/)'` (2 passed).
+
 Not run: `mise run gate` (forbidden for this task) and benchmarks (not requested). There is no CLI usage surface: the spec names none.
 
 ### Bifrost query audit: Settings → Workspace → Usage

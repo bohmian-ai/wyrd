@@ -13,6 +13,7 @@
     Drawer,
     DurationBar,
     EmptyState,
+    LineChart,
     Sparkline,
     StackedBars,
     StatusPill,
@@ -402,6 +403,18 @@
       <DurationBar ms={4210} max={8420} label="llm.call" />
       <DurationBar ms={843} max={8420} label="tool.search with a long span name that must ellipsize" />
       <StackedBars label="Accepted ingress per day" {...STACKED} xFormat={(ms) => new Date(ms).toISOString().slice(5, 10)} yFormat={(v) => `${Math.round(v / 1e9)}`} unit="GB" />
+      <LineChart
+        label="Managed memory in use"
+        x={[0, 1, 2, 3, 4, 5].map((i) => Date.UTC(2026, 10, 25, 9, i * 10))}
+        series={[
+          { label: 'wyrd-a', values: [5.2, 6.1, 6.8, null, 7.4, 7.9] },
+          { label: 'wyrd-b', values: [4.1, 4.4, 5.0, 5.3, 5.1, 5.6] }
+        ]}
+        xFormat={(ms) => new Date(ms).toISOString().slice(11, 16)}
+        yFormat={(v) => v.toFixed(1)}
+        unit="GiB"
+        threshold={{ value: 12, label: 'Plan, 12 GiB' }}
+      />
       <div class="grid">
         <EmptyState state="loading" title="Loading" />
         <EmptyState state="empty" title="No runs" detail="Nothing ran in this range." />

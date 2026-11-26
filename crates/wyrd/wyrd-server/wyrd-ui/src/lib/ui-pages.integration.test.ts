@@ -923,10 +923,10 @@ async function captureLifecycle(page: Page, name: string) {
 }
 
 /** The console pages under `root` compared with the approved mock, as `<prefix>-<state>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
-async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin') {
+async function captureAdmin(page: Page, root: string, states: readonly string[], prefix = 'admin', widths: readonly number[] = [1280, 390]) {
   const shots = process.env.WYRD_UI_CAPTURE_DIR;
   if (!shots) return;
-  for (const width of [1280, 390]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 });
     for (const state of states) {
       for (const mode of ['light', 'dark'] as const) {
@@ -3601,7 +3601,8 @@ async function expectScrollRegion(page: Page, name: string) {
   await page.setViewportSize({ width: 390, height: 844 });
   for (const mode of ['light', 'dark'] as const) {
     await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
-    const region = page.getByRole('region', { name, exact: true });
+    // The scrolling table itself, not a card section headed with the same name.
+    const region = page.locator(`[role="region"][aria-label="${name}"]`);
     await region.evaluate((node) => (node.scrollLeft = 0));
     await region.focus();
     expect(await region.evaluate((node) => node === document.activeElement), `${name} ${mode}`).toBe(true);
@@ -4080,7 +4081,7 @@ withConsole('a platform operator signs in to the console with a password', async
     expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Overview');
     expect(await page.locator('.me .who').textContent()).toContain('Platform admin');
     expect(await page.locator('.me .who b').textContent()).toBe('ops-oncall');
-    expect((await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets']);
+    expect((await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets', 'Performance']);
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Workspaces' }).click();
     await page.waitForURL(`${bff.url}/platform/ui/workspaces`);
     expect(await page.getByRole('table').textContent()).toContain(server.tenantSlug);
@@ -5545,6 +5546,210 @@ judged('Model and Data pages show their declaration, then only the drift and tel
     expect(await queryOnly.locator('[data-feature], tr[data-column]').count()).toBe(0);
     expect(await queryOnly.getByRole('region', { name: /^Artifacts/ }).count()).toBe(0);
     await queryOnly.close();
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+/**
+ * A Prometheus-compatible backend for two replicas, `wyrd-a` and `wyrd-b`,
+ * answering `api/v1/query_range` by the registered query it is sent. Each
+ * answer's labels are the panel's closed dimensions; process metrics are not
+ * scraped, so those charts show their absent state. `fail` makes every call
+ * fail, as a backend outage does. `queries` records each query text.
+ */
+async function startFakePrometheus() {
+  const queries: string[] = [];
+  let fail = false;
+  const REPLICAS = ['wyrd-a', 'wyrd-b'];
+  const GIB = 2 ** 30;
+  const server = createHttpServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const form = new URLSearchParams(body);
+      const query = form.get('query') ?? '';
+      queries.push(query);
+      if (fail || req.url !== '/api/v1/query_range') {
+        res.writeHead(fail ? 503 : 404).end();
+        return;
+      }
+      const [start, end, step] = ['start', 'end', 'step'].map((key) => Number(form.get(key)));
+      const only = /replica="([^"]+)"/.exec(query)?.[1];
+      const replicas = only ? REPLICAS.filter((replica) => replica === only) : REPLICAS;
+      const values = (base: number) => {
+        const out: [number, string][] = [];
+        for (let t = start, i = 0; t <= end; t += step, i += 1) out.push([t, String(base * (1 + (i % 3) / 10))]);
+        return out;
+      };
+      const series = (metric: Record<string, string>, base: number) => ({ metric, values: values(base) });
+      const perReplica = (base: number, extra: Record<string, string> = {}) => replicas.map((replica) => series({ replica, ...extra }, base * (REPLICAS.indexOf(replica) + 1)));
+      let result: { metric: Record<string, string>; values: [number, string][] }[];
+      if (query.includes('process_')) result = [];
+      else if (query.startsWith('histogram_quantile') || query.includes('histogram_quantile'))
+        result = ['0.5', '0.95'].flatMap((quantile) => perReplica(quantile === '0.5' ? 0.04 : 0.3, { quantile }));
+      else if (query.includes('governed_used')) result = perReplica(3 * GIB);
+      else if (query.includes('kind="managed"')) result = replicas.map((replica) => series({ replica }, 12 * GIB));
+      else if (query.includes('acquisitions_total')) result = [series({ result: 'refused' }, 0.2)];
+      else if (query.includes('"pool"'))
+        result = ['memtable', 'immutable_memtable', 'staging', 'resources'].map((pool, i) => series({ pool }, (i + 1) * 0.5 * GIB));
+      else if (query.includes('wyrd_verification_queue_depth')) result = [series({ status: 'queued' }, 6), ...perReplica(2)];
+      else if (query.includes('run_failures_total')) result = [series({ outcome: 'timeout' }, 3)];
+      else if (query.includes('bifrost_gate_rejections_total')) result = [series({ reason: 'memory' }, 2), series({ reason: 'maintenance_failure' }, 1)];
+      else if (query.includes('wyrd_gateway_provider_failures_total')) result = [series({ class: 'upstream' }, 4), series({ class: 'credential' }, 1)];
+      else if (query.startsWith('sum by (operation)')) result = [series({ operation: 'write' }, 40), series({ operation: 'query' }, 12)];
+      else if (query.startsWith('sum by (outcome)')) result = [series({ outcome: 'ok' }, 9), series({ outcome: 'error' }, 0.5)];
+      else if (query.startsWith('sum(')) result = [series({}, 3)];
+      else if (query.startsWith('max by (replica, role) (up')) result = replicas.map((replica) => series({ replica, role: 'server' }, 1));
+      else result = perReplica(25);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'success', data: { resultType: 'matrix', result } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}/`,
+    queries,
+    fail: (next: boolean) => (fail = next),
+    stop: () => server.close()
+  };
+}
+
+const prometheus = process.env.WYRD_UI_INTEGRATION ? await startFakePrometheus() : { url: 'http://127.0.0.1:9/', queries: [] as string[], fail: (_: boolean) => {}, stop: () => {} };
+/** A deployment that keeps its own server traces and reads fleet history from the fake Prometheus. */
+const withTelemetry = serverTest({ googleIssuer: google.issuer, perTest: true, selfCollectServerTraces: true, platformMetricsUrl: prometheus.url });
+
+/**
+ * A platform administrator reads how the servers are running on
+ * Performance: every section draws served series per replica or summed, the
+ * range and replica live in the URL and apply to every chart, a visible page
+ * rereads every 15 seconds and a hidden one waits, the slowest recent traces
+ * open the platform trace view with platform spans only, a failing backend
+ * shows its problem in each panel while traces stay readable, and a
+ * withdrawn permission shows the refusal and reads nothing.
+ */
+withTelemetry('a platform administrator reads Performance and opens a platform trace', async ({ server }) => {
+  const api = await platformApi(server.baseUrl, server.initializePlatformRoot());
+  await registerOperator(api, 'ops-oncall', OPERATOR_PASSWORD);
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await consoleSignIn(page, bff.url, 'ops-oncall', OPERATOR_PASSWORD);
+    const nav = page.getByRole('navigation', { name: 'Destinations' });
+    expect((await nav.getByRole('link').allTextContents()).map((label) => label.trim())).toEqual(['Overview', 'Workspaces', 'Sign-in providers', 'Mail', 'Admins', 'Stored secrets', 'Performance']);
+    await nav.getByRole('link', { name: 'Workspaces' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/workspaces`);
+    await nav.getByRole('link', { name: 'Performance' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/performance`);
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe('Performance');
+
+    // Overview: both replicas at their latest sample, the fleet live, and in-use memory against the shared plan.
+    expect(await page.getByTestId('perf-freshness').textContent()).toContain('Live');
+    const replicas = page.locator('[role="region"][aria-label="Replicas"]');
+    expect(await replicas.locator('tbody tr td:first-child').allTextContents()).toEqual(['wyrd-a', 'wyrd-b']);
+    expect(await replicas.locator('[data-metric="memory"]').allTextContents()).toEqual(['3.0 GiB of 12 GiB', '6.0 GiB of 12 GiB']);
+    const memory = page.getByRole('img', { name: /^Managed memory in use, GiB/ });
+    expect(await memory.getAttribute('aria-label')).toBe('Managed memory in use, GiB. wyrd-a: latest 3.0; wyrd-b: latest 6.0');
+    expect(await page.getByText('Plan, 12 GiB').count()).toBeGreaterThan(0);
+    await expectScrollRegion(page, 'Replicas');
+
+    // One replica applies to every chart: percentiles become that replica's p50 and p95.
+    prometheus.queries.length = 0;
+    await page.getByRole('combobox', { name: 'Replica' }).selectOption('wyrd-b');
+    await page.waitForURL(`${bff.url}/platform/ui/performance?replica=wyrd-b`);
+    await expect.poll(() => memory.getAttribute('aria-label')).toBe('Managed memory in use, GiB. wyrd-b: latest 6.0');
+    expect(await replicas.locator('tr.selected td:first-child').textContent()).toBe('wyrd-b');
+    await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: 'Bifrost' }).click();
+    await page.waitForURL(/section=bifrost/);
+    expect(new URL(page.url()).searchParams.get('replica')).toBe('wyrd-b');
+    const gate = page.getByRole('img', { name: /^Gate request duration/ });
+    expect(await gate.getAttribute('aria-label')).toMatch(/^Gate request duration, seconds\. p50: latest \d+ ms; p95: latest \d+ ms$/);
+    expect(await page.locator('[role="region"][aria-label="Bifrost refusals and failures"] tbody').textContent()).toContain('Maintenance task failures');
+    // The range sets every panel's window; the 7-day range asks for four-hour steps.
+    await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7 days' }).click();
+    await page.waitForURL(/range=7d/);
+    expect(await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7 days' }).getAttribute('aria-current')).toBe('true');
+
+    // Memory names its pools; process metrics this scrape lacks say so instead of drawing zero.
+    await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: 'Memory' }).click();
+    await page.waitForURL(/section=memory/);
+    expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:first-child').allTextContents()).toEqual(['Active memtable', 'Immutable memtable', 'Staging, live', 'Bifrost resources']);
+    // Each pool's peak is the server's one range peak read, not a figure of the drawn samples.
+    expect(prometheus.queries.some((query) => query.startsWith('max_over_time(('))).toBe(true);
+    expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:nth-child(3)').allTextContents()).not.toContain('—');
+    expect(await page.getByText('Process metrics not collected').count()).toBe(2);
+    for (const section of ['Verification', 'Gateway']) {
+      await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: section }).click();
+      await page.waitForURL(new RegExp(`section=${section.toLowerCase()}`));
+      expect(await page.locator('.grid2 .card').count()).toBeGreaterThanOrEqual(2);
+      expect(await page.getByRole('alert').count()).toBe(0);
+    }
+    expect(await page.locator('[role="region"][aria-label="Gateway failures by adapter"] tbody').textContent()).toContain('Credential resolution');
+
+    // A visible page rereads every 15 seconds; a hidden one waits.
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory`);
+    const reads = () => prometheus.queries.length;
+    let before = reads();
+    // The reread's data answers only once every panel read has finished.
+    await page.waitForResponse((response) => response.url().includes('/platform/ui/performance/__data.json'), { timeout: 25_000 });
+    expect(reads()).toBeGreaterThan(before);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    before = reads();
+    await page.waitForTimeout(20_000);
+    expect(reads(), 'a hidden page reads nothing').toBe(before);
+
+    // The slowest recent traces open in the platform console with platform spans only.
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory`);
+    await expect
+      .poll(
+        async () => {
+          server.flushBifrost();
+          await page.reload();
+          return page.getByTestId('platform-trace').count();
+        },
+        { timeout: 60_000 }
+      )
+      .toBeGreaterThan(0);
+    const durations = await page.locator('[role="region"][aria-label="Slowest recent traces"] tbody td.num').allTextContents();
+    expect(durations.length).toBeLessThanOrEqual(5);
+    const trace = page.getByTestId('platform-trace').first();
+    const traceId = (await trace.textContent())!.trim();
+    await trace.click();
+    await page.waitForURL(`${bff.url}/platform/ui/traces/${traceId}`);
+    expect(await page.getByRole('heading', { level: 1 }).textContent()).toBe(`Trace ${traceId}`);
+    expect(await page.getByRole('note').first().textContent()).toContain('platform spans only');
+    expect(await page.getByRole('alert').count()).toBe(0);
+    expect(await page.getByRole('treeitem').count()).toBeGreaterThan(0);
+    await captureAdmin(page, `${bff.url}/platform/ui`, [`traces/${traceId}`], 'perf', [1440, 390]);
+    await page.getByRole('link', { name: 'Back to Performance' }).click();
+    await page.waitForURL(`${bff.url}/platform/ui/performance`);
+    await page.goto(`${bff.url}/platform/ui/traces/00000000000000000000000000000001`);
+    expect(await page.getByRole('alert').textContent()).toContain('WYRD_SPEC_404_NOT_FOUND');
+
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance', 'performance?section=memory', 'performance?section=verification', 'performance?section=bifrost', 'performance?section=gateway', 'performance?replica=wyrd-a'], 'perf', [1440, 390]);
+
+    // A failing backend shows its problem in each panel; the traces source stays readable.
+    prometheus.fail(true);
+    await page.goto(`${bff.url}/platform/ui/performance?section=memory&range=1h`);
+    expect(await page.getByRole('alert').count()).toBeGreaterThan(1);
+    expect(await page.getByRole('alert').first().textContent()).toContain('WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE');
+    expect(await page.getByTestId('platform-trace').count()).toBeGreaterThan(0);
+    prometheus.fail(false);
+
+    // Withdrawing the permission refuses the very next read; nothing else is read.
+    server.withdrawPlatformPermission('platform_telemetry');
+    prometheus.queries.length = 0;
+    await page.goto(`${bff.url}/platform/ui/performance`);
+    expect(await page.getByTestId('perf-denied').textContent()).toContain("You can't view platform performance");
+    expect(await page.getByTestId('perf-denied').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(prometheus.queries).toEqual([]);
+    await captureAdmin(page, `${bff.url}/platform/ui`, ['performance'], 'perf-denied', [1440, 390]);
   } finally {
     await browser.close();
     bff.stop();

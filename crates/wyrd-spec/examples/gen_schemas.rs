@@ -494,6 +494,13 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
             },
         ),
         (
+            "telemetryUnavailable",
+            WyrdError::PlatformTelemetryUnavailable {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
             "recentLogin",
             WyrdError::RecentLoginRequired {
                 message: String::new(),

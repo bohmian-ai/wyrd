@@ -1203,6 +1203,11 @@ pub(crate) struct ServerSpanSink {
     outbox: Arc<ScribeOutbox>,
     /// Permits for copies staged and not yet written, consumed, or abandoned.
     permits: Arc<Semaphore>,
+    /// This server's platform diagnostic writer, attached once boot has
+    /// composed the outbox when self-collection is enabled. Diagnostics that
+    /// end before it is attached, or on a server that does not self-collect,
+    /// are dropped.
+    diagnostics: std::sync::OnceLock<crate::components::platform::telemetry::DiagnosticWriter>,
 }
 
 impl ServerSpanSink {
@@ -1211,7 +1216,23 @@ impl ServerSpanSink {
         Self {
             outbox,
             permits: Arc::new(Semaphore::new(TENANT_SPAN_PERMITS)),
+            diagnostics: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Start self-collecting through `writer`; a second attach is ignored.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        let _ = self.diagnostics.set(writer);
+    }
+
+    /// This server's diagnostic writer, once attached.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.diagnostics.get()
     }
 }
 
@@ -1231,6 +1252,19 @@ impl wyrd_telemetry::TenantSpanSink for ServerSpanSink {
                 permit,
             },
         );
+    }
+
+    /// Stages one safe diagnostic through the attached writer, or drops it
+    /// and counts it `unattached` when no writer is attached yet.
+    fn stage_diagnostic(&self, span: ResourceSpans) {
+        match self.diagnostics.get() {
+            Some(writer) => writer.stage(&self.outbox, span),
+            None => metrics::counter!(
+                crate::components::platform::telemetry::PLATFORM_DIAGNOSTICS_DROPPED_TOTAL,
+                "reason" => "unattached"
+            )
+            .increment(1),
+        }
     }
 }
 
@@ -4084,6 +4118,78 @@ mod tests {
                 .expect("every permit returns")
                 .expect("the permit pool stays open");
         drop(permits);
+    }
+
+    /// Proves platform diagnostics have their own bounded pool: through a
+    /// sustained Scribe outage diagnostics past it, and any record over the
+    /// safe-record ceiling, are dropped and counted at once while tenant
+    /// copies still stage; a diagnostic ending before the writer is attached
+    /// is dropped and counted `unattached`; once Scribe answers, a diagnostic
+    /// lands under the system owner in the span table with the writer's
+    /// identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a bound is exceeded, a drop is not counted, a tenant copy
+    /// is refused, or the written frame is misattributed.
+    #[tokio::test]
+    async fn diagnostics_are_bounded_independently_of_tenant_spans() {
+        use wyrd_telemetry::TenantSpanSink as _;
+        let writer = || {
+            crate::components::platform::telemetry::DiagnosticWriter::new(
+                wyrd_spec::vala::api::NodeId::new(uuid::Uuid::now_v7()),
+                crate::config::ServerTarget::Combined,
+            )
+        };
+        let diagnostic = |padding: usize| {
+            let (_, mut copy) = span_copy(DataTenantId::SYSTEM_OWNER);
+            copy.scope_spans[0].spans[0].name = "x".repeat(padding.max(1));
+            copy
+        };
+        let outbox = outage_outbox();
+        let spans = ServerSpanSink::new(Arc::clone(&outbox));
+        spans.attach_diagnostics(writer());
+        for _ in 0..2_048 + 16 {
+            spans.stage_diagnostic(diagnostic(1));
+        }
+        spans.stage_diagnostic(diagnostic(wyrd_spec::platform_telemetry::RECORD_BYTES));
+        assert_eq!(outbox.pending(), 2_048, "the diagnostic cap holds");
+        assert_eq!(
+            spans
+                .diagnostics()
+                .map(crate::components::platform::telemetry::DiagnosticWriter::health),
+            Some((2_048, 17)),
+            "shed and oversize diagnostics are counted"
+        );
+        let (route, copy) = span_copy(DataTenantId::new_v7());
+        spans.stage(route, copy);
+        assert_eq!(outbox.pending(), 2_049, "tenant copies keep their own pool");
+        outbox.shutdown(Instant::now()).await;
+
+        let scribe = Arc::new(RecordingScribe::default());
+        let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
+        let spans = ServerSpanSink::new(Arc::clone(&outbox));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || spans.stage_diagnostic(diagnostic(1)));
+        let text = handle.render();
+        assert!(
+            text.contains(r#"wyrd_platform_diagnostics_dropped_total{reason="unattached"} 1"#),
+            "an unattached sink counts its drop: {text}"
+        );
+        settle(&outbox).await;
+        assert!(
+            scribe.received().is_empty(),
+            "an unattached sink drops diagnostics"
+        );
+        spans.attach_diagnostics(writer());
+        spans.stage_diagnostic(diagnostic(1));
+        settle(&outbox).await;
+        let received = scribe.received();
+        assert_eq!(received.len(), 1, "{received:?}");
+        assert_eq!(received[0].tenant, DataTenantId::SYSTEM_OWNER);
+        assert_eq!(received[0].table, "bifrost.traces.spans");
+        assert_eq!(received[0].pairs, [Attribution::unresolved()]);
     }
 
     /// Proves tenant span staging is capped through a sustained Scribe

@@ -890,7 +890,9 @@ export interface CardDeclarationOutcome {
  */
 export interface CardInventoryResponse {
   /**
-   * One count per kind holding at least one readable version, by kind name.
+   * One count per kind holding at least one readable version, in display
+   * order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+   * kind by kind name.
    */
   readonly counts: readonly CardKindCount[];
   /**

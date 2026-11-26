@@ -19,9 +19,10 @@ use crate::principal::credential::TenantEndpoint;
 /// Expiration verbs inside one tenant.
 #[derive(Debug, Subcommand)]
 pub enum ExpirationCommand {
-    /// List the tenant's expirable tables with each policy and the horizon
-    /// in force (GET /v1/bifrost/expiration).
-    List(TenantEndpoint),
+    /// List one page of the tenant's expirable tables with each policy and
+    /// the horizon in force (GET /v1/bifrost/expiration); pass the printed
+    /// `next_cursor` as `--cursor` for the next page.
+    List(ListArgs),
     /// Read one table's expiration (GET /v1/bifrost/tables/{namespace}/{name}/expiration).
     Get(TableArgs),
     /// Set one table's horizon (PUT /v1/bifrost/tables/{namespace}/{name}/expiration).
@@ -29,6 +30,20 @@ pub enum ExpirationCommand {
     /// Clear one table's policy, leaving its declared default if any
     /// (DELETE /v1/bifrost/tables/{namespace}/{name}/expiration).
     Clear(TableArgs),
+}
+
+/// Select one page of the expirable-table listing.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Page size, 1–200; the server pages by 100 when absent.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+    /// Deployment; the credential comes from the ambient chain.
+    #[command(flatten)]
+    pub endpoint: TenantEndpoint,
 }
 
 /// Address one table.
@@ -89,15 +104,26 @@ pub async fn dispatch(command: ExpirationCommand) -> Result<ExitCode, WyrdCliErr
     let server =
         |endpoint: &TenantEndpoint| crate::client::from_global(Some(endpoint.server.as_str()));
     let printed = match command {
-        ExpirationCommand::List(endpoint) => print_json(
-            &server(&endpoint)?
-                .request_json::<(), TableExpirationList>(
-                    Method::GET,
-                    "/v1/bifrost/expiration",
-                    None,
-                )
-                .await?,
-        ),
+        ExpirationCommand::List(args) => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(limit) = args.limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = &args.cursor {
+                query.append_pair("cursor", cursor);
+            }
+            let query = query.finish();
+            let path = if query.is_empty() {
+                "/v1/bifrost/expiration".to_owned()
+            } else {
+                format!("/v1/bifrost/expiration?{query}")
+            };
+            print_json(
+                &server(&args.endpoint)?
+                    .request_json::<(), TableExpirationList>(Method::GET, &path, None)
+                    .await?,
+            )
+        }
         ExpirationCommand::Get(args) => print_json(
             &server(&args.endpoint)?
                 .request_json::<(), TableExpirationView>(

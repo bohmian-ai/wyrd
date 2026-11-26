@@ -128,6 +128,22 @@ mod pg_tests {
             (row["policy"].clone(), row["effective"].clone()),
             (Value::Null, Value::Null)
         );
+        let first = json(
+            "list --limit 1",
+            &expiration(&["list", "--limit", "1"], &base, &admin).await,
+        );
+        assert_eq!(first["tables"].as_array().map(Vec::len), Some(1));
+        let cursor = first["next_cursor"]
+            .as_str()
+            .expect("more tables follow the first");
+        let second = json(
+            "list --cursor",
+            &expiration(&["list", "--limit", "1", "--cursor", cursor], &base, &admin).await,
+        );
+        assert_ne!(
+            second["tables"][0], first["tables"][0],
+            "the cursor resumes after the first page"
+        );
 
         let days = json(
             "set --days",

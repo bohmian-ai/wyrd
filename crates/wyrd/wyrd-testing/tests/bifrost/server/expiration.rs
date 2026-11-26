@@ -383,3 +383,96 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
     server.shutdown().await?;
     Ok(())
 }
+
+/// The expiration listing is a bounded page walk (REQ-031, S01a).
+///
+/// With five datasets, pages of two follow `next_cursor` through every
+/// expirable table exactly once in name order, never more than two per page,
+/// and the last page carries no cursor. An out-of-range limit or an empty
+/// cursor is a validation refusal, and an unregistered table refuses a
+/// horizon its declaration would also refuse as not found.
+///
+/// # Errors
+/// Returns the server, bootstrap or request failure.
+///
+/// # Panics
+/// Panics when a page exceeds its limit, a table repeats or is missing, or a
+/// refusal differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn expiration_listing_pages_through_every_table_once() -> Result<(), ServerJourneyError> {
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "expiration-pages-admin").await?;
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let names = (0..5)
+        .map(|index| format!("page{index}_{suffix}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        register(&server, &jwt, name).await?;
+    }
+
+    let mut seen = Vec::new();
+    let mut uri = "/v1/bifrost/expiration?limit=2".to_owned();
+    loop {
+        let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let tables = page["tables"].as_array().ok_or("a page lists tables")?;
+        assert!(tables.len() <= 2, "a page holds at most its limit: {page}");
+        seen.extend(tables.iter().map(|table| {
+            format!(
+                "{}.{}",
+                table["namespace"].as_str().unwrap_or_default(),
+                table["name"].as_str().unwrap_or_default()
+            )
+        }));
+        match page["next_cursor"].as_str() {
+            Some(cursor) => uri = format!("/v1/bifrost/expiration?limit=2&cursor={cursor}"),
+            None => break,
+        }
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(seen, sorted, "name order, each table once");
+    for name in &names {
+        assert!(
+            seen.contains(&format!("bifrost.datasets.{name}")),
+            "{name} is listed"
+        );
+    }
+
+    for query in ["limit=0", "limit=201", "cursor="] {
+        let (status, body) = call(
+            &server,
+            &jwt,
+            "GET",
+            &format!("/v1/bifrost/expiration?{query}"),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("WYRD_SPEC_400_VALIDATION")),
+            "{query}: {body}"
+        );
+    }
+    let (status, body) = call(
+        &server,
+        &jwt,
+        "PUT",
+        &policy_uri(&format!("missing_{suffix}")),
+        Some(json!({ "horizon": { "amount": 0, "unit": "days" } })),
+    )
+    .await?;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            Some("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
+        ),
+        "{body}"
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}

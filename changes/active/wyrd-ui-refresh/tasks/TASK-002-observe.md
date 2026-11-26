@@ -215,7 +215,11 @@ Authority: role names follow `RoleRef::new`, `^[a-z0-9_]{1,64}$` (`crates/shared
 - `cargo fmt --all --check`, `mise run codegen:check` and `mise run lints` passed. `mise run ui:check` passed: svelte-check 0 errors and 0 warnings in both packages, and 163 unit tests.
 - `mise run test:bifrost:journey:observe` passed on the same tree before the host restart: 23 tests, plus two single-test runs (1 + 1).
 - The TASK-002 browser journey, including S03a, passed: `-t 'TASK-002'`, `Tests 1 passed`.
-- The full two-file UI integration rerun was cut off by the host restart. After the restart, colima/Docker is not running, so no Postgres-backed lane can start (`Cannot connect to the Docker daemon`). That rerun, and a confirming rerun of the observe lane, are pending until Docker is back.
+- Reruns on 9b408000b, after colima was restarted:
+  - `mise run test:bifrost:journey:observe` passed: 23 tests, plus two single-test runs (1 + 1).
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts src/lib/ui-pages.integration.test.ts`: 69 of 70 passed. They include every TASK-002 test and "an exact Verifier Card page…", where the description is no longer doubled on this branch.
+  - The one failure was "development environment lifecycle": `page.waitForURL` timed out after "Open Prompt/support-reply@1.1.0" (line 2552). That test passed when rerun alone (`-t 'development environment lifecycle'`, `Tests 1 passed`).
+  - Its earlier failures, `port 1080 is already serving`, had an environmental cause: a local ssh tunnel held host port 1080. The tunnel was gone at this run. The test was not changed.
 
 ## Verification and handoff
 

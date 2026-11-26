@@ -174,7 +174,10 @@ pub fn shell_owners(
         bifrost,
         auth: ServerAuth::default(),
         gateway: Gateway::from_config(
-            GatewayConfig::default(),
+            GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..GatewayConfig::default()
+            },
             DeploymentProfile::Development,
             None,
         )

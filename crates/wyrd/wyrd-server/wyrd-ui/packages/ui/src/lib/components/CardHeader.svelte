@@ -21,8 +21,9 @@
   let { input, result, actions = {}, onaction, primary }: CardHeaderProps & ActionProps & { primary?: Snippet } = $props();
 
   const card = $derived(result.state === 'populated' ? result.data.card : undefined);
-  /** The description the Card's spec declares, when it declares one. */
+  /** The description the Card's spec declares, when it declares one; a Verifier's definition panel shows its own. */
   const description = $derived.by(() => {
+    if (card?.kind === 'Verifier') return undefined;
     const declared = card && (card.spec as { description?: unknown } | undefined)?.description;
     return typeof declared === 'string' && declared.trim() ? declared : undefined;
   });

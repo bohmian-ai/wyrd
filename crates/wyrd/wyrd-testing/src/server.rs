@@ -572,6 +572,11 @@ pub struct WyrdTestServerBuilder {
     /// variable, which is what every journey that never resolves a Vault
     /// credential wants.
     gateway_vault_backend: Option<(Url, String)>,
+    /// Price catalog document URL of the attached gateway; `None` points the
+    /// refresh at an unreachable local address so no test reaches the
+    /// public catalog. Boxed so the builder, which journeys hold across
+    /// awaits, stays small.
+    gateway_price_catalog: Option<Box<Url>>,
     /// Replace the serve task with a cancellation-resistant test task.
     stalled_drain_for_test: Option<Arc<AtomicBool>>,
     /// Optional bounded drain budget copied into the bound server's config.
@@ -724,6 +729,7 @@ impl Default for WyrdTestServerBuilder {
             limits: None,
             gateway_endpoints: None,
             gateway_vault_backend: None,
+            gateway_price_catalog: None,
             stalled_drain_for_test: None,
             shutdown_drain_for_test: None,
             postgres_proxy_for_test: None,
@@ -4940,6 +4946,19 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Refresh the gateway's price catalog from `url`, such as a local mock
+    /// serving a genai-prices document, every second, so a journey sees a
+    /// changed document activate without waiting for the hourly default.
+    ///
+    /// Default off: the refresh targets an unreachable local address, so a
+    /// server boots without any catalog revision, its status reports the
+    /// failed fetch, and no test ever reaches the public catalog.
+    #[must_use]
+    pub fn with_gateway_price_catalog_for_test(mut self, url: Url) -> Self {
+        self.gateway_price_catalog = Some(Box::new(url));
+        self
+    }
+
     /// Configure the deployment's GitHub App against `mock`, with this
     /// server's bound address as its public URL.
     ///
@@ -5788,6 +5807,10 @@ impl WyrdTestServerBuilder {
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
+        if let Some(url) = &self.gateway_price_catalog {
+            config.gateway.price_catalog.url = Url::clone(url);
+            config.gateway.price_catalog.refresh_interval_seconds = std::num::NonZeroU64::MIN;
+        }
         if let Some(social) = &self.social {
             config.social = social.clone();
         }
@@ -6085,6 +6108,7 @@ fn test_gateway_config(
     };
     Ok(wyrd_server::config::GatewayConfig {
         endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+        price_catalog: wyrd_server::config::GatewayPriceCatalogConfig::offline_for_test(),
         credential_bindings: [
             binding(TEST_GATEWAY_CREDENTIAL_BINDING, "openai")?,
             binding(TEST_GATEWAY_ANTHROPIC_BINDING, "anthropic")?,

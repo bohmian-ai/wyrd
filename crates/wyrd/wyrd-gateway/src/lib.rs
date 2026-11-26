@@ -36,7 +36,9 @@ pub use engine::{
 };
 pub use health::DeploymentHealth;
 pub use managed::ManagedSecretBinding;
-pub use pricing::{GatewayCost, PricedModel};
+pub use pricing::{
+    GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
+};
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};
 pub use skald_providers::{MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};

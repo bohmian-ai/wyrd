@@ -42,6 +42,7 @@ use wyrd_kms::WyrdKms;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 
+use super::GatewayPriceCatalogs;
 use super::service::load_snapshot;
 use crate::config::GatewayConfig;
 
@@ -187,24 +188,33 @@ pub struct GatewaySnapshots {
     /// Facade that opens managed secrets while a snapshot loads; `None`
     /// without `[kms]`, which leaves them unprepared.
     kms: Option<Arc<WyrdKms>>,
+    /// Price catalog revisions a load resolves a pinned revision from.
+    catalogs: Arc<GatewayPriceCatalogs>,
 }
 
 impl Default for GatewaySnapshots {
-    /// No snapshots, not yet listening, and no facade.
+    /// No snapshots, not yet listening, no facade, and no catalog revision.
     fn default() -> Self {
-        Self::new(None)
+        Self::new(
+            None,
+            Arc::new(GatewayPriceCatalogs::new(
+                crate::config::GatewayPriceCatalogConfig::default(),
+            )),
+        )
     }
 }
 
 impl GatewaySnapshots {
-    /// An empty cache whose loads open managed secrets with `kms`.
-    pub(crate) fn new(kms: Option<Arc<WyrdKms>>) -> Self {
+    /// An empty cache whose loads open managed secrets with `kms` and
+    /// resolve pinned price revisions from `catalogs`.
+    pub(crate) fn new(kms: Option<Arc<WyrdKms>>, catalogs: Arc<GatewayPriceCatalogs>) -> Self {
         Self {
             entries: Mutex::default(),
             wake: Notify::new(),
             live: watch::Sender::new(false),
             loads: Mutex::default(),
             kms,
+            catalogs,
         }
     }
 
@@ -257,7 +267,8 @@ impl GatewaySnapshots {
         let local = kms.filter(|kms| kms.backend().is_local());
         let remote = kms.is_some() && local.is_none();
         self.share(tenant, async {
-            let (snapshot, _) = load_snapshot(postgres, config, tenant, local).await?;
+            let (snapshot, _) =
+                load_snapshot(postgres, config, tenant, local, &self.catalogs).await?;
             if remote && snapshot.unprepared() {
                 self.requeue(tenant);
                 return Err(WyrdError::ServiceUnavailable {
@@ -357,7 +368,14 @@ impl GatewaySnapshots {
         let Some(generation) = self.fill_generation() else {
             return Ok(false);
         };
-        let loaded = load_snapshot(postgres, config, tenant, self.kms.as_deref()).await;
+        let loaded = load_snapshot(
+            postgres,
+            config,
+            tenant,
+            self.kms.as_deref(),
+            &self.catalogs,
+        )
+        .await;
         let retry = matches!(loaded, Ok((_, true)));
         let cached = self.install(tenant, generation, loaded.map(|(snapshot, _)| snapshot))?;
         if retry {
@@ -547,6 +565,7 @@ mod tests {
                 payload_fields: BTreeSet::new(),
                 version: NonZeroU64::MIN,
             },
+            enforcement_prices: None,
         }
     }
 

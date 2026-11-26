@@ -507,3 +507,8 @@ apply them (see Implementer invocation), and each Codex task review checks them
     to precise stubs for the shapes this task added, with no fixture framework.
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.
+- 2026-11-26: TASK-008 has no approved RUM mock (`design/observe-rum-dashboards.md`
+  says so). Orchestrator decision, pending maintainer review: the Browser page is judged
+  against the existing approved idioms (crumbs, pagehead, tabs, `.seg` range, tables,
+  Drawer, EmptyState) and the spec. The Browser tab is added to Observe, and a RUM 404
+  shows the generic not-found problem.

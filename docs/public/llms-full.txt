@@ -8222,7 +8222,8 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 - What `artifacts.open` reads from an exact Artifact original carries a `reference`, as `fs.read`'s evidence view does: each text unit, each table row, and the selected image. A row cites its CSV record's first line, or for XLSX its sheet (`/sheets/<n>`); an image cites its page, and a crop of a PNG, JPEG, GIF, or TIFF cites that `region` in pixels. An Agent check cites a reference like any other; the Verdict records the citation under a `consumed_<n>` slot naming that Artifact file, even though the Verifier bound no such input. The execution's details keep, under `outcome.evidence`, the exact Artifact version, UID, and path behind every `consumed_<n>` and `attachment_<n>` slot a recorded citation names. An external file, or a `/work` file that no longer holds an original's bytes, has no references, and its `limitations` say that nothing cites or retains it past the step.
 - When process memory cannot hold an opened file, a decoded image, or another reference, the call stops the step as busy rather than returning a partial result; see [limits](/wyrd/reference/verification-runtime-limits/).
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
-- Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
+- The model is offered three fixed tools whatever the Agent selects: `wyrd_search_tools` finds selected tools by words, exact ID, or `source` (`wyrd` or an `Mcp` Card name), `wyrd_describe_tool` returns one tool's exact argument schema, and `wyrd_tool` invokes one with `{"tool": <ID>, "arguments": {...}}`. An Agent that selects no tools is offered none. A registered MCP tool's ID is `<Mcp Card name>.<tool>`.
+- Each of the three requests spends one call of the step's limit, success or failure; an invocation through `wyrd_tool` is not charged again. The execution records the invoked tool, never the control, and only tools the Agent selected can be found or invoked. Code in `code.run` cannot call the controls.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
 - In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files, so a document needs `fs.extract` first. `evidence` view reads `/inputs` lines and JSON values, and an extracted document's original passages.
 
@@ -8410,8 +8411,20 @@ The server serves MCP protocol revision 2026-07-28 over HTTP at `/mcp`; `wyrd mc
 
 ## Discovery
 
-- `tools/list` returns each tool's current input and output JSON Schemas; named shapes below, such as `VerificationRequest`, are those schemas. Unknown argument fields are refused.
-- Read tools and `wyrd.guide` are always listed. Write, revoke, reset, and delete tools are listed only to callers holding their permission. Listing grants nothing.
+`tools/list` returns ten tools to a reader and eleven to a caller holding any write permission:
+
+| Tool | Input → output | Purpose |
+| --- | --- | --- |
+| `wyrd.guide`, `cards.list`, `cards.get`, `bifrost.list_tables`, `bifrost.describe_table`, `bifrost.query`, `verification.get_execution` | Their own shapes below | Direct tools |
+| `wyrd.search_operations` | `{query?, namespace?, effect?, limit?, cursor?}` → `{operations, next_cursor}` | Find operation IDs; `{}` browses every operation the caller can use by ID, 5 per page by default and at most 20 |
+| `wyrd.describe_operation` | `{operation}` → `{operation, description, input_schema, output_schema, effect, invoke_with, scopes, authorization}` | Read one operation's exact schemas and the tool that invokes it |
+| `wyrd.read` | `{operation, arguments}` → the operation's output | Run one read operation |
+| `wyrd.write` | `{operation, arguments}` → the operation's output | Run one write, revoke, reset, or delete operation; listed only to a caller holding a write permission |
+
+- Every operation in the tables below that is not a direct tool runs through `wyrd.read` or `wyrd.write` with its ID as `operation`. A known ID needs no search or describe first.
+- `arguments` must match the operation's `input_schema`; unknown fields are refused. Named shapes below, such as `VerificationRequest`, are those schemas.
+- Search lists a write operation only to a caller holding its permission, and never changes `tools/list`. Discovery grants nothing: each call is authorized when it runs.
+- An MCP host approves `wyrd.write` as one tool, so a host approval covers every write operation the caller's permissions allow.
 - Credentials and secrets are never returned.
 
 ## Agent frameworks
@@ -8573,10 +8586,14 @@ A managed secret is write-only. A credential still referenced by a deployment ca
 
 ## Errors
 
-A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation.
+A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation. A facade refusal is a JSON-RPC invalid-params error whose `data.reason` is one of the first four codes.
 
 | Code | Cause |
 | --- | --- |
+| `operation_unavailable` | `wyrd.read`, `wyrd.write`, or `wyrd.describe_operation` named an unknown operation, a facade tool, or a write the caller cannot use |
+| `wrong_effect` | A write operation was sent to `wyrd.read`, or a read operation to `wyrd.write` |
+| `invalid_arguments` | `arguments` do not match the operation's `input_schema` |
+| `invalid_search` | A search `limit` is out of range or its `cursor` belongs to another query |
 | `WYRD_QUERY_400_INVALID_SYNTAX` | Malformed `cards.list` filter |
 | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | The Run does not exist or the caller cannot read it |
 | `WYRD_EXPERIMENT_409_RUN_CLOSED` | A record or resume named a Run that already ended |

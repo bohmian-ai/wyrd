@@ -10,8 +10,20 @@ The server serves MCP protocol revision 2026-07-28 over HTTP at `/mcp`; `wyrd mc
 
 ## Discovery
 
-- `tools/list` returns each tool's current input and output JSON Schemas; named shapes below, such as `VerificationRequest`, are those schemas. Unknown argument fields are refused.
-- Read tools and `wyrd.guide` are always listed. Write, revoke, reset, and delete tools are listed only to callers holding their permission. Listing grants nothing.
+`tools/list` returns ten tools to a reader and eleven to a caller holding any write permission:
+
+| Tool | Input → output | Purpose |
+| --- | --- | --- |
+| `wyrd.guide`, `cards.list`, `cards.get`, `bifrost.list_tables`, `bifrost.describe_table`, `bifrost.query`, `verification.get_execution` | Their own shapes below | Direct tools |
+| `wyrd.search_operations` | `{query?, namespace?, effect?, limit?, cursor?}` → `{operations, next_cursor}` | Find operation IDs; `{}` browses every operation the caller can use by ID, 5 per page by default and at most 20 |
+| `wyrd.describe_operation` | `{operation}` → `{operation, description, input_schema, output_schema, effect, invoke_with, scopes, authorization}` | Read one operation's exact schemas and the tool that invokes it |
+| `wyrd.read` | `{operation, arguments}` → the operation's output | Run one read operation |
+| `wyrd.write` | `{operation, arguments}` → the operation's output | Run one write, revoke, reset, or delete operation; listed only to a caller holding a write permission |
+
+- Every operation in the tables below that is not a direct tool runs through `wyrd.read` or `wyrd.write` with its ID as `operation`. A known ID needs no search or describe first.
+- `arguments` must match the operation's `input_schema`; unknown fields are refused. Named shapes below, such as `VerificationRequest`, are those schemas.
+- Search lists a write operation only to a caller holding its permission, and never changes `tools/list`. Discovery grants nothing: each call is authorized when it runs.
+- An MCP host approves `wyrd.write` as one tool, so a host approval covers every write operation the caller's permissions allow.
 - Credentials and secrets are never returned.
 
 ## Agent frameworks
@@ -173,10 +185,14 @@ A managed secret is write-only. A credential still referenced by a deployment ca
 
 ## Errors
 
-A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation.
+A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation. A facade refusal is a JSON-RPC invalid-params error whose `data.reason` is one of the first four codes.
 
 | Code | Cause |
 | --- | --- |
+| `operation_unavailable` | `wyrd.read`, `wyrd.write`, or `wyrd.describe_operation` named an unknown operation, a facade tool, or a write the caller cannot use |
+| `wrong_effect` | A write operation was sent to `wyrd.read`, or a read operation to `wyrd.write` |
+| `invalid_arguments` | `arguments` do not match the operation's `input_schema` |
+| `invalid_search` | A search `limit` is out of range or its `cursor` belongs to another query |
 | `WYRD_QUERY_400_INVALID_SYNTAX` | Malformed `cards.list` filter |
 | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | The Run does not exist or the caller cannot read it |
 | `WYRD_EXPERIMENT_409_RUN_CLOSED` | A record or resume named a Run that already ended |

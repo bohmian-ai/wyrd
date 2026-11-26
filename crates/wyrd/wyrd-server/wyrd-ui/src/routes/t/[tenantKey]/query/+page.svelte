@@ -17,6 +17,8 @@
   });
   // Only a same-origin path returns; anything else goes back to Observe.
   const back = $derived(page.url.searchParams.get('back')?.startsWith('/t/') ? page.url.searchParams.get('back')! : `/t/${encodeURIComponent(data.tenant.key)}/observe`);
+  // A query opened from one Service version keeps its population; the run enforces it.
+  const serviceUid = $derived(page.url.searchParams.get('service_uid') ?? '');
   let running = $state<AbortController | undefined>();
   let cancelled = $state(false);
 </script>
@@ -45,6 +47,13 @@
     {:else}
       <p>No binds.</p>
     {/if}
+    {#if serviceUid}
+      <h2>Population</h2>
+      <p>Every scan is restricted to the Service version <code>{serviceUid}</code>: rows whose <code>workload_card_uid</code> is that version, or, without one, whose <code>subject_card_uid</code> is a component it declares. Your own access to each table still applies.</p>
+      {#if form?.population}
+        <p role="status">{form.population.service.kind}/{form.population.service.name} · version {form.population.service.version} · {form.population.component_uids.length} declared component{form.population.component_uids.length === 1 ? '' : 's'}</p>
+      {/if}
+    {/if}
   </section>
 
   <form
@@ -61,6 +70,7 @@
   >
     <input type="hidden" name="sql" value={sql} />
     <input type="hidden" name="params" value={params} />
+    {#if serviceUid}<input type="hidden" name="service_uid" value={serviceUid} />{/if}
     <button class="app-control" type="submit" disabled={running !== undefined}>{running ? 'Running…' : 'Run again'}</button>
     {#if running}
       <button class="app-control" type="button" onclick={() => ((cancelled = true), running?.abort(), (running = undefined))}>Cancel</button>

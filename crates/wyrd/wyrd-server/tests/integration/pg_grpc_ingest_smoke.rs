@@ -1273,6 +1273,7 @@ async fn system_read_authority_reads_only_the_named_table() {
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
             profile: false,
+            row_limit: None,
         };
         async move { caller.run(request).await }
     };

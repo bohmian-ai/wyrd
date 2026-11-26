@@ -1187,8 +1187,14 @@ Content-Type: application/json
 Gateway request, token, concurrency and spending-budget checks use a per-server
 cache of tenant policy, refreshed shared usage and pending local reservations.
 Each server reserves atomically against its local view before provider dispatch.
-Quota admission and accounting do not await PostgreSQL; the existing Gateway
-background lifecycle batches usage writes and refreshes shared state. This
+Admission and settlement run in process memory and never await PostgreSQL on a
+held view. A tenant with no current shared view awaits one read-through load,
+shared by its concurrent calls and bounded by the call's deadline, then is
+admitted or denied as usual. The existing Gateway background lifecycle persists
+shared usage as per-server aggregates (window counts, concurrency leases and one
+absolute spend total per budget subject and period), never per-call rows, and
+refreshes shared state; a usage change another server commits is announced on
+`LISTEN`/`NOTIFY` and reloads that tenant's view in the background. This
 guarantee excludes explicit authentication/token exchanges and administration.
 
 Enforcement across servers is approximate, including monetary budgets. A
@@ -1199,11 +1205,10 @@ preserve tenant isolation and combine server contributions without losing local
 pending reservations or double-counting retried/committed updates. Local
 concurrency releases when execution ends, including stream completion.
 
-Missing usable policy/usage, unhealthy refresh or full pending-accounting state
-refuses quota-covered work before dispatch with retryable
-`503 WYRD_SERVER_503_SERVICE_UNAVAILABLE` until background recovery succeeds.
-Unknown policy is not assumed unrestricted. Cache misses do not substitute a
-synchronous quota-path database read. Buffers and background work remain bounded
+A cache miss never refuses a valid request. A read-through load that storage
+fails, or full pending-accounting state, refuses quota-covered work before
+dispatch with retryable `503 WYRD_SERVER_503_SERVICE_UNAVAILABLE`. Unknown
+policy is not assumed unrestricted. Buffers and background work remain bounded
 under the existing Gateway lifecycle, and normal shutdown drains accepted work;
 an expired shutdown deadline may lose unflushed usage.
 
@@ -2908,6 +2913,10 @@ projections.
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
   `POST /v1/analytics/dashboards/execute`, so one page load is one request.
+- **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
+  with the query it runs, a saved reference resolved to its pinned revision in
+  the same read; the pinned target is authorized and audited like a direct
+  get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
 
 Access rules live in
 [the security posture](./wyrd-security-posture.md#saved-analytics-access).

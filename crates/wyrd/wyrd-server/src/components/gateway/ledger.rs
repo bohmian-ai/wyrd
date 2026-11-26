@@ -46,10 +46,11 @@ use wyrd_spec::gateway::{
     GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope, GatewayQuotaView,
     GatewayUsageAmount, ModelRef, UnknownCostPolicy,
 };
-use wyrd_sql::queries::gateway_admission::GatewayUsageEntry;
 
 use super::service::{encode, internal};
-use super::usage::{BudgetCharge, GatewayUsage, LimitCharge, Outcome, Settled, budget_key};
+use super::usage::{
+    BudgetCharge, BudgetPeriod, GatewayUsage, LimitCharge, Outcome, Settled, budget_key,
+};
 
 /// Identity, policy, and bounds of one call as the ledger sees it.
 #[derive(Debug, Clone, Copy)]
@@ -71,8 +72,6 @@ pub(crate) struct LedgerCall<'s> {
     pub usage_bound: Option<&'s [GatewayUsageAmount]>,
     /// Admission time fixing pricing, limit windows, and budget periods.
     pub admitted_at: DateTime<Utc>,
-    /// Time after which the call's leases lapse.
-    pub expires_at: DateTime<Utc>,
 }
 
 impl<'s> LedgerCall<'s> {
@@ -149,8 +148,6 @@ struct Reservation {
     id: GatewayBudgetReservationId,
     /// Reserved cost.
     reserved: GatewayCost,
-    /// Budget currency.
-    currency: CurrencyCode,
 }
 
 /// One call's priced accounting, computed in memory from its execution.
@@ -355,29 +352,30 @@ impl Accounted {
                 versions: applied.clone(),
             });
         let charged = !admission.holds.is_empty() || !admission.reservations.is_empty();
-        let settlement = charged
-            .then(|| -> Result<Settlement, WyrdError> {
-                let mut settlements = Vec::with_capacity(admission.reservations.len());
-                for reservation in &admission.reservations {
-                    let actual = match &enforced {
+        let settlement = charged.then(|| {
+            let settlements = admission
+                .reservations
+                .iter()
+                .map(|reservation| Settled {
+                    reservation: reservation.id.as_uuid(),
+                    actual: match &enforced {
                         Some((total, ..)) => total.clone(),
                         None if billed => reservation.reserved.clone(),
                         None => GatewayCost::zero(),
-                    };
-                    settlements.push(settlement(call, reservation, &actual, now)?);
-                }
-                let holds = admission
-                    .holds
-                    .iter()
-                    .map(|hold| {
-                        let delta = covered_tokens(&hold.target, &execution.attempts)
-                            .map_or(0, |tokens| tokens - hold.tokens);
-                        (hold.key.clone(), delta)
-                    })
-                    .collect();
-                Ok(Settlement { holds, settlements })
-            })
-            .transpose()?;
+                    },
+                })
+                .collect();
+            let holds = admission
+                .holds
+                .iter()
+                .map(|hold| {
+                    let delta = covered_tokens(&hold.target, &execution.attempts)
+                        .map_or(0, |tokens| tokens - hold.tokens);
+                    (hold.key.clone(), delta)
+                })
+                .collect();
+            Settlement { holds, settlements }
+        });
         Ok(Self {
             entries,
             budget,
@@ -424,13 +422,16 @@ impl<'u> GatewayLedger<'u> {
     /// Returns `GatewayLimitExceeded` with `retry_after_seconds`,
     /// `GatewayCostUnbounded` (also for unbounded token exposure), or
     /// `GatewayBudgetExceeded` when no candidate survives,
-    /// `ServiceUnavailable` when the tenant's usage is not loaded, stale, or
-    /// full, and `Internal` for an entry that violates the ledger contract.
+    /// `ServiceUnavailable` when the tenant's usage capacity or unsettled
+    /// reservations are full, and `Internal` for a budget period out of
+    /// range. Returns `None`, charging nothing, when a covering limit or
+    /// budget needs the tenant's shared usage view and it is not loaded or
+    /// stale: await [`GatewayUsage::ready`] and admit again.
     pub(crate) fn admit(
         &self,
         call: &LedgerCall<'_>,
         plan: &mut CallPlan,
-    ) -> Result<Admission, WyrdError> {
+    ) -> Result<Option<Admission>, WyrdError> {
         let now = call.admitted_at;
         let mut limits = Vec::new();
         let governance = &call.snapshot.governance;
@@ -525,7 +526,7 @@ impl<'u> GatewayLedger<'u> {
                 reservations.extend(reservation);
             }
             if charges.is_empty() && budget_charges.is_empty() {
-                return Ok(Admission::default());
+                return Ok(Some(Admission::default()));
             }
 
             let window = minute_start(now);
@@ -533,8 +534,9 @@ impl<'u> GatewayLedger<'u> {
                 .usage
                 .admit(call.tenant, window, &charges, budget_charges)?
             {
+                Outcome::Unready => return Ok(None),
                 Outcome::Admitted => {
-                    return Ok(Admission {
+                    return Ok(Some(Admission {
                         leases: charges
                             .iter()
                             .filter(|charge| charge.lease)
@@ -551,7 +553,7 @@ impl<'u> GatewayLedger<'u> {
                             })
                             .collect(),
                         reservations,
-                    });
+                    }));
                 }
                 Outcome::BudgetExceeded => return Err(budget_exceeded()),
                 Outcome::Exhausted(keys) => {
@@ -717,7 +719,11 @@ fn reservation(
     let (period_start, period_end) = period_bounds(budget.period, call.admitted_at)
         .ok_or_else(|| internal("budget period is out of range"))?;
     let mut charge = BudgetCharge {
-        key: budget_key(&budget.subject, period_start, period_end),
+        period: BudgetPeriod {
+            subject: budget.subject.clone(),
+            start: period_start,
+            end: period_end,
+        },
         amount: GatewayCost::from_decimal(&budget.amount),
         reserve: reserve.clone(),
         reservation: None,
@@ -728,67 +734,9 @@ fn reservation(
     let reservation = Reservation {
         id: GatewayBudgetReservationId::new_v7(),
         reserved: reserve.clone(),
-        currency: budget.currency.clone(),
     };
-    let entry_id = GatewayAccountingEntryId::new_v7();
-    let entry = GatewayAccountingEntryV1::BudgetReservationCreated {
-        entry_id,
-        reservation_id: reservation.id,
-        call_id: call.call_id,
-        data_tenant_id: call.tenant,
-        subject: budget.subject.clone(),
-        reserved_cost: reserve.to_decimal(),
-        currency: budget.currency.clone(),
-        created_at: call.admitted_at,
-        period_start,
-        period_end,
-        expires_at: call.expires_at,
-    };
-    entry.validate().map_err(internal)?;
-    charge.reservation = Some((
-        reservation.id.as_uuid(),
-        GatewayUsageEntry {
-            entry_id: entry_id.as_uuid(),
-            call_id: call.call_id.as_uuid(),
-            kind: "budget_reservation_created",
-            entry: encode(&entry)?,
-        },
-    ));
+    charge.reservation = Some(reservation.id.as_uuid());
     Ok((charge, Some(reservation)))
-}
-
-/// The settlement entry of `reservation` at `actual` cost.
-///
-/// # Errors
-/// Returns `Internal` when the entry violates the ledger contract.
-fn settlement(
-    call: &LedgerCall<'_>,
-    reservation: &Reservation,
-    actual: &GatewayCost,
-    now: DateTime<Utc>,
-) -> Result<Settled, WyrdError> {
-    let entry_id = GatewayAccountingEntryId::new_v7();
-    let entry = GatewayAccountingEntryV1::BudgetReservationSettled {
-        entry_id,
-        reservation_id: reservation.id,
-        call_id: call.call_id,
-        data_tenant_id: call.tenant,
-        actual_cost: actual.to_decimal(),
-        released_cost: reservation.reserved.saturating_sub(actual).to_decimal(),
-        currency: reservation.currency.clone(),
-        settled_at: now,
-    };
-    entry.validate().map_err(internal)?;
-    Ok(Settled {
-        reservation: reservation.id.as_uuid(),
-        actual: actual.clone(),
-        entry: GatewayUsageEntry {
-            entry_id: entry_id.as_uuid(),
-            call_id: call.call_id.as_uuid(),
-            kind: "budget_reservation_settled",
-            entry: encode(&entry)?,
-        },
-    })
 }
 
 /// True when a limit applies to `principal`.

@@ -13,7 +13,7 @@ use crate::SqlError;
 use crate::queries::oracle_reader_authority::{
     BIFROST_CATALOG_NAME, BifrostTableMaintenanceAuthority,
 };
-use crate::row_types::olap_catalog::BifrostTableRow;
+use crate::row_types::olap_catalog::{BifrostTableListingRow, BifrostTableRow};
 use crate::row_types::oracle_reader_authority::TableAuthorityIdentity;
 
 // ── vala.bifrost_tables ──────────────────────────────────────────────────────
@@ -192,6 +192,41 @@ pub async fn registered_physical_layout(
     .map_err(SqlError::from)
 }
 
+/// List one bounded page of the current tenant's registrations, in byte
+/// order of their FQN: those whose FQN starts with `prefix` and sorts after
+/// `after`, at most `limit` of them, compact columns only.
+///
+/// One range scan of `bifrost_tables_fqn_bytes_idx`; an empty `prefix` or
+/// `after` bounds nothing.
+///
+/// # Errors
+/// Returns [`SqlError`] when the query fails.
+pub async fn list_table_page(
+    conn: &mut TenantConn<'_>,
+    prefix: &str,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<BifrostTableListingRow>, SqlError> {
+    sqlx::query_as::<_, BifrostTableListingRow>(
+        r#"
+        SELECT table_uid, fqn, fingerprint, status, registered_at, updated_at
+          FROM vala.bifrost_tables
+         WHERE data_tenant_id = wyrd.current_tenant()
+           AND fqn COLLATE "C" >= $1
+           AND fqn COLLATE "C" < $1 || chr(1114111)
+           AND fqn COLLATE "C" > $2
+         ORDER BY fqn COLLATE "C"
+         LIMIT $3
+        "#,
+    )
+    .bind(prefix)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}
+
 /// List all `vala.bifrost_tables` rows visible to the current tenant bind.
 ///
 /// # Errors
@@ -206,6 +241,42 @@ pub async fn list_tables_for_tenant(
                sub_principal_id, act_principal_id
           FROM vala.bifrost_tables
         ",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}
+
+/// One registered table of the bound tenant and its current catalog pointer.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TableMetadataLocation {
+    /// Registered logical namespace, such as `bifrost.datasets`.
+    pub namespace_name: String,
+    /// Registered table name.
+    pub table_name: String,
+    /// Location of the table's current metadata document; `None` when the
+    /// catalog holds no pointer for it.
+    pub metadata_location: Option<String>,
+}
+
+/// Every registered table of the tenant `conn` binds, with its current
+/// catalog pointer, in one statement ordered by namespace and name.
+///
+/// The pointers are joined as a set through the tenant-derived definer
+/// `vala.bifrost_table_metadata_locations`, so the statement's cost never
+/// includes a pointer read per table, and no hot candidate or publication
+/// revision is read. Callers that only measure committed snapshots use this
+/// instead of a query cut.
+///
+/// # Errors
+/// Returns [`SqlError`] when the statement fails, including when the runtime
+/// catalog relation does not exist yet.
+pub async fn list_table_metadata_locations(
+    conn: &mut TenantConn<'_>,
+) -> Result<Vec<TableMetadataLocation>, SqlError> {
+    sqlx::query_as::<_, TableMetadataLocation>(
+        "SELECT namespace_name, table_name, metadata_location \
+           FROM vala.bifrost_table_metadata_locations()",
     )
     .fetch_all(&mut **conn.transaction())
     .await

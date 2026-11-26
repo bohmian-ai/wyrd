@@ -412,12 +412,41 @@ fn prepared(snapshot: &GatewayTenantSnapshot, credential: &str) -> Option<String
     let credential = snapshot
         .credential(&credential_name(credential))
         .expect("admitted");
-    let GatewayCredentialSource::ManagedSecret { secret, .. } = &credential.source else {
+    let GatewayCredentialSource::ManagedSecret { secret } = &credential.source else {
         panic!("managed source");
     };
     secret
-        .as_ref()
+        .result()
+        .and_then(Result::ok)
         .map(|secret| secret.expose_secret().to_owned())
+}
+
+/// Loads `tenant`'s snapshot fresh from storage and opens its managed
+/// secrets with `kms`, as the background reload does.
+///
+/// # Panics
+/// Panics when the load fails.
+async fn opened(
+    fixture: &PgFixture,
+    tenant: DataTenantId,
+    kms: &Arc<WyrdKms>,
+) -> GatewayTenantSnapshot {
+    let catalogs = Arc::new(super::GatewayPriceCatalogs::new(
+        crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+    ));
+    let (snapshot, preparations) = super::service::load_snapshot(
+        fixture.wyrd_postgres(),
+        &gateway_config(tenant),
+        tenant,
+        &catalogs,
+    )
+    .await
+    .expect("a fresh load reads the stored envelope");
+    let snapshots = super::GatewaySnapshots::new(Some(Arc::clone(kms)), catalogs);
+    for preparation in &preparations {
+        snapshots.open(preparation).await;
+    }
+    snapshot
 }
 
 /// Reads the persisted credential row of `name` as `(json, ciphertext)`,
@@ -615,17 +644,7 @@ async fn gateway_managed_secret_renewal_keeps_the_key_and_loses_races() {
     let (row, after) = stored_credential(&fixture, tenant, "managed").await;
     assert!(!row.contains(SUBMITTED), "the row never holds plaintext");
     assert_ne!(after, before, "the envelope is resealed under a fresh DEK");
-    let (snapshot, _) = super::service::load_snapshot(
-        fixture.wyrd_postgres(),
-        &gateway_config(tenant),
-        tenant,
-        Some(&kms),
-        &super::GatewayPriceCatalogs::new(
-            crate::config::GatewayPriceCatalogConfig::offline_for_test(),
-        ),
-    )
-    .await
-    .expect("a fresh load opens the stored envelope");
+    let snapshot = opened(&fixture, tenant, &kms).await;
     assert_eq!(prepared(&snapshot, "managed").as_deref(), Some(SUBMITTED));
 
     // The replacement seals through an undelayed key service, so it commits
@@ -652,17 +671,7 @@ async fn gateway_managed_secret_renewal_keeps_the_key_and_loses_races() {
         matches!(lost, Err(WyrdError::GatewayResourceConflict { .. })),
         "the renewal loses to the replacement: {lost:?}"
     );
-    let (snapshot, _) = super::service::load_snapshot(
-        fixture.wyrd_postgres(),
-        &gateway_config(tenant),
-        tenant,
-        Some(&kms),
-        &super::GatewayPriceCatalogs::new(
-            crate::config::GatewayPriceCatalogConfig::offline_for_test(),
-        ),
-    )
-    .await
-    .expect("a fresh load opens the stored envelope");
+    let snapshot = opened(&fixture, tenant, &kms).await;
     assert_eq!(prepared(&snapshot, "managed").as_deref(), Some(REPLACED));
 
     let encrypts = transit.requests("encrypt").await;

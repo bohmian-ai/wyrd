@@ -1133,11 +1133,14 @@ mod tests {
 
     /// Physical schema the fixture member is staged and merged under.
     pub(super) fn runtime_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]))
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]))
     }
 
     /// Freezes one bucket of `rows` rows for the fixture tenant and shard.
@@ -1148,16 +1151,14 @@ mod tests {
     /// schema.
     pub(super) fn frozen_member(tenant: DataTenantId, rows: i64, shard: u8) -> FrozenMemtable {
         let schema = runtime_schema();
-        let record = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(
-                TimestampMicrosecondArray::from_iter_values(
-                    (0..rows).map(|row| row * 2 + i64::from(shard)),
-                )
-                .with_timezone("+00:00"),
-            )],
-        )
-        .expect("fixture member batch");
+        let times: arrow::array::ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(
+                (0..rows).map(|row| row * 2 + i64::from(shard)),
+            )
+            .with_timezone("+00:00"),
+        );
+        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
+            .expect("fixture member batch");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&record);
         FrozenMemtable {
             seal_id: u64::from(shard),

@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use sqlx::Error as SqlxError;
 use wyrd_gateway::{
     GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot,
-    ManagedSecretBinding, PriceBook,
+    ManagedSecretBinding, ManagedSecretPreparation, PriceBook,
 };
-use wyrd_kms::{KmsError, WyrdKms};
+use wyrd_kms::WyrdKms;
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
@@ -46,6 +46,7 @@ use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
 use super::GatewayPriceCatalogs;
 use super::ledger::GatewayLedger;
+use super::snapshots::SecretPreparation;
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::config::GatewayConfig;
@@ -780,12 +781,15 @@ impl<'a> GatewayAdministration<'a> {
     /// for every model the tenant prices or lists on a deployment, quota
     /// consumption, deployment cooldown, and metadata recording health.
     ///
-    /// Reads memory and the cached snapshot only; no provider or catalog is
-    /// contacted. Values the replica does not hold are null.
+    /// Reads memory and the cached snapshot, reading each through once on a
+    /// miss, including the shared usage view of a tenant with limits or
+    /// budgets; no provider or catalog is contacted. Values the replica does
+    /// not hold are null.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:read`, and
-    /// `ServiceUnavailable` or `Internal` when the snapshot cannot load.
+    /// `ServiceUnavailable` or `Internal` when the snapshot or usage view
+    /// cannot load.
     pub async fn status(&self, caller: &Caller) -> Result<GatewayStatusView, WyrdError> {
         audit::authorize(
             self.state,
@@ -800,6 +804,9 @@ impl<'a> GatewayAdministration<'a> {
         let now = chrono::Utc::now();
         let active = gateway.catalogs().active();
         let governance = &snapshot.governance;
+        if !governance.limits.is_empty() || !governance.budgets.is_empty() {
+            gateway.usage().ready(self.postgres.wyrd(), tenant).await?;
+        }
         let analytics = PriceBook::new(governance, &snapshot.deployments, active.as_deref());
         let enforcement = PriceBook::new(
             governance,
@@ -1184,12 +1191,11 @@ struct StoredCredential {
 /// the operator reference and external secrets only their opaque backend
 /// reference.
 ///
-/// With `kms`, each managed secret's envelope is opened after the statement's
-/// transaction commits, so no key-service wait holds a connection or lock;
-/// without it, managed secrets stay unprepared. The price catalog revision
-/// the governance policy pins is resolved from `catalogs`, so admission
-/// values enforcement without reading storage. Returns the snapshot and
-/// whether an open failed retryably, so the caller can load again.
+/// Each managed secret is returned pending with the envelope its caller
+/// opens once the statement's transaction has committed, so no key-service
+/// wait holds a connection or lock. The price catalog revision the
+/// governance policy pins is resolved from `catalogs`, so admission values
+/// enforcement without reading storage.
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` when storage fails and `Internal` when a
@@ -1198,9 +1204,8 @@ pub(super) async fn load_snapshot(
     postgres: &WyrdPostgres,
     config: &GatewayConfig,
     tenant: DataTenantId,
-    kms: Option<&WyrdKms>,
     catalogs: &GatewayPriceCatalogs,
-) -> Result<(GatewayTenantSnapshot, bool), WyrdError> {
+) -> Result<(GatewayTenantSnapshot, Vec<SecretPreparation>), WyrdError> {
     let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
     let row = gateway_snapshot(&mut conn).await.map_err(unavailable)?;
     conn.commit().await.map_err(unavailable)?;
@@ -1211,13 +1216,11 @@ pub(super) async fn load_snapshot(
         Some(revision) => catalogs.pinned(postgres, revision).await?,
         None => None,
     };
-    let mut retry = false;
-    let mut credentials = Vec::with_capacity(stored.len());
-    for credential in stored {
-        let (snapshot, retryable) = credential_snapshot(config, tenant, kms, credential).await;
-        retry |= retryable;
-        credentials.push(snapshot);
-    }
+    let mut preparations = Vec::new();
+    let credentials = stored
+        .into_iter()
+        .map(|credential| credential_snapshot(config, tenant, credential, &mut preparations))
+        .collect();
     Ok((
         GatewayTenantSnapshot {
             deployments: decode(row.deployments)?,
@@ -1227,23 +1230,20 @@ pub(super) async fn load_snapshot(
             capture: capture_from(row.capture)?,
             enforcement_prices,
         },
-        retry,
+        preparations,
     ))
 }
 
 /// Builds one credential's runtime resolution inputs, attaching the
 /// operator reference and the assignment the resolver re-checks before
-/// dispatch, and opening a managed secret with `kms` when given.
-///
-/// Returns the snapshot and whether its managed secret failed to open
-/// retryably. A refused envelope stays unprepared and resolves as
-/// unavailable; other credentials are unaffected.
-async fn credential_snapshot(
+/// dispatch. A managed secret is pending, and its envelope is pushed onto
+/// `preparations` for the caller to open.
+fn credential_snapshot(
     config: &GatewayConfig,
     tenant: DataTenantId,
-    kms: Option<&WyrdKms>,
     stored: StoredCredential,
-) -> (GatewayCredentialSnapshot, bool) {
+    preparations: &mut Vec<SecretPreparation>,
+) -> GatewayCredentialSnapshot {
     let StoredCredential {
         name,
         provider,
@@ -1252,7 +1252,6 @@ async fn credential_snapshot(
         secret_ciphertext,
     } = stored;
     let assignment = config.assignment(&source).cloned();
-    let mut retry = false;
     let source = match source {
         ProviderCredentialSourceView::Environment { binding } => {
             GatewayCredentialSource::Environment {
@@ -1267,40 +1266,24 @@ async fn credential_snapshot(
             GatewayCredentialSource::ExternalSecret { backend, reference }
         }
         ProviderCredentialSourceView::ManagedSecret => {
-            let mut secret = None;
-            if let Some(kms) = kms {
-                let binding = ManagedSecretBinding {
-                    tenant,
-                    name: &name,
-                    provider: &provider,
-                };
-                match binding.open(kms, &sealed(secret_ciphertext)).await {
-                    Ok(opened) => secret = Some(opened),
-                    Err(error) => {
-                        retry = matches!(error, KmsError::Unavailable { .. });
-                        tracing::warn!(
-                            tenant = %tenant.as_uuid(), credential = %name, %error,
-                            "gateway managed secret could not be prepared"
-                        );
-                    }
-                }
-            }
-            GatewayCredentialSource::ManagedSecret {
-                secret,
-                pending: retry,
-            }
+            let secret = Arc::new(ManagedSecretPreparation::pending());
+            preparations.push(SecretPreparation {
+                tenant,
+                name: name.clone(),
+                provider: provider.clone(),
+                envelope: sealed(secret_ciphertext),
+                secret: Arc::clone(&secret),
+            });
+            GatewayCredentialSource::ManagedSecret { secret }
         }
     };
-    (
-        GatewayCredentialSnapshot {
-            name,
-            provider,
-            state,
-            source,
-            assignment,
-        },
-        retry,
-    )
+    GatewayCredentialSnapshot {
+        name,
+        provider,
+        state,
+        source,
+        assignment,
+    }
 }
 
 /// Decodes the envelope of a managed secret from its snapshot column.

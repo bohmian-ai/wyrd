@@ -240,6 +240,7 @@ async fn query_rows(
             sql: sql.to_owned(),
             deadline_ms: Some(60_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .expect("the public query starts");
@@ -451,6 +452,7 @@ async fn assert_empty_table_reads_cleanly(server: &wyrd_testing::WyrdTestServer)
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(60_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .expect("empty public query starts");
@@ -578,6 +580,7 @@ async fn scribe_undialable_private_peer_degrades_live_coverage() {
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(5_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .expect("a known live loss does not refuse the query");
@@ -1093,6 +1096,7 @@ async fn read_correlation(
             sql: sql.clone(),
             deadline_ms: Some(120_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
@@ -1764,6 +1768,7 @@ async fn mixed_runtime_specifications_preserve_rows_and_pins() {
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(120_000),
             profile: false,
+            row_limit: None,
         })
         .await
     {
@@ -1914,6 +1919,7 @@ async fn attributed_documents(
             ),
             deadline_ms: Some(120_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .expect("the public query starts");

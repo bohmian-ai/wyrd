@@ -1,9 +1,11 @@
 <!--
   The schema browser: the tables this viewer may query, by namespace, and a
   table's columns once it is opened. A table's own fields list apart from the
-  Wyrd envelope the server adds. The filter matches table names and the
-  columns of tables already described; the table the SQL reads is marked.
-  Opening a table not yet described asks the host to describe it, once.
+  Wyrd envelope the server adds. The filter matches the listed tables'
+  names and the columns of tables already described; submitting it asks the
+  host for the tables whose `namespace.table` starts with it, and More tables
+  asks for the next page. The table the SQL reads is marked. Opening a table
+  not yet described asks the host to describe it, once.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -15,14 +17,22 @@
     problem,
     described,
     queried,
-    ondescribe
+    more,
+    ondescribe,
+    onsearch,
+    onmore
   }: {
     namespaces: readonly { readonly namespace: string; readonly tables: readonly string[] }[];
     problem?: Problem;
     /** Described tables by `namespace.table`: their columns, a refusal, or `loading`. */
     described: Readonly<Record<string, DescribedColumns | Problem | 'loading'>>;
     queried?: string;
+    /** Whether the server holds tables after the last one listed. */
+    more: boolean;
     ondescribe: (namespace: string, name: string) => void;
+    /** Read the first page of tables whose `namespace.table` starts with the submitted text. */
+    onsearch: (text: string) => void;
+    onmore: () => void;
   } = $props();
 
   let search = $state('');
@@ -49,7 +59,7 @@
             const keep = (column: readonly [string, string, string]) => !needle || column[0].includes(needle);
             return { name, key, fields: columns?.fields.filter(keep) ?? [], envelope: columns?.envelope.filter(keep) ?? [], count: columns ? columns.fields.length + columns.envelope.length : undefined };
           })
-          .filter((table) => !needle || table.name.includes(needle) || table.fields.length + table.envelope.length > 0)
+          .filter((table) => !needle || table.key.includes(needle) || table.fields.length + table.envelope.length > 0)
       }))
       .filter((ns) => ns.tables.length)
   );
@@ -61,7 +71,16 @@
 </script>
 
 <div class="side-h"><span class="h">Schema</span><span class="vs">bifrost</span></div>
-<label class="search"><span class="sr-only">Filter tables and columns</span><input class="mono" placeholder="Filter tables and columns" bind:value={search} /></label>
+<form
+  class="search"
+  role="search"
+  onsubmit={(event) => {
+    event.preventDefault();
+    onsearch(search.trim());
+  }}
+>
+  <label><span class="sr-only">Filter tables and columns; Enter searches every table by namespace.table</span><input class="mono" placeholder="Filter, or Enter to search tables" bind:value={search} /></label>
+</form>
 <div class="tree" role="tree" aria-label="bifrost tables">
   {#if problem}
     <EmptyState state={problem.status === 401 || problem.status === 403 ? 'denied' : 'error'} {problem} />
@@ -106,6 +125,9 @@
       </div>
     {/if}
   {/each}
+  {#if more && !problem}
+    <button class="tn more" type="button" onclick={onmore}>More tables</button>
+  {/if}
 </div>
 
 <style>
@@ -119,6 +141,9 @@
   .search {
     padding: 8px 10px;
     border-bottom: 1px solid var(--border-soft);
+  }
+  .search label {
+    display: block;
   }
   .search input {
     width: 100%;
@@ -169,6 +194,10 @@
   .tbl.on {
     background: var(--declare-soft);
     color: var(--declare);
+  }
+  .more {
+    color: var(--declare);
+    font-family: var(--font-sans);
   }
   .col {
     cursor: default;

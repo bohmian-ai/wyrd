@@ -66,6 +66,7 @@ fn request(sql: &str) -> BifrostQueryRequest {
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
         profile: false,
+        row_limit: None,
     }
 }
 
@@ -1169,6 +1170,7 @@ async fn prove_public_activation() -> Result<(), JourneyError> {
         sql: analytical_sql.clone(),
         deadline_ms: Some(2_000),
         profile: false,
+        row_limit: None,
     };
     match run_public_request(&client, &queued).await {
         Err(error) if error.to_string().contains("query execution timed out") => {}

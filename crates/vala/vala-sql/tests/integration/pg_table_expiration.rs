@@ -7,13 +7,18 @@ mod pg_tests {
     };
     use vala_sql::queries::olap_catalog::upsert_table;
     use vala_sql::queries::table_expiration::{
-        clear, earliest_cutoff, get_registered, list_registered, put,
+        clear, earliest_cutoff, get_registered, list_expirable_page, put,
     };
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::Attribution;
     use wyrd_spec::vala::expiration::ExpirationHorizon;
     use wyrd_sql::TenantConn;
+
+    use crate::pg_scribe_batch_commits::pg_tests::StatementLog;
+
+    /// The caller-registered namespace prefix every dataset name starts with.
+    const DATASETS: &str = "bifrost.datasets.";
 
     /// Registers `fqn` for `tenant` with the default hourly layout.
     async fn register(fixture: &PgFixture, tenant: DataTenantId, uid: u8, fqn: &str) {
@@ -92,7 +97,9 @@ mod pg_tests {
         let mut a = TenantConn::acquire(fixture.app_pool(), tenant_a)
             .await
             .expect("a");
-        let listed = list_registered(&mut a).await.expect("list a");
+        let listed = list_expirable_page(&mut a, &[], DATASETS, "", 10)
+            .await
+            .expect("list a");
         assert_eq!(
             listed
                 .iter()
@@ -158,9 +165,11 @@ mod pg_tests {
         let mut a = TenantConn::acquire(fixture.app_pool(), tenant_a)
             .await
             .expect("a");
-        clear(&mut a, "bifrost.datasets.events")
-            .await
-            .expect("clear");
+        assert!(
+            clear(&mut a, "bifrost.datasets.events")
+                .await
+                .expect("clear")
+        );
         a.commit().await.expect("commit clear");
         assert!(
             list_expiration_candidates_for_operator(fixture.operator_pool(), &[])
@@ -168,6 +177,182 @@ mod pg_tests {
                 .expect("operator candidates after clear")
                 .is_empty()
         );
+    }
+
+    /// Seeds one tenant with a fresh id and returns it.
+    async fn tenant(fixture: &PgFixture) -> DataTenantId {
+        let tenant = DataTenantId::new_v7();
+        fixture
+            .seed_additional_tenant_with_uuid(tenant, &format!("t-{}", tenant.as_uuid().simple()))
+            .await
+            .expect("seed tenant");
+        tenant
+    }
+
+    /// The listing pages through only the tenant's active eligible tables in
+    /// name order, one statement and at most `limit` rows per page, with
+    /// eligibility applied before the limit: retained built-ins, inactive
+    /// registrations and another tenant's tables never fill a page.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a page exceeds its limit, costs more than one statement,
+    /// skips or repeats a table, or lists an ineligible one.
+    #[tokio::test]
+    async fn expirable_tables_page_in_one_bounded_statement() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let (mine, other) = (tenant(&fixture).await, tenant(&fixture).await);
+        let names = (0..7_u8)
+            .map(|index| format!("bifrost.datasets.d{index}"))
+            .collect::<Vec<_>>();
+        for (uid, fqn) in names.iter().enumerate() {
+            register(&fixture, mine, u8::try_from(uid).expect("uid") + 1, fqn).await;
+        }
+        register(&fixture, mine, 20, "bifrost.datasets.d3_gone").await;
+        register(&fixture, mine, 21, "bifrost.audit.usage_hourly").await;
+        register(&fixture, mine, 22, "bifrost.traces.spans").await;
+        register(&fixture, other, 30, "bifrost.datasets.d35").await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), mine)
+            .await
+            .expect("tenant connection");
+        sqlx::query(
+            "UPDATE vala.bifrost_tables SET status = 'deprecated' WHERE fqn = 'bifrost.datasets.d3_gone'",
+        )
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("deprecate one registration");
+        conn.commit().await.expect("commit deprecation");
+
+        let builtins = ["bifrost.audit.usage_hourly".to_owned()];
+        let mut seen = Vec::new();
+        let mut after = String::new();
+        loop {
+            let mut conn = TenantConn::acquire(fixture.app_pool(), mine)
+                .await
+                .expect("tenant connection");
+            let (page, log) = StatementLog::capture(list_expirable_page(
+                &mut conn, &builtins, DATASETS, &after, 3,
+            ))
+            .await;
+            let page = page.expect("page");
+            assert_eq!(log.count(""), 1, "one statement per page");
+            assert!(page.len() <= 3, "a page holds at most its limit");
+            seen.extend(page.iter().map(|row| row.fqn.clone()));
+            match page.last() {
+                Some(last) if page.len() == 3 => after.clone_from(&last.fqn),
+                _ => break,
+            }
+        }
+        let mut expected = vec!["bifrost.audit.usage_hourly".to_owned()];
+        expected.extend(names);
+        assert_eq!(
+            seen, expected,
+            "each eligible active table once, in name order"
+        );
+    }
+
+    /// Set and clear each cost one statement that also checks the table's
+    /// active registration, so an unregistered or another tenant's table
+    /// changes nothing and a registered table with no policy still clears.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a write costs more than one statement or reaches a table
+    /// the tenant has not actively registered.
+    #[tokio::test]
+    async fn writes_check_the_registration_in_their_one_statement() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let (mine, other) = (tenant(&fixture).await, tenant(&fixture).await);
+        register(&fixture, mine, 1, "bifrost.datasets.events").await;
+        register(&fixture, other, 2, "bifrost.datasets.theirs").await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), mine)
+            .await
+            .expect("tenant connection");
+        for horizon in [ExpirationHorizon::days(30), ExpirationHorizon::months(2)] {
+            let (stored, log) =
+                StatementLog::capture(put(&mut conn, "bifrost.datasets.events", horizon)).await;
+            assert_eq!(
+                stored.expect("put").map(|policy| policy.horizon),
+                Some(horizon)
+            );
+            assert_eq!(log.count(""), 1, "set and overwrite are one statement");
+        }
+        for unregistered in ["bifrost.datasets.missing", "bifrost.datasets.theirs"] {
+            let (stored, log) =
+                StatementLog::capture(put(&mut conn, unregistered, ExpirationHorizon::days(1)))
+                    .await;
+            assert_eq!(stored.expect("put"), None, "{unregistered} stores nothing");
+            assert_eq!(log.count(""), 1);
+            let (cleared, log) = StatementLog::capture(clear(&mut conn, unregistered)).await;
+            assert!(!cleared.expect("clear"), "{unregistered} is not found");
+            assert_eq!(log.count(""), 1);
+        }
+        for _ in 0..2 {
+            let (cleared, log) =
+                StatementLog::capture(clear(&mut conn, "bifrost.datasets.events")).await;
+            assert!(
+                cleared.expect("clear"),
+                "a registered table clears, policy or not"
+            );
+            assert_eq!(
+                log.count(""),
+                1,
+                "clear and repeated clear are one statement"
+            );
+        }
+        let left = get_registered(&mut conn, "bifrost.datasets.events")
+            .await
+            .expect("read back")
+            .expect("registered");
+        assert_eq!(left.policy, None);
+        conn.commit().await.expect("commit");
+    }
+
+    /// A write racing an uncommitted status change that holds the
+    /// registration row lock stores nothing once that change deactivates the
+    /// table, whether the write waited on the lock or arrived after it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a policy is created for a table deactivated before the
+    /// write could lock it.
+    #[tokio::test]
+    async fn a_write_cannot_outlive_a_concurrent_deactivation() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let mine = tenant(&fixture).await;
+        register(&fixture, mine, 1, "bifrost.datasets.events").await;
+        let mut deactivating = TenantConn::acquire(fixture.app_pool(), mine)
+            .await
+            .expect("tenant connection");
+        sqlx::query(
+            "UPDATE vala.bifrost_tables SET status = 'quarantined' WHERE fqn = 'bifrost.datasets.events'",
+        )
+        .execute(&mut **deactivating.transaction())
+        .await
+        .expect("deactivate, holding the row lock");
+        let mut writer = TenantConn::acquire(fixture.app_pool(), mine)
+            .await
+            .expect("tenant connection");
+        let (stored, committed) = tokio::join!(
+            put(
+                &mut writer,
+                "bifrost.datasets.events",
+                ExpirationHorizon::days(7)
+            ),
+            deactivating.commit()
+        );
+        committed.expect("commit deactivation");
+        assert_eq!(
+            stored.expect("put"),
+            None,
+            "a deactivated table takes no policy"
+        );
+        assert!(
+            !clear(&mut writer, "bifrost.datasets.events")
+                .await
+                .expect("clear")
+        );
+        writer.commit().await.expect("commit");
     }
 
     /// Reads `PostgreSQL`'s `statement_timestamp()`.

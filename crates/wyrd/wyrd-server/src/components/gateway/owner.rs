@@ -16,6 +16,9 @@ use wyrd_gateway::GatewayEngine;
 use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
+use super::catalog::CATALOG_CHANNEL;
+use super::snapshots::{CARD_CHANNEL, SNAPSHOT_CHANNEL};
+use super::usage::USAGE_CHANNEL;
 use super::{
     GatewayApiKeys, GatewayPriceCatalogs, GatewayRecorder, GatewaySnapshots, GatewayUsage,
 };
@@ -41,8 +44,9 @@ pub struct Gateway {
     /// [`Self::refresh_worker`].
     usage: Arc<GatewayUsage>,
     /// Tokens exchanged for Wyrd API keys presented to public gateway
-    /// ingress, reused per key for at most 60 seconds.
-    api_keys: GatewayApiKeys,
+    /// ingress, reused per key for at most 60 seconds and evicted by the
+    /// authorization listener.
+    api_keys: Arc<GatewayApiKeys>,
     /// Per-tenant call metadata recording health on this replica.
     recorder: GatewayRecorder,
     /// Price catalog revisions, refreshed by [`Self::refresh_worker`] and
@@ -66,7 +70,7 @@ impl Gateway {
             snapshots: Arc::new(GatewaySnapshots::new(kms, Arc::clone(&catalogs))),
             catalogs,
             usage: Arc::default(),
-            api_keys: GatewayApiKeys::default(),
+            api_keys: Arc::default(),
             recorder: GatewayRecorder::default(),
             tasks: TaskTracker::new(),
         }
@@ -155,7 +159,7 @@ impl Gateway {
     }
 
     /// The API-key exchange cache of public gateway ingress.
-    pub(crate) const fn api_keys(&self) -> &GatewayApiKeys {
+    pub(crate) const fn api_keys(&self) -> &Arc<GatewayApiKeys> {
         &self.api_keys
     }
 
@@ -166,9 +170,19 @@ impl Gateway {
     }
 
     /// The gateway's background work over `postgres` until `shutdown`: the
-    /// snapshot invalidation listener, snapshot reloads, quota usage
-    /// persistence and refresh, and price catalog refresh. Snapshots serve only while the listener
-    /// listens.
+    /// snapshot invalidation listener, snapshot reloads, managed-secret
+    /// preparation for remote miss loads, quota usage persistence and
+    /// refresh, and price catalog refresh. Snapshots serve
+    /// only while the listener listens.
+    ///
+    /// A Card listener on [`CARD_CHANNEL`] drops a named tenant's cached Card
+    /// kinds and its API-key exchanges that selected a workload root; a
+    /// payload naming no tenant, or a listener reset, drops them all. A
+    /// catalog listener on [`CATALOG_CHANNEL`] queues adoption of the latest
+    /// stored price catalog revision on each change and reconnect, and a
+    /// usage listener on [`USAGE_CHANNEL`] makes a tenant's shared usage view
+    /// due for a read when another server's usage of it commits, and every
+    /// retained tenant's on reconnect.
     pub(crate) fn refresh_worker(
         &self,
         postgres: &WyrdPostgres,
@@ -179,6 +193,7 @@ impl Gateway {
         let snapshots = Arc::clone(&self.snapshots);
         let usage = Arc::clone(&self.usage);
         let catalogs = Arc::clone(&self.catalogs);
+        let api_keys = Arc::clone(&self.api_keys);
         (
             "gateway_snapshot_cache",
             Box::pin(async move {
@@ -194,12 +209,41 @@ impl Gateway {
                         }
                     }
                 };
+                // One connection hears every Gateway cache's channel, so
+                // snapshots serve only while all of them are heard.
+                let listener = postgres
+                    .listener(SNAPSHOT_CHANNEL)
+                    .with_channel(CARD_CHANNEL)
+                    .with_channel(CATALOG_CHANNEL)
+                    .with_channel(USAGE_CHANNEL);
+                let changes = listener.watch_channels(
+                    shutdown.clone(),
+                    |live| {
+                        snapshots.reset(live);
+                        snapshots.cards_listening(live);
+                        api_keys.evict_all();
+                        if live {
+                            catalogs.changed();
+                        }
+                        usage.listening(live);
+                    },
+                    |channel, payload| match channel {
+                        SNAPSHOT_CHANNEL => snapshots.invalidate(payload),
+                        CARD_CHANNEL => match snapshots.cards_changed(payload) {
+                            Some(tenant) => api_keys.evict_tenant(tenant, true),
+                            None => api_keys.evict_all(),
+                        },
+                        CATALOG_CHANNEL => catalogs.changed(),
+                        _ => usage.changed(payload),
+                    },
+                );
                 tokio::select! {
                     () = shutdown.cancelled() => {}
-                    () = snapshots.watch(&postgres, shutdown.clone()) => {}
+                    () = changes => {}
                     () = usage.run(&postgres, shutdown.clone()) => {}
                     () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}
+                    () = async { loop { snapshots.prepare_queued().await } } => {}
                 }
             }),
         )

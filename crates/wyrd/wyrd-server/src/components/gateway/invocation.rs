@@ -44,7 +44,6 @@ use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::RunId;
-use wyrd_sql::queries::cards::get_card_by_uid;
 
 use super::capture::{
     CallCapture, CallFacts, CaptureDrop, PayloadObjects, error_code, operation_name, record,
@@ -66,10 +65,6 @@ use crate::state::AppState;
 
 /// Audited operation name of every invocation decision.
 pub(crate) const OPERATION: &str = "gateway.invoke";
-
-/// Time past the caller deadline before an unsettled reservation or lease may
-/// be reclaimed by another admission.
-const RECLAIM_GRACE: TimeDelta = TimeDelta::minutes(1);
 
 /// `retry_after_seconds` of a call refused for want of a capture slot.
 const CAPTURE_RETRY_AFTER_SECONDS: u64 = 1;
@@ -226,8 +221,11 @@ pub struct GatewayInvocation<'a> {
     /// for a server-internal call, which records phase telemetry only.
     arrival: Option<std::time::Instant>,
     /// Deadline the caller fixed before waiting for its own admission; `None`
-    /// starts the call's relative timeout once it is routed.
+    /// starts the call's relative timeout before preparation.
     bound: Option<Instant>,
+    /// Deadline the public ingress fixed before authenticating the request,
+    /// which bounds an unbound call's preparation and admission too.
+    deadline: Option<Instant>,
     /// The workload the call is admitted as: [`Workload::Gateway`] for a
     /// standalone call, the initiating workload for a nested one.
     workload: Workload,
@@ -263,8 +261,6 @@ struct AdmittedCall {
     usage_bound: Option<Vec<GatewayUsageAmount>>,
     /// Admission time.
     admitted_at: DateTime<Utc>,
-    /// Reclaim time of reservations and leases.
-    expires_at: DateTime<Utc>,
     /// Absolute caller deadline.
     deadline: Instant,
     /// Model the caller requested.
@@ -328,7 +324,6 @@ impl AdmittedCall {
             catalog: self.catalog.as_deref(),
             usage_bound: self.usage_bound.as_deref(),
             admitted_at: self.admitted_at,
-            expires_at: self.expires_at,
         }
     }
 }
@@ -341,6 +336,7 @@ impl<'a> GatewayInvocation<'a> {
             state,
             arrival: None,
             bound: None,
+            deadline: None,
             workload: Workload::Gateway,
             body: std::sync::Mutex::new(None),
         }
@@ -387,6 +383,7 @@ impl<'a> GatewayInvocation<'a> {
         operation: GatewayOperation,
     ) -> Self {
         self.body = std::sync::Mutex::new(clock.as_ref().and_then(IngressClock::body));
+        self.deadline = clock.as_ref().map(IngressClock::deadline);
         self.arrival = clock.map(|clock| clock.parsed(operation));
         self
     }
@@ -696,13 +693,16 @@ impl<'a> GatewayInvocation<'a> {
                 .validate_for(&request.model)
                 .map_err(invalid_request)?;
         }
-        let grace = TimeDelta::from_std(request.timeout)
-            .ok()
-            .and_then(|timeout| timeout.checked_add(&RECLAIM_GRACE))
-            .ok_or_else(|| {
-                invalid_request(GatewayContractError::new("timeout", "is out of range"))
-            })?;
+        TimeDelta::from_std(request.timeout).map_err(|_| {
+            invalid_request(GatewayContractError::new("timeout", "is out of range"))
+        })?;
         let tenant = caller.data_tenant_id;
+        // One deadline bounds the call from before its preparation: the
+        // caller's bound, else its ingress deadline, else its timeout from now.
+        let deadline = self
+            .bound
+            .or(self.deadline)
+            .unwrap_or_else(|| Instant::now() + request.timeout);
         let prepared = async {
             let started = std::time::Instant::now();
             let snapshot = GatewayAdministration::new(self.state)
@@ -740,21 +740,15 @@ impl<'a> GatewayInvocation<'a> {
             telemetry.since(Phase::Route, started);
             Ok::<_, CallFailure>((snapshot, subject, trace, plan))
         };
-        // A bound caller's deadline covers this reversible preparation, which
-        // a refusal abandons before anything is charged.
-        let (snapshot, subject, trace, mut plan) = match self.bound {
-            Some(deadline) => tokio::time::timeout_at(deadline, prepared)
-                .await
-                .map_err(|_| expired(call_id))??,
-            None => prepared.await?,
-        };
+        // The deadline covers this reversible preparation, which a refusal
+        // abandons before anything is charged.
+        let (snapshot, subject, trace, mut plan) = tokio::time::timeout_at(deadline, prepared)
+            .await
+            .map_err(|_| expired(call_id))??;
 
-        // Admission is the capture-slot wait and the ledger statement. A
+        // Admission is the capture-slot wait and the ledger decision. A
         // bound call, a verification lane's, never waits for capture
         // capacity: it takes a free slot or stages its capture unreserved.
-        let deadline = self
-            .bound
-            .unwrap_or_else(|| Instant::now() + request.timeout);
         let started = std::time::Instant::now();
         // Process pressure pauses the call before it holds any reservation;
         // it registers as demand of its workload and tenant meanwhile.
@@ -796,7 +790,7 @@ impl<'a> GatewayInvocation<'a> {
         };
 
         let admitted_at = Utc::now();
-        let call = AdmittedCall {
+        let mut call = AdmittedCall {
             call_id,
             tenant,
             principal: caller.principal.clone(),
@@ -809,7 +803,6 @@ impl<'a> GatewayInvocation<'a> {
             batch: request.batch,
             usage_bound: request.usage_bound,
             admitted_at,
-            expires_at: admitted_at + grace,
             deadline,
             requested: request.model,
             subject,
@@ -818,11 +811,10 @@ impl<'a> GatewayInvocation<'a> {
             operation,
             _body_custody: body_custody,
         };
-        // Only a bound caller's deadline can pass before the ledger is charged.
-        if self.bound.is_some_and(|bound| bound <= Instant::now()) {
+        if deadline <= Instant::now() {
             return Err(expired(call_id).into());
         }
-        let admission = self.admit(&call, &mut plan)?;
+        let admission = self.admit(&mut call, &mut plan).await?;
         telemetry.since(Phase::Admit, started);
         Ok((call, plan, admission))
     }
@@ -1165,29 +1157,47 @@ impl<'a> GatewayInvocation<'a> {
         tenant: DataTenantId,
         uid: &CardUid,
     ) -> Result<bool, WyrdError> {
-        let mut conn = self
+        Ok(self
             .state
-            .postgres
-            .tenant_conn(tenant)
-            .await
-            .map_err(unavailable)?;
-        match get_card_by_uid(&mut conn, uid).await {
-            Ok(row) => Ok(row.kind.is_observation_target()),
-            Err(WyrdError::RegistryCardNotFound { .. }) => Ok(false),
-            Err(error) => Err(error),
-        }
+            .gateway
+            .snapshots()
+            .card_kind(self.state.postgres.wyrd(), tenant, uid)
+            .await?
+            .is_some_and(|kind| kind.is_observation_target()))
     }
 
     /// Admits `call` against its limits and budgets.
     ///
-    /// Admits `call` against this server's quota usage, with no IO.
+    /// Decides in memory against this server's quota usage. When a covering
+    /// limit or budget needs the tenant's shared usage view and it is not
+    /// loaded or stale, waits within the call's deadline for the one
+    /// read-through [`GatewayUsage::ready`] shares, then decides again at a
+    /// fresh admission time, so a waited call charges the window and period
+    /// it is admitted in.
     ///
     /// # Errors
-    /// Returns the admission rejections of [`GatewayLedger::admit`]; a
-    /// rejection charges nothing.
+    /// Returns the admission rejections of [`GatewayLedger::admit`], the
+    /// storage error of a failed read-through, and `GatewayDeadlineExceeded`
+    /// when the deadline passes while waiting; a rejection charges nothing.
     #[tracing::instrument(name = "gateway.admit", level = "debug", skip_all)]
-    fn admit(&self, call: &AdmittedCall, plan: &mut CallPlan) -> Result<Admission, WyrdError> {
-        GatewayLedger::new(self.state.gateway.usage()).admit(&call.ledger(), plan)
+    async fn admit(
+        &self,
+        call: &mut AdmittedCall,
+        plan: &mut CallPlan,
+    ) -> Result<Admission, WyrdError> {
+        let usage = self.state.gateway.usage();
+        loop {
+            if let Some(admission) = GatewayLedger::new(usage).admit(&call.ledger(), plan)? {
+                return Ok(admission);
+            }
+            tokio::time::timeout_at(
+                call.deadline,
+                usage.ready(self.state.postgres.wyrd(), call.tenant),
+            )
+            .await
+            .map_err(|_| expired(call.call_id))??;
+            call.admitted_at = Utc::now();
+        }
     }
 
     /// Terminal facts of `task`'s `execution`, recorded under every capture

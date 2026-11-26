@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use secrecy::SecretString;
 use serde::Deserialize;
+use tokio::sync::watch;
 use url::Url;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::gateway::{
@@ -20,7 +21,7 @@ use wyrd_spec::ids::{
 };
 use wyrd_spec::security::SecretRef;
 
-use crate::PriceCatalog;
+use crate::{CredentialError, PriceCatalog};
 
 /// Complete gateway configuration of one tenant at call admission.
 #[derive(Debug, Clone)]
@@ -58,17 +59,6 @@ impl GatewayTenantSnapshot {
         self.credentials
             .iter()
             .find(|credential| &credential.name == name)
-    }
-
-    /// Whether any managed secret in this snapshot is still unopened.
-    #[must_use]
-    pub fn unprepared(&self) -> bool {
-        self.credentials.iter().any(|credential| {
-            matches!(
-                credential.source,
-                GatewayCredentialSource::ManagedSecret { secret: None, .. }
-            )
-        })
     }
 }
 
@@ -153,16 +143,67 @@ pub enum GatewayCredentialSource {
         /// Opaque backend reference.
         reference: ExternalSecretReference,
     },
-    /// Tenant-submitted secret, opened from its stored envelope when the
-    /// snapshot was loaded, so an attempt reads memory only.
+    /// Tenant-submitted secret, opened from its stored envelope by the
+    /// snapshot's loader after the load's transaction closed.
     ManagedSecret {
-        /// The opened provider key, or `None` when this load could not open
-        /// the envelope; resolution then fails until a later load prepares
-        /// it.
-        secret: Option<SecretString>,
-        /// Whether the envelope went unopened because the key service was
-        /// unavailable, so a background reload is retrying it and a call is
-        /// refused retryably rather than as an unusable credential.
-        pending: bool,
+        /// This snapshot's preparation of the envelope, shared by every call
+        /// routed on the snapshot.
+        secret: Arc<ManagedSecretPreparation>,
     },
+}
+
+/// Completion of one snapshot's managed-secret preparation: pending until
+/// the loader opens the envelope, then the opened key or the mapped failure.
+///
+/// A preparation completes once and never changes afterwards, so a call that
+/// resolved it keeps the key its snapshot admitted. A changed credential
+/// loads a new snapshot with its own preparation, which keeps an older
+/// envelope's key out of it.
+#[derive(Debug)]
+pub struct ManagedSecretPreparation(watch::Sender<Option<Result<SecretString, CredentialError>>>);
+
+impl ManagedSecretPreparation {
+    /// A preparation its loader has not completed yet.
+    #[must_use]
+    pub fn pending() -> Self {
+        Self(watch::Sender::new(None))
+    }
+
+    /// A preparation already completed with `result`.
+    #[must_use]
+    pub fn completed(result: Result<SecretString, CredentialError>) -> Self {
+        Self(watch::Sender::new(Some(result)))
+    }
+
+    /// Completes the preparation with `result` unless it already completed,
+    /// waking every call waiting on it.
+    pub fn complete(&self, result: Result<SecretString, CredentialError>) {
+        self.0.send_if_modified(|slot| {
+            let pending = slot.is_none();
+            if pending {
+                *slot = Some(result);
+            }
+            pending
+        });
+    }
+
+    /// The completed result, or `None` while the preparation is pending.
+    #[must_use]
+    pub fn result(&self) -> Option<Result<SecretString, CredentialError>> {
+        self.0.borrow().clone()
+    }
+
+    /// Waits for the preparation to complete and returns its result; the
+    /// caller bounds the wait with its own deadline.
+    ///
+    /// # Errors
+    /// Returns the mapped failure the preparation completed with.
+    pub async fn wait(&self) -> Result<SecretString, CredentialError> {
+        let mut completed = self.0.subscribe();
+        let result = completed
+            .wait_for(Option::is_some)
+            .await
+            .map_or(None, |slot| slot.clone());
+        result.unwrap_or(Err(CredentialError::Pending))
+    }
 }

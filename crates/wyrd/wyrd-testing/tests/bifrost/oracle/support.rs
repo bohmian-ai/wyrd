@@ -505,6 +505,7 @@ pub(crate) async fn query_rows(client: &WyrdClient, table: &str) -> Result<u64, 
             ),
             deadline_ms: None,
             profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = 0_u64;
@@ -989,6 +990,7 @@ pub(crate) async fn run_rows(
             deadline_ms: Some(30_000),
             params: Vec::new(),
             profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = Vec::new();

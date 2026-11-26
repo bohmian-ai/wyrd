@@ -30,7 +30,7 @@ use wyrd_spec::platform_telemetry::{
     DiagnosticPolicy, Freshness, METRICS_DEFAULT_HOURS, METRICS_MAX_DAYS, METRICS_MAX_PANELS,
     METRICS_MAX_POINTS, METRICS_MAX_SERIES, METRICS_STALE_SECONDS, MetricPanel, MetricPoint,
     MetricSeries, MetricUnit, MetricsQueryRequest, MetricsQueryResponse, PanelAnswer, PanelOutcome,
-    PanelSeries, RESPONSE_MAX_BYTES,
+    PanelRead, PanelSeries, RESPONSE_MAX_BYTES,
 };
 
 /// Backend calls one server keeps in flight.
@@ -59,20 +59,30 @@ struct PanelQuery {
     total: bool,
 }
 
-/// `histogram_quantile` of `$m` at p50, p95 and p99 per replica.
-macro_rules! quantiles {
-    ($m:literal) => {
+/// `histogram_quantile` of `$m` at quantile `$q` per replica.
+macro_rules! quantile {
+    ($q:literal, $m:literal) => {
         concat!(
-            "label_replace(histogram_quantile(0.5, sum by (replica, le) (rate(",
+            "label_replace(histogram_quantile(",
+            $q,
+            ", sum by (replica, le) (rate(",
             $m,
-            "_bucket{__M__}[__W__s]))), \"quantile\", \"0.5\", \"\", \"\") or ",
-            "label_replace(histogram_quantile(0.95, sum by (replica, le) (rate(",
-            $m,
-            "_bucket{__M__}[__W__s]))), \"quantile\", \"0.95\", \"\", \"\") or ",
-            "label_replace(histogram_quantile(0.99, sum by (replica, le) (rate(",
-            $m,
-            "_bucket{__M__}[__W__s]))), \"quantile\", \"0.99\", \"\", \"\")"
+            "_bucket{__M__}[__W__s]))), \"quantile\", \"",
+            $q,
+            "\", \"\", \"\")"
         )
+    };
+}
+
+/// The quantiles of `$m` a view draws: p95 per replica across the fleet, or
+/// p50 and p95 of one selected replica.
+macro_rules! quantiles {
+    ($scoped:expr, $m:literal) => {
+        if $scoped {
+            concat!(quantile!("0.5", $m), " or ", quantile!("0.95", $m))
+        } else {
+            quantile!("0.95", $m)
+        }
     };
 }
 
@@ -90,16 +100,49 @@ macro_rules! pools {
     };
 }
 
+/// The backend query a panel read is answered from: the panel's own, or a
+/// counter family that every rate panel of one request over that counter
+/// shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// The panel's own registered query.
+    Panel(MetricPanel),
+    /// Bifrost Gate request rate by replica and operation.
+    GateRequests,
+    /// Gateway call rate by replica and outcome.
+    GatewayRequests,
+}
+
 impl PanelQuery {
-    /// The fixed query of `panel`.
+    /// The fixed query of `source`; `scoped` is whether it reads one
+    /// selected replica, which picks the quantiles a duration panel answers.
     ///
     /// Counters are read through `rate`/`increase`, which absorb resets;
     /// histograms aggregate buckets by `le` before the quantile; capacity and
     /// usage are reported per replica so a ratio only ever compares matching
     /// replicas.
-    const fn of(panel: MetricPanel) -> Self {
+    const fn of(source: Source, scoped: bool) -> Self {
         use MetricPanel as P;
         use MetricUnit as U;
+        let panel = match source {
+            Source::Panel(panel) => panel,
+            Source::GateRequests => {
+                return Self {
+                    unit: U::PerSecond,
+                    promql: "sum by (replica, operation) (rate(bifrost_gate_requests_total{__M__}[__W__s]))",
+                    labels: &["operation"],
+                    total: false,
+                };
+            }
+            Source::GatewayRequests => {
+                return Self {
+                    unit: U::PerSecond,
+                    promql: "sum by (replica, outcome) (rate(wyrd_gateway_requests_total{__M__}[__W__s]))",
+                    labels: &["outcome"],
+                    total: false,
+                };
+            }
+        };
         let (unit, promql, labels): (_, _, &'static [&'static str]) = match panel {
             P::FleetReplicas => (
                 U::Up,
@@ -154,7 +197,7 @@ impl PanelQuery {
             ),
             P::VerificationDuration => (
                 U::Seconds,
-                quantiles!("wyrd_verification_run_duration_seconds"),
+                quantiles!(scoped, "wyrd_verification_run_duration_seconds"),
                 &["quantile"],
             ),
             P::VerificationAttempts => (
@@ -179,12 +222,12 @@ impl PanelQuery {
             ),
             P::BifrostDuration => (
                 U::Seconds,
-                quantiles!("bifrost_gate_request_duration_seconds"),
+                quantiles!(scoped, "bifrost_gate_request_duration_seconds"),
                 &["quantile"],
             ),
             P::BifrostPublication => (
                 U::Seconds,
-                quantiles!("bifrost_scribe_persistence_publication_seconds"),
+                quantiles!(scoped, "bifrost_scribe_persistence_publication_seconds"),
                 &["quantile"],
             ),
             P::BifrostMaintenance => (U::Count, "sum(bifrost_forge_active_tasks{__M__})", &[]),
@@ -207,7 +250,7 @@ impl PanelQuery {
             ),
             P::GatewayDuration => (
                 U::Seconds,
-                quantiles!("wyrd_gateway_request_duration_seconds"),
+                quantiles!(scoped, "wyrd_gateway_request_duration_seconds"),
                 &["quantile"],
             ),
             P::GatewayFailures => (
@@ -250,8 +293,8 @@ impl PanelQuery {
 /// A normalized safe query: equal requests share one cached answer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Window {
-    /// The panel.
-    panel: MetricPanel,
+    /// The backend query.
+    source: Source,
     /// The replica filter.
     replica: Option<String>,
     /// Window start, aligned down to `step`.
@@ -323,7 +366,7 @@ impl Window {
             .panels
             .iter()
             .map(|read| Self {
-                panel: read.panel,
+                source: Source::Panel(read.panel),
                 replica: read.replica.clone(),
                 from,
                 to,
@@ -363,6 +406,9 @@ struct RawSeries {
     values: Vec<(f64, String)>,
 }
 
+/// One source's closed series, shared by every read it answers.
+type Closed = Arc<Vec<MetricSeries>>;
+
 /// The configured metrics backend and its bounded read path.
 pub(crate) struct MetricsSource {
     /// One client for every call, built at boot.
@@ -374,7 +420,7 @@ pub(crate) struct MetricsSource {
     /// Backend calls in flight.
     calls: Semaphore,
     /// Recent answers by normalized query.
-    cache: Mutex<HashMap<Window, (Instant, Arc<PanelSeries>)>>,
+    cache: Mutex<HashMap<Window, (Instant, Closed)>>,
 }
 
 impl MetricsSource {
@@ -403,20 +449,42 @@ impl MetricsSource {
     }
 
     /// Answer every panel read of `request` for an already authorized
-    /// caller, concurrently and in request order.
+    /// caller, in request order, from as few backend calls as the reads
+    /// allow: reads that [`Projection::plan`] answers from one source share
+    /// its call, and the distinct calls run concurrently.
     ///
     /// # Errors
     /// Returns a validation error for a bad window or panel list. Backend
-    /// failures do not fail the request: each becomes its panel's problem.
+    /// failures do not fail the request: each becomes the problem of every
+    /// panel read answered from that call.
     pub(crate) async fn query(
         &self,
         request: &MetricsQueryRequest,
     ) -> Result<MetricsQueryResponse, WyrdError> {
         let now = Utc::now();
         let windows = Window::of(request, now)?;
+        let plans: Vec<(Window, Projection)> = request
+            .panels
+            .iter()
+            .zip(&windows)
+            .map(|(read, window)| Projection::plan(read, window, &request.panels))
+            .collect();
+        let mut sources: Vec<&Window> = Vec::new();
+        let calls: Vec<usize> = plans
+            .iter()
+            .map(|(source, _)| {
+                sources
+                    .iter()
+                    .position(|known| *known == source)
+                    .unwrap_or_else(|| {
+                        sources.push(source);
+                        sources.len() - 1
+                    })
+            })
+            .collect();
         let deadline = tokio::time::Instant::now() + METRICS_DEADLINE;
-        let outcomes = futures_util::future::join_all(
-            windows.iter().map(|window| self.panel(window, deadline)),
+        let fetched = futures_util::future::join_all(
+            sources.iter().map(|source| self.panel(source, deadline)),
         )
         .await;
         let (from, to, step_seconds) = windows
@@ -428,22 +496,26 @@ impl MetricsSource {
             from,
             to,
             step_seconds,
-            panels: windows
-                .into_iter()
-                .zip(outcomes)
-                .map(|(window, outcome)| PanelAnswer {
-                    panel: window.panel,
-                    replica: window.replica,
-                    outcome: match outcome {
-                        Ok(series) => PanelOutcome::Series(Arc::unwrap_or_clone(series)),
+            panels: request
+                .panels
+                .iter()
+                .zip(plans.iter().zip(calls))
+                .map(|(read, ((source, projection), call))| {
+                    let outcome = match &fetched[call] {
+                        Ok(series) => PanelOutcome::Series(projection.answer(read, source, series)),
                         Err(error) => PanelOutcome::Problem(error.problem()),
-                    },
+                    };
+                    PanelAnswer {
+                        panel: read.panel,
+                        replica: read.replica.clone(),
+                        outcome,
+                    }
                 })
                 .collect(),
         })
     }
 
-    /// Answer one panel `window` from the cache or one backend call made
+    /// Answer one source `window` from the cache or one backend call made
     /// before `deadline`.
     ///
     /// # Errors
@@ -455,7 +527,7 @@ impl MetricsSource {
         &self,
         window: &Window,
         deadline: tokio::time::Instant,
-    ) -> Result<Arc<PanelSeries>, WyrdError> {
+    ) -> Result<Closed, WyrdError> {
         if let Some(cached) = self.cached(window) {
             return Ok(cached);
         }
@@ -467,7 +539,7 @@ impl MetricsSource {
         if tokio::time::Instant::now() >= deadline {
             return Err(unavailable("busy"));
         }
-        let panel = PanelQuery::of(window.panel);
+        let panel = PanelQuery::of(window.source, window.replica.is_some());
         // A total counts the whole window once, evaluated at its end; a series
         // rates over at least four scrapes at each step.
         let (rate_window, start) = if panel.total {
@@ -480,13 +552,13 @@ impl MetricsSource {
         let answer = tokio::time::timeout_at(deadline, self.fetch(&query, start, window))
             .await
             .map_err(|_| unavailable("deadline"))??;
-        let response = Arc::new(closed(&panel, window, answer)?);
+        let response = Arc::new(closed(&panel, answer)?);
         self.remember(window.clone(), Arc::clone(&response));
         Ok(response)
     }
 
     /// A fresh cached answer of `window`.
-    fn cached(&self, window: &Window) -> Option<Arc<PanelSeries>> {
+    fn cached(&self, window: &Window) -> Option<Closed> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .get(window)
@@ -495,7 +567,7 @@ impl MetricsSource {
     }
 
     /// Cache `response` for `window`, dropping expired answers first.
-    fn remember(&self, window: Window, response: Arc<PanelSeries>) {
+    fn remember(&self, window: Window, response: Closed) {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache.retain(|_, (at, _)| at.elapsed() < METRICS_CACHE_TTL);
         if cache.len() >= CACHE_ENTRIES {
@@ -547,22 +619,21 @@ impl MetricsSource {
     }
 }
 
-/// Close `matrix` to `panel`'s dimensions and the response bounds.
+/// Close `matrix` to `panel`'s dimensions.
 ///
 /// Labels outside the panel's keys are discarded; a series whose kept label
-/// value is outside the bounded vocabulary is discarded whole. Series past
-/// [`METRICS_MAX_SERIES`] are cut and reported as truncated. Values that do
+/// value is outside the bounded vocabulary is discarded whole. Values that do
 /// not parse as finite numbers are omitted rather than replaced, so a gap
-/// stays a gap.
+/// stays a gap. The series bound applies to each panel's projected answer,
+/// in [`Projection::answer`], so a shared source is never cut before it is
+/// summed.
 ///
 /// # Errors
 /// Returns the unavailable error when a series has more points than the
 /// window can hold, which only a misbehaving backend sends.
-fn closed(panel: &PanelQuery, window: &Window, matrix: Matrix) -> Result<PanelSeries, WyrdError> {
+fn closed(panel: &PanelQuery, matrix: Matrix) -> Result<Vec<MetricSeries>, WyrdError> {
     let points_cap = usize::try_from(METRICS_MAX_POINTS).unwrap_or(usize::MAX);
     let mut series = Vec::new();
-    let mut truncated = false;
-    let mut latest: Option<i64> = None;
     for raw in matrix.result {
         let labels: BTreeMap<String, String> = raw
             .metric
@@ -578,10 +649,6 @@ fn closed(panel: &PanelQuery, window: &Window, matrix: Matrix) -> Result<PanelSe
         if raw.values.len() > points_cap {
             return Err(unavailable("too_many_points"));
         }
-        if series.len() == METRICS_MAX_SERIES {
-            truncated = true;
-            break;
-        }
         let points: Vec<MetricPoint> = raw
             .values
             .into_iter()
@@ -593,28 +660,186 @@ fn closed(panel: &PanelQuery, window: &Window, matrix: Matrix) -> Result<PanelSe
                 Some(MetricPoint { t, v })
             })
             .collect();
-        latest = latest.max(points.last().map(|point| point.t));
         series.push(MetricSeries { labels, points });
     }
-    let latest_sample = latest.and_then(|t| DateTime::from_timestamp(t, 0));
-    // The newest point a current view can carry is at its aligned end, so a
-    // point over a minute before that end is stale at any step.
-    let freshness = match latest_sample {
-        None => Freshness::NoData,
-        Some(at)
-            if window.current && window.to - at > TimeDelta::seconds(METRICS_STALE_SECONDS) =>
-        {
-            Freshness::Stale
+    Ok(series)
+}
+
+/// How one panel read is answered from the series of its source.
+#[derive(Debug, Clone, Default)]
+struct Projection {
+    /// Keep only this replica's series, and series that name no replica
+    /// (a fleet-wide queue), from a source that read every replica.
+    replica: Option<String>,
+    /// Sum the kept series point by point per value of this label, keeping
+    /// only it: the `sum by` the panel's own query would have done.
+    sum_by: Option<&'static str>,
+    /// Keep only each series' newest served point: the panel's consumers
+    /// read a roster or latest value, never its history.
+    latest: bool,
+}
+
+impl Projection {
+    /// The source window and projection of `read` over `window`, given every
+    /// read `reads` of its request.
+    ///
+    /// A Gate or Gateway rate read shares one family source, by replica and
+    /// its own dimension, with the request's per-replica read of that
+    /// counter. A selected-replica memory or verification-work read is
+    /// answered from the request's every-replica read of the same panel,
+    /// whose series are already per replica; the queue stays fleet-wide, as
+    /// the shared queue is. Any other read uses its own query.
+    fn plan(read: &PanelRead, window: &Window, reads: &[PanelRead]) -> (Window, Self) {
+        use MetricPanel as P;
+        let has = |panel: MetricPanel, replica: Option<&str>| {
+            reads
+                .iter()
+                .any(|other| other.panel == panel && other.replica.as_deref() == replica)
+        };
+        let replica = read.replica.as_deref();
+        let latest = matches!(
+            read.panel,
+            P::FleetReplicas
+                | P::ManagedMemoryCapacity
+                | P::MemoryPools
+                | P::BifrostRequestsByReplica
+                | P::GatewayRequestsByReplica
+        );
+        let at = |source: Source, replica: Option<&str>| Window {
+            source,
+            replica: replica.map(str::to_owned),
+            ..window.clone()
+        };
+        let family = match read.panel {
+            P::BifrostRequests | P::BifrostRequestsByReplica => Some((
+                Source::GateRequests,
+                P::BifrostRequestsByReplica,
+                "operation",
+            )),
+            P::GatewayRequests | P::GatewayRequestsByReplica => Some((
+                Source::GatewayRequests,
+                P::GatewayRequestsByReplica,
+                "outcome",
+            )),
+            _ => None,
+        };
+        if let Some((source, by_replica, dimension)) = family {
+            let shared = if has(by_replica, None) {
+                Some(None)
+            } else {
+                replica
+                    .filter(|&replica| has(by_replica, Some(replica)))
+                    .map(Some)
+            };
+            if let Some(shared) = shared {
+                return (
+                    at(source, shared),
+                    Self {
+                        replica: shared
+                            .is_none()
+                            .then(|| replica.map(str::to_owned))
+                            .flatten(),
+                        sum_by: Some(if read.panel == by_replica {
+                            "replica"
+                        } else {
+                            dimension
+                        }),
+                        latest,
+                    },
+                );
+            }
         }
-        Some(_) => Freshness::Live,
-    };
-    Ok(PanelSeries {
-        unit: panel.unit,
-        freshness,
-        latest_sample,
-        series,
-        truncated,
-    })
+        if matches!(read.panel, P::ManagedMemory | P::VerificationWork)
+            && replica.is_some()
+            && has(read.panel, None)
+        {
+            return (
+                at(Source::Panel(read.panel), None),
+                Self {
+                    replica: replica.map(str::to_owned),
+                    sum_by: None,
+                    latest,
+                },
+            );
+        }
+        (
+            window.clone(),
+            Self {
+                latest,
+                ..Self::default()
+            },
+        )
+    }
+
+    /// The answer of `read` from `series`, the closed answer of `source`:
+    /// projected, cut to [`METRICS_MAX_SERIES`] and with freshness from its
+    /// newest served point.
+    fn answer(&self, read: &PanelRead, source: &Window, series: &[MetricSeries]) -> PanelSeries {
+        let kept = series.iter().filter(|series| {
+            self.replica.as_deref().is_none_or(|replica| {
+                series
+                    .labels
+                    .get("replica")
+                    .is_none_or(|label| label == replica)
+            })
+        });
+        let mut series: Vec<MetricSeries> = match self.sum_by {
+            None => kept.cloned().collect(),
+            Some(key) => {
+                let mut sums: BTreeMap<Option<&String>, BTreeMap<i64, f64>> = BTreeMap::new();
+                for one in kept {
+                    let sum = sums.entry(one.labels.get(key)).or_default();
+                    for point in &one.points {
+                        *sum.entry(point.t).or_default() += point.v;
+                    }
+                }
+                sums.into_iter()
+                    .map(|(value, points)| MetricSeries {
+                        labels: value
+                            .map(|value| BTreeMap::from([(key.to_owned(), value.clone())]))
+                            .unwrap_or_default(),
+                        points: points
+                            .into_iter()
+                            .map(|(t, v)| MetricPoint { t, v })
+                            .collect(),
+                    })
+                    .collect()
+            }
+        };
+        // ponytail: the backend still sends the range; an instant
+        // last-in-range query would also cut its transfer.
+        if self.latest {
+            for one in &mut series {
+                let newest = one.points.pop();
+                one.points = newest.into_iter().collect();
+            }
+        }
+        let truncated = series.len() > METRICS_MAX_SERIES;
+        series.truncate(METRICS_MAX_SERIES);
+        let latest_sample = series
+            .iter()
+            .filter_map(|one| one.points.last().map(|point| point.t))
+            .max()
+            .and_then(|t| DateTime::from_timestamp(t, 0));
+        // The newest point a current view can carry is at its aligned end, so a
+        // point over a minute before that end is stale at any step.
+        let freshness = match latest_sample {
+            None => Freshness::NoData,
+            Some(at)
+                if source.current && source.to - at > TimeDelta::seconds(METRICS_STALE_SECONDS) =>
+            {
+                Freshness::Stale
+            }
+            Some(_) => Freshness::Live,
+        };
+        PanelSeries {
+            unit: PanelQuery::of(Source::Panel(read.panel), read.replica.is_some()).unit,
+            freshness,
+            latest_sample,
+            series,
+            truncated,
+        }
+    }
 }
 
 /// The one error every metrics backend failure becomes; `cause` is a closed
@@ -949,8 +1174,8 @@ mod tests {
             P::GatewayDuration,
             P::GatewayFailures,
         ] {
-            let query = super::PanelQuery::of(panel);
             for replica in [None, Some("wyrd-0")] {
+                let query = super::PanelQuery::of(super::Source::Panel(panel), replica.is_some());
                 let text = query.render(replica, 60);
                 assert!(!text.contains("__"), "{panel:?}: {text}");
                 assert_eq!(
@@ -1111,5 +1336,336 @@ mod tests {
             .await
             .expect("answers");
         assert_eq!(series(&answer, 0).freshness, Freshness::Stale);
+    }
+
+    /// A fake backend over `replicas` that answers each registered query by
+    /// what it asks for: per-replica gauges, the Gate and Gateway families by
+    /// replica and dimension, and only the quantiles the query names. Every
+    /// series has a point at each step of the call; `wyrd-gone` is up only
+    /// for the first half of the window, as a replica that left.
+    fn fleet_backend(replicas: &'static [&'static str]) -> impl wiremock::Respond {
+        move |request: &wiremock::Request| {
+            let form: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&request.body)
+                    .into_owned()
+                    .collect();
+            let query = form["query"].as_str();
+            let [start, end, step] =
+                ["start", "end", "step"].map(|key| form[key].parse::<i64>().expect("seconds"));
+            let only = query
+                .split_once("replica=\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(replica, _)| replica);
+            let chosen: Vec<(usize, &str)> = replicas
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, replica)| only.is_none_or(|only| only == *replica))
+                .collect();
+            let values = |base: f64, until: i64| {
+                (start..=until.min(end))
+                    .step_by(usize::try_from(step).expect("positive"))
+                    .map(|t| json!([t, base.to_string()]))
+                    .collect::<Vec<_>>()
+            };
+            let one = |metric: serde_json::Value, base: f64| json!({ "metric": metric, "values": values(base, end) });
+            let mut result = Vec::new();
+            for &(index, replica) in &chosen {
+                let n = f64::from(u32::try_from(index).expect("small") + 1);
+                if query.starts_with("max by (replica, role) (up") {
+                    let until = if replica == "wyrd-gone" {
+                        i64::midpoint(start, end)
+                    } else {
+                        end
+                    };
+                    result.push(json!({ "metric": { "replica": replica, "role": "server" },
+                        "values": values(1.0, until) }));
+                } else if query.contains("governed_used") {
+                    result.push(one(json!({ "replica": replica }), n));
+                } else if query.contains("kind=\"managed\"") {
+                    result.push(one(json!({ "replica": replica }), 12.0));
+                } else if query.contains("wyrd_verification_queue_depth") {
+                    result.push(one(json!({ "replica": replica }), 2.0 * n));
+                } else if query.starts_with("sum by (replica, operation)") {
+                    result.push(one(
+                        json!({ "replica": replica, "operation": "write" }),
+                        40.0 * n,
+                    ));
+                    result.push(one(
+                        json!({ "replica": replica, "operation": "query" }),
+                        12.0 * n,
+                    ));
+                } else if query.starts_with("sum by (replica, outcome)") {
+                    result.push(one(json!({ "replica": replica, "outcome": "ok" }), 9.0 * n));
+                    result.push(one(json!({ "replica": replica, "outcome": "error" }), n));
+                } else if query.contains("histogram_quantile") {
+                    for quantile in ["0.5", "0.95", "0.99"] {
+                        if query.contains(&format!("\"quantile\", \"{quantile}\"")) {
+                            result
+                                .push(one(json!({ "replica": replica, "quantile": quantile }), n));
+                        }
+                    }
+                }
+            }
+            if query.contains("wyrd_verification_queue_depth") {
+                result.push(one(json!({ "status": "queued" }), 6.0));
+            }
+            matrix(json!(result))
+        }
+    }
+
+    /// The Overview's panel reads, as the page asks for them, for every
+    /// replica or with `replica` selected.
+    fn overview(replica: Option<&str>) -> MetricsQueryRequest {
+        use MetricPanel as P;
+        let all = [
+            P::FleetReplicas,
+            P::ManagedMemory,
+            P::ManagedMemoryCapacity,
+            P::VerificationWork,
+            P::BifrostRequestsByReplica,
+            P::GatewayRequestsByReplica,
+        ];
+        let chosen = [
+            P::ManagedMemory,
+            P::VerificationWork,
+            P::BifrostRequests,
+            P::GatewayRequests,
+        ];
+        let mut view = request(&all);
+        for panel in chosen {
+            if replica.is_some() || !all.contains(&panel) {
+                view.panels.push(PanelRead {
+                    panel,
+                    replica: replica.map(str::to_owned),
+                });
+            }
+        }
+        view
+    }
+
+    /// The labelled newest value of every series of panel read `index`.
+    fn latest(answer: &MetricsQueryResponse, index: usize) -> Vec<(Vec<String>, f64)> {
+        series(answer, index)
+            .series
+            .iter()
+            .map(|one| {
+                (
+                    one.labels.values().cloned().collect(),
+                    one.points.last().expect("a point").v,
+                )
+            })
+            .collect()
+    }
+
+    /// The Overview makes six backend calls whether or not a replica is
+    /// selected, one per source family: the table and charts of one counter
+    /// share its family read, and a selected replica's memory and work come
+    /// from the every-replica reads. Every projected answer is the one the
+    /// panel's own query gives.
+    #[tokio::test]
+    async fn the_overview_reads_each_source_family_once() {
+        const REPLICAS: &[&str] = &["wyrd-a", "wyrd-b", "wyrd-c"];
+        for replica in [None, Some("wyrd-b")] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(fleet_backend(REPLICAS))
+                .mount(&server)
+                .await;
+            let view = overview(replica);
+            let answer = source(&server).query(&view).await.expect("answers");
+            let received = server.received_requests().await.expect("recorded");
+            assert_eq!(received.len(), 6, "{replica:?}: six backend calls");
+            let queries: Vec<String> = received
+                .iter()
+                .map(|call| {
+                    url::form_urlencoded::parse(&call.body)
+                        .find(|(key, _)| key == "query")
+                        .map(|(_, query)| query.into_owned())
+                        .expect("a query")
+                })
+                .collect();
+            for family in [
+                "up{",
+                "governed_used",
+                "kind=\"managed\"",
+                "wyrd_verification_queue_depth",
+                "bifrost_gate_requests_total",
+                "wyrd_gateway_requests_total",
+            ] {
+                assert_eq!(
+                    queries
+                        .iter()
+                        .filter(|query| query.contains(family))
+                        .count(),
+                    1,
+                    "{family} is read once: {queries:?}"
+                );
+            }
+            assert!(queries.iter().all(|query| !query.contains("replica=\"")));
+            assert_eq!(answer.panels.len(), view.panels.len());
+            let by_replica = |index| latest(&answer, index);
+            assert_eq!(
+                by_replica(4),
+                [
+                    (vec!["wyrd-a".to_owned()], 52.0),
+                    (vec!["wyrd-b".to_owned()], 104.0),
+                    (vec!["wyrd-c".to_owned()], 156.0)
+                ],
+                "Gate rate per replica sums its operations"
+            );
+            assert_eq!(
+                by_replica(5),
+                [
+                    (vec!["wyrd-a".to_owned()], 10.0),
+                    (vec!["wyrd-b".to_owned()], 20.0),
+                    (vec!["wyrd-c".to_owned()], 30.0)
+                ]
+            );
+            let charts = &answer.panels[6..];
+            let at = |panel: MetricPanel| {
+                6 + charts
+                    .iter()
+                    .position(|read| read.panel == panel)
+                    .expect("a chart read")
+            };
+            let (gate, gateway) = if replica.is_some() {
+                ((80.0, 24.0), (18.0, 2.0))
+            } else {
+                ((240.0, 72.0), (54.0, 6.0))
+            };
+            assert_eq!(
+                latest(&answer, at(MetricPanel::BifrostRequests)),
+                [
+                    (vec!["query".to_owned()], gate.1),
+                    (vec!["write".to_owned()], gate.0)
+                ]
+            );
+            assert_eq!(
+                latest(&answer, at(MetricPanel::GatewayRequests)),
+                [
+                    (vec!["error".to_owned()], gateway.1),
+                    (vec!["ok".to_owned()], gateway.0)
+                ]
+            );
+            if replica.is_some() {
+                assert_eq!(
+                    latest(&answer, at(MetricPanel::ManagedMemory)),
+                    [(vec!["wyrd-b".to_owned()], 2.0)]
+                );
+                assert_eq!(
+                    latest(&answer, at(MetricPanel::VerificationWork)),
+                    [
+                        (vec!["wyrd-b".to_owned()], 4.0),
+                        (vec!["queued".to_owned()], 6.0)
+                    ],
+                    "the selected replica's active runs beside the fleet-wide queue"
+                );
+                let chart = series(&answer, at(MetricPanel::ManagedMemory));
+                assert_eq!(chart.series[0].points, series(&answer, 1).series[1].points);
+            }
+        }
+    }
+
+    /// A roster or latest-value panel answers one point per series, the
+    /// newest it served, even for a replica that left during the range;
+    /// a chart panel keeps every point of its history.
+    #[tokio::test]
+    async fn latest_value_panels_answer_one_point_per_series() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(fleet_backend(&["wyrd-a", "wyrd-gone"]))
+            .mount(&server)
+            .await;
+        let now = Utc::now();
+        let answer = source(&server)
+            .query(&MetricsQueryRequest {
+                from: Some(now - TimeDelta::hours(6)),
+                to: Some(now),
+                step_seconds: Some(600),
+                ..request(&[
+                    MetricPanel::FleetReplicas,
+                    MetricPanel::ManagedMemoryCapacity,
+                    MetricPanel::ManagedMemory,
+                ])
+            })
+            .await
+            .expect("answers");
+        let fleet = series(&answer, 0);
+        assert_eq!(fleet.series.len(), 2, "a replica that left is still listed");
+        assert!(fleet.series.iter().all(|one| one.points.len() == 1));
+        let gone = fleet
+            .series
+            .iter()
+            .find(|one| one.labels["replica"] == "wyrd-gone")
+            .expect("listed");
+        assert!(
+            gone.points[0].t < answer.to.timestamp(),
+            "its own last sample"
+        );
+        assert_eq!(
+            fleet.latest_sample.map(|at| at.timestamp()),
+            Some(answer.to.timestamp())
+        );
+        assert!(
+            series(&answer, 1)
+                .series
+                .iter()
+                .all(|one| one.points.len() == 1)
+        );
+        let history = series(&answer, 2);
+        assert!(
+            history.series.iter().all(|one| one.points.len() == 37),
+            "a chart keeps its 37 steps"
+        );
+    }
+
+    /// A fleet duration chart asks only for p95 and a selected replica's for
+    /// p50 and p95, so no unused quantile is evaluated, sent or allowed to
+    /// crowd displayed p95 series out of the series bound.
+    #[tokio::test]
+    async fn duration_panels_read_only_the_quantiles_drawn() {
+        const MANY: &[&str] = &[
+            "w00", "w01", "w02", "w03", "w04", "w05", "w06", "w07", "w08", "w09", "w10", "w11",
+            "w12", "w13", "w14", "w15", "w16", "w17", "w18", "w19", "w20", "w21", "w22", "w23",
+            "w24", "w25", "w26", "w27", "w28", "w29",
+        ];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(fleet_backend(MANY))
+            .mount(&server)
+            .await;
+        let mut view = request(&[
+            MetricPanel::BifrostDuration,
+            MetricPanel::BifrostPublication,
+        ]);
+        for panel in [
+            MetricPanel::BifrostDuration,
+            MetricPanel::BifrostPublication,
+        ] {
+            view.panels.push(PanelRead {
+                panel,
+                replica: Some("w07".to_owned()),
+            });
+        }
+        let answer = source(&server).query(&view).await.expect("answers");
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(4));
+        let quantiles = |index: usize| {
+            let mut seen: Vec<String> = series(&answer, index)
+                .series
+                .iter()
+                .map(|one| one.labels["quantile"].clone())
+                .collect();
+            seen.dedup();
+            seen
+        };
+        for index in [0, 1] {
+            assert_eq!(quantiles(index), ["0.95"]);
+            assert_eq!(series(&answer, index).series.len(), MANY.len());
+            assert!(!series(&answer, index).truncated);
+        }
+        for index in [2, 3] {
+            assert_eq!(quantiles(index), ["0.5", "0.95"]);
+        }
     }
 }

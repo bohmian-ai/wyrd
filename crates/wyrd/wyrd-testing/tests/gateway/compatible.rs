@@ -10,13 +10,13 @@
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, ResponseTemplate};
 
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_spec::ids::DataTenantId;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::gateway_capture::GatewayCapture;
-use wyrd_testing::kms::{TransitFixture, transit_config};
+use wyrd_testing::kms::TransitFixture;
 
 use crate::harness::{
     ANTHROPIC_EVENTS, INVOKER_ROLE, Journey, PROVIDER_KEY, anthropic_code, api_key,
@@ -1041,72 +1041,11 @@ async fn managed_secret_opens_through_vault_transit_only_while_preparing() {
     .await;
 }
 
-/// Proves a cold call waits retryably, rather than failing, while a managed
-/// secret under a remote wrapping backend is still being prepared.
-///
-/// After a restart whose Transit endpoint stalls, the background reload
-/// cannot open the committed envelope, so each call is refused with the
-/// retryable `WYRD_SERVER_503_SERVICE_UNAVAILABLE` and nothing reaches the
-/// upstream. Once the process runs against a responsive Transit again, the
-/// call is served with the submitted key.
-///
-/// # Panics
-///
-/// Panics when a status, refusal code, or upstream credential expectation
-/// fails.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn cold_call_waits_retryably_while_a_managed_secret_is_prepared() {
-    let transit = TransitFixture::start().await;
-    let journey = Journey::start_on(Some(transit.config("gateway", &[]))).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
-        .mount(&journey.upstream)
-        .await;
-    journey
-        .deploy("openai", "authorization", &["chat_completions"])
-        .await;
-
-    let stalled = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_mins(1)))
-        .mount(&stalled)
-        .await;
-    let journey = journey
-        .restart_on(transit_config(&stalled.uri(), "gateway", &[]))
-        .await;
-    for attempt in ["first", "repeated"] {
-        let refused = journey
-            .post_once(
-                "/v1/chat/completions",
-                &[("authorization", format!("Bearer {}", journey.caller))],
-                &chat(false, "hi"),
-            )
-            .await;
-        assert_eq!(
-            refused.status().as_u16(),
-            503,
-            "the {attempt} cold call is retryable"
-        );
-        let body: Value = refused.json().await.expect("problem body");
-        assert_eq!(
-            body["error"]["code"], "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
-            "{body}"
-        );
-    }
-    assert_upstream_keys(&journey, &[]).await;
-
-    let journey = journey.restart_on(transit.config("gateway", &[])).await;
-    invoke(&journey).await;
-    assert_upstream_keys(&journey, &[PROVIDER_KEY]).await;
-}
-
 /// Proves a managed secret whose preparation failed on a key-service outage
 /// stays retryable and recovers in the same process.
 ///
 /// While Transit answers 500, a reload installs the tenant's snapshot with
-/// the managed secret unprepared. Each call on that credential is then
+/// the managed secret's preparation failed retryably. Each call on that credential is then
 /// refused with the retryable `WYRD_SERVER_503_SERVICE_UNAVAILABLE` and
 /// reaches no upstream, while a deployment that needs no credential still
 /// answers. Once the same Transit endpoint answers again, the background
@@ -1161,7 +1100,7 @@ async fn failed_managed_secret_preparation_stays_retryable_and_recovers() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the unprepared snapshot was never installed"
+            "the failed preparation was never installed"
         );
         tokio::task::yield_now().await;
     };

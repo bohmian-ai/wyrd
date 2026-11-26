@@ -71,12 +71,15 @@ export type WireRequest =
       readonly deadline_ms?: number;
       readonly max_rows?: number;
       readonly max_bytes?: number;
+      /** Most rows the server produces: the statement's outermost LIMIT, applied before it runs. */
+      readonly row_limit?: number;
       /** Ask the server to snapshot and retain this execution's profile on its terminal. */
       readonly profile?: boolean;
     }
   /** The retained profile of one earlier profiled query, by its request id. */
   | { readonly op: 'bifrost.query_profile'; readonly request_id: string }
-  | { readonly op: 'bifrost.list_tables' }
+  /** The readable tables: every one, or with any selection field one page in `namespace.name` byte order. */
+  | ({ readonly op: 'bifrost.list_tables' } & CardTypes.ListTablesQuery)
   | { readonly op: 'bifrost.describe_table'; readonly namespace: string; readonly name: string }
   | { readonly op: 'bifrost.validate_predicate'; readonly namespace: string; readonly name: string; readonly expression: string }
   | { readonly op: 'verification.get_execution'; readonly execution_id: string }

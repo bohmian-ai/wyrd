@@ -13,11 +13,12 @@ use std::path::Path;
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
 use wyrd_spec::analytics::{
-    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
-    AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
-    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
-    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
+    AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
+    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, SetMaintainerRequest,
+    UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
@@ -103,11 +104,11 @@ use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
     BifrostTableDescription, BifrostTableEntry, CancelRunningQueryRequest,
     CancelRunningQueryResponse, DataTypeSpec, FieldSpec as BifrostFieldSpec,
-    GetRunningQueryRequest, ListRunningQueriesResponse, NullOrderWire, PhysicalLayoutWire,
-    QueryTerminalFrame, RegisterOutcome, RegisterTableRequest, RegisterTableResponse,
-    RunningQueryLifecycleState, RunningQueryProgress, RunningQuerySummary, SortDirectionWire,
-    SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit, ValidatePredicateRequest,
-    ValidatePredicateResponse,
+    GetRunningQueryRequest, ListRunningQueriesResponse, ListTablesQuery, NullOrderWire,
+    PhysicalLayoutWire, QueryTerminalFrame, RegisterOutcome, RegisterTableRequest,
+    RegisterTableResponse, RunningQueryLifecycleState, RunningQueryProgress, RunningQuerySummary,
+    SortDirectionWire, SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit,
+    ValidatePredicateRequest, ValidatePredicateResponse,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_spec::vala::query_profile::{
@@ -354,6 +355,7 @@ fn contracts() -> Value {
         GetRunningQueryRequest,
         CancelRunningQueryRequest,
         CancelRunningQueryResponse,
+        ListTablesQuery,
         ValidatePredicateRequest,
         ValidatePredicateResponse,
         QueryTerminalFrame,
@@ -407,6 +409,7 @@ fn contracts() -> Value {
         RumPerformance,
         AnalyticsAsset,
         AnalyticsAssetList,
+        AnalyticsAssetQuery,
         AnalyticsAssetSummary,
         AnalyticsExecution,
         AssetAccessList,

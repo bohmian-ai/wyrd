@@ -100,6 +100,7 @@ async fn await_ids(bifrost: &Bifrost, fqn: &str, expected: &[i64]) {
         sql: format!("SELECT id FROM {fqn} ORDER BY id"),
         deadline_ms: Some(30_000),
         profile: false,
+        row_limit: None,
     };
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut last = Vec::new();

@@ -475,17 +475,19 @@ pub struct ServerTraceDetail {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MetricPanel {
-    /// Scrape availability per replica.
+    /// Scrape availability per replica: each replica seen in range, at its
+    /// newest sample only.
     FleetReplicas,
     /// HTTP request rate by replica.
     FleetRequests,
     /// Managed memory in use per replica.
     ManagedMemory,
-    /// Configured managed-memory capacity per replica.
+    /// Configured managed-memory capacity per replica, newest sample only.
     ManagedMemoryCapacity,
     /// Resource acquisitions that waited or were refused, by result.
     MemoryPressure,
-    /// Bytes held per pool: memtables, staging and governed resources.
+    /// Bytes held per pool: memtables, staging and governed resources,
+    /// newest sample only.
     MemoryPools,
     /// The most bytes each pool held at any retained scrape in range.
     MemoryPoolPeaks,
@@ -495,7 +497,8 @@ pub enum MetricPanel {
     ProcessCpu,
     /// Queued verification work, and active runs per replica.
     VerificationWork,
-    /// Verification run duration quantiles per replica.
+    /// Verification run duration: p95 per replica, or p50 and p95 of a
+    /// selected replica.
     VerificationDuration,
     /// Verification run attempt rate.
     VerificationAttempts,
@@ -503,11 +506,13 @@ pub enum MetricPanel {
     VerificationFailures,
     /// Bifrost Gate request rate by operation.
     BifrostRequests,
-    /// Bifrost Gate request rate per replica.
+    /// Bifrost Gate request rate per replica, newest sample only.
     BifrostRequestsByReplica,
-    /// Bifrost Gate request duration quantiles per replica.
+    /// Bifrost Gate request duration: p95 per replica, or p50 and p95 of a
+    /// selected replica.
     BifrostDuration,
-    /// Scribe publication latency quantiles per replica.
+    /// Scribe publication latency: p95 per replica, or p50 and p95 of a
+    /// selected replica.
     BifrostPublication,
     /// Active Forge maintenance tasks.
     BifrostMaintenance,
@@ -515,9 +520,10 @@ pub enum MetricPanel {
     BifrostRefusals,
     /// Gateway call rate by outcome.
     GatewayRequests,
-    /// Gateway call rate per replica.
+    /// Gateway call rate per replica, newest sample only.
     GatewayRequestsByReplica,
-    /// Gateway call duration quantiles per replica.
+    /// Gateway call duration: p95 per replica, or p50 and p95 of a selected
+    /// replica.
     GatewayDuration,
     /// Gateway provider and credential failures in range, by class.
     GatewayFailures,

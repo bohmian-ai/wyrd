@@ -8,6 +8,7 @@ use tokio::runtime::Runtime;
 
 pub mod audit;
 pub mod builtin_roles;
+pub mod flights;
 pub mod otel;
 pub mod outbox;
 pub mod permission;
@@ -18,6 +19,7 @@ pub mod request_context;
 pub mod request_id;
 pub mod resources;
 
+pub use flights::Flights;
 pub use permission::{
     Action, BifrostPermissionScope, BifrostSchemaScope, BifrostTableScope, CardPermissionScope,
     EffectivePermissions, Permission, PermissionScope, PermissionScopeError, PermissionSet,

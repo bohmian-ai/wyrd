@@ -472,6 +472,7 @@ async fn read_rows(client: &WyrdClient, table: &str) -> Vec<RowIdentity> {
             sql: sql.clone(),
             deadline_ms: Some(120_000),
             profile: false,
+            row_limit: None,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));

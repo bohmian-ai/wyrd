@@ -649,7 +649,7 @@ async fn structured<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{TOOLS, descriptors};
+    use super::{APPLY_DEPLOYMENTS, DELETE_CREDENTIAL, PUT_CREDENTIAL, TOOLS, descriptors};
 
     /// Proves the catalog advertises every gateway tool once, in order, with
     /// object input schemas and effect annotations matching its operation.
@@ -658,10 +658,10 @@ mod tests {
     /// Panics when the advertised names or order differ from [`TOOLS`], when
     /// a tool lacks annotations, has effect hints that disagree with its
     /// read/destructive operation, or a non-object input schema, when the
-    /// credential write (index 7) lacks its description, a required storage
-    /// claim, or still denies accepting secrets, and when the collection
-    /// apply (index 9) or the name-keyed tool at index 14 has a different
-    /// schema title or required fields.
+    /// credential write lacks its description, a required storage claim, or
+    /// still denies accepting secrets, and when the collection apply or the
+    /// name-keyed credential delete has a different schema title or required
+    /// fields.
     #[test]
     fn gateway_catalog_annotates_every_administration_operation() {
         let tools = descriptors();
@@ -682,7 +682,13 @@ mod tests {
             }
             assert_eq!(tool.input_schema["type"], "object", "{name}");
         }
-        let put_credential = &tools[7];
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("the catalog advertises every named tool")
+        };
+        let put_credential = tool(PUT_CREDENTIAL);
         assert_eq!(
             put_credential.input_schema["title"],
             "ProviderCredentialWrite"
@@ -709,9 +715,12 @@ mod tests {
             "put-credential description still denies accepting any secret value: \
              {put_credential_description}"
         );
-        assert_eq!(tools[9].input_schema["title"], "ProviderDeploymentsApply");
         assert_eq!(
-            tools[14].input_schema["required"],
+            tool(APPLY_DEPLOYMENTS).input_schema["title"],
+            "ProviderDeploymentsApply"
+        );
+        assert_eq!(
+            tool(DELETE_CREDENTIAL).input_schema["required"],
             serde_json::json!(["name"])
         );
     }

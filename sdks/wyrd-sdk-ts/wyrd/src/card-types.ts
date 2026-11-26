@@ -321,6 +321,25 @@ export interface AnalyticsAssetList {
 }
 
 /**
+ * One saved query or chart at its current revision with the query it runs,
+ * as an editor reopens it.
+ *
+ * A query runs its own definition and a chart its inline query. A chart
+ * that pins a saved query revision runs that exact revision, read and
+ * authorized for the caller in the same request.
+ */
+export interface AnalyticsAssetQuery {
+  /**
+   * The query or chart at its current revision.
+   */
+  readonly asset: AnalyticsAsset;
+  /**
+   * The query the asset runs.
+   */
+  readonly query: QueryDefinition;
+}
+
+/**
  * One asset without its definition.
  */
 export interface AnalyticsAssetSummary {
@@ -911,6 +930,19 @@ export interface BifrostQueryRequest {
    * that does not profile keeps its original shape.
    */
   readonly profile?: boolean;
+  /**
+   * Most rows the result may hold, valid in `1..=u32::MAX`.
+   *
+   * Oracle places it as the outermost `LIMIT` of the statement's plan
+   * before optimization, so the server never produces more rows than
+   * this, ordering is kept, and a smaller authored `LIMIT` stays smaller.
+   * The executed plan, and so a requested profile, shows the limit. It is
+   * the caller's chosen bound, not a truncation signal: a result of
+   * exactly this many rows may have had more. An `EXPLAIN` applies it to
+   * the explained statement. Omitted on the wire when unset, so a request
+   * without one keeps its original shape and semantics.
+   */
+  readonly row_limit?: number | null;
   /**
    * One SELECT statement, or one `EXPLAIN [ANALYZE]` of it.
    */
@@ -5536,6 +5568,34 @@ export interface ListCardsResponse {
    * Opaque continuation cursor.
    */
   readonly next_cursor: string | null;
+}
+
+/**
+ * Optional page selection of the list-tables read.
+ *
+ * With every field omitted the read lists every visible table. With any
+ * field set it returns one page in byte order of the fully qualified name
+ * `<namespace>.<name>`: at most `limit` entries (default and maximum
+ * [`MAX_TABLE_PAGE`]) whose name starts with `prefix` and sorts after
+ * `after`. A caller pages by passing the last name it received as `after`;
+ * asking for one entry more than it shows tells it whether another page
+ * exists. Matching is a case-sensitive name prefix, such as
+ * `bifrost.traces.` for one namespace or `bifrost.traces.sp` for its tables
+ * starting `sp`; there is no substring match.
+ */
+export interface ListTablesQuery {
+  /**
+   * Only tables whose fully qualified name sorts after this one.
+   */
+  readonly after?: string | null;
+  /**
+   * Most entries to return, in `1..=MAX_TABLE_PAGE`.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only tables whose fully qualified name starts with this.
+   */
+  readonly prefix?: string | null;
 }
 
 /**

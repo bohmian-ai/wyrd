@@ -76,7 +76,6 @@ import {
   VerifierGraph,
   VerificationExecution,
   fmtYaml,
-  codeTokens,
   diffLines,
   Chart,
   Drawer,
@@ -207,7 +206,7 @@ import {
   verifiers
 } from '$lib/ui-fixtures';
 import { reactive } from '$lib/ui-fixtures.svelte';
-import { languageOf, languageOfPath, tokenize } from '../../packages/ui/src/lib/highlight';
+import { languageOf, languageOfPath, tokenize, type Language } from '../../packages/ui/src/lib/highlight';
 import Code from '../../packages/ui/src/lib/components/Code.svelte';
 
 /** An executor answering each read with `answer` and recording every request and signal. */
@@ -2313,7 +2312,7 @@ test('exact card detail preserves relationships files and action outcomes', asyn
   expect(shown.container).toHaveTextContent('team=support');
   const yaml = render(CardFacts, { ...facts, input: { cardRef: PROMPT, yaml: true } });
   expect(yaml.container.querySelector('pre')?.textContent).toBe(fmtYaml(prompts['1.1.0']));
-  expect(yaml.container.querySelector('pre [data-token="key"]')).toHaveTextContent('apiVersion');
+  expect(yaml.container.querySelector('pre[data-language="yaml"] [data-role="keyword"]')).toHaveTextContent('apiVersion');
   expect(fmtYaml({ apiVersion: 'wyrd/v1', spec: { system: 'a\nb', count: 1, empty: [], tags: ['x', 'true'] } })).toBe(
     ['apiVersion: wyrd/v1', 'spec:', '  system: |-', '    a', '    b', '  count: 1', '  empty: []', '  tags:', '    - x', '    - "true"'].join('\n')
   );
@@ -3269,7 +3268,7 @@ test('a finding feedback note is bounded by Unicode scalar values, not UTF-16 un
 
 test('a code block renders its source text exactly, highlighted, numbered or plain', () => {
   const source = 'def f(x):\n    return "a<b>"  # c\n\nend = 1';
-  for (const props of [{ language: 'python' as const }, { language: 'text' as const }, {}]) {
+  for (const props of [{ language: 'python' as const }, { language: 'text' as const }]) {
     const shown = render(Code, { text: source, ...props });
     expect(shown.container.querySelector('pre')?.textContent).toBe(source);
     shown.unmount();
@@ -3750,26 +3749,62 @@ test('an unavailable read, a refused progress read and context not yet retained 
   expect(within(drift.container).getByRole('region', { name: 'Drift features' }).querySelectorAll('tbody tr')).toHaveLength(3);
 });
 
-test('JSON and YAML blocks are coloured by syntax role without changing their text', () => {
-  const json = JSON.stringify({ kind: 'json', value: { item: 'tent', price: 150, late: false, ref: 'policy@1.0.0' } }, null, 2);
-  const yaml = fmtYaml({ signal: { kind: 'Distribution', features: ['latency'] }, threshold: 0.25, started: '2026-11-16T00:00:00Z' });
-  for (const text of [json, yaml]) expect(codeTokens(text).map((token) => token.text).join('')).toBe(text);
+test('declarations and values are highlighted by their YAML, TOML or JSON grammar without changing their text', async () => {
+  const roles = (pre: Element | null | undefined, role: string) => [...(pre?.querySelectorAll(`[data-role="${role}"]`) ?? [])].map((each) => each.textContent);
+  // A YAML block scalar's lines are its string, never keys; a TOML multi-line string keeps its `key = value` lines inside it.
+  const yaml = 'kind: Verifier\nspec:\n  description: |\n    Multi line: "not a key"\n    second <b> line\n  threshold: 0.25\n  enabled: true';
+  const toml = '# wyrd.toml\n[repository]\nname = "web"\nrules = """\nmulti = "line"\n"""\nlimit = 3';
+  const json = JSON.stringify({ item: '<script>alert(1)</script>', price: 150, late: false, none: null, op: 'a >= b' }, null, 2);
+  const block = (text: string, language: Language) => {
+    const shown = render(Code, { text, language });
+    const pre = shown.container.querySelector('pre');
+    expect(pre).toHaveAttribute('data-language', language);
+    expect(pre?.textContent).toBe(text);
+    expect(pre?.querySelector('script, b')).toBeNull();
+    return { pre, shown };
+  };
+  const yamlBlock = block(yaml, 'yaml');
+  expect(roles(yamlBlock.pre, 'keyword')).toEqual(expect.arrayContaining(['kind', 'spec', 'description', 'threshold', 'enabled']));
+  expect(roles(yamlBlock.pre, 'keyword')).not.toContain('Multi line');
+  expect(roles(yamlBlock.pre, 'string')).toEqual(expect.arrayContaining(['    Multi line: "not a key"', '    second <b> line']));
+  expect(roles(yamlBlock.pre, 'constant')).toEqual(['0.25', 'true']);
+  const tomlBlock = block(toml, 'toml');
+  expect(roles(tomlBlock.pre, 'comment')).toEqual(['# wyrd.toml']);
+  expect(roles(tomlBlock.pre, 'string')).toEqual(expect.arrayContaining(['"web"', 'multi = "line"']));
+  expect(roles(tomlBlock.pre, 'constant')).toEqual(['3']);
+  const jsonBlock = block(json, 'json');
+  expect(roles(jsonBlock.pre, 'keyword')).toEqual(['"item"', '"price"', '"late"', '"none"', '"op"']);
+  expect(roles(jsonBlock.pre, 'string')).toEqual(['"<script>alert(1)</script>"', '"a >= b"']);
+  expect(roles(jsonBlock.pre, 'constant')).toEqual(['150', 'false', 'null']);
+  for (const each of [yamlBlock, tomlBlock, jsonBlock]) each.shown.unmount();
 
-  const of = (text: string, kind: string) => codeTokens(text).filter((token) => token.kind === kind).map((token) => token.text);
-  expect(of(json, 'key')).toEqual(['"kind"', '"value"', '"item"', '"price"', '"late"', '"ref"']);
-  expect(of(json, 'string')).toEqual(['"json"', '"tent"', '"policy@1.0.0"']);
-  expect(of(json, 'number')).toEqual(['150']);
-  expect(of(json, 'literal')).toEqual(['false']);
-  expect(of(yaml, 'key')).toEqual(['signal', 'kind', 'features', 'threshold', 'started']);
-  // A version or a timestamp is not a number.
-  expect(of(yaml, 'number')).toEqual(['0.25']);
+  // Past the tokenizer's bound, or as plain text, a block keeps its exact text with no roles.
+  for (const [text, language] of [['a: 1\n'.repeat(20_000), 'yaml'], [yaml, 'text']] as const) {
+    const { pre, shown } = block(text, language);
+    expect(pre?.querySelector('[data-role]')).toBeNull();
+    shown.unmount();
+  }
 
-  const toml = '# wyrd.toml, "quoted" 1\n[repository.verified_by]\nverifier = [\n  "./review/pr-review.yaml",\n]\nruns_on = { kind = "pull_request" }\n';
-  const tomlOf = (kind: string) => codeTokens(toml, true).filter((token) => token.kind === kind).map((token) => token.text);
-  expect(codeTokens(toml, true).map((token) => token.text).join('')).toBe(toml);
-  expect(tomlOf('comment')).toEqual(['# wyrd.toml, "quoted" 1']);
-  expect(tomlOf('key')).toEqual(['repository.verified_by', 'verifier', 'runs_on', 'kind']);
-  expect(tomlOf('string')).toEqual(['"./review/pr-review.yaml"', '"pull_request"']);
+  // The callers name their format: a Verifier's authored YAML, a Repository's wyrd.toml projection, and a step's structured value as JSON.
+  const definition = render(VerifierDefinition, await loadVerifierDefinition({ cardRef: VERIFIER }, { executor: fixtureExecutor }));
+  await waitFor(() => expect(definition.container.querySelector('[data-node="step:score"]')).toBeInTheDocument());
+  await fireEvent.click(definition.container.querySelector('[data-node="step:score"]') as Element);
+  const authored = definition.container.querySelector('pre[data-language="yaml"]');
+  expect(roles(authored, 'keyword')).toContain('id');
+  definition.unmount();
+  const policy = render(RepositoryPolicy, await loadRepositoryPolicy({ cardRef: { kind: 'Repository', name: 'payments-api', version: '1.3.0' }, declaration: 'toml' }, { executor: fixtureExecutor }));
+  expect(roles(policy.container.querySelector('pre[data-language="toml"]'), 'string').length).toBeGreaterThan(0);
+  policy.unmount();
+  const [first] = executionDetails.outcome.steps;
+  const structured = { ...executionDetails, outcome: { ...executionDetails.outcome, steps: [{ ...first, output: { refund: true, days: 30 } }, ...executionDetails.outcome.steps.slice(1)] } };
+  const executor = fixtureRecording((request) => (request.op === 'verification.get_execution_details' ? { ok: true, value: structured } : undefined)).executor;
+  const execution = render(VerificationExecution, { ...(await loadExecution({ executionId: EXECUTIONS.settled, node: `step:${first.id}`, details: true }, { executor })) });
+  const step = within(execution.container).getByRole('region', { name: `Step ${first.id}` });
+  const output = [...step.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output')?.querySelector('pre');
+  expect(output).toHaveAttribute('data-language', 'json');
+  expect(output?.textContent).toBe(JSON.stringify({ refund: true, days: 30 }, null, 2));
+  expect(roles(output, 'constant')).toEqual(['true', '30']);
+  execution.unmount();
 });
 
 test('an execution reads with one mark per recorded value, in one tone, on Verify, a review set, its graph and its inspector', async () => {

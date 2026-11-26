@@ -161,7 +161,8 @@
   {@const shown = bounded(content)}
   <div class="field">
     <span class="label">{label}</span>
-    {#if code}<Code text={shown.text} />{:else}<pre>{shown.text}</pre>{/if}
+    <!-- A value is shown as JSON; text marked as code is YAML this page formatted. -->
+    {#if code}<Code text={shown.text} language={typeof content === 'string' ? 'yaml' : 'json'} />{:else}<pre>{shown.text}</pre>{/if}
     {#if shown.cut}<p class="hint">Preview stops at {fmtBytes(PREVIEW)}; {fmtBytes(shown.cut)} more is retained.</p>{/if}
   </div>
 {/snippet}
@@ -646,7 +647,7 @@
         {#if block !== undefined}
           <details>
             <summary>Declaration</summary>
-            <Code text={fmtYaml(block)} />
+            <Code text={fmtYaml(block)} language="yaml" />
           </details>
         {/if}
       </Panel>

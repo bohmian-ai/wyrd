@@ -358,3 +358,41 @@ updates evidence and returns for focused re-review. Do not self-review, merge, p
 spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
+
+## UI performance remediation
+
+Audit: `review/ui-performance-audit/TASK-006.md` (UIPERF-006-1..5). Pre-fix commit `ea8f60ea1`; fix commit `0003e1212`. No UI loader changed: every fix is in the Rust owner (`crates/wyrd/wyrd-server/src/components/platform/telemetry/`), so the BFF still makes the same HTTP requests and the page keys are unchanged.
+
+| Finding | Fix | Pin |
+|---|---|---|
+| UIPERF-006-1 (blocking) closed | `traces.rs::search_statement` reads the span window once. A subsystem search computes `bool_or(name IN (...)) OVER (PARTITION BY trace_id)` and ranks only qualifying entries (`row_number() OVER (PARTITION BY trace_id, qualifies ...)`) over the same time-pruned input. The `trace_id IN (SELECT ... FROM spans)` second scan is gone. Operation, replica, outcome and duration filters still apply before representative selection. | `traces::tests::a_search_reads_the_span_window_once` (one `bifrost.traces.spans` reference, one window bind, for every subsystem). Journey `tenant_work_reads_back_as_a_safe_platform_trace`: Bifrost/Gateway membership via non-entry children is unchanged, and the new assertion checks that the two-remote-entry trace answers once in an Http search. |
+| UIPERF-006-2 (blocking) closed | `telemetry::authorized` is now synchronous. It calls the existing `identity::decide`, so the live grant check and the staged allow/deny audit happen with no `set_config`/`BEGIN`/`COMMIT`. `PlatformCaller` still resolves the live session and grant on every request. | The compiler pins it: `authorized` is not `async` and cannot reach the pool. Journey `fleet_metrics_are_safe_and_reauthorized_on_every_read`: one decision per metrics request, and a withdrawn grant refuses even the cached answer. Browser: a denied page makes zero Prometheus queries. Other `authorize_read` callers (social, credentials, identity) have the same empty transaction. They are out of scope here. |
+| UIPERF-006-3 (blocking) closed | `metrics.rs::Projection::plan`. Gate and Gateway rate reads share one family source (`sum by (replica, operation\|outcome)`) with the request's per-replica read and are projected by point-wise sum. Selected-replica `managed_memory`/`verification_work` reads are filtered from the every-replica read; the queue stays fleet-wide. The series bound now applies after projection. | `metrics::tests::the_overview_reads_each_source_family_once`: exactly 6 backend calls for both selection modes, one per family, with no replica selector. Per-replica, summed and selected answers equal what each panel's own query returns (3 replicas × 2 operations/outcomes). |
+| UIPERF-006-4 (blocking) closed (minimum form) | `fleet_replicas`, `managed_memory_capacity`, `memory_pools`, `*_requests_by_replica` answer each series' newest served point. Replicas seen earlier in the range stay listed at their own last sample, and freshness comes from the newest point. Charts keep their full history. The backend still returns the range, marked with `ponytail:`. An instant last-in-range query would also cut that transfer. | `metrics::tests::latest_value_panels_answer_one_point_per_series` (1 point per roster series, departed replica kept, chart keeps 37 points). The journey checks the roster gives pod-b's last finite sample while the chart keeps 2 points. |
+| UIPERF-006-5 (minor) closed | The `quantiles!` macro takes the scope: a fleet read evaluates only p95, a selected-replica read p50 and p95. No p99 anywhere. `MetricPanel` rustdoc states this. | `metrics::tests::duration_panels_read_only_the_quantiles_drawn`: 30 replicas give 30 p95 series with no truncation, the selected replica gets {0.5, 0.95}, one call per panel. Browser: no Overview query names `"0.99"`; the fake backend answers only the quantiles a query names. |
+
+Managed-column ruling: no change applies. The search filters on time, the entry flag, `name`, `service_instance_id` and status. It no longer joins on `trace_id`, and nothing rebuilds Service, version or Card membership. The table holds only system-owner `wyrd-server` diagnostics, so a constant `service_name` filter would prune nothing.
+
+### Before/after
+
+Counts: H = BFF→Rust telemetry requests, plus the one inherited session hook. P = cold Prometheus calls. B = Bifrost statements (span scan inputs in brackets). PG = PostgreSQL statements, including authentication (2 per request). "Before" P/PG/B come from the audit's source counts. "After" P comes from the new backend-count tests, and after-PG from removing the 3 authorization statements per request. Waves are sequential round trips. HTTP: hook → status → (metrics ∥ search). Prometheus waves are calls ÷ 4 slots.
+
+Latency: Rust HTTP route time through `wyrd_client::Platform` against `WyrdTestServer` + repository Postgres, median of 5, same seed on both commits. Seed: 200 self-collected request edges plus 50 Bifrost SQL requests (about 250 traces). Fake Prometheus: 3 replicas, 37 points per series, 25 ms per call. Metrics windows are distinct per run so every run is cold. This was a scratch probe and was not committed.
+
+| Page / interaction | HTTP requests | SQL/Bifrost statements | Sequential waves | Measured load latency |
+|---|---|---|---|---|
+| Overview open/range/reload (all replicas) | H 2+1 → 2+1; P 8 → 6 | PG 12 → 6; B 0 → 0 | HTTP 3 → 3; Prometheus 2 → 2 | metrics route 71.3 → 65.0 ms; status 6.6 → 5.7 ms |
+| Overview, replica selected / replica picker | H 2+1 → 2+1 (picker 1+1); P 10 → 6 | PG 12 → 6 (picker 7 → 4) | Prometheus 3 → 2 | metrics route 97.5 → 63.6 ms |
+| Bifrost section (all replicas) | H 3+1 → 3+1; P 6 → 6 (quantile branches 6 → 2) | PG 17 → 8; B 1 [2 scans] → 1 [1 scan] | HTTP 3 → 3; Prometheus 2 → 2 | metrics 67.9 → 63.1 ms; subsystem slowest search (7 d) 86.7 → 55.3 ms |
+| Verification / Gateway sections | H 3+1 → 3+1; P 5/4 → 5/4 (quantile branches 3 → 1) | PG 17 → 8; B 1 [2] → 1 [1] | unchanged | same search path as Bifrost (86.7 → 55.3 ms) |
+| Memory section | H 3+1 → 3+1; P 8 → 8 (3 roster panels → 1 point per series) | PG 17 → 8; B 1 [1] → 1 [1] | unchanged | unsubsystem search 62.9 → 49.8 ms |
+| 15-second refresh | H 1+1; P as section | PG 7 → 4 | unchanged | as the section's metrics route |
+| Trace detail / pager | H 1+1 → 1+1 | PG 7 → 4; B 1 → 1 | unchanged | 38.7 → 32.2 ms |
+
+### Commands
+
+- `mise run fmt`: clean. `cargo clippy --locked -p wyrd-server -p wyrd-spec -p wyrd-testing --all-targets`: clean (CARGO_BUILD_JOBS=4).
+- `cargo nextest run --locked -p wyrd-server --lib -E 'test(/platform::telemetry/)'`: 15 passed.
+- `mise run codegen:check`: exit 0. `mise run ui:check`: 168 passed.
+- `scripts/postgres/with-test-postgres.sh -- … cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(/platform_telemetry::/)"`: 4 passed.
+- `mise run ts:build ::: ts:build:testing ::: build:server`, then the browser journeys `-t "reads Performance and opens a platform trace|signs in to the console with a password"`: passed in 5 of 6 runs. One early run failed with `expected 1 to be +0` (an alert count). I could not reproduce it in the next 5 runs and did not find its cause.

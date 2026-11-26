@@ -37,6 +37,9 @@ mod testing;
 mod testing_cli;
 #[cfg(feature = "python")]
 mod trace;
+/// `PyO3` boundary for the tenant usage handle.
+#[cfg(feature = "python")]
+mod usage;
 #[cfg(feature = "python")]
 mod verify;
 
@@ -148,6 +151,11 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     github::register(&github)?;
     m.add_submodule(&github)?;
     register_submodule(py, "wyrd._wyrd.github", &github)?;
+
+    let usage = PyModule::new(py, "usage")?;
+    usage::register(&usage)?;
+    m.add_submodule(&usage)?;
+    register_submodule(py, "wyrd._wyrd.usage", &usage)?;
 
     let principals = PyModule::new(py, "auth")?;
     principals::register(&principals)?;

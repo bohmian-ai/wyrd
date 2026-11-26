@@ -1209,9 +1209,7 @@ async fn control_decisions(server: &WyrdTestServer) -> usize {
     let mut decisions = 0;
     for stream in replayed.values().filter(|stream| {
         stream.seal_key.tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
-            && vala_bifrost_redux::tables::AuditLogTable::admits_system_owner(
-                &stream.seal_key.table,
-            )
+            && stream.seal_key.table.name == "audit_log"
     }) {
         for record in &stream.data_records {
             let reader =

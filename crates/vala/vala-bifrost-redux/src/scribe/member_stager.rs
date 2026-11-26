@@ -92,6 +92,8 @@ pub struct StagedRuns {
     /// Uncompressed Arrow bytes the frozen bucket held, recorded so the
     /// assembler's size target counts raw data rather than encoded bytes.
     raw_bytes: u64,
+    /// Accepted ingress of the bucket's rows; `None` for an unmetered table.
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl StagedRuns {
@@ -189,6 +191,18 @@ impl ScribeMemberStager {
             StreamIdentity::new(request.origin.node_id, request.origin.writer_epoch),
         );
         let member = StagedMemberId::new(request.origin.shard, request.origin.generation);
+        // Metering reads the accepted batches on this CPU lane, never on the
+        // append path. Declared table types are gated to the meter's supported
+        // set, so a refusal is an invariant breach that fails the stage rather
+        // than recording an approximate or missing count.
+        let usage = crate::usage::meter_rows(
+            request.frozen.seal_key.tenant,
+            &request.frozen.seal_key.table,
+            &request.frozen.batches,
+        )
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("meter the staged member's accepted rows: {error}"),
+        })?;
         let directory = self.stage.member_directory(&key, member);
         // Directory preparation and the final syncs wait on the disk, so they
         // run off the CPU lane the persistence job holds; only encoding
@@ -274,6 +288,7 @@ impl ScribeMemberStager {
                     detail: "staged member raw size exceeds u64".to_owned(),
                 }
             })?,
+            usage,
         })
     }
 
@@ -298,7 +313,8 @@ impl ScribeMemberStager {
             staged.runs,
             staged.raw_bytes,
             ready_at,
-        );
+        )
+        .with_usage(staged.usage);
         self.stage
             .publish_record(&staged.key, &record)
             .await

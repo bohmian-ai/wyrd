@@ -55,8 +55,8 @@ pub enum InitError {
 /// they authenticate.
 ///
 /// Narrow on purpose: the platform plane manages tenant lifecycle, recovers
-/// tenant administration, and configures who may sign in to administer the
-/// platform. It grants no access to any tenant's resources, so this set names
+/// tenant administration, configures who may sign in to administer the
+/// platform, and reads fleet metrics and safe server diagnostics. It grants no access to any tenant's resources, so this set names
 /// the tenant directory and the platform's own identity, and nothing inside a
 /// tenant.
 ///
@@ -74,6 +74,7 @@ pub(crate) fn platform_administrator_grant() -> PermissionSet {
     grant.insert(Permission::platform_identity_write());
     grant.insert(Permission::platform_credential_read());
     grant.insert(Permission::platform_credential_write());
+    grant.insert(Permission::platform_telemetry_read());
     grant
 }
 
@@ -272,6 +273,7 @@ mod tests {
             Permission::tenant_recover_admin(),
             Permission::platform_identity_read(),
             Permission::platform_identity_write(),
+            Permission::platform_telemetry_read(),
         ] {
             assert!(grant.contains(&required), "{required:?} is granted");
         }

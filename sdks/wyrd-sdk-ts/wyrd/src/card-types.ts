@@ -8728,7 +8728,7 @@ export interface ResolvedRange {
 /**
  * Resource the permission applies to.
  */
-export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "tool" | "analytics" | ResourceAnyOf | "wildcard";
+export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "tool" | "analytics" | "usage" | ResourceAnyOf | "wildcard";
 
 /**
  * OTel-canonical resource projection.
@@ -10266,6 +10266,194 @@ export interface UpdateOperatorConnectionRequestSlack {
    * Replacement workspace ID.
    */
   readonly workspace_id?: string | null;
+}
+
+/**
+ * Accepted ingress of one source in one bucket.
+ */
+export interface UsageBucket {
+  /**
+   * Exact logical bytes accepted.
+   */
+  readonly bytes: number;
+  /**
+   * Opaque objects accepted.
+   */
+  readonly objects: number;
+  /**
+   * Rows accepted.
+   */
+  readonly rows: number;
+  /**
+   * Category the data was accepted under.
+   */
+  readonly source: UsageSource;
+  /**
+   * UTC start of the hour or day the data was accepted in.
+   */
+  readonly start: string;
+}
+
+/**
+ * How current the recorded totals are.
+ *
+ * Accounting is eventual: accepted data is counted after it is staged and
+ * published, and the background projector records it within about a minute
+ * after that. `last_projected_at` is not proof that all earlier intake is
+ * counted; a backlog means some hours may still grow.
+ */
+export interface UsageFreshness {
+  /**
+   * When the latest delivery of this tenant's usage was recorded; `None`
+   * when none has been.
+   */
+  readonly last_projected_at?: string | null;
+  /**
+   * When the oldest pending summary was published; `None` without backlog.
+   */
+  readonly oldest_pending_at?: string | null;
+  /**
+   * Published summaries not yet recorded in the usage table.
+   */
+  readonly pending_summaries: number;
+}
+
+/**
+ * Period a usage read groups its buckets by, in UTC.
+ */
+export type UsageGranularity = "hour" | "day";
+
+/**
+ * Query of one tenant usage read or export.
+ *
+ * `from` and `to` bound a half-open UTC range; `from` rounds down and `to`
+ * up to the granularity's boundary, so a partial bucket is included whole.
+ * An hourly range covers at most [`MAX_HOURLY_RANGE_DAYS`] days and a daily
+ * one [`MAX_DAILY_RANGE_DAYS`].
+ */
+export interface UsageQuery {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period; daily when omitted.
+   */
+  readonly granularity?: UsageGranularity;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress over a range, with its storage now.
+ *
+ * Totals are sums of recorded hourly deltas. Hours before
+ * `accounting_start` or `retained_from` are unavailable, never zero. A
+ * `provisional` report may still grow as late deltas land in their original
+ * hours. Retained physical storage is reported apart in `storage`; ingress
+ * is counted from accepted logical values, never inferred from stored file
+ * sizes. Core imposes no commercial cap.
+ */
+export interface UsageReport {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Nonzero buckets in start, then source order.
+   */
+  readonly buckets: readonly UsageBucket[];
+  /**
+   * Recording freshness.
+   */
+  readonly freshness: UsageFreshness;
+  /**
+   * Inclusive start of the reported range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period of `buckets`.
+   */
+  readonly granularity: UsageGranularity;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Earliest hour the configured history retention still serves.
+   */
+  readonly retained_from: string;
+  /**
+   * Storage the tenant's data occupies now, independent of the range.
+   */
+  readonly storage: UsageStorage;
+  /**
+   * Exclusive end of the reported range.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted in the range across every source.
+   */
+  readonly total_bytes: number;
+  /**
+   * Every source's range total, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
+}
+
+/**
+ * Closed, low-cardinality category one usage count is attributed to.
+ *
+ * The category derives from the trusted identity of the table the data was
+ * accepted into, never from caller-supplied attributes.
+ */
+export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "object_content" | "other_managed";
+
+/**
+ * Accepted ingress of one source across the whole range.
+ */
+export interface UsageSourceTotal {
+  /**
+   * Exact logical bytes accepted in the range.
+   */
+  readonly bytes: number;
+  /**
+   * Opaque objects accepted in the range.
+   */
+  readonly objects: number;
+  /**
+   * Rows accepted in the range.
+   */
+  readonly rows: number;
+  /**
+   * The category.
+   */
+  readonly source: UsageSource;
+}
+
+/**
+ * What one tenant's data occupies in storage now, across every period.
+ *
+ * Reported apart from ingress: compression and compaction change it while
+ * accepted ingress never changes, and neither is inferred from the other.
+ */
+export interface UsageStorage {
+  /**
+   * When the measure was taken.
+   */
+  readonly measured_at: string;
+  /**
+   * Compressed bytes stored: every live file of each table's current
+   * snapshot plus every uploaded object not deleted. Rows not yet
+   * published and files only a replaced snapshot holds are not counted.
+   */
+  readonly stored_bytes: number;
 }
 
 /**

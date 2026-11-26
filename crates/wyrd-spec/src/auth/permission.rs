@@ -162,6 +162,13 @@ pub enum Resource {
     /// prove it. An operator may need to rotate the deployment's root
     /// credential without also being able to register new administrators.
     PlatformCredentials,
+    /// Platform-only fleet metrics and self-collected `wyrd-server` traces.
+    ///
+    /// A platform-plane resource for explaining fleet pressure. Holding it
+    /// reads safe server diagnostics under the system owner only; it confers no
+    /// tenant read, no Observe, Query, RUM or archival access, and no tenant
+    /// data the projection did not already exclude.
+    PlatformTelemetry,
     /// Bifrost table definitions (DDL: create/list/describe).
     BifrostTable,
     /// The tenant's per-table data expiration policies.
@@ -199,6 +206,12 @@ pub enum Resource {
     /// viewer's own Bifrost and Card authority, so holding this resource
     /// never confers telemetry access.
     Analytics,
+    /// The tenant's accepted-ingress accounting: hourly and daily usage
+    /// totals, their sources, and recording freshness.
+    ///
+    /// Reading it reveals how much data the tenant sent, never the data
+    /// itself. The built-in `admin` role reaches it through its wildcard.
+    Usage,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -312,6 +325,7 @@ impl Resource {
             Self::Tenants => "tenants",
             Self::PlatformIdentity => "platform_identity",
             Self::PlatformCredentials => "platform_credentials",
+            Self::PlatformTelemetry => "platform_telemetry",
             Self::BifrostTable => "bifrost_table",
             Self::TableExpiration => "table_expiration",
             Self::BifrostRecord => "bifrost_record",
@@ -321,6 +335,7 @@ impl Resource {
             Self::GatewayPayload => "gateway_payload",
             Self::Tool => "tool",
             Self::Analytics => "analytics",
+            Self::Usage => "usage",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -821,6 +836,16 @@ impl Permission {
         }
     }
 
+    /// Read platform fleet metrics and self-collected server traces.
+    #[must_use]
+    pub const fn platform_telemetry_read() -> Self {
+        Self {
+            resource: Resource::PlatformTelemetry,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// List the calling User's own personal keys.
     #[must_use]
     pub const fn personal_credentials_read() -> Self {
@@ -1019,6 +1044,16 @@ impl Permission {
         }
     }
 
+    /// Read the tenant's accepted-ingress usage totals and freshness.
+    #[must_use]
+    pub const fn usage_read() -> Self {
+        Self {
+            resource: Resource::Usage,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// All permissions.
     #[must_use]
     pub const fn wildcard() -> Self {
@@ -1096,6 +1131,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "gateway_payload" => Resource::GatewayPayload,
         "tool" => Resource::Tool,
         "analytics" => Resource::Analytics,
+        "usage" => Resource::Usage,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })

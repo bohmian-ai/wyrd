@@ -66,9 +66,10 @@ export declare class NativeHeldMemory {
 /**
  * In-process server handle used only by TypeScript integration tests.
  *
- * Journeys steer the server through exactly seven test controls, each backed
+ * Journeys steer the server through exactly eight test controls, each backed
  * by the production code path: `flushBifrost`, `waitForBaseline`,
- * `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
+ * `makeBindingDue`, `holdPublications`, `staleConsoleProof`,
+ * `withdrawPlatformPermission`, and, for
  * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
  * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
  * coordination state, which no production owner performs yet. One probe,
@@ -127,6 +128,20 @@ export declare class NativeWyrdTestServer {
    * retained history cannot be read.
    */
   bifrostReadDecisionCount(): number
+  /**
+   * Publish every accepted row and record its usage, so a following usage
+   * read reports it.
+   *
+   * Runs the production usage projector, which the pod otherwise runs every
+   * minute, until every published summary is recorded.
+   *
+   * # Errors
+   *
+   * Throws a `WyrdError`-shaped error when the harness is closed, the rows
+   * cannot publish, or a summary is still unrecorded after the harness
+   * bound.
+   */
+  projectUsage(): void
   /**
    * Bring binding `binding_id`'s schedule cursor to database time, so the
    * verification runtime schedules its next occurrence now.
@@ -214,6 +229,16 @@ export declare class NativeWyrdTestServer {
    * Returns a napi error when the harness is closed or the update fails.
    */
   staleConsoleProof(): void
+  /**
+   * Withdraw platform resource `resource` (for example
+   * `platform_telemetry`) from every platform administrator's grant, so a
+   * live console session is refused that capability on its next read.
+   *
+   * # Errors
+   *
+   * Returns a napi error when the harness is closed or the update fails.
+   */
+  withdrawPlatformPermission(resource: string): void
   /**
    * The loopback GitHub App this server is configured against.
    *
@@ -608,6 +633,17 @@ export interface NativeTestServerOptions {
    * Google; omitted keeps the real provider.
    */
   googleIssuer?: string
+  /**
+   * `true` makes the server self-collect its safe diagnostics, as
+   * `WYRD_SELF_COLLECT_SERVER_TRACES` does; omitted, it collects none.
+   */
+  selfCollectServerTraces?: boolean
+  /**
+   * The Prometheus-compatible HTTP API base the platform metric panels
+   * read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
+   * unconfigured.
+   */
+  platformMetricsUrl?: string
 }
 
 /**

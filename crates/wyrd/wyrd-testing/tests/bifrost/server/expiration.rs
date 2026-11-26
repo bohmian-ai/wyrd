@@ -340,10 +340,15 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
             "{method} from another tenant"
         );
     }
+    // The outsider lists only its own tables: none of the first tenant's
+    // datasets, whatever deployment-owned tables it sees for itself.
     let (status, list) = call(&server, &outsider, "GET", "/v1/bifrost/expiration", None).await?;
-    assert_eq!(
-        (status, list["tables"].clone()),
-        (StatusCode::OK, json!([]))
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list["tables"]
+            .as_array()
+            .is_some_and(|tables| tables.iter().all(|table| table["name"] != name.as_str())),
+        "another tenant's table is not listed: {list}"
     );
 
     let (status, after) = call(&server, &jwt, "GET", &uri, None).await?;

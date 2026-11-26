@@ -107,6 +107,8 @@ WIRE_ROOTS = [
     "GithubConnectionView",
     "GithubPullRequestReviewRequest",
     "GithubPullRequestReviewResponse",
+    "UsageQuery",
+    "UsageReport",
     "UpdateOperatorConnectionRequest",
     "ExecutionPlan",
     "VerificationDetails",
@@ -153,6 +155,7 @@ REQUEST_ROOTS = {
     "PublicationSelector",
     "RevokePrincipalRequest",
     "UpdateOperatorConnectionRequest",
+    "UsageQuery",
 }
 
 # Request roots that reach definitions a response also returns, such as

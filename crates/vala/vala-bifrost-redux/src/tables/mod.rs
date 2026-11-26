@@ -39,7 +39,9 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::{AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable};
+pub use audit::{
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, UsageHourlyTable,
+};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
@@ -164,7 +166,8 @@ pub fn hourly_layout(
 }
 
 /// The six nullable Utf8 Service and subject dimensions every system table
-/// declares once, in ledger order.
+/// but `bifrost.system.usage_hourly` declares once, in ledger order; the
+/// usage projector's rows have no Service or subject.
 ///
 /// They are domain columns, not managed ones: a dynamic table never carries
 /// them, and the canonical signals already declare the three Service
@@ -1285,8 +1288,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fifteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
+/// The single canonical list of sixteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 16] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1302,11 +1305,12 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
+    definition::<UsageHourlyTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 16] {
     &BUILTIN_TABLES
 }
 
@@ -1343,6 +1347,25 @@ pub fn table_expiration(
     }
 }
 
+/// The system owner's private platform diagnostics binding,
+/// `bifrost.traces.spans` under [`wyrd_spec::DataTenantId::SYSTEM_OWNER`].
+///
+/// The table definition itself is retained, so every tenant's own spans keep
+/// their existing retention; only this one binding carries a horizon.
+pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
+    (crate::namespaces::BifrostNamespace::Traces, "spans");
+
+/// The deployment-owned expiration of the [`PLATFORM_DIAGNOSTICS`] binding:
+/// the fixed platform trace visibility window,
+/// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
+/// write or clear.
+pub const PLATFORM_DIAGNOSTICS_EXPIRATION: ExpirationDeclaration =
+    ExpirationDeclaration::Deployment {
+        horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            wyrd_spec::platform_telemetry::RETENTION_DAYS,
+        ),
+    };
+
 /// Every built-in table that declares expiration, as `(namespace, name,
 /// declaration)`.
 ///
@@ -1366,7 +1389,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the fifteen built-in logical FQNs in canonical order.
+/// Return the sixteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1396,8 +1419,9 @@ mod tests {
     use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
     use wyrd_types::variant::variant_field;
 
-    /// Every built-in is retained today, every dataset is tenant-owned with
-    /// no bound or default, and an unknown name is retained.
+    /// Usage history keeps 13 calendar months by default and at least, every
+    /// other built-in is retained, every dataset is tenant-owned with no bound
+    /// or default, and an unknown name is retained.
     ///
     /// # Panics
     ///
@@ -1413,6 +1437,14 @@ mod tests {
                 definition.expiration
             );
         }
+        let thirteen_months = Some(wyrd_spec::vala::expiration::ExpirationHorizon::months(13));
+        assert_eq!(
+            table_expiration(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            ExpirationDeclaration::Tenant {
+                minimum: thirteen_months,
+                default: thirteen_months,
+            }
+        );
         assert_eq!(
             table_expiration(BifrostNamespace::Datasets, "events"),
             ExpirationDeclaration::TENANT
@@ -1531,8 +1563,9 @@ mod tests {
     /// non-null zoned timestamp, partitioned alone at the ledger granularity;
     /// attributable tables sort environment, Service name, and Service version
     /// nulls first, then time newest first, while audit sorts on time alone;
-    /// each Bloom default is exactly the ledger's; and every table declares
-    /// the six shared dimensions once.
+    /// each Bloom default is exactly the ledger's; and every table but usage
+    /// declares the six shared dimensions once. Usage sorts hour then source,
+    /// blooms its delivery id, and declares none of them.
     ///
     /// # Panics
     ///
@@ -1629,8 +1662,12 @@ mod tests {
                         PartitionTransformWire::Day,
                         &["wyrd_request_id"],
                     ),
+                    ("system", "usage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
+                    }
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
+            let usage = definition.name == "usage_hourly";
             let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
@@ -1639,7 +1676,9 @@ mod tests {
                 vec![PartitionFieldWire::new(column, transform)],
                 "{fqn} partitions only on its time column"
             );
-            let sort = if audit {
+            let sort = if usage {
+                vec![sort_asc(column), sort_asc("source")]
+            } else if audit {
                 vec![sort_desc(column)]
             } else {
                 vec![
@@ -1650,7 +1689,7 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if definition.name == "query_profiles" {
+            let blooms: Vec<&str> = if usage || definition.name == "query_profiles" {
                 lookup.to_vec()
             } else if audit {
                 vec![
@@ -1670,6 +1709,10 @@ mod tests {
                     .iter()
                     .filter(|field| field.name() == dimension)
                     .collect();
+                if usage {
+                    assert!(declared.is_empty(), "{fqn} declares no {dimension}");
+                    continue;
+                }
                 assert_eq!(declared.len(), 1, "{fqn} declares {dimension} once");
                 assert_eq!(
                     declared[0].data_type(),

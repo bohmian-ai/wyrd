@@ -33,6 +33,7 @@ pub mod saved_login;
 pub mod state;
 pub mod storage;
 pub mod transport;
+pub mod usage;
 pub mod verify;
 
 pub use analytics::Analytics;
@@ -44,4 +45,5 @@ pub use global_config::GlobalConfig;
 pub use operator_connections::OperatorConnections;
 pub use platform::Platform;
 pub use principals::Principals;
+pub use usage::Usage;
 pub use verify::Evidence;

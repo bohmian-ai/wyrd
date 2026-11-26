@@ -1053,6 +1053,45 @@
         "A neutral trend polyline beside a labeled value; shape carries the trend, never status."
       ]
     },
+    "StackedBars": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [
+        "src/routes/t/[tenantKey]/settings/(admin)/usage/+page.svelte"
+      ],
+      "tokens": [
+        "--border",
+        "--border-soft",
+        "--declare",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--observe",
+        "--r",
+        "--series-3",
+        "--series-4",
+        "--series-5",
+        "--surface",
+        "--surface-2",
+        "--text"
+      ],
+      "props": {
+        "label": "string",
+        "slots": "readonly number[]",
+        "series": "readonly StackedSeries[]",
+        "xFormat": "(ms: number) => string",
+        "yFormat": "(value: number) => string",
+        "unit": "string",
+        "partial?": "number",
+        "height?": "number"
+      },
+      "rules": [
+        "Every series pairs a colour with a fill pattern, repeated in its legend button; colour is never the only difference.",
+        "A legend button hides or shows its series; the last shown series stays.",
+        "A slot not counted yet draws no bar, never a zero-height bar; the partial slot carries a dashed outline and a key."
+      ]
+    },
     "DurationBar": {
       "status": "built",
       "catalog": false,
@@ -1075,6 +1114,41 @@
       },
       "rules": [
         "One duration against the longest in its set: the bar is positional, the text carries the value."
+      ]
+    },
+    "LineChart": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [
+        "src/routes/platform/ui/performance/+page.svelte"
+      ],
+      "tokens": [
+        "--border-soft",
+        "--declare",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--observe",
+        "--series-3",
+        "--series-4",
+        "--series-5",
+        "--text"
+      ],
+      "props": {
+        "label": "string",
+        "x": "readonly number[]",
+        "series": "readonly LineSeries[]",
+        "xFormat": "(ms: number) => string",
+        "yFormat": "(value: number) => string",
+        "unit": "string",
+        "height?": "number",
+        "threshold?": "{ value: number; label: string } | null"
+      },
+      "rules": [
+        "Every series pairs a colour with a dash and a marker, repeated in its legend with its latest value; colour is never the only difference.",
+        "A missing sample is a gap in the line, never a zero; a series without one reads no sample.",
+        "A threshold is an existing configured value drawn as a labelled dashed rule, never a derived target."
       ]
     },
     "Drawer": {

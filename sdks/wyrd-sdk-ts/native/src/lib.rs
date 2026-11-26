@@ -1,6 +1,6 @@
 //! Thin napi projection of the Rust-owned `wyrd_client` capabilities:
 //! the shared client, Bifrost, Cards, Verification, Operator connections,
-//! the GitHub connection, Gateway administration, offline `WyrdState`, and
+//! the GitHub connection, Gateway administration, tenant usage, offline `WyrdState`, and
 //! the in-process `wyrd` CLI commands.
 
 #![deny(missing_docs)]
@@ -20,6 +20,8 @@ pub mod operators;
 /// The napi projection of the tenant principal handle.
 pub mod principals;
 pub mod trace;
+/// napi projection of the tenant usage handle.
+pub mod usage;
 pub mod verification;
 
 use std::collections::HashMap;

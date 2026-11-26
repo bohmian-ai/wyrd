@@ -1198,6 +1198,56 @@ publishes nothing: staged members below their object target stay staged, and
 the next process on that staging volume restores and publishes them. Unsettled work retains exact replay evidence. Shutdown
 never deletes WAL or staged files merely to meet a deadline.
 
+### Ingress accounting
+
+The persistence CPU lane meters each frozen generation before encoding: meter
+version 1 counts logical bytes of accepted values (declared widths, content
+lengths, expanded encodings, compact canonical Variant JSON of the
+reconstructed value, shredded or not) by UTC
+`wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
+table itself are excluded. Object completion meters accepted content length
+through the same outbox → memtable path: an inventory row with an intake
+identity counts its content once, and Scribe's batch fence absorbs a replayed
+completion within its receipt retry history. Each retained Gateway capture object stages its own `gateway_capture`
+inventory row whose intake is the call and digest. The append path gains no traversal,
+lock, send, WAL field, SQL or wait.
+
+The summary is stored in the staged record (`usage`, absent for records staged
+before metering, which add no backfill) and so survives WAL retirement and
+restart. A claim combines its members' summaries once. The publication
+transaction inserts one `vala.usage_contributions` row keyed by tenant, node,
+writer epoch and WAL LSN range; a reconciled or recovered replay inserts
+nothing and only checks that a still-pending contribution is identical.
+Compaction and other rewrites never write contributions.
+
+The background `UsageProjector` takes due tenants oldest first and claims one
+leased delivery per tenant (at most 4,096 grouped rows and 1 MiB, an oversized
+contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
+into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
+the custody rows after the write is acknowledged. A lapsed lease is taken over
+with the identical id and rows. The delivery id is the Scribe batch identity,
+so the existing batch fence absorbs a resend or takeover. A stale offer
+arriving after its receipt was cleaned appends exact duplicate rows; reads sum
+each `delivery_id`'s rows once, so it still counts once. One tenant's retry never blocks another. Receipt
+cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
+land in their original hour.
+
+`UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
+over `usage_hourly`. The query is bounded by the requested range and the
+retained-from bound, both bound as parameters, and it
+reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
+freshness on an RLS tenant connection. In parallel, it measures stored bytes:
+the alive data files of each table's current Iceberg snapshot, read through one
+cut statement for every table and the shared metadata and manifest caches, plus
+completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
+as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+expiration with a 13-calendar-month default and minimum, so a tenant
+administrator may keep longer history and Forge background expiration removes
+its whole daily partitions past the effective cutoff. The retained-from bound
+is the start of the UTC day holding that cutoff, which `PostgreSQL` derives from
+the tenant's stored horizon in the backlog transaction, so a read never serves
+an expired hour as zero.
+
 ## Query: Oracle
 
 ### Immutable planning and source authority
@@ -2330,7 +2380,8 @@ cursor or consumes the selected pending group generation. A runner that
 still finds the record unreadable retries it as evidence unavailable.
 `bifrost.storage.objects` is the one completed-object inventory:
 each Card file completion, Card envelope write, and Card deletion stages one
-row, keyed by `storage_path` and bound to its Card through `subject_card_uid`
+row (a retained Gateway capture object also stages a `gateway_capture` row,
+unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
 and `relative_path`, and a deletion row dominates every completion of that
 Card, earlier or later. Each row is staged on its own reserved outbox slot,
 so audit traffic cannot shed it. A completion returns only after Scribe
@@ -2440,3 +2491,20 @@ binds a tenant. Its canonical row is UUID
 `Wyrd System`, status `active`, and `deleted_at IS NULL`. Provisioning and boot
 verification fail closed on conflicting identity or attributes. Unverified
 payload bytes can never select an audit tenant.
+
+The system owner physically owns exactly two tables: `bifrost.system.audit_log`
+for those security decisions, and `bifrost.traces.spans` for the server's safe
+self-collected diagnostics (`WYRD_SELF_COLLECT_SERVER_TRACES`). Every other
+binding refuses the system owner. Diagnostics reach Scribe only through the
+process outbox, as single-span projection-version-1 records of at most 4 KiB
+under an independent 2,048-span producer cap; a full, oversized or unavailable
+recording is dropped and counted, never awaited by a request. A Scribe pod
+revalidates each peer-submitted system-owner spans frame against the closed
+diagnostic policy before admitting it. Oracle reads the system owner only for
+`bifrost.traces.spans`, only under the platform telemetry SYSTEM read authority,
+and never for a token caller; follower assignments for any other system-owner
+table are refused. Platform reads apply a seven-day visibility window whatever
+physical cleanup has done. Physical expiry is Forge partition expiry under a
+deployment-owned seven-day horizon declared for the system owner's
+`bifrost.traces.spans` binding alone; every tenant's spans keep the table's
+retained declaration and accept no policy.

@@ -9570,6 +9570,7 @@ dependencies = [
  "chrono",
  "metrics",
  "secrecy",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",

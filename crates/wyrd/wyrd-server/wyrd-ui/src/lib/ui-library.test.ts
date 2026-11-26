@@ -83,10 +83,12 @@ import {
   DurationBar,
   EmptyState,
   FacetRail,
+  LineChart,
   fmtCardRef,
   RecordDetail,
   RecordTable,
   Sparkline,
+  StackedBars,
   StatStrip,
   TraceWaterfall,
   StatusPill,
@@ -184,6 +186,7 @@ import {
   logs,
   observeAnswer,
   RANGE,
+  STACKED,
   registered,
   repositories,
   series,
@@ -214,6 +217,23 @@ function recording(answer: (request: WireRequest) => WireResult | Promise<WireRe
   };
   return { executor, calls };
 }
+
+test('stacked bars pair colour with pattern, skip uncounted slots and keep one series shown', async () => {
+  const bars = render(StackedBars, { label: 'Accepted ingress', ...STACKED, xFormat: String, yFormat: String, unit: 'GB' });
+  const slots = () => bars.container.querySelectorAll('svg[role=img] g');
+  expect(slots()).toHaveLength(5);
+  expect(bars.container.querySelectorAll('rect.partial')).toHaveLength(2);
+  const fills = [...bars.container.querySelectorAll('.legendbtn rect')].map((rect) => rect.getAttribute('fill'));
+  expect(new Set(fills).size).toBe(3);
+  const [traces, logs, objects] = bars.getAllByRole('button');
+  await fireEvent.click(traces);
+  await fireEvent.click(logs);
+  await fireEvent.click(objects);
+  expect(objects).toHaveAttribute('aria-pressed', 'true');
+  expect(traces).toHaveAttribute('aria-pressed', 'false');
+  expect(bars.container.querySelectorAll('svg[role=img] rect.seg')).toHaveLength(1);
+  bars.unmount();
+});
 
 test('a facet rail reads every facet in one ranked grouping-set aggregate', async () => {
   const column = (name: string, data_type: string) => ({ name, data_type, nullable: true });
@@ -549,6 +569,24 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(duration.container).toHaveTextContent('llm.call 4.21s');
   expect(duration.container.querySelector('.bar')).toHaveStyle({ width: '50%' });
   duration.unmount();
+  // A null value is a gap that breaks the line; the legend names each series with its latest value.
+  const line = render(LineChart, {
+    label: 'Managed memory in use',
+    x: [0, 60_000, 120_000, 180_000],
+    series: [
+      { label: 'wyrd-a', values: [1, null, 3, 4] },
+      { label: 'wyrd-b', values: [2, 2, null, null] }
+    ],
+    xFormat: (ms: number) => `${ms / 60_000}m`,
+    yFormat: (v: number) => `${v} GiB`,
+    unit: 'GiB',
+    threshold: { value: 8, label: 'Plan, 8 GiB' }
+  });
+  expect(line.getByRole('img', { name: 'Managed memory in use, GiB. wyrd-a: latest 4 GiB; wyrd-b: latest 2 GiB' })).toBeInTheDocument();
+  const [first] = line.container.querySelectorAll('svg[role="img"] > path[fill="none"]');
+  expect(first.getAttribute('d')?.match(/M/g)).toHaveLength(2);
+  expect([...line.container.querySelectorAll('.legend li')].map((item) => item.textContent?.trim())).toEqual(['wyrd-a4 GiB', 'wyrd-b2 GiB', 'Plan, 8 GiB']);
+  line.unmount();
   // jsdom has no modal dialog; give it the platform method the browser provides.
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
     this.open = true;

@@ -49,9 +49,10 @@ export class PlatformSession {
    * Call one Rust `/platform/*` operation as this session with only the
    * platform cookies and the trusted origin; Rust authorizes every call and
    * checks fresh proof for destructive ones. Cookies Rust answers are relayed.
+   * A read the browser no longer waits for passes its request's `signal`.
    */
-  async api(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<Response> {
-    const response = await call(`/platform${path}`, this.#url, { method, cookie: presented(this.#cookies), body });
+  async api(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    const response = await call(`/platform${path}`, this.#url, { method, cookie: presented(this.#cookies), body, signal });
     relayCookies(response, this.#cookies);
     return response;
   }

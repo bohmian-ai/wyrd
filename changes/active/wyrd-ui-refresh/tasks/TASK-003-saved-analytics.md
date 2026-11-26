@@ -405,6 +405,8 @@ Review records: `review/TASK-003-r1/` (verdict.md, findings-validation.md) and t
 
 Merge of `change/wyrd-ui-refresh` (TASK-007): `QueryArguments` keeps both `population` and `profile`; the analytics read runs unprofiled. TASK-007's Query workbench now carries `service_uid` in its state (`readQuery`/`writeQuery`), shows the population note, and a Run with it executes as a scoped draft query through `/analytics/execute`; the browser journey runs the handed-off query and reads `chart-desk@2.0.0 · 1 declared component`. The MCP discovery list has 80 tools, including `bifrost.query_profile` and `gateway.get_status` before `gateway.get_capture_policy`.
 
+Merge of `change/wyrd-ui-refresh` at `bcf54e2bc` (TASK-006, TASK-004): `Resource` carries both `Analytics` and `Usage`; the MCP catalog extends analytics, then usage; the discovery list has 81 tools in the integrated server's order (`gateway.get_capture_policy` before `gateway.get_status`, then the analytics read tools and `usage.read`); the TS harness carries `bifrostReadDecisionCount` and `projectUsage`; `card-types.ts` and `native.d.cts` are regenerated.
+
 ## Verification and handoff
 
 Analytics SQL/server owners, real client journeys on shipped Rust/Python/TypeScript/MCP/CLI surfaces, and production UI browser runner.

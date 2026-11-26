@@ -8,4 +8,6 @@ mod github;
 mod operators;
 mod principals;
 mod query;
+/// An agent reads its tenant's usage over `/mcp`.
+mod usage;
 mod verification;

@@ -29,7 +29,7 @@ mod pg_tests {
     /// caller that also holds tenant administration (`*`), `verifier:run`,
     /// `operators:write`, `gateway:write`, and `gateway:delete`: every read
     /// tool, then that caller's write tools.
-    const ADVERTISED_TOOLS: [&str; 80] = [
+    const ADVERTISED_TOOLS: [&str; 81] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
@@ -57,8 +57,8 @@ mod pg_tests {
         "gateway.list_provider_deployments",
         "gateway.get_fallback_policy",
         "gateway.get_governance_policy",
-        "gateway.get_status",
         "gateway.get_capture_policy",
+        "gateway.get_status",
         "gateway.get_provider_credential",
         "gateway.get_provider_deployment",
         "analytics.list",
@@ -69,6 +69,7 @@ mod pg_tests {
         "analytics.execute",
         "analytics.execute_dashboard",
         "analytics.execute_dashboard_definition",
+        "usage.read",
         "wyrd.guide",
         "principals.revoke_credential",
         "principals.set_workload_restriction",

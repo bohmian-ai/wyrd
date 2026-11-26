@@ -426,7 +426,12 @@ test('the administrator invites a teammate who enrolls and approves a CLI sign-i
     await invite.getByLabel('Email addresses').fill(teammate);
     await invite.getByRole('radio').nth(1).check();
     await invite.getByLabel('Applies to').selectOption('all');
-    await admin.page.getByRole('button', { name: 'Send invitations' }).click();
+    await Promise.all([
+      admin.page.waitForResponse(
+        (response) => response.request().method() === 'POST' && response.url().includes('?/invite'),
+      ),
+      admin.page.getByRole('button', { name: 'Send invitations' }).click(),
+    ]);
     await admin.page.goto(`${journey.origin}/t/${slug}/settings/people?filter=invited`);
     await admin.page.getByRole('region', { name: 'Pending invitations' }).getByText(teammate).waitFor();
   } finally {

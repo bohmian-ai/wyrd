@@ -191,6 +191,7 @@ pub fn shell_owners(
         ),
         verification,
         mcp: Mcp::default(),
+        platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry::default(),
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),

@@ -31,10 +31,11 @@ use crate::components::operators::operator_connections_router;
 use crate::components::platform::{
     platform_auth_router, platform_console_router, platform_credentials_router,
     platform_identity_router, platform_login_router, platform_router, platform_social_router,
-    platform_stored_secrets_router,
+    platform_stored_secrets_router, platform_telemetry_router,
 };
 use crate::components::principals::principals_router;
 use crate::components::storage::storage_router;
+use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::authenticate::{
@@ -89,6 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(identity_router())
         .merge(gateway_router())
         .merge(github_router())
+        .merge(usage_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_tenant_authenticated,
@@ -140,6 +142,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(platform_social_router())
         .merge(platform_credentials_router())
         .merge(platform_stored_secrets_router())
+        .merge(platform_telemetry_router())
         .merge(gateway_ingress_router(&state))
         .nest("/v1", v1_group);
     #[cfg(feature = "bench")]
@@ -204,7 +207,8 @@ fn traced(router: Router, tenant_spans: Option<Arc<dyn wyrd_telemetry::TenantSpa
 /// as the matched route template (never the raw path), and
 /// `http.response.status_code`, which [`record_response`] fills in. A
 /// continued trace stages its tenant span copies on this server's
-/// `tenant_spans` sink. A benchmark server attaches its declared benchmark
+/// `tenant_spans` sink, except a platform trace read, which is diagnostic
+/// work from its root and carries no sink. A benchmark server attaches its declared benchmark
 /// headers to the span as it opens
 /// ([`wyrd_benchmark::label_request`]); they select a timing
 /// series only and carry no authority.
@@ -212,21 +216,27 @@ pub(crate) fn request_span(
     request: &Request,
     tenant_spans: Option<&Arc<dyn wyrd_telemetry::TenantSpanSink>>,
 ) -> Span {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str);
     let span = tracing::info_span!(
         "request",
         otel.kind = "server",
         path = request.uri().path(),
         http.request.method = %request.method(),
-        http.route = request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .map(axum::extract::MatchedPath::as_str),
+        http.route = route,
         http.response.status_code = tracing::field::Empty,
     );
+    // A platform trace read is diagnostic work from its root: without the
+    // sink, neither it nor anything it opens is projected, so reading
+    // diagnostics records none of itself. It has no tenant to copy for.
+    let diagnostic_read =
+        route.is_some_and(|route| route.starts_with("/platform/telemetry/traces"));
     wyrd_telemetry::serve_request(
         &span,
         wyrd_telemetry::inbound_context(request.headers()).as_ref(),
-        tenant_spans,
+        tenant_spans.filter(|_| !diagnostic_read),
     );
     wyrd_benchmark::label_request(&span, request.headers());
     span

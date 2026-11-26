@@ -46,6 +46,10 @@ VALA_MIXED_EXECUTOR_ALLOWLIST = {
     # the prepare/settle/reset lifecycle runs as one fenced operator
     # transaction that must lock the table's maintenance-authority row.
     "crates/vala/vala-sql/src/queries/forge_operations.rs",
+    # Usage custody: the background projector claims and resolves deliveries
+    # across tenants on the operator pool, binding each tenant explicitly,
+    # while a tenant's own freshness read takes its TenantConn.
+    "crates/vala/vala-sql/src/queries/usage.rs",
 }
 
 # Cohesive owners whose capability structs *hold* the caller's `TenantConn`
@@ -203,7 +207,8 @@ def check_vala_query_modules(failures: list[str]) -> None:
 
         if relative in VALA_MIXED_EXECUTOR_ALLOWLIST:
             owns_operator_pool = (
-                re.search(r"struct\s+ForgeTasks\s*\{[^}]*OperatorPool", code, re.DOTALL) is not None
+                re.search(r"struct\s+\w+\s*\{[^}]*\bOperatorPool\b", code, re.DOTALL)
+                is not None
             )
             for fn_name, params in public_async_fns(code):
                 if (

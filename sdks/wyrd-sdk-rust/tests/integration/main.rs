@@ -45,6 +45,8 @@ mod signed_in_development;
 mod support;
 /// The canonical support desk, from the checked-in example.
 mod support_desk;
+/// Rows of known size read back as exact tenant usage.
+mod usage;
 /// Hosted verification under contended process memory and its deadline.
 mod verification_capacity;
 /// Every Verifier action and Run check kind, and every extractable format.

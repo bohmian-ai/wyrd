@@ -61,6 +61,7 @@ use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use super::GatewayRecorder;
 use super::invocation::GatewayCallContext;
 use super::routes::SerializedLength;
+use crate::components::storage::inventory::{ObjectFact, ObjectIntake, ObjectOrigin, ObjectState};
 use crate::scribe_outbox::{Owner, ScribeTable, project_spans};
 use crate::state::AppState;
 
@@ -707,7 +708,9 @@ impl CallCapture {
     }
 
     /// Writes and verifies every object the row references, then releases
-    /// their bytes so the staged record holds only the row and spans.
+    /// their bytes so the staged record holds only the row and spans, and
+    /// returns each object's inventory completion for the caller to stage
+    /// with the record.
     ///
     /// Every referenced object is stored *before* the record is staged, so a
     /// published reference always had bytes behind it. Bytes that persist
@@ -718,10 +721,22 @@ impl CallCapture {
     ///
     /// Returns [`CaptureDrop::Storage`] when any object cannot be stored or
     /// verified; the held bytes are kept.
-    pub(crate) async fn persist(&mut self, state: &AppState) -> Result<(), CaptureDrop> {
+    pub(crate) async fn persist(
+        &mut self,
+        state: &AppState,
+    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
         self.objects.persist(state, self.tenant).await?;
+        let facts = self
+            .objects
+            .facts(state, self.tenant, &self.payload.call_id)?;
         self.objects = PayloadObjects::default();
-        Ok(())
+        Ok(facts)
+    }
+
+    /// Subject and actor pair the record, and its objects' inventory rows,
+    /// are stamped with.
+    pub(crate) const fn attribution(&self) -> Attribution {
+        self.attribution
     }
 }
 
@@ -891,6 +906,56 @@ impl PayloadObjects {
     /// The sorted, duplicate-free references the row publishes.
     fn refs(&self) -> Vec<GatewayPayloadObjectRefV1> {
         self.objects.keys().cloned().collect()
+    }
+
+    /// The inventory completion of every held object under `tenant`, each
+    /// the new intake of call `call_id`.
+    ///
+    /// The intake identity is the call and the object's digest, so staging
+    /// the same capture again is absorbed by its Scribe fence, while another
+    /// call submitting identical bytes is its own intake; the stored object
+    /// is one path, which retained storage counts once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureDrop::Storage`] when a key cannot be derived or a
+    /// length or digest does not fit its inventory column.
+    fn facts(
+        &self,
+        state: &AppState,
+        tenant: DataTenantId,
+        call_id: &GatewayCallId,
+    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
+        let accepted_at = Utc::now();
+        self.objects
+            .iter()
+            .map(|(reference, bytes)| {
+                let path = object_path(tenant, &reference.digest).ok_or(CaptureDrop::Storage)?;
+                let sha256 = reference
+                    .digest
+                    .strip_prefix("sha256:")
+                    .and_then(|digest| hex::decode(digest).ok())
+                    .map(|digest| STANDARD.encode(digest))
+                    .ok_or(CaptureDrop::Storage)?;
+                Ok(ObjectFact {
+                    storage_path: path.full,
+                    upload_id: None,
+                    backend: state.storage.backend().to_string(),
+                    sha256: Some(sha256),
+                    size_bytes: i64::try_from(bytes.len()).map_err(|_| CaptureDrop::Storage)?,
+                    content_type: Some(reference.content_type.clone()),
+                    sse_marker: None,
+                    origin: ObjectOrigin::GatewayCapture,
+                    card_uid: None,
+                    relative_path: None,
+                    state: ObjectState::Completed,
+                    intake: Some(ObjectIntake {
+                        id: format!("{}/{}", call_id.as_uuid(), reference.digest),
+                        accepted_at,
+                    }),
+                })
+            })
+            .collect()
     }
 
     /// Persists and verifies every held object under `tenant`.

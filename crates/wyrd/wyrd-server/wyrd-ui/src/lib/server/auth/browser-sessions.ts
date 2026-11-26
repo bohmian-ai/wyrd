@@ -43,7 +43,7 @@ type Call = { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; cookie?: string; body?:
  * browser at `url`: the trusted public origin goes as `Origin` and the
  * forwarded host and scheme, the visitor's address as `stateSource` states it,
  * and only the cookie the caller selected is sent.
- * An unreachable server is the stable `upstream` problem.
+ * An unreachable server, or one past `signal`, is the stable `upstream` problem.
  */
 export async function call(path: string, url: URL, { method, cookie, body, signal }: Call): Promise<Response> {
   const headers = new Headers({

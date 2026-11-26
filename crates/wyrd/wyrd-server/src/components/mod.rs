@@ -13,4 +13,6 @@ pub mod operators;
 pub mod platform;
 pub mod principals;
 pub mod storage;
+/// Tenant ingress accounting reads and the background usage projector.
+pub mod usage;
 pub mod verification;

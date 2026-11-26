@@ -400,6 +400,16 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
+Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+`usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
+TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
+server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
+closed source, the meter version, accounting start, retained-from bound,
+recording freshness and provisional status, and the tenant's stored bytes now,
+reported apart from ingress. The caller needs `usage:read`. No surface
+regroups sources, infers compression, or owns a billing cap; mechanics are in
+`architecture/bifrost-design.md` § Ingress accounting.
+
 ---
 
 ## Kind catalog
@@ -1272,7 +1282,7 @@ one. Verification, its agent checks, and their gateway calls stay in that
 trace; deferred Verifier runs link to the request that enqueued them rather
 than becoming its children.
 
-Server spans export twice from one tracer provider:
+Server spans export from one tracer provider to up to three destinations:
 
 - The operator's configured trace backend (`WYRD_OTLP_ENDPOINT`) receives
   the server spans its own sampler samples: 1% of traces by default, or the
@@ -1320,6 +1330,20 @@ Server spans export twice from one tracer provider:
   conventions); the tenant id is never a span attribute. The copy is
   non-blocking and never fails the request, and it works with or without an
   operator endpoint and at operator ratio `0`.
+- With `WYRD_SELF_COLLECT_SERVER_TRACES=true`, the operator-sampled spans of
+  request work whose names are in the registered server-operation catalog
+  (`wyrd_spec::platform_telemetry::OPERATIONS`) are also written as safe
+  platform diagnostics to the system owner's `bifrost.traces.spans`, with no
+  external endpoint needed. Each record is rebuilt from the closed
+  `DiagnosticPolicy` fields (opaque ids, timing, operation, subsystem, closed
+  outcome, HTTP method and status, stable error code) and the writer's own
+  `wyrd-server` service name, version, replica and role; nothing is copied from
+  span attributes, events, links, status text, trace state or resource. Work
+  inside `wyrd_telemetry::diagnostic_work`, which the diagnostic writer and
+  reader open, is never projected. Platform administrators read these through
+  `/platform/telemetry/traces/*` (`wyrd_client::Platform::search_traces` and
+  `server_trace`); tenants never see them, and disabling collection or the
+  operator ratio leaves the tenant copy unchanged.
 
 Operator export uses the stock OpenTelemetry batch processor and its bounded,
 non-blocking queue; a full queue drops spans rather than delaying requests.

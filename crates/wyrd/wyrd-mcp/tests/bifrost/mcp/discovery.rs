@@ -34,6 +34,7 @@ mod pg_tests {
         "bifrost.describe_table",
         "bifrost.query",
         "bifrost.validate_predicate",
+        "bifrost.query_profile",
         "principals.list_credentials",
         "principals.me",
         "principals.access",
@@ -542,6 +543,29 @@ mod pg_tests {
                 .as_object()
                 .is_some_and(|meta| !meta.is_empty())),
             "field metadata reaches the agent: {correlation:?}"
+        );
+        let envelope: Vec<&str> = described["envelope_fields"]
+            .as_array()
+            .ok_or("describe returns the managed envelope")?
+            .iter()
+            .filter_map(|field| field["name"].as_str())
+            .collect();
+        assert_eq!(
+            envelope,
+            [
+                "workload_card_uid",
+                "subject_card_uid",
+                "run_id",
+                "sub_principal_id",
+                "act_principal_id",
+                "wyrd_request_id",
+                "wyrd_ingested_at"
+            ],
+            "the agent sees every managed envelope column, in stored order, as its own class"
+        );
+        assert!(
+            !field_names.iter().any(|name| envelope.contains(name)),
+            "no envelope column is a user field: {field_names:?}"
         );
         let layout = &described["physical_layout"];
         assert!(

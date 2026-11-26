@@ -324,6 +324,7 @@ impl Deployment {
                     params: Vec::new(),
                     sql: sql.clone(),
                     deadline_ms: Some(30_000),
+                    profile: false,
                 })
                 .await
                 .expect("status events query");

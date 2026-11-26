@@ -184,6 +184,29 @@ fn day_value(days: i64) -> i64 {
         .num_days()
 }
 
+/// The canonical paths of `table`'s live data files in its current snapshot.
+///
+/// # Panics
+/// Panics when the table has no snapshot or a manifest cannot be read.
+async fn live_files(server: &WyrdTestServer, table: &JourneyTable) -> BTreeSet<String> {
+    let loaded = server
+        .bifrost_catalog()
+        .iceberg_catalog()
+        .load_table(&table.binding.table_ident())
+        .await
+        .expect("the journey table loads");
+    let snapshot = loaded
+        .metadata()
+        .current_snapshot()
+        .cloned()
+        .expect("the journey table has a snapshot");
+    crate::live_rewrite::snapshot_files(&loaded, &snapshot, &table.binding)
+        .await
+        .data
+        .into_keys()
+        .collect()
+}
+
 /// The day partitions of `table`'s live data files in its current snapshot.
 ///
 /// # Panics
@@ -388,4 +411,128 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
         )
         .await
         .expect("the denial is retained in A's audit log");
+}
+
+/// Query history expires physically after the deployment's configured
+/// history window, never the compiled seven-day default (REQ-026, S02b).
+///
+/// The pod is configured with a ten-day `query_profile_retention_days`.
+/// Profiles recorded twelve, eight and one day ago are published; the
+/// tenant's expiration view reports the deployment-owned ten-day horizon. The
+/// leader's maintenance pass then removes only the twelve-day partition from
+/// the live snapshot, keeping the eight-day one a seven-day default would
+/// remove, and the surviving data files are the same objects: the removal is
+/// a metadata-only commit that rewrote nothing.
+///
+/// # Panics
+/// Panics when the pod cannot start, a profile cannot be staged or published,
+/// the view or the live partition set differs, or a surviving file changed.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn query_history_expires_after_the_configured_window() {
+    use vala_bifrost_redux::tables::audit::stage_query_profile;
+    use vala_bifrost_redux::tables::{DomainTable, QueryProfilesTable};
+    use wyrd_server::scribe_outbox::ScribeWrite;
+    use wyrd_spec::auth::Attribution;
+    use wyrd_spec::request_id::RequestId;
+    use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
+    use wyrd_spec::vala::query_profile::{
+        QUERY_EXECUTION_PROFILE_VERSION, QueryExecutionProfile, QueryProfileCompleteness,
+        QueryProfileCoverage,
+    };
+    use wyrd_testing::bifrost::BifrostClusterSpec;
+
+    let window_days = 10;
+    let spec = BifrostClusterSpec::one_mixed().with_oracle_runtime_for_test(
+        wyrd_server::config::OracleRuntimeConfig {
+            query_profile_retention_days: window_days,
+            ..wyrd_server::config::OracleRuntimeConfig::default()
+        },
+    );
+    let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(spec)
+        .await
+        .expect("one bound embedded Bifrost pod starts");
+    cluster.lead_forge_for_test().await;
+    let observer = cluster
+        .forge_completion_observer()
+        .expect("the journey pod carries a Forge completion observer");
+    let server = cluster.server(0).expect("the embedded pod is running");
+    let tenant = cluster.data_tenant_id();
+    let table = JourneyTable {
+        qualified: "bifrost.system.query_profiles".to_owned(),
+        name: QueryProfilesTable::NAME.to_owned(),
+        binding: TenantTableBinding::resolve((
+            tenant,
+            TableRef::new(BifrostNamespace::Audit, QueryProfilesTable::NAME),
+        ))
+        .expect("query history resolves"),
+    };
+
+    for days in [12, 8, 1] {
+        let profile = QueryExecutionProfile {
+            version: QUERY_EXECUTION_PROFILE_VERSION,
+            request_id: RequestId::now_v7(),
+            query_class: QueryClass::Interactive,
+            outcome: QueryTerminalOutcome::Success,
+            wall_time_ns: 1_000,
+            phases: Vec::new(),
+            stages: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            coverage: QueryProfileCoverage {
+                metrics: QueryProfileCompleteness::Unavailable,
+                gaps: Vec::new(),
+                truncated_nodes: 0,
+            },
+            source_permissions: Vec::new(),
+        };
+        let row = stage_query_profile(&profile, Attribution::unresolved(), noon(days))
+            .expect("the profile stages");
+        server
+            .state()
+            .bifrost
+            .scribe_outbox()
+            .stage(tenant, ScribeWrite::QueryProfile(Some(row)));
+        server.flush_bifrost().await.expect("the profile publishes");
+    }
+    crate::live_rewrite::drain_forge_backlog(&cluster, &observer, &[tenant]).await;
+    assert_eq!(
+        live_days(server, &table).await,
+        BTreeSet::from([day_value(12), day_value(8), day_value(1)]),
+        "every recorded day is published"
+    );
+
+    let admin = user(server, tenant, "history-expiry-admin", &["admin"]).await;
+    let (status, view) = call(
+        server,
+        &admin,
+        "GET",
+        "/v1/bifrost/tables/bifrost.system/query_profiles/expiration",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["owner"], "deployment", "{view}");
+    assert_eq!(
+        view["effective"],
+        json!({ "amount": window_days, "unit": "days" }),
+        "the view reports the configured window: {view}"
+    );
+
+    let before = live_files(server, &table).await;
+    let passes = server.completed_forge_scheduler_passes_for_test();
+    server.request_forge_maintenance_pass_for_test();
+    server
+        .wait_for_forge_scheduler_passes_for_test(passes + 1)
+        .await;
+    assert_eq!(
+        live_days(server, &table).await,
+        BTreeSet::from([day_value(8), day_value(1)]),
+        "only the partition older than the configured window expired"
+    );
+    let after = live_files(server, &table).await;
+    assert!(
+        after.is_subset(&before) && after.len() < before.len(),
+        "the expiry removed files and wrote none: before {before:?}, after {after:?}"
+    );
 }

@@ -1703,6 +1703,16 @@ export function cellText(column: string, value: unknown): string {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+/** `columns` of `rows` as RFC 4180 CSV, each cell its exact returned text; null is empty and nested values are JSON. */
+export function rowsCsv(rows: QueryResult, columns: readonly string[]): string {
+  const quote = (value: unknown) => {
+    const text = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const at = columns.map((column) => rows.columns.findIndex((each) => each.name === column));
+  return [columns.map(quote).join(','), ...rows.rows.map((row) => at.map((index) => quote(row[index])).join(','))].join('\r\n');
+}
+
 /** One span placed in its trace: depth under its parent and offset from the trace start. */
 export interface WaterfallSpan {
   readonly spanId: string;

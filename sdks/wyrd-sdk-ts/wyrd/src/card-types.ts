@@ -542,6 +542,15 @@ export interface BifrostQueryRequest {
    */
   readonly params?: readonly QueryParam[];
   /**
+   * Whether Oracle snapshots this execution's operator graph and metrics
+   * into the terminal's [`QueryTerminalFrame::profile`] and retains it as
+   * query history.
+   *
+   * Off unless requested; omitted on the wire when false, so a request
+   * that does not profile keeps its original shape.
+   */
+  readonly profile?: boolean;
+  /**
    * One SELECT statement, or one `EXPLAIN [ANALYZE]` of it.
    */
   readonly sql: string;
@@ -611,6 +620,17 @@ export interface BifrostTableDescription {
    * The same lightweight entry returned by the list route.
    */
   readonly entry: BifrostTableEntry;
+  /**
+   * Every managed envelope column the server appends to the table, in
+   * stored order, each with the field id its physical column holds.
+   *
+   * Exactly `workload_card_uid`, `subject_card_uid`, `run_id`,
+   * `sub_principal_id`, `act_principal_id`, `wyrd_request_id` and
+   * `wyrd_ingested_at`. Every one is readable in SQL, and no writer declares
+   * one; the two writer-supplied correlation inputs appear here as stored
+   * columns as well as in `correlation_fields` as write inputs.
+   */
+  readonly envelope_fields: readonly FieldSpec2[];
   /**
    * The server-resolved canonical physical layout, fully populated.
    */
@@ -6651,6 +6671,70 @@ export interface PutRoleRequest {
 export type QueryClass = "interactive" | "analytical";
 
 /**
+ * One executed query's operator graph, phase timings, and coverage.
+ *
+ * Node identities are assigned per execution in depth-first plan order, so
+ * two operators of the same type are always two nodes. Edges point from the
+ * producing child to its consuming parent and carry the child's measured
+ * output rows. Elapsed wall time and accumulated operator compute are
+ * separate: operator compute is summed across partitions and tasks, so the
+ * sum can exceed wall time when work overlaps.
+ */
+export interface QueryExecutionProfile {
+  /**
+   * How much of the execution's evidence this document holds.
+   */
+  readonly coverage: QueryProfileCoverage;
+  /**
+   * Row flow from each child to its parent.
+   */
+  readonly edges: readonly QueryProfileEdge[];
+  /**
+   * Executed operators in depth-first order from the root.
+   */
+  readonly nodes: readonly QueryProfileNode[];
+  /**
+   * The query's terminal outcome.
+   */
+  readonly outcome: QueryTerminalOutcome;
+  /**
+   * Oracle's own measured steps before execution, in order.
+   */
+  readonly phases: readonly QueryProfilePhase[];
+  /**
+   * Path the query ran on.
+   */
+  readonly query_class: QueryClass;
+  /**
+   * Request identity of the profiled execution, its history key.
+   */
+  readonly request_id: RequestId;
+  /**
+   * Every permission the execution's reads relied on: each resolved
+   * table's scoped query grant, the execution-read scopes that selected
+   * managed verification rows, and payload read when payload columns were
+   * reached.
+   *
+   * Reopening the retained profile requires the reader to hold each of
+   * these currently, whoever created it.
+   */
+  readonly source_permissions: readonly Permission[];
+  /**
+   * Distributed stages, empty for an Interactive query.
+   */
+  readonly stages: readonly QueryProfileStage[];
+  /**
+   * Document version, [`QUERY_EXECUTION_PROFILE_VERSION`].
+   */
+  readonly version: number;
+  /**
+   * Elapsed wall time from the query's first Oracle step to its terminal,
+   * in nanoseconds.
+   */
+  readonly wall_time_ns: number;
+}
+
+/**
  * DataCard SQL query key.
  */
 export type QueryName = string;
@@ -6666,6 +6750,166 @@ export type QueryName = string;
  * [`QueryParam::Float`].
  */
 export type QueryParam = null | boolean | number | string;
+
+/**
+ * Whether a metric was measured or estimated.
+ */
+export type QueryProfileBasis = "actual" | "estimated";
+
+/**
+ * Overall completeness of one profile's operator metrics.
+ */
+export type QueryProfileCompleteness = "complete" | "partial" | "unavailable";
+
+/**
+ * How complete one profile's evidence is.
+ */
+export interface QueryProfileCoverage {
+  /**
+   * Every known reason evidence is missing, in a stable order.
+   */
+  readonly gaps: readonly QueryProfileGap[];
+  /**
+   * Overall completeness of the operator metrics.
+   */
+  readonly metrics: QueryProfileCompleteness;
+  /**
+   * Operators omitted because the plan exceeded
+   * [`MAX_QUERY_PROFILE_NODES`].
+   */
+  readonly truncated_nodes: number;
+}
+
+/**
+ * Measured row flow from a child to its parent.
+ */
+export interface QueryProfileEdge {
+  /**
+   * The producing child node.
+   */
+  readonly from: number;
+  /**
+   * Rows the child reported producing; absent when unmeasured.
+   */
+  readonly rows?: number | null;
+  /**
+   * The consuming parent node.
+   */
+  readonly to: number;
+}
+
+/**
+ * Closed reasons a profile's evidence is incomplete.
+ */
+export type QueryProfileGap = "not_completed" | "distributed_metrics_unavailable" | "node_limit";
+
+/**
+ * One retained query profile.
+ */
+export interface QueryProfileHistoryEntry {
+  /**
+   * The retained document.
+   */
+  readonly profile: QueryExecutionProfile;
+  /**
+   * When the profiled query reached its terminal.
+   */
+  readonly recorded_at: string;
+}
+
+/**
+ * One node metric with its unit and basis.
+ */
+export interface QueryProfileMetric {
+  /**
+   * Whether the value was measured during execution or estimated before it.
+   */
+  readonly basis: QueryProfileBasis;
+  /**
+   * Metric name, such as `output_rows` or `elapsed_compute`.
+   */
+  readonly name: string;
+  /**
+   * Unit of `value`.
+   */
+  readonly unit: QueryProfileUnit;
+  /**
+   * The value in `unit`.
+   */
+  readonly value: number;
+}
+
+/**
+ * One executed operator.
+ */
+export interface QueryProfileNode {
+  /**
+   * Operator expressions with every literal replaced by `?`.
+   */
+  readonly expressions: readonly string[];
+  /**
+   * Per-execution node identity.
+   */
+  readonly id: number;
+  /**
+   * Logical table name a scan reads, never a storage locator.
+   */
+  readonly label?: string | null;
+  /**
+   * Measured and estimated metrics.
+   */
+  readonly metrics: readonly QueryProfileMetric[];
+  /**
+   * Physical operator type, such as `FilterExec`.
+   */
+  readonly operator: string;
+  /**
+   * The consuming parent, absent for the root.
+   */
+  readonly parent?: number | null;
+  /**
+   * Distributed stage the node ran in; absent on the leader.
+   */
+  readonly stage?: number | null;
+}
+
+/**
+ * One measured Oracle step.
+ */
+export interface QueryProfilePhase {
+  /**
+   * Total time spent in the step, in nanoseconds.
+   */
+  readonly elapsed_ns: number;
+  /**
+   * Closed step name.
+   */
+  readonly phase: QueryProfilePhaseName;
+}
+
+/**
+ * Closed names of Oracle's measured steps.
+ */
+export type QueryProfilePhaseName = "cut_read" | "cut_materialize" | "scribe_listing" | "provider_setup" | "physical_planning" | "scan_sizing" | "admission" | "audit_bind";
+
+/**
+ * One distributed stage of an Analytical query.
+ */
+export interface QueryProfileStage {
+  /**
+   * Stage number the distributed planner assigned.
+   */
+  readonly id: number;
+  /**
+   * Tasks the stage ran as, when the coordinator knows it.
+   */
+  readonly tasks?: number | null;
+}
+
+/**
+ * Closed metric units.
+ */
+export type QueryProfileUnit = "rows" | "batches" | "bytes" | "nanoseconds" | "count";
 
 /**
  * Closed source tiers represented in terminal metadata.
@@ -6705,6 +6949,14 @@ export interface QueryTerminalFrame {
    * Stream outcome.
    */
   readonly outcome: QueryTerminalOutcome;
+  /**
+   * The executed profile of this query, present only when the request set
+   * [`BifrostQueryRequest::profile`].
+   *
+   * Snapshotted from the plan that ran, at this terminal, whatever the
+   * outcome; its coverage states what evidence is missing.
+   */
+  readonly profile?: QueryExecutionProfile | null;
   /**
    * Class Oracle derived for this query, which is also the path that ran.
    *

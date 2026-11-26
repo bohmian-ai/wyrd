@@ -94,6 +94,9 @@ use wyrd_spec::vala::api::{
     ValidatePredicateResponse,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_spec::vala::query_profile::{
+    GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
+};
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
     ApprovalDecision, ApprovalReceipt, CancelExecutionResponse, EnqueueVerificationResponse,
@@ -325,6 +328,9 @@ fn contracts() -> Value {
         ValidatePredicateRequest,
         ValidatePredicateResponse,
         QueryTerminalFrame,
+        QueryExecutionProfile,
+        GetQueryProfileRequest,
+        QueryProfileHistoryEntry,
         AuditEvent,
         AuthMethod,
         AuditOutcome,

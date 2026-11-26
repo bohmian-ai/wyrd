@@ -34,6 +34,8 @@ pub mod metrics;
 /// Observation forward contract — envelope, closed kind taxonomy, and record
 /// descriptor for the Vala ingest surface.
 pub mod observation;
+/// Executed Query Profile document and its history request shapes.
+pub mod query_profile;
 pub mod trace;
 
 pub use audit_detail::{

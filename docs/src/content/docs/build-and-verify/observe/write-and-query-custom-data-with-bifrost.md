@@ -239,7 +239,7 @@ Bifrost is read-only from SQL: `INSERT`, `UPDATE`, `DELETE`, and DDL are refused
 
 ## 4. Find and describe tables
 
-`describe_table(namespace, name)` (`describeTable` in TypeScript) returns a table's columns, including the managed columns Wyrd adds, and its time column:
+`describe_table(namespace, name)` (`describeTable` in TypeScript) returns a table's columns and its time column. `user_fields` are the columns you declared. `envelope_fields` are the seven managed columns Wyrd adds to every row, in stored order: `workload_card_uid`, `subject_card_uid`, `run_id`, `sub_principal_id`, `act_principal_id`, `wyrd_request_id` and `wyrd_ingested_at`. You can query them, but you never declare them. `correlation_fields` lists the two of them a writer may supply, `subject_card_uid` and `run_id`:
 
 <LangTabs langs={['python', 'rust', 'typescript']}>
 <LangTab lang="python">

@@ -390,6 +390,7 @@ pub(super) async fn read_sql(client: &wyrd_client::WyrdClient, sql: &str) -> Vec
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(120_000),
+            profile: false,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));

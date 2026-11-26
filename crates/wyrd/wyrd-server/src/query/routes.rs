@@ -19,6 +19,7 @@ use wyrd_spec::vala::api::{
     RunningQuerySummary, ValidatePredicateRequest, ValidatePredicateResponse,
 };
 use wyrd_spec::vala::error::BifrostError;
+use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
 use wyrd_tonic::frame_codec::FrameEncoder;
 
 use crate::components::auth::Caller;
@@ -153,6 +154,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(sync_query))
         .routes(routes!(list_running_queries))
         .routes(routes!(get_running_query, cancel_running_query))
+        .routes(routes!(get_query_profile))
         .routes(routes!(validate_predicate))
 }
 
@@ -299,6 +301,54 @@ pub(crate) async fn get_running_query(
         })
     })?;
     service::get_running_query(&state, &caller, request_id)
+        .await
+        .map(Json)
+        .map_err(WyrdErrorResponse::from)
+}
+
+#[utoipa::path(
+    get,
+    path = "/query/profiles/{request_id}",
+    params(("request_id" = String, Path, description = "Canonical request ID of a profiled query")),
+    responses(
+        (status = 200, description = "The retained executed profile; the query is not run \
+          again", body = QueryProfileHistoryEntry),
+        (status = 400, description = "The request identifier is not a canonical Wyrd request \
+          ID (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "The principal may not query Bifrost, did not create the \
+          query and holds no audit:read history authority, or no longer holds a source \
+          permission the query relied on (WYRD_PERMISSION_403_DENIED_RBAC, \
+          WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 404, description = "No profile of that request is retained in this tenant's \
+          history window (WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Query history cannot be read now \
+          (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE, WYRD_VALA_503_ORACLE_ROLE_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Bifrost"
+)]
+/// Reopens one profiled query's executed profile from query history.
+///
+/// # Errors
+///
+/// Returns request-ID validation errors and the errors of
+/// [`service::get_query_profile`].
+#[tracing::instrument(name = "vala.query.profile.get", level = "debug", skip_all)]
+pub(crate) async fn get_query_profile(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(request_id): Path<String>,
+) -> Result<Json<QueryProfileHistoryEntry>, WyrdErrorResponse> {
+    let request_id = RequestId::parse(&request_id).map_err(|error| {
+        WyrdErrorResponse::from(WyrdError::Validation {
+            message: "request_id is invalid".to_owned(),
+            details: serde_json::json!({"field": "request_id", "reason": error.to_string()}),
+        })
+    })?;
+    service::get_query_profile(&state, &caller, request_id)
         .await
         .map(Json)
         .map_err(WyrdErrorResponse::from)
@@ -773,6 +823,7 @@ mod tests {
                 source_completion: Vec::new(),
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let frames = futures_util::stream::iter(expected.clone().into_iter().map(Ok));
@@ -875,6 +926,7 @@ mod tests {
                 source_completion: complete_sources(),
                 error: None,
                 arrow_ipc_eos: EOS.to_vec(),
+                profile: None,
             }),
         ];
         let bytes = query_stream_response(OracleQueryStream::test_new(
@@ -915,6 +967,7 @@ mod tests {
                     params: Vec::new(),
                     sql: "SELECT 1".to_owned(),
                     deadline_ms: Some(1_000),
+                    profile: false,
                 }),
             )
             .await;
@@ -955,6 +1008,7 @@ mod tests {
             )),
             // A failed stream never calls `finish`, so it has no end-of-stream.
             arrow_ipc_eos: Vec::new(),
+            profile: None,
         });
         let frames = futures_util::stream::iter([
             Ok(QueryStreamFrame::Schema(QuerySchemaFrame {
@@ -1090,6 +1144,7 @@ mod tests {
             source_completion: complete_sources(),
             error: None,
             arrow_ipc_eos: EOS.to_vec(),
+            profile: None,
         }));
         let delay = std::time::Duration::from_millis(30);
         respond(vec![schema(), terminal], delay)

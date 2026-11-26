@@ -1355,6 +1355,9 @@ pub struct QueryStreamFaultController {
     stall: Arc<std::sync::Mutex<Option<Arc<QueryStreamStall>>>>,
     /// Observer retained for the one armed passive probe capture.
     capture: Arc<std::sync::Mutex<Option<Arc<QueryStreamProbeCapture>>>>,
+    /// Replaces the configured query-history visibility window, whose
+    /// one-day granularity no journey can wait out.
+    profile_retention: Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1388,6 +1391,23 @@ impl QueryStreamFaultController {
         }
         self.set_next(QueryStreamFault::CaptureProbe);
         capture
+    }
+
+    /// Bounds query-history visibility to `retention` instead of the
+    /// configured whole days.
+    pub fn set_profile_retention(&self, retention: Duration) {
+        if let Ok(mut current) = self.profile_retention.lock() {
+            *current = Some(retention);
+        }
+    }
+
+    /// The visibility window [`Self::set_profile_retention`] set, if any.
+    #[must_use]
+    pub fn profile_retention(&self) -> Option<Duration> {
+        self.profile_retention
+            .lock()
+            .ok()
+            .and_then(|current| *current)
     }
 
     /// Claim and clear the one-shot fault atomically.
@@ -2207,6 +2227,8 @@ pub struct ServerSettings {
     pub role: ServerTarget,
     /// Request-shaping limits for the router middleware stack.
     pub limits: LimitsConfig,
+    /// How long an executed query profile stays reopenable from history.
+    pub query_profile_retention: std::time::Duration,
 }
 
 impl ServerSettings {

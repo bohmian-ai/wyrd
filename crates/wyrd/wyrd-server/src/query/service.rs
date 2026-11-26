@@ -8,6 +8,8 @@ use wyrd_spec::vala::api::{
     AuditOutcome, AuthMethod, BifrostQueryRequest, CancelRunningQueryResponse, RunningQuerySummary,
     ValidatePredicateRequest, ValidatePredicateResponse,
 };
+use wyrd_spec::vala::error::BifrostError;
+use wyrd_spec::vala::query_profile::{QueryExecutionProfile, QueryProfileHistoryEntry};
 
 use crate::AppState;
 use crate::audit;
@@ -224,6 +226,27 @@ pub async fn stream_query(
     }
 }
 
+/// The history recorder Oracle finishes every requested profile through:
+/// it stages the compact document on the process Scribe outbox for the
+/// query's tenant and returns, so recording never delays or fails a query.
+/// A document that cannot be staged is logged and counted as a lost write.
+pub(crate) fn query_profile_recorder(
+    outbox: std::sync::Arc<crate::scribe_outbox::ScribeOutbox>,
+) -> vala_bifrost_redux::oracle::QueryProfileRecorder {
+    std::sync::Arc::new(move |tenant, attribution, profile| {
+        let row = vala_bifrost_redux::tables::audit::stage_query_profile(
+            profile,
+            attribution,
+            chrono::Utc::now(),
+        )
+        .inspect_err(|error| {
+            tracing::error!(%error, request_id = %profile.request_id, "an executed query profile cannot be staged");
+        })
+        .ok();
+        outbox.stage(tenant, crate::scribe_outbox::ScribeWrite::QueryProfile(row));
+    })
+}
+
 /// Binds an admitted stream to the authority its request was authorized
 /// under, so each later frame is released only while that authority is still
 /// usable and unchanged. Work run under accepted authority keeps its frozen
@@ -267,6 +290,171 @@ async fn revalidated(
         }
     });
     Ok(stream)
+}
+
+/// Reopens the executed profile of `request_id` from query history.
+///
+/// The retained document is read under the tenant's SYSTEM principal; the
+/// original SQL is never executed again. The caller must have created the
+/// query or hold `audit:read` history authority, and must currently hold
+/// every source permission the query relied on: each table, the Cards whose
+/// verification rows it read, and captured payload read. A label such as
+/// tenant administrator grants nothing beyond those permissions, and a
+/// revoked source permission denies the reopen on either path. The decision
+/// is audited like any query-plane decision.
+///
+/// # Errors
+///
+/// Returns the stable capability denial,
+/// `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` when no profile is retained
+/// inside the deployment's retention window,
+/// `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` when the caller may not reopen
+/// it, and `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when history cannot
+/// be read.
+pub async fn get_query_profile(
+    state: &AppState,
+    caller: &Caller,
+    request_id: RequestId,
+) -> Result<QueryProfileHistoryEntry, WyrdError> {
+    let authority = QueryAuthority::new(
+        state,
+        caller,
+        "vala.query.profile.get",
+        format!("vala.query.profile/{request_id}"),
+    );
+    authority.admit_capability()?;
+    let (entry, creator) = retained_profile(state, caller.data_tenant_id, &request_id)
+        .await?
+        .ok_or(BifrostError::QueryProfileNotFound)?;
+    let held = &caller.principal.effective_permissions;
+    let history =
+        creator == caller.principal.id.to_string() || held.contains(&Permission::audit_read());
+    let sources = entry
+        .profile
+        .source_permissions
+        .iter()
+        .all(|required| held.contains(required));
+    if !(history && sources) {
+        tracing::info!(%request_id, history, sources, "query profile reopen refused");
+        return Err(authority.record_object_denial(BifrostError::QueryProfileForbidden.into()));
+    }
+    authority.record_admission();
+    Ok(entry)
+}
+
+/// The newest retained profile of `request_id` in `tenant` recorded inside
+/// the deployment's retention window, with its creator's principal id.
+///
+/// # Errors
+///
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
+/// read authority is unavailable or a stored row is malformed, and the
+/// read's own error when it fails.
+async fn retained_profile(
+    state: &AppState,
+    tenant: wyrd_spec::DataTenantId,
+    request_id: &RequestId,
+) -> Result<Option<(QueryProfileHistoryEntry, String)>, WyrdError> {
+    use arrow::array::{Array as _, AsArray as _};
+    use arrow::datatypes::TimestampMicrosecondType;
+    use vala_bifrost_redux::catalog::TableRef;
+    use vala_bifrost_redux::namespaces::BifrostNamespace;
+    use vala_bifrost_redux::tables::DomainTable as _;
+    use vala_bifrost_redux::tables::QueryProfilesTable;
+    use wyrd_spec::vala::api::QueryParam;
+    use wyrd_spec::vala::managed_columns::{SUB_PRINCIPAL_ID, WYRD_REQUEST_ID};
+
+    let unavailable = |error: &dyn std::fmt::Display| {
+        tracing::warn!(%error, "query profile history cannot be read");
+        WyrdError::from(BifrostError::QueryVisibilityUnavailable)
+    };
+    let mut conn = state.registry_tenant_conn(tenant).await?;
+    let system = wyrd_sql::queries::auth::service_accounts::system_principal_id(&mut conn)
+        .await
+        .map_err(|error| unavailable(&error))?;
+    conn.commit().await.map_err(|error| unavailable(&error))?;
+    let table = [TableRef::new(
+        BifrostNamespace::Audit,
+        QueryProfilesTable::NAME,
+    )];
+    let read = crate::verification::authority::SystemReadAuthority::resolve(
+        state,
+        tenant,
+        system.map(wyrd_runtime::principal::PrincipalId::new),
+        &table,
+    )
+    .await
+    .map_err(|error| unavailable(&error))?;
+    let retention = state.settings.query_profile_retention;
+    #[cfg(feature = "test-support")]
+    let retention = state
+        .test_hooks
+        .query_stream_fault
+        .as_ref()
+        .and_then(crate::state::QueryStreamFaultController::profile_retention)
+        .unwrap_or(retention);
+    let since = chrono::Utc::now()
+        - chrono::Duration::from_std(retention).unwrap_or(chrono::TimeDelta::MAX);
+    let mut rows = Vec::new();
+    let caller = crate::query::scheduled::ScheduledQueryCaller::new(
+        state.clone(),
+        read.into_context(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let run = caller.run_with(
+        BifrostQueryRequest {
+            sql: format!(
+                "SELECT profile_json, recorded_at, {SUB_PRINCIPAL_ID} \
+                 FROM bifrost.system.query_profiles \
+                 WHERE {WYRD_REQUEST_ID} = $1 AND recorded_at >= to_timestamp_micros($2) \
+                 ORDER BY recorded_at DESC LIMIT 1"
+            ),
+            params: vec![
+                QueryParam::String(request_id.as_str().to_owned()),
+                QueryParam::Int(since.timestamp_micros()),
+            ],
+            deadline_ms: None,
+            profile: false,
+        },
+        |batch| {
+            rows.push(batch);
+            Ok(())
+        },
+    );
+    match run.await {
+        Err(error) if error.code() == crate::verification::inputs::TABLE_NOT_FOUND => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let Some(batch) = rows.iter().find(|batch| batch.num_rows() > 0) else {
+        return Ok(None);
+    };
+    let text = |name: &str| {
+        batch
+            .column_by_name(name)
+            .and_then(|column| column.as_string_opt::<i32>())
+            .filter(|column| !column.is_null(0))
+            .map(|column| column.value(0))
+            .ok_or_else(|| unavailable(&name))
+    };
+    let profile = serde_json::from_str::<QueryExecutionProfile>(text("profile_json")?)
+        .map_err(|error| unavailable(&error))?;
+    profile.validate().map_err(|error| unavailable(&error))?;
+    let recorded_at = batch
+        .column_by_name("recorded_at")
+        .and_then(|column| column.as_primitive_opt::<TimestampMicrosecondType>())
+        .and_then(|column| chrono::DateTime::from_timestamp_micros(column.value(0)))
+        .ok_or_else(|| unavailable(&"recorded_at"))?;
+    let creator = text(SUB_PRINCIPAL_ID)?.to_owned();
+    Ok(Some((
+        QueryProfileHistoryEntry {
+            recorded_at,
+            profile,
+        },
+        creator,
+    )))
 }
 
 /// Lists active queries visible to the authenticated tenant.
@@ -498,6 +686,7 @@ mod tests {
                 params: Vec::new(),
                 sql: "SELECT 1".to_owned(),
                 deadline_ms: Some(1_000),
+                profile: false,
             };
             let allowed = stream_query(
                 state.clone(),

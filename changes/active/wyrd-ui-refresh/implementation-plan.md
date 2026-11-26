@@ -479,5 +479,15 @@ apply them (see Implementer invocation), and each Codex task review checks them
 - 2026-11-25, orchestrator (pending maintainer review), TASK-007 S02b: query_profiles physical
   expiry uses the configured `bifrost.oracle.query_profile_retention_days` horizon (default 7),
   threaded into Forge as one config value, so physical expiry never undercuts the read window.
+- 2026-11-25, maintainer: proportionality rule for implementation and review. This change is
+  a UI. Rulings and fixes follow the conventional industry standard for the feature (usage
+  dashboards, query consoles, chart panels, admin settings). Findings that demand machinery
+  beyond that standard (new coordination protocols, extra durable state, exactly-once
+  guarantees past the existing idempotency window, generic frameworks for one caller) are
+  rejected, and introducing such machinery is itself a finding. Applied now:
+  - TASK-004 FIND-1a (completed-upload replay after receipt cleanup): rejected. Idempotency
+    holds within the existing receipt window, as is conventional; the out-of-window replay is a
+    documented limit, with no new column or migration. FIND-1b's DISTINCT inside the existing
+    grouped sum stays (no new machinery).
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.

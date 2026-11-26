@@ -80,12 +80,7 @@ impl Inference {
             .mount(&upstream)
             .await;
         // Boxed: a starting server is too large a future to hold inline.
-        let deployment = Box::pin(Deployment::start_with(
-            builder.with_gateway_provider_root_for_test(
-                upstream.uri().parse().expect("upstream URL parses"),
-            ),
-        ))
-        .await;
+        let deployment = Box::pin(Deployment::start_with(Self::routed(&upstream, builder))).await;
         put_openai(&deployment, "openai", PROVIDER_KEY, DeploymentAccess::Open).await;
         Gateway::connect_with(&deployment.admin())
             .await
@@ -105,6 +100,34 @@ impl Inference {
             deployment,
             upstream,
             ask,
+        }
+    }
+
+    /// `builder` with every deployment routed to `upstream`.
+    ///
+    /// # Panics
+    /// Panics when the upstream URL does not parse.
+    fn routed(
+        upstream: &MockServer,
+        builder: wyrd_testing::server::WyrdTestServerBuilder,
+    ) -> wyrd_testing::server::WyrdTestServerBuilder {
+        builder.with_gateway_provider_root_for_test(
+            upstream.uri().parse().expect("upstream URL parses"),
+        )
+    }
+
+    /// Restart the server over the same Postgres and upstream, as a process
+    /// restart does: committed state survives and every process cache
+    /// starts cold.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restart(self) -> Self {
+        let builder = Self::routed(&self.upstream, WyrdTestServer::builder());
+        Self {
+            deployment: self.deployment.restart(builder).await,
+            upstream: self.upstream,
+            ask: self.ask,
         }
     }
 

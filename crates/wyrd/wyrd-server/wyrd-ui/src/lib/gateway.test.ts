@@ -228,11 +228,13 @@ test('saving limits replaces only the limits of the stored governance policy', a
 test('Budgets show the stored budget enforcement facts, unchanged by unsaved edits, and this month unpriced count', async () => {
   const { data } = await visit('?tab=controls');
   const page = render(ControlsTab, { data, form: null, to: () => '/' } as never);
-  const facts = 'of $900.00 enforced · $887.50 left Resets 1 Dec 2026, 00:00 UTC · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED Approximate across servers · refreshed 13:29 UTC';
-  expect(page.getByTestId('spent')).toHaveTextContent(`$12.50 ${facts}`);
+  const facts = 'Limit $900.00, $887.50 left · resets 1 Dec 2026, 00:00 UTC, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed 13:29 UTC';
+  expect(page.getByTestId('spent')).toHaveTextContent(/^\$12\.50$/);
+  expect(page.getByTestId('budget-enforcement')).toHaveTextContent(facts);
   await fireEvent.input(page.getByLabelText('Amount in USD'), { target: { value: '50' } });
   expect(page.getByTestId('status-budgets')).toHaveTextContent('Unsaved changes.');
-  expect(page.getByTestId('spent')).toHaveTextContent(`$12.50 ${facts}`);
+  expect(page.getByTestId('spent')).toHaveTextContent(/^\$12\.50$/);
+  expect(page.getByTestId('budget-enforcement')).toHaveTextContent(facts);
   expect(page.getByTestId('unpriced-month')).toHaveTextContent('0 calls this month had no usable price.');
   expect(page.getByTestId('status-limits')).toHaveTextContent('No changes.');
   page.unmount();
@@ -240,9 +242,11 @@ test('Budgets show the stored budget enforcement facts, unchanged by unsaved edi
   // Unknown enforcement facts stay unknown, never zero.
   const quotas = data.quotas as Record<string, unknown>[];
   const unknown = render(ControlsTab, { data: { ...data, quotas: [{ ...quotas[0], consumed: null, remaining: null, resets_at: null, refreshed_at: null }] }, form: null, to: () => '/' } as never);
-  expect(unknown.getByTestId('spent')).toHaveTextContent('Unknown of $900.00 enforced · unknown left Reset unknown · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED Approximate across servers · never refreshed');
+  expect(unknown.getByTestId('spent')).toHaveTextContent(/^Unknown$/);
+  expect(unknown.getByTestId('budget-enforcement')).toHaveTextContent('Limit $900.00, unknown left · reset unknown, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, never refreshed');
   unknown.unmount();
   const unread = render(ControlsTab, { data: { ...data, quotas: null }, form: null, to: () => '/' } as never);
-  expect(unread.getByTestId('spent')).toHaveTextContent(/^Unknown\s*Enforcement status could not be read$/);
+  expect(unread.getByTestId('spent')).toHaveTextContent(/^Unknown$/);
+  expect(unread.getByTestId('budget-enforcement')).toHaveTextContent(/^Enforcement status could not be read\.$/);
   unread.unmount();
 });

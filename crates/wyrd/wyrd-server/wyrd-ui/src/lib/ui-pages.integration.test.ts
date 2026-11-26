@@ -4676,30 +4676,19 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
     expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
     expect(Number(quota.consumed)).toBeGreaterThan(0);
-    const facts = [
-      fmtMoney(quota.consumed!, 'USD'),
-      `of ${fmtMoney('50', 'USD')} enforced · ${fmtMoney(quota.remaining!, 'USD')} left`,
-      `Resets ${fmtWhen(Date.parse(quota.resets_at!))} · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED`,
-      `Approximate across servers · refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`
-    ].join('');
-    const spent = budgets.getByTestId('spent');
-    expect((await spent.innerText()).split('\n').map((line) => line.trim()).filter(Boolean).join('')).toBe(facts);
+    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
+    const shown = async () => [(await budgets.getByTestId('spent').textContent())!.trim(), (await budgets.getByTestId('budget-enforcement').textContent())!.replace(/\s+/g, ' ').trim()];
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
     await budgets.getByLabel('Amount in USD').fill('75');
     expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
-    expect((await spent.innerText()).split('\n').map((line) => line.trim()).filter(Boolean).join('')).toBe(facts);
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
     await page.reload();
     await captureGateway(page, `${gateway}?tab=controls`, 'controls');
-
-    // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
-    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
-    await page.getByRole('button', { name: 'Remove override' }).click();
-    await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
-    expect((await governance()).pricing).toMatchObject([{ active: false }]);
 
     // Five failed calls cool the deployment on this server; its active key is not blamed.
     providerDown = true;
     try {
-      for (let i = 0; i < 5; i++) await ask(502, { max_completion_tokens: 16 });
+      for (let i = 0; i < 5; i++) await ask(503, { max_completion_tokens: 16 });
     } finally {
       providerDown = false;
     }
@@ -4709,6 +4698,12 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     const cooling = await page.getByTestId('deployment-state').textContent();
     expect(cooling).toContain('Until the cooldown ends this server tries its other candidates first and calls it only when none answers');
     expect(cooling).not.toContain('active key');
+
+    // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    await page.getByRole('button', { name: 'Remove override' }).click();
+    await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect((await governance()).pricing).toMatchObject([{ active: false }]);
 
     // Someone without Gateway access sees the refusal, and their direct post changes nothing.
     const reader = await signIn(browser, bff.url, tenant, readerKey);

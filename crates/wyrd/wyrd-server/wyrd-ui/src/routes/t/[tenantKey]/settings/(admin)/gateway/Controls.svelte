@@ -240,20 +240,25 @@
               </td>
               <td class="num" data-testid="spent">
                 {#if q === 'unsaved'}<span class="muted">Not saved</span>
-                {:else if q === 'unknown'}<span class="muted">Unknown</span><span class="facts">Enforcement status could not be read</span>
+                {:else if q === 'unknown' || (q && !q.consumed)}Unknown
                 {:else if !q}—
-                {:else}
-                  {@const money = (v: string | null | undefined) => (v ? fmtMoney(v, q.currency ?? CURRENCY) : 'unknown')}
-                  {q.consumed ? money(q.consumed) : 'Unknown'}
-                  <span class="facts" data-testid="budget-enforcement">
-                    <span>of {money(q.limit)} enforced · {money(q.remaining)} left</span>
-                    <span>{q.resets_at ? `Resets ${fmtWhen(Date.parse(q.resets_at))}` : 'Reset unknown'} · then refused with <code>{q.refusal_code}</code></span>
-                    <span>{q.approximate ? 'Approximate across servers' : 'Exact'} · {q.refreshed_at ? `refreshed ${fmtClock(Date.parse(q.refreshed_at))} UTC` : 'never refreshed'}</span>
-                  </span>
+                {:else}{fmtMoney(q.consumed!, q.currency ?? CURRENCY)}
                 {/if}
               </td>
               <td><button class="app-control" type="button" onclick={() => (draft!.budgets = draft!.budgets.filter((x) => x.id !== r.id))}>Remove</button></td>
             </tr>
+            {#if q && q !== 'unsaved'}
+              <tr class="facts">
+                <td colspan="5" data-testid="budget-enforcement">
+                  {#if q === 'unknown'}Enforcement status could not be read.
+                  {:else}
+                    {@const money = (v: string | null | undefined) => (v ? fmtMoney(v, q.currency ?? CURRENCY) : 'unknown')}
+                    Limit {money(q.limit)}, {money(q.remaining)} left · {q.resets_at ? `resets ${fmtWhen(Date.parse(q.resets_at))}` : 'reset unknown'}, then refused with
+                    <code>{q.refusal_code}</code> · {q.approximate ? 'approximate across servers' : 'exact'}, {q.refreshed_at ? `refreshed ${fmtClock(Date.parse(q.refreshed_at))} UTC` : 'never refreshed'}
+                  {/if}
+                </td>
+              </tr>
+            {/if}
           {:else}
             <tr><td colspan="5" class="muted">No budgets.</td></tr>
           {/each}
@@ -393,12 +398,14 @@
     align-items: center;
     font-size: 13px;
   }
-  .facts {
-    display: grid;
-    margin-top: 2px;
+  /* A stored budget's enforcement facts sit under its row, so the mock's columns keep their widths. */
+  tr:has(+ .facts) td {
+    border-bottom: 0;
+  }
+  .facts td {
+    padding-top: 0;
     font-size: 12px;
     color: var(--muted);
-    white-space: nowrap;
   }
   .hint {
     font-size: 12px;

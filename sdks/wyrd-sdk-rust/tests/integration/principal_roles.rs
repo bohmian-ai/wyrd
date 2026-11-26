@@ -1494,28 +1494,47 @@ async fn the_card_inventory_counts_only_readable_versions() {
             .await
     };
     let read = |scope: serde_json::Value| json!({"resource": "cards", "action": "read", "scope": {"card": scope}});
-    let verifiers = |count| vec![CardKindCount { kind: CardKind::Verifier, count }];
+    let verifiers = |count| {
+        vec![CardKindCount {
+            kind: CardKind::Verifier,
+            count,
+        }]
+    };
 
     let family = deployment
         .granted_key(
             "inventory_family",
-            &[read(json!({"family": {"kind": "Verifier", "name": "code-review"}}))],
+            &[read(
+                json!({"family": {"kind": "Verifier", "name": "code-review"}}),
+            )],
         )
         .await;
     let family = inventory(&family).await.expect("the family reader counts");
     assert_eq!(family.counts, verifiers(2));
-    let recent: Vec<_> = family.recent.iter().map(|card| card.card_uid.clone()).collect();
+    let recent: Vec<_> = family
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
     assert_eq!(recent, [two.clone(), one.clone()]);
 
     let version = deployment
         .granted_key(
             "inventory_version",
-            &[read(json!({"version": {"kind": "Verifier", "name": "code-review", "uid": one}}))],
+            &[read(
+                json!({"version": {"kind": "Verifier", "name": "code-review", "uid": one}}),
+            )],
         )
         .await;
-    let version = inventory(&version).await.expect("the version reader counts");
+    let version = inventory(&version)
+        .await
+        .expect("the version reader counts");
     assert_eq!(version.counts, verifiers(1));
-    let recent: Vec<_> = version.recent.iter().map(|card| card.card_uid.clone()).collect();
+    let recent: Vec<_> = version
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
     assert_eq!(recent, [one.clone()]);
 
     let admin = cards.inventory().await.expect("the administrator counts");
@@ -1537,7 +1556,10 @@ async fn the_card_inventory_counts_only_readable_versions() {
         .iter()
         .find(|count| count.kind == CardKind::Verifier)
         .expect("Verifiers are counted");
-    assert_eq!(usize::try_from(counted.count).ok(), Some(listed.items.len()));
+    assert_eq!(
+        usize::try_from(counted.count).ok(),
+        Some(listed.items.len())
+    );
     let ours = [two.clone(), other.clone(), one.clone()];
     let recent: Vec<_> = admin
         .recent
@@ -1557,7 +1579,10 @@ async fn the_card_inventory_counts_only_readable_versions() {
         .await
         .expect("the other tenant counts its own Cards");
     assert!(
-        outsider.counts.iter().all(|count| count.kind != CardKind::Verifier),
+        outsider
+            .counts
+            .iter()
+            .all(|count| count.kind != CardKind::Verifier),
         "{outsider:?}"
     );
     assert!(

@@ -537,6 +537,11 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// Whether the server self-collects its safe platform diagnostics.
+    self_collect_server_traces: bool,
+    /// The platform metrics backend the server reads fleet history from,
+    /// boxed so the rarely set backend does not enlarge every builder future.
+    platform_metrics: Option<Box<wyrd_server::config::PlatformMetricsConfig>>,
     /// Optional production-shaped Oracle server identity and peer trust paths.
     /// Peer identity for this server; provisioned by the builder when absent.
     peer_tls: Option<TestBifrostPeerTls>,
@@ -710,6 +715,8 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            self_collect_server_traces: false,
+            platform_metrics: None,
             peer_tls: None,
             peer_tls_root: None,
             peer_bind: None,
@@ -1327,6 +1334,37 @@ impl WyrdTestServer {
     #[must_use]
     pub fn supervised_task_count_for_test(&self) -> usize {
         usize::from(self.serve_handle.is_some())
+    }
+
+    /// Stage one server span write for `tenant` on the process Scribe outbox,
+    /// the write the server's tenant span sink and its platform diagnostic
+    /// writer stage, carrying a caller-chosen span.
+    ///
+    /// A journey uses it to place spans at instants the server's own clock
+    /// cannot produce, such as diagnostics older than their retention, and
+    /// then reads them back through the production Scribe, Forge and query
+    /// paths. The write is delivered in the background like every staged
+    /// write; [`Self::settle_bifrost_outbox`] waits for it.
+    ///
+    /// # Panics
+    /// Never in practice: the write's permit comes from a fresh one-permit
+    /// semaphore.
+    pub fn stage_server_spans_for_test(
+        &self,
+        tenant: DataTenantId,
+        spans: wyrd_tonic::otlp::trace::v1::ResourceSpans,
+    ) {
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a fresh semaphore grants its only permit");
+        self.inner.state.bifrost.scribe_outbox().stage(
+            tenant,
+            wyrd_server::scribe_outbox::ScribeWrite::ServerSpans {
+                attribution: Attribution::unresolved(),
+                spans: Box::new(spans),
+                permit,
+            },
+        );
     }
 
     /// Wait until every write staged on the server's Scribe outbox has reached Scribe.
@@ -3181,6 +3219,32 @@ impl WyrdTestServer {
         .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
     }
 
+    /// Remove platform resource `resource` from every platform principal's
+    /// grant, as if an administrator had withdrawn it.
+    ///
+    /// Test-support for journeys that must show a signed-in platform
+    /// administrator refused one platform capability: every administrator
+    /// is registered with the whole platform grant and no route narrows it.
+    /// The next authorization of a live session sees the narrower grant.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the update fails.
+    pub async fn withdraw_platform_permission(
+        &self,
+        resource: &str,
+    ) -> Result<(), WyrdTestServerError> {
+        sqlx::query(
+            "UPDATE platform.principal_grants SET permissions = \
+             (SELECT COALESCE(jsonb_agg(grant_), '[]'::jsonb) \
+              FROM jsonb_array_elements(permissions) grant_ WHERE grant_->>'resource' <> $1)",
+        )
+        .bind(resource)
+        .execute(self.operator_pool().pool())
+        .await
+        .map(drop)
+        .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
+    }
+
     /// Mint the session a registered administrator gets after federated login.
     ///
     /// Stands in for the provider round trip, not for anything the server
@@ -4955,6 +5019,30 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Self-collect this server's safe platform diagnostics, as
+    /// `WYRD_SELF_COLLECT_SERVER_TRACES=true` does.
+    #[must_use]
+    pub fn with_server_trace_self_collection_for_test(mut self) -> Self {
+        self.self_collect_server_traces = true;
+        self
+    }
+
+    /// Read platform fleet metrics from the Prometheus-compatible backend at
+    /// `url`, presenting `bearer_token` when one is given, as
+    /// `[platform_metrics]` and its token environment variables do.
+    #[must_use]
+    pub fn with_platform_metrics_for_test(
+        mut self,
+        url: &str,
+        bearer_token: Option<secrecy::SecretString>,
+    ) -> Self {
+        self.platform_metrics = Some(Box::new(wyrd_server::config::PlatformMetricsConfig {
+            url: Some(url.to_owned()),
+            bearer_token,
+        }));
+        self
+    }
+
     /// Register the test-support MCP context probe in this server's `/mcp`
     /// tool catalog.
     ///
@@ -5791,6 +5879,10 @@ impl WyrdTestServerBuilder {
             config.shutdown.drain_ms = u64::try_from(drain.as_millis()).unwrap_or(u64::MAX);
         }
         config.metrics.enabled = false;
+        config.telemetry.self_collect_server_traces = self.self_collect_server_traces;
+        if let Some(platform_metrics) = self.platform_metrics.take() {
+            config.platform_metrics = *platform_metrics;
+        }
         config.serve.mode = ServeMode::Both;
         let query_stream_fault = QueryStreamFaultController::default();
         let BootedServer {

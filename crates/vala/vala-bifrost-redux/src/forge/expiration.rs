@@ -1,7 +1,8 @@
 //! The elected leader's partition-expiry pass.
 //!
 //! Each maintenance pass reads, in one operator statement, every active table
-//! with a stored tenant policy or a declared horizon that applies without one.
+//! with a stored tenant policy or a declared horizon that applies without one,
+//! including the system owner's private platform diagnostics binding.
 //! For each, the table's declaration resolves the horizons that bound it and
 //! `PostgreSQL` derives the cutoff from `statement_timestamp()`, so a skewed
 //! process clock never moves it. The live snapshot's manifest list is pruned by its partition summaries before
@@ -42,7 +43,8 @@ use super::{Forge, ForgeWorker};
 use crate::catalog::layout::TimePartition;
 use crate::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
 use crate::tables::{
-    ExpirationDeclaration, QueryProfilesTable, expirable_builtins, table_expiration,
+    ExpirationDeclaration, PLATFORM_DIAGNOSTICS, PLATFORM_DIAGNOSTICS_EXPIRATION,
+    QueryProfilesTable, expirable_builtins, table_expiration,
 };
 
 /// The `kind` parameter of a partition-expiry task plan.
@@ -52,16 +54,28 @@ pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
 pub(super) const PARTITION_EXPIRY_CUTOFF_PARAMETER: &str = "cutoff_ms";
 
 impl Forge {
-    /// The expiration declaration Forge enforces for `table`.
+    /// The expiration declaration Forge enforces for `tenant`'s binding of
+    /// `table`.
     ///
     /// Every table answers its own declaration, except query history, whose
     /// deployment-owned horizon is the configured
-    /// [`super::ForgeConfig::query_profile_horizon`].
-    fn declaration(&self, table: &TableRef) -> ExpirationDeclaration {
+    /// [`super::ForgeConfig::query_profile_horizon`], and the system owner's
+    /// [`PLATFORM_DIAGNOSTICS`] binding, which answers
+    /// [`PLATFORM_DIAGNOSTICS_EXPIRATION`] while every tenant's own spans keep
+    /// their table's declaration.
+    fn declaration(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+        table: &TableRef,
+    ) -> ExpirationDeclaration {
         if QueryProfilesTable::is(table) {
             ExpirationDeclaration::Deployment {
                 horizon: self.core.config.query_profile_horizon,
             }
+        } else if tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
+            && (table.namespace, table.name.as_str()) == PLATFORM_DIAGNOSTICS
+        {
+            PLATFORM_DIAGNOSTICS_EXPIRATION
         } else {
             table_expiration(table.namespace, &table.name)
         }
@@ -90,6 +104,11 @@ impl Forge {
         let declared = expirable_builtins()
             .filter(|(_, _, declaration)| !declaration.bounding_horizons(None).is_empty())
             .map(|(namespace, name, _)| format!("{}.{name}", namespace.as_str()))
+            // ponytail: listing the diagnostics name returns every tenant's
+            // spans binding; all but the system owner's resolve no horizon and
+            // are skipped before any read. Filter by owner in the candidate
+            // query if tenant counts make that list costly.
+            .chain([TableRef::new(PLATFORM_DIAGNOSTICS.0, PLATFORM_DIAGNOSTICS.1).fqn()])
             .collect::<Vec<_>>();
         let candidates =
             list_expiration_candidates_for_operator(&self.core.operator_pool, &declared)
@@ -134,8 +153,11 @@ impl Forge {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
         let horizons = self
-            .declaration(&table_ref)
+            .declaration(candidate.data_tenant_id, &table_ref)
             .bounding_horizons(candidate.stored);
+        if horizons.is_empty() {
+            return Ok(());
+        }
         let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &horizons)
             .await
             .map_err(ForgeError::Sql)?
@@ -214,7 +236,7 @@ impl Forge {
                 .await
                 .map_err(ForgeError::Sql)?;
             let horizons = self
-                .declaration(&binding.table_ref)
+                .declaration(binding.tenant, &binding.table_ref)
                 .bounding_horizons(stored);
             table_expiration::earliest_cutoff(&mut conn, &horizons)
                 .await

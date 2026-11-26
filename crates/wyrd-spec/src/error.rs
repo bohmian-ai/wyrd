@@ -1259,6 +1259,24 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A platform telemetry source cannot answer now: the metrics backend
+    /// failed, timed out, or answered outside its bounds, the diagnostic trace
+    /// store is unavailable, or this replica's bounded concurrent reads are
+    /// all in use. `details.source` names `metrics` or `traces`. Never carries
+    /// the backend's address, credentials, or raw error.
+    #[error("[WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE",
+        status = 503,
+        title = "Platform telemetry unavailable",
+        remediation = "Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently."
+    )]
+    PlatformTelemetryUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// OIDC discovery document is unreachable or does not match the configured issuer.
     #[error("[WYRD_AUTH_503_DISCOVERY_UNAVAILABLE] {message}")]
     #[wyrd_error(
@@ -4287,6 +4305,7 @@ impl WyrdError {
             | Self::GatewayDeadlineExceeded { message, details }
             | Self::AuthVerifyUnavailable { message, details }
             | Self::AuthorizationUnavailable { message, details }
+            | Self::PlatformTelemetryUnavailable { message, details }
             | Self::DiscoveryUnavailable { message, details }
             | Self::MissingRequiredField { message, details }
             | Self::PermissionUnauthenticated { message, details }
@@ -5288,6 +5307,10 @@ mod tests {
             WyrdError::AuthorizationUnavailable {
                 message: "authorization state unavailable".to_owned(),
                 details: serde_json::json!({}),
+            },
+            WyrdError::PlatformTelemetryUnavailable {
+                message: "metrics backend unavailable".to_owned(),
+                details: serde_json::json!({ "source": "metrics" }),
             },
             WyrdError::DiscoveryUnavailable {
                 message: "oidc discovery unavailable".to_owned(),

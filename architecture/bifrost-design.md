@@ -2428,3 +2428,20 @@ binds a tenant. Its canonical row is UUID
 `Wyrd System`, status `active`, and `deleted_at IS NULL`. Provisioning and boot
 verification fail closed on conflicting identity or attributes. Unverified
 payload bytes can never select an audit tenant.
+
+The system owner physically owns exactly two tables: `bifrost.system.audit_log`
+for those security decisions, and `bifrost.traces.spans` for the server's safe
+self-collected diagnostics (`WYRD_SELF_COLLECT_SERVER_TRACES`). Every other
+binding refuses the system owner. Diagnostics reach Scribe only through the
+process outbox, as single-span projection-version-1 records of at most 4 KiB
+under an independent 2,048-span producer cap; a full, oversized or unavailable
+recording is dropped and counted, never awaited by a request. A Scribe pod
+revalidates each peer-submitted system-owner spans frame against the closed
+diagnostic policy before admitting it. Oracle reads the system owner only for
+`bifrost.traces.spans`, only under the platform telemetry SYSTEM read authority,
+and never for a token caller; follower assignments for any other system-owner
+table are refused. Platform reads apply a seven-day visibility window whatever
+physical cleanup has done. Physical expiry is Forge partition expiry under a
+deployment-owned seven-day horizon declared for the system owner's
+`bifrost.traces.spans` binding alone; every tenant's spans keep the table's
+retained declaration and accept no policy.

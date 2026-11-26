@@ -1836,6 +1836,26 @@ impl Bifrost {
             .map(|sink| Arc::clone(sink) as Arc<dyn wyrd_telemetry::TenantSpanSink>)
     }
 
+    /// Start staging this server's platform diagnostics through `writer`.
+    ///
+    /// Boot calls this once, after the outbox exists, when self-collection is
+    /// enabled; the unit-test shell has no span sink and ignores it.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        if let Some(sink) = &self.tenant_spans {
+            sink.attach_diagnostics(writer);
+        }
+    }
+
+    /// This server's platform diagnostic writer, when it self-collects.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.tenant_spans.as_ref()?.diagnostics()
+    }
+
     /// Borrows the one public Gate.
     #[must_use]
     pub const fn gate(&self) -> &ServerGate {
@@ -2318,6 +2338,8 @@ pub struct AppStateInner {
     pub verification: Verification,
     /// The `/mcp` surface's in-flight work.
     pub mcp: Mcp,
+    /// Platform fleet metrics and server diagnostic reads.
+    pub platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<crate::components::github::GithubApp>>,

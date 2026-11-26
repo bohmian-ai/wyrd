@@ -26,9 +26,10 @@ pub mod github;
 
 /// In-process server handle used only by TypeScript integration tests.
 ///
-/// Journeys steer the server through exactly seven test controls, each backed
+/// Journeys steer the server through exactly eight test controls, each backed
 /// by the production code path: `flushBifrost`, `waitForBaseline`,
-/// `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
+/// `makeBindingDue`, `holdPublications`, `staleConsoleProof`,
+/// `withdrawPlatformPermission`, and, for
 /// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
 /// One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
 /// coordination state, which no production owner performs yet. The remaining
@@ -284,6 +285,22 @@ impl NativeWyrdTestServer {
         self.with_server(|server| {
             wyrd_runtime::runtime()
                 .block_on(server.stale_platform_console_proof())
+                .map_err(reason)
+        })
+    }
+
+    /// Withdraw platform resource `resource` (for example
+    /// `platform_telemetry`) from every platform administrator's grant, so a
+    /// live console session is refused that capability on its next read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when the harness is closed or the update fails.
+    #[napi]
+    pub fn withdraw_platform_permission(&self, resource: String) -> Result<()> {
+        self.with_server(|server| {
+            wyrd_runtime::runtime()
+                .block_on(server.withdraw_platform_permission(&resource))
                 .map_err(reason)
         })
     }
@@ -790,6 +807,13 @@ pub struct NativeTestServerOptions {
     /// Google's OpenID Connect issuer, so a journey signs in at a local fake
     /// Google; omitted keeps the real provider.
     pub google_issuer: Option<String>,
+    /// `true` makes the server self-collect its safe diagnostics, as
+    /// `WYRD_SELF_COLLECT_SERVER_TRACES` does; omitted, it collects none.
+    pub self_collect_server_traces: Option<bool>,
+    /// The Prometheus-compatible HTTP API base the platform metric panels
+    /// read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
+    /// unconfigured.
+    pub platform_metrics_url: Option<String>,
 }
 
 /// Starts a real bound Wyrd test server and mints an admin access token.
@@ -812,6 +836,8 @@ pub fn start_test_server(
         github_app: None,
         verify_timeout_ms: None,
         google_issuer: None,
+        self_collect_server_traces: None,
+        platform_metrics_url: None,
     });
     let provider_root = options
         .provider_base_url
@@ -822,37 +848,38 @@ pub fn start_test_server(
             })
         })
         .transpose()?;
-    wyrd_runtime::runtime().block_on(Box::pin(start_test_server_async(
-        provider_root,
-        options.verification_runtime.unwrap_or(false),
-        options.access_ttl_seconds,
-        options.scribe_outbox_capacity,
-        options.github_app.unwrap_or(false),
-        options.verify_timeout_ms,
-        options.google_issuer,
-    )))
+    wyrd_runtime::runtime().block_on(Box::pin(start_test_server_async(provider_root, options)))
 }
 
-/// Starts the bound harness with the requested test-only capabilities.
-///
-/// `scribe_outbox_capacity` replaces the Scribe outbox capacity and
-/// `verify_timeout_ms` the direct verification deadline when set;
-/// `github_app` configures the GitHub App against a fresh loopback mock, and
-/// `google_issuer` points shared Google sign-in at that issuer.
+/// Starts the bound harness with the test-only capabilities `options`
+/// selects, rooting gateway adapters at `provider_root` when given; each
+/// option is documented on [`NativeTestServerOptions`].
 ///
 /// # Errors
 ///
 /// Returns a napi error when any server setup step fails.
 async fn start_test_server_async(
     provider_root: Option<url::Url>,
-    verification_runtime: bool,
-    access_ttl_seconds: Option<u32>,
-    scribe_outbox_capacity: Option<u32>,
-    github_app: bool,
-    verify_timeout_ms: Option<u32>,
-    google_issuer: Option<String>,
+    options: NativeTestServerOptions,
 ) -> napi::Result<NativeWyrdTestServer> {
+    let NativeTestServerOptions {
+        verification_runtime,
+        access_ttl_seconds,
+        scribe_outbox_capacity,
+        github_app,
+        verify_timeout_ms,
+        google_issuer,
+        self_collect_server_traces,
+        platform_metrics_url,
+        ..
+    } = options;
     let mut builder = WyrdTestServer::builder();
+    if self_collect_server_traces.unwrap_or(false) {
+        builder = builder.with_server_trace_self_collection_for_test();
+    }
+    if let Some(url) = &platform_metrics_url {
+        builder = builder.with_platform_metrics_for_test(url, None);
+    }
     if google_issuer.is_some() {
         builder = builder.with_social_endpoints_for_test(wyrd_testing::SocialConfig {
             google_issuer,
@@ -860,6 +887,7 @@ async fn start_test_server_async(
         });
     }
     let github = github_app
+        .unwrap_or(false)
         .then(GithubAppMock::start)
         .transpose()
         .map_err(reason)?;
@@ -879,7 +907,7 @@ async fn start_test_server_async(
                 allowed_clock_skew: Duration::ZERO,
             });
     }
-    if verification_runtime {
+    if verification_runtime.unwrap_or(false) {
         builder = builder.with_verification_runtime_for_test();
     }
     if let Some(root) = provider_root {

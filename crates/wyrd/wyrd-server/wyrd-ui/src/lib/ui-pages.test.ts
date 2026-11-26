@@ -2137,3 +2137,302 @@ test('a Data Schema shows every check that judged a column, each with its own la
   expect(row).toHaveTextContent('psi 0.400 · Fail');
   expect(page.container.querySelector('tr[data-column="region"]')).toHaveTextContent('no drift report names this column');
 });
+
+import examples from '../../../../../wyrd-spec/schemas/ui_problem_examples.json';
+import { panelReads, spanRows, type MetricsResponse, type PanelWire, type Section, type ServerTraceDetail } from '$lib/performance';
+import type { WyrdProblem } from '$lib/server/problem';
+import { load as loadPerformanceLayout } from '../routes/platform/ui/performance/+layout.server';
+import { load as loadPerformance } from '../routes/platform/ui/performance/+page.server';
+import PerformancePage from '../routes/platform/ui/performance/+page.svelte';
+import { load as loadTrace } from '../routes/platform/ui/traces/[traceId]/+page.server';
+import TracePage from '../routes/platform/ui/traces/[traceId]/+page.svelte';
+
+/** A platform session that answers `/platform/telemetry/*` from `answer` and records every call and the most in flight at once. */
+function telemetrySession(answer: (method: string, path: string, body: Record<string, unknown> | undefined) => Response) {
+  const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+  let open = 0;
+  let peak = 0;
+  return {
+    calls,
+    peak: () => peak,
+    session: {
+      api: async (method: string, path: string, body?: Record<string, unknown>) => {
+        calls.push({ method, path, body });
+        peak = Math.max(peak, ++open);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        open -= 1;
+        return answer(method, path, body);
+      }
+    }
+  };
+}
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const STATUS_AVAILABLE = { metrics: 'available', traces: { state: 'available', sample_ratio: 1, retention_days: 7, staged: 0, dropped: 0 }, scrape_interval_seconds: 15 };
+const T0 = Date.UTC(2026, 10, 25, 9, 0);
+const served = (panel: string, series: MetricsResponse['series'], freshness: MetricsResponse['freshness'] = 'live'): MetricsResponse => ({
+  panel: panel as MetricsResponse['panel'],
+  unit: 'bytes',
+  from: new Date(T0).toISOString(),
+  to: new Date(T0 + 1_200_000).toISOString(),
+  step_seconds: 600,
+  freshness,
+  latest_sample: series.length ? new Date(T0 + 1_200_000).toISOString() : null,
+  series,
+  truncated: false
+});
+/** A metrics answer to `body`: each panel read answered by `answer`, served series or a problem in its place. */
+const batchOf = (body: Record<string, unknown> | undefined, answer: (read: PanelWire) => MetricsResponse | WyrdProblem) => ({
+  from: new Date(T0).toISOString(),
+  to: new Date(T0 + 1_200_000).toISOString(),
+  step_seconds: 600,
+  panels: (body!.panels as PanelWire[]).map((read) => {
+    const outcome = answer(read);
+    return { ...read, outcome: 'code' in outcome ? { problem: outcome } : { series: outcome } };
+  })
+});
+const telemetryAnswer = (method: string, path: string, body: Record<string, unknown> | undefined) =>
+  path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(batchOf(body, (read) => served(read.panel, [])));
+/** Performance's loads as SvelteKit runs them on opening `search`: the layout's status and streamed traces, the page's metrics under it, then the streamed traces once they arrive. */
+const openPerformance = async (search: string, session: { api: unknown }) => {
+  const url = new URL(`http://ui.test/platform/ui/performance${search}`);
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as Record<string, unknown>;
+  return { ...layout, ...page, traces: await layout.traces };
+};
+
+test('each Performance section reads the status, then one metrics read of each panel once over one window beside at most one trace search', async () => {
+  const expected: Record<Section, [number, number]> = { overview: [8, 10], memory: [8, 8], verification: [5, 5], bifrost: [6, 6], gateway: [4, 4] };
+  for (const [section, counts] of Object.entries(expected) as [Section, [number, number]][]) {
+    for (const [replica, count] of [[null, counts[0]], ['wyrd-a', counts[1]]] as const) {
+      const fake = telemetrySession(telemetryAnswer);
+      await openPerformance(`?section=${section}&range=1h${replica ? `&replica=${replica}` : ''}`, fake.session);
+      const where = `${section}${replica ? ' for one replica' : ''}`;
+      const metrics = fake.calls.filter((call) => call.path === '/telemetry/metrics/query').map((call) => call.body!);
+      const searches = fake.calls.filter((call) => call.path === '/telemetry/traces/search').map((call) => call.body!);
+      expect(fake.calls.map((call) => call.path).sort(), where).toEqual(
+        ['/telemetry/status', '/telemetry/metrics/query', ...(section === 'overview' ? [] : ['/telemetry/traces/search'])].sort()
+      );
+      expect(fake.calls[0].path, `${where}: the status decides what else is read`).toBe('/telemetry/status');
+      const [window] = metrics;
+      const panels = (window.panels as PanelWire[]).map((read) => `${read.panel}:${read.replica ?? ''}`);
+      expect(panels, where).toHaveLength(count);
+      expect(new Set(panels).size, `${where}: no panel twice`).toBe(count);
+      expect([...panels].sort()).toEqual(panelReads(section, replica).map(({ panel, scoped }) => `${panel}:${scoped ? replica : ''}`).sort());
+      expect(Date.parse(String(window.to)) - Date.parse(String(window.from))).toBe(3_600_000);
+      expect(window.step_seconds).toBe(120);
+      for (const body of searches) expect(Date.parse(String(body.to)) - Date.parse(String(body.from)), `${where}: the range`).toBe(3_600_000);
+      expect(searches, where).toEqual(section === 'overview' ? [] : [expect.objectContaining({ order: 'slowest', limit: 5 })]);
+      expect(searches[0]?.subsystem).toBe(section === 'overview' || section === 'memory' ? undefined : section);
+      expect(fake.peak(), `${where}: metrics beside at most the trace search`).toBe(section === 'overview' ? 1 : 2);
+    }
+  }
+});
+
+test('Performance shows a refusal, an unconfigured backend and a failed panel each in its own place', async () => {
+  const denied = telemetrySession(() => json(examples.denied, 403));
+  const refused = await openPerformance('', denied.session);
+  expect(denied.calls).toHaveLength(1);
+  const deniedPage = render(PerformancePage, { data: refused } as never);
+  expect(deniedPage.getByTestId('perf-denied')).toHaveTextContent("You can't view platform performance");
+  expect(deniedPage.queryByRole('navigation', { name: 'Performance sections' })).toBeNull();
+  deniedPage.unmount();
+
+  const unconfigured = telemetrySession((method, path) =>
+    path === '/telemetry/status' ? json({ ...STATUS_AVAILABLE, metrics: 'unconfigured' }) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(examples.internal, 500)
+  );
+  const quiet = await openPerformance('?section=bifrost', unconfigured.session);
+  expect(unconfigured.calls.map((call) => call.path)).toEqual(['/telemetry/status', '/telemetry/traces/search']);
+  const quietPage = render(PerformancePage, { data: quiet } as never);
+  expect(quietPage.getByTestId('perf-unconfigured')).toHaveTextContent('No telemetry history is configured');
+  expect(quietPage.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')).toHaveTextContent('No slow traces in this range.');
+  quietPage.unmount();
+
+  const failing = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query' ? json(batchOf(body, (read) => (read.panel === 'bifrost_duration' ? examples.telemetryUnavailable : served(read.panel, [])))) : telemetryAnswer(method, path, body)
+  );
+  const partial = render(PerformancePage, { data: await openPerformance('?section=bifrost', failing.session) } as never);
+  expect(partial.getAllByRole('alert')).toHaveLength(1);
+  expect(partial.getByRole('alert')).toHaveTextContent('WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE');
+  expect(partial.getByRole('img', { name: /^Gate requests, per second/ })).toBeInTheDocument();
+  partial.unmount();
+});
+
+test('Performance draws served series per replica, flags stale samples, and rereads only while visible', async () => {
+  const fleet = served('fleet_replicas', [
+    { labels: { replica: 'wyrd-a' }, points: [{ t: T0 / 1000, v: 1 }] },
+    { labels: { replica: 'wyrd-b' }, points: [{ t: T0 / 1000, v: 1 }] }
+  ], 'stale');
+  const memory = served('managed_memory', [
+    { labels: { replica: 'wyrd-a' }, points: [{ t: T0 / 1000, v: 2 * 2 ** 30 }, { t: T0 / 1000 + 1200, v: 3 * 2 ** 30 }] },
+    { labels: { replica: 'wyrd-b' }, points: [{ t: T0 / 1000 + 600, v: 2 ** 30 }] }
+  ]);
+  const capacity = served('managed_memory_capacity', ['wyrd-a', 'wyrd-b'].map((replica) => ({ labels: { replica }, points: [{ t: T0 / 1000 + 1200, v: 12 * 2 ** 30 }] })));
+  const session = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query'
+      ? json(batchOf(body, (read) => ({ fleet_replicas: fleet, managed_memory: memory, managed_memory_capacity: capacity })[read.panel as string] ?? served(read.panel, [])))
+      : telemetryAnswer(method, path, body)
+  );
+  const data = await openPerformance('', session.session);
+  vi.mocked(invalidate).mockReset().mockResolvedValue(undefined);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  let visibility: DocumentVisibilityState = 'visible';
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  try {
+    const page = render(PerformancePage, { data } as never);
+    expect(page.getByTestId('perf-stale')).toHaveTextContent('the gap is missing data, not zero');
+    expect(page.getByTestId('perf-freshness')).toHaveTextContent('Stale');
+    const rows = within(page.container.querySelector<HTMLElement>('[role="region"][aria-label="Replicas"]')!).getAllByRole('row').slice(1);
+    expect(rows.map((row) => row.querySelector('[data-metric="memory"]')?.textContent)).toEqual(['3.0 GiB of 12 GiB', '1.0 GiB of 12 GiB']);
+    const chart = page.getByRole('img', { name: /^Managed memory in use, GiB/ });
+    expect(chart).toHaveAccessibleName('Managed memory in use, GiB. wyrd-a: latest 3.0; wyrd-b: latest 1.0');
+    expect(page.getAllByText('Plan, 12 GiB').length).toBeGreaterThan(0);
+    expect(within(page.getByRole('combobox', { name: 'Replica' })).getAllByRole('option').map((option) => option.textContent)).toEqual(['All replicas', 'wyrd-a', 'wyrd-b']);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith('platform:performance');
+    visibility = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invalidate, 'a hidden page waits').toHaveBeenCalledTimes(1);
+    visibility = 'visible';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(invalidate, 'a page shown again rereads at once').toHaveBeenCalledTimes(2);
+    page.unmount();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invalidate, 'a closed page stops').toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+test('the Performance refresh rereads metrics only, and an explicit action reads traces once', async () => {
+  const fake = telemetrySession(telemetryAnswer);
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const keys = { layout: [] as string[], page: [] as string[] };
+  const event = (into: string[]) => ({ locals: { platformSession: fake.session }, url, request: new Request(url), depends: (key: string) => into.push(key) });
+  const layout = (await loadPerformanceLayout(event(keys.layout) as never)) as Record<string, unknown>;
+  const page = () => loadPerformance({ ...event(keys.page), parent: async () => layout } as never);
+  await page();
+  const count = (path: string) => fake.calls.filter((call) => call.path === path).length;
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')]).toEqual([1, 1]);
+  // The timer's invalidate('platform:performance') reruns only the loads that depend on it: the page's.
+  expect(keys.page).toEqual(['platform:performance']);
+  expect(keys.layout, 'the trace search is not on the refresh key').toEqual([]);
+  await page();
+  await page();
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')], 'two refresh periods').toEqual([3, 1]);
+  // An explicit action (another section, range or a reload) reruns the layout: one search.
+  await loadPerformanceLayout(event([]) as never);
+  expect(count('/telemetry/traces/search')).toBe(2);
+});
+
+test('the Performance metrics read starts while the trace search is still pending', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const paths: string[] = [];
+  const session = {
+    api: async (method: string, path: string, body?: Record<string, unknown>) => {
+      paths.push(path);
+      if (path === '/telemetry/traces/search') await held;
+      return path === '/telemetry/traces/search' ? json({ traces: [{ trace_id: 'a'.repeat(32), operation: 'gate.query', replica: 'wyrd-a', duration_ns: 2e9 }] }) : telemetryAnswer(method, path, body);
+    }
+  };
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as { panels: Record<string, { ok: boolean }> };
+  expect(paths, 'the metrics batch ran before the search answered').toEqual(['/telemetry/status', '/telemetry/traces/search', '/telemetry/metrics/query']);
+  expect(Object.values(page.panels).every((read) => read.ok)).toBe(true);
+  release();
+  const traces = (await layout.traces) as { ok: true; data: { traces: { trace_id: string }[] } };
+  expect(traces.data.traces.map((trace) => trace.trace_id)).toEqual(['a'.repeat(32)]);
+});
+
+test('a failed trace read while metrics are pending is handled and shown safely in its place', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', record);
+  try {
+    const session = {
+      api: async (method: string, path: string, body?: Record<string, unknown>) => {
+        if (path === '/telemetry/traces/search') throw new Error('connect ECONNREFUSED 10.0.0.7 secret-host');
+        if (path === '/telemetry/metrics/query') await held;
+        return telemetryAnswer(method, path, body);
+      }
+    };
+    const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+    const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+    const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+    const pending = loadPerformance({ ...event, parent: async () => layout } as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(unhandled, 'the trace rejection is handled where it is created').toEqual([]);
+    const traces = (await layout.traces) as { ok: false; problem: WyrdProblem };
+    expect(traces).toEqual({ ok: false, problem: examples.internal });
+    release();
+    const view = render(PerformancePage, { data: { ...layout, ...((await pending) as Record<string, unknown>), traces } } as never);
+    expect(view.getByRole('img', { name: /^Gate requests, per second/ })).toBeInTheDocument();
+    const region = view.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')!;
+    expect(region).toHaveTextContent('WYRD_SPEC_500_INTERNAL');
+    expect(region.textContent).not.toContain('secret-host');
+    view.unmount();
+  } finally {
+    process.off('unhandledRejection', record);
+  }
+});
+
+test('Memory shows each pool at its latest sample and its served range peak', async () => {
+  const pool = (name: string, values: number[]) => ({ labels: { pool: name }, points: values.map((v, i) => ({ t: T0 / 1000 + i * 600, v })) });
+  const GIB = 2 ** 30;
+  const session = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query'
+      ? json(
+          batchOf(body, (read) =>
+            read.panel === 'memory_pools'
+              ? served('memory_pools', [pool('memtable', [1 * GIB, 2 * GIB, 1 * GIB])])
+              : read.panel === 'memory_pool_peaks'
+                ? served('memory_pool_peaks', [pool('memtable', [7 * GIB])])
+                : served(read.panel, [])
+          )
+        )
+      : telemetryAnswer(method, path, body)
+  );
+  const page = render(PerformancePage, { data: await openPerformance('?section=memory', session.session) } as never);
+  const row = within(page.container.querySelector<HTMLElement>('[role="region"][aria-label="Memory by pool"]')!).getAllByRole('row')[1];
+  expect([...row.querySelectorAll('td')].map((cell) => cell.textContent)).toEqual(['Active memtable', '1 GiB', '7 GiB', 'bifrost_scribe_active_memtable_bytes']);
+  expect(page.container.textContent).not.toContain('largest sample shown');
+  page.unmount();
+});
+
+test('a platform trace reads one bounded page, draws its spans and links the next page', async () => {
+  const detail: ServerTraceDetail = {
+    trace_id: '0af7651916cd43dd8448eb211c80319c',
+    spans: [
+      { trace_id: '0af7651916cd43dd8448eb211c80319c', span_id: 'b7ad6b7169203331', parent_span_id: 'ffffffffffffffff', operation: 'POST /bifrost/query', subsystem: 'bifrost', start_time: '2026-11-25T09:00:00.000000000Z', end_time: '2026-11-25T09:00:00.250000000Z', duration_ns: 250_000_000, outcome: 'ok', replica: 'node-1', role: 'server', version: '0.4.2' },
+      { trace_id: '0af7651916cd43dd8448eb211c80319c', span_id: 'c7ad6b7169203332', parent_span_id: 'b7ad6b7169203331', operation: 'oracle.scan', subsystem: 'bifrost', start_time: '2026-11-25T09:00:00.100000000Z', end_time: '2026-11-25T09:00:00.200000000Z', duration_ns: 100_000_000, outcome: 'error', error_code: 'WYRD_SPEC_500_INTERNAL', replica: 'node-1', role: 'server', version: '0.4.2' }
+    ],
+    coverage: { missing_parents: 1, paged: true },
+    next_cursor: 'next-page'
+  };
+  const fake = telemetrySession(() => json(detail));
+  const url = new URL(`http://ui.test/platform/ui/traces/${detail.trace_id}?cursor=first`);
+  const data = await loadTrace({ locals: { platformSession: fake.session }, params: { traceId: detail.trace_id }, url, request: new Request(url) } as never);
+  expect(fake.calls).toEqual([{ method: 'GET', path: `/telemetry/traces/${detail.trace_id}?cursor=first`, body: undefined }]);
+  expect(spanRows(detail).rows[1]).toEqual(['c7ad6b7169203332', 'b7ad6b7169203331', 'oracle.scan', 'node-1', '2026-11-25T09:00:00.100000000Z', 100_000_000, 2]);
+  const page = render(TracePage, { data } as never);
+  expect(page.getByRole('heading', { level: 1 })).toHaveTextContent(`Trace ${detail.trace_id}`);
+  expect(page.getByRole('note')).toHaveTextContent("platform spans only; workspace records and payloads are not included");
+  expect(page.getByTestId('trace-coverage')).toHaveTextContent('1 span has a parent this view does not hold');
+  expect(page.container).toHaveTextContent('oracle.scan');
+  expect(page.getByTestId('trace-next')).toHaveAttribute('href', '?cursor=next-page');
+  expect(page.getByRole('link', { name: 'Back to Performance' })).toHaveAttribute('href', '/platform/ui/performance');
+  page.unmount();
+
+  const missing = await loadTrace({ locals: { platformSession: telemetrySession(() => json(examples.notFound, 404)).session }, params: { traceId: detail.trace_id }, url: new URL('http://ui.test/x'), request: new Request('http://ui.test/x') } as never);
+  const absent = render(TracePage, { data: missing } as never);
+  expect(absent.getByRole('alert')).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
+});

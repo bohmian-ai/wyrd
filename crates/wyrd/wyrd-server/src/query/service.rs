@@ -166,11 +166,18 @@ impl<'a> QueryAuthority<'a> {
 /// effective principal so both local and forwarded execution build the same
 /// attributed read decision.
 ///
+/// The system owner is never a token caller's tenant: its diagnostic spans
+/// are read only through the platform telemetry routes, so a caller naming it
+/// is refused here.
+///
 /// # Errors
 ///
 /// Returns the tenant invariant error if the principal and extractor tenant
-/// disagree.
+/// disagree or name the system owner.
 pub(crate) fn oracle_context(caller: &Caller) -> Result<AuthorizedQueryContext, WyrdError> {
+    if caller.data_tenant_id == wyrd_spec::DataTenantId::SYSTEM_OWNER {
+        return Err(wyrd_spec::vala::error::BifrostError::QueryTenantInvariant.into());
+    }
     AuthorizedQueryContext::try_new(
         caller.principal.clone(),
         caller.data_tenant_id,

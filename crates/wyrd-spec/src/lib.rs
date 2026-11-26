@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod metadata;
 pub mod operator_connection;
 pub mod origin;
+pub mod platform_telemetry;
 pub mod query;
 pub mod redaction;
 pub mod reference;

@@ -1077,6 +1077,41 @@
         "One duration against the longest in its set: the bar is positional, the text carries the value."
       ]
     },
+    "LineChart": {
+      "status": "built",
+      "catalog": false,
+      "altitude": "quiet",
+      "consumers": [
+        "src/routes/platform/ui/performance/+page.svelte"
+      ],
+      "tokens": [
+        "--border-soft",
+        "--declare",
+        "--font-mono",
+        "--font-sans",
+        "--muted",
+        "--observe",
+        "--series-3",
+        "--series-4",
+        "--series-5",
+        "--text"
+      ],
+      "props": {
+        "label": "string",
+        "x": "readonly number[]",
+        "series": "readonly LineSeries[]",
+        "xFormat": "(ms: number) => string",
+        "yFormat": "(value: number) => string",
+        "unit": "string",
+        "height?": "number",
+        "threshold?": "{ value: number; label: string } | null"
+      },
+      "rules": [
+        "Every series pairs a colour with a dash and a marker, repeated in its legend with its latest value; colour is never the only difference.",
+        "A missing sample is a gap in the line, never a zero; a series without one reads no sample.",
+        "A threshold is an existing configured value drawn as a labelled dashed rule, never a derived target."
+      ]
+    },
     "Drawer": {
       "status": "built",
       "catalog": false,

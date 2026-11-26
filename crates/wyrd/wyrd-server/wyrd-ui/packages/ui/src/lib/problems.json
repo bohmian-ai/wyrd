@@ -176,6 +176,15 @@
     "title": "Too many sign-in starts",
     "type": "https://wyrd.dev/problems/WYRD_AUTH_429_SIGN_IN_ATTEMPTS"
   },
+  "telemetryUnavailable": {
+    "code": "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE",
+    "detail": "Platform telemetry unavailable",
+    "details": {},
+    "remediation": "Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently.",
+    "status": 503,
+    "title": "Platform telemetry unavailable",
+    "type": "https://wyrd.dev/problems/WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE"
+  },
   "unauthenticated": {
     "code": "WYRD_AUTH_401_UNAUTHENTICATED",
     "detail": "Not authenticated",

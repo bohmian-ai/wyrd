@@ -536,3 +536,213 @@ async fn query_history_expires_after_the_configured_window() {
         "the expiry removed files and wrote none: before {before:?}, after {after:?}"
     );
 }
+
+/// One safe server diagnostic: a root `request` span of `trace` stamped
+/// with the writer's replica identity, `age` before now.
+fn diagnostic_span(trace: [u8; 16], age: TimeDelta) -> wyrd_tonic::otlp::trace::v1::ResourceSpans {
+    use wyrd_spec::platform_telemetry::{
+        RESOURCE_REPLICA, RESOURCE_ROLE, RESOURCE_SERVICE_NAME, RESOURCE_SERVICE_VERSION,
+        SERVER_SERVICE_NAME,
+    };
+    use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue, any_value};
+    use wyrd_tonic::otlp::resource::v1::Resource;
+    use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
+    let text = |key: &str, value: &str| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+    };
+    let start = Utc::now() - age;
+    let nanos = |at: DateTime<Utc>| {
+        u64::try_from(at.timestamp_nanos_opt().expect("in range")).expect("after the epoch")
+    };
+    ResourceSpans {
+        resource: Some(Resource {
+            attributes: vec![
+                text(RESOURCE_SERVICE_NAME, SERVER_SERVICE_NAME),
+                text(RESOURCE_SERVICE_VERSION, env!("CARGO_PKG_VERSION")),
+                text(RESOURCE_REPLICA, &uuid::Uuid::now_v7().to_string()),
+                text(RESOURCE_ROLE, "combined"),
+            ],
+            ..Resource::default()
+        }),
+        scope_spans: vec![ScopeSpans {
+            spans: vec![Span {
+                trace_id: trace.to_vec(),
+                span_id: trace[..8].to_vec(),
+                name: "request".to_owned(),
+                start_time_unix_nano: nanos(start),
+                end_time_unix_nano: nanos(start + TimeDelta::milliseconds(5)),
+                ..Span::default()
+            }],
+            ..ScopeSpans::default()
+        }],
+        ..ResourceSpans::default()
+    }
+}
+
+/// The hour partitions (hours since the epoch) of `binding`'s live data
+/// files in its current snapshot.
+///
+/// # Panics
+/// Panics when the table, a manifest or a partition value cannot be read.
+async fn live_hours(server: &WyrdTestServer, binding: &TenantTableBinding) -> BTreeSet<i64> {
+    let loaded = server
+        .bifrost_catalog()
+        .iceberg_catalog()
+        .load_table(&binding.table_ident())
+        .await
+        .expect("the spans table loads");
+    let Some(snapshot) = loaded.metadata().current_snapshot().cloned() else {
+        return BTreeSet::new();
+    };
+    crate::live_rewrite::snapshot_files(&loaded, &snapshot, binding)
+        .await
+        .data
+        .values()
+        .map(|file| match file.partition.fields().first() {
+            Some(Some(Literal::Primitive(PrimitiveLiteral::Int(hour)))) => i64::from(*hour),
+            other => panic!("an hour partition value, not {other:?}"),
+        })
+        .collect()
+}
+
+/// The hour partition value of the instant `age` before now.
+fn hour_value(age: TimeDelta) -> i64 {
+    (Utc::now() - age).timestamp().div_euclid(3_600)
+}
+
+/// Private platform diagnostics expire under their fixed deployment horizon
+/// while a tenant's spans of the same age stay (REQ-023, REQ-031; TASK-006
+/// S01b).
+///
+/// The system owner's `bifrost.traces.spans` holds one diagnostic nine days
+/// old and one an hour old; the tenant's own `bifrost.traces.spans` holds a
+/// span nine days old. Before maintenance the old diagnostic is still stored
+/// but the platform read already answers not found, because reads see only
+/// the seven-day window. The leader's production maintenance pass, with no
+/// policy row anywhere, then removes the old diagnostic's partition from the
+/// live snapshot; the recent diagnostic stays readable and the tenant's old
+/// span stays stored. A tenant administrator cannot change the tenant's own
+/// spans' retention, which stays `retained`.
+///
+/// # Panics
+/// Panics when the pod cannot start, a write or read fails, or a live
+/// partition set or platform answer differs.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn platform_diagnostics_expire_under_their_deployment_horizon() {
+    use wyrd_client::platform::Platform;
+    use wyrd_spec::vala::ids::TraceId;
+
+    let cluster = WyrdTestCluster::start_with_embedded_forge_observer()
+        .await
+        .expect("one bound embedded Bifrost pod starts");
+    cluster.lead_forge_for_test().await;
+    let observer = cluster
+        .forge_completion_observer()
+        .expect("the journey pod carries a Forge completion observer");
+    let server = cluster.server(0).expect("the embedded pod is running");
+    let tenant = cluster.data_tenant_id();
+    let system = DataTenantId::SYSTEM_OWNER;
+    for owner in [system, tenant] {
+        server
+            .ensure_traces_spans_table_for_test(owner)
+            .await
+            .expect("the spans table provisions");
+    }
+    let spans = |owner| {
+        TenantTableBinding::resolve((owner, TableRef::new(BifrostNamespace::Traces, "spans")))
+            .expect("the spans binding resolves")
+    };
+    let (diagnostics, tenant_spans) = (spans(system), spans(tenant));
+
+    let old = TimeDelta::days(9);
+    let recent = TimeDelta::hours(1);
+    let (old_trace, recent_trace, tenant_trace) = ([0x11; 16], [0x22; 16], [0x33; 16]);
+    server.stage_server_spans_for_test(system, diagnostic_span(old_trace, old));
+    server.stage_server_spans_for_test(system, diagnostic_span(recent_trace, recent));
+    server.stage_server_spans_for_test(tenant, diagnostic_span(tenant_trace, old));
+    server.flush_bifrost().await.expect("the spans publish");
+    crate::live_rewrite::drain_forge_backlog(&cluster, &observer, &[system, tenant]).await;
+    assert_eq!(
+        live_hours(server, &diagnostics).await,
+        BTreeSet::from([hour_value(old), hour_value(recent)]),
+        "both diagnostics are stored"
+    );
+    assert_eq!(
+        live_hours(server, &tenant_spans).await,
+        BTreeSet::from([hour_value(old)]),
+        "the tenant's old span is stored"
+    );
+
+    let root = server
+        .initialize_platform_root()
+        .await
+        .expect("the platform root initializes");
+    let platform = Platform::connect_with(&crate::public_support::client_with(server, root))
+        .await
+        .expect("a platform session");
+    let trace = |bytes: [u8; 16]| TraceId::from_bytes(bytes).expect("a trace id");
+    let read = |bytes| {
+        let platform = &platform;
+        async move { platform.server_trace(&trace(bytes), None).await }
+    };
+    assert_eq!(
+        read(recent_trace)
+            .await
+            .expect("recent is readable")
+            .spans
+            .len(),
+        1,
+        "the recent diagnostic is a readable trace"
+    );
+    let not_found = |answer: Result<_, wyrd_spec::error::WyrdError>| matches!(answer, Err(error) if error.problem().code == "WYRD_SPEC_404_NOT_FOUND");
+    assert!(
+        not_found(read(old_trace).await),
+        "a stored diagnostic past the window already reads as not found"
+    );
+
+    let passes = server.completed_forge_scheduler_passes_for_test();
+    server.request_forge_maintenance_pass_for_test();
+    server
+        .wait_for_forge_scheduler_passes_for_test(passes + 1)
+        .await;
+    assert_eq!(
+        live_hours(server, &diagnostics).await,
+        BTreeSet::from([hour_value(recent)]),
+        "only the partition older than seven days left the live snapshot"
+    );
+    assert_eq!(
+        live_hours(server, &tenant_spans).await,
+        BTreeSet::from([hour_value(old)]),
+        "the tenant's spans keep their own retention"
+    );
+    assert!(
+        not_found(read(old_trace).await),
+        "an expired trace reads as not found"
+    );
+    assert_eq!(
+        read(recent_trace).await.expect("recent stays").spans.len(),
+        1
+    );
+
+    let admin = user(server, tenant, "spans-admin", &["admin"]).await;
+    let (status, view) = call(
+        server,
+        &admin,
+        "GET",
+        "/v1/bifrost/tables/bifrost.traces/spans/expiration",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, view["code"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED")
+        ),
+        "a tenant's own spans stay retained and accept no horizon: {view}"
+    );
+}

@@ -1193,7 +1193,7 @@ async fn speculative_disposition_controls_consumer_admission() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let cases = [
         Speculated {
             question: "SPEC-ADMIT-LATE-DECISION",
@@ -2153,7 +2153,7 @@ async fn refinement_progresses_while_persistence_is_held() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
 
     held.hold(&[DIRECT]);
     let direct = {
@@ -2320,7 +2320,7 @@ async fn speculative_recovery_cannot_resurrect_content() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let cases = [
         (
             "SPEC-ADMIT-LATE-DECISION-RECOVER",
@@ -2606,7 +2606,7 @@ async fn admission_bounds_fanout_across_tenants() {
     hold_sections(&upstream, "c", STALLED).await;
     hold_sections(&upstream, "d", STALLED).await;
     let builder = model_calls(&upstream, 2);
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let other = desk.tenant("admission-other").await;
     let other_admin = other.client().expect("tenant B has a client").clone();
 

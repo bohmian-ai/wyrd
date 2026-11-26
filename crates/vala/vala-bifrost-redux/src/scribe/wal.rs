@@ -38,7 +38,6 @@ use crate::contracts::ScribeError;
 use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::scribe::seal_key::SealKey;
 use crate::scribe::stream_identity::StreamIdentity;
-use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
 
 /// Record one physical WAL append attempt while preserving its original result.
@@ -1111,7 +1110,7 @@ fn decode_slice_metadata(
     let table_len = reader.read_u16("WAL table length decode failed")?;
     let table_fqn = reader.read_utf8(table_len, "table FQN")?;
     let table = decode_slice_table(&table_fqn)?;
-    if tenant == DataTenantId::SYSTEM_OWNER && !AuditLogTable::admits_system_owner(&table) {
+    if tenant == DataTenantId::SYSTEM_OWNER && !table.system_owned() {
         return Err(ScribeError::Internal {
             detail: format!("WAL system owner cannot write `{table_fqn}`"),
         });

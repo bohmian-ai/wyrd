@@ -1804,6 +1804,73 @@ impl ScribeRuntimeConfig {
     }
 }
 
+/// The Prometheus-compatible backend platform Performance reads fleet history
+/// from (`[platform_metrics]`).
+///
+/// The URL comes from TOML or `WYRD_PLATFORM_METRICS_URL`; the bearer token
+/// only from `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` or
+/// `WYRD_PLATFORM_METRICS_BEARER_TOKEN`, never TOML. Neither is accepted
+/// from a request or returned to a browser. Unset leaves the metric panels
+/// reporting an unconfigured source.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformMetricsConfig {
+    /// Base URL of the backend's HTTP API, `http` or `https`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bearer token the backend requires; environment or file only.
+    #[serde(skip)]
+    pub bearer_token: Option<SecretString>,
+}
+
+impl PlatformMetricsConfig {
+    /// The validated backend base URL, or `None` when unconfigured.
+    ///
+    /// The URL is operator configuration: it must be `http` or `https` and
+    /// carry no userinfo, query or fragment, so no credential rides in it
+    /// and the API path joins cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Invalid`] naming the field, never its value.
+    pub fn endpoint(&self) -> Result<Option<url::Url>, ConfigError> {
+        let Some(raw) = &self.url else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| ConfigError::Invalid {
+            message: format!("platform_metrics.url {reason}"),
+        };
+        let mut url = url::Url::parse(raw).map_err(|_| invalid("is not a URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid("must use http or https"));
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid("must not carry credentials, a query or a fragment"));
+        }
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        Ok(Some(url))
+    }
+}
+
+impl Debug for PlatformMetricsConfig {
+    /// Redacting debug: prints the URL and whether a token is present.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformMetricsConfig")
+            .field("url", &self.url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 /// Prometheus metrics server configuration.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2702,6 +2769,9 @@ pub struct WyrdServerConfig {
     /// Prometheus metrics server configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// The backend platform Performance reads fleet metric history from.
+    #[serde(default)]
+    pub platform_metrics: PlatformMetricsConfig,
     /// Readiness probe configuration.
     #[serde(default)]
     pub readiness: ReadinessConfig,
@@ -3692,6 +3762,23 @@ impl WyrdServerConfig {
                 })?);
         }
 
+        // telemetry.self_collect_server_traces
+        if let Some(val) = env_opt("WYRD_SELF_COLLECT_SERVER_TRACES")? {
+            self.telemetry.self_collect_server_traces =
+                parse_flag(&val, "WYRD_SELF_COLLECT_SERVER_TRACES")?;
+        }
+
+        // platform_metrics.url and its bearer token
+        if let Some(val) = env_opt("WYRD_PLATFORM_METRICS_URL")? {
+            self.platform_metrics.url = Some(val);
+        }
+        if let Some(token) = load_env_secret(
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE",
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN",
+        )? {
+            self.platform_metrics.bearer_token = Some(token);
+        }
+
         // telemetry.export_timeout_ms
         if let Some(val) = env_opt("WYRD_OTLP_EXPORT_TIMEOUT_MS")? {
             self.telemetry.export_timeout_ms =
@@ -4106,6 +4193,8 @@ impl WyrdServerConfig {
                 message: format!("telemetry.endpoint is invalid: {msg}"),
             })?;
         }
+
+        self.platform_metrics.endpoint()?;
 
         // 15. telemetry.sample_ratio, when set, must be in [0.0, 1.0].
         self.telemetry

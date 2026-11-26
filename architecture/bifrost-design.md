@@ -2411,5 +2411,7 @@ diagnostic policy before admitting it. Oracle reads the system owner only for
 `bifrost.traces.spans`, only under the platform telemetry SYSTEM read authority,
 and never for a token caller; follower assignments for any other system-owner
 table are refused. Platform reads apply a seven-day visibility window whatever
-physical cleanup has done; physical expiry is deployment-configured background
-expiration.
+physical cleanup has done. Physical expiry is Forge partition expiry under a
+deployment-owned seven-day horizon declared for the system owner's
+`bifrost.traces.spans` binding alone; every tenant's spans keep the table's
+retained declaration and accept no policy.

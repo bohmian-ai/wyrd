@@ -525,3 +525,4 @@ apply them (see Implementer invocation), and each Codex task review checks them
   real-storage lifecycle seam is required. FIND-7 is narrowed to precise authored
   TypedDicts checked by `py:typecheck`, matching TASK-003 FIND-15.
 
+- 2026-11-26, maintainer: keep the Usage report's retained physical storage ("stored now", REQ-016) for now. It is computed per read from the Iceberg catalog pointers and snapshot manifests, as TASK-004's remediation left it. That is separate from the ingestion and object-completion meter in `usage_hourly`. Computing it at snapshot commit instead, or dropping it along with the backlog note, stays open for a later decision.

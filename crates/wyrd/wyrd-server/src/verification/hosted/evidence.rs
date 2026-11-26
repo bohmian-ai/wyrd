@@ -110,6 +110,12 @@ pub struct Loaded {
 type ArtifactKey = (CardRefIdentity, Option<CardUid>);
 
 impl TenantEvidence {
+    /// The process memory ledger this reader charges, which inspection of
+    /// the bytes it returns charges its working buffers to as well.
+    pub(super) fn memory(&self) -> &ByteLedger {
+        &self.memory
+    }
+
     /// A reader of `caller`'s tenant evidence under `limits`, whose citable
     /// sources are the evidence [`EvidenceReader::admit`] pins.
     #[must_use]

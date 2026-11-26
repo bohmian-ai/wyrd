@@ -59,11 +59,11 @@ use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
-use super::evidence::{StoredFile, TenantEvidence, stored_digest, stored_format};
+use super::evidence::{Loaded, StoredFile, TenantEvidence, stored_digest, stored_format};
 use super::inspection::{Selection, bound_images, decode_cursor, encode_cursor, page, refused};
 use super::publications::{Publications, PublishCall};
 use super::sandbox::Sandbox;
-use super::workspace::{Search, View, Workspace, Workspaces};
+use super::workspace::{OpenedFile, Search, View, Workspace, Workspaces};
 use crate::AppState;
 use crate::audit;
 use crate::bifrost::service;
@@ -653,24 +653,29 @@ impl Invocation {
     /// Returns the Card read refusal, workspace path refusals, and the
     /// selection refusals of [`Selection::read`].
     async fn open(&self, request: OpenArtifactRequest) -> Result<ToolOutput, ToolError> {
-        let (bytes, sha256, original, format) = match &request.source {
+        // The source's charge travels with its bytes into the selection
+        // worker and returns only when both drop, after the read or, for a
+        // cancelled call, once the worker finishes.
+        let (bytes, charge, sha256, original, format) = match &request.source {
             ArtifactSource::Artifact(file) => {
                 let (original, stored) = self.original(&file.card, &file.path).await?;
-                let loaded = self.evidence.load(&stored).await.map_err(blocked)?;
+                let Loaded { bytes, charge } =
+                    self.evidence.load(&stored).await.map_err(blocked)?;
                 let format = stored.listed;
-                (loaded.bytes, stored.sha256, Some(original), format)
+                (bytes, Some(charge), stored.sha256, Some(original), format)
             }
             ArtifactSource::Workspace { path } => {
-                let (host, format, slot) = self.workspace()?.located(path)?;
-                // ponytail: the workspace file is read whole, bounded by
-                // the input and /work file limits but not memory-charged;
-                // stream it when large opens measurably pressure memory.
-                let bytes = self
-                    .blocking(None, move || std::fs::read(host))
-                    .await?
-                    .map_err(|error| {
-                        invocation(format!("the workspace file cannot be read: {error}"))
-                    })?;
+                let workspace = Arc::clone(self.workspace()?);
+                let OpenedFile {
+                    bytes,
+                    charge,
+                    format,
+                    slot,
+                } = {
+                    let path = path.clone();
+                    self.blocking(None, move || workspace.opened(&path))
+                        .await??
+                };
                 let sha256 = Sha256Hex::digest(&bytes);
                 let declared = slot.and_then(|slot| self.evidence.declared(&slot));
                 let original = match (declared, self.workspace()?.downloaded(path, &sha256)) {
@@ -691,21 +696,24 @@ impl Invocation {
                     }
                     _ => None,
                 };
-                (bytes, sha256, original, format)
+                (bytes, charge, sha256, original, format)
             }
         };
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let (result_max_bytes, extract_limits) =
             (self.limits.tool_result_max_bytes, self.limits.extract());
         let selection = request.selection;
+        let memory = self.evidence.memory().clone();
         let selected = self
             .blocking(None, move || {
+                let _source = charge;
                 Selection {
                     bytes: &bytes,
                     sha256,
                     format,
                     result_max_bytes,
                     limits: extract_limits,
+                    memory: &memory,
                 }
                 .read(selection)
             })
@@ -804,8 +812,9 @@ impl Invocation {
             .await
             .map_err(|error| tool_error(&error))?;
         let (result_max_bytes, limits) = (self.limits.tool_result_max_bytes, self.limits.extract());
+        let memory = self.evidence.memory().clone();
         self.blocking(None, move || {
-            remote_output(result, result_max_bytes, limits)
+            remote_output(result, result_max_bytes, limits, &memory)
         })
         .await?
     }
@@ -1383,14 +1392,19 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
         BuiltinTool::ArtifactsOpen => (
             "Open a bounded selection of one file and see it: `source` is exactly one of \
              `artifact` (an exact Artifact `card` and file `path`) or `workspace` (an /inputs \
-             or /work `path`). `selection` is `image` (optional pixel `crop` {x, y, width, \
-             height}), whose actual pixels you receive as an image, or `table` (CSV: optional \
-             `columns` by header name and `limit` rows, default 50, at most 200; or only the \
-             `cursor` a previous open returned). Returns the source's `sha256`, `size_bytes`, \
-             `format`, its exact Artifact `original` when the bytes are one, the `content` read \
-             (image dimensions, or table `columns` and `rows` with one-based source `row` \
-             numbers, the header being row 1), `next_cursor`, and `limitations`, such as an \
-             image downscaled to fit the result limit.",
+             or /work `path`). `selection` is the string \"auto\", the default selection of the \
+             file's first read kind, or exactly one of: `image` (PNG, JPEG, GIF: optional \
+             one-based `page`, a GIF's frame, and pixel `crop` {x, y, width, height}), whose \
+             actual pixels you receive as an image; `table` (CSV or XLSX: optional XLSX \
+             `sheet`, `columns` by header name and `limit` rows, default 50, at most 200; or \
+             only the `cursor` a previous open returned); or `text` (one PDF `page` or PPTX \
+             slide; or `start` unit and `limit` units, default 50, at most 200; or only a \
+             returned `cursor`). Returns the source's `sha256`, `size_bytes`, `format`, its \
+             exact Artifact `original` when the bytes are one, the `selection` read, the \
+             `content` (image dimensions, table `columns` and `rows` with one-based source \
+             `row` numbers, the header being row 1, or text `units` with their locators), \
+             `next_cursor`, and `limitations`, such as an image downscaled to fit the result \
+             limit.",
             json!({"type": "object", "properties": {
                 "source": {"type": "object", "properties": {
                     "artifact": {"type": "object", "properties": {
@@ -1399,21 +1413,32 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
                     }, "required": ["card", "path"], "additionalProperties": false},
                     "workspace": {"type": "object", "properties": {"path": path}, "required": ["path"], "additionalProperties": false}
                 }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false},
-                "selection": {"type": "object", "properties": {
-                    "image": {"type": "object", "properties": {
-                        "crop": {"type": "object", "properties": {
-                            "x": {"type": "integer", "minimum": 0},
-                            "y": {"type": "integer", "minimum": 0},
-                            "width": {"type": "integer", "minimum": 1},
-                            "height": {"type": "integer", "minimum": 1}
-                        }, "required": ["x", "y", "width", "height"], "additionalProperties": false}
-                    }, "additionalProperties": false},
-                    "table": {"type": "object", "properties": {
-                        "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-                        "cursor": {"type": "string"}
-                    }, "additionalProperties": false}
-                }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false}
+                "selection": {"anyOf": [
+                    {"type": "string", "enum": ["auto"]},
+                    {"type": "object", "properties": {
+                        "image": {"type": "object", "properties": {
+                            "page": {"type": "integer", "minimum": 1},
+                            "crop": {"type": "object", "properties": {
+                                "x": {"type": "integer", "minimum": 0},
+                                "y": {"type": "integer", "minimum": 0},
+                                "width": {"type": "integer", "minimum": 1},
+                                "height": {"type": "integer", "minimum": 1}
+                            }, "required": ["x", "y", "width", "height"], "additionalProperties": false}
+                        }, "additionalProperties": false},
+                        "table": {"type": "object", "properties": {
+                            "sheet": {"type": "string"},
+                            "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "cursor": {"type": "string"}
+                        }, "additionalProperties": false},
+                        "text": {"type": "object", "properties": {
+                            "page": {"type": "integer", "minimum": 1},
+                            "start": {"type": "integer", "minimum": 1},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "cursor": {"type": "string"}
+                        }, "additionalProperties": false}
+                    }, "minProperties": 1, "maxProperties": 1, "additionalProperties": false}
+                ]}
             }, "required": ["source", "selection"], "additionalProperties": false}),
         ),
         _ => {
@@ -1490,6 +1515,7 @@ fn remote_output(
     result: rmcp::model::CallToolResult,
     result_max_bytes: usize,
     limits: wyrd_loader::ExtractLimits,
+    memory: &wyrd_runtime::resources::ByteLedger,
 ) -> Result<ToolOutput, ToolError> {
     let mut text = String::new();
     let mut media = Vec::new();
@@ -1524,7 +1550,7 @@ fn remote_output(
     if result.is_error == Some(true) {
         return Err(invocation(text));
     }
-    let (media, limitations) = bound_images(media, result_max_bytes, limits)?;
+    let (media, limitations) = bound_images(media, result_max_bytes, limits, memory)?;
     for limitation in limitations {
         if !text.is_empty() {
             text.push('\n');
@@ -1554,6 +1580,57 @@ mod pg_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every selection the typed `artifacts.open` request accepts, `"auto"`
+    /// included, is one its advertised schema accepts, so a model following
+    /// the descriptor can ask for each supported read; mixed, unknown, and
+    /// over-limit selections stay refused.
+    ///
+    /// # Panics
+    /// Panics when the descriptor and the typed request disagree.
+    #[test]
+    fn open_descriptor_accepts_every_typed_selection() {
+        let (_, schema) = descriptor(BuiltinTool::ArtifactsOpen);
+        let validator = jsonschema::validator_for(&schema).expect("the descriptor is a schema");
+        let card = json!({"kind": "Artifact", "name": "plots", "version": "1.0.0"});
+        let supported = [
+            json!("auto"),
+            json!({"image": {}}),
+            json!({"image": {"page": 2, "crop": {"x": 0, "y": 0, "width": 2, "height": 2}}}),
+            json!({"table": {"sheet": "Holdout", "columns": ["auc"], "limit": 200}}),
+            json!({"table": {"cursor": "abc"}}),
+            json!({"text": {"page": 3}}),
+            json!({"text": {"start": 2, "limit": 5}}),
+            json!({"text": {"cursor": "abc"}}),
+        ];
+        for selection in supported {
+            for source in [
+                json!({"artifact": {"card": card, "path": "a.gif"}}),
+                json!({"workspace": {"path": "/work/a.gif"}}),
+            ] {
+                let request = json!({"source": source, "selection": selection});
+                serde_json::from_value::<OpenArtifactRequest>(request.clone())
+                    .expect("the typed contract accepts it");
+                assert!(
+                    validator.is_valid(&request),
+                    "advertised schema refuses {request}"
+                );
+            }
+        }
+        for refused in [
+            json!("whole"),
+            json!({"image": {}, "text": {}}),
+            json!({"table": {"limit": 201}}),
+            json!({"text": {"lines": 2}}),
+        ] {
+            let request =
+                json!({"source": {"workspace": {"path": "/work/a"}}, "selection": refused});
+            assert!(
+                !validator.is_valid(&request),
+                "advertised schema accepts {request}"
+            );
+        }
+    }
 
     /// Concurrent reservations split the budget instead of each seeing all
     /// of it; dropping one returns only its unused time.
@@ -1595,6 +1672,7 @@ mod tests {
                 result,
                 HostedLimits::default().tool_result_max_bytes,
                 HostedLimits::default().extract(),
+                &wyrd_runtime::resources::ByteLedger::new(u64::MAX),
             )
         };
 

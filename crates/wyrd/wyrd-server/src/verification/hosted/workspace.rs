@@ -445,6 +445,19 @@ fn memory_busy() -> ToolError {
     })
 }
 
+/// A workspace file read whole for `artifacts.open`.
+pub struct OpenedFile {
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+    /// The process memory charge for `bytes`, held while they live; `None`
+    /// for an uncharged workspace.
+    pub charge: Option<ByteCharge>,
+    /// Its declared or stored format, else the one its extension names.
+    pub format: Option<MediaFormat>,
+    /// The input slot whose own bytes an `/inputs` file holds, if exactly one.
+    pub slot: Option<SlotName>,
+}
+
 /// Why a `/work` write was refused before it ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WriteRefusal {
@@ -1362,18 +1375,28 @@ impl Workspace {
         self.inputs.get(path).map(|input| &input.sources)
     }
 
-    /// The host path of regular workspace file `path`, its declared or
-    /// stored format, else the one its extension names, and, for an
-    /// `/inputs` file holding exactly one input's own bytes, that input's
-    /// slot: the original `artifacts.open` reports.
+    /// The bytes of regular workspace file `path` with the process memory
+    /// charge covering them, its declared or stored format, else the one
+    /// its extension names, and, for an `/inputs` file holding exactly one
+    /// input's own bytes, that input's slot: the original `artifacts.open`
+    /// reports.
+    ///
+    /// The file's length is charged before it is read, and the read stops
+    /// at that length, so the charge covers the bytes for as long as the
+    /// caller keeps it beside them.
     ///
     /// # Errors
-    /// Returns [`Self::file`]'s refusals.
-    pub fn located(
-        &self,
-        path: &str,
-    ) -> Result<(PathBuf, Option<MediaFormat>, Option<SlotName>), ToolError> {
+    /// Returns [`Self::file`]'s refusals, a busy host stop when process
+    /// memory cannot hold the file now, and an [`invocation`] failure for
+    /// a local read error.
+    pub fn opened(&self, path: &str) -> Result<OpenedFile, ToolError> {
         let (host, _) = self.file(path)?;
+        let file = std::fs::File::open(&host).map_err(failed)?;
+        let size = file.metadata().map_err(failed)?.len();
+        let charge = self.charge_memory(size)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, size), &mut bytes)
+            .map_err(failed)?;
         let input = self.inputs.get(path);
         let format = input
             .and_then(|input| input.format)
@@ -1381,7 +1404,12 @@ impl Workspace {
         let slot = input
             .filter(|input| input.origin == Origin::Original && input.sources.len() == 1)
             .and_then(|input| input.sources.first().cloned());
-        Ok((host, format, slot))
+        Ok(OpenedFile {
+            bytes,
+            charge,
+            format,
+            slot,
+        })
     }
 
     /// `fs.list`: files under virtual directory `dir` with their sizes and,

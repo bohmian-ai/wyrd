@@ -142,15 +142,16 @@ impl Image {
         })
     }
 
-    /// GIF frame `page` of a `width` x `height` canvas: every frame up to it
-    /// drawn in order, transparent pixels leaving what lies beneath, and RGB
-    /// when the result is opaque throughout.
+    /// GIF frame `page` of a `width` x `height` canvas as a viewer shows
+    /// it: every frame up to it drawn in order, transparent pixels leaving
+    /// what lies beneath, and each earlier frame disposed of as it declares
+    /// before the next is drawn (its area cleared to transparent, or the
+    /// canvas restored to what preceded it); RGB when the result is opaque
+    /// throughout.
     ///
     /// # Errors
     /// Returns [`ExtractError`] for a page past the last frame or bytes that
     /// do not decode.
-    // ponytail: frames are drawn over one another and disposal methods are
-    // ignored; honour disposal when GIFs that restore the background matter.
     fn gif_frame(bytes: &[u8], width: u32, height: u32, page: u32) -> Result<Self, ExtractError> {
         let mut options = gif::DecodeOptions::new();
         options.set_color_output(gif::ColorOutput::RGBA);
@@ -159,6 +160,8 @@ impl Image {
             .map_err(|error| unreadable(MediaFormat::Gif, &error))?;
         let (columns, rows) = (width as usize, height as usize);
         let mut canvas = vec![0_u8; columns * rows * 4];
+        // How the previous frame leaves the canvas before the next is drawn.
+        let mut disposal: Option<(gif::DisposalMethod, [usize; 4], Option<Vec<u8>>)> = None;
         for drawn in 1..=page {
             let frame = decoder
                 .read_next_frame()
@@ -166,8 +169,22 @@ impl Image {
                 .ok_or_else(|| {
                     ExtractError(format!("the GIF has {} frames, not {page}", drawn - 1))
                 })?;
+            match disposal.take() {
+                Some((gif::DisposalMethod::Background, [left, top, wide, high], _)) => {
+                    for y in top..(top + high).min(rows) {
+                        let row = y * columns;
+                        let (start, end) = (left.min(columns), (left + wide).min(columns));
+                        canvas[(row + start) * 4..(row + end) * 4].fill(0);
+                    }
+                }
+                Some((gif::DisposalMethod::Previous, _, Some(before))) => canvas = before,
+                _ => {}
+            }
             let (left, top) = (usize::from(frame.left), usize::from(frame.top));
             let frame_width = usize::from(frame.width);
+            let area = [left, top, frame_width, usize::from(frame.height)];
+            let before = (frame.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
+            disposal = Some((frame.dispose, area, before));
             for (index, pixel) in frame.buffer.as_chunks::<4>().0.iter().enumerate() {
                 let (x, y) = (left + index % frame_width, top + index / frame_width);
                 if pixel[3] != 0 && x < columns && y < rows {
@@ -595,6 +612,70 @@ mod tests {
         assert!(Image::decode(&gif, MediaFormat::Gif, 3, 4).is_err());
         let png = sample().png().expect("encodes");
         assert!(Image::decode(&png, MediaFormat::Png, 2, 8).is_err());
+    }
+
+    /// Partial frames are disposed of as they declare before the next frame
+    /// is drawn: a Background frame's area clears to transparent and a
+    /// Previous frame's canvas is restored, so a later frame never shows a
+    /// patch an earlier one was meant to remove.
+    ///
+    /// # Panics
+    /// Panics when a later frame keeps a disposed patch.
+    #[test]
+    fn gif_frames_honour_partial_frame_disposal() {
+        let (red, blue, green) = ([255, 0, 0], [0, 0, 255], [0, 255, 0]);
+        let gif_of = |patch: gif::DisposalMethod| {
+            let mut gif = Vec::new();
+            {
+                let mut encoder = gif::Encoder::new(&mut gif, 2, 2, &[]).expect("header");
+                let frame = |left, top, width, height, colour: [u8; 3], dispose| gif::Frame {
+                    left,
+                    top,
+                    width,
+                    height,
+                    dispose,
+                    delay: 1,
+                    buffer: std::borrow::Cow::Owned(vec![0; usize::from(width * height)]),
+                    palette: Some(colour.to_vec()),
+                    ..gif::Frame::default()
+                };
+                for frame in [
+                    frame(0, 0, 2, 2, blue, gif::DisposalMethod::Keep),
+                    frame(0, 0, 1, 1, red, patch),
+                    frame(1, 1, 1, 1, green, gif::DisposalMethod::Keep),
+                ] {
+                    encoder.write_frame(&frame).expect("frame");
+                }
+            }
+            gif
+        };
+
+        let kept = Image::decode(&gif_of(gif::DisposalMethod::Keep), MediaFormat::Gif, 3, 4)
+            .expect("frame 3");
+        assert_eq!(kept.pixels, [red, blue, blue, green].concat());
+        let patched = gif_of(gif::DisposalMethod::Background);
+        let shown = Image::decode(&patched, MediaFormat::Gif, 2, 4).expect("frame 2");
+        assert_eq!(
+            shown.pixels,
+            [red, blue, blue, blue].concat(),
+            "shown before disposal"
+        );
+        let cleared = Image::decode(&patched, MediaFormat::Gif, 3, 4).expect("frame 3");
+        assert_eq!(
+            (cleared.channels, cleared.pixels),
+            (
+                4,
+                [[0; 4], [0, 0, 255, 255], [0, 0, 255, 255], [0, 255, 0, 255]].concat()
+            )
+        );
+        let restored = Image::decode(
+            &gif_of(gif::DisposalMethod::Previous),
+            MediaFormat::Gif,
+            3,
+            4,
+        )
+        .expect("frame 3");
+        assert_eq!(restored.pixels, [blue, blue, blue, green].concat());
     }
 
     /// A sheet reads as a table: its first row names the columns, an empty

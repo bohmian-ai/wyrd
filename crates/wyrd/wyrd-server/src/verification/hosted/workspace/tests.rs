@@ -1085,6 +1085,41 @@ fn input_readers_outlive_their_workspace_charged() {
     assert_eq!(memory.used(), 0);
 }
 
+/// A file `artifacts.open` reads is charged to process memory for its
+/// length before the read and stays charged while the caller holds its
+/// bytes; a ledger that cannot hold it stops the open busy, reading nothing.
+///
+/// # Panics
+/// Panics when the bytes are uncharged, the charge outlives them, or a
+/// cramped ledger reads.
+#[test]
+fn opened_files_stay_charged_with_their_bytes() {
+    let mut workspace = open(vec![staged(
+        "/inputs/policy.txt",
+        b"rule 1\nrule 2\n".to_vec(),
+        MediaFormat::Text,
+    )])
+    .expect("materializes");
+    let memory = ByteLedger::new(14);
+    workspace.memory = Some(memory.clone());
+    let opened = workspace.opened("/inputs/policy.txt").expect("opens");
+    assert_eq!(
+        (opened.bytes.as_slice(), opened.format),
+        (&b"rule 1\nrule 2\n"[..], Some(MediaFormat::Text))
+    );
+    assert_eq!(memory.used(), 14, "the bytes are charged while held");
+    assert!(
+        matches!(
+            workspace.opened("/inputs/policy.txt"),
+            Err(ToolError::Invocation { cause: Some(cause), .. })
+                if matches!(cause.downcast_ref(), Some(BlockError::Busy { .. }))
+        ),
+        "a second open the ledger cannot hold is a busy host stop"
+    );
+    drop(opened);
+    assert_eq!(memory.used(), 0);
+}
+
 /// A charged workspace's scratch charge is its inputs plus what `/work`
 /// holds plus the one write being admitted, never its unused room. A write
 /// the shared process scratch ledger cannot hold beside another workspace

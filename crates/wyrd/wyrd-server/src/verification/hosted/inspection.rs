@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use skald_spec::{MediaFormat, MediaKind, MediaRef, MediaSource};
 use skald_tool::ToolError;
-use vala_verify::blocks::tool_error;
+use vala_verify::blocks::{BlockError, tool_error};
 use wyrd_loader::{ExtractError, ExtractLimits, Extraction, Image, TableSlice, units};
+use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::registry::{
@@ -27,9 +28,9 @@ use wyrd_spec::registry::{
 };
 use wyrd_spec::verification::execution::Locator;
 
+use super::tools::host_stop;
+
 /// Most pixels an image is decoded with: 16 megapixels, 64 MiB as RGBA.
-// ponytail: decoded pixels are not charged to the memory ledger; charge
-// them when concurrent large opens measurably pressure process memory.
 const MAX_DECODED_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Bytes reserved beside the media for the result's own JSON.
@@ -61,6 +62,10 @@ pub(super) struct Selection<'a> {
     pub(super) result_max_bytes: usize,
     /// The archive and extraction limits documents and workbooks read under.
     pub(super) limits: ExtractLimits,
+    /// The process memory ledger the read's working buffers are charged to
+    /// before they are allocated; the source bytes' own charge is the
+    /// caller's to hold beside them.
+    pub(super) memory: &'a ByteLedger,
 }
 
 impl Selection<'_> {
@@ -70,7 +75,8 @@ impl Selection<'_> {
     /// Returns a Validation refusal for a selection the format cannot
     /// serve, a crop outside the image, a missing page, sheet, or column, a
     /// cursor issued for another source, a text unit larger than the result
-    /// limit, or bytes that do not read as the format.
+    /// limit, or bytes that do not read as the format, and a busy host stop
+    /// when process memory cannot hold the read's working buffers now.
     pub(super) fn read(&self, selection: ArtifactSelection) -> Result<Selected, ToolError> {
         match selection {
             ArtifactSelection::Image(image) => self.image(image),
@@ -99,13 +105,27 @@ impl Selection<'_> {
         let budget = self.result_max_bytes.saturating_sub(RESULT_ENVELOPE_BYTES) / 4 * 3;
         let mut limitations = Vec::new();
         let page = selection.page.unwrap_or(1);
-        let (encoded, width, height, mime) = if selection.crop.is_none()
+        let (width, height) = Image::dimensions(self.bytes, format).map_err(unreadable)?;
+        let pixels = (u64::from(width) * u64::from(height)).min(MAX_DECODED_PIXELS);
+        let passes = selection.crop.is_none()
             && page == 1
             && format != MediaFormat::Gif
-            && self.bytes.len() <= budget
-        {
-            let (width, height) = Image::dimensions(self.bytes, format).map_err(unreadable)?;
-            (self.bytes.to_vec(), width, height, mime(format))
+            && self.bytes.len() <= budget;
+        // A pass-through holds only its base64; a decode holds the RGBA
+        // canvas and one more canvas (a GIF's restore copy, or the crop and
+        // its shrink), then a PNG and its base64 within the result limit.
+        let _working = self.charge(if passes {
+            self.result_max_bytes as u64
+        } else {
+            pixels * 8 + 2 * self.result_max_bytes as u64
+        })?;
+        let (encoded, width, height, mime) = if passes {
+            (
+                base64::engine::general_purpose::STANDARD.encode(self.bytes),
+                width,
+                height,
+                mime(format),
+            )
         } else {
             let decoded = Image::decode(self.bytes, format, page, MAX_DECODED_PIXELS)
                 .map_err(|error| refused("image_page", "selection", error.0))?;
@@ -135,7 +155,7 @@ impl Selection<'_> {
                 ));
             }
             (
-                encoded,
+                base64::engine::general_purpose::STANDARD.encode(encoded),
                 region.width.div_ceil(factor),
                 region.height.div_ceil(factor),
                 "image/png",
@@ -152,7 +172,7 @@ impl Selection<'_> {
                 kind: MediaKind::Image,
                 source: MediaSource::Base64 {
                     mime_type: mime.to_owned(),
-                    data: base64::engine::general_purpose::STANDARD.encode(encoded),
+                    data: encoded,
                 },
             }),
             next_cursor: None,
@@ -177,6 +197,7 @@ impl Selection<'_> {
             Some(MediaFormat::Xlsx) => true,
             other => return Err(unsupported("table", other)),
         };
+        let _working = self.charge(self.working_bytes(xlsx))?;
         let position = match &selection.cursor {
             Some(cursor) => {
                 if selection.columns.is_some()
@@ -191,6 +212,14 @@ impl Selection<'_> {
                     ));
                 }
                 let position: TablePosition = decode_cursor(cursor)?;
+                if position.row < 2 || page(Some(position.limit)) != position.limit {
+                    return Err(refused(
+                        "table_cursor",
+                        "selection",
+                        "the cursor is not one this tool issued; pass a next_cursor unchanged"
+                            .to_owned(),
+                    ));
+                }
                 if position.sha256 != self.sha256 {
                     return Err(refused(
                         "table_cursor",
@@ -264,6 +293,13 @@ impl Selection<'_> {
         if !ReadKind::of(self.format).contains(&ReadKind::Text) {
             return Err(unsupported("text", self.format));
         }
+        let lines = matches!(
+            self.format,
+            None | Some(
+                MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Csv | MediaFormat::Html
+            )
+        );
+        let _working = self.charge(self.working_bytes(!lines))?;
         let ranged = selection.start.is_some() || selection.limit.is_some();
         let position = match (&selection.cursor, selection.page) {
             (Some(_), _) if ranged || selection.page.is_some() => {
@@ -275,6 +311,14 @@ impl Selection<'_> {
             }
             (Some(cursor), None) => {
                 let position: TextPosition = decode_cursor(cursor)?;
+                if position.start < 1 || page(Some(position.limit)) != position.limit {
+                    return Err(refused(
+                        "text_cursor",
+                        "selection",
+                        "the cursor is not one this tool issued; pass a next_cursor unchanged"
+                            .to_owned(),
+                    ));
+                }
                 if position.sha256 != self.sha256 {
                     return Err(refused(
                         "text_cursor",
@@ -326,10 +370,7 @@ impl Selection<'_> {
         } else {
             let skip = position.start as usize - 1;
             let take = position.limit as usize;
-            if matches!(
-                format,
-                MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Csv | MediaFormat::Html
-            ) {
+            if lines {
                 let text = std::str::from_utf8(self.bytes).map_err(|error| {
                     refused(
                         "source_format",
@@ -406,6 +447,33 @@ impl Selection<'_> {
             .map_err(unreadable)?;
         Ok(units(&output, self.bytes))
     }
+
+    /// The working memory a table or text read holds beside its source: the
+    /// result it builds, plus, for a document or workbook it `extracts`,
+    /// the extraction the limits bound.
+    fn working_bytes(&self, extracts: bool) -> u64 {
+        let extraction = if extracts {
+            self.limits.extract_text_max_bytes as u64
+        } else {
+            0
+        };
+        extraction + self.result_max_bytes as u64
+    }
+
+    /// A charge of `bytes` of process memory, held while the read's
+    /// working buffers live.
+    ///
+    /// # Errors
+    /// Returns a busy host stop, which ends the Agent step for a later
+    /// attempt rather than answering the model, when the ledger cannot
+    /// hold `bytes` now.
+    fn charge(&self, bytes: u64) -> Result<ByteCharge, ToolError> {
+        self.memory.try_charge(bytes).map_err(|_| {
+            host_stop(BlockError::Busy {
+                reason: "process memory cannot hold the artifacts.open selection now".to_owned(),
+            })
+        })
+    }
 }
 
 /// `media` a remote tool returned, each image bounded as
@@ -417,12 +485,14 @@ impl Selection<'_> {
 ///
 /// # Errors
 /// Returns a `source_format` refusal for image data that is not base64 or
-/// does not read as its MIME type, and an `image_budget` refusal for one
-/// that cannot shrink into its share.
+/// does not read as its MIME type, an `image_budget` refusal for one that
+/// cannot shrink into its share, and a busy host stop when process memory
+/// cannot hold its decoding now.
 pub(super) fn bound_images(
     media: Vec<MediaRef>,
     result_max_bytes: usize,
     limits: ExtractLimits,
+    memory: &ByteLedger,
 ) -> Result<(Vec<MediaRef>, Vec<String>), ToolError> {
     let share = result_max_bytes / media.len().max(1);
     let mut limitations = Vec::new();
@@ -457,6 +527,7 @@ pub(super) fn bound_images(
             format,
             result_max_bytes: share,
             limits,
+            memory,
         }
         .image(ImageSelection::default())?;
         limitations.extend(selected.limitations);
@@ -557,4 +628,186 @@ pub(super) fn refused(rule: &str, field: &str, message: String) -> ToolError {
         message,
         details: json!({"rule": rule, "field": field}),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verification::hosted::HostedLimits;
+
+    /// A header and `rows` one-cell data rows.
+    fn csv(rows: usize) -> Vec<u8> {
+        let mut table = b"n\n".to_vec();
+        for row in 0..rows {
+            table.extend_from_slice(format!("{row}\n").as_bytes());
+        }
+        table
+    }
+
+    /// A selection of `bytes` read as `format` with default limits, charging
+    /// `memory`.
+    fn of<'a>(bytes: &'a [u8], format: MediaFormat, memory: &'a ByteLedger) -> Selection<'a> {
+        Selection {
+            bytes,
+            sha256: Sha256Hex::digest(bytes),
+            format: Some(format),
+            result_max_bytes: HostedLimits::default().tool_result_max_bytes,
+            limits: HostedLimits::default().extract(),
+            memory,
+        }
+    }
+
+    /// The repair rule of a Validation refusal.
+    fn rule(error: &ToolError) -> String {
+        let ToolError::StructuredInvocation(problem) = error else {
+            panic!("not a refusal: {error:?}");
+        };
+        problem
+            .safe_details
+            .as_ref()
+            .and_then(|details| details["rule"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// An issued cursor continues the exact rows after its page, while a
+    /// cursor whose decoded limit or position was edited past the page
+    /// ceiling is refused, so no continuation returns more than
+    /// [`MAX_PAGE`] rows or text units.
+    ///
+    /// # Panics
+    /// Panics when an edited cursor reads, or an issued one stops.
+    #[test]
+    fn cursors_cannot_widen_past_the_page_ceiling() {
+        let memory = ByteLedger::new(u64::MAX);
+        let table = csv(201);
+        let source = of(&table, MediaFormat::Csv, &memory);
+        let first = source
+            .read(ArtifactSelection::Table(TableSelection {
+                limit: Some(200),
+                ..TableSelection::default()
+            }))
+            .expect("the first page reads");
+        let OpenedContent::Table(page) = &first.content else {
+            panic!("a table");
+        };
+        assert_eq!(page.rows.len(), 200);
+        let cursor = first.next_cursor.expect("one row follows");
+        let rest = source
+            .read(ArtifactSelection::Table(TableSelection {
+                cursor: Some(cursor.clone()),
+                ..TableSelection::default()
+            }))
+            .expect("the issued cursor continues");
+        let OpenedContent::Table(rest) = rest.content else {
+            panic!("a table");
+        };
+        assert_eq!(
+            rest.rows,
+            [TableRow {
+                row: 202,
+                cells: vec!["200".to_owned()]
+            }]
+        );
+
+        let mut edited: TablePosition = decode_cursor(&cursor).expect("decodes");
+        (edited.row, edited.limit) = (2, 201);
+        let widened = source.read(ArtifactSelection::Table(TableSelection {
+            cursor: Some(encode_cursor(&edited)),
+            ..TableSelection::default()
+        }));
+        assert_eq!(
+            widened.err().map(|error| rule(&error)).as_deref(),
+            Some("table_cursor")
+        );
+        (edited.row, edited.limit) = (1, 200);
+        let header = source.read(ArtifactSelection::Table(TableSelection {
+            cursor: Some(encode_cursor(&edited)),
+            ..TableSelection::default()
+        }));
+        assert_eq!(
+            header.err().map(|error| rule(&error)).as_deref(),
+            Some("table_cursor")
+        );
+
+        let text = of(&table, MediaFormat::Text, &memory);
+        let widened = text.read(ArtifactSelection::Text(TextSelection {
+            cursor: Some(encode_cursor(&TextPosition {
+                sha256: text.sha256,
+                start: 1,
+                limit: 201,
+            })),
+            ..TextSelection::default()
+        }));
+        assert_eq!(
+            widened.err().map(|error| rule(&error)).as_deref(),
+            Some("text_cursor")
+        );
+    }
+
+    /// A selection charges process memory for its working buffers before
+    /// it allocates them and returns the charge when it ends, whether it
+    /// reads or is refused; a ledger that cannot hold them stops the call
+    /// busy with no content.
+    ///
+    /// # Panics
+    /// Panics when a read runs uncharged, a charge outlives its read, or a
+    /// cramped ledger is not busy.
+    #[test]
+    fn selections_charge_working_memory_only_while_they_read() {
+        /// A complete one-pixel PNG.
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PIXEL)
+            .expect("base64");
+        let crop = || {
+            ArtifactSelection::Image(ImageSelection {
+                crop: Some(wyrd_spec::registry::Crop {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }),
+                page: None,
+            })
+        };
+        let busy = |result: Result<Selected, ToolError>| match result {
+            Err(ToolError::Invocation { cause, .. }) => assert!(
+                cause
+                    .as_ref()
+                    .and_then(|cause| cause.downcast_ref::<BlockError>())
+                    .is_some_and(|cause| matches!(cause, BlockError::Busy { .. })),
+                "{cause:?}"
+            ),
+            Err(other) => panic!("not busy: {other:?}"),
+            Ok(_) => panic!("a cramped ledger read"),
+        };
+        let result_max = HostedLimits::default().tool_result_max_bytes as u64;
+
+        let cramped = ByteLedger::new(2 * result_max);
+        busy(of(&png, MediaFormat::Png, &cramped).read(crop()));
+        busy(of(&csv(3), MediaFormat::Xlsx, &cramped).read(ArtifactSelection::Auto));
+        assert_eq!(cramped.used(), 0, "a refused read holds nothing");
+
+        let roomy = ByteLedger::new(u64::MAX);
+        let read = of(&png, MediaFormat::Png, &roomy)
+            .read(crop())
+            .expect("the crop reads");
+        assert!(read.media.is_some());
+        assert_eq!(roomy.used(), 0, "the charge returns once the read ends");
+        let refused =
+            of(&png, MediaFormat::Png, &roomy).read(ArtifactSelection::Image(ImageSelection {
+                crop: None,
+                page: Some(2),
+            }));
+        assert_eq!(
+            refused.err().map(|error| rule(&error)).as_deref(),
+            Some("image_page")
+        );
+        assert_eq!(roomy.used(), 0, "a refused selection returns its charge");
+        of(&csv(3), MediaFormat::Csv, &roomy)
+            .read(ArtifactSelection::Auto)
+            .expect("the table reads");
+        assert_eq!(roomy.used(), 0);
+    }
 }

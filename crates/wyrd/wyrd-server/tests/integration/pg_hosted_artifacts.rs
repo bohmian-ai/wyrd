@@ -75,6 +75,9 @@ use crate::sandbox_worker::{roomy, worker, workspaces};
 /// The registered Artifact's text evidence.
 const NOTES: &[u8] = b"alpha\nbeta\n";
 
+/// A complete one-pixel PNG.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 /// The registered Artifact's Python source.
 const CHECK: &[u8] = b"def main(x):\n    return x + 1\n";
 
@@ -134,6 +137,47 @@ impl Registered {
             server,
             card: receipt.root,
         }
+    }
+
+    /// Register Artifact `hosted-plot` 1.0.0 holding [`PIXEL`] as
+    /// `plot.png`, as another writer of the tenant, returning its exact
+    /// reference.
+    ///
+    /// # Panics
+    /// Panics when bootstrap, load, or registration fails.
+    async fn plot(&self) -> CardRef {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().expect("loader workspace creates");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PIXEL)
+            .expect("base64");
+        std::fs::write(temp.path().join("plot.png"), png).expect("plot writes");
+        let card = temp.path().join("plot.yaml");
+        std::fs::write(
+            &card,
+            "apiVersion: wyrd/v1\nkind: Artifact\nmetadata:\n  name: hosted-plot\n  version: 1.0.0\nartifacts:\n  - relative_path: plot.png\n    content_type: image/png\nspec:\n  artifact_kind: dataset\n",
+        )
+        .expect("card writes");
+        let input = build_declaration_input(load(&card).expect("loader tree builds"))
+            .expect("registration input builds");
+        let Bootstrap::User { jwt, .. } = self
+            .server
+            .bootstrap_user("hosted-plot-writer", &["editor"])
+            .await
+            .expect("writer bootstraps")
+        else {
+            panic!("user bootstrap returned a non-user principal");
+        };
+        let cards = Cards::connect_with(&client(
+            self.server.base_url().expect("bound server has a base URL"),
+            &jwt,
+        ))
+        .await
+        .expect("handle connects");
+        Box::pin(cards.declare(&input))
+            .await
+            .expect("the plot registers")
+            .root
     }
 
     /// Register Experiment `seeded` 1.0.0, whose structured `seed`
@@ -1615,6 +1659,110 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
         ],
         "the program and its nested read both ran and returned"
     );
+}
+
+/// An `artifacts.open` whose working buffers process memory cannot hold
+/// stops the Agent step busy before the model is called again, so no image
+/// reaches it and no charge is left behind; with room, the same open
+/// delivers the selected pixels and returns every charge.
+///
+/// # Panics
+/// Panics when a refused open answers the model, leaks its charge, or a
+/// roomy one sends no image.
+#[tokio::test(flavor = "multi_thread")]
+async fn artifacts_open_refused_capacity_sends_no_image() {
+    let registered = Registered::start().await;
+    let plot = registered.plot().await;
+    let tenant = registered.server.data_tenant_id();
+    let permissions = [Permission::card_read(), Permission::tool_invoke_any()];
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let sandbox = Arc::new(
+        Sandbox::start(worker(), limits, &roomy())
+            .await
+            .expect("pool starts"),
+    );
+    let open = json!({
+        "source": {"artifact": {"card": plot, "path": "plot.png"}},
+        "selection": {"image": {"crop": {"x": 0, "y": 0, "width": 1, "height": 1}}},
+    });
+    let run = async |capacity: u64| {
+        let memory = wyrd_runtime::resources::ByteLedger::new(capacity);
+        let evidence = Arc::new(TenantEvidence::new(
+            registered.server.state().clone(),
+            user(tenant, permissions.clone()),
+            limits,
+            memory.clone(),
+        ));
+        let model = Scripted::new([
+            answer(None, &[("artifacts_open", open.clone())]),
+            answer(Some("{}"), &[]),
+        ]);
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(model.clone()));
+        let executor = AgentExecutor::new(
+            Arc::new(providers),
+            Arc::new(NoRegistry),
+            Arc::new(NoRegistry),
+        )
+        .with_toolset(Arc::new(HostedTools::new(
+            registered.server.state().clone(),
+            user(tenant, permissions.clone()),
+            Arc::clone(&evidence),
+            Arc::new(workspaces(limits)),
+            Arc::clone(&sandbox),
+            limits,
+        )))
+        .with_evidence(evidence as Arc<dyn EvidenceReader>);
+        let id = TaskId::new("open").expect("task id");
+        let action = Action::Agent(reviewer(&["artifacts.open"]));
+        let calls = ToolCallsOwner::default();
+        let output = ActionExecutor::execute(
+            &executor,
+            BlockCall {
+                id: &id,
+                position: Position::Step,
+                block: &action,
+                inputs: document(json!("the plot")),
+                workspace: BTreeMap::new(),
+                deadline: Instant::now() + Duration::from_secs(30),
+                attempt: 1,
+                item_index: None,
+                iteration_index: None,
+                tool_calls: calls.handle(),
+            },
+        )
+        .await
+        .map(drop);
+        calls.settle().await;
+        (output, model.seen(), memory.used())
+    };
+
+    // The one-pixel source fits; its decode and encodings do not.
+    let (output, seen, used) = run(1024).await;
+    assert!(matches!(output, Err(BlockError::Busy { .. })), "{output:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "the refusal ends the loop before the model is called again"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|request| request.to_string().contains("image/png"))
+    );
+    assert_eq!(used, 0, "the refused open holds no charge");
+
+    let (output, seen, used) = run(u64::MAX).await;
+    output.expect("the roomy open runs");
+    let shown = seen.last().expect("the model saw the result").to_string();
+    assert!(
+        shown.contains("image/png"),
+        "the selected pixels reach the model: {shown}"
+    );
+    assert_eq!(used, 0, "every charge returns once the step ends");
 }
 
 /// A queued execution that process memory cannot admit returns to the

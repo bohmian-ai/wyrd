@@ -321,6 +321,97 @@ fn tokens(input: u64, output: u64) -> Vec<GatewayUsageAmount> {
     ]
 }
 
+/// Input and output totals followed by `(dimension, quantity)` subsets.
+fn tokens_with(input: u64, output: u64, subsets: &[(&str, u64)]) -> Vec<GatewayUsageAmount> {
+    let mut amounts = tokens(input, output);
+    amounts.extend(
+        subsets
+            .iter()
+            .map(|(dimension, quantity)| GatewayUsageAmount {
+                dimension: (*dimension).to_owned(),
+                unit: "tokens".to_owned(),
+                quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+            }),
+    );
+    amounts
+}
+
+/// Each wire's cached, cache-write, audio, and reasoning counts become
+/// subset dimensions of the input and output totals they are part of; zero
+/// or absent counts add none.
+#[test]
+fn provider_usage_details_become_subset_dimensions() {
+    let cases = [
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 3, "audio_tokens": 1}}}),
+            tokens_with(
+                10,
+                6,
+                &[
+                    ("cache_read_input_tokens", 4),
+                    ("reasoning_output_tokens", 3),
+                    ("audio_output_tokens", 1),
+                ],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"input_tokens": 8, "output_tokens": 5, "total_tokens": 13,
+                "input_tokens_details": {"cached_tokens": 2},
+                "output_tokens_details": {"reasoning_tokens": 4}}}),
+            tokens_with(
+                8,
+                5,
+                &[
+                    ("cache_read_input_tokens", 2),
+                    ("reasoning_output_tokens", 4),
+                ],
+            ),
+        ),
+        (
+            super::Wire::Anthropic,
+            json!({"usage": {"input_tokens": 1, "output_tokens": 2,
+                "cache_read_input_tokens": 3, "cache_creation_input_tokens": 5}}),
+            tokens_with(
+                9,
+                2,
+                &[
+                    ("cache_read_input_tokens", 3),
+                    ("cache_write_input_tokens", 5),
+                ],
+            ),
+        ),
+        (
+            super::Wire::Google,
+            json!({"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2,
+                "thoughtsTokenCount": 1, "cachedContentTokenCount": 6}}),
+            tokens_with(
+                7,
+                3,
+                &[
+                    ("cache_read_input_tokens", 6),
+                    ("reasoning_output_tokens", 1),
+                ],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}),
+            tokens(2, 1),
+        ),
+    ];
+    for (wire, body, expected) in cases {
+        assert_eq!(
+            super::usage(wire, &body).normalized,
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
 /// Single JSON body the mock provider received.
 async fn received(server: &MockServer) -> Value {
     let requests = server.received_requests().await.expect("recording");
@@ -686,7 +777,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens(6, 1))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens_with(6, 1, &[("cache_read_input_tokens", 4)]))),
         "{result:?}"
     );
 
@@ -705,7 +796,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens(7, 3))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens_with(7, 3, &[("reasoning_output_tokens", 1)]))),
         "{result:?}"
     );
 
@@ -806,7 +897,10 @@ async fn openai_chat_translates_to_anthropic_and_back() {
         body["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16, "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 2}, "completion_tokens_details": null})
     );
-    assert_eq!(usage.normalized, Some(tokens(12, 4)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(12, 4, &[("cache_read_input_tokens", 2)]))
+    );
 }
 
 /// `OpenAI` Chat Completions ingress translates to Gemini `GenerateContent`,
@@ -880,7 +974,10 @@ async fn openai_chat_translates_to_gemini_and_back() {
         body["usage"]["completion_tokens_details"]["reasoning_tokens"],
         2
     );
-    assert_eq!(usage.normalized, Some(tokens(10, 6)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(10, 6, &[("reasoning_output_tokens", 2)]))
+    );
 }
 
 /// Compatible, Anthropic, and Gemini deployments of one model each.
@@ -2174,7 +2271,10 @@ fn provider_usage_is_typed_and_bounded() {
         super::Wire::Anthropic,
         &json!({"usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "server_tool_use": {"web_search_requests": 9}}}),
     );
-    assert_eq!(anthropic.normalized, Some(tokens(4, 2)));
+    assert_eq!(
+        anthropic.normalized,
+        Some(tokens_with(4, 2, &[("cache_read_input_tokens", 3)]))
+    );
     assert!(
         !anthropic
             .provider_usage_json
@@ -4082,7 +4182,10 @@ async fn a_truncated_gemini_candidate_becomes_a_length_choice() {
     let answer = parsed(body);
     assert_eq!(answer["choices"][0]["finish_reason"], json!("length"));
     assert_eq!(answer["choices"][0]["message"]["content"], Value::Null);
-    assert_eq!(usage.normalized, Some(tokens(8, 13)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(8, 13, &[("reasoning_output_tokens", 13)]))
+    );
 }
 
 /// Native Jev `systemone` body holding one question of each form; the state

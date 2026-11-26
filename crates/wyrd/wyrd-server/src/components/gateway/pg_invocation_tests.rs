@@ -203,7 +203,10 @@ async fn serving(state: AppState) -> AppState {
 async fn replica(fixture: &PgFixture, dispatch: Arc<dyn ProviderDispatch>) -> AppState {
     serving(test_state(fixture).await.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -674,7 +677,10 @@ async fn managed_replica(
     let state = state.with_owners_for_test(|owners| owners.auth.kms = kms.clone());
     serving(state.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -1150,8 +1156,8 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        3,
-        "internal and public calls share one accounting"
+        4,
+        "internal and public calls, and the authenticated refusal, share one accounting"
     );
 }
 
@@ -1352,6 +1358,98 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
         .expect("parked call completes");
     drain_gateway(&a).await;
     drain_gateway(&restarted).await;
+}
+
+/// A warm tenant whose covering limit cannot be checked because its shared
+/// usage is unusable is refused with the retryable 503 before dispatch, and
+/// the refusal is still recorded as one refused metadata row with the stable
+/// code and no attempts under the metadata policy, which captures no
+/// payload; once usage loads the next call runs.
+///
+/// The unusable usage is a replica whose snapshot was reloaded directly,
+/// without the usage synchronization `warm` also runs.
+///
+/// # Panics
+/// Panics when the fixture or a call fails, the refused call dispatches, or
+/// the refusal is not recorded exactly once.
+#[tokio::test]
+async fn warm_unhealthy_policy_refusal_is_recorded() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let limit = json!([serde_json::to_value(GatewayLimit {
+        subject: GatewayLimitSubject::Tenant,
+        target: GatewayPolicyTarget::All,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        concurrent_calls: NonZeroU64::new(1),
+    })
+    .expect("limit encodes")]);
+    let setup = replica(&fixture, Scripted::shared()).await;
+    configure(&setup, tenant, limit, json!([]), "allow_unpriced").await;
+    capture_metadata(&setup, tenant).await;
+    drain_gateway(&setup).await;
+
+    let (dispatch, scribe) = (Scripted::shared(), Arc::new(RecordingScribe::default()));
+    let state = scribe.record(replica(&fixture, dispatch.clone()).await);
+    let snapshots = state.gateway.snapshots();
+    while !snapshots
+        .reload(state.postgres.wyrd(), state.gateway.config(), tenant)
+        .await
+        .expect("snapshot loads")
+    {}
+    assert!(snapshots.cached(tenant).is_some(), "the snapshot is warm");
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("unusable usage refuses the covered call");
+    assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+    assert!(
+        dispatch.seen().is_empty(),
+        "a refused call never dispatches"
+    );
+
+    dispatch.push(Step::Return(completed(10, 5)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match GatewayInvocation::new(&state).invoke(&caller, call()).await {
+                Ok(_) => break,
+                Err(WyrdError::ServiceUnavailable { .. }) => tokio::task::yield_now().await,
+                Err(error) => panic!("loading usage is only refused as unavailable: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("background work loads the usage");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a"],
+        "only the admitted call dispatched"
+    );
+    drain_gateway(&state).await;
+
+    let rows = scribe.calls();
+    let first = rows.first().cloned().map(Value::Object).expect("a row");
+    assert_eq!(first["refused"], json!(true), "{first}");
+    assert_eq!(first["outcome"], json!("failed"), "{first}");
+    assert_eq!(
+        first["error_code"],
+        json!("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
+        "{first}"
+    );
+    assert_eq!(first["attempt_count"], json!(0), "{first}");
+    assert!(
+        first["payload_object_refs"].is_null() || first["payload_object_refs"] == json!([]),
+        "a refusal carries no payload: {first}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["refused"] == json!(false))
+            .count(),
+        1,
+        "the recovered call is recorded as executed: {rows:?}"
+    );
 }
 
 /// A snapshot reload that fails on storage stops serving the stale policy
@@ -1790,7 +1888,8 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         tenant,
         principal: &caller.principal,
         attribution: caller.attribution(),
-        governance: &snapshot.governance,
+        snapshot: &snapshot,
+        catalog: None,
         usage_bound: Some(&usage_bound),
         admitted_at,
         expires_at: admitted_at + TimeDelta::minutes(1),
@@ -1814,6 +1913,7 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
             model: model("dep-a/a"),
             provider: "openai",
             outcome: GatewayCallOutcome::Succeeded,
+            failure: None,
             billable: true,
             usage: usage(40, 2),
             started_at: Utc::now(),
@@ -1894,6 +1994,7 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
         model: model(served),
         provider: "openai",
         outcome: GatewayCallOutcome::Succeeded,
+        failure: None,
         billable: true,
         usage,
         started_at: admitted_at,
@@ -1935,7 +2036,8 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             tenant,
             principal: &caller.principal,
             attribution: caller.attribution(),
-            governance: &snapshot.governance,
+            snapshot: &snapshot,
+            catalog: None,
             usage_bound: Some(&usage_bound),
             admitted_at,
             expires_at: admitted_at + TimeDelta::minutes(1),
@@ -2148,6 +2250,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -2917,6 +3020,7 @@ async fn http_replica(fixture: &PgFixture, tenant: DataTenantId, secret: &Path) 
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -3830,14 +3934,15 @@ async fn drain_gateway(state: &AppState) {
 }
 
 /// Proves capture follows the admitted policy without changing the call:
-/// `Disabled` submits nothing, `Metadata` writes one row plus one span per
-/// attempt, the row naming the admitting request, and a pod reaching no Scribe drops
-/// capture while the call still answers.
+/// `Disabled` still records its metadata row and attempt span, `Metadata`
+/// writes one row plus one span per attempt, the row naming the admitting
+/// request, and a pod reaching no Scribe drops capture while the call still
+/// answers.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_capture_follows_policy_and_never_affects_the_call() {
+async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
@@ -3849,12 +3954,21 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     let (disabled, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
     warm(&disabled, [tenant]).await;
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&disabled)
+    let response = GatewayInvocation::new(&disabled)
         .invoke(&caller, call())
         .await
         .expect("disabled call completes");
     drain_gateway(&disabled).await;
-    assert_eq!(scribe.attempts(), 0, "a disabled call submits nothing");
+    assert_eq!(
+        scribe.rows(),
+        2,
+        "a disabled call records its metadata row and attempt span"
+    );
+    let row = self::captured(&scribe, response.call_id);
+    assert!(
+        row["usage"].is_array(),
+        "the disabled row carries accounting"
+    );
 
     GatewayAdministration::new(&state)
         .put_capture(
@@ -3915,17 +4029,20 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     drain_gateway(&unavailable).await;
 }
 
-/// Proves a standalone capturing call waits for a Scribe outbox capture slot
-/// during admission instead of having its capture shed, while a bound
-/// verification call never waits for one.
+/// Proves a standalone payload-capturing call waits for a Scribe outbox
+/// capture slot during admission instead of having its capture shed, while a
+/// bound verification call, and any call recording metadata alone, never
+/// waits for one.
 ///
-/// While every reservable slot is held, a call with a short deadline is
-/// refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` after waiting out
-/// that deadline, before any provider sees it and with nothing captured. A
-/// call bound to its own deadline, as a verification lane's call is, is
+/// While every reservable slot is held, a payload-capturing call with a
+/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
+/// after waiting out that deadline, before any provider sees it. A call
+/// bound to its own deadline, as a verification lane's call is, is
 /// dispatched at once and answers well before that bound. A standalone call
 /// admitted while the slots are held waits, is admitted once they are
-/// released, answers, and its capture row is written.
+/// released, answers, and its capture row is written. Under the `Metadata`
+/// policy a call with the same short deadline answers at once while every
+/// slot is held, and its row is still written.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -3940,12 +4057,12 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
         .put_capture(
             &admin(tenant),
             GatewayCapturePolicyWrite {
-                mode: GatewayCaptureMode::Metadata,
-                payload_fields: BTreeSet::new(),
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
             },
         )
         .await
-        .expect("metadata policy stores");
+        .expect("payload policy stores");
     let caller = invoker(tenant, 1, [open_access()]);
     let reservable = crate::scribe_outbox::SCRIBE_CAPACITY * wyrd_runtime::outbox::RESERVED_SHARE.0
         / wyrd_runtime::outbox::RESERVED_SHARE.1;
@@ -4017,6 +4134,31 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     assert_eq!(answered.status, 200);
     drain_gateway(&state).await;
     captured(&scribe, answered.call_id);
+
+    capture_metadata(&state, tenant).await;
+    let held = state
+        .bifrost
+        .scribe_outbox()
+        .reserve(reservable)
+        .expect("every reservable slot is held again");
+    dispatch.push(Step::Return(completed(100, 50)));
+    let started = tokio::time::Instant::now();
+    let metadata = GatewayInvocation::new(&state)
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
+        )
+        .await
+        .expect("a metadata-only call reserves no capture slot");
+    assert_eq!(metadata.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "a metadata-only call waited {:?} for capture capacity",
+        started.elapsed()
+    );
+    drain_gateway(&state).await;
+    drop(held);
+    captured(&scribe, metadata.call_id);
 }
 
 /// Proves a call's Run and Card UID attribution is authorized before
@@ -4145,13 +4287,22 @@ async fn gateway_correlation_is_authorized_before_dispatch_and_captured() {
         "no refused attribution dispatched"
     );
     assert_eq!(
-        scribe
-            .received()
-            .iter()
-            .filter(|frame| frame.table == "bifrost.gateway.calls")
-            .count(),
-        1,
-        "no refused attribution captured"
+        scribe.calls().len(),
+        3,
+        "each refused attribution is recorded beside the dispatched call"
+    );
+    let refused = scribe
+        .calls()
+        .into_iter()
+        .filter(|row| row["refused"] == json!(true))
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(
+            |row| row["error_code"] == json!("WYRD_VALA_403_BIFROST_CARD_SCOPE")
+                && row["attempt_count"] == json!(0)
+        ),
+        "a refusal records its code and no attempt: {refused:?}"
     );
 }
 
@@ -4203,7 +4354,10 @@ async fn replica_with_fixture_catalog(
     let state = crate::test_support::test_app_state(postgres, storage, catalog)
         .with_owners_for_test(|owners| {
             owners.gateway = crate::components::gateway::Gateway::new(
-                crate::config::GatewayConfig::default(),
+                crate::config::GatewayConfig {
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                    ..crate::config::GatewayConfig::default()
+                },
                 GatewayEngine::new(
                     CredentialResolver::default(),
                     DeploymentHealth::default(),
@@ -4507,9 +4661,14 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         matches!(&unaffected.body, ResponseBody::Media(answer) if answer.bytes == PAYLOAD_OBJECT_BYTES),
         "the caller's answer is unchanged"
     );
+    assert_eq!(
+        unpublished.calls().len(),
+        1,
+        "unavailable payload storage still stages the call's metadata"
+    );
     assert!(
-        unpublished.attempts() == 0,
-        "the whole capture is dropped before any row is submitted"
+        !unpublished.published().contains("sha256:"),
+        "the metadata row references no unstored object"
     );
 }
 
@@ -4671,8 +4830,9 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
 
 /// Proves captured generated speech keeps its memory charge from the relay's
 /// clean end until the capture settles: while its object read is parked the
-/// bytes stay counted against gateway work; a capture storage then fails
-/// drops and returns the charge, and an unparked capture stages its row with
+/// bytes stay counted against gateway work; a failed payload store drops the
+/// payload, stages the metadata row, and returns the charge, and an unparked
+/// capture stages its row with
 /// the outbox taking the charge over, so process memory returns to its
 /// starting use once delivered, never charged twice or left behind.
 ///
@@ -4800,9 +4960,13 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     .expect("the writer opens");
     drain_gateway(&state).await;
     assert_eq!(
-        scribe.attempts(),
-        0,
-        "a capture storage fails stages nothing"
+        scribe.calls().len(),
+        1,
+        "a failed payload store still stages the call's metadata"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
     );
     assert_eq!(workloads.workload_bytes(Workload::Gateway), 0);
     assert_eq!(
@@ -4828,9 +4992,9 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
 
 /// Proves post-response capture work is bounded by the admitted call's
 /// absolute deadline. With the captured object's storage read parked on a
-/// FIFO, the call still answers, its capture is dropped once as
-/// unavailable when the deadline passes, nothing is staged, and the capture
-/// task ends so tracked gateway work drains while the dependency is still
+/// FIFO, the call still answers, its payload is dropped once as
+/// unavailable when the deadline passes, only the metadata row is staged,
+/// and the capture task ends so tracked gateway work drains while the dependency is still
 /// parked.
 ///
 /// # Panics
@@ -4891,10 +5055,18 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
         "the caller's answer is unchanged"
     );
     drain_gateway(&state).await;
-    assert_eq!(scribe.attempts(), 0, "no row is submitted");
+    assert_eq!(
+        scribe.calls().len(),
+        1,
+        "the call's metadata row is still staged"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
+    );
     assert!(
         recorder.series.lock().expect("series").contains(dropped),
-        "the expired capture is dropped as unavailable"
+        "the expired payload is dropped as unavailable"
     );
     // Release the blocking reader still parked on the FIFO.
     drop(
@@ -4906,8 +5078,9 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
 }
 
 /// Proves capture follows the policy admitted with each call: disabling
-/// capture while a `Metadata` call is in flight still captures that call, and
-/// only calls admitted afterwards go uncaptured.
+/// capture while a `Metadata` call is in flight records that call under the
+/// `Metadata` version, and only calls admitted afterwards record the
+/// `Disabled` version, each still as a metadata row.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -4947,21 +5120,31 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
         .await
         .expect("disabled policy stores");
     dispatch.release.notify_one();
-    in_flight
+    let first = in_flight
         .await
         .expect("call task joins")
         .expect("the call admitted under Metadata completes");
 
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&state)
+    let second = GatewayInvocation::new(&state)
         .invoke(&caller, call())
         .await
         .expect("the call admitted under Disabled completes");
     drain_gateway(&state).await;
     assert_eq!(
         scribe.rows(),
-        2,
-        "only the Metadata admission delivers its call row and attempt span"
+        4,
+        "both admissions deliver their call row and attempt span"
+    );
+    let version = |call_id| self::captured(&scribe, call_id)["capture_policy_version"].clone();
+    let (metadata, disabled) = (version(first.call_id), version(second.call_id));
+    assert_ne!(
+        metadata, disabled,
+        "each row records the policy admitted with its call"
+    );
+    assert!(
+        metadata.as_u64().expect("a version") < disabled.as_u64().expect("a version"),
+        "the in-flight call keeps the earlier Metadata version"
     );
 }
 
@@ -5096,7 +5279,8 @@ impl<'a> MakeWriter<'a> for TraceBuffer {
 /// keeps the scrubbed content. An image encoding it as base64 in a value or
 /// member name keeps its caller bytes but publishes no row or object, and a
 /// non-JSON refusal holding it as plain base64 or a base64 `data:` URL relays
-/// only its status and persists neither. Disabled capture keeps the operational traces;
+/// only its status and persists neither. Disabled capture keeps the operational traces
+/// and still records metadata;
 /// metrics use only closed labels and the active-calls gauge returns to zero;
 /// one call's ingress, authorization, routing, admission, execution, attempt,
 /// translation, accounting, and capture spans share its `gateway.call` span.
@@ -5220,6 +5404,7 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             owners.gateway = crate::components::gateway::Gateway::new(
                 crate::config::GatewayConfig {
                     endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                     credential_bindings: std::collections::BTreeMap::from([(
                         wyrd_spec::ids::CredentialBindingName::new("canary-file").expect("binding"),
                         crate::config::GatewayCredentialBinding {
@@ -5318,7 +5503,10 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             "Disabled capture keeps the {span} span: {disabled_traces}"
         );
     }
-    assert!(!disabled_traces.contains("gateway.capture"));
+    assert!(
+        disabled_traces.contains("gateway.capture"),
+        "Disabled capture still records the call's metadata"
+    );
 
     gateway
         .put_capture(
@@ -7061,8 +7249,12 @@ async fn lane_wait_spends_the_agent_call_budget() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        captured,
-        "a call refused before the ledger is never captured"
+        captured + 1,
+        "a call refused before the ledger is recorded once, as a refusal"
+    );
+    assert_eq!(
+        scribe.calls().last().map(|row| row["refused"].clone()),
+        Some(json!(true))
     );
     assert_eq!(dispatch.seen().len(), 2, "nor dispatched");
     assert_eq!(

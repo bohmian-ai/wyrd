@@ -1,4 +1,5 @@
-//! `bifrost.gateway.calls` — one terminal analytical row per captured gateway call.
+//! `bifrost.gateway.calls` — one terminal analytical row per gateway call,
+//! recorded whatever the payload capture policy.
 //!
 //! The user fields are the `GatewayCallPayloadV1` record in declaration order,
 //! except that its two canonical payload JSON texts are stored as the Variant
@@ -77,6 +78,54 @@ impl CallsTable {
             false,
         )))
     }
+
+    /// Arrow type of the per-call timing summary: one non-null Struct whose
+    /// whole-millisecond children are null when unmeasured.
+    #[must_use]
+    pub fn timing_type() -> DataType {
+        DataType::Struct(Fields::from(vec![
+            int64("admission_ms", true),
+            int64("provider_wait_ms", true),
+            int64("first_content_ms", true),
+            int64("generation_ms", true),
+        ]))
+    }
+
+    /// Arrow type of the bounded attempt summaries.
+    ///
+    /// Each element is one `GatewayCallAttemptV1` in declaration order; its
+    /// enums are their snake-case wire names and its decimals exact strings.
+    #[must_use]
+    pub fn attempts_type() -> DataType {
+        DataType::List(Arc::new(Field::new(
+            iceberg::spec::LIST_FIELD_NAME,
+            DataType::Struct(Fields::from(vec![
+                int64("ordinal", false),
+                utf8("kind", false),
+                utf8("deployment", false),
+                Field::new(
+                    "model",
+                    DataType::Struct(Fields::from(vec![
+                        utf8("deployment", false),
+                        utf8("model", false),
+                    ])),
+                    false,
+                ),
+                utf8("provider", false),
+                utf8("outcome", false),
+                utf8("error_code", true),
+                utf8("failure", true),
+                ts_us_utc("started_at", false),
+                int64("duration_ms", false),
+                boolean("billable", false),
+                Field::new("usage", Self::usage_type(), true),
+                utf8("cost", true),
+                utf8("currency", true),
+                utf8("pricing_version", true),
+            ])),
+            false,
+        )))
+    }
 }
 
 impl DomainTable for CallsTable {
@@ -137,6 +186,16 @@ impl DomainTable for CallsTable {
             Field::new(
                 "payload_object_refs",
                 Self::payload_object_refs_type(),
+                false,
+            ),
+            boolean("refused", false),
+            Field::new("timing", Self::timing_type(), false),
+            Field::new("attempts", Self::attempts_type(), false),
+            utf8("budget_cost", true),
+            utf8("budget_currency", true),
+            Field::new(
+                "budget_pricing_versions",
+                Self::pricing_versions_type(),
                 false,
             ),
         ])
@@ -201,6 +260,12 @@ mod tests {
                 ("request_payload", true),
                 ("response_payload", true),
                 ("payload_object_refs", false),
+                ("refused", false),
+                ("timing", false),
+                ("attempts", false),
+                ("budget_cost", true),
+                ("budget_currency", true),
+                ("budget_pricing_versions", false),
                 ("service_name", true),
                 ("service_version", true),
                 ("deployment_environment", true),

@@ -68,6 +68,17 @@ import type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -278,6 +289,17 @@ export type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -4457,5 +4479,20 @@ export class Gateway {
    */
   async capturePolicy(): Promise<GatewayCapturePolicy> {
     return lifecycleValue(await this.#native.capturePolicy());
+  }
+
+  /**
+   * Read Gateway status as the answering server's enforcement owners hold
+   * it: price catalog freshness, analytics and enforcement prices in force,
+   * each quota's limit, consumption, remaining allowance, reset and refusal
+   * code, server-local deployment cooldown, and metadata recording health.
+   * Consumption is approximate across servers; `null` is unknown.
+   *
+   * @returns The tenant's Gateway status.
+   * @throws {@link WyrdError} without `gateway:read`, or for a transport
+   * failure.
+   */
+  async status(): Promise<GatewayStatusView> {
+    return lifecycleValue(await this.#native.status());
   }
 }

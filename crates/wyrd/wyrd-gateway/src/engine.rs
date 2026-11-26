@@ -306,6 +306,10 @@ pub struct StreamEnd {
     /// When the relay received the last upstream body byte; `None` when no
     /// body byte arrived. Transient, for telemetry only.
     pub last_byte: Option<std::time::Instant>,
+    /// When the relay received the first upstream chunk carrying answer
+    /// content, such as a text, tool-call, or media delta; `None` when none
+    /// arrived. Transient, for telemetry and call timing only.
+    pub first_content: Option<std::time::Instant>,
     /// Time the relay spent decoding, translating, and framing upstream
     /// chunks, excluding waits on the provider and on the caller.
     /// Transient, for telemetry only.
@@ -526,6 +530,9 @@ pub struct AttemptRecord {
     pub provider: &'static str,
     /// Attempt outcome.
     pub outcome: GatewayCallOutcome,
+    /// Why a failed attempt failed; `None` when it succeeded or the call was
+    /// cancelled or timed out during it.
+    pub failure: Option<FailureClass>,
     /// Whether the provider may have received the request and may bill it.
     pub billable: bool,
     /// Usage evidence.
@@ -696,6 +703,12 @@ enum Next {
 }
 
 impl GatewayEngine {
+    /// Replica-local deployment health, whose cooldown status reports.
+    #[must_use]
+    pub const fn health(&self) -> &DeploymentHealth {
+        &self.health
+    }
+
     /// Composes the engine from its resolver, health map, and dispatch seam.
     #[must_use]
     pub fn new(
@@ -784,12 +797,13 @@ impl GatewayEngine {
                     .attempt(input, candidate, ordinal, &dispatched, &mut *timing)
                     .instrument(span.clone()) => Ok(result),
             };
-            let record = |outcome, billable, usage| AttemptRecord {
+            let record = |outcome, failure, billable, usage| AttemptRecord {
                 ordinal,
                 deployment: deployment.name.clone(),
                 model: candidate.model.clone(),
                 provider: provider_name(candidate),
                 outcome,
+                failure,
                 billable,
                 usage,
                 started_at,
@@ -800,6 +814,7 @@ impl GatewayEngine {
                     record_interrupted(&span, outcome);
                     attempts.push(record(
                         outcome,
+                        None,
                         dispatched.load(Ordering::Relaxed),
                         AttemptUsage::default(),
                     ));
@@ -814,7 +829,7 @@ impl GatewayEngine {
                         span.record("outcome", outcome_name(GatewayCallOutcome::Succeeded));
                     }
                     self.health.record_success(input.tenant, &deployment.name);
-                    attempts.push(record(GatewayCallOutcome::Succeeded, true, usage));
+                    attempts.push(record(GatewayCallOutcome::Succeeded, None, true, usage));
                     return finish(
                         GatewayCallOutcome::Succeeded,
                         attempts,
@@ -841,6 +856,7 @@ impl GatewayEngine {
             pending |= class == FailureClass::CredentialPending;
             attempts.push(record(
                 GatewayCallOutcome::Failed,
+                Some(class),
                 !matches!(
                     class,
                     FailureClass::BeforeDispatch | FailureClass::CredentialPending
@@ -1209,6 +1225,7 @@ mod tests {
                 json!({"mode": "disabled", "payload_fields": [], "version": 1}),
             )
             .expect("capture"),
+            enforcement_prices: None,
         }
     }
 

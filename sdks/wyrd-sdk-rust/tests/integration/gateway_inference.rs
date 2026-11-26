@@ -30,6 +30,9 @@ use wyrd_ai::state::WyrdState;
 
 use crate::support::{Deployment, ancestry, declare, declared, pull, runtime_account};
 
+mod pricing;
+mod status;
+
 /// The provider key the operator submits; only the upstream may see it.
 const PROVIDER_KEY: &str = "sk-native-upstream";
 
@@ -51,6 +54,14 @@ impl Inference {
     /// # Panics
     /// Panics when a setup step fails.
     async fn start() -> Self {
+        Self::start_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::start`] on a server `builder` configures further.
+    ///
+    /// # Panics
+    /// Panics when a setup step fails.
+    async fn start_with(builder: wyrd_testing::server::WyrdTestServerBuilder) -> Self {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -68,11 +79,12 @@ impl Inference {
             })))
             .mount(&upstream)
             .await;
-        let deployment = Deployment::start_with(
-            WyrdTestServer::builder().with_gateway_provider_root_for_test(
+        // Boxed: a starting server is too large a future to hold inline.
+        let deployment = Box::pin(Deployment::start_with(
+            builder.with_gateway_provider_root_for_test(
                 upstream.uri().parse().expect("upstream URL parses"),
             ),
-        )
+        ))
         .await;
         put_openai(&deployment, "openai", PROVIDER_KEY, DeploymentAccess::Open).await;
         Gateway::connect_with(&deployment.admin())
@@ -1222,8 +1234,9 @@ fn uid(card: &CardRef) -> String {
 
 /// A family account's key alone invokes a model but attributes to no Card;
 /// run as its exact Service root it attributes to the root's Agent and to no
-/// Card outside the root's graph. Each answered call records the account as
-/// subject and actor.
+/// Card outside the root's graph. Each call records the account as subject
+/// and actor; a refused call records no Card, so a Card the caller cannot
+/// reach is never attributed.
 ///
 /// # Panics
 /// Panics when a call's status or code, or a retained row, differs.
@@ -1267,7 +1280,8 @@ async fn stable_account_gateway_calls_keep_execution_identity() {
         run_id: None,
         subject_card_uid: subject_card_uid.map(str::to_owned),
     };
-    let mut expected = vec![call(None), call(Some(&agent))];
+    // The key-only answer, two refusals, and the rooted answer.
+    let mut expected = vec![call(None), call(None), call(None), call(Some(&agent))];
     expected.sort();
     assert_eq!(inference.calls().await, expected);
     inference.deployment.shutdown().await;
@@ -1276,7 +1290,7 @@ async fn stable_account_gateway_calls_keep_execution_identity() {
 /// A User acting through the Service's rooted account reaches only the
 /// intersection of the User's Card access with the root's graph: the root's
 /// Agent is answered and recorded with the User as subject and the account as
-/// actor, and a Card outside the graph is refused.
+/// actor, and a Card outside the graph is refused and recorded without it.
 ///
 /// # Panics
 /// Panics when the delegation fails or a call's outcome or retained row
@@ -1316,14 +1330,12 @@ async fn user_through_service_gateway_delegation_keeps_the_intersection() {
         "{refused}"
     );
 
-    assert_eq!(
-        inference.calls().await,
-        [CallAttribution {
-            sub_principal_id: user.to_string(),
-            act_principal_id: id,
-            run_id: None,
-            subject_card_uid: Some(agent),
-        }]
-    );
+    let call = |subject_card_uid: Option<String>| CallAttribution {
+        sub_principal_id: user.to_string(),
+        act_principal_id: id.clone(),
+        run_id: None,
+        subject_card_uid,
+    };
+    assert_eq!(inference.calls().await, [call(None), call(Some(agent))]);
     inference.deployment.shutdown().await;
 }

@@ -19,6 +19,7 @@ import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, Wy
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
@@ -4644,6 +4645,217 @@ test('a dashboard reads every panel in one execution per range, edits as a draft
   }
 });
 
+/** One Chat Completions answer from the local provider, using 100k input and 50k output tokens. */
+const COMPLETION = {
+  id: 'chatcmpl-ui',
+  object: 'chat.completion',
+  created: 1,
+  model: 'gpt-4o',
+  choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+  usage: { prompt_tokens: 100_000, completion_tokens: 50_000, total_tokens: 150_000 }
+};
+/** Whether the local provider fails every call, as an outage does. */
+let providerDown = false;
+/** A server whose Gateway upstream is a local provider answering every call with `COMPLETION`, or failing while `providerDown`. */
+const routed = serverTest({ perTest: true, provider: () => (providerDown ? { status: 503, body: { error: { message: 'overloaded' } } } : { status: 200, body: COMPLETION }) });
+
+/** Draw the Gateway page at `url` at desktop and phone width in both themes; with a capture directory set, keep each as a full-page screenshot. */
+async function captureGateway(page: Page, url: string, name: string) {
+  await page.goto(url);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    // The page never scrolls sideways once charts have measured the new width; wide tables scroll inside their own region.
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), { message: `${name} at ${width}` }).toBeLessThanOrEqual(1);
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `gateway-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.evaluate(() => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = 'light'));
+}
+
+/**
+ * An administrator reads real Gateway calls in Settings → LLM Gateway: the
+ * Overview's totals, tokens and cost come from the recorded
+ * `bifrost.gateway.calls` rows, unpriced calls stay unknown until a
+ * negotiated price applies, Controls saves limits and budgets each on its
+ * own, a deployment's key opens in Secrets and Secrets links back, and a
+ * removed price stops applying. Overview shows this server's recording
+ * health, Budgets the enforcement facts status holds for the saved budget,
+ * and a failing provider's deployment this server's cooldown, each as status
+ * reports it. A non-administrator sees the refusal and their direct post
+ * changes nothing.
+ */
+routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'gateway_ui_admin');
+  const readerKey = server.bootstrapService([], 'gateway_ui_reader');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  for (const [path, body] of [
+    ['/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } }],
+    ['/admin/gateway/provider-deployments/openai', { name: 'openai', adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['gpt-4o'] }],
+    ['/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] }]
+  ] as const) {
+    const put = await api('PUT', path, body);
+    expect(put.status, `${path} ${JSON.stringify(put.body)}`).toBeLessThan(300);
+  }
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  /** One Chat Completions call to `openai/gpt-4o` through the Gateway, as an OpenAI client sends it. */
+  const ask = async (status = 200, bound: Record<string, number> = {}) => {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...bound })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(status);
+  };
+  const status = async () => (await api('GET', '/admin/gateway/status')).body as CardTypes.GatewayStatusView;
+  const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
+  const governance = async () => (await api('GET', '/admin/gateway/governance-policy')).body as CardTypes.GatewayGovernancePolicy;
+  await ask();
+  await ask();
+  server.flushBifrost();
+
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const gateway = `${bff.url}/t/${tenant}/settings/gateway`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    const stats = page.getByTestId('gateway-stats');
+    const usage = page.getByRole('region', { name: 'Usage by deployment and model' }).locator('tr[data-model="gpt-4o"]');
+
+    // No catalog answers, so the two calls are counted and their tokens summed, and their cost stays unknown.
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('2Requests');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await stats.textContent()).not.toContain('Known cost');
+    expect(await usage.textContent()).toContain('200k100k');
+    expect(await usage.getByTestId('cost').textContent()).toContain('Unknown');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview-unpriced');
+
+    // The deployment's key opens in Secrets, which links back to the deployment.
+    await page.goto(`${gateway}?tab=deployments`);
+    const deployment = page.getByRole('region', { name: 'Deployments' }).getByRole('row').filter({ hasText: 'openai-key' });
+    expect(await deployment.textContent()).toContain('Admitting calls');
+    await deployment.getByRole('link', { name: 'openai-key' }).click();
+    await page.waitForURL(`${bff.url}/t/${tenant}/settings/secrets?key=openai-key`);
+    const key = page.locator('tr[data-secret="openai-key"]');
+    expect(await key.getAttribute('class')).toContain('selected');
+    await key.getByRole('link', { name: 'Gateway: openai' }).click();
+    await page.waitForURL(`${gateway}?tab=deployments&d=openai`);
+    expect(await page.getByTestId('deployment-detail').textContent()).toContain('openai-key');
+    await captureGateway(page, `${gateway}?tab=deployments&d=openai`, 'deployments');
+
+    // A negotiated price makes new calls known cost; the two earlier calls stay unpriced.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    const priced = page.getByRole('region', { name: 'Prices in force' }).locator('tr[data-model="openai/gpt-4o"]');
+    expect(await priced.textContent()).toContain('No price: calls unpriced');
+    await page.getByTestId('override-start').click();
+    await page.getByLabel('Input, per million tokens', { exact: true }).fill('2.50');
+    await page.getByLabel('Output, per million tokens', { exact: true }).fill('10');
+    await page.getByTestId('override-form').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => priced.textContent()).toContain('Tenant override');
+    expect(await priced.getByTestId('price-input').textContent()).toBe('$2.50');
+    expect((await governance()).pricing).toMatchObject([{ model: { deployment: 'openai', model: 'gpt-4o' }, currency: 'USD', active: true }]);
+    await captureGateway(page, `${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`, 'pricing');
+    await ask();
+    server.flushBifrost();
+    await page.goto(`${gateway}?range=24h`);
+    expect(await stats.textContent()).toContain('3Requests');
+    expect(await stats.textContent()).toContain('$0.75Known cost, USD');
+    expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
+    expect(await usage.getByTestId('cost').textContent()).toContain('+ unknown');
+    // p95 is the exact interpolated percentile of the three calls' recorded latencies.
+    const Latency = z.object({ latency_s: z.coerce.number() });
+    const rows = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
+    const latencies = (await rows.sql("SELECT date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls", [], Latency)).map((row) => row.latency_s).sort((a, b) => a - b);
+    expect(latencies).toHaveLength(3);
+    const rank = 0.95 * (latencies.length - 1);
+    const below = Math.floor(rank);
+    const p95 = latencies[below] + (latencies[Math.ceil(rank)] - latencies[below]) * (rank - below);
+    expect(await usage.getByTestId('p95').textContent()).toBe(fmtSeconds(p95));
+    // Recording health is this server's own, as status reports it: three rows staged, none lost.
+    const recording = (await status()).recording;
+    expect(recording).toMatchObject({ staged: 3, dropped: 0 });
+    expect(await page.getByTestId('recording').textContent()).toContain('This server only');
+    expect(await page.getByTestId('recording-staged').textContent()).toBe(`3 · last ${at(recording.last_staged_at)}`);
+    expect(await page.getByTestId('recording-dropped').textContent()).toBe('0 · last never on this server');
+    await captureGateway(page, `${gateway}?range=24h`, 'overview');
+
+    // Limits and budgets each save on their own and keep the other sections as stored.
+    await page.goto(`${gateway}?tab=controls`);
+    const limits = page.getByTestId('limits');
+    await limits.getByRole('button', { name: 'Add limit' }).click();
+    await limits.getByLabel('Requests per minute').fill('100');
+    await page.getByTestId('save-limits').click();
+    await expect.poll(() => page.getByTestId('status-limits').textContent()).toContain('Saved at');
+    expect((await governance()).limits).toEqual([{ subject: 'tenant', target: 'all', requests_per_minute: 100, tokens_per_minute: null, concurrent_calls: null }]);
+    const budgets = page.getByTestId('budgets');
+    await budgets.getByRole('button', { name: 'Add budget' }).click();
+    await budgets.getByLabel('Amount in USD').fill('50');
+    await page.getByTestId('save-budgets').click();
+    await expect.poll(() => page.getByTestId('status-budgets').textContent()).toContain('Saved at');
+    const stored = await governance();
+    expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
+    expect(stored.limits).toHaveLength(1);
+    expect(stored.pricing).toHaveLength(1);
+    // A bounded, priced call is charged to the budget; the row shows enforcement's facts, which an unsaved edit leaves alone.
+    await ask(200, { max_completion_tokens: 16 });
+    await page.reload();
+    expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
+    const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
+    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
+    expect(Number(quota.consumed)).toBeGreaterThan(0);
+    const facts = `Limit ${fmtMoney('50', 'USD')}, ${fmtMoney(quota.remaining!, 'USD')} left · resets ${fmtWhen(Date.parse(quota.resets_at!))}, then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED · approximate across servers, refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`;
+    const shown = async () => [(await budgets.getByTestId('spent').textContent())!.trim(), (await budgets.getByTestId('budget-enforcement').textContent())!.replace(/\s+/g, ' ').trim()];
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    await budgets.getByLabel('Amount in USD').fill('75');
+    expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
+    expect(await shown()).toEqual([fmtMoney(quota.consumed!, 'USD'), facts]);
+    await page.reload();
+    await captureGateway(page, `${gateway}?tab=controls`, 'controls');
+
+    // Five failed calls cool the deployment on this server; its active key is not blamed.
+    providerDown = true;
+    try {
+      for (let i = 0; i < 5; i++) await ask(503, { max_completion_tokens: 16 });
+    } finally {
+      providerDown = false;
+    }
+    expect((await status()).deployments).toEqual([expect.objectContaining({ deployment: 'openai', cooling_down: true })]);
+    await page.goto(`${gateway}?tab=deployments&d=openai`);
+    expect(await deployment.textContent()).toContain('Cooling down');
+    const cooling = await page.getByTestId('deployment-state').textContent();
+    expect(cooling).toContain('Until the cooldown ends this server tries its other candidates first and calls it only when none answers');
+    expect(cooling).not.toContain('active key');
+
+    // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
+    await page.goto(`${gateway}?tab=pricing&model=${encodeURIComponent('openai/gpt-4o')}`);
+    await page.getByRole('button', { name: 'Remove override' }).click();
+    await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
+    expect((await governance()).pricing).toMatchObject([{ active: false }]);
+
+    // Someone without Gateway access sees the refusal, and their direct post changes nothing.
+    const reader = await signIn(browser, bff.url, tenant, readerKey);
+    await reader.goto(`${gateway}?tab=controls`);
+    expect(await reader.locator('main').textContent()).toContain("You can't manage the llm gateway in this workspace");
+    const before = await governance();
+    const refused = await reader.request.post(`${gateway}?/limits`, {
+      headers: { origin: bff.url, accept: 'text/html' },
+      form: { limits: JSON.stringify([]) }
+    });
+    expect(refused.status()).toBeGreaterThanOrEqual(400);
+    expect(refused.status()).toBeLessThan(500);
+    expect(await governance()).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
 /**
  * One root span and a failing child about `subject`, ended a minute ago and
  * exported over OTLP as the exact Service release `root` that `key`'s
@@ -5360,5 +5572,120 @@ judged('Model and Data pages show their declaration, then only the drift and tel
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+/** A loopback hop between a BFF and the server that records each request as `METHOD /path?query` and passes it through untouched. */
+async function recordingHop(target: string) {
+  const seen: string[] = [];
+  const hop = createHttpServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => hop.listen(0, '127.0.0.1', resolve));
+  const { port } = hop.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, seen, stop: () => hop.close() };
+}
+
+/**
+ * Settings → Data expiration (maintainer-approved layout, no mock): the
+ * administrator sets and clears a dataset's horizon inline, each load reads
+ * the tenant's tables once and runs no Bifrost query, refusals change
+ * nothing, and a principal without tenant-admin authority is refused.
+ */
+test('an administrator sets and clears a table horizon in Settings, and refusals change nothing', async ({ server, ui }) => {
+  const tenantKey = 'ui-expiration';
+  const tenant = server.seedTenant(tenantKey);
+  const adminKey = server.bootstrapServiceInTenant(tenant, ['admin'], 'ui-expiration-admin');
+  const readerKey = server.bootstrapServiceInTenant(tenant, [], 'ui-expiration-reader');
+  const api = await tenantApi(ui.serverUrl, adminKey);
+  const name = 'ui_events';
+  const registered = await api('POST', '/bifrost/tables', { namespace: 'bifrost.datasets', name, fields: [{ name: 'value', data_type: 'Int64' }] });
+  expect(registered.status, JSON.stringify(registered.body)).toBe(200);
+  const policy = async () => ((await api('GET', `/bifrost/tables/bifrost.datasets/${name}/expiration`)).body as { policy: { horizon: unknown } | null }).policy;
+
+  const hop = await recordingHop(ui.serverUrl);
+  const bff = await startBff(hop.url);
+  const page = await signIn(ui.browser, bff.url, tenantKey, adminKey);
+  const settings = `${bff.url}/t/${tenantKey}/settings`;
+  const expiration = `${settings}/expiration`;
+  const formPost = { origin: bff.url, accept: 'text/html' };
+  const notice = page.getByRole('status').filter({ hasText: '✓' });
+  const row = () => page.getByRole('region', { name: 'Data expiration' }).getByRole('row').filter({ hasText: `bifrost.datasets.${name}` });
+  /** The Bifrost requests the BFF sent while `run` ran. */
+  const bifrost = async (run: () => Promise<unknown>) => {
+    const from = hop.seen.length;
+    await run();
+    return hop.seen.slice(from).filter((request) => /\/v1\/(bifrost|query)/.test(request));
+  };
+  try {
+    // The section is in the Settings list, and one load is one read of the tenant's tables and no query.
+    await page.goto(`${settings}/integrations`);
+    expect(
+      await bifrost(async () => {
+        await page.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: 'Data expiration' }).click();
+        await page.waitForURL(expiration);
+        await row().waitFor();
+      })
+    ).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await bifrost(() => page.goto(expiration))).toEqual(['GET /v1/bifrost/expiration']);
+    expect(await row().textContent()).toContain('Kept');
+
+    // Set inline: the server stores the horizon and the row shows it in force.
+    await row().getByLabel(`Horizon for bifrost.datasets.${name}`).fill('30');
+    await row().getByLabel(`Unit for bifrost.datasets.${name}`).selectOption('days');
+    await row().getByRole('button', { name: 'Set' }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} now keeps 30 days.`);
+    expect(await policy()).toEqual({ horizon: { amount: 30, unit: 'days' }, updated_at: expect.any(String) });
+    await page.goto(expiration);
+    expect(await row().textContent()).toContain('30 days');
+
+    // Refusals render the server's stable problem and change nothing.
+    for (const [form, code] of [
+      [{ namespace: 'bifrost.datasets', name, amount: '0', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_HORIZON_INVALID'],
+      [{ namespace: 'bifrost.traces', name: 'spans', amount: '7', unit: 'days' }, 'WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED'],
+      [{ namespace: 'bifrost.datasets', name: 'not_registered', amount: '7', unit: 'days' }, 'WYRD_SPEC_404_NOT_FOUND']
+    ] as const) {
+      const refused = await page.request.post(`${expiration}?/set`, { headers: formPost, form });
+      expect(refused.status(), code).toBeGreaterThanOrEqual(400);
+      const text = await refused.text();
+      expect(text, code).toContain(code);
+      expect(text, code).toContain('Nothing was changed.');
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Light and dark at the Settings widths, and the populated table scrolls inside its region on a phone.
+    await captureAdmin(page, settings, ['expiration'], 'expiration');
+    await page.goto(expiration);
+    await expectScrollRegion(page, 'Data expiration');
+
+    // A principal without tenant-admin authority is refused the page and a direct post.
+    const reader = await signIn(ui.browser, bff.url, tenantKey, readerKey);
+    try {
+      await reader.goto(expiration);
+      expect(await reader.locator('.app-problem').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+      expect(await reader.getByRole('region', { name: 'Data expiration' }).count()).toBe(0);
+      const denied = await reader.request.post(`${expiration}?/clear`, { headers: formPost, form: { namespace: 'bifrost.datasets', name } });
+      expect(denied.status()).toBe(403);
+      expect(await denied.text()).not.toContain('has no policy now');
+    } finally {
+      await reader.context().close();
+    }
+    expect((await policy())?.horizon).toEqual({ amount: 30, unit: 'days' });
+
+    // Clear removes the policy; the table keeps everything again.
+    await page.goto(expiration);
+    await row().getByRole('button', { name: `Clear the policy for bifrost.datasets.${name}` }).click();
+    await expect.poll(() => notice.textContent()).toContain(`${name} has no policy now.`);
+    expect(await policy()).toBeNull();
+  } finally {
+    await page.context().close();
+    bff.stop();
+    hop.stop();
   }
 });

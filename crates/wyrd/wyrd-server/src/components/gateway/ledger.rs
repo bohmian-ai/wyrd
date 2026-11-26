@@ -29,17 +29,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, TimeDelta, Utc};
 use serde_json::json;
-use wyrd_gateway::{AttemptRecord, CallExecution, CallPlan, GatewayCost, PricedModel};
+use wyrd_gateway::{
+    AttemptRecord, CallExecution, CallPlan, GatewayCost, GatewayTenantSnapshot, PriceBook,
+    PriceCatalog,
+};
 use wyrd_runtime::Principal;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     CurrencyCode, GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayBudget,
-    GatewayBudgetPeriod, GatewayBudgetReservationId, GatewayCallId, GatewayGovernancePolicy,
-    GatewayLimit, GatewayLimitSubject, GatewayPolicySubject, GatewayPolicyTarget,
+    GatewayBudgetPeriod, GatewayBudgetReservationId, GatewayCallId, GatewayDecimal,
+    GatewayGovernancePolicy, GatewayLimit, GatewayLimitSubject, GatewayPolicySubject,
+    GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope, GatewayQuotaView,
     GatewayUsageAmount, ModelRef, UnknownCostPolicy,
 };
 use wyrd_sql::queries::gateway_admission::GatewayUsageEntry;
@@ -58,14 +62,49 @@ pub(crate) struct LedgerCall<'s> {
     pub principal: &'s Principal,
     /// Subject and actor pair the accounting entry records.
     pub attribution: Attribution,
-    /// Governance policy of the admitted snapshot.
-    pub governance: &'s GatewayGovernancePolicy,
+    /// The admitted snapshot: governance, deployments, and the price
+    /// revision its monetary policy pinned for enforcement.
+    pub snapshot: &'s GatewayTenantSnapshot,
+    /// Catalog revision active for analytics when the call was admitted.
+    pub catalog: Option<&'s PriceCatalog>,
     /// Largest usage the call can incur, or `None` when it is unbounded.
     pub usage_bound: Option<&'s [GatewayUsageAmount]>,
     /// Admission time fixing pricing, limit windows, and budget periods.
     pub admitted_at: DateTime<Utc>,
     /// Time after which the call's leases lapse.
     pub expires_at: DateTime<Utc>,
+}
+
+impl<'s> LedgerCall<'s> {
+    /// Prices analytics records the call at: the tenant's versions, then the
+    /// catalog revision active at admission.
+    fn analytics(&self) -> PriceBook<'s> {
+        PriceBook::new(
+            &self.snapshot.governance,
+            &self.snapshot.deployments,
+            self.catalog,
+        )
+    }
+
+    /// Prices budgets and unknown-cost refusal value the call at: the
+    /// tenant's versions, then the catalog revision the policy pinned, so a
+    /// catalog refresh never changes enforcement until the policy changes.
+    fn enforcement(&self) -> PriceBook<'s> {
+        PriceBook::new(
+            &self.snapshot.governance,
+            &self.snapshot.deployments,
+            self.snapshot.enforcement_prices.as_deref(),
+        )
+    }
+
+    /// Currency every budget of the policy is kept in, if it has a budget.
+    fn budget_currency(&self) -> Option<&'s CurrencyCode> {
+        self.snapshot
+            .governance
+            .budgets
+            .first()
+            .map(|budget| &budget.currency)
+    }
 }
 
 /// Charges admission made for one call, settled when it is accounted.
@@ -120,9 +159,52 @@ pub(crate) struct Accounted {
     /// Attempt entries then the call entry, which capture projects instead
     /// of pricing the call a second time.
     pub entries: Vec<GatewayAccountingEntryV1>,
+    /// The call's budget-enforcement valuation when it differs from the
+    /// analytics cost of the call entry.
+    pub budget: Option<BudgetValuation>,
     /// The settlement of what admission charged, or `None` when the call
     /// charged no hold or reservation.
     settlement: Option<Settlement>,
+}
+
+/// A call's cost under one price book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BudgetValuation {
+    /// Exact cost of every billed attempt.
+    pub cost: GatewayDecimal,
+    /// Currency of `cost`.
+    pub currency: CurrencyCode,
+    /// Pricing versions applied.
+    pub versions: BTreeSet<String>,
+}
+
+/// The exact total of the billable `attempts` under `book` at `at`, or
+/// `None` when any billable attempt's usage or price is unknown, prices
+/// mix currencies, or the currency is not `required`. Zero attempts billed
+/// totals `None` too: there is nothing to value.
+fn valuation(
+    book: &PriceBook<'_>,
+    attempts: &[AttemptRecord],
+    at: DateTime<Utc>,
+    required: Option<&CurrencyCode>,
+) -> Option<(GatewayCost, CurrencyCode, BTreeSet<String>)> {
+    let mut total: Option<(GatewayCost, CurrencyCode)> = None;
+    let mut versions = BTreeSet::new();
+    for attempt in attempts.iter().filter(|attempt| attempt.billable) {
+        let priced = book.select(&attempt.model, at)?;
+        let cost = priced.cost(attempt.usage.normalized.as_ref()?)?;
+        if required.is_some_and(|currency| currency != priced.currency())
+            || total
+                .as_ref()
+                .is_some_and(|(_, currency)| currency != priced.currency())
+        {
+            return None;
+        }
+        versions.insert(priced.version().to_owned());
+        let sum = total.take().map_or_else(GatewayCost::zero, |(sum, _)| sum);
+        total = Some((sum + cost, priced.currency().clone()));
+    }
+    total.map(|(cost, currency)| (cost, currency, versions))
 }
 
 /// What settlement applies to one call's charges.
@@ -138,13 +220,16 @@ impl Accounted {
     /// Prices every attempt and the logical call, and prepares the settlement
     /// of `admission`.
     ///
-    /// Billable attempts are priced with the pricing version selected at
-    /// admission; a non-billable attempt carries unknown usage and cost. The
-    /// call's usage is the per-dimension sum and its cost the sum of attempt
-    /// costs, each known only when every billable attempt's value is known.
+    /// Billable attempts are priced for analytics with the price in force at
+    /// admission, tenant versions before the active catalog; a non-billable
+    /// attempt carries unknown usage and cost. The call's usage is the
+    /// per-dimension sum and its cost the sum of attempt costs, each known
+    /// only when every billable attempt's value is known in one currency.
     ///
-    /// Reservations settle at the call's cost, zero when no attempt was
-    /// billed, or in full when billed cost is unknown. Each token hold is
+    /// Reservations settle at the call's enforcement valuation, priced
+    /// against the policy's pinned revision in the budget currency: zero when
+    /// no attempt was billed, or in full when that valuation is unknown. The
+    /// valuation is kept beside the analytics cost only when they differ. Each token hold is
     /// replaced by the tokens of the billed attempts its limit target covers,
     /// released when none was billed, and kept when a covered billed
     /// attempt's usage is unknown. Pure: no IO.
@@ -163,8 +248,9 @@ impl Accounted {
         let mut cost_known = true;
         let mut versions = BTreeSet::new();
         let mut billed = false;
+        let analytics = call.analytics();
         for attempt in &execution.attempts {
-            let priced = PricedModel::select(call.governance, &attempt.model, call.admitted_at);
+            let priced = analytics.select(&attempt.model, call.admitted_at);
             let normalized = attempt
                 .billable
                 .then_some(())
@@ -184,6 +270,13 @@ impl Accounted {
                     _ => usage = None,
                 }
                 match &attempt_cost {
+                    Some((pricing, _))
+                        if cost
+                            .as_ref()
+                            .is_some_and(|(_, currency)| currency != pricing.currency()) =>
+                    {
+                        cost_known = false;
+                    }
                     Some((pricing, value)) => {
                         versions.insert(pricing.version().to_owned());
                         let total = cost
@@ -244,13 +337,30 @@ impl Accounted {
         entry.validate().map_err(internal)?;
         entries.push(entry);
 
+        let enforced = valuation(
+            &call.enforcement(),
+            &execution.attempts,
+            call.admitted_at,
+            call.budget_currency(),
+        );
+        let budget = enforced
+            .as_ref()
+            .filter(|enforced| {
+                valuation(&analytics, &execution.attempts, call.admitted_at, None).as_ref()
+                    != Some(*enforced)
+            })
+            .map(|(total, currency, applied)| BudgetValuation {
+                cost: total.to_decimal(),
+                currency: currency.clone(),
+                versions: applied.clone(),
+            });
         let charged = !admission.holds.is_empty() || !admission.reservations.is_empty();
         let settlement = charged
             .then(|| -> Result<Settlement, WyrdError> {
                 let mut settlements = Vec::with_capacity(admission.reservations.len());
                 for reservation in &admission.reservations {
-                    let actual = match &cost {
-                        Some((total, _)) => total.clone(),
+                    let actual = match &enforced {
+                        Some((total, ..)) => total.clone(),
                         None if billed => reservation.reserved.clone(),
                         None => GatewayCost::zero(),
                     };
@@ -270,6 +380,7 @@ impl Accounted {
             .transpose()?;
         Ok(Self {
             entries,
+            budget,
             settlement,
         })
     }
@@ -322,13 +433,13 @@ impl<'u> GatewayLedger<'u> {
     ) -> Result<Admission, WyrdError> {
         let now = call.admitted_at;
         let mut limits = Vec::new();
-        for limit in &call.governance.limits {
+        let governance = &call.snapshot.governance;
+        for limit in &governance.limits {
             if limit_applies(limit, call.principal) {
                 limits.push((limit, encode(&(&limit.subject, &limit.target))?.to_string()));
             }
         }
-        let budgets: Vec<&GatewayBudget> = call
-            .governance
+        let budgets: Vec<&GatewayBudget> = governance
             .budgets
             .iter()
             .filter(|budget| budget_applies(budget, call.principal))
@@ -345,8 +456,14 @@ impl<'u> GatewayLedger<'u> {
         let exposure = |plan: &CallPlan, target| {
             attempt_tokens.map(|tokens| tokens.saturating_mul(covered_attempts(plan, target)))
         };
+        let enforcement = call.enforcement();
+        let currency = call.budget_currency();
         let bound = |model: &ModelRef| {
-            PricedModel::select(call.governance, model, now)?.cost(call.usage_bound?)
+            let priced = enforcement.select(model, now)?;
+            if currency.is_some_and(|currency| currency != priced.currency()) {
+                return None;
+            }
+            priced.cost(call.usage_bound?)
         };
 
         let mut unbounded = false;
@@ -364,7 +481,7 @@ impl<'u> GatewayLedger<'u> {
         if plan.candidates.is_empty() {
             return Err(cost_unbounded());
         }
-        if !budgets.is_empty() || call.governance.unknown_cost == UnknownCostPolicy::Reject {
+        if !budgets.is_empty() || governance.unknown_cost == UnknownCostPolicy::Reject {
             plan.retain(|model| bound(model).is_some());
             if plan.candidates.is_empty() {
                 return Err(cost_unbounded());
@@ -473,6 +590,116 @@ impl<'u> GatewayLedger<'u> {
             .map(|settlement| (settlement.holds, settlement.settlements))
             .unwrap_or_default();
         usage.settle(tenant, window, &holds, &admission.leases, settlements);
+    }
+}
+
+impl GatewayLedger<'_> {
+    /// Every limit measure and budget `governance` configures, with
+    /// `tenant`'s consumption as this replica's usage holds it at `now`.
+    ///
+    /// Consumption is local usage plus the last refreshed view of other
+    /// servers, so it is approximate and labelled with that view's refresh
+    /// time; with no view loaded it is unknown (null), never zero. The
+    /// refusal code is the stable error a covered call meets once the quota
+    /// is exhausted.
+    ///
+    /// # Errors
+    /// Returns `Internal` when a limit key cannot be encoded or a budget
+    /// period is out of range.
+    pub(crate) fn quotas(
+        &self,
+        tenant: DataTenantId,
+        governance: &GatewayGovernancePolicy,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GatewayQuotaView>, WyrdError> {
+        let window = minute_start(now);
+        let limit_keys = governance
+            .limits
+            .iter()
+            .map(|limit| Ok(encode(&(&limit.subject, &limit.target))?.to_string()))
+            .collect::<Result<Vec<_>, WyrdError>>()?;
+        let periods = governance
+            .budgets
+            .iter()
+            .map(|budget| {
+                let (start, end) = period_bounds(budget.period, now)
+                    .ok_or_else(|| internal("budget period is out of range"))?;
+                Ok((budget_key(&budget.subject, start, end), end))
+            })
+            .collect::<Result<Vec<_>, WyrdError>>()?;
+        let budget_keys: Vec<String> = periods.iter().map(|(key, _)| key.clone()).collect();
+        let reading = self
+            .usage
+            .reading(tenant, window, &limit_keys, &budget_keys);
+        let refreshed_at = reading.as_ref().map(|reading| reading.refreshed_at);
+        let decimal = |value: i64| GatewayDecimal::new(&value.max(0).to_string()).map_err(internal);
+        let mut quotas = Vec::new();
+        for (limit, key) in governance.limits.iter().zip(&limit_keys) {
+            let used = reading.as_ref().and_then(|reading| reading.limits.get(key));
+            let scope = GatewayQuotaScope::Limit {
+                subject: limit.subject.clone(),
+                target: limit.target.clone(),
+            };
+            for (measure, configured, consumed, resets_at) in [
+                (
+                    GatewayQuotaMeasure::RequestsPerMinute,
+                    limit.requests_per_minute,
+                    used.map(|used| used.requests),
+                    Some(window + TimeDelta::minutes(1)),
+                ),
+                (
+                    GatewayQuotaMeasure::TokensPerMinute,
+                    limit.tokens_per_minute,
+                    used.map(|used| used.tokens),
+                    Some(window + TimeDelta::minutes(1)),
+                ),
+                (
+                    GatewayQuotaMeasure::ConcurrentCalls,
+                    limit.concurrent_calls,
+                    used.map(|used| used.running),
+                    None,
+                ),
+            ] {
+                let Some(configured) = configured else {
+                    continue;
+                };
+                let configured = i64::try_from(configured.get()).unwrap_or(i64::MAX);
+                quotas.push(GatewayQuotaView {
+                    scope: scope.clone(),
+                    measure,
+                    limit: decimal(configured)?,
+                    consumed: consumed.map(decimal).transpose()?,
+                    remaining: consumed
+                        .map(|consumed| decimal(configured.saturating_sub(consumed)))
+                        .transpose()?,
+                    currency: None,
+                    resets_at,
+                    refusal_code: limit_exceeded(now).code().to_owned(),
+                    refreshed_at,
+                    approximate: true,
+                });
+            }
+        }
+        for (budget, (key, end)) in governance.budgets.iter().zip(periods) {
+            let spent = reading.as_ref().and_then(|reading| reading.spend.get(&key));
+            let amount = GatewayCost::from_decimal(&budget.amount);
+            quotas.push(GatewayQuotaView {
+                scope: GatewayQuotaScope::Budget {
+                    subject: budget.subject.clone(),
+                    period: budget.period,
+                },
+                measure: GatewayQuotaMeasure::Spend,
+                limit: budget.amount.clone(),
+                consumed: spent.map(GatewayCost::to_decimal),
+                remaining: spent.map(|spent| amount.saturating_sub(spent).to_decimal()),
+                currency: Some(budget.currency.clone()),
+                resets_at: Some(end),
+                refusal_code: budget_exceeded().code().to_owned(),
+                refreshed_at,
+                approximate: true,
+            });
+        }
+        Ok(quotas)
     }
 }
 

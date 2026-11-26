@@ -36,6 +36,7 @@ controls required to operate those boundaries.
 | `wyrd-server` replica to replica | Mutual TLS from one dedicated cluster CA with the fixed `wyrd-peer` identity; the receiver checks every operation's context against its own state |
 | Application to Postgres | Tenant traffic runs under RLS through `TenantConn` or the named single-statement owners; the operator pool is excluded from handlers by construction. Operators supply the logins; boot refuses superuser and `BYPASSRLS` logins. Production uses a separate tenant login that does not own Wyrd's objects, so RLS confines it even if compromised. One ordinary login (local and small self-hosted) keeps RLS per pool, but a process compromise could set the operator flag and reach every tenant |
 | Application to object storage | Workload identity or short-lived credentials; tenant-qualified prefixes; encryption in transit and at rest |
+| `wyrd-server` to the price catalog | One operator-configured URL (`[gateway.price_catalog]`) fetched in the background over TLS, bounded in size and time, validated before it is stored or activated, and never fetched on a request path; no tenant data is sent, and a revision is deployment-wide reference data, not tenant authority |
 | GitHub to `wyrd-server` | Webhooks are accepted only with a valid `X-Hub-Signature-256` HMAC over the raw body under the deployment's webhook secret, and name a tenant only through the one SECURITY DEFINER installation-to-tenant lookup; setup and callback parameters are hints that never confer tenant rights until GitHub confirms the installation and the authorizing user's access |
 
 ## Principal and credential lifecycle
@@ -1177,6 +1178,14 @@ is not an SSRF control.
 - `OperatorPool` is restricted to named platform operations whose owner checks
   tenant equality, lease generation, and fence before mutation. It is not a
   generic query escape hatch.
+- Table expiration policies are tenant state under forced RLS. Only
+  `table_expiration:write`, held by the tenant `admin` role, sets or clears
+  one, and `table_expiration:read` lists them; each decision is audited. A
+  tenant credential can name only its own registered tables, receives the
+  tenant-scoped *not found* for any other, and cannot change a
+  deployment-configured horizon. Forge alone enumerates policies across
+  tenants, through one named `OperatorPool` read, and re-reads a table's
+  policy under its claim before removing data.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not

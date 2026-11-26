@@ -2,6 +2,7 @@ from ..client import WyrdClient
 from ._policy import (
     ApiKeyHeaderAuth,
     BearerAuth,
+    BudgetQuotaScope,
     DeploymentTarget,
     EnvironmentCredentialSource,
     ExternalSecretCredentialSource,
@@ -12,16 +13,28 @@ from ._policy import (
     GatewayCaptureMode,
     GatewayCapturePolicy,
     GatewayCapturePolicyWrite,
+    GatewayCatalogState,
+    GatewayDeploymentHealthView,
     GatewayFallbackPolicy,
     GatewayGovernancePolicy,
     GatewayLimit,
     GatewayLimitSubject,
+    GatewayModelPriceView,
     GatewayModelPricing,
     GatewayOperation,
     GatewayPayloadField,
     GatewayPolicySubject,
     GatewayPolicyTarget,
+    GatewayPriceCatalogStatus,
+    GatewayPriceInForce,
     GatewayPriceRate,
+    GatewayPriceSource,
+    GatewayQuotaMeasure,
+    GatewayQuotaScope,
+    GatewayQuotaView,
+    GatewayRecordingHealth,
+    GatewayStatusView,
+    LimitQuotaScope,
     ModelFallbackScope,
     ModelRef,
     ModelTarget,
@@ -301,9 +314,28 @@ class Gateway:
         """
         ...
 
+    def status(self) -> GatewayStatusView:
+        """Read Gateway status as the answering server's enforcement owners hold it.
+
+        Covers price catalog freshness, analytics and enforcement prices in
+        force, each quota's limit, consumption, remaining allowance, reset and
+        refusal code, server-local deployment cooldown, and metadata recording
+        health. Consumption is approximate across servers; ``None`` is unknown.
+
+        Returns:
+            The tenant's Gateway status.
+
+        Raises:
+            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` without
+                ``gateway:read``, or the server's transport error.
+        """
+        ...
+
 __all__ = [
     "ApiKeyHeaderAuth",
     "BearerAuth",
+    "BudgetQuotaScope",
+    "DeploymentTarget",
     "EnvironmentCredentialSource",
     "ExternalSecretCredentialSource",
     "FallbackRule",
@@ -314,16 +346,28 @@ __all__ = [
     "GatewayCaptureMode",
     "GatewayCapturePolicy",
     "GatewayCapturePolicyWrite",
+    "GatewayCatalogState",
+    "GatewayDeploymentHealthView",
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
     "GatewayLimit",
     "GatewayLimitSubject",
+    "GatewayModelPriceView",
     "GatewayModelPricing",
     "GatewayOperation",
     "GatewayPayloadField",
     "GatewayPolicySubject",
     "GatewayPolicyTarget",
+    "GatewayPriceCatalogStatus",
+    "GatewayPriceInForce",
     "GatewayPriceRate",
+    "GatewayPriceSource",
+    "GatewayQuotaMeasure",
+    "GatewayQuotaScope",
+    "GatewayQuotaView",
+    "GatewayRecordingHealth",
+    "GatewayStatusView",
+    "LimitQuotaScope",
     "ModelFallbackScope",
     "ModelRef",
     "ModelTarget",
@@ -337,7 +381,6 @@ __all__ = [
     "ProviderCredentialState",
     "ProviderCredentialView",
     "ProviderDeployment",
-    "DeploymentTarget",
     "RoleSubject",
     "UnknownCostPolicy",
     "VertexAdapter",

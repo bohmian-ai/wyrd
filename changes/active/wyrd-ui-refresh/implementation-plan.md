@@ -458,3 +458,36 @@ apply them (see Implementer invocation), and each Codex task review checks them
 - 2026-11-25, TASK-001 r2 (FIND-TASK-001-17): showing the binding cadence on the Model Drift
   section needs one Card read per owning Service. The maintainer's original ruling, the
   "last 30d" note, is restored; the cadence is not shown.
+- 2026-11-25, maintainer, TASK-004 FIND-8: the Usage chart keeps adaptive units
+  (bytes/kB/MB/GB chosen from the data's range) in place of the mock's fixed GB axis.
+- 2026-11-25, maintainer, TASK-004 FIND-3: rejected. Usage reads sum hourly deltas from
+  `bifrost.system.usage_hourly` and report the projection time, backlog and provisional
+  status that REQ-016 names. The read does not inspect unpublished Scribe staging: late
+  deltas update their original hour, as REQ-016 allows, and settlement happens at period
+  close, not at read time.
+- 2026-11-25, maintainer, TASK-003 Service Charts tab:
+  - Built-in, custom-metrics and ServiceSpec.charts panels run through one new
+    POST /analytics/dashboards/execute (inline, unsaved definition; one auth, one audit),
+    on HTTP, Rust, Python, TypeScript, MCP and CLI, with journeys.
+  - Visualization::Timeseries gains an optional `mark: line|bar` (bars stack by series),
+    rendered by the shared Chart. The drift threshold line is omitted (not surfaced).
+  - The tokens legend shows the cost total from the same grouped read when all rows share
+    one currency, and omits it otherwise.
+  - Accepted: population note uses the real dimensions; the "Saved to <family>" section
+    (REQ-010); no sql_file chip; edit Shape checks from structural validation plus one
+    preview; Save registers the next version through Card declaration.
+- 2026-11-25, orchestrator (pending maintainer review), TASK-007 S02b: query_profiles physical
+  expiry uses the configured `bifrost.oracle.query_profile_retention_days` horizon (default 7),
+  threaded into Forge as one config value, so physical expiry never undercuts the read window.
+- 2026-11-25, maintainer: proportionality rule for implementation and review. This change is
+  a UI. Rulings and fixes follow the conventional industry standard for the feature (usage
+  dashboards, query consoles, chart panels, admin settings). Findings that demand machinery
+  beyond that standard (new coordination protocols, extra durable state, exactly-once
+  guarantees past the existing idempotency window, generic frameworks for one caller) are
+  rejected, and introducing such machinery is itself a finding. Applied now:
+  - TASK-004 FIND-1a (completed-upload replay after receipt cleanup): rejected. Idempotency
+    holds within the existing receipt window, as is conventional; the out-of-window replay is a
+    documented limit, with no new column or migration. FIND-1b's DISTINCT inside the existing
+    grouped sum stays (no new machinery).
+- 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
+  TASK-002 are released against it.

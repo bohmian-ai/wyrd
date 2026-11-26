@@ -26,6 +26,7 @@ export const OPERATIONS = {
   gateway_payload: ['read'],
   bifrost_query: ['read'],
   bifrost_table: ['read', 'write', 'install'],
+  table_expiration: ['read', 'write'],
   bifrost_record: ['write'],
   bifrost_peer: ['invoke'],
   tool: ['invoke'],

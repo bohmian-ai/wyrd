@@ -71,6 +71,66 @@
     "title": "Too many email requests",
     "type": "https://wyrd.dev/problems/WYRD_AUTH_429_EMAIL_ATTEMPTS"
   },
+  "expirationBelowMinimum": {
+    "code": "WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM",
+    "detail": "Expiration horizon below minimum",
+    "details": {
+      "data": {
+        "minimum": {
+          "amount": 1,
+          "unit": "days"
+        },
+        "table": ""
+      },
+      "variant": "expiration_below_minimum"
+    },
+    "remediation": "Send a horizon at least as long as the minimum reported for this table.",
+    "status": 400,
+    "title": "Expiration horizon below minimum",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM"
+  },
+  "expirationDeploymentOwned": {
+    "code": "WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED",
+    "detail": "Table expiration is deployment-owned",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_deployment_owned"
+    },
+    "remediation": "This table's horizon is set by deployment configuration; ask the deployment operator to change it.",
+    "status": 403,
+    "title": "Table expiration is deployment-owned",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED"
+  },
+  "expirationHorizonInvalid": {
+    "code": "WYRD_VALA_400_EXPIRATION_HORIZON_INVALID",
+    "detail": "Expiration horizon out of range",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_horizon_invalid"
+    },
+    "remediation": "Send an amount from 1 to 36500 days or 1 to 1200 months.",
+    "status": 400,
+    "title": "Expiration horizon out of range",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_HORIZON_INVALID"
+  },
+  "expirationNotSupported": {
+    "code": "WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED",
+    "detail": "Table does not support expiration",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_not_supported"
+    },
+    "remediation": "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy.",
+    "status": 400,
+    "title": "Table does not support expiration",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED"
+  },
   "expired": {
     "code": "WYRD_AUTH_401_TOKEN_EXPIRED",
     "detail": "Token expired",

@@ -147,6 +147,8 @@ pub enum MediaFormat {
     Gif,
     /// WebP image.
     Webp,
+    /// TIFF image.
+    Tiff,
     /// PDF document.
     Pdf,
     /// Plain text.
@@ -187,11 +189,12 @@ pub struct UnknownMediaFormat(
 
 impl MediaFormat {
     /// Every format, in declaration order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Png,
         Self::Jpeg,
         Self::Gif,
         Self::Webp,
+        Self::Tiff,
         Self::Pdf,
         Self::Text,
         Self::Markdown,
@@ -216,6 +219,7 @@ impl MediaFormat {
             Self::Jpeg => "jpeg",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Tiff => "tiff",
             Self::Pdf => "pdf",
             Self::Text => "text",
             Self::Markdown => "markdown",
@@ -241,6 +245,7 @@ impl MediaFormat {
             Self::Jpeg => "image/jpeg",
             Self::Gif => "image/gif",
             Self::Webp => "image/webp",
+            Self::Tiff => "image/tiff",
             Self::Pdf => "application/pdf",
             Self::Text => "text/plain",
             Self::Markdown => "text/markdown",
@@ -322,6 +327,7 @@ impl std::str::FromStr for MediaFormat {
         let lowered = value.trim().to_ascii_lowercase();
         let alias = match lowered.as_str() {
             "jpg" => Some(Self::Jpeg),
+            "tif" => Some(Self::Tiff),
             "txt" => Some(Self::Text),
             "md" => Some(Self::Markdown),
             "htm" => Some(Self::Html),

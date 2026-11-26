@@ -4477,7 +4477,7 @@ export type McpTransport = "http";
  */
 export type McpUrl = string;
 
-export type MediaFormat = "png" | "jpeg" | "gif" | "webp" | "pdf" | "text" | "markdown" | "csv" | "json" | "html" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "tar_gz" | "zip";
+export type MediaFormat = "png" | "jpeg" | "gif" | "webp" | "tiff" | "pdf" | "text" | "markdown" | "csv" | "json" | "html" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "tar_gz" | "zip";
 
 /**
  * Concrete payload for a [`MediaRef`].

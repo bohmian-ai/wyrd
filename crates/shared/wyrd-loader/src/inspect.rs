@@ -1,8 +1,9 @@
 //! Bounded selections of one file: an image's pixels and a table's cells.
 //!
 //! `artifacts.open` reads a selection, never a whole document: [`Image`]
-//! decodes a PNG, JPEG, or one GIF frame under a pixel ceiling, crops it,
-//! and shrinks it to fit a media budget, and [`TableSlice`] streams CSV
+//! decodes a PNG, JPEG, one GIF frame, one TIFF page, or one rendered PDF
+//! page under a pixel ceiling, crops it, and shrinks it to fit a media
+//! budget, and [`TableSlice`] streams CSV
 //! records or one XLSX sheet's cells, keeping only the projected cells of a
 //! bounded run of rows. Both are pure and synchronous; the caller owns the
 //! bytes, their identity, and the budgets.
@@ -28,14 +29,28 @@ pub struct Image {
 }
 
 impl Image {
-    /// The width and height `bytes` of `format` declare, read from the
-    /// header alone.
+    /// The width and height one-based page `page` of `bytes` of `format`
+    /// decodes to: a PNG's, JPEG's, or GIF's header size, a TIFF page's
+    /// declared size, or a PDF page's size rendered at [`PDF_SCALE`].
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a format that is not PNG, JPEG, or GIF,
-    /// or bytes whose header does not parse as it.
-    pub fn dimensions(bytes: &[u8], format: MediaFormat) -> Result<(u32, u32), ExtractError> {
+    /// Returns [`ExtractError`] for a format that is not an image or PDF,
+    /// a TIFF or PDF page the file lacks, or bytes whose header does not
+    /// parse as the format.
+    pub fn dimensions(
+        bytes: &[u8],
+        format: MediaFormat,
+        page: u32,
+    ) -> Result<(u32, u32), ExtractError> {
         match format {
+            MediaFormat::Pdf => {
+                let pdf = Self::pdf(bytes)?;
+                let (width, height) = Self::pdf_page(&pdf, page)?.render_dimensions();
+                Ok(scaled(width, height, PDF_SCALE))
+            }
+            MediaFormat::Tiff => Self::tiff_page(bytes, page)?
+                .dimensions()
+                .map_err(|error| unreadable(format, &error)),
             MediaFormat::Gif => {
                 let decoder = gif::DecodeOptions::new()
                     .read_info(bytes)
@@ -67,7 +82,9 @@ impl Image {
     /// any pixel is decoded an image of more than `max_pixels` pixels.
     ///
     /// A PNG or JPEG has the one page; a GIF's pages are its frames, each
-    /// shown as it appears once the frames before it are drawn.
+    /// shown as it appears once the frames before it are drawn; a TIFF's
+    /// are its images; a PDF page is rendered on white at [`PDF_SCALE`],
+    /// or the largest smaller scale that keeps it within `max_pixels`.
     ///
     /// # Errors
     /// Returns [`ExtractError`] for a non-image format, an image over the
@@ -78,7 +95,10 @@ impl Image {
         page: u32,
         max_pixels: u64,
     ) -> Result<Self, ExtractError> {
-        let (width, height) = Self::dimensions(bytes, format)?;
+        if format == MediaFormat::Pdf {
+            return Self::pdf_render(bytes, page, max_pixels);
+        }
+        let (width, height) = Self::dimensions(bytes, format, page)?;
         if u64::from(width) * u64::from(height) > max_pixels {
             return Err(ExtractError(format!(
                 "the image is {width} x {height}, more than the {max_pixels}-pixel decode limit"
@@ -86,6 +106,9 @@ impl Image {
         }
         if format == MediaFormat::Gif {
             return Self::gif_frame(bytes, width, height, page);
+        }
+        if format == MediaFormat::Tiff {
+            return Self::tiff_decode(bytes, width, height, page);
         }
         if page != 1 {
             return Err(ExtractError(format!("a {format} image has only page 1")));
@@ -124,6 +147,12 @@ impl Image {
             };
             (channels, raw)
         };
+        Ok(Self::from_channels(width, height, channels, raw))
+    }
+
+    /// `raw` 8-bit samples of `channels` per pixel (gray, gray with alpha,
+    /// RGB, or RGBA) as RGB, or RGBA when they carry alpha.
+    fn from_channels(width: u32, height: u32, channels: usize, raw: Vec<u8>) -> Self {
         let pixels = match channels {
             1 => raw.iter().flat_map(|&gray| [gray, gray, gray]).collect(),
             2 => raw
@@ -134,12 +163,12 @@ impl Image {
                 .collect(),
             _ => raw,
         };
-        Ok(Self {
+        Self {
             width,
             height,
             channels: if matches!(channels, 2 | 4) { 4 } else { 3 },
             pixels,
-        })
+        }
     }
 
     /// GIF frame `page` of a `width` x `height` canvas as a viewer shows
@@ -215,6 +244,138 @@ impl Image {
             channels,
             pixels,
         })
+    }
+
+    /// `bytes` parsed as a PDF.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for bytes that do not parse as one, an
+    /// encrypted PDF included.
+    fn pdf(bytes: &[u8]) -> Result<hayro::hayro_syntax::Pdf, ExtractError> {
+        hayro::hayro_syntax::Pdf::new(bytes.to_vec())
+            .map_err(|error| unreadable(MediaFormat::Pdf, &format!("{error:?}")))
+    }
+
+    /// One-based page `page` of `pdf`.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for a page the PDF lacks.
+    fn pdf_page(
+        pdf: &hayro::hayro_syntax::Pdf,
+        page: u32,
+    ) -> Result<&hayro::hayro_syntax::page::Page<'_>, ExtractError> {
+        let pages = pdf.pages();
+        (page as usize)
+            .checked_sub(1)
+            .and_then(|index| pages.get(index))
+            .ok_or_else(|| ExtractError(format!("the PDF has {} pages, not {page}", pages.len())))
+    }
+
+    /// PDF page `page` rendered on white at [`PDF_SCALE`], or at the scale
+    /// that keeps it within `max_pixels`, as RGB.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for bytes that do not parse as a PDF, a page
+    /// the PDF lacks, or a page too large to render at any scale above
+    /// [`PDF_MIN_SCALE`] within `max_pixels`.
+    fn pdf_render(bytes: &[u8], page: u32, max_pixels: u64) -> Result<Self, ExtractError> {
+        let pdf = Self::pdf(bytes)?;
+        let page = Self::pdf_page(&pdf, page)?;
+        let (width, height) = page.render_dimensions();
+        let scale = PDF_SCALE.min((max_pixels as f32 / (width * height)).sqrt());
+        if scale < PDF_MIN_SCALE || !scale.is_finite() {
+            return Err(ExtractError(format!(
+                "the PDF page is {width} x {height} points, too large to render within the \
+                 {max_pixels}-pixel decode limit"
+            )));
+        }
+        let pixmap = hayro::render(
+            page,
+            &hayro::RenderCache::new(),
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        // The white background makes every pixel opaque, so the
+        // premultiplied channels are the colour itself.
+        let pixels = pixmap
+            .data_as_u8_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue, _]| [red, green, blue])
+            .collect();
+        Ok(Self {
+            width: u32::from(pixmap.width()),
+            height: u32::from(pixmap.height()),
+            channels: 3,
+            pixels,
+        })
+    }
+
+    /// A TIFF decoder positioned at one-based image `page` of `bytes`.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for bytes that do not parse as a TIFF or a
+    /// page the file lacks.
+    fn tiff_page(
+        bytes: &[u8],
+        page: u32,
+    ) -> Result<tiff::decoder::Decoder<Cursor<&[u8]>>, ExtractError> {
+        let mut decoder = tiff::decoder::Decoder::new(Cursor::new(bytes))
+            .map_err(|error| unreadable(MediaFormat::Tiff, &error))?;
+        let index = (page as usize)
+            .checked_sub(1)
+            .ok_or_else(|| ExtractError("TIFF pages start at 1".to_owned()))?;
+        decoder
+            .seek_to_image(index)
+            .map_err(|_| ExtractError(format!("the TIFF has no page {page}")))?;
+        Ok(decoder)
+    }
+
+    /// TIFF image `page`, already checked to be `width` x `height` within
+    /// the pixel ceiling, as 8-bit RGB or RGBA; 16-bit samples keep their
+    /// high byte.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for a colour type other than 8- or 16-bit
+    /// gray, gray with alpha, RGB, or RGBA, or bytes that do not decode.
+    fn tiff_decode(bytes: &[u8], width: u32, height: u32, page: u32) -> Result<Self, ExtractError> {
+        let mut decoder = Self::tiff_page(bytes, page)?;
+        let channels = match decoder
+            .colortype()
+            .map_err(|error| unreadable(MediaFormat::Tiff, &error))?
+        {
+            tiff::ColorType::Gray(8 | 16) => 1,
+            tiff::ColorType::GrayA(8 | 16) => 2,
+            tiff::ColorType::RGB(8 | 16) => 3,
+            tiff::ColorType::RGBA(8 | 16) => 4,
+            other => {
+                return Err(ExtractError(format!(
+                    "a {other:?} TIFF cannot be opened; only 8- or 16-bit gray and RGB images can"
+                )));
+            }
+        };
+        let raw: Vec<u8> = match decoder
+            .read_image()
+            .map_err(|error| unreadable(MediaFormat::Tiff, &error))?
+        {
+            tiff::decoder::DecodingResult::U8(samples) => samples,
+            tiff::decoder::DecodingResult::U16(samples) => samples
+                .into_iter()
+                .map(|sample| (sample >> 8) as u8)
+                .collect(),
+            _ => {
+                return Err(ExtractError(
+                    "only 8- or 16-bit TIFF samples can be opened".to_owned(),
+                ));
+            }
+        };
+        Ok(Self::from_channels(width, height, channels, raw))
     }
 
     /// The `width` x `height` region whose top-left pixel is (`x`, `y`).
@@ -500,6 +661,24 @@ fn letter(column: u32) -> String {
 }
 
 /// The refusal of bytes that do not read as `format`.
+/// Pixels per PDF point a page renders at: 144 dots per inch.
+pub const PDF_SCALE: f32 = 2.0;
+
+/// The smallest scale a PDF page renders at to fit the pixel ceiling, 18
+/// dots per inch; a page needing less is refused rather than unreadable.
+const PDF_MIN_SCALE: f32 = 0.25;
+
+/// A `width` x `height` point page's pixel size at `scale`, rounded down as
+/// the renderer sizes its canvas.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "page sizes are positive and far below u32::MAX pixels"
+)]
+fn scaled(width: f32, height: f32, scale: f32) -> (u32, u32) {
+    ((width * scale) as u32, (height * scale) as u32)
+}
+
 fn unreadable(format: MediaFormat, error: &dyn std::fmt::Display) -> ExtractError {
     ExtractError(format!("the file does not read as {format}: {error}"))
 }
@@ -533,7 +712,7 @@ mod tests {
         assert!(sample().crop(3, 0, 2, 1).is_err());
         assert!(sample().crop(0, 0, 0, 1).is_err());
         let encoded = region.png().expect("encodes");
-        assert_eq!(Image::dimensions(&encoded, MediaFormat::Png), Ok((2, 2)));
+        assert_eq!(Image::dimensions(&encoded, MediaFormat::Png, 1), Ok((2, 2)));
         assert_eq!(
             Image::decode(&encoded, MediaFormat::Png, 1, 4).expect("decodes"),
             region
@@ -604,7 +783,7 @@ mod tests {
                 encoder.write_frame(&frame).expect("frame");
             }
         }
-        assert_eq!(Image::dimensions(&gif, MediaFormat::Gif), Ok((2, 2)));
+        assert_eq!(Image::dimensions(&gif, MediaFormat::Gif, 1), Ok((2, 2)));
         let second = Image::decode(&gif, MediaFormat::Gif, 2, 4).expect("frame 2");
         assert_eq!((second.channels, second.pixels), (3, [0, 0, 255].repeat(4)));
         let first = Image::decode(&gif, MediaFormat::Gif, 1, 4).expect("frame 1");
@@ -676,6 +855,81 @@ mod tests {
         )
         .expect("frame 3");
         assert_eq!(restored.pixels, [blue, blue, blue, green].concat());
+    }
+
+    /// A sample of the verifier building-block fixtures.
+    fn sample_file(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/../../../fixtures/cards/verifier_building_blocks/samples/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture")
+    }
+
+    /// A TIFF's pages are its images, each decoded at its own size; a page
+    /// past the last or before the first is refused, as is one over the
+    /// pixel ceiling.
+    ///
+    /// # Panics
+    /// Panics when a page's pixels or a refusal differ.
+    #[test]
+    fn tiff_pages_are_images() {
+        let tiff = sample_file("plot-pages.tiff");
+        let (red, blue, green) = ([255, 0, 0], [0, 0, 255], [0, 255, 0]);
+        assert_eq!(Image::dimensions(&tiff, MediaFormat::Tiff, 2), Ok((4, 2)));
+        let first = Image::decode(&tiff, MediaFormat::Tiff, 1, 4).expect("page 1");
+        assert_eq!((first.width, first.pixels), (2, green.repeat(4)));
+        let second = Image::decode(&tiff, MediaFormat::Tiff, 2, 8).expect("page 2");
+        assert_eq!(second.pixels, [red, red, blue, blue].concat().repeat(2));
+        for page in [0, 3] {
+            assert!(
+                Image::decode(&tiff, MediaFormat::Tiff, page, 8).is_err(),
+                "{page}"
+            );
+        }
+        assert!(Image::decode(&tiff, MediaFormat::Tiff, 2, 7).is_err());
+        assert!(Image::decode(b"II*\0garbage", MediaFormat::Tiff, 1, 8).is_err());
+    }
+
+    /// A PDF page renders on white at the PDF scale: page 2's red left half
+    /// is red and its unpainted right half white, page 1 is blue
+    /// throughout. A missing page is refused, and a ceiling too small for
+    /// the default scale renders the page smaller rather than refusing it.
+    ///
+    /// # Panics
+    /// Panics when rendered pixels or a refusal differ.
+    #[test]
+    fn pdf_pages_render_to_pixels() {
+        let pdf = sample_file("plot-pages.pdf");
+        assert_eq!(Image::dimensions(&pdf, MediaFormat::Pdf, 2), Ok((40, 20)));
+        let page = Image::decode(&pdf, MediaFormat::Pdf, 2, 1 << 20).expect("page 2");
+        assert_eq!((page.width, page.height, page.channels), (40, 20, 3));
+        let at = |image: &Image, x: usize, y: usize| {
+            let start = (y * image.width as usize + x) * 3;
+            image.pixels[start..start + 3].to_vec()
+        };
+        assert_eq!(at(&page, 5, 10), [255, 0, 0], "the painted half is red");
+        assert_eq!(
+            at(&page, 35, 10),
+            [255, 255, 255],
+            "the unpainted half is white"
+        );
+        let first = Image::decode(&pdf, MediaFormat::Pdf, 1, 1 << 20).expect("page 1");
+        assert_eq!(at(&first, 35, 10), [0, 0, 255]);
+        let small = Image::decode(&pdf, MediaFormat::Pdf, 2, 200).expect("fits smaller");
+        assert!(
+            u64::from(small.width) * u64::from(small.height) <= 200,
+            "{small:?}"
+        );
+        for page in [0, 3] {
+            assert!(Image::decode(&pdf, MediaFormat::Pdf, page, 1 << 20).is_err());
+            assert!(Image::dimensions(&pdf, MediaFormat::Pdf, page).is_err());
+        }
+        assert!(
+            Image::decode(&pdf, MediaFormat::Pdf, 2, 1).is_err(),
+            "below the least scale"
+        );
+        assert!(Image::decode(b"%PDF-1.4 broken", MediaFormat::Pdf, 1, 1 << 20).is_err());
     }
 
     /// A sheet reads as a table: its first row names the columns, an empty

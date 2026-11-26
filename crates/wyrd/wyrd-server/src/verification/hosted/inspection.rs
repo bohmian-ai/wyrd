@@ -91,25 +91,36 @@ impl Selection<'_> {
         }
     }
 
-    /// Pixels of an image: the original bytes when uncropped and within the
-    /// media budget, otherwise the decoded region re-encoded as PNG and
-    /// shrunk by the smallest whole factor that fits.
+    /// Pixels of an image or one PDF page: an uncropped PNG's or JPEG's
+    /// original bytes when within the media budget, otherwise the decoded
+    /// page (a GIF frame, a TIFF image, or a rendered PDF page) or its crop,
+    /// re-encoded as PNG and shrunk by the smallest whole factor that fits.
     ///
     /// # Errors
     /// See [`Self::read`].
     fn image(&self, selection: ImageSelection) -> Result<Selected, ToolError> {
         let format = match self.format {
-            Some(format @ (MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif)) => format,
+            Some(
+                format @ (MediaFormat::Png
+                | MediaFormat::Jpeg
+                | MediaFormat::Gif
+                | MediaFormat::Tiff
+                | MediaFormat::Pdf),
+            ) => format,
             other => return Err(unsupported("image", other)),
         };
         let budget = self.result_max_bytes.saturating_sub(RESULT_ENVELOPE_BYTES) / 4 * 3;
         let mut limitations = Vec::new();
         let page = selection.page.unwrap_or(1);
-        let (width, height) = Image::dimensions(self.bytes, format).map_err(unreadable)?;
+        let (width, height) =
+            Image::dimensions(self.bytes, format, page).map_err(|error| match format {
+                MediaFormat::Png | MediaFormat::Jpeg => unreadable(error),
+                _ => refused("image_page", "selection", error.0),
+            })?;
         let pixels = (u64::from(width) * u64::from(height)).min(MAX_DECODED_PIXELS);
         let passes = selection.crop.is_none()
             && page == 1
-            && format != MediaFormat::Gif
+            && matches!(format, MediaFormat::Png | MediaFormat::Jpeg)
             && self.bytes.len() <= budget;
         // A pass-through holds only its base64; a decode holds the RGBA
         // canvas and one more canvas (a GIF's restore copy, or the crop and

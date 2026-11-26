@@ -2635,6 +2635,24 @@ def gif(frames: Sequence[tuple[int, int, int]]) -> bytes:
     return buffer.getvalue()
 
 
+def disposed_gif() -> bytes:
+    """A 2 × 2 GIF: a blue frame, a red patch at (0, 0) disposed to background, then green at (1, 1)."""
+
+    def frame(left: int, top: int, size: int, index: int, disposal: int) -> bytes:
+        bits, width, codes = 0, 0, [code for _ in range(size * size) for code in (4, index)] + [5]
+        for code in codes:
+            bits |= code << width
+            width += 3
+        data = bits.to_bytes((width + 7) // 8, "little")
+        control = b"\x21\xf9\x04" + bytes([disposal << 2]) + b"\x01\x00\x00\x00"
+        descriptor = b"\x2c" + struct.pack("<4HB", left, top, size, size, 0)
+        return control + descriptor + b"\x02" + bytes([len(data)]) + data + b"\x00"
+
+    palette = bytes([0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0])
+    screen = b"GIF89a" + struct.pack("<2HBBB", 2, 2, 0x81, 0, 0) + palette
+    return screen + frame(0, 0, 2, 0, 1) + frame(0, 0, 1, 1, 2) + frame(1, 1, 1, 2, 1) + b"\x3b"
+
+
 def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
 ) -> None:
@@ -2645,7 +2663,10 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
         {
             **many,
             "frames.gif": gif([(255, 0, 0), (0, 0, 255)]),
+            "patched.gif": disposed_gif(),
             "report.pdf": THREE_PAGES.read_bytes(),
+            "plot.pdf": (samples / "plot-pages.pdf").read_bytes(),
+            "plot.tif": (samples / "plot-pages.tiff").read_bytes(),
             "book.xlsx": (samples / "sample.xlsx").read_bytes(),
             "page.html": "<h1>Scores</h1>\n<p>auc 0.91</p>\n",
             "notes.md": "line1\nline2\nline3\n",
@@ -2677,10 +2698,22 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
             {"source": at("notes.md"), "selection": {"text": {"start": 2, "limit": 1}}},
         ),
         ("artifacts.open", {"source": at("large.csv"), "selection": {"table": {"limit": 2}}}),
-        ("artifacts.open", {"source": at("report.pdf"), "selection": {"image": {}}}),
         ("artifacts.open", {"source": at("wide.txt"), "selection": {"text": {}}}),
+        ("artifacts.open", {"source": at("patched.gif"), "selection": {"image": {"page": 3}}}),
+        ("artifacts.open", {"source": at("plot.pdf"), "selection": {"image": {"page": 2}}}),
+        (
+            "artifacts.open",
+            {
+                "source": at("plot.tif"),
+                "selection": {
+                    "image": {"page": 2, "crop": {"x": 2, "y": 0, "width": 2, "height": 1}}
+                },
+            },
+        ),
+        ("artifacts.open", {"source": at("plot.pdf"), "selection": {"image": {"page": 3}}}),
     )
-    [first, widest, frame, auto, page, sheet, html, ranged, rows, pdf_image, wide] = results
+    [first, widest, frame, auto, page, sheet, html, ranged, rows, wide] = results[:10]
+    [patched, pdf_page, tiff_crop, missing_page] = results[10:]
     bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
 
     # Listing pages at 50 by default and at most 200, continuing in path order.
@@ -2717,8 +2750,25 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
         {"row": 3, "cells": ["1", "0.1"]},
     ]
 
-    # Unsupported readers and oversized results are explicit refusals, never truncated or faked.
-    assert tool_refusal(pdf_image) == (VALIDATION, "selection_kind")
+    # A later GIF frame shows the earlier patch disposed of; PDF and TIFF pages arrive as pixels.
+    [frame_three, rendered, cropped] = sent_images(bodies)[2:]
+    clear, blue, green = (0, 0, 0, 0), (0, 0, 255, 255), (0, 255, 0, 255)
+    assert png_pixels(frame_three) == (2, 2, [clear, blue, blue, green])
+    assert patched["selection"] == {"image": {"crop": None, "page": 3}}
+    assert pdf_page["format"] == "pdf"
+    assert (
+        pdf_page["sha256"] == hashlib.sha256((samples / "plot-pages.pdf").read_bytes()).hexdigest()
+    )
+    assert pdf_page["selection"] == {"image": {"crop": None, "page": 2}}
+    assert pdf_page["content"] == {"image": {"width": 40, "height": 20, "mime_type": "image/png"}}
+    _, _, page_pixels = png_pixels(rendered)
+    assert (page_pixels[10 * 40 + 5], page_pixels[10 * 40 + 35]) == ((255, 0, 0), (255, 255, 255))
+    assert tiff_crop["format"] == "tiff"
+    assert tiff_crop["selection"]["image"]["page"] == 2
+    assert png_pixels(cropped) == (2, 1, [(0, 0, 255), (0, 0, 255)])
+
+    # Missing pages and oversized results are explicit refusals, never truncated or faked.
+    assert tool_refusal(missing_page) == (VALIDATION, "image_page")
     assert tool_refusal(wide) == (VALIDATION, "result_limit")
     assert recorded_codes(record) == [VALIDATION, VALIDATION]
 

@@ -92,14 +92,16 @@ impl ReadKind {
     #[must_use]
     pub fn of(format: Option<MediaFormat>) -> Vec<Self> {
         match format {
-            Some(MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif) => vec![Self::Image],
+            Some(MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif | MediaFormat::Tiff) => {
+                vec![Self::Image]
+            }
             Some(MediaFormat::Csv | MediaFormat::Xlsx) => vec![Self::Table, Self::Text],
+            Some(MediaFormat::Pdf) => vec![Self::Text, Self::Image],
             Some(
                 MediaFormat::Text
                 | MediaFormat::Markdown
                 | MediaFormat::Json
                 | MediaFormat::Html
-                | MediaFormat::Pdf
                 | MediaFormat::Docx
                 | MediaFormat::Pptx,
             ) => vec![Self::Text],
@@ -204,8 +206,8 @@ pub struct ImageSelection {
     /// Pixel region of the source image; `null` is the whole image.
     #[serde(default)]
     pub crop: Option<Crop>,
-    /// One-based page: a GIF's frame; page 1 when absent, the only page of
-    /// a PNG or JPEG.
+    /// One-based page: a GIF's frame, a TIFF's image, or a PDF page,
+    /// rendered; page 1 when absent, the only page of a PNG or JPEG.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
 }

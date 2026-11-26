@@ -1026,6 +1026,7 @@ pub fn sniffs_as(mut source: impl Read + Seek, format: MediaFormat) -> bool {
         MediaFormat::Webp => {
             bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
         }
+        MediaFormat::Tiff => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
         MediaFormat::Zip => bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"),
         MediaFormat::Docx => ooxml(source, "word/document.xml"),
         MediaFormat::Xlsx => ooxml(source, "xl/workbook.xml"),

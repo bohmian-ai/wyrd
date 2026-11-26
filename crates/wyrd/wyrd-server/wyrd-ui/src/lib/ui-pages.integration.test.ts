@@ -1197,11 +1197,13 @@ test('Observe reads support once per population, stops it when superseded or lef
     const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
 
     // The first HTML carries every section, read beside the list.
+    // Sign-in lands on Home, whose own grouped reads are not Observe's.
+    const landed = gate.supporting();
     await page.goto(observe);
     await expect.poll(() => facets.textContent(), { timeout: 30_000 }).toContain('ui-worker');
     expect([await rows.count(), reads]).toEqual([50, []]);
     // Traces support is three grouped queries per population.
-    const population = gate.supporting();
+    const population = gate.supporting() - landed;
     expect(population).toBe(3);
     const counts = await facets.textContent();
 
@@ -1215,7 +1217,7 @@ test('Observe reads support once per population, stops it when superseded or lef
     await page.locator('.listbar label input:checked').last().uncheck();
     await expect.poll(query).toHaveProperty('columns');
     await expect.poll(() => rows.count()).toBe(50);
-    expect([reads, gate.supporting(), await facets.textContent(), await overview.getByRole('region').count()]).toEqual([[], population, counts, 3]);
+    expect([reads, gate.supporting(), await facets.textContent(), await overview.getByRole('region').count()]).toEqual([[], landed + population, counts, 3]);
 
     // A range change is another population: its list is shown at once and its support is read once, after the list.
     gate.hold(true);
@@ -1549,9 +1551,9 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   const related = page.getByRole('region', { name: 'Relationships', exact: true });
   await related.getByRole('button', { name: `references Prompt/${prompt.name}@1.1.0#${prompt.uid}` }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('uid')).toBe(prompt.uid);
-  // A file-carrying Card lists what registration recorded.
-  await page.goto(`${ui.base}/t/${TENANT}/cards/detail?kind=Model&name=${model.name}&version=${model.version}&tab=files`);
-  await expect.poll(() => page.getByRole('region', { name: 'Files', exact: true }).textContent()).toContain('support-model.bin');
+  // A file-carrying Model's overview lists what registration recorded.
+  await page.goto(`${ui.base}/t/${TENANT}/cards/detail?kind=Model&name=${model.name}&version=${model.version}`);
+  await expect.poll(() => page.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('support-model.bin');
 
   // An invalid identity is a validation error, an absent version not found, and another tenant's Card absent; none falls back to latest.
   const detail = `${ui.base}/t/${TENANT}/cards/detail`;
@@ -2511,8 +2513,8 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
     await page.waitForURL((url) => url.pathname === '/t/dev/cards/detail' && url.searchParams.get('version') === '1.1.0');
     await expect.poll(() => page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain('reply-agent@1.0.0');
     expect(await page.getByRole('note', { name: 'Changes', exact: true }).textContent()).toContain('Changed from v1.0.0');
-    await page.goto('http://127.0.0.1:3000/t/dev/cards/detail?kind=Model&name=support-model&version=1.0.0&tab=files');
-    await expect.poll(() => page.getByRole('region', { name: 'Files', exact: true }).textContent()).toContain('support-model.bin');
+    await page.goto('http://127.0.0.1:3000/t/dev/cards/detail?kind=Model&name=support-model&version=1.0.0');
+    await expect.poll(() => page.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('support-model.bin');
 
     // The running app answers one question and queues a real `follows-policy` check; that execution opens by its exact URL with recorded state, its Verifier and its graph.
     const asked = await fetch('http://127.0.0.1:8000/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: 'When will my order ship?', order_id: 'A-1001' }) });

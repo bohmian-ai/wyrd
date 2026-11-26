@@ -98,7 +98,7 @@ Evidence:
 |---|---|---|
 | Home | 5 + up to 20 `cards.get_by_uid` Verifier names | 3 Bifrost (Observe 1h with GROUPING SETS; one verification read for actions and Service verdicts; one Service activity read) + `cards.inventory` + Services `cards.list` + one Verifier `cards.list` filtered `card_uid in [...]`. Verification and activity start as soon as the Services listing arrives; neither waits for inventory or Observe. |
 | Service | 10 + up to 20 `cards.get_by_uid` | 4 Bifrost, concurrent: verification scoped to the workload with subject and binding-occurrence sets; root spans with exact p95; error logs; Gateway calls, tokens and cost per currency in one scan. Plus one filtered Verifier listing only for names no binding gives. |
-| Model | 5 | 2 Bifrost (drift JOIN with both `ended_at` ranges and the `"drift":` filter before `LIMIT`; one UNION ALL telemetry read) + a filtered Verifier listing only when drift names an unbound Verifier + at most 5 owner-Service `cards.get_by_uid` reads for binding cadence/context. |
+| Model | 5 | 2 Bifrost (drift JOIN with both `ended_at` ranges and the `"drift":` filter before `LIMIT`; one UNION ALL telemetry read) + one filtered Verifier listing only when drift names a Verifier the Model's relationships do not. No owner-Service Card reads, whatever the number of drift owners (r2, FIND-17). |
 | Data | 1 | 1 Bifrost, no Card reads. |
 
 All results are bounded with `LIMIT` or by grouping, and independent reads run in `Promise.all`. There are no per-row reads: Verifier names come from one listing filtered by UID (`card_uid in [...]`, limit = the number of UIDs). A truncated or refused listing leaves the rest unnamed and reads nothing more (FIND-5).
@@ -110,6 +110,17 @@ All results are bounded with `LIMIT` or by grouping, and independent reads run i
   - `'Home draws the inventory in the order the server lists it, whatever the totals'` covers FIND-12. The Home journey also asserts the legend equals `cards.inventory().counts`.
   - FIND-6/7 run against real Bifrost: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t 'a Service reads its exact root-span p95'` → 1 passed. Twenty root spans of 1..20 ms give `percentile_cont` p95 = 19.05 ms exactly. One EUR call, two USD calls and one unmetered call give calls 4, tokens 24 and cost `0.000017 EUR` + `0.000068 USD` from one Gateway scan.
 - Pre-fix status: these tests were written after the production fixes. No RED was recorded for them, and none is claimed.
+- r2 closure, FIND-17: the Model leg of the same query-count test now has drift reports from seven distinct owner Services (S1–S7, more than the old five-owner cap).
+  - Loading the Model issues 2 Bifrost queries and one Card read: the `cards.list` naming the one Verifier (`tail`) the relationships do not. It is filtered `card_uid in [...]` with limit 1. There are no per-owner reads.
+  - All seven owners' windows are kept, and both Verifier names are resolved.
+  - Data still issues 1 query and no Card reads.
+  - Command: `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t 'Home, Service, Model and Data overviews read Bifrost a fixed number of times, each read pruned by its time column'` → 1 passed.
+  - Pre-fix: against candidate `60d6749aa`, the seven-owner Model leg would issue five `cards.get_by_uid` reads. No separate RED run was recorded.
+  - All three r2 checks ran on candidate `ad9a0b8bf`:
+    - the focused selector above → 1 passed (32 passed for the whole file);
+    - `mise run ui:check` → exit 0;
+    - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 WYRD_LOG=info pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Model and Data pages show'` → 1 passed. It keeps the 31-result crowd-out, artifact permissions and exact-version checks.
+  - Prior r1 results stand for untouched inputs; r2 changed only `subject-host.ts`, `SubjectOverview.svelte` and the two UI test files.
 
 ### S01c — removed
 
@@ -169,7 +180,8 @@ Evidence:
 - RED: RED ran the same selector with the detail route (`cards/detail/+page.server.ts`, `+page.svelte`) and `src/lib/cards-host.ts` checked out from task base `e262ec5d7`, then restored: `expect.poll()` timed out waiting for the Drift region.
 - r1 closure: the same selector → 1 passed on the candidate.
   - FIND-3: a `model-checked` Service binds `answer-check` on the Model and records 31 runs before the page opens (the oracle counts 31 results). Drift still shows the retained drift report, because the read filters `"drift":` outputs before `LIMIT`.
-  - FIND-10: the Drift note reads `latency-drift · bound on Service assistant · schedule 0 0 * * *` (the owning binding's cadence and context, from at most 5 owner-Service reads), with no threshold invented.
+  - FIND-10 (r1): the Drift note showed the owning binding's cadence, read from at most 5 owner-Service `cards.get_by_uid` reads.
+  - Superseded by r2 (FIND-17): those per-owner reads were an N+1 and are deleted. The note is back to the maintainer-accepted `reported by the Verifiers judging this Model · last 30d`, and the journey asserts that text. The series still names its Verifier (`latency-drift`) with the recorded score, threshold and verdict. No threshold line is drawn.
   - FIND-8: the Artifacts row's `Download` link is `cards/artifact?uid=<uid>&path=latency-model.bin`. It is served by the new BFF route `cards/artifact/+server.ts` over the existing `POST /v1/cards/download/init` owner, and returns 200 with the fixture bytes and `content-disposition: attachment`. `missing.bin` returns 404 with the server's `WYRD_` problem. A `bifrost_query:read`-only key gets 403 `WYRD_PERMISSION_403_DENIED_RBAC`.
   - FIND-11: Model Metadata lists exactly `interface`, `task`, `spec hash`, `updated`.
 - Diagnosis during remediation:
@@ -240,13 +252,13 @@ Evidence:
   - Model and Data metadata composition;
   - the inventory legend in server order;
   - the Download link;
-  - Data's `Open in Query ↗` primary action;
-  - the Drift binding cadence.
+  - Data's `Open in Query ↗` primary action.
 - Mock differences and rulings (follow the mock unless the server lacks the data; spec revision 4 over the mock):
   - No header `NEEDS ATTENTION` pill: accepted. REQ-003 says the UI makes no health judgment.
   - No `space` metadata row: accepted. It is not a server field.
   - Model relationships lack `verified by` for a Verifier bound through a Service: accepted. Relationships are server-derived, and the Drift section names the Verifier and its binding.
   - p95 is not threshold-coloured: accepted. The UI never judges.
+  - The Model Drift note gives the read horizon (`last 30d`), not the binding cadence: this is the standing implementation-plan ruling, restored in r2. Reading each owner Service for its cadence was an N+1 (FIND-17), and Card summaries carry no binding declarations.
   - No Change Requests panel, `CR` attention rows, `+ New Change Request` action or `Changes` nav item: spec revision 4.
   - No `Charts` tab on Service: TASK-003 owns it.
   - Verification `On failure` reads `—`: the fixture binds no Operator, and the column renders whatever the binding declares.

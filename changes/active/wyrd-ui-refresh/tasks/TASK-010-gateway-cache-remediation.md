@@ -61,8 +61,13 @@ last-participant cancellation cleanup (`:52–124`); `share` joins, fills and
 retires loads (`:296–311`); `invalidate`, `reset` and `watch` supply generation
 fences and listener recovery (`:479–537`). Generalize those existing private
 load/participant definitions over key and result only as needed by the concrete
-slots below. Keep the implementation in `snapshots.rs`; reuse it in the existing
-API-key and catalog owners. Do not introduce a cache trait, framework, dependency,
+slots below. Maintainer correction (2026-11-26): move that machinery once into
+`crates/shared/wyrd-runtime`, which `wyrd-auth` and `wyrd-server` already depend
+on, and route `GatewaySnapshots`, the authority cache, the API-key exchange, the
+catalog and every slot below through it; no copy anywhere. Its race,
+cancellation and failure-sharing tests live once on that owner; each cache adds
+only behavior tests (cold miss loads once, hit issues no SQL, a notification
+makes the next read current, plus its item-specific rule). Do not introduce a cache trait, framework, dependency,
 new lifecycle owner or server import into `wyrd-auth`.
 
 Keep configuration and prepared credential data in `GatewayTenantSnapshot`

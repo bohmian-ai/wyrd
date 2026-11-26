@@ -238,7 +238,7 @@ pub(crate) async fn get_revision(
     ),
     tag = "Analytics"
 )]
-#[tracing::instrument(level = "info", skip(state, caller))]
+#[tracing::instrument(name = "analytics.asset.query", level = "info", skip(state, caller))]
 pub(crate) async fn get_asset_query(
     State(state): State<AppState>,
     caller: Caller,

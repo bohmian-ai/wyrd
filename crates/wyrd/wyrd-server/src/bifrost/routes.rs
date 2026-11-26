@@ -113,6 +113,10 @@ pub(crate) async fn register(
 /// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query string or page
 /// limit, and structured authorization or catalog-availability errors from
 /// the catalog service.
+///
+/// The `bifrost.table.list` span records the page selection; state and the
+/// caller's credentials are skipped.
+#[tracing::instrument(name = "bifrost.table.list", level = "debug", skip(state, caller))]
 pub(crate) async fn list(
     State(state): State<AppState>,
     caller: Caller,

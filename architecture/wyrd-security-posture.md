@@ -172,8 +172,10 @@ when the run is accepted; a missing, inactive, or foreign owner, or a tenant
 without SYSTEM, accepts no run and nothing falls back to another identity or
 SYSTEM. The accepted authority is stored server-side with no credential,
 survives claim, retry, and restart as identity, attribution and a frozen permission
-ceiling. Later grants cannot widen it; every protected downstream action checks
-current account and delegation-participant grants within that accepted ceiling. A tool call that an Agent's `code.run` Python makes through
+ceiling. Later grants cannot widen it. Authorization is checked when the run is
+accepted: every protected downstream action, including a hosted Agent's tool
+call, checks that accepted authority, and a revoked grant takes effect at the
+next accepted run while the running execution stays bounded by its deadline. A tool call that an Agent's `code.run` Python makes through
 `call_tool` is such an action: it uses the same accepted authority and the
 same exact `tool:invoke` and capability checks and non-blocking audit as the
 model's direct call, and nothing in the program can select or widen the
@@ -948,10 +950,13 @@ Every call checks the exact tool permission against the accepted invocation
 authority and stages the ordinary non-blocking audit decision. Before sending
 arguments to an external tool, enforce current source availability/revocation,
 destination policy and call limits. Denial or source revocation sends no upstream
-tool request and returns no source content. Binding definitions never caches an
-authorization bypass. Source revocation remains enforceable independently of
-the accepted grants, which are not refreshed by later grant changes. External
-calls use integration credentials, never forwarded Wyrd caller credentials.
+tool request and returns no source content. Binding definitions never cache an
+authorization bypass. Accepted identities and the permission ceiling remain
+fixed for the run; each protected action checks that accepted authority through
+the common PermissionCheck. Later grants cannot widen it, and a revoked grant
+takes effect at the next accepted run. Source revocation remains an independent
+check. External calls use integration credentials, never forwarded Wyrd caller
+credentials.
 
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;

@@ -3,9 +3,9 @@ id: TASK-005
 kind: implementation
 status: proposed
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 8
+spec_revision: 10
 requirements: [REQ-007, REQ-013, REQ-014, REQ-015, REQ-016]
-depends_on: [TASK-002, TASK-003A, TASK-003B]
+depends_on: [TASK-002, TASK-003A, TASK-003B, TASK-004A]
 ---
 
 # Discover, download and open bounded Artifact content
@@ -18,9 +18,10 @@ or table cells. The same readers serve mounted, delayed-CI and external content.
 
 Use [Artifact tool design](../design/agent-evidence-tools.md) and
 [inspection requirements](../spec.md#inspect-published-material).
-TASK-003A provides revised Run search/outputs; explicit approval of draft spec
-revision 8 remains prerequisite to this changed handoff. Actual table files remain ordinary Artifacts for these
-readers; native log_table rows use Oracle and are not downloadable JSON files.
+TASK-003A provides revised Run search/outputs under approved spec revision 10;
+TASK-003B supplies the verified parent integration. Actual table files remain
+ordinary Artifacts for these readers; native log_table rows use Oracle and are
+not downloadable JSON files.
 TASK-002 supplies catalog bindings,
 registered external calls and typed model-visible results. Existing Card inventory,
 manifest/download/storage planning, HostedTools, Workspace, fs.extract readers and
@@ -42,6 +43,16 @@ digest, location, selection, continuation and limitations. TASK-006 uses compati
 reader/preview APIs; TASK-007 uses retained references for rereads; TASK-008 tests
 these actual discover → download → workspace-open outputs. Full-original transfer
 and bounded inspection are distinct operations and budgets.
+
+Reuse the merged resource authorization and credential owners. Standalone SDK
+clients use `WyrdClient`; hosted reads check the identities and fixed permission
+ceiling accepted with the run, and a revocation applies from the next run. Catalog
+access or a cached reader never substitutes for Card bytes/table/workspace
+authorization. External MCP secrets stay in server-owned `OperatorSecrets` over
+the shared `WyrdKms`; readers and SDKs add no secret store or decryption path.
+Role fixtures put resource/action operations in the role and object scope on
+its binding. Tracking's existing tenant-wide editor/admin access is unchanged;
+this task does not add per-Experiment authorization.
 
 ## Acceptance scenarios, in implementation order
 
@@ -147,17 +158,6 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    content using the same reader. Wrong tenant/commit/input cannot satisfy it;
    timeout/conflict remain explicit. Tier 1 queued verification journey, not a
    direct reader call with a hand-built matching source.
-4. **Read bounded large and mixed formats** (REQ-014–016). Publish large tables,
-   images and multipage PDF/TIFF plus supported text/document/GIF selections. List
-   under default 50/max 200; open rows/columns/sheet or page/frame/crop/text range,
-   follow continuation and verify stable selection/citations/actual bytes and cells.
-   Observe bounded IO/memory, not just response length; no eager collection render.
-   Full download can fail while bounded open succeeds. Invalid/stale source-query
-   continuation, unsupported readers/vision and oversized structured results are
-   explicit; never truncate JSON or pretend metadata is inspection. HTML yields
-   text/structure to Agents. Tier 2 parser/render/resource tests plus real Tier 1
-   tool/media readback for supported forms.
-5. **Enforce transfer, custody and source authority** (REQ-014–016; security
    - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_deferred_evidence.py::test_a_published_ci_plot_reaches_the_waiting_reviewer`
      (fixtures `fixtures/cards/deferred_artifacts/`). A GitHub pull request
      starts a registered review that waits on the declared `ci_plot` input.
@@ -185,16 +185,16 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
      - Wrong tenant is covered by scenario 5 and the existing deferred-input
        tests.
      - Timeout stays with the existing deferred-input wait-deadline coverage.
-   authority). Test traversal, overwrite, budget exhaustion, cancellation and
-   corrupted/partial transfer through actual storage faults. Failed staging leaves
-   no usable partial file; modification invalidates original-source mapping.
-   A readable Experiment/catalog cannot grant access to denied Card bytes or foreign
-   workspace/tenant handles. Capture retains consumed originals under policy;
-   missing retention is explicit. Tier 2 transfer/resource faults and Tier 1 two-
-   principal/tool journeys with no unauthorized byte delivery.
-6. **Consume a registered external experiment** (REQ-013, REQ-015–016 and spec
-   external-MCP acceptance). Through TASK-001/002's actual registered controlled MCP,
-   search an external Run, list files and consume image/table content through this
+4. **Read bounded large and mixed formats** (REQ-014–016). Publish large tables,
+   images and multipage PDF/TIFF plus supported text/document/GIF selections. List
+   under default 50/max 200; open rows/columns/sheet or page/frame/crop/text range,
+   follow continuation and verify stable selection/citations/actual bytes and cells.
+   Observe bounded IO/memory, not just response length; no eager collection render.
+   Full download can fail while bounded open succeeds. Invalid/stale source-query
+   continuation, unsupported readers/vision and oversized structured results are
+   explicit; never truncate JSON or pretend metadata is inspection. HTML yields
+   text/structure to Agents. Tier 2 parser/render/resource tests plus real Tier 1
+   tool/media readback for supported forms.
    - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_verifier_building_blocks.py::test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges`
      (fixtures `fixtures/cards/artifact_workspaces/inspect-desk{,-check}.yaml`).
      One Artifact holds 205 small files, a two-frame GIF, a three-page PDF,
@@ -239,18 +239,17 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
        separate case; `artifacts.open` reads without the `/work` budget.
      - Image downscaling for `artifacts.open` is exercised by scenario 6's
        shared path, not here.
-   shared path. Preserve external server/tool/Run/file identity and consumed digest,
-   without automatic native Run/Card import. Standard protected/unprotected servers
-   work; denied credentials, absent artifact access and disallowed destinations
-   fail explicitly. Preserve upstream schemas/cursors; no MLflow-specific adapter.
-   Tier 1 external fixture → registered tool → reader → model request.
-
-## Verification owners and runners
-
-   Include a protected reread after access is revoked: the retained source or
-   accepted ceiling cannot grant access without current authority. Check through
-   the existing authorization owner under its documented freshness policy,
-   without inventing an immediate-revocation or per-read SQL requirement.
+5. **Enforce transfer, custody and source authority** (REQ-014–016; security
+   authority). Test traversal, overwrite, budget exhaustion, cancellation and
+   corrupted/partial transfer through actual storage faults. Failed staging leaves
+   no usable partial file; modification invalidates original-source mapping.
+   A readable Experiment/catalog cannot grant access to denied Card bytes or foreign
+   workspace/tenant handles. Capture retains consumed originals under policy;
+   missing retention is explicit. Tier 2 transfer/resource faults and Tier 1 two-
+   principal/tool journeys with no unauthorized byte delivery.
+   Include a protected reread after access is revoked: authorization is checked
+   when a run is accepted, so the revoked reviewer's next run is refused while a
+   running execution stays bounded by its deadline. No per-read revalidation.
    - Tier 2: `crates/wyrd/wyrd-server/src/verification/hosted/workspace/tests.rs::downloads_stage_outside_mounts_and_place_only_new_work_files`.
      It checks `output_path` refusals for `/inputs`, traversal, `/work/./x`,
      `/etc/x`, `/work` and a symlinked parent, and a `work_budget` refusal that
@@ -278,22 +277,20 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
      needed. GREEN: the Rust lib tests pass 50/50, `pg_hosted_artifacts`
      21/21, and the Python test 1 passed.
    - Limitations:
-     - Within one running execution, hosted protected reads check the frozen
-       PermissionSet of the accepted principal, not current grants.
-       `AuthorityCache`/`StreamAuthority::revalidate` is the existing owner;
-       wiring it into hosted reads is a decision for the maintainer. The test
-       proves only that a new submission is refused after revocation.
+     - A running execution keeps its accepted authority until it ends; a
+       revocation applies from the next run (maintainer decision, matching
+       `architecture/wyrd-security-posture.md`).
      - Capture retention of consumed originals, and an explicit
        missing-retention result, are not covered.
-Extend hosted tools/workspace/custody journeys, shared extractor/provider tests,
-Card storage journeys and the existing MCP capability binary. Existing runners:
-`mise run test:wyrd`, `mise run test:skald`,
-`mise run test:bifrost:journey:server`, `mise run test:bifrost:journey:mcp`,
-`mise run test:rust-sdk:journey`, `mise run py:test:integration`,
-`mise run ts:test:integration`, `mise run test:cli:journey` as surfaces ship.
-Record exact new selectors before RED. Run Rust format/lints/check:deps/
-check:tenant-isolation/codegen:check and changed SDK export/type checks. No new
-large-file search index or separate evidence.open namespace.
+6. **Consume a registered external experiment** (REQ-013, REQ-015–016 and spec
+   external-MCP acceptance). Through TASK-001/002's actual registered controlled MCP,
+   search an external Run, list files and consume image/table content through this
+   shared path. Preserve external server/tool/Run/file identity and consumed digest,
+   without automatic native Run/Card import. Standard protected/unprotected servers
+   work; denied credentials, absent artifact access and disallowed destinations
+   fail explicitly. Preserve upstream schemas/cursors; no MLflow-specific adapter.
+   Tier 1 external fixture → registered tool → reader → model request.
+
    - Tier 1: `test_verifier_building_blocks.py::test_a_reviewer_consumes_an_external_run_through_its_registered_server`
      (fixtures `external-reviewer.yaml`, `external-desk{,-check}.yaml`; the
      MLflow-shaped mock in `conftest.py`). Through the registered `mlflow`
@@ -324,8 +321,18 @@ large-file search index or separate evidence.open namespace.
 
 ## Surfaces
 
-The hosted built-ins ship with the Agent tool surface and the reference doc.
-Standalone HTTP, MCP, SDK and CLI projections of `artifacts.list_files`,
-`artifacts.download` and `artifacts.open` are not built. The task asks for
-them "as surfaces ship"; none of those surfaces is required by these
-scenarios.
+`artifacts.list_files`, `artifacts.download` and `artifacts.open` are Agent-only
+hosted tools. By maintainer decision they get no HTTP, MCP, SDK or CLI
+projection.
+
+## Verification owners and runners
+
+Extend hosted tools/workspace/custody journeys, shared extractor/provider tests,
+Card storage journeys and the existing MCP capability binary. Existing runners:
+`mise run test:wyrd`, `mise run test:skald`,
+`mise run test:bifrost:journey:server`, `mise run test:bifrost:journey:mcp`,
+`mise run test:rust-sdk:journey`, `mise run py:test:integration`,
+`mise run ts:test:integration`, `mise run test:cli:journey`.
+Record exact new selectors before RED. Run Rust format/lints/check:deps/
+check:tenant-isolation/codegen:check and changed SDK export/type checks. No new
+large-file search index or separate evidence.open namespace.

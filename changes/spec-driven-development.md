@@ -362,19 +362,20 @@ output a dependency supplies; do not add placeholder tasks for existing
 capabilities or fabricate inputs to hide a missing connection.
 
 Use the smallest readable structure and enough of the agreed approach to
-execute without rediscovering the solution. Order behavioral acceptance
-scenarios for test-first implementation, beginning with the smallest observable
-behavior and then adding required variants and failure cases. Each scenario
-references its approved requirement or governing authority and states:
+execute without rediscovering the solution. Organize behavioral acceptance
+scenarios around the delivered flow, required variants and failure cases. Each
+scenario references its approved requirement or governing authority and states:
 
 - starting state and real input, with its source;
 - actor and action or trigger;
 - expected result or state transition, and required absence of side effects;
 - the test owner, tier, and actual consumer path exercised; and
-- the missing behavior that should make the test fail before production changes.
+- assertions that distinguish correct from missing or incorrect behavior.
 
 Include these details only as needed to make the scenario unambiguous. A
-scenario is one test-first cycle, not a separate task or new requirement.
+scenario defines coverage, not a mandatory implementation cycle or new
+requirement.
+Implementation may batch related scenarios around a cohesive change.
 Leave exact new test names, private mechanics and useful refactoring to
 implementation. Static or already-correct behavior needs appropriate proof,
 not manufactured tests.
@@ -387,10 +388,10 @@ without a rewrite. Record shared proof and commands once and reference them
 from the entries they cover.
 
 The scenario's expected behavior remains fixed while its evidence is added.
-Record the actual assertion location, focused command, observed RED failure,
-GREEN result, and material limitations. If an existing requirement lacks a
-necessary scenario, add the scenario with that requirement reference; do not
-invent a requirement ID or rewrite the promise to match the implementation.
+Record the actual assertion location, focused command, execution results,
+observed pre-fix failures when available, and material limitations. If an existing
+requirement lacks a necessary scenario, add it with that requirement reference;
+do not invent a requirement ID or rewrite the promise to match the implementation.
 
 Proof exercises actual inputs and demonstrates the promised outputs. At
 connected boundaries it establishes that the downstream consumer uses the
@@ -434,41 +435,34 @@ Every existing test named in a task carries its exact focused command, as
 defined in [`TESTING.md`](../TESTING.md#named-tests). For tests that do not exist,
 planning identifies the test owner, tier and existing runner without inventing
 names or selectors. Implementation records actual focused commands after
-adding tests, before RED. A package-wide lane never replaces executing a named
-test through its focused command.
+adding tests. Related named tests may share one exact selection; a package-wide
+lane never replaces their focused execution.
 
-## TDD execution
+## Implementation and verification
 
-Execute one scenario at a time:
+`wyrd-implement` owns implementation increments and verification scheduling.
+Acceptance scenarios define required coverage, not a mandatory execution order.
+Choose cohesive changes and batch related tests. For bug fixes, reproduce the
+defect with a focused failing regression test before the fix where practical.
+For new behavior, prefer focused test-first work when useful; a separate
+RED/GREEN cycle per scenario is not required. Do not add temporary production
+scaffolding merely to obtain a runtime RED for new APIs or SDK projections.
 
-1. **RED** — add or select one test, run its exact focused command, and confirm
-   it fails for the expected missing behavior rather than setup, compilation,
-   or an unrelated defect. Record the exact command and expected failure before
-   writing production code for that scenario.
-2. **GREEN** — implement the minimum cohesive behavior that satisfies the new
-   test, then run the new test and the relevant previously green tests.
-3. **REFACTOR** — improve the implementation when the passing behavior exposes
-   a clearer repository-native design; keep the tests green.
-4. Repeat for the next scenario.
-5. **VERIFY** — run the broader module-, crate-, family-, integration-, journey-,
-   codegen-, format-, lint-, and boundary checks required by `AGENTS.md` for the
-   touched surface.
+Use focused affected tests during iteration and one final affected verification
+set without overlapping lanes. Reuse passing results while relevant inputs are
+unchanged. Do not run routine baseline suites. Prepare required server and SDK
+native artifacts once and rebuild after relevant native inputs or build settings
+change; language-test-only edits do not require native rebuilds. Keep required
+journeys, negative paths, tenancy and language-boundary proof intact.
 
-Record the expected RED failure, GREEN result, and final verification against
-the existing acceptance entries. A pre-existing regression test may supply RED.
-When executable behavior already
-exists, report a verification-only or no-op result instead of manufacturing
-production churn. Documentation, generated-artifact, and static obligations
-may use a credible non-runtime proof; do not add meaningless tests solely to
-imitate TDD.
-
-Report behavioral verification separately from TDD compliance (`PASS`,
-`VIOLATED`, or `NOT_APPLICABLE`). Production written before its failing test is
-a process violation; disclose the affected scenarios and resume test-first work
-for the remaining scenarios. Later mutation checks may prove assertion
-strength, but cannot establish test-first execution. Do not undo correct code
-or manufacture historical RED evidence. Verified behavior does not erase the
-violation; preserve it in the implementation handoff and task-review verdict.
+Record actual execution results and available pre-fix failures against the
+existing acceptance entries. Setup and compilation errors are not behavioral
+RED. Already-correct behavior may use existing proof; static obligations need
+appropriate non-runtime proof. Never manufacture RED history or production churn.
+Per-scenario TDD compliance is not a required verdict, and production preceding
+its failing test is not itself a violation under this workflow. Preserve prior
+execution records honestly. Older packet mandates for per-scenario RED/GREEN
+cycles are superseded mechanics, without changing required behavior or proof tiers.
 
 ## Review and remediation
 
@@ -525,7 +519,7 @@ An implementation defect needs a correction at its owner; an evidence gap may
 need only a test or valid execution evidence. If the required outcome changes
 approved behavior or a material constraint, or that behavior is ambiguous,
 return `SPEC_REVISION_REQUIRED` instead. Never prescribe production churn or
-historical RED evidence to repair a TDD execution-order violation.
+historical RED evidence to satisfy a superseded execution-order rule.
 
 ## Final change verification
 
@@ -551,9 +545,9 @@ These sources inform the workflow but do not override Wyrd authority:
   production-readiness questions;
 - [GitHub Spec Kit specification template](https://github.com/github/spec-kit/blob/main/templates/spec-template.md)
   — plain-language scenarios, independently testable outcomes and measurable
-  success criteria; Wyrd retains its own mandatory TDD and journey rules;
+  success criteria; Wyrd retains its own verification and journey rules;
 - [Kent Beck, Canon TDD](https://newsletter.kentbeck.com/p/canon-tdd) — one
-  scenario and one Red-Green-Refactor cycle at a time;
+  scenario and one Red-Green-Refactor cycle at a time when using TDD;
 - [Martin Fowler, Test-Driven Development](https://martinfowler.com/bliki/TestDrivenDevelopment.html)
   — test sequencing and refactoring discipline;
 - [W3C, A Method for Writing Testable Conformance Requirements](https://www.w3.org/TR/test-methodology/)

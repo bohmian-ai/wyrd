@@ -1,6 +1,6 @@
 ---
 id: SPEC-wyrd-ui-refresh
-revision: 3
+revision: 4
 status: approved
 ---
 
@@ -113,11 +113,10 @@ safe-problem, loading, empty, denied and unavailable presentation as applicable.
 failed verification, Service activity, Observe summary, Card counts and recent
 registrations shown by the mock. Counts, statuses and ordering come from server
 owners, not fixture values or browser-derived verdicts. Actions open the relevant
-exact Card, verification, Observe or Change Request workflow; New Change Request
-uses the existing server-owned workflow. Missing observations are not healthy zeros.
+exact Card, verification or Observe workflow. Missing observations are not healthy zeros.
 
 **REQ-003 — Service.** Selecting an exact Service version shows its needs-attention
-items, signals, component diagram/table, verification, applicable Change Requests,
+items, signals, component diagram/table, verification,
 declared deployment, telemetry correlation, relationships and metadata. Components
 show their own evidence and open exact references. Versions and YAML resolve the
 selected declaration. The page distinguishes declared configuration from observed
@@ -532,7 +531,7 @@ for interactions. Mock fixtures alone cannot prove production integration.
 
 | Obligations | Situation and expected observation |
 |---|---|
-| REQ-001–006 | Populate authorized Cards, results, telemetry and Change Requests; navigate Home → exact Service/component → Observe/Query. Values match source records, context survives navigation, and missing/denied sections remain honest. Compare approved mocks and production at matching light/dark desktop/narrow widths, including 320/390/768/1000/1440 responsive cases. No badge bleed, crushed work region, inert agreed action or obsolete GenAI tab. |
+| REQ-001–006 | Populate authorized Cards, results and telemetry; navigate Home → exact Service/component → Observe/Query. Values match source records, context survives navigation, and missing/denied sections remain honest. Compare approved mocks and production at matching light/dark desktop/narrow widths, including 320/390/768/1000/1440 responsive cases. No badge bleed, crushed work region, inert agreed action or obsolete GenAI tab. |
 | REQ-007–011 | Save/reopen a query/chart, place it in Service and Observe, change a library revision and explicitly update one placement. Other placements stay pinned. Concurrent stale save conflicts without draft loss; archive/account deletion preserves authorized references. A shared viewer without data rights is refused per panel; permission revocation applies. Service scans and Open in Query remain inside the selected version/component population, including CTE/join paths; private dependencies are not silently shared. Dashboard panel failure/cancellation preserves unrelated panels and bounded fan-out. |
 | REQ-012–016 | Submit typed rows and logical objects through real owners, retry/reconcile across generations, stage/publish across hours and recover at custody/ACK/checkpoint boundaries. Totals equal logical bytes exactly once, regardless of encoding/slices, event timestamps, replay or compaction. Reconciled publication claims reuse one contribution identity, and each contribution belongs to at most one persisted delivery; retries/takeover preserve its delivery identity and contents. Usage output does not meter itself. Delivery count scales with grouped keys/flushes rather than request count. Stalling the projector leaves ordinary admitted append ACK/group-commit statements/syncs unchanged; source/wait audit finds no new foreground usage work. Sink outage/backlog, late hours, cutoff, tenant denial and provisional totals remain explicit. No performance benchmark or zero-contention claim is implied. |
 | REQ-017–019 | Exercise success/failure/refusal, streaming, retry/fallback and supported provider dimensions with payload capture disabled/failed. Metadata remains independent, dimensions/costs are not added twice, and missing usage/pricing stays unknown. Price refresh failure preserves last-good; activation changes future analytics, pinned budgets change only on policy update, and old calls retain provenance. Unpriceable budgeted routes refuse. Quota/budget displays match enforcement-owner limit, consumption, remaining allowance, applicable reset and refusal reason, with freshness/approximation labelled and missing values unknown; provider limits remain separate. Secrets actions use their existing owner. Metadata sink saturation does not stall or fail the call. |
@@ -568,3 +567,9 @@ amendment adds REQ-031 for generic background expiration and assigns physical
 expiry to TASK-009; REQ-016/023/026/028 reference that owner. The maintainer also
 confirmed the 13-calendar-month usage-history minimum and that policy surfaces are
 HTTP, CLI and the admin UI panel only (no MCP or SDK projections).
+
+Revision 4: approved by the maintainer on 2026-11-25. Change Requests no longer
+exist in Wyrd. REQ-002 drops the Change Request action and the New Change Request
+button, REQ-003 drops the Service page's Change Requests section, and the
+verification table no longer expects Change Requests. The mock's Change Request
+elements are out of scope.

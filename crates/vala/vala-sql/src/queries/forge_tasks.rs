@@ -802,9 +802,9 @@ impl ForgeTasks {
     /// Returns conflict unless the transition is an exact Prepared-to-Succeeded
     /// transition for the supplied tenant/table, or Running-to-Succeeded for a
     /// [`TaskProgressEffect::NoOpAcknowledged`] attempt that planned nothing or
-    /// for a `manifest_rewrite` task, or returns SQL errors. A manifest rewrite
-    /// settles from Running because its commit reorganizes metadata only and
-    /// leaves no outputs for Prepared reconciliation to prove.
+    /// for a `manifest_rewrite` or `partition_expiry` task, or returns SQL
+    /// errors. Both settle from Running because their commit writes metadata
+    /// only and leaves no data outputs for Prepared reconciliation to prove.
     ///
     /// # Cancellation
     ///
@@ -834,15 +834,17 @@ impl ForgeTasks {
             });
         };
         // A no-op acknowledgement never prepared a publication, and a manifest
-        // rewrite changes no data, so both settle straight from Running.
+        // rewrite or partition expiry writes no data object, so each settles
+        // straight from Running.
         let settles_from_running = transition.expected == ForgeTaskState::Running
             && (matches!(progress_effect, TaskProgressEffect::NoOpAcknowledged { .. })
-                || strategy == ForgeTaskStrategy::ManifestRewrite.as_str());
+                || strategy == ForgeTaskStrategy::ManifestRewrite.as_str()
+                || strategy == ForgeTaskStrategy::PartitionExpiry.as_str());
         if !(transition.expected == ForgeTaskState::Prepared || settles_from_running)
             || transition.next != ForgeTaskState::Succeeded
         {
             return Err(SqlError::Conflict {
-                detail: "Forge successful continuation requires Prepared-to-Succeeded, or Running-to-Succeeded for a no-op acknowledgement or manifest rewrite".to_owned(),
+                detail: "Forge successful continuation requires Prepared-to-Succeeded, or Running-to-Succeeded for a no-op acknowledgement, manifest rewrite or partition expiry".to_owned(),
             });
         }
         let outcome = self.terminal(conn, transition).await?;

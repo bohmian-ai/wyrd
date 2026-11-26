@@ -1776,8 +1776,9 @@ Scribe hot-promotion debt is the one durable scheduling input: a new leader
 and every heartbeat read outstanding `file_list` promotion debt, so a
 promotion lost with a dead leader is recovered by its successor. An hourly
 leader timer runs maintenance for tables that joined its sets through a commit
-since the term began: manifest rewrite for opted-in tables, then snapshot
-expiry, then expired-object and never-published orphan cleanup. A failure on
+since the term began: partition expiry for every table with a horizon in
+force, manifest rewrite for opted-in tables, then snapshot expiry, then
+expired-object and never-published orphan cleanup. A failure on
 one table is logged and the pass continues. Durable task rows record attempt
 evidence and recovery; retryable rows are reclaimed with tenant-fair
 admission, but no durable queue decides what runs next.
@@ -1985,6 +1986,30 @@ while it is current, so the snapshot cannot expire before the query's deadline.
 The leader plans an expiry task only when some replaced snapshot is already
 past the window, so a quiet table is rechecked every pass and every planned
 task changes the table.
+Partition expiry removes old live table data; it is a separate Forge task
+kind (`partition_expiry`) beside snapshot expiry and reuses its claim, fence,
+attempt and settlement. Each table declares its eligibility in its definition:
+retained (the default for built-ins), tenant-configured with an optional
+minimum and default horizon, or deployment-configured. Datasets are
+tenant-configured with no default. A tenant administrator stores a horizon in
+whole UTC days or calendar months in `vala.table_expiration_policies` under
+tenant RLS; a table with no policy and no declared default is retained, and
+storing or clearing a policy deletes nothing. Every pass the leader lists, in
+one operator statement, the tables with a horizon in force, so quiet tables
+and late-promoted files are revisited without new writes. It selects from the
+live snapshot's manifests, skipping a manifest whose earliest time partition
+ends after the cutoff, and a data file is eligible only when its whole time
+partition, resolved from its own spec, ends at or before the cutoff; a
+straddling partition stays even when its rows are older. Unpromoted Scribe
+files are not in the snapshot and stay in custody. Under the claim the worker
+re-reads the policy and declaration and applies the earlier of the planned and
+current cutoffs, so a cleared or lengthened policy narrows or cancels the
+removal. The commit is one metadata-only `overwrite` snapshot that deletes data
+files and writes none. The removed objects stay readable through the snapshot
+retention window and are reclaimed by snapshot expiry and expired-object
+cleanup below. Expiry never runs on, or adds a lookup to, ingest, Scribe
+admission or group commit, or query; partition granularity may keep rows
+longer than the horizon.
 Snapshot expiration preserves active refs, unresolved attempts, reconciliation
 evidence, and the lineage snapshot referenced by the branch head. Orphan GC deletes only
 objects proven unreferenced and outside every active or uncertain attempt.

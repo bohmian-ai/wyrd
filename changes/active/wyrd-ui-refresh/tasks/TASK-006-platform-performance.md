@@ -310,6 +310,12 @@ Merge composition (TASK-007): `Forge::declaration` is the single resolution func
 |---|---|---|
 | FIND-TASK-006-10 metrics wait on the trace search | `performance/+layout.server.ts` returns the trace search as an unawaited, streamed promise once the status allows it; `+page.svelte` renders it with `{#await}`. One status check, one metrics batch and at most one search per explicit load; the timer still reruns only the page's metrics. | `ui-pages.test.ts` "the Performance metrics read starts while the trace search is still pending" holds the search, sees the metrics batch issued and answered, then releases it and reads the trace (RED against the r1 layout: a 5 s timeout). The count test now expects a peak of 2 off Overview; the refresh test is unchanged. `mise run ui:check` — 146 passed; `CARGO_BUILD_JOBS=8 mise run lints` — exit 0 (`lints-r2.log`); the Performance browser journey [C7] — 2 passed, 32 captures (`c7-r2.log`). |
 
+## r3 correction
+
+| Finding | Fix (owner) | Proof |
+|---|---|---|
+| FIND-TASK-006-11 streamed trace promise unhandled on rejection | `performance/+layout.server.ts` attaches `.catch` where the search promise is created, turning a transport failure or abort into `{ ok: false, problem: safeProblem(cause) }`, which the existing trace `ConsoleProblem` renders. | `ui-pages.test.ts` "a failed trace read while metrics are pending is handled and shown safely in its place": with metrics held and the search rejected, no unhandled rejection; the trace read is the safe internal problem with no transport text; once metrics are released the panels render (RED without the catch). `mise run ui:check` — 147 passed; Performance browser journey [C7] — 2 passed, 32 captures (`c7-r3.log`). |
+
 ## Verification and handoff
 
 Candidate verification (each command run once; scenario entries cite the IDs):

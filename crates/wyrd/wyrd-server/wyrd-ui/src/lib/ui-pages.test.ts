@@ -2351,6 +2351,40 @@ test('the Performance metrics read starts while the trace search is still pendin
   expect(traces.data.traces.map((trace) => trace.trace_id)).toEqual(['a'.repeat(32)]);
 });
 
+test('a failed trace read while metrics are pending is handled and shown safely in its place', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', record);
+  try {
+    const session = {
+      api: async (method: string, path: string, body?: Record<string, unknown>) => {
+        if (path === '/telemetry/traces/search') throw new Error('connect ECONNREFUSED 10.0.0.7 secret-host');
+        if (path === '/telemetry/metrics/query') await held;
+        return telemetryAnswer(method, path, body);
+      }
+    };
+    const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+    const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+    const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+    const pending = loadPerformance({ ...event, parent: async () => layout } as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(unhandled, 'the trace rejection is handled where it is created').toEqual([]);
+    const traces = (await layout.traces) as { ok: false; problem: WyrdProblem };
+    expect(traces).toEqual({ ok: false, problem: examples.internal });
+    release();
+    const view = render(PerformancePage, { data: { ...layout, ...((await pending) as Record<string, unknown>), traces } } as never);
+    expect(view.getByRole('img', { name: /^Gate requests, per second/ })).toBeInTheDocument();
+    const region = view.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')!;
+    expect(region).toHaveTextContent('WYRD_SPEC_500_INTERNAL');
+    expect(region.textContent).not.toContain('secret-host');
+    view.unmount();
+  } finally {
+    process.off('unhandledRejection', record);
+  }
+});
+
 test('Memory shows each pool at its latest sample and its served range peak', async () => {
   const pool = (name: string, values: number[]) => ({ labels: { pool: name }, points: values.map((v, i) => ({ t: T0 / 1000 + i * 600, v })) });
   const GIB = 2 ** 30;

@@ -1,5 +1,5 @@
 import { refuse } from '$lib/server/auth/browser-sessions';
-import { upstreamProblem } from '$lib/server/problem';
+import { safeProblem, upstreamProblem } from '$lib/server/problem';
 import { DEFAULT_RANGE, RANGES, SECTIONS, TRACE_SUBSYSTEM, type Range, type Read, type Section, type TelemetryStatus, type TraceSummary } from '$lib/performance';
 import type { LayoutServerLoad } from './$types';
 
@@ -37,6 +37,8 @@ export const load: LayoutServerLoad = async ({ locals, url, request }) => {
       { from: from.toISOString(), to: to.toISOString(), order: 'slowest', limit: TRACE_LIMIT, ...(subsystem ? { subsystem } : {}) },
       signal
     )
-    .then(async (response) => (response.ok ? { ok: true, data: await response.json() } : { ok: false, problem: await upstreamProblem(response) }));
+    .then(async (response): Promise<Read<{ traces: TraceSummary[] }>> => (response.ok ? { ok: true, data: await response.json() } : { ok: false, problem: await upstreamProblem(response) }))
+    // Handled here: SvelteKit attaches its own handler only after every load finishes.
+    .catch((cause: unknown) => ({ ok: false, problem: safeProblem(cause) }));
   return { section, range, status, traces };
 };

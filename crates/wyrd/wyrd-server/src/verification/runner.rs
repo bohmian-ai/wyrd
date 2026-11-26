@@ -562,7 +562,15 @@ impl VerifierRunner {
                     .await
             };
             match outcome {
-                EngineOutcome::Completed(outcome) => Offer::Selected(outcome, started_at),
+                EngineOutcome::Completed(mut outcome) => {
+                    // The input record owns the declared evidence; the
+                    // outcome keeps only the slots the engine added, whose
+                    // originals its output record stores.
+                    outcome
+                        .evidence
+                        .retain(|slot, _| !verifier.spec.inputs.contains_key(slot));
+                    Offer::Selected(outcome, started_at)
+                }
                 EngineOutcome::Terminal(status, error) => Offer::Failed(status, error),
                 EngineOutcome::Retry(error) if run.attempt >= run.max_attempts => {
                     Offer::Failed(TerminalStatus::Errored, error)

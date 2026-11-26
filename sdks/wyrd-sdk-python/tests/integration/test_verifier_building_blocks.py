@@ -1731,6 +1731,13 @@ class Probe:
         return output["results"], probe
 
 
+def referenced(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``items`` with the evidence reference each carries removed, asserting every one has one."""
+    for item in items:
+        assert item.pop("reference").startswith("ref-"), item
+    return items
+
+
 def lines(read: dict[str, Any]) -> list[tuple[int, str]]:
     """Each unit of an ``fs.read`` result as its line number and text."""
     return [(unit["locator"]["lines"]["start"], unit["text"]) for unit in read["units"]]
@@ -2310,6 +2317,113 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
     assert kept_citation["locator"] == line_two and kept_citation["slot"].startswith("consumed_")
 
 
+def test_saved_citations_resolve_to_their_exact_originals(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    text = "Holdout AUC is reported for the candidate\nThe plot and table carry it\n"
+    notes = cards.upload_artifact(
+        tree(tmp_path / "notes", {"notes.txt": text}), pinned_upload("recorded-notes")
+    )
+    experiment = f"recorded-review-{secrets.token_hex(4)}"
+    outputs = tree(
+        tmp_path / "outputs",
+        {"plots/roc.png": png(4, 2, PLOT_PIXELS), "tables/predictions.csv": PREDICTIONS},
+    )
+    with start_run(experiment, run_name="candidate") as run:
+        run.log_artifact(outputs, path="outputs")
+    finished: RunQuery = {
+        "experiment": experiment,
+        "statuses": ["finished"],
+        "include_pending": False,
+    }
+    visible_runs(finished, 1)
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "recorded-desk")
+
+    # The judge opens a crop of the discovered plot, a projection of its table,
+    # and the mounted notes, then cites the crop, a row and a line.
+    card = {"from_result": 1, "at": ["items", 0, "card"]}
+    calls: list[dict[str, object]] = [
+        {"tool": "experiments.search_runs", "arguments": {**finished, "limit": 1}},
+        {
+            "tool": "experiments.list_artifacts",
+            "arguments": {"run_id": {"from_result": 0, "at": ["items", 0, "run_id"]}},
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {
+                "source": {"artifact": {"card": card, "path": "plots/roc.png"}},
+                "selection": {"image": {"crop": {"x": 1, "y": 0, "width": 2, "height": 2}}},
+            },
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {
+                "source": {"artifact": {"card": card, "path": "tables/predictions.csv"}},
+                "selection": {"table": {"columns": ["id", "score"]}},
+            },
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {
+                "source": {"workspace": {"path": "/inputs/notes.txt"}},
+                "selection": {"text": {}},
+            },
+        },
+    ]
+    judge = {
+        "calls": calls,
+        "cite": [{"result": 2, "item": 0}, {"result": 3, "item": 1}, {"result": 4, "item": 0}],
+    }
+    asked = len(receiver.to("/v1/chat/completions"))
+    result = probe.state.run().observe.verify(probe.verifier, judge=judge)
+    supported = requirement(result, "supported")
+    [*_, listed, image, table, _] = [
+        json.loads(each["content"])
+        for each in receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+        if each.get("role") == "tool"
+    ]
+
+    # The plot's selected pixels and the table's ordered cells each carry a reference.
+    assert image["content"]["image"]["reference"], image["content"]
+    rows = table["content"]["table"]["rows"]
+    assert [row["cells"] for row in rows] == [["1", "0.91"], ["2", "0.12"], ["3", "0.77"]]
+    assert len({row["reference"] for row in rows}) == 3, rows
+
+    # Each accepted citation names the location it consumed under a distinct slot.
+    assert supported["outcome"] == "passed", supported
+    assert "rejected_citations" not in supported
+    plot_cited, row_cited, note_cited = supported["citations"]
+    assert plot_cited["locator"] == {
+        "region": {"page": 1, "x": 1.0, "y": 0.0, "width": 2.0, "height": 2.0}
+    }
+    assert row_cited["locator"] == {"lines": {"start": 3, "end": 3}}
+    assert note_cited["locator"] == {"lines": {"start": 1, "end": 1}}
+    slots = [each["slot"] for each in (plot_cited, row_cited, note_cited)]
+    assert len(set(slots)) == 3, slots
+    assert slots[0].startswith("consumed_") and slots[1].startswith("consumed_"), slots
+    assert slots[2].startswith("attachment_"), slots
+
+    # Once recorded, the saved result alone resolves every cited slot to its
+    # exact file, and the declared input keeps its own meaning.
+    saved = details(result.execution_id)["outcome"]
+    [recorded] = [each for each in saved["requirements"] if each["id"] == "supported"]
+    assert recorded["citations"] == supported["citations"]
+    evidence = saved["evidence"]
+    produced = listed["items"][0]["card"]
+
+    def resolved(slot: str) -> tuple[object, object]:
+        original = cast("dict[str, object]", evidence[slot])
+        assert original["kind"] == "artifact", original
+        return original["artifact"], original["path"]
+
+    assert resolved(slots[0]) == (produced, "plots/roc.png")
+    assert resolved(slots[1]) == (produced, "tables/predictions.csv")
+    notes_card = {"kind": "Artifact", "name": "recorded-notes", "version": "1.0.0"}
+    assert resolved(slots[2]) == ({**notes_card, "uid": str(notes.uid)}, "notes.txt")
+    assert evidence["judge"] == {"kind": "json", "value": judge}
+    assert set(evidence) == {"judge", *slots}
+
+
 def test_artifact_workspace_refusals_preserve_authority(
     cards: Cards,
     wyrd_server: WyrdTestServer,
@@ -2617,6 +2731,9 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     exact = {**TRIAL_OUTPUTS, "uid": uid}
     assert whole["original"] == {"card": exact, "path": "plots/roc.png"}
     assert (whole["sha256"], whole["size_bytes"], whole["format"]) == (digest, len(plot), "png")
+    # An exact original's selected pixels carry the reference a Verdict cites them by.
+    reference = whole["content"]["image"].pop("reference")
+    assert reference and reference != cropped["content"]["image"].pop("reference")
     assert whole["content"] == {"image": {"width": 4, "height": 2, "mime_type": "image/png"}}
     assert whole["selection"] == {"image": {"crop": None}}
     assert whole["limitations"] == []
@@ -2629,7 +2746,7 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     # The table arrives as its ordered projected cells with source row locators, and continues.
     assert rows["original"] == {"card": exact, "path": "tables/predictions.csv"}
     assert rows["content"]["table"]["columns"] == ["id", "score"]
-    assert rows["content"]["table"]["rows"] == [
+    assert referenced(rows["content"]["table"]["rows"]) == [
         {"row": 2, "cells": ["1", "0.91"]},
         {"row": 3, "cells": ["2", "0.12"]},
     ]
@@ -2642,7 +2759,7 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
         )
     )[0]
     assert rest["content"]["table"]["columns"] == ["id", "score"]
-    assert rest["content"]["table"]["rows"] == [{"row": 4, "cells": ["3", "0.77"]}]
+    assert referenced(rest["content"]["table"]["rows"]) == [{"row": 4, "cells": ["3", "0.77"]}]
     assert rest["next_cursor"] is None
 
 
@@ -2735,7 +2852,7 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
     assert image["sha256"] == hashlib.sha256(plot).hexdigest()
     assert opened["original"] == {"card": produced, "path": "tables/predictions.csv"}
     assert opened["sha256"] == digest
-    assert opened["content"]["table"]["rows"] == [
+    assert referenced(opened["content"]["table"]["rows"]) == [
         {"row": 2, "cells": ["1", "churn", "0.91"]},
         {"row": 3, "cells": ["2", "stay", "0.12"]},
     ]
@@ -2844,7 +2961,9 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     assert first["next_cursor"] and widest["next_cursor"]
 
     # A GIF frame is decoded and sent as its own pixels; auto picks the file's first read kind.
-    assert frame["content"] == {"image": {"width": 2, "height": 2, "mime_type": "image/png"}}
+    assert referenced([frame["content"]["image"]]) and frame["content"] == {
+        "image": {"width": 2, "height": 2, "mime_type": "image/png"}
+    }
     assert frame["selection"] == {"image": {"crop": None, "page": 2}}
     [second_frame] = sent_images(bodies[:4])
     assert png_pixels(second_frame) == (2, 2, [(0, 0, 255)] * 4)
@@ -2855,7 +2974,7 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     [unit] = page["content"]["text"]["units"]
     assert unit["locator"] == {"page": 3} and "14 days" in unit["text"]
     assert sheet["content"]["table"]["columns"] == ["Days", "B", "C", "D"]
-    assert sheet["content"]["table"]["rows"] == [
+    assert referenced(sheet["content"]["table"]["rows"]) == [
         {"row": 2, "cells": ["", "30", "", ""]},
         {"row": 3, "cells": ["", "", "#DIV/0!", ""]},
         {"row": 4, "cells": ["", "", "", "true"]},
@@ -2867,7 +2986,7 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     [ranged_unit] = ranged["content"]["text"]["units"]
     assert ranged_unit.pop("reference").startswith("ref-"), "an exact original's unit is citable"
     assert ranged_unit == {"locator": {"lines": {"start": 2, "end": 2}}, "text": "line2"}
-    assert rows["content"]["table"]["rows"] == [
+    assert referenced(rows["content"]["table"]["rows"]) == [
         {"row": 2, "cells": ["0", "0.0"]},
         {"row": 3, "cells": ["1", "0.1"]},
     ]
@@ -2882,7 +3001,9 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
         pdf_page["sha256"] == hashlib.sha256((samples / "plot-pages.pdf").read_bytes()).hexdigest()
     )
     assert pdf_page["selection"] == {"image": {"crop": None, "page": 2}}
-    assert pdf_page["content"] == {"image": {"width": 40, "height": 20, "mime_type": "image/png"}}
+    assert referenced([pdf_page["content"]["image"]]) and pdf_page["content"] == {
+        "image": {"width": 40, "height": 20, "mime_type": "image/png"}
+    }
     _, _, page_pixels = png_pixels(rendered)
     assert (page_pixels[10 * 40 + 5], page_pixels[10 * 40 + 35]) == ((255, 0, 0), (255, 255, 255))
     assert tiff_crop["format"] == "tiff"
@@ -2922,7 +3043,7 @@ def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
     [more_unit] = more["content"]["text"]["units"]
     assert more_unit.pop("reference").startswith("ref-"), "an exact original's unit is citable"
     assert more_unit == {"locator": {"lines": {"start": 3, "end": 3}}, "text": "line3"}
-    assert after["content"]["table"]["rows"] == [
+    assert referenced(after["content"]["table"]["rows"]) == [
         {"row": 4, "cells": ["2", "0.2"]},
         {"row": 5, "cells": ["3", "0.3"]},
     ]
@@ -2964,7 +3085,11 @@ def test_a_revoked_reviewer_cannot_reread_a_retained_output(
 
 
 def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
-    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+    cards: Cards,
+    wyrd_server: WyrdTestServer,
+    receiver: Receiver,
+    other_tenant: str,
+    tmp_path: Path,
 ) -> None:
     registered = cards.declare(
         verify.Mcp("mlflow", "1.0.0", transport="http", url=f"{receiver.url}/mcp")
@@ -3074,6 +3199,39 @@ def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
     assert recorded_codes(record) == [VALIDATION]
     later = json.dumps([each.body for each in receiver.to("/v1/chat/completions")[asked:]])
     assert "0.12" not in later and "churn" not in later
+
+    # A hosted Agent in another tenant, reviewing through its own registration
+    # of the same server, cannot read the handle either.
+    foreign = client_of(
+        wyrd_server,
+        wyrd_server.bootstrap_service_in_tenant(other_tenant, ["admin"], name="external-foreigner"),
+    )
+    foreign_cards = Cards(foreign)
+    configure_gateway(foreign)
+    foreign_cards.declare(
+        verify.Mcp("mlflow", "1.0.0", transport="http", url=f"{receiver.url}/mcp")
+    )
+    declare(foreign_cards, "cards/artifact_workspaces/external-desk.yaml")
+    asked = len(receiver.to("/v1/chat/completions"))
+    stolen = [
+        {
+            "tool": "artifacts.open",
+            "arguments": {
+                "source": {"external": {"handle": file["handle"]}},
+                "selection": {"table": {}},
+            },
+        }
+    ]
+    crossed = (
+        WyrdState.from_path(pull(foreign_cards, "external-desk", tmp_path / "foreign"), foreign)
+        .run()
+        .observe.verify("external-desk-check", script=stolen)
+    )
+    [refused] = cast("dict[str, Any]", step(crossed, "probe", foreign).get("output"))["results"]
+    assert tool_refusal(refused) == (VALIDATION, "external_source")
+    sent = json.dumps([each.body for each in receiver.to("/v1/chat/completions")[asked:]])
+    assert sent != "[]", "tenant B's model was asked"
+    assert "0.12" not in sent and "churn" not in sent and "image_url" not in sent
 
     narrow = wyrd_server.scoped_api_key(
         "external_narrow", grants({"tool": {"mcp_card_uid": uid, "tool": "search_runs"}})

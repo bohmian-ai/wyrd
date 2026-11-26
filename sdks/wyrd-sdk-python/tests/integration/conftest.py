@@ -524,7 +524,8 @@ def judge_turn(messages: list[dict]) -> dict:
     judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, a
     direct ``{"slot", "locator"}``, or ``{"result", "item"}`` naming the
     reference of that tool result's match or unit, an ``artifacts.open``
-    text unit included, so it cites only what a tool actually returned. A citation
+    text unit, table row, or image included, so it cites only what a tool
+    actually returned. A citation
     correction arrives as a later user message; the judge answers it with the
     same verdict.
     """
@@ -544,7 +545,12 @@ def judge_turn(messages: list[dict]) -> dict:
             citations.append({**cite, "quote": None})
             continue
         found = returned[cite["result"]]
-        opened = found.get("content", {}).get("text", {}).get("units", [])
+        content = found.get("content", {})
+        opened = (
+            content.get("text", {}).get("units")
+            or content.get("table", {}).get("rows")
+            or [content["image"]] * ("image" in content)
+        )
         items = found.get("matches", found.get("units", opened))
         citations.append({"reference": items[cite["item"]]["reference"], "quote": None})
     verdict = {

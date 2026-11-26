@@ -179,14 +179,22 @@ impl ResultPayload {
 }
 
 /// The stored `output` Variant: an [`ExecutedOutcome`]'s requirements and
-/// steps, without the verdict the summary records or the `evidence` only the
-/// execution's input record stores.
+/// steps, and the evidence the execution itself added, without the verdict
+/// the summary records or the declared evidence the execution's input
+/// record stores.
 #[derive(Serialize)]
 struct StoredOutput<'a> {
     /// Every requirement, step requirements included.
     requirements: &'a [ExecutedRequirement],
     /// Every step in plan order.
     steps: &'a [StepResult],
+    /// The exact original behind each slot the engine added while it ran
+    /// and no Verifier declares: an `attachment_<n>` file a workspace
+    /// selection mounted and a `consumed_<n>` file an Agent opened, so a
+    /// recorded citation of either resolves from the record alone. Absent
+    /// when the execution added none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    evidence: &'a BTreeMap<SlotName, InputDeclaration>,
 }
 
 /// The accepted request context of a submitted execution, recorded as its
@@ -295,9 +303,11 @@ impl<'a> ResultPayloadBuilder<'a> {
     /// every row of the payload, so two attempts of one execution never share
     /// a result identity; the execution correlates them through
     /// `execution_id`. Retrying the staged payload resends the same rows and
-    /// identity. The one `execution_outputs` row stores the requirements and
-    /// steps as its `output` Variant, before the one payload-free `results`
-    /// row recording the overall verdict.
+    /// identity. The one `execution_outputs` row stores the requirements,
+    /// steps, and `outcome.evidence` as its `output` Variant, before the one
+    /// payload-free `results` row recording the overall verdict. The writer
+    /// has already moved the declared evidence its input record owns out of
+    /// `outcome.evidence`, leaving the slots the engine added.
     ///
     /// # Errors
     /// Returns [`ResultPayloadError::ColumnMismatch`] when authored columns
@@ -322,6 +332,7 @@ impl<'a> ResultPayloadBuilder<'a> {
         let output = StoredOutput {
             requirements: &outcome.requirements,
             steps: &outcome.steps,
+            evidence: &outcome.evidence,
         };
         let rows = vec![
             self.finish::<ExecutionOutputsTable>(vec![
@@ -800,12 +811,14 @@ mod tests {
     }
 
     /// The output row precedes the summary and stores the requirements and
-    /// steps with a non-finite score as null but no verdict or evidence; the
-    /// summary carries no payload. Both rows carry the payload's result
-    /// identity and name the execution.
+    /// steps with a non-finite score as null but no verdict, and the
+    /// evidence the engine added only when it added some; the summary
+    /// carries no payload. Both rows carry the payload's result identity
+    /// and name the execution.
     ///
     /// # Panics
-    /// Panics when the outcome maps to other rows.
+    /// Panics when the outcome maps to other rows, or the output loses or
+    /// invents an added slot's original.
     #[test]
     fn outcome_writes_output_then_summary() {
         let run = TestRun::new();
@@ -847,6 +860,30 @@ mod tests {
         object.remove("evidence");
         object.remove("verdict");
         assert_eq!(stored, expected, "the output omits verdict and evidence");
+
+        let mut consumed = outcome;
+        let original: InputDeclaration = serde_json::from_value(serde_json::json!({
+            "kind": "artifact",
+            "artifact": {"kind": "Artifact", "name": "report", "version": "1.0.0", "uid": "0190b3a1-7c2e-7d4f-8a6b-1c2d3e4f5a6b"},
+            "path": "metrics/eval.csv",
+        }))
+        .expect("an Artifact file declaration");
+        consumed.evidence =
+            BTreeMap::from([(SlotName::new("consumed_1").expect("slot"), original.clone())]);
+        let payload = run.builder().build(&consumed).expect("outcome maps");
+        let stored = wyrd_queue::variant::variant_cell_to_json(
+            project(&payload.rows()[0])
+                .column_by_name(OUTPUT)
+                .expect("output column")
+                .as_ref(),
+            0,
+        )
+        .expect("output Variant decodes");
+        assert_eq!(
+            stored["evidence"],
+            serde_json::json!({"consumed_1": original}),
+            "the output keeps the original of each slot the engine added"
+        );
     }
 
     /// Two attempts of one execution each mint their own result identity

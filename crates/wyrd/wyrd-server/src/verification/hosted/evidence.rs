@@ -38,7 +38,7 @@ use tokio::io::AsyncWriteExt as _;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
 };
-use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, locates, quoted, units};
+use wyrd_loader::{EXTRACT_VERSION, Extraction, Image, lines, locates, quoted, units};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Workload};
 use wyrd_spec::auth::{CardPermissionScope, Sha256Hex};
 use wyrd_spec::card::verifier::{Action, InputSlot};
@@ -190,12 +190,15 @@ impl TenantEvidence {
     }
 
     /// The located units of pinned slot `declaration`, or `None` when it
-    /// has none: inline JSON leaves, extracted file units, for a native
-    /// image the single page a region may cite, and for UTF-8 bytes their
+    /// has none: inline JSON leaves, extracted file units, for a raster
+    /// image each page `artifacts.open` serves (a GIF frame or TIFF image),
+    /// at least its first, and for another native image its single page,
+    /// which a region may cite, and for UTF-8 bytes their
     /// actual lines, the lines `fs.read` and `fs.search` serve, each line
-    /// once. Artifact
-    /// files are read raw, so a file with no supported content type is still
-    /// citable by line.
+    /// once. An
+    /// Artifact file is located as the format `artifacts.open` lists it, by
+    /// stored content type or else path extension, so a file with neither
+    /// is still citable by line.
     ///
     /// # Errors
     /// Returns [`BlockError::Retryable`] when the evidence cannot be read
@@ -218,7 +221,13 @@ impl TenantEvidence {
         }
         let read = match declaration {
             InputDeclaration::Artifact { artifact, path } => {
-                self.artifact(artifact, path.as_deref()).await
+                match self.artifact_file(artifact, path.as_deref()).await {
+                    Ok(file) => self
+                        .stored(&file.object, file.size, &file.sha256)
+                        .await
+                        .map(|loaded| (loaded, file.listed)),
+                    Err(error) => Err(error),
+                }
             }
             declaration => self
                 .read(declaration)
@@ -230,12 +239,25 @@ impl TenantEvidence {
             Err(BlockError::Terminal { .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if format.and_then(MediaFormat::native_kind) == Some(skald_spec::MediaKind::Image) {
+        let raster = matches!(
+            format,
+            Some(MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif | MediaFormat::Tiff)
+        );
+        if !raster
+            && format.and_then(MediaFormat::native_kind) == Some(skald_spec::MediaKind::Image)
+        {
             return Ok(Some(vec![(Locator::Page(1), String::new())]));
         }
         let limits = self.limits.extract();
         let found = tokio::task::spawn_blocking(move || {
             let _charge = charge;
+            if let Some(format) = format.filter(|_| raster) {
+                // Every image has its first page, even when its frames cannot be counted.
+                let pages = Image::pages(&bytes, format).unwrap_or(1).max(1);
+                return (1..=pages)
+                    .map(|page| (Locator::Page(page), String::new()))
+                    .collect();
+            }
             let mut found = format
                 .filter(|format| format.is_extractable())
                 .and_then(|format| Extraction::new(&limits).run(&bytes, format).ok())

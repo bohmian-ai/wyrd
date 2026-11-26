@@ -743,14 +743,15 @@ impl<'a> VerificationControl<'a> {
             }
             Err(error) => return ("errored", Err(WyrdError::internal(error.to_string()))),
         };
-        // The engine returned the one evidence copy it ran on; stage the
-        // caller's declarations from it, apart from the engine's
-        // synthetic attachment slots, which no Verifier declares. The
-        // compact result carries no evidence.
-        outcome
-            .evidence
-            .retain(|slot, _| target.spec.inputs.contains_key(slot));
-        request.inputs = std::mem::take(&mut outcome.evidence);
+        // The engine returned the one evidence copy it ran on. The caller's
+        // declarations become the input record; the slots the engine added,
+        // which no Verifier declares, stay with the outcome, whose output
+        // record keeps each one's exact original. The compact result
+        // carries no evidence.
+        let (declared, added) = std::mem::take(&mut outcome.evidence)
+            .into_iter()
+            .partition(|(slot, _)| target.spec.inputs.contains_key(slot));
+        (request.inputs, outcome.evidence) = (declared, added);
         telemetry.time(Phase::Stage, || {
             Self::stage_direct(
                 &staged,

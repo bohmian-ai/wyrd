@@ -48,6 +48,13 @@ pub(super) struct Selected {
     pub(super) next_cursor: Option<String>,
     /// What the read could not show.
     pub(super) limitations: Vec<String>,
+    /// Where each citable part of `content` is in the source, in content
+    /// order: the image's page or crop, each table row, or each text unit.
+    pub(super) located: Vec<Locator>,
+    /// Process memory `content` and `media` hold. The caller keeps it for
+    /// as long as it keeps them, or hands it on with them, growing it by
+    /// any reference IDs it adds to `content`.
+    pub(super) charge: ByteCharge,
 }
 
 /// One requested selection of a source whose bytes and digest are known.
@@ -112,6 +119,14 @@ impl Selection<'_> {
         let budget = self.result_max_bytes.saturating_sub(RESULT_ENVELOPE_BYTES) / 4 * 3;
         let mut limitations = Vec::new();
         let page = selection.page.unwrap_or(1);
+        // Reading a PDF's page size parses the document from its own copy of
+        // the bytes, as rendering does again, so that copy and the parser's
+        // state are admitted before either is allocated.
+        let mut working = self.charge(if format == MediaFormat::Pdf {
+            2 * self.bytes.len() as u64
+        } else {
+            0
+        })?;
         let (width, height) =
             Image::dimensions(self.bytes, format, page).map_err(|error| match format {
                 MediaFormat::Png | MediaFormat::Jpeg => unreadable(error),
@@ -125,11 +140,13 @@ impl Selection<'_> {
         // A pass-through holds only its base64; a decode holds the RGBA
         // canvas and one more canvas (a GIF's restore copy, or the crop and
         // its shrink), then a PNG and its base64 within the result limit.
-        let _working = self.charge(if passes {
-            self.result_max_bytes as u64
-        } else {
-            pixels * 8 + 2 * self.result_max_bytes as u64
-        })?;
+        working
+            .try_grow(if passes {
+                self.result_max_bytes as u64
+            } else {
+                pixels * 8 + 2 * self.result_max_bytes as u64
+            })
+            .map_err(|_| busy())?;
         let (encoded, width, height, mime) = if passes {
             (
                 base64::engine::general_purpose::STANDARD.encode(self.bytes),
@@ -172,12 +189,26 @@ impl Selection<'_> {
                 "image/png",
             )
         };
+        // A PDF crop is in rendered pixels, not the page coordinates a
+        // region names, so a PDF page is cited whole.
+        let located = match selection.crop {
+            Some(crop) if format != MediaFormat::Pdf => Locator::Region {
+                page,
+                x: crop.x as f32,
+                y: crop.y as f32,
+                width: crop.width as f32,
+                height: crop.height as f32,
+            },
+            _ => Locator::Page(page),
+        };
+        let charge = kept_charge(working, encoded.len() as u64)?;
         Ok(Selected {
             selection: ArtifactSelection::Image(selection),
             content: OpenedContent::Image(OpenedImage {
                 width,
                 height,
                 mime_type: mime.to_owned(),
+                reference: None,
             }),
             media: Some(MediaRef {
                 kind: MediaKind::Image,
@@ -188,6 +219,8 @@ impl Selection<'_> {
             }),
             next_cursor: None,
             limitations,
+            located: vec![located],
+            charge,
         })
     }
 
@@ -208,7 +241,7 @@ impl Selection<'_> {
             Some(MediaFormat::Xlsx) => true,
             other => return Err(unsupported("table", other)),
         };
-        let _working = self.charge(self.working_bytes(xlsx))?;
+        let working = self.charge(self.working_bytes(xlsx))?;
         let position = match &selection.cursor {
             Some(cursor) => {
                 if selection.columns.is_some()
@@ -273,19 +306,36 @@ impl Selection<'_> {
                 ..position.clone()
             })
         });
+        let held = slice
+            .columns
+            .iter()
+            .chain(slice.rows.iter().flat_map(|(_, _, cells)| cells))
+            .map(String::len)
+            .sum::<usize>();
+        let charge = kept_charge(working, held as u64)?;
+        let (located, rows) = slice
+            .rows
+            .into_iter()
+            .map(|(row, located, cells)| {
+                let row = TableRow {
+                    row,
+                    cells,
+                    reference: None,
+                };
+                (located, row)
+            })
+            .unzip();
         Ok(Selected {
             selection: ArtifactSelection::Table(selection),
             content: OpenedContent::Table(OpenedTable {
                 columns: slice.columns,
-                rows: slice
-                    .rows
-                    .into_iter()
-                    .map(|(row, cells)| TableRow { row, cells })
-                    .collect(),
+                rows,
             }),
             media: None,
             next_cursor,
             limitations: Vec::new(),
+            located,
+            charge,
         })
     }
 }
@@ -310,7 +360,7 @@ impl Selection<'_> {
                 MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Csv | MediaFormat::Html
             )
         );
-        let _working = self.charge(self.working_bytes(!lines))?;
+        let working = self.charge(self.working_bytes(!lines))?;
         let ranged = selection.start.is_some() || selection.limit.is_some();
         let position = match (&selection.cursor, selection.page) {
             (Some(_), _) if ranged || selection.page.is_some() => {
@@ -445,12 +495,16 @@ impl Selection<'_> {
                 ..position.clone()
             })
         });
+        let held = spent - kept.len() * REFERENCE_BYTES;
+        let charge = kept_charge(working, held as u64)?;
         Ok(Selected {
             selection: ArtifactSelection::Text(selection),
+            located: kept.iter().map(|unit| unit.locator.clone()).collect(),
             content: OpenedContent::Text(OpenedText { units: kept }),
             media: None,
             next_cursor,
             limitations: Vec::new(),
+            charge,
         })
     }
 
@@ -485,11 +539,54 @@ impl Selection<'_> {
     /// attempt rather than answering the model, when the ledger cannot
     /// hold `bytes` now.
     fn charge(&self, bytes: u64) -> Result<ByteCharge, ToolError> {
-        self.memory.try_charge(bytes).map_err(|_| {
-            host_stop(BlockError::Busy {
-                reason: "process memory cannot hold the artifacts.open selection now".to_owned(),
-            })
-        })
+        self.memory.try_charge(bytes).map_err(|_| busy())
+    }
+}
+
+/// `working`, shrunk, or grown, to the `bytes` a selection's returned
+/// content keeps once its working buffers are freed, so the charge moves
+/// on with the content rather than returning while the content lives.
+///
+/// # Errors
+/// Returns a busy host stop when the ledger cannot hold growth now.
+fn kept_charge(mut working: ByteCharge, bytes: u64) -> Result<ByteCharge, ToolError> {
+    match working.bytes().checked_sub(bytes) {
+        Some(freed) => working.shrink(freed),
+        None => working
+            .try_grow(bytes - working.bytes())
+            .map_err(|_| busy())?,
+    }
+    Ok(working)
+}
+
+/// The busy host stop of a selection, or the references issued for it,
+/// process memory cannot hold now, which ends the Agent step for a later
+/// attempt rather than answering the model.
+pub(super) fn busy() -> ToolError {
+    host_stop(BlockError::Busy {
+        reason: "process memory cannot hold the artifacts.open selection now".to_owned(),
+    })
+}
+
+/// Process memory the content one Agent step attempt delivered to its model
+/// holds: the pixels, cells, and text its opens and remote tool images
+/// returned, which the model's conversation keeps until the attempt ends.
+/// Each selection's charge moves here with its content and returns when
+/// the attempt's tool state drops, however the attempt ends.
+#[derive(Debug, Default)]
+pub(super) struct Delivered(std::sync::Mutex<Option<ByteCharge>>);
+
+impl Delivered {
+    /// Keep `charge` until the attempt ends.
+    pub(super) fn keep(&self, charge: ByteCharge) {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.as_mut() {
+            Some(held) => held.merge(charge),
+            None => *held = Some(charge),
+        }
     }
 }
 
@@ -504,12 +601,14 @@ impl Selection<'_> {
 /// Returns a `source_format` refusal for image data that is not base64 or
 /// does not read as its MIME type, an `image_budget` refusal for one that
 /// cannot shrink into its share, and a busy host stop when process memory
-/// cannot hold its decoding now.
+/// cannot hold its decoding now. Each bounded image's charge moves to
+/// `delivered` with it.
 pub(super) fn bound_images(
     media: Vec<MediaRef>,
     result_max_bytes: usize,
     limits: ExtractLimits,
     memory: &ByteLedger,
+    delivered: &Delivered,
 ) -> Result<(Vec<MediaRef>, Vec<String>), ToolError> {
     let share = result_max_bytes / media.len().max(1);
     let mut limitations = Vec::new();
@@ -547,14 +646,17 @@ pub(super) fn bound_images(
             memory,
         }
         .image(ImageSelection::default())?;
+        delivered.keep(selected.charge);
         limitations.extend(selected.limitations);
         bounded.extend(selected.media);
     }
     Ok((bounded, limitations))
 }
 
-/// Room each text unit keeps for the `"reference"` field an exact source's
-/// open attaches after selection: the key and a `ref-<scope>-<index>` ID.
+/// Result room each text unit keeps for the `"reference"` field an exact
+/// source's open attaches after selection: the key and a
+/// `ref-<scope>-<index>` ID. It bounds the serialized result only; the ID's
+/// process memory is charged as it is issued.
 const REFERENCE_BYTES: usize = 64;
 
 /// Where a text open continues: the exact source, next unit, and page size.
@@ -727,7 +829,8 @@ mod tests {
             rest.rows,
             [TableRow {
                 row: 202,
-                cells: vec!["200".to_owned()]
+                cells: vec!["200".to_owned()],
+                reference: None,
             }]
         );
 
@@ -767,15 +870,18 @@ mod tests {
     }
 
     /// A selection charges process memory for its working buffers before
-    /// it allocates them and returns the charge when it ends, whether it
-    /// reads or is refused; a ledger that cannot hold them stops the call
-    /// busy with no content.
+    /// it allocates them, keeps a charge for the content it returns for as
+    /// long as that content lives, and returns everything else when it
+    /// ends, whether it reads or is refused; a ledger that cannot hold the
+    /// buffers stops the call busy with no content, and a PDF is refused
+    /// before its bytes are copied and parsed.
     ///
     /// # Panics
-    /// Panics when a read runs uncharged, a charge outlives its read, or a
-    /// cramped ledger is not busy.
+    /// Panics when a read runs uncharged, returned content is held
+    /// uncharged, a charge outlives its content, a cramped ledger is not
+    /// busy, or a PDF parses before it is admitted.
     #[test]
-    fn selections_charge_working_memory_only_while_they_read() {
+    fn selections_charge_working_memory_and_returned_content() {
         /// A complete one-pixel PNG.
         const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let png = base64::engine::general_purpose::STANDARD
@@ -808,14 +914,68 @@ mod tests {
         let cramped = ByteLedger::new(2 * result_max);
         busy(of(&png, MediaFormat::Png, &cramped).read(crop()));
         busy(of(&csv(3), MediaFormat::Xlsx, &cramped).read(ArtifactSelection::Auto));
+        // Bytes that do not parse as a PDF are refused as unreadable once
+        // parsed, so a busy stop shows the copy was refused first.
+        let pdf = [
+            b"%PDF-1.4 ".as_slice(),
+            &vec![b' '; HostedLimits::default().tool_result_max_bytes],
+        ]
+        .concat();
+        busy(of(&pdf, MediaFormat::Pdf, &ByteLedger::new(pdf.len() as u64)).read(crop()));
         assert_eq!(cramped.used(), 0, "a refused read holds nothing");
 
         let roomy = ByteLedger::new(u64::MAX);
-        let read = of(&png, MediaFormat::Png, &roomy)
-            .read(crop())
-            .expect("the crop reads");
-        assert!(read.media.is_some());
-        assert_eq!(roomy.used(), 0, "the charge returns once the read ends");
+        for (bytes, format, selection) in [
+            (png.clone(), MediaFormat::Png, crop()),
+            (png.clone(), MediaFormat::Png, ArtifactSelection::Auto),
+            (csv(3), MediaFormat::Csv, ArtifactSelection::Auto),
+            (
+                csv(3),
+                MediaFormat::Csv,
+                ArtifactSelection::Text(TextSelection::default()),
+            ),
+        ] {
+            let read = of(&bytes, format, &roomy)
+                .read(selection)
+                .expect("the selection reads");
+            let held = match (&read.media, &read.content) {
+                (Some(media), _) => match &media.source {
+                    MediaSource::Base64 { data, .. } => data.len(),
+                    other => panic!("not inline media: {other:?}"),
+                },
+                (None, OpenedContent::Table(table)) => table
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .chain(&table.columns)
+                    .map(String::len)
+                    .sum(),
+                (None, OpenedContent::Text(text)) => {
+                    text.units.iter().map(|unit| unit.text.len()).sum()
+                }
+                (None, OpenedContent::Image(_)) => panic!("an image without media"),
+            } as u64;
+            assert!(held > 0, "{format} returned content");
+            assert!(
+                roomy.used() >= held,
+                "{format}: {} bytes charged while {held} are returned",
+                roomy.used()
+            );
+            assert_eq!(
+                roomy.used(),
+                read.charge.bytes(),
+                "only the content's charge stays"
+            );
+            let delivered = Delivered::default();
+            delivered.keep(read.charge);
+            assert!(roomy.used() >= held, "the charge moves with the content");
+            drop(delivered);
+            assert_eq!(
+                roomy.used(),
+                0,
+                "the charge returns once the content is released"
+            );
+        }
         let refused =
             of(&png, MediaFormat::Png, &roomy).read(ArtifactSelection::Image(ImageSelection {
                 crop: None,
@@ -826,9 +986,5 @@ mod tests {
             Some("image_page")
         );
         assert_eq!(roomy.used(), 0, "a refused selection returns its charge");
-        of(&csv(3), MediaFormat::Csv, &roomy)
-            .read(ArtifactSelection::Auto)
-            .expect("the table reads");
-        assert_eq!(roomy.used(), 0);
     }
 }

@@ -12,6 +12,7 @@ use std::io::Cursor;
 
 use calamine::{Data, Reader as _, Xlsx};
 use wyrd_spec::MediaFormat;
+use wyrd_spec::verification::execution::Locator;
 
 use crate::{ExtractError, ExtractLimits, zip_guard};
 
@@ -29,6 +30,49 @@ pub struct Image {
 }
 
 impl Image {
+    /// How many pages `bytes` of raster image `format` holds, the pages
+    /// [`Self::decode`] serves and a citation may name: a GIF's frames, a
+    /// TIFF's images, and the one page of a PNG or JPEG. Frame data is
+    /// skipped, never decoded.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for a format that is not a raster image or
+    /// bytes that do not parse as the format.
+    pub fn pages(bytes: &[u8], format: MediaFormat) -> Result<u32, ExtractError> {
+        match format {
+            MediaFormat::Png | MediaFormat::Jpeg => Ok(1),
+            MediaFormat::Gif => {
+                let mut decoder = gif::DecodeOptions::new()
+                    .read_info(bytes)
+                    .map_err(|error| unreadable(format, &error))?;
+                let mut frames = 0_u32;
+                while decoder
+                    .next_frame_info()
+                    .map_err(|error| unreadable(format, &error))?
+                    .is_some()
+                {
+                    frames += 1;
+                }
+                Ok(frames)
+            }
+            MediaFormat::Tiff => {
+                let mut decoder = tiff::decoder::Decoder::new(Cursor::new(bytes))
+                    .map_err(|error| unreadable(format, &error))?;
+                let mut images = 1_u32;
+                while decoder.more_images() {
+                    decoder
+                        .next_image()
+                        .map_err(|error| unreadable(format, &error))?;
+                    images += 1;
+                }
+                Ok(images)
+            }
+            other => Err(ExtractError(format!(
+                "{other} is not a raster image format"
+            ))),
+        }
+    }
+
     /// The width and height one-based page `page` of `bytes` of `format`
     /// decodes to: a PNG's, JPEG's, or GIF's header size, a TIFF page's
     /// declared size, or a PDF page's size rendered at [`PDF_SCALE`].
@@ -472,13 +516,15 @@ impl Image {
 }
 
 /// One bounded run of a CSV table's rows, projected onto named columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableSlice {
     /// Projected header names, in cell order.
     pub columns: Vec<String>,
-    /// Each row's one-based source row number, the header being row 1, and
-    /// its projected cells.
-    pub rows: Vec<(u64, Vec<String>)>,
+    /// Each row's one-based source row number, the header being row 1, the
+    /// location a citation names it by in the file's extracted units (a
+    /// CSV record's first line, or an XLSX row's sheet), and its projected
+    /// cells.
+    pub rows: Vec<(u64, Locator, Vec<String>)>,
     /// The source row the next slice starts at, when one follows.
     pub next_row: Option<u64>,
 }
@@ -522,11 +568,20 @@ impl TableSlice {
                 next_row = Some(row);
                 break;
             }
+            let line = record.position().map_or(row, csv::Position::line);
+            let line = u32::try_from(line).unwrap_or(u32::MAX);
             let cells = positions
                 .iter()
                 .map(|&at| record.get(at).unwrap_or_default().to_owned())
                 .collect();
-            rows.push((row, cells));
+            rows.push((
+                row,
+                Locator::Lines {
+                    start: line,
+                    end: line,
+                },
+                cells,
+            ));
         }
         Ok(Self {
             columns,
@@ -563,14 +618,21 @@ impl TableSlice {
         zip_guard(Cursor::new(bytes), limits)?;
         let mut workbook =
             Xlsx::new(Cursor::new(bytes)).map_err(|error| unreadable(MediaFormat::Xlsx, &error))?;
+        let names = workbook.sheet_names();
+        let index = match sheet {
+            Some(name) => names.iter().position(|named| named == name).unwrap_or(0),
+            None => 0,
+        };
         let name = match sheet {
             Some(name) => name.to_owned(),
-            None => workbook
-                .sheet_names()
+            None => names
                 .into_iter()
                 .next()
                 .ok_or_else(|| ExtractError("the workbook has no sheets".to_owned()))?,
         };
+        // Extraction lists sheets in workbook order, so the sheet's index
+        // locates it; no locator names one row of a sheet.
+        let located = Locator::JsonPointer(format!("/sheets/{index}"));
         let range = workbook
             .worksheet_range(&name)
             .map_err(|error| ExtractError(format!("the workbook has no sheet {name}: {error}")))?;
@@ -603,7 +665,7 @@ impl TableSlice {
                 .iter()
                 .map(|&at| record.get(at).map(text).unwrap_or_default())
                 .collect();
-            rows.push((row, cells));
+            rows.push((row, located.clone(), cells));
         }
         Ok(Self {
             columns,
@@ -733,30 +795,40 @@ mod tests {
     }
 
     /// Table slices project named columns, number source rows from the
-    /// header, and report where the next slice starts.
+    /// header, locate each record by its first line, also past a quoted
+    /// line break, and report where the next slice starts.
     ///
     /// # Panics
-    /// Panics when a slice or refusal differs.
+    /// Panics when a slice or refusal differs, or a row's locator names no
+    /// line of the file.
     #[test]
     fn table_slices_project_and_continue() {
-        let table = b"id,label,score\n1,churn,0.91\n2,stay,0.12\n3,churn,0.77\n";
+        let table = b"id,label,score\n1,churn,0.91\n2,\"st\nay\",0.12\n3,churn,0.77\n";
+        let lines = |line| Locator::Lines {
+            start: line,
+            end: line,
+        };
         let columns = ["score".to_owned(), "id".to_owned()];
         let first = TableSlice::csv(table, Some(&columns), 2, 2).expect("reads");
         assert_eq!(first.columns, columns.to_vec());
         assert_eq!(
             first.rows,
             vec![
-                (2, vec!["0.91".to_owned(), "1".to_owned()]),
-                (3, vec!["0.12".to_owned(), "2".to_owned()]),
+                (2, lines(2), vec!["0.91".to_owned(), "1".to_owned()]),
+                (3, lines(3), vec!["0.12".to_owned(), "2".to_owned()]),
             ]
         );
         assert_eq!(first.next_row, Some(4));
         let rest = TableSlice::csv(table, Some(&columns), 4, 2).expect("reads");
         assert_eq!(
             rest.rows,
-            vec![(4, vec!["0.77".to_owned(), "3".to_owned()])]
+            vec![(4, lines(5), vec!["0.77".to_owned(), "3".to_owned()])]
         );
         assert_eq!(rest.next_row, None);
+        let located = crate::lines(std::str::from_utf8(table).expect("utf-8"));
+        for (_, locator, _) in first.rows.iter().chain(&rest.rows) {
+            assert!(crate::locates(&located, locator), "{locator:?}");
+        }
         assert!(TableSlice::csv(table, Some(&["missing".to_owned()]), 2, 1).is_err());
         assert!(TableSlice::csv(b"", None, 2, 1).is_err());
     }
@@ -799,7 +871,7 @@ mod tests {
     /// patch an earlier one was meant to remove.
     ///
     /// # Panics
-    /// Panics when a later frame keeps a disposed patch.
+    /// Panics when a later frame keeps a disposed patch or the frame count differs.
     #[test]
     fn gif_frames_honour_partial_frame_disposal() {
         let (red, blue, green) = ([255, 0, 0], [0, 0, 255], [0, 255, 0]);
@@ -829,6 +901,10 @@ mod tests {
             gif
         };
 
+        assert_eq!(
+            Image::pages(&gif_of(gif::DisposalMethod::Keep), MediaFormat::Gif),
+            Ok(3)
+        );
         let kept = Image::decode(&gif_of(gif::DisposalMethod::Keep), MediaFormat::Gif, 3, 4)
             .expect("frame 3");
         assert_eq!(kept.pixels, [red, blue, blue, green].concat());
@@ -871,7 +947,7 @@ mod tests {
     /// pixel ceiling.
     ///
     /// # Panics
-    /// Panics when a page's pixels or a refusal differ.
+    /// Panics when a page's pixels, the page count, or a refusal differ.
     #[test]
     fn tiff_pages_are_images() {
         let tiff = sample_file("plot-pages.tiff");
@@ -888,6 +964,7 @@ mod tests {
             );
         }
         assert!(Image::decode(&tiff, MediaFormat::Tiff, 2, 7).is_err());
+        assert_eq!(Image::pages(&tiff, MediaFormat::Tiff), Ok(2));
         assert!(Image::decode(b"II*\0garbage", MediaFormat::Tiff, 1, 8).is_err());
     }
 
@@ -933,7 +1010,8 @@ mod tests {
     }
 
     /// A sheet reads as a table: its first row names the columns, an empty
-    /// header by its letter, and cells read as their cached values.
+    /// header by its letter, cells read as their cached values, and each
+    /// row is located by its sheet in the workbook's extraction.
     ///
     /// # Panics
     /// Panics when the fixture is missing or a slice differs.
@@ -946,16 +1024,30 @@ mod tests {
         .expect("fixture");
         let limits = ExtractLimits::default();
         let sheet = TableSlice::xlsx(&book, &limits, Some("Refunds"), None, 2, 2).expect("reads");
+        let output = crate::Extraction::new(&limits)
+            .run(&book, MediaFormat::Xlsx)
+            .expect("extracts");
+        let wyrd_spec::card::verifier::extract::ExtractOutput::Xlsx { sheets } = &output else {
+            panic!("not a workbook");
+        };
+        let index = sheets
+            .iter()
+            .position(|sheet| sheet.name == "Refunds")
+            .expect("the sheet extracts");
+        let located = Locator::JsonPointer(format!("/sheets/{index}"));
+        assert!(crate::locates(&crate::units(&output, &book), &located));
         assert_eq!(sheet.columns, ["Days", "B", "C", "D"]);
         assert_eq!(
             sheet.rows,
             vec![
                 (
                     2,
+                    located.clone(),
                     vec![String::new(), "30".to_owned(), String::new(), String::new()]
                 ),
                 (
                     3,
+                    located,
                     vec![
                         String::new(),
                         String::new(),

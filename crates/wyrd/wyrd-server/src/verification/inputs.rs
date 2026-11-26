@@ -573,7 +573,8 @@ impl<'q> InputResolver<'q> {
 
     /// One published result's application Run and outcome, decoded as `O`:
     /// the verdict from its summary, requirements and steps from its output
-    /// record, and evidence resolved from its execution's input record. A
+    /// record, and evidence resolved from its execution's input record,
+    /// beside the attachment and consumed slots the output record holds. A
     /// compact `O` skips the stored checks, steps, and evidence; a
     /// descriptive one keeps them in their authored form. Neither compiles a
     /// Prompt. `None` until all three records and every group source are
@@ -606,13 +607,19 @@ impl<'q> InputResolver<'q> {
             inputs: variant(batch, "inputs", 0)?,
             activation: Value::Null,
         };
-        let Some(evidence) = self.evidence(&row).await? else {
+        let Some(mut evidence) = self.evidence(&row).await? else {
             return Ok(None);
         };
         let mut outcome = variant(batch, "output", 0)?;
         let Value::Object(fields) = &mut outcome else {
             return Err(invalid("output is not an object".to_owned()));
         };
+        if let Some(added) = fields.remove("evidence") {
+            let added: BTreeMap<SlotName, InputDeclaration> = decode(added)?;
+            for (slot, original) in added {
+                evidence.entry(slot).or_insert(original);
+            }
+        }
         fields.insert(
             "verdict".to_owned(),
             Value::String(text(batch, "verdict", 0)?),

@@ -387,6 +387,11 @@ pub struct OpenedImage {
     pub height: u32,
     /// MIME type of the delivered media.
     pub mime_type: String,
+    /// The evidence reference a Verdict cites the selected page or crop by,
+    /// issued when the source is an exact Artifact original; absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// Ordered cells of a bounded run of data rows.
@@ -409,6 +414,10 @@ pub struct TableRow {
     pub row: u64,
     /// Cell text in [`OpenedTable::columns`] order.
     pub cells: Vec<String>,
+    /// The evidence reference a Verdict cites this row by, issued when the
+    /// source is an exact Artifact original; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 #[cfg(test)]

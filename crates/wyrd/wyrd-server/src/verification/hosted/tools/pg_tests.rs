@@ -79,6 +79,7 @@ async fn invocation(caller: Caller, limits: HostedLimits) -> Invocation {
         envelopes: Envelopes::default(),
         references: EvidenceReferences::new(),
         external: Arc::default(),
+        delivered: Arc::default(),
     }
 }
 
@@ -711,5 +712,260 @@ fn code_workspace_wait_obeys_operation_deadline() {
             matches!(&spent, BlockError::Terminal { reason } if reason.contains("budget is spent")),
             "{spent}"
         );
+    });
+}
+
+/// What `artifacts.open` returns stays charged to process memory while the
+/// attempt's session keeps it for the model, after the call returns, and
+/// the charge returns when the session drops, as it does whether the
+/// attempt succeeds, fails, or is cancelled.
+///
+/// # Panics
+/// Panics when the open fails, its content is held uncharged, or the
+/// charge outlives the session, including a cancelled attempt's.
+#[test]
+fn opened_content_stays_charged_until_the_session_drops() {
+    wyrd_runtime::runtime().block_on(async {
+        let invocation = invocation(
+            caller([Permission::tool_invoke(BuiltinTool::ArtifactsOpen)]),
+            HostedLimits::default(),
+        )
+        .await;
+        let memory = invocation.evidence.memory().clone();
+        let output = invocation
+            .content(
+                BuiltinTool::ArtifactsOpen,
+                None,
+                json!({"source": {"workspace": {"path": "/inputs/notes.txt"}}, "selection": {"text": {}}}),
+                None,
+            )
+            .await
+            .expect("the workspace file opens");
+        assert_eq!(output.value["content"]["text"]["units"][1]["text"], "beta");
+        let held = memory.used();
+        assert!(held >= "alphabeta".len() as u64, "{held} bytes charged");
+        drop(output);
+        assert_eq!(
+            memory.used(),
+            held,
+            "the model's conversation still holds the content"
+        );
+        drop(invocation);
+        assert_eq!(memory.used(), 0, "the charge returns with the session");
+
+        // A cancelled attempt drops its session mid-run, returning the charge.
+        let session = self::invocation(
+            caller([Permission::tool_invoke(BuiltinTool::ArtifactsOpen)]),
+            HostedLimits::default(),
+        )
+        .await;
+        let memory = session.evidence.memory().clone();
+        let (opened, held) = tokio::sync::oneshot::channel();
+        let attempt = tokio::spawn(async move {
+            let output = session
+                .content(
+                    BuiltinTool::ArtifactsOpen,
+                    None,
+                    json!({"source": {"workspace": {"path": "/inputs/notes.txt"}}, "selection": {"text": {}}}),
+                    None,
+                )
+                .await
+                .expect("the workspace file opens");
+            drop(output);
+            opened.send(()).expect("the test waits for the open");
+            std::future::pending::<()>().await;
+        });
+        held.await.expect("the attempt opened the file");
+        assert!(memory.used() > 0, "the running attempt holds the content");
+        attempt.abort();
+        assert!(attempt.await.expect_err("the attempt was cancelled").is_cancelled());
+        assert_eq!(memory.used(), 0, "the charge returns when the attempt is cancelled");
+    });
+}
+
+/// An exact original's image, table, or text open keeps the reference IDs
+/// its result returns charged with the content they accompany, beside the
+/// citations the workspace stores for them, and every repeated open adds
+/// its own; a ledger with room for a stored citation but not its ID is
+/// refused busy, with no reference issued or charge left behind.
+///
+/// # Panics
+/// Panics when a returned ID is uncharged, a stored citation is omitted or
+/// charged twice, a cramped ledger issues a reference or is not busy, or a
+/// charge outlives the session.
+#[test]
+fn citable_results_charge_their_returned_references() {
+    use wyrd_spec::registry::{
+        ArtifactSelection, Crop, ImageSelection, TableSelection, TextSelection,
+    };
+
+    /// A complete one-pixel PNG.
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let png =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PIXEL).expect("base64");
+    let csv = b"n,label\n1,a\n2,b\n3,c\n".to_vec();
+    let original: ArtifactFileRef = serde_json::from_value(json!({
+        "card": {"kind": "Artifact", "name": "desk", "version": "1.0.0"},
+        "path": "data",
+    }))
+    .expect("an exact original");
+    let ids = |content: &OpenedContent| -> Vec<Option<String>> {
+        match content {
+            OpenedContent::Image(image) => vec![image.reference.clone()],
+            OpenedContent::Table(table) => {
+                table.rows.iter().map(|row| row.reference.clone()).collect()
+            }
+            OpenedContent::Text(text) => text
+                .units
+                .iter()
+                .map(|unit| unit.reference.clone())
+                .collect(),
+        }
+    };
+    let busy = |result: Result<(), ToolError>| match result {
+        Err(ToolError::Invocation { cause, .. }) => assert!(
+            cause
+                .as_ref()
+                .and_then(|cause| cause.downcast_ref::<BlockError>())
+                .is_some_and(|cause| matches!(cause, BlockError::Busy { .. })),
+            "{cause:?}"
+        ),
+        other => panic!("a cramped ledger issued references: {other:?}"),
+    };
+
+    wyrd_runtime::runtime().block_on(async {
+        let limits = HostedLimits::default();
+        for (bytes, format, selection) in [
+            (
+                png.clone(),
+                MediaFormat::Png,
+                ArtifactSelection::Image(ImageSelection {
+                    crop: Some(Crop {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    }),
+                    page: None,
+                }),
+            ),
+            (
+                csv.clone(),
+                MediaFormat::Csv,
+                ArtifactSelection::Table(TableSelection::default()),
+            ),
+            (
+                csv.clone(),
+                MediaFormat::Csv,
+                ArtifactSelection::Text(TextSelection::default()),
+            ),
+        ] {
+            let resources = wyrd_runtime::resources::ProcessResources::new(
+                std::num::NonZeroUsize::MIN,
+                1 << 40,
+                4 << 30,
+            );
+            let memory = resources.memory().clone();
+            let session = invocation(caller([Permission::tool_invoke_any()]), limits).await;
+            let workspace = Workspaces::new(limits, &resources, std::env::temp_dir())
+                .open(&BTreeMap::new(), &session.evidence)
+                .await
+                .expect("an empty workspace opens");
+            let session = Invocation {
+                workspace: Some(Arc::new(workspace)),
+                ..session
+            };
+            let slot = session.evidence.consume(&original.card, &original.path);
+            let stored = (std::mem::size_of::<Citation>() + slot.as_str().len()) as u64;
+            let read = || {
+                Selection {
+                    bytes: &bytes,
+                    sha256: Sha256Hex::digest(&bytes),
+                    format: Some(format),
+                    result_max_bytes: limits.tool_result_max_bytes,
+                    limits: limits.extract(),
+                    memory: &memory,
+                }
+                .read(selection.clone())
+                .expect("the selection reads")
+            };
+
+            // Each open's IDs grow its content charge, held until the
+            // session drops, beside one stored citation per ID.
+            let mut expected = 0;
+            let mut seen = BTreeSet::new();
+            for _ in 0..2 {
+                let selected = read();
+                let (mut content, mut charge) = (selected.content, selected.charge);
+                let selected_bytes = charge.bytes();
+                session
+                    .cite(&original, &mut content, &selected.located, &mut charge)
+                    .expect("the references are issued");
+                let issued: Vec<String> = ids(&content)
+                    .into_iter()
+                    .map(|id| id.expect("every citable part is referenced"))
+                    .collect();
+                let id_bytes = issued.iter().map(String::len).sum::<usize>() as u64;
+                assert_eq!(
+                    charge.bytes(),
+                    selected_bytes + id_bytes,
+                    "{format}: the returned IDs are charged with the content"
+                );
+                expected += charge.bytes() + issued.len() as u64 * stored;
+                session.delivered.keep(charge);
+                assert_eq!(
+                    memory.used(),
+                    expected,
+                    "{format}: content, IDs, and stored citations are each charged once"
+                );
+                assert!(
+                    issued.into_iter().all(|id| seen.insert(id)),
+                    "IDs are fresh"
+                );
+            }
+            drop(session);
+            assert_eq!(
+                memory.used(),
+                0,
+                "{format}: every charge returns with the session"
+            );
+
+            // Room for the content and one stored citation, but not its ID.
+            let session = invocation(caller([Permission::tool_invoke_any()]), limits).await;
+            let workspace = Workspaces::new(limits, &resources, std::env::temp_dir())
+                .open(&BTreeMap::new(), &session.evidence)
+                .await
+                .expect("an empty workspace opens");
+            let session = Invocation {
+                workspace: Some(Arc::new(workspace)),
+                ..session
+            };
+            let selected = read();
+            let (mut content, mut charge) = (selected.content, selected.charge);
+            let filler = memory
+                .try_charge(memory.limit() - memory.used() - stored)
+                .expect("the filler fits");
+            busy(session.cite(&original, &mut content, &selected.located, &mut charge));
+            assert!(
+                ids(&content).iter().all(Option::is_none),
+                "{format}: no ID is copied into refused content"
+            );
+            assert_eq!(
+                memory.used(),
+                filler.bytes() + charge.bytes(),
+                "{format}: the refused ID's stored citation is not kept"
+            );
+            drop(filler);
+            session
+                .cite(&original, &mut content, &selected.located, &mut charge)
+                .expect("the references are issued once memory frees");
+            let first = ids(&content)[0].clone().expect("referenced");
+            assert!(
+                first.ends_with("-1"),
+                "{format}: the refusal issued nothing before {first}"
+            );
+            drop((charge, content, session));
+            assert_eq!(memory.used(), 0, "{format}: a refused issue holds nothing");
+        }
     });
 }

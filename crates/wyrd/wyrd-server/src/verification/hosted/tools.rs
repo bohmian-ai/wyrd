@@ -44,6 +44,7 @@ use vala_verify::blocks::{
     ToolLimits, ToolSession, hold_permit, tool_error,
 };
 use wyrd_runtime::Permission;
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection};
 use wyrd_spec::error::WyrdError;
@@ -53,15 +54,17 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactFile, ArtifactFileRef, ArtifactSource, DownloadArtifactRequest, DownloadedArtifact,
     ExternalFile, ListArtifactFilesRequest, ListArtifactFilesResponse, ListCardsRequest,
-    OpenArtifactRequest, OpenArtifactResult, OpenedContent, ReadKind, TextUnit,
+    OpenArtifactRequest, OpenArtifactResult, OpenedContent, ReadKind,
 };
 use wyrd_spec::verification::execution::Producer;
-use wyrd_spec::verification::execution::{Citation, InputDeclaration};
+use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator};
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
 use super::evidence::{Loaded, StoredFile, TenantEvidence, stored_digest, stored_format};
-use super::inspection::{Selection, bound_images, decode_cursor, encode_cursor, page, refused};
+use super::inspection::{
+    Delivered, Selection, bound_images, busy, decode_cursor, encode_cursor, page, refused,
+};
 use super::publications::{Publications, PublishCall};
 use super::sandbox::Sandbox;
 use super::workspace::{OpenedFile, Search, View, Workspace, Workspaces};
@@ -273,6 +276,7 @@ impl AgentToolset for HostedTools {
             work: TaskTracker::new(),
             envelopes: self.envelopes.clone(),
             external: Arc::default(),
+            delivered: Arc::default(),
         });
         let registry = ToolRegistry::new();
         for &tool in tools {
@@ -363,6 +367,9 @@ struct Invocation {
     evidence: Arc<TenantEvidence>,
     /// Files registered MCP servers returned to this attempt.
     external: Arc<ExternalFiles>,
+    /// Process memory the content this attempt delivered to its model
+    /// holds, returned with the session.
+    delivered: Arc<Delivered>,
 }
 
 impl Invocation {
@@ -768,12 +775,13 @@ impl Invocation {
                 .read(selection)
             })
             .await??;
-        let mut content = selected.content;
+        let (mut content, mut charge) = (selected.content, selected.charge);
         let mut limitations = selected.limitations;
         limitations.extend(unretained.map(str::to_owned));
-        if let (Some(original), OpenedContent::Text(text)) = (&original, &mut content) {
-            self.cite_units(original, &mut text.units)?;
+        if let Some(original) = &original {
+            self.cite(original, &mut content, &selected.located, &mut charge)?;
         }
+        self.delivered.keep(charge);
         let value = to_value(Ok(OpenArtifactResult {
             source: request.source,
             original,
@@ -792,28 +800,54 @@ impl Invocation {
         })
     }
 
-    /// Issue each text unit of exact Artifact file `original` the reference
-    /// a Verdict cites it by: the unit's locator under the slot
-    /// [`TenantEvidence::consume`] admits for the file, so the check accepts
-    /// the citation and the outcome records the original it names.
+    /// Issue each citable part of `content`, read from exact Artifact file
+    /// `original`, the reference a Verdict cites it by: the image's page or
+    /// crop, each table row, or each text unit, at its `located` location,
+    /// under the slot [`TenantEvidence::consume`] admits for the file, so
+    /// the check accepts the citation and the outcome records the original
+    /// it names. `charge`, the content's, grows by each reference ID before
+    /// the ID is copied into `content`, so the returned IDs stay charged with
+    /// the content they accompany; the citation the attempt stores for each
+    /// is charged apart, by the workspace that keeps it.
     ///
     /// # Errors
     /// Returns a busy host stop when process memory cannot hold another
-    /// reference; units already referenced keep theirs.
-    fn cite_units(
+    /// reference or its ID, issuing neither; parts already referenced keep
+    /// theirs, and `content` must then not be delivered.
+    fn cite(
         &self,
         original: &ArtifactFileRef,
-        units: &mut [TextUnit],
+        content: &mut OpenedContent,
+        located: &[Locator],
+        charge: &mut ByteCharge,
     ) -> Result<(), ToolError> {
         let slot = self.evidence.consume(&original.card, &original.path);
-        for unit in units {
+        let references: Vec<&mut Option<String>> = match content {
+            OpenedContent::Image(image) => vec![&mut image.reference],
+            OpenedContent::Table(table) => table
+                .rows
+                .iter_mut()
+                .map(|row| &mut row.reference)
+                .collect(),
+            OpenedContent::Text(text) => text
+                .units
+                .iter_mut()
+                .map(|unit| &mut unit.reference)
+                .collect(),
+        };
+        for (reference, locator) in references.into_iter().zip(located) {
             let citation = Citation {
                 slot: slot.clone(),
-                locator: Some(unit.locator.clone()),
+                locator: Some(locator.clone()),
                 quote: None,
             };
+            let mut refused = false;
             let emit = |id: &str| {
-                unit.reference = Some(id.to_owned());
+                if charge.try_grow(id.len() as u64).is_err() {
+                    refused = true;
+                    return false;
+                }
+                *reference = Some(id.to_owned());
                 true
             };
             match &self.workspace {
@@ -823,6 +857,9 @@ impl Invocation {
                 None => {
                     self.references.issue_with(&citation, emit);
                 }
+            }
+            if refused {
+                return Err(busy());
             }
         }
         Ok(())
@@ -910,12 +947,14 @@ impl Invocation {
         let memory = self.evidence.memory().clone();
         let (files, file_max_bytes) = (Arc::clone(&self.external), self.limits.file_max_bytes);
         let (mcp, tool) = (card.clone(), id.tool.clone());
+        let delivered = Arc::clone(&self.delivered);
         self.blocking(None, move || {
             remote_output(
                 result,
                 result_max_bytes,
                 limits,
                 &memory,
+                &delivered,
                 |uri, mime_type, bytes| {
                     files.admit(Resource {
                         memory: &memory,
@@ -1640,7 +1679,8 @@ pub(super) fn host_stop(error: BlockError) -> ToolError {
 /// older clients, which adds nothing and is not repeated. A result with
 /// resources is that object with `files`, the admitted [`ExternalFile`]s,
 /// and never carries their bytes. What bounding an image could not show,
-/// such as a downscale, joins the text.
+/// such as a downscale, joins the text. Each bounded image's memory charge
+/// moves to `delivered`, which holds it while the model keeps the image.
 ///
 /// # Errors
 /// Returns the server's own text when it reports a tool failure, a refusal
@@ -1652,6 +1692,7 @@ fn remote_output(
     result_max_bytes: usize,
     limits: wyrd_loader::ExtractLimits,
     memory: &wyrd_runtime::resources::ByteLedger,
+    delivered: &Delivered,
     mut admit: impl FnMut(String, Option<String>, Vec<u8>) -> Result<ExternalFile, ToolError>,
 ) -> Result<ToolOutput, ToolError> {
     let mut text = String::new();
@@ -1723,7 +1764,7 @@ fn remote_output(
     if result.is_error == Some(true) {
         return Err(invocation(text));
     }
-    let (media, limitations) = bound_images(media, result_max_bytes, limits, memory)?;
+    let (media, limitations) = bound_images(media, result_max_bytes, limits, memory, delivered)?;
     for limitation in limitations {
         if !text.is_empty() {
             text.push('\n');
@@ -1773,7 +1814,7 @@ struct Admitted {
     /// The bytes the server returned.
     bytes: Arc<Vec<u8>>,
     /// Holds the bytes' process memory while the file stays admitted.
-    _charge: wyrd_runtime::resources::ByteCharge,
+    _charge: ByteCharge,
 }
 
 /// One embedded resource a registered server's tool returned, with what
@@ -1969,6 +2010,7 @@ mod tests {
                 HostedLimits::default().tool_result_max_bytes,
                 HostedLimits::default().extract(),
                 &wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+                &Delivered::default(),
                 |_, _, _| unreachable!("these results carry no resource"),
             )
         };
@@ -2052,6 +2094,7 @@ mod tests {
                 HostedLimits::default().tool_result_max_bytes,
                 HostedLimits::default().extract(),
                 memory,
+                &Delivered::default(),
                 |uri, mime_type, bytes| {
                     files.admit(Resource {
                         memory,

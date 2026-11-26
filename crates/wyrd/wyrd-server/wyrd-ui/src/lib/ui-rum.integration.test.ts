@@ -1,0 +1,571 @@
+/**
+ * Real-browser RUM journeys. A customer shop served from loopback loads the
+ * published `wyrd-ai/browser` build in Chromium and relays its batches through
+ * its own backend, which ingests them as the shop's Service with the Node SDK.
+ * The production BFF (`node build`) then shows what a real Wyrd server over
+ * repository Postgres stored, and a counting hop between the BFF and the
+ * server pins the RUM reads each page load issues. Nothing here mocks the
+ * server, the relay, or the BFF.
+ */
+import { execFileSync, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { chromium, type Browser, type Page } from 'playwright';
+import { expect, vi } from 'vitest';
+import { serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
+import { Rum, WyrdClient, WyrdError, type RumBatch, type RumEvent } from 'wyrd-ai';
+import type { BrowserRum, RumDiagnostics } from 'wyrd-ai/browser';
+import { exportOtlp } from '$lib/ui-signals.integration';
+
+vi.setConfig({ testTimeout: 300_000 });
+
+/** The fixture tenant's key, the tenant the shop's Service and its readers live in. */
+const TENANT = 'test-tenant-1';
+/** The shop's RUM application. */
+const APP = 'shop';
+/** The published browser build and the one dependency it imports. */
+const SDK_DIST = resolve('../../../../sdks/wyrd-sdk-ts/wyrd/dist');
+const WEB_VITALS = resolve('../../../../sdks/wyrd-sdk-ts/wyrd/node_modules/web-vitals/dist/web-vitals.js');
+/** The shop's minified script: `add` reads a property of an undefined argument. */
+const APP_JS = 'function add(a,b){return a.b.c}\n';
+/** The private map of `APP_JS` the shop's CI uploads; it names `src/math.ts`. */
+const MAP = '{"version":3,"sources":["src/math.ts"],"sourceRoot":"webpack://","names":["add"],"mappings":"AAAA,UAAAA,iBACE;","sourcesContent":["secret source"]}';
+/** Values the shop's page holds that collection must never carry. */
+const SECRETS = ['cookie-secret', 'form-secret', 'body-secret', 'query-secret', 'token-secret'];
+
+declare global {
+  interface Window {
+    wyrd: typeof import('wyrd-ai/browser');
+    rum: BrowserRum;
+  }
+}
+
+/** A free loopback port, so a server's URL is known before it starts. */
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer().listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      probe.close(() => (typeof address === 'object' && address ? resolve(address.port) : reject(new Error('no port'))));
+    });
+  });
+}
+
+/** Listen with `handler` on a free loopback port. */
+async function listen(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+  const server = createHttpServer(handler);
+  const port = await freePort();
+  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${port}`, stop: () => server.close() };
+}
+
+/** A request's whole body. */
+async function body(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}
+
+/** The production BFF build in front of `serverUrl`; resolves once it listens. */
+async function startBff(serverUrl: string): Promise<{ url: string; stop: () => void }> {
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const child = spawn('node', ['build'], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ORIGIN: url, WYRD_SERVER_URL: serverUrl },
+    stdio: ['ignore', 'pipe', 'inherit']
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.on('data', (chunk: Buffer) => /Listening on/.test(chunk.toString()) && resolve());
+    child.once('exit', (code) => reject(new Error(`the BFF exited with ${code} before listening`)));
+  });
+  return { url, stop: () => child.kill() };
+}
+
+/** A loopback hop to `target` that records the method and path of every request it forwards. */
+async function countingHop(target: string) {
+  const seen: string[] = [];
+  const hop = await listen((req, res) => {
+    seen.push(`${req.method} ${new URL(req.url ?? '/', target).pathname}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  return {
+    ...hop,
+    /** The RUM reads forwarded since the last call, in order. */
+    take(): string[] {
+      const rum = seen.filter((each) => each.includes('/v1/rum/'));
+      seen.length = 0;
+      return rum;
+    }
+  };
+}
+
+/** One request the shop's backend or the third party received. */
+type Received = { readonly method: string; readonly path: string; readonly headers: IncomingHttpHeaders };
+
+/**
+ * The customer's shop: its page, its published browser build, its API, and
+ * its same-origin RUM relay, which ingests each batch as the shop's Service.
+ * `relay` is `down` to answer 503, or `hung` to hold each batch until it is
+ * set back to `up`. An `/api/` request carrying `traceparent` continues that
+ * trace in the shop's backend span, exported over OTLP.
+ */
+async function startShop(rum: Rum, exportSpan: (traceparent: string) => Promise<void>) {
+  const batches: RumBatch[] = [];
+  const api: Received[] = [];
+  const held: (() => void)[] = [];
+  const shop = {
+    relay: 'up' as 'up' | 'down' | 'hung',
+    batches,
+    api,
+    setRelay(next: 'up' | 'down' | 'hung') {
+      shop.relay = next;
+      if (next !== 'hung') for (const release of held.splice(0)) release();
+    }
+  };
+  const page = `<!doctype html><html><head><title>Shop</title>
+<script type="importmap">{"imports":{"web-vitals":"/vendor/web-vitals.js"}}</script>
+<script src="/assets/app.js"></script>
+<script type="module">import * as wyrd from '/sdk/browser.js'; window.wyrd = wyrd;</script>
+</head><body><h1>Shop</h1><p>A page with enough text to paint a contentful element.</p>
+<form><label>Card <input id="card" name="card"></label></form><button id="buy" type="button">Buy</button></body></html>`;
+  const served = await listen(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://shop');
+    if (req.method === 'POST' && url.pathname === '/rum') {
+      const batch = JSON.parse((await body(req)).toString()) as RumBatch;
+      batches.push(batch);
+      if (shop.relay === 'hung') await new Promise<void>((release) => held.push(release));
+      if (shop.relay !== 'up') return void res.writeHead(503).end();
+      try {
+        const receipt = await rum.ingest(APP, batch);
+        res.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+      } catch (cause) {
+        res.writeHead(cause instanceof WyrdError ? cause.status : 502).end();
+      }
+      return;
+    }
+    if (url.pathname.startsWith('/api/')) {
+      await body(req);
+      api.push({ method: req.method ?? '', path: url.pathname, headers: req.headers });
+      const traceparent = req.headers.traceparent;
+      if (typeof traceparent === 'string') await exportSpan(traceparent);
+      return void res.writeHead(url.pathname === '/api/fail' ? 500 : 200, { 'content-type': 'application/json' }).end('{"ok":true}');
+    }
+    if (url.pathname.startsWith('/sdk/')) return void res.writeHead(200, { 'content-type': 'text/javascript' }).end(readFileSync(join(SDK_DIST, url.pathname.slice('/sdk/'.length))));
+    if (url.pathname === '/vendor/web-vitals.js') return void res.writeHead(200, { 'content-type': 'text/javascript' }).end(readFileSync(WEB_VITALS));
+    if (url.pathname === '/assets/app.js') return void res.writeHead(200, { 'content-type': 'text/javascript' }).end(APP_JS);
+    res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+  });
+  return Object.assign(shop, served);
+}
+
+/** A third-party origin the shop's page calls; it records what it was sent. */
+async function startThirdParty() {
+  const received: Received[] = [];
+  const served = await listen((req, res) => {
+    received.push({ method: req.method ?? '', path: new URL(req.url ?? '/', 'http://third').pathname, headers: req.headers });
+    res.writeHead(200, { 'access-control-allow-origin': '*', 'content-type': 'text/plain' }).end('ok');
+  });
+  return { ...served, received };
+}
+
+/** One browser signed in to the fixture tenant with `apiKey` through the API-key page. */
+async function signIn(browser: Browser, base: string, apiKey: string): Promise<Page> {
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(`${base}/t/${TENANT}/login/api-key`);
+  await page.getByLabel('API key').fill(apiKey);
+  await page.getByRole('button', { name: 'Sign in with API key' }).click();
+  await page.waitForURL(`${base}/t/${TENANT}`);
+  return page;
+}
+
+/** The shop's page in a fresh browser context, its module build loaded. */
+async function openShop(browser: Browser, url: string, init?: () => void): Promise<{ page: Page; loaded: string[] }> {
+  const context = await browser.newContext();
+  if (init) await context.addInitScript(init);
+  const page = await context.newPage();
+  const loaded: string[] = [];
+  page.on('request', (request) => loaded.push(request.url()));
+  await page.goto(url);
+  await page.waitForFunction(() => 'wyrd' in window);
+  return { page, loaded };
+}
+
+/** Every event the relay received, in arrival order. */
+const relayed = (batches: readonly RumBatch[]) => batches.flatMap((batch) => batch.events);
+
+/** Wait until `page`'s collector has delivered at least `count` events. */
+const delivered = (page: Page, count: number) => page.waitForFunction((n) => window.rum.diagnostics().delivered >= n, count);
+
+let built = false;
+
+/** Builds the production BFF once for the file; a running host never sees its build replaced. */
+const buildUi = () => {
+  if (built) return;
+  execFileSync('pnpm', ['exec', 'vite', 'build'], { stdio: 'inherit', env: { ...process.env, VITEST: '' } });
+  built = true;
+};
+
+/** The built BFF behind a counting hop, a browser, the shop with its relay and third party, and the shop's readers. */
+const test = serverTest().extend<{
+  ui: {
+    base: string;
+    browser: Browser;
+    hop: Awaited<ReturnType<typeof countingHop>>;
+    shop: Awaited<ReturnType<typeof startShop>>;
+    third: Awaited<ReturnType<typeof startThirdParty>>;
+    rum: Rum;
+    adminKey: string;
+    analystKey: string;
+    viewerKey: string;
+    emptyKey: string;
+    flush: () => void;
+  };
+}>({
+  ui: [
+    async ({ server }, use) => {
+      buildUi();
+      const adminKey = server.bootstrapService(['admin'], APP);
+      const analystKey = server.scopedApiKey('rum_analyst', ['cards:read', 'bifrost_query:read']);
+      const viewerKey = server.scopedApiKey('rum_viewer', ['cards:read']);
+      const emptyKey = server.bootstrapServiceInTenant(server.seedTenant('rum-empty'), ['admin'], 'rum_empty_admin');
+      const rum = await Rum.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
+      await rum.putApplication(APP, { service: APP, environments: ['production'] });
+      await rum.uploadSource(APP, { release: '1.0.0', minified_path: '/assets/app.js', debug_id: null }, new TextEncoder().encode(MAP));
+      const exportSpan = async (traceparent: string) => {
+        const [, traceId, parentSpanId] = traceparent.split('-');
+        const start = BigInt(Date.now()) * 1_000_000n;
+        await exportOtlp(server, adminKey, '/v1/traces', {
+          resourceSpans: [
+            {
+              resource: { attributes: [{ key: 'service.name', value: { stringValue: APP } }] },
+              scopeSpans: [
+                {
+                  scope: { name: 'shop-backend' },
+                  spans: [{ traceId, spanId: crypto.randomUUID().replaceAll('-', '').slice(0, 16), parentSpanId, name: 'GET /api/cart', kind: 2, startTimeUnixNano: String(start), endTimeUnixNano: String(start + 2_000_000n), status: { code: 1 } }]
+                }
+              ]
+            }
+          ]
+        });
+      };
+      const shop = await startShop(rum, exportSpan);
+      const third = await startThirdParty();
+      const hop = await countingHop(server.baseUrl);
+      const bff = await startBff(hop.url);
+      const browser = await chromium.launch();
+      try {
+        await use({ base: bff.url, browser, hop, shop, third, rum, adminKey, analystKey, viewerKey, emptyKey, flush: () => server.flushBifrost() });
+      } finally {
+        await browser.close();
+        bff.stop();
+        hop.stop();
+        shop.stop();
+        third.stop();
+      }
+    },
+    { scope: 'file' }
+  ]
+});
+
+/** Full-page screenshots of `url` in light and dark at desktop and phone widths, as `rum-<name>-<mode>-<width>.png`, when `WYRD_UI_CAPTURE_DIR` is set. */
+async function capture(page: Page, url: string, name: string) {
+  const shots = process.env.WYRD_UI_CAPTURE_DIR;
+  if (!shots) return;
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const mode of ['light', 'dark'] as const) {
+      await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url }]);
+      await page.goto(url, { waitUntil: 'networkidle' });
+      await page.screenshot({ path: join(shots, `rum-${name}-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+}
+
+test('a shop collects through its relay and the explorer reads sessions, errors, traces and performance', async ({ ui }) => {
+  const { page: shopPage, loaded } = await openShop(ui.browser, `${ui.shop.url}/?token=token-secret`);
+  await shopPage.evaluate(() => {
+    document.cookie = 'shop_session=cookie-secret';
+    window.rum = window.wyrd.initBrowserRum({
+      endpoint: '/rum',
+      release: '1.0.0',
+      environment: 'production',
+      traceTargets: [{ origin: location.origin, pathPrefix: '/api/' }],
+      batch: { flushIntervalMs: 60_000 }
+    });
+  });
+  await shopPage.locator('#card').fill('form-secret');
+  await shopPage.locator('#buy').click();
+  await shopPage.evaluate(async (third) => {
+    await fetch('/api/cart', { method: 'POST', body: 'card=body-secret' });
+    await new Promise((done) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '/api/cart?coupon=query-secret');
+      xhr.onloadend = done;
+      xhr.send();
+    });
+    await fetch(`${third}/pixel`);
+    await fetch('/api/fail').catch(() => undefined);
+    history.pushState({}, '', '/checkout');
+    window.rum.addAction('checkout', { durationMs: 12 });
+    setTimeout(() => (window as unknown as { add: (a?: unknown) => unknown }).add());
+    void Promise.reject(new Error('payment declined'));
+    await new Promise((done) => setTimeout(done, 100));
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    await window.rum.flush();
+  }, ui.third.url);
+  await delivered(shopPage, 1);
+  const diagnostics: RumDiagnostics = await shopPage.evaluate(() => window.rum.diagnostics());
+  expect([diagnostics.state, diagnostics.sampled, diagnostics.queued, diagnostics.in_flight, diagnostics.last_failure]).toEqual(['started', true, 0, 0, null]);
+
+  // Only the shop's own origin served the page: the browser build and its one dependency, no native addon, no Wyrd server.
+  const scripts = loaded.filter((url) => url.endsWith('.js')).map((url) => new URL(url).pathname);
+  expect(scripts.sort()).toEqual(['/assets/app.js', '/sdk/browser.js', '/vendor/web-vitals.js']);
+  expect(loaded.every((url) => url.startsWith(ui.shop.url) || url.startsWith(ui.third.url))).toBe(true);
+
+  // Views, fetch and XHR resources, an uncaught error, an unhandled rejection, a named action and vitals arrived; nothing private did.
+  const events = relayed(ui.shop.batches);
+  const text = JSON.stringify(ui.shop.batches);
+  for (const secret of SECRETS) expect(text).not.toContain(secret);
+  expect(ui.shop.batches.every((batch) => batch.sdk.name === 'wyrd-ai/browser' && batch.sample_rate === 1)).toBe(true);
+  const views = events.flatMap((event) => (event.kind === 'view' ? [[event.view.name, event.view.loading_type]] : []));
+  expect(views).toEqual([
+    ['/', 'initial'],
+    ['/checkout', 'route_change']
+  ]);
+  const resources = events.flatMap((event) => (event.kind === 'resource' ? [event.resource] : []));
+  expect(resources.map((each) => [each.initiator, each.method, each.url, each.status_code])).toEqual([
+    ['fetch', 'POST', `${ui.shop.url}/api/cart`, 200],
+    ['xhr', 'GET', `${ui.shop.url}/api/cart`, 200],
+    ['fetch', 'GET', `${ui.third.url}/pixel`, 200],
+    ['fetch', 'GET', `${ui.shop.url}/api/fail`, 500]
+  ]);
+  const errors = events.flatMap((event) => (event.kind === 'error' ? [`${event.error.source} ${event.error.type}`] : []));
+  expect(errors.sort()).toEqual(['error TypeError', 'unhandled_rejection Error']);
+  expect(events.some((event) => event.kind === 'action' && event.action.name === 'checkout' && event.action.duration_ms === 12)).toBe(true);
+  const lcp = events.find((event): event is Extract<RumEvent, { kind: 'vital' }> => event.kind === 'vital' && event.vital.name === 'LCP');
+  expect(lcp?.vital.unit).toBe('ms');
+
+  // Only the shop's API received trace context; the third party got none and no preflight, and its request is still a resource.
+  expect(ui.shop.api.filter((each) => each.path === '/api/cart').map((each) => typeof each.headers.traceparent)).toEqual(['string', 'string']);
+  expect(ui.third.received.map((each) => [each.method, each.headers.traceparent])).toEqual([['GET', undefined]]);
+  const traced = resources.filter((each) => each.url.endsWith('/api/cart'));
+  expect(traced.map((each) => `00-${each.trace_id}-${each.span_id}-01`)).toEqual(ui.shop.api.filter((each) => each.path === '/api/cart').map((each) => each.headers.traceparent));
+  expect(resources.find((each) => each.url.endsWith('/pixel'))?.trace_id).toBeNull();
+  ui.flush();
+
+  // The explorer: one application read and one view read per load, nothing repeated.
+  const page = await signIn(ui.browser, ui.base, ui.adminKey);
+  const root = `${ui.base}/t/${TENANT}/rum`;
+  const reads = (...paths: string[]) => paths.map((path) => `GET /v1/rum/applications${path}`);
+  ui.hop.take();
+  await page.goto(root);
+  const sessionRow = page.getByRole('region', { name: 'Sessions' }).getByRole('row');
+  await sessionRow.nth(1).waitFor();
+  expect(await sessionRow.count()).toBe(2);
+  expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 100%');
+  expect(await page.getByTestId('rum-setup').textContent()).toContain(`Service ${APP}`);
+  expect(ui.hop.take()).toEqual(reads('', `/${APP}/sessions`));
+
+  // Opening the session reads its timeline beside the list and links the traced request to its backend trace.
+  await sessionRow.nth(1).getByRole('link').click();
+  const timeline = page.getByRole('list', { name: 'Session timeline' });
+  await timeline.getByText('route change').waitFor();
+  const sessionId = new URL(page.url()).searchParams.get('session');
+  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/sessions`, `/${APP}/sessions/${sessionId}`).sort());
+  expect(await timeline.textContent()).toContain('checkout');
+  const traceLink = timeline.getByRole('link', { name: /^Trace / }).first();
+  const traceId = new URL((await traceLink.getAttribute('href')) ?? '', ui.base).searchParams.get('trace');
+  expect(traceId).toBe(traced[0]?.trace_id);
+  await capture(page, page.url(), 'session');
+
+  // The backend continued that trace, and Observe shows it to this reader.
+  await page.goto(`${ui.base}${(await traceLink.getAttribute('href')) ?? ''}`);
+  await page.getByText('GET /api/cart').first().waitFor();
+  ui.hop.take();
+
+  // Errors group by type and message; the stack resolves against the uploaded map for a source reader.
+  await page.goto(`${root}?tab=errors`);
+  const groups = page.getByRole('region', { name: 'Errors' }).getByRole('row');
+  await groups.nth(2).waitFor();
+  expect(await groups.count()).toBe(3);
+  expect(ui.hop.take()).toEqual(reads('', `/${APP}/errors`));
+  await groups.filter({ hasText: 'TypeError' }).getByRole('link').click();
+  await page.getByTestId('rum-mapping').waitFor();
+  expect(await page.getByTestId('rum-mapping').textContent()).toBe('Resolved');
+  const errorId = new URL(page.url()).searchParams.get('error');
+  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/errors`, `/${APP}/errors/${errorId}`).sort());
+  const frames = page.getByRole('region', { name: 'Original frames' });
+  expect(await frames.textContent()).toContain('webpack://src/math.ts');
+  expect(await page.content()).not.toContain('secret source');
+  await capture(page, page.url(), 'error');
+  ui.hop.take();
+
+  // Performance: vitals over each view's final sample with their coverage, and the slowest requests.
+  await page.goto(`${root}?tab=performance`);
+  const vitals = page.getByRole('region', { name: 'Web Vitals' });
+  await vitals.getByRole('row').nth(3).waitFor();
+  expect(await vitals.getByRole('row').count()).toBe(4);
+  expect(await vitals.getByRole('row', { name: /^LCP/ }).textContent()).toMatch(/of 2/);
+  expect(await page.getByRole('region', { name: 'Slowest requests' }).textContent()).toContain('/api/fail');
+  expect(ui.hop.take()).toEqual(reads('', `/${APP}/performance`));
+  await capture(page, page.url(), 'performance');
+  await capture(page, root, 'sessions');
+
+  // A reader of events without source access sees the mapping status, never the original frames.
+  const analyst = await signIn(ui.browser, ui.base, ui.analystKey);
+  await analyst.goto(`${root}?tab=errors&error=${errorId}`);
+  await analyst.getByTestId('rum-mapping').waitFor();
+  expect(await analyst.getByTestId('rum-mapping').textContent()).toBe('Resolved');
+  expect(await analyst.getByTestId('rum-source-hidden').isVisible()).toBe(true);
+  expect(await analyst.getByRole('region', { name: 'Original frames' }).count()).toBe(0);
+  await capture(analyst, analyst.url(), 'error-source-hidden');
+});
+
+test('the explorer names an empty tenant, a missing application and a refused reader', async ({ ui }) => {
+  const empty = await (await ui.browser.newContext()).newPage();
+  await empty.goto(`${ui.base}/t/rum-empty/login/api-key`);
+  await empty.getByLabel('API key').fill(ui.emptyKey);
+  await empty.getByRole('button', { name: 'Sign in with API key' }).click();
+  await empty.waitForURL(`${ui.base}/t/rum-empty`);
+  ui.hop.take();
+  await empty.goto(`${ui.base}/t/rum-empty/rum`);
+  await empty.getByText('No browser applications yet').waitFor();
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/applications']);
+  await capture(empty, empty.url(), 'empty');
+
+  const admin = await signIn(ui.browser, ui.base, ui.adminKey);
+  await admin.goto(`${ui.base}/t/${TENANT}/rum?app=gone`);
+  await admin.getByText('No application named gone').waitFor();
+  expect(await admin.locator('ul.apps').getByRole('link', { name: APP, exact: true }).count()).toBe(1);
+
+  const viewer = await signIn(ui.browser, ui.base, ui.viewerKey);
+  await viewer.goto(`${ui.base}/t/${TENANT}/rum`);
+  await viewer.getByText('WYRD_PERMISSION_403_DENIED_RBAC').waitFor();
+  expect(await viewer.getByText('Not authorized').count()).toBe(1);
+  await capture(viewer, viewer.url(), 'denied');
+});
+
+test('host controls start, stop, clear, sample, filter and redact collection', async ({ ui }) => {
+  const before = ui.shop.batches.length;
+  const { page } = await openShop(ui.browser, `${ui.shop.url}/orders/42`);
+  const states = await page.evaluate(async () => {
+    window.rum = window.wyrd.initBrowserRum({
+      endpoint: '/rum',
+      release: '1.0.0',
+      environment: 'production',
+      initialState: 'stopped',
+      signals: ['view', 'action'],
+      session: { storage: 'memory' },
+      normalizeRoute: (url) => url.pathname.replace(/\/\d+/g, '/:id'),
+      beforeSend: (event) => (event.kind === 'action' && event.action.name === 'private' ? null : { ...event, user_id: event.user_id === null ? null : 'redacted' }),
+      batch: { flushIntervalMs: 60_000 }
+    });
+    window.rum.addAction('while-stopped');
+    const stopped = window.rum.diagnostics();
+    window.rum.start();
+    window.rum.addAction('queued-then-cleared');
+    window.rum.stop();
+    window.rum.addAction('after-stop');
+    const paused = window.rum.diagnostics();
+    window.rum.clear();
+    const cleared = window.rum.diagnostics();
+    window.rum.start();
+    window.rum.setUser('person@example.test');
+    history.pushState({}, '', '/cart');
+    window.rum.addAction('private');
+    window.rum.addAction('kept');
+    window.rum.addError(new Error('not a collected signal'));
+    await window.rum.flush();
+    return { stopped, paused, cleared, final: window.rum.diagnostics() };
+  });
+  expect([states.stopped.state, states.stopped.queued, states.stopped.sampled]).toEqual(['stopped', 0, null]);
+  expect([states.paused.state, states.paused.queued]).toEqual(['stopped', 2]);
+  expect([states.cleared.queued, states.cleared.dropped.cleared]).toEqual([0, 2]);
+  expect([states.final.state, states.final.dropped.filtered, states.final.queued]).toEqual(['started', 1, 0]);
+
+  const events = relayed(ui.shop.batches.slice(before));
+  const names = events.map((event) => (event.kind === 'action' ? event.action.name : event.kind === 'view' ? `view ${event.view.name}` : event.kind));
+  expect(names).toEqual(['view /cart', 'kept']);
+  expect(events.find((event) => event.kind === 'action')?.user_id).toBe('redacted');
+  expect(JSON.stringify(ui.shop.batches.slice(before))).not.toContain('person@example.test');
+
+  // A session sampled out records nothing, and says so.
+  const relayedBefore = ui.shop.batches.length;
+  const { page: unsampled } = await openShop(ui.browser, ui.shop.url);
+  const sampledOut = await unsampled.evaluate(async () => {
+    window.rum = window.wyrd.initBrowserRum({ endpoint: '/rum', release: '1.0.0', environment: 'production', sessionSampleRate: 0, session: { storage: 'memory' } });
+    window.rum.addAction('sampled-away');
+    await window.rum.flush();
+    return window.rum.diagnostics();
+  });
+  expect([sampledOut.sampled, sampledOut.queued, sampledOut.delivered]).toEqual([false, 0, 0]);
+  expect(ui.shop.batches.length).toBe(relayedBefore);
+});
+
+test('unsupported vitals stay unknown and an endpoint outage never blocks the page', async ({ ui }) => {
+  const before = ui.shop.batches.length;
+  const { page } = await openShop(ui.browser, `${ui.shop.url}/legacy`, () => {
+    delete (globalThis as { PerformanceObserver?: unknown }).PerformanceObserver;
+  });
+  ui.shop.setRelay('hung');
+  const during = await page.evaluate(async () => {
+    window.rum = window.wyrd.initBrowserRum({
+      endpoint: '/rum',
+      release: '1.0.0',
+      environment: 'production',
+      session: { storage: 'memory' },
+      batch: { flushIntervalMs: 60_000, retryDelayMs: 500, maxRetries: 3 }
+    });
+    window.rum.addAction('during-outage');
+    void window.rum.flush();
+    const started = performance.now();
+    const answer = await fetch('/api/cart');
+    return { status: answer.status, ms: performance.now() - started, diagnostics: window.rum.diagnostics() };
+  });
+  // The application's own request settles while the relay holds the batch.
+  expect(during.status).toBe(200);
+  expect(during.diagnostics.in_flight).toBeGreaterThan(0);
+
+  ui.shop.setRelay('down');
+  await page.waitForFunction(() => window.rum.diagnostics().failed_attempts >= 1);
+  const failing = await page.evaluate(() => window.rum.diagnostics());
+  expect(failing.last_failure).toBe('status 503');
+  ui.shop.setRelay('up');
+  await delivered(page, 3);
+  const recovered = await page.evaluate(() => window.rum.diagnostics());
+  expect([recovered.in_flight, recovered.dropped.retries_exhausted]).toEqual([0, 0]);
+
+  // Every retried copy carried the same batch and event identities, so the server stored each event once.
+  const copies = ui.shop.batches.slice(before);
+  expect(new Set(copies.map((batch) => batch.batch_id)).size).toBeLessThan(copies.length);
+  const view = relayed(copies).find((event): event is Extract<RumEvent, { kind: 'view' }> => event.kind === 'view');
+  expect(view?.view.vital_support).toEqual({ lcp: false, inp: false, cls: false });
+  expect(relayed(copies).some((event) => event.kind === 'vital')).toBe(false);
+  ui.flush();
+  const now = Date.now();
+  const range = { from: new Date(now - 3_600_000).toISOString(), to: new Date(now + 60_000).toISOString(), limit: null };
+  const session = await ui.rum.session(APP, view?.session_id ?? '', range);
+  expect(session.events.map((event) => event.event.kind)).toEqual(['view', 'action', 'resource']);
+  const summary = await ui.rum.performance(APP, range);
+  expect(summary.vitals.map((each) => [each.name, each.unit])).toEqual([
+    ['LCP', 'ms'],
+    ['INP', 'ms'],
+    ['CLS', 'unitless']
+  ]);
+  for (const vital of summary.vitals) expect(vital.supported_views).toBeLessThan(vital.total_views);
+
+  // A batch that never gets through is dropped after its retries, and the page says why.
+  ui.shop.setRelay('down');
+  await page.evaluate(() => window.rum.addAction('lost'));
+  await page.evaluate(() => void window.rum.flush());
+  await page.waitForFunction(() => window.rum.diagnostics().dropped.retries_exhausted > 0, undefined, { timeout: 30_000 });
+  ui.shop.setRelay('up');
+});

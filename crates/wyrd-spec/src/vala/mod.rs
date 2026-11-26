@@ -21,6 +21,9 @@ pub mod audit_detail;
 pub mod drift;
 /// Public Bifrost error catalog for HTTP, MCP, and Python SDK boundaries.
 pub mod error;
+/// Table expiration declarations, tenant policy wire contracts, and the
+/// enforced-horizon rule.
+pub mod expiration;
 pub mod ids;
 /// Log observation records (faithful OTel LogRecord).
 pub mod logs;

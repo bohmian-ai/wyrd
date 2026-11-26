@@ -9,7 +9,18 @@
   import EmptyState from './EmptyState.svelte';
   import Panel from './Panel.svelte';
 
-  let { input, result }: CardFactsProps = $props();
+  interface Props {
+    /**
+     * Declared facts the host shows first, such as a Model's interface; an
+     * undefined value reads "none", and a `true` third entry shows the value as
+     * a shortened hash with a copy button.
+     */
+    extra?: readonly (readonly [string, string | undefined, boolean?])[];
+    /** The server-managed rows to show after `extra`, by term, for a page whose design names them; every one by default. */
+    only?: readonly string[];
+  }
+
+  let { input, result, extra = [], only }: CardFactsProps & Props = $props();
 
   const card = $derived(result.state === 'populated' ? result.data : undefined);
   const facts = $derived.by(() => {
@@ -18,6 +29,7 @@
     const labels = Object.entries(metadata.labels ?? {}).map(([key, value]) => `${key}=${value}`);
     // The header already carries the uid and lifecycle phase.
     const rows: [string, string | undefined, boolean?][] = [
+      ...extra.map(([term, value, hash]): [string, string | undefined, boolean?] => [term, value, hash]),
       ['labels', labels.length > 0 ? labels.join(', ') : undefined],
       ...Object.entries(metadata.annotations ?? {}).map(([key, value]): [string, string] => [`annotations.${key}`, typeof value === 'string' ? value : JSON.stringify(value)]),
       ['spec hash', metadata.spec_hash ?? undefined, true],
@@ -26,7 +38,9 @@
       ['updated', card.status?.updated_at ? fmtInstant(parseInstant(card.status.updated_at)) : undefined],
       ['origin', metadata.origin ? JSON.stringify(metadata.origin) : undefined]
     ];
-    return rows.filter(([term, value]) => term === 'labels' || value !== undefined);
+    const kept = new Set(['labels', ...extra.map(([term]) => term)]);
+    const declared = new Set(extra.map(([term]) => term));
+    return rows.filter(([term, value]) => (kept.has(term) || value !== undefined) && (!only || declared.has(term) || only.includes(term)));
   });
 </script>
 

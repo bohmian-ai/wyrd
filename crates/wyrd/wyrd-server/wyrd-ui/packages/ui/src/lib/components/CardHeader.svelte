@@ -21,6 +21,12 @@
   let { input, result, actions = {}, onaction, primary }: CardHeaderProps & ActionProps & { primary?: Snippet } = $props();
 
   const card = $derived(result.state === 'populated' ? result.data.card : undefined);
+  /** The description the Card's spec declares, when it declares one; a Verifier's definition panel shows its own. */
+  const description = $derived.by(() => {
+    if (card?.kind === 'Verifier') return undefined;
+    const declared = card && (card.spec as { description?: unknown } | undefined)?.description;
+    return typeof declared === 'string' && declared.trim() ? declared : undefined;
+  });
   const versions = $derived(result.state === 'populated' ? result.data.versions : undefined);
   const ref = $derived<CardRef | undefined>(
     card && { kind: card.kind, name: card.metadata.name, version: input.cardRef.version }
@@ -77,6 +83,7 @@
           <ActionNote state={versionState} />
           {#if current}<span class="status"><StatusPill tone={CARD_TONES[current.status]} label={current.status} /></span>{/if}
         </div>
+        {#if description}<p class="description">{description}</p>{/if}
         <p class="meta">
           <span>{ref.kind} / {ref.name}@{ref.version}</span>
           {#if card.metadata.uid}
@@ -216,6 +223,11 @@
   }
   .status :global(.pill) {
     text-transform: uppercase;
+  }
+  .description {
+    margin: 0;
+    color: var(--text);
+    font: 15px var(--font-sans);
   }
   .meta {
     display: flex;

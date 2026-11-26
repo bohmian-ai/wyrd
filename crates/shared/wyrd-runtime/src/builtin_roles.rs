@@ -239,6 +239,8 @@ mod tests {
             Permission::gateway_write(),
             Permission::bifrost_peer_invoke(),
             Permission::tenant_create(),
+            Permission::table_expiration_read(),
+            Permission::table_expiration_write(),
         ] {
             let granting = BUILTIN_ROLES
                 .iter()

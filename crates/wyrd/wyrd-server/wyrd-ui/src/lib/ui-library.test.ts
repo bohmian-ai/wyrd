@@ -26,10 +26,10 @@ test('TASK-002: Retained pages without mocks', () => {
   // The mock-data switch is gone; only the development identity remains.
   expect(Object.keys(development).filter((name) => /mock/i.test(name))).toEqual([]);
 
-  // The signed-in page shows tenant and principal with no domain data.
+  // The signed-in page greets the principal and names the tenant, with no domain data.
   const page = render(SignedIn, { data: { tenant, session } } as never);
-  expect(page.getByRole('heading', { level: 1 })).toHaveTextContent('Acme');
-  expect(page.container).toHaveTextContent('Jordan Reyes');
+  expect(page.getByRole('heading', { level: 1 })).toHaveTextContent(/^(Good (morning|afternoon|evening)|Hello), Jordan Reyes$/);
+  expect(page.container).toHaveTextContent('acme');
   expect(page.container.textContent).not.toMatch(/Recent changes|Recently viewed Cards/);
   page.unmount();
 

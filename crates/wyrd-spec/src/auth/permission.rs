@@ -164,6 +164,13 @@ pub enum Resource {
     PlatformCredentials,
     /// Bifrost table definitions (DDL: create/list/describe).
     BifrostTable,
+    /// The tenant's per-table data expiration policies.
+    ///
+    /// Separate from [`Resource::BifrostTable`] because a horizon decides when
+    /// retained evidence is removed: defining tables never confers it. The
+    /// built-in `admin` role reaches it through its wildcard; no other
+    /// built-in role grants it.
+    TableExpiration,
     /// Bifrost record ingest (the streaming write surface).
     BifrostRecord,
     /// Bifrost table reads (SQL/scan).
@@ -299,6 +306,7 @@ impl Resource {
             Self::PlatformIdentity => "platform_identity",
             Self::PlatformCredentials => "platform_credentials",
             Self::BifrostTable => "bifrost_table",
+            Self::TableExpiration => "table_expiration",
             Self::BifrostRecord => "bifrost_record",
             Self::BifrostQuery => "bifrost_query",
             Self::BifrostPeer => "bifrost_peer",
@@ -871,6 +879,26 @@ impl Permission {
         }
     }
 
+    /// Read the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_read() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Set or clear the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_write() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// Install a `SystemShared` Bifrost table (cross-tenant DDL).
     #[must_use]
     pub const fn bifrost_table_install() -> Self {
@@ -1058,6 +1086,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "github_connections" => Resource::GithubConnections,
         "personal_credentials" => Resource::PersonalCredentials,
         "bifrost_table" => Resource::BifrostTable,
+        "table_expiration" => Resource::TableExpiration,
         "bifrost_record" => Resource::BifrostRecord,
         "bifrost_peer" => Resource::BifrostPeer,
         "bifrost_query" => Resource::BifrostQuery,
@@ -1306,6 +1335,7 @@ mod tests {
             Resource::Users,
             Resource::IdentityConnections,
             Resource::PersonalCredentials,
+            Resource::TableExpiration,
             Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
             Resource::Wildcard,
         ];
@@ -1341,6 +1371,11 @@ mod tests {
             (Permission::bifrost_record_write(), "bifrost_record:write"),
             (Permission::bifrost_table_read(), "bifrost_table:read"),
             (Permission::bifrost_table_write(), "bifrost_table:write"),
+            (Permission::table_expiration_read(), "table_expiration:read"),
+            (
+                Permission::table_expiration_write(),
+                "table_expiration:write",
+            ),
             (Permission::bifrost_query_read(), "bifrost_query:read"),
             (Permission::bifrost_peer_invoke(), "bifrost_peer:invoke"),
         ] {

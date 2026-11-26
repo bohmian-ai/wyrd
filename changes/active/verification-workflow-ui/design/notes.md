@@ -4,6 +4,17 @@ Status: finalized — maintainer finalized the PR/code-review reader follow-up o
 The prior visual design, revision-8 decisions and revision-9 task-local input-wait
 agreement remain settled outside this bounded follow-up.
 
+## Compact MCP discovery — TASK-009
+
+The maintainer aligned with the decision-complete MCP design and directed its
+addition as TASK-009 in this packet. The [finalized supplement](task-009-mcp-notes.md)
+and [implementation proposal](task-009-mcp-discovery.md) record the seven direct
+tools plus search/inspect/read/write facade, complete on-demand operation access,
+journey-selected surface policy, and focused real-server proof. No compatibility
+mechanism, live agent A/B evaluation or performance threshold is included.
+Approved spec revision 12 records this additive scope; earlier UI decisions stay
+settled. TASK-009 consumes TASK-008's complete operation set.
+
 ## Code-review reader — 2026-11-25
 
 ### Current baseline and agreed feedback contract

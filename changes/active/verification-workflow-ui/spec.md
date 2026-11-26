@@ -1,12 +1,25 @@
 ---
 id: SPEC-verification-workflow-ui
-revision: 11
+revision: 13
 status: approved
 ---
 
 # One verification UI
 
 ## Problem and agreed outcome
+
+Revision 12 adds the maintainer-agreed compact MCP discovery and journey-based
+surface-coverage policy as TASK-009. Agents see a small stable tool surface and
+retain access to existing operations, including administration, on demand.
+The [finalized MCP design](design/task-009-mcp-notes.md),
+[connected proposal](design/task-009-mcp-discovery.md) and
+[research](design/task-009-mcp-research.md) record the agreement. Nothing has
+shipped: no compatibility layer or migration machinery is required. Live A/B
+agent evaluation and performance thresholds are explicitly excluded.
+
+Revision 13 serves finding feedback over HTTP only. The UI host reads and saves
+it through the HTTP route; no SDK, CLI or MCP feedback surface exists, and PR UI
+journeys are not duplicated in SDK, CLI or MCP tests.
 
 The original verification design explains definitions and recorded judgments.
 It does not give engineers a complete way to discover unfinished workflows,
@@ -56,12 +69,14 @@ REQ-018, and revision 7's PR rerequest and retained-membership prerequisite unde
 REQ-019/020, and revision 8's existing retained-status read correction under
 REQ-021, revision 9's task-local input-wait reporting under REQ-022, and
 revision 11's authoritative review inspection and durable finding feedback
-under REQ-023–029.
+under REQ-023–029, and revision 12's MCP projection and documentation changes
+under REQ-030–032.
 TASK-006A owns that reporting across the existing engine, state, clients and UI.
 TASK-004A owns the verdict/citation correction and its development
 journey; TASK-004B owns explanation and UI query consolidation; TASK-005A owns
 the bounded admission extension before TASK-005. TASK-007 owns REQ-021's
-backend read correction before consuming that response in the UI. All other
+backend read correction before consuming that response in the UI. TASK-009
+owns the MCP adapter and surface-policy changes under REQ-030–032; other
 server exclusions remain unchanged. TASK-008 completes the production PR/code-review UI: connected report/findings/
 evidence/remediation/analysis/feedback and the necessary bounded backend changes.
 Its canonical example and dev:full walkthrough are supporting verification.
@@ -117,7 +132,7 @@ checks that Card independently. These are the existing authorization-model
 REQ-006/007 boundaries, not new UI permission behavior. If an existing
 surface cannot supply a required authorized projection, record that precise
 external dependency and leave the affected work proposed rather than changing
-the server beyond the explicit REQ-015–029 exceptions, relaxing access or fabricating records. Discovery must not enumerate
+the server beyond the explicit REQ-015–032 exceptions, relaxing access or fabricating records. Discovery must not enumerate
 every execution in the browser or infer review membership.
 
 ### Inspect one workflow
@@ -615,12 +630,14 @@ retained until tenant deletion. Unavailable retained report evidence must not ex
 orphan feedback as proof of a finding or allow new writes. No queue-row cascade,
 feedback history mirror or new retention scheduler is added.
 
-Expose typed bounded reads and conditional own-assessment writes through HTTP,
-Rust/Python/TypeScript SDKs, CLI and explicitly scoped MCP writes. Paginate other
+Expose typed bounded reads and conditional own-assessment writes over HTTP only;
+add no SDK, CLI or MCP feedback surface. Paginate other
 authors' assessments; load for an expanded finding rather than all PR members.
 The UI shows Your feedback, attributed assessments, pending/saved/change/conflict
 and refusal/unavailability states. Unavailable feedback is not an empty list.
-Existing host/portable executors carry the operations; no UI-only durable workflow.
+The UI host reads and saves feedback through the HTTP route; the MCP App adapter
+refuses the feedback read as it does other reads without an MCP tool. No UI-only
+durable workflow.
 
 **REQ-028 — Canonical authored review stages.** Extend the shipped PR example
 and canonical `wyrd-example-py` review with one pinned extraction/context, eight
@@ -677,6 +694,61 @@ is authorized.
 Internal layout algorithms, cursor encoding,
 refresh scheduling and component decomposition remain implementation-owned.
 
+### Compact MCP discovery and surface ownership
+
+**REQ-030 — Compact tools, complete operation access.** An authenticated MCP
+caller discovers the seven direct tools `wyrd.guide`, `cards.list`, `cards.get`,
+`bifrost.list_tables`, `bifrost.describe_table`, `bifrost.query` and
+`verification.get_execution`, plus `wyrd.search_operations`,
+`wyrd.describe_operation` and `wyrd.read`. Advertise `wyrd.write` only when the
+caller qualifies for an existing MCP mutation: ten read tools, eleven production
+tools at most. Keep fixture-only probes outside the production catalog.
+
+All existing MCP operations remain discoverable and callable, including
+administration. Other operations retain their IDs as on-demand operations, not
+additional advertised tools. Bounded deterministic search/browse returns concise
+records and pagination; inspection returns one operation's actual schema,
+effect, invocation route and scope requirements. Neither changes `tools/list`
+or grants authority. The facade schemas do not enumerate every operation or
+embed all domain schemas; identifiers and argument objects select an operation
+whose schema is inspected on demand. Known operations may be invoked without a
+previous inspection request; no conversation/session state is required.
+
+**REQ-031 — Shared dispatch with unchanged domain boundaries.** Direct calls
+and read/write dispatch use one authoritative operation catalog and the existing
+typed domain adapters. A dispatch envelope identifies one registered operation
+and its argument object; read dispatch refuses writes, write dispatch refuses
+reads, and neither can recursively invoke facade tools, fixture probes, arbitrary
+URLs or code. Validate the selected operation's arguments and preserve its
+structured result/error, exact-resource authorization, existing explicit MCP
+write scopes, tenant/principal identity from server context, audit boundaries,
+idempotency/revisions, query limits, cancellation and shutdown behavior. Seeing
+one write capability never authorizes another. No new broad permission, execution
+runtime, storage migration, batching or automatic retry is added.
+
+Generic write approval at a client covers the credential's permitted mutations;
+operation inspection preserves precise metadata but cannot restore separate
+native client approval policies. Preserve this accepted limitation explicitly.
+Replace the unshipped direct-call surface and its first-party consumers together,
+without aliases or compatibility machinery. Detailed history and publications
+remain bounded operations rather than additions to every status read.
+
+**REQ-032 — Journey-selected surfaces and focused proof.** Revise owning
+architecture, contributor and workflow guidance so HTTP operations do not
+implicitly require CLI commands, MCP tools or SDK convenience methods. Choose
+surfaces from the actual human/agent journey, retaining first-class language
+support, shared typed server contracts and explicit existing capability promises.
+New MCP operations default to on-demand discovery; additional direct tools need
+an intentional journey-based decision. Read availability includes always-available
+read discovery/dispatch and does not require one advertised tool per operation.
+
+Keep real-server journey proof for every surface actually shipped. Cover compact
+discovery, on-demand invocation/administration and permission/tenant refusals,
+using existing test owners. Do not add live model A/B comparisons, performance
+thresholds or a new evaluation platform, and do not claim unmeasured token or
+selection-speed improvements. The named direct catalog and its schema assertions
+supply structural proof; operation journeys supply behavioral proof.
+
 ## Dependencies, authority and scope transfer
 
 The governing owners are [Wyrd doctrine/Cards/Verifier](../../../architecture/wyrd-design.md#verifier),
@@ -709,7 +781,9 @@ results do not certify retained visibility. This packet neither implements those
 semantics nor changes their storage, credential or permission owners, apart from
 REQ-019/020's explicit admission extension, REQ-021's read correction and
 REQ-022's task-local reporting/state-format extension and REQ-023–029's bounded
-review-inspection/feedback/example additions under the named owners.
+review-inspection/feedback/example additions under the named owners. REQ-030–032
+add only the MCP adapter and surface-policy changes; durable domain behavior,
+storage and permission ownership remain unchanged.
 
 Approval of revision 2 enacts the following bounded transfer. The original
 packet records it beside the affected requirements and tasks:
@@ -728,11 +802,13 @@ or mark the entire original Changes task superseded. Discovery/review-set UI que
 read surfaces. Apart from REQ-015's status recording and REQ-016/017's verdict/PR citation
 correction, REQ-018's query explanation, REQ-019/020's admission prerequisite,
 REQ-021's retained-status projection repair, REQ-022's task-local reporting and
-REQ-023–029's bounded review/feedback/example extensions,
-server contract, engine and installation changes remain outside this packet.
+REQ-023–029's bounded review/feedback/example extensions, and
+REQ-030–032's MCP projection and surface-policy updates, server contract, engine and installation changes remain outside this packet.
 TASK-006A supplies the existing reporting extension; TASK-008 supplies the
 review inspection and feedback additions under approved revision 11 and the
-synchronized owning authorities. Other missing backend capabilities remain dependencies.
+synchronized owning authorities. TASK-009 follows TASK-008, replacing the MCP
+projection while preserving those domain contracts and updating surface-policy
+authorities before runtime changes. Other missing backend capabilities remain dependencies.
 
 The following backend-owned authority amendments are dependencies of the tasks
 that consume them. They are not a prerequisite for approving the UI behavior
@@ -765,6 +841,7 @@ its applicable current authority.
 | 006A — Task-local waits | Existing 002/006 inspector, deferred-input scheduler, fenced state writer and controlled running-peer fixture; supplies simultaneous input/approval/running proof for the remaining 006 remediation gap. |
 | 008 — Readable review and feedback | Existing 002 inspector, 005 accepted PR membership/navigation and 007 retained delivery projection; approved revision 11 and synchronized owning authority. Supplies the inspection extension, reader, feedback and real canonical dev:full review journey. |
 | 007 — Delivery status | 002 inspector and 005 PR context; first correct/prove the existing backend retained-status response under REQ-021, then consume it in the UI. |
+| 009 — Compact MCP discovery | TASK-008's integrated inspection operations and the existing full MCP operation catalog; supplies compact discovery/dispatch, updated first-party callers and journey-selected surface guidance under revision 12. |
 
 TASK-005A delivers the explicit Wyrd request and retained membership required by
 REQ-019/020 before TASK-005 activates. Specification approval is not delivery
@@ -806,9 +883,12 @@ Additional PR/code-review UI closeout observations (revision 11):
 | AC-017 Authoritative inspection | Real completed-details reads agree across clients for unique/no/invalid/ambiguous/unavailable reports, consumed/fanout/final-repeat outputs and excluded failed/discarded attempts. Retained source anchors match source/side/context offsets; no rerun/provider access/verdict change occurs. | 024 |
 | AC-018 Connected review reader | Follow an exact PR member into its ordinary report, expand findings/evidence/remediation, inspect authored stages and return. Reopen shared/historical links, unknown findings and incomplete/uncaptured/unavailable variants. Delivery remains independent. | 002,005,009,012,025 |
 | AC-019 Review presentation | Compare actual implementation with the approved mock in both themes and narrow/wide/keyboard operation. Four distinct severity hues use uniform readable badges; code has language-specific escaped tokens and faithful text/line anchors on light/dark surfaces. | 026 |
-| AC-020 Durable feedback | Real HTTP/SDK/CLI/MCP operations save/read/revise one principal's assessment, show it to authorized readers, refuse cross-author, stale-changing, invalid, foreign and read-only writes and preserve exact-finding isolation. Verify identical saves (including stale-identical retries) are no-ops, differing stale saves preserve newer feedback, note bounds, Service attribution, reload and queue cleanup against real storage; report/verdict/delivery remain unchanged. | 027 |
+| AC-020 Durable feedback | Real HTTP operations, also driven through the UI host, save/read/revise one principal's assessment, show it to authorized readers, refuse cross-author, stale-changing, invalid, foreign and read-only writes and preserve exact-finding isolation. Verify identical saves (including stale-identical retries) are no-ops, differing stale saves preserve newer feedback, note bounds, Service attribution, reload and queue cleanup against real storage; report/verdict/delivery remain unchanged. | 027 |
 | AC-021 Canonical pipeline | Execute the shipped/canonical authored review: eight sweeps, critic, distinct-support consensus, complete accounting and one final report. Exercise below/exact threshold, duplicate/invalid support, clean/high findings and incomplete coverage; verify the delivered canonical pin actually contains this flow. | 017,028 |
 | AC-022 dev:full review | Start ordinary dev:full without external GitHub/model credentials. Its printed PR/report links and normal navigation show the actually executed review through the existing production stack. Save feedback and reload; real storage returns it. Only GitHub/LLM are mocked. Live GitHub acceptance remains separate and unclosed by this observation. | 025,027–029 |
+| AC-023 Compact discovery | A real MCP caller sees the exact direct/facade catalog for its scopes, pages concise operation search, inspects an exact schema and invokes the selected operation. All existing eligible operations remain available without putting their schemas in the initial tool catalog. | 030 |
+| AC-024 Dispatch and administration | Through real MCP read/change/readback and verification paths, preserve operation results and stable failures; reject wrong dispatch effect, unavailable scope, invalid input, recursion and foreign targets while retaining existing audit, retry/revision and cancellation behavior. | 031 |
+| AC-025 Surface policy and consumers | Owning documents distinguish tools from operations and choose surfaces by journey; first-party guides/callers use the compact surface. Focused real-server tests cover shipped paths; no surface-parity mandate, compatibility layer, model A/B lane or performance threshold is introduced. | 032 |
 
 ## Owning authority alignment
 
@@ -830,6 +910,23 @@ product or contract decision remains for TASK-008; private wire spelling,
 component layout and source-validator factoring remain implementation-owned.
 
 ## Approval and revision history
+
+Revision 13 records the maintainer's explicit 2026-11-25 instruction to serve PR
+UI finding feedback over HTTP only and remove the SDK, CLI and MCP feedback
+surfaces TASK-008 had introduced. REQ-027 and AC-020 now name HTTP and the UI
+host; AC-024 and TASK-009 no longer carry feedback over MCP. Feedback storage,
+authorization, idempotency, conflicts and retention are unchanged.
+[Revision 12](spec-revisions/revision-12.md) is preserved.
+
+Revision 12 records the maintainer's explicit alignment with the decision-complete
+MCP design and instruction to write it as TASK-009 in this packet. It authorizes
+REQ-030–032/AC-023–025 and the corresponding authority/documentation updates,
+retains on-demand administration, removes unshipped compatibility work, and
+excludes the rejected live A/B evaluation. TASK-009 consumes TASK-008's complete
+operation set and preserves its domain behavior; earlier tasks keep their approved
+contracts and evidence. [Revision 11](spec-revisions/revision-11.md) is preserved.
+This is scope approval for planning, not runtime verification or permission to
+commit/push.
 
 Revision 11 records the maintainer's explicit instruction to revise TASK-008,
 approve the spec and leave no open decisions, after reaffirming the complete
@@ -924,7 +1021,14 @@ capability readiness is still checked per task; unavailable data is not invented
 | 9 | approved (2026-11-24) | Add REQ-022/AC-015 and TASK-006A for immediate task-local deferred-input waits through existing status, retained format 6, clients and UI. Preserve scheduling/parking and authorization; coordinated upgrade, no migration. Maintainer waives TDD ordering for this task only; passing behavioral verification remains required. |
 | 10 | rejected | Prior draft rejected by the maintainer; retained only as history. |
 | 11 | approved (2026-11-25) | Complete production PR/code-review UI in TASK-008; bounded inspection/feedback contracts and named migration, idempotent unchanged saves, synchronized authorities and subordinate canonical/dev:full verification. |
+| 12 | approved scope (maintainer alignment and TASK-009 instruction) | Add compact MCP discovery/dispatch and journey-selected surface policy in TASK-009; preserve administration and domain behavior; focused real-server proof, no compatibility or live A/B evaluation. |
+| 13 | approved (2026-11-25) | Serve finding feedback over HTTP only, read and saved through the UI host; remove SDK, CLI and MCP feedback surfaces; storage, authorization and conflict behavior unchanged. |
 
 Authoring verification: spec/task comprehension is checked separately from
 runtime verification. Approval is the maintainer's explicit instruction recorded
 above, not an agent review verdict.
+
+Revision-12 authoring check: the bounded independent comprehension pass found
+no unsupported TASK-009 scope or remaining material decision. Its stale
+REQ-003 exclusion was reconciled with REQ-030–032; historical operation counts
+are explicitly snapshots, not limits on preserving the integrated catalog.

@@ -434,3 +434,12 @@ apply them (see Implementer invocation), and each Codex task review checks them
   coverage, not execution order. Increments are cohesive, and native artifacts are
   built once and reused. Review judges behavioral proof, not a per-scenario TDD
   verdict. Earlier "strictly test-first" notes in this plan are superseded.
+- 2026-11-25, maintainer: spec revision 4 approval confirmed. Process for TASK-002–009:
+  (1) each implementer sends a midpoint check-in before finishing a page or route: its
+  page → queries plan and its list of mock differences; (2) before invoking Codex, the
+  orchestrator checks that every spec-named surface (HTTP, CLI, each SDK, MCP where
+  shipped, UI) exists, that changed Rust items have rustdoc and `# Errors`, that
+  candidate-bound records of the scoped checks exist, that the query-count regression
+  test exists and that mock differences are listed with rulings, and returns gaps to
+  the implementer without review; (3) no rule changes reach in-flight tasks unless the
+  maintainer asks.

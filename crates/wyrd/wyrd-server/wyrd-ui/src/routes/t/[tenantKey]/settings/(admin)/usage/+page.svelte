@@ -192,6 +192,9 @@
 {/if}
 
 <style>
+  /* As the mock's admin cards: a header wraps on narrow screens and a source name never breaks. */
+  .card > header { flex-wrap: wrap; gap: 8px 12px; }
+  .nowrap { white-space: nowrap; }
   .total { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .total b { font-size: 16px; }
   .flat { border: 0; border-radius: 0; }

@@ -79,8 +79,11 @@ impl Inference {
             })))
             .mount(&upstream)
             .await;
-        let deployment = Deployment::start_with(builder.with_gateway_provider_root_for_test(
-            upstream.uri().parse().expect("upstream URL parses"),
+        // Boxed: a starting server is too large a future to hold inline.
+        let deployment = Box::pin(Deployment::start_with(
+            builder.with_gateway_provider_root_for_test(
+                upstream.uri().parse().expect("upstream URL parses"),
+            ),
         ))
         .await;
         put_openai(&deployment, "openai", PROVIDER_KEY, DeploymentAccess::Open).await;

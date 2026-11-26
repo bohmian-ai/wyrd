@@ -1185,8 +1185,9 @@ impl<'a> GatewayInvocation<'a> {
         GatewayLedger::new(self.state.gateway.usage()).admit(&call.ledger(), plan)
     }
 
-    /// Terminal facts of `execution`, recorded under every capture policy;
-    /// `timing` is the call's measured phase and content timing.
+    /// Terminal facts of `task`'s `execution`, recorded under every capture
+    /// policy; `task` supplies the admitted call, ingress dialect, and stream
+    /// flag, and `timing` is the call's measured phase and content timing.
     ///
     /// Only a selected response is kept: the adapter's
     /// credential-free projection taken from `execution`, either JSON or
@@ -1203,15 +1204,14 @@ impl<'a> GatewayInvocation<'a> {
     /// the charge of a streamed response capture's content, which the facts
     /// carry until the outbox takes it over.
     fn facts(
-        call: &AdmittedCall,
+        task: &CallTask,
         operation: GatewayOperation,
-        ingress: IngressDialect,
-        stream: bool,
         execution: &mut CallExecution,
         entries: Option<&[GatewayAccountingEntryV1]>,
         custody: Option<ByteCharge>,
         timing: GatewayCallTimingV1,
     ) -> CallFacts {
+        let (call, ingress, stream) = (&task.call, task.ingress, task.stream);
         let policy = &call.snapshot.capture;
         let mut objects = PayloadObjects::default();
         let response = if selects(policy, GatewayPayloadField::Response) {
@@ -1645,16 +1645,8 @@ impl CallTask {
             first_content_ms: None,
             generation_ms: None,
         };
-        let mut facts = GatewayInvocation::facts(
-            &self.call,
-            operation,
-            self.ingress,
-            self.stream,
-            &mut execution,
-            entries,
-            None,
-            timing,
-        );
+        let mut facts =
+            GatewayInvocation::facts(&self, operation, &mut execution, entries, None, timing);
         facts.budget = accounted
             .as_ref()
             .ok()
@@ -1801,10 +1793,8 @@ impl CallTask {
         }
         let entries = priced.as_ref().ok().map(|priced| priced.entries.as_slice());
         let mut facts = GatewayInvocation::facts(
-            &self.call,
+            &self,
             operation,
-            self.ingress,
-            self.stream,
             &mut accounted,
             entries,
             custody,

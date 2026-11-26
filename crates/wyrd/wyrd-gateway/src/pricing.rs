@@ -133,7 +133,7 @@ impl<'a> PricedModel<'a> {
             .iter()
             .filter(|p| p.active && p.model == *model && p.effective_at <= admitted_at)
             .max_by_key(|p| p.effective_at)
-            .map(|pricing| Self::tenant(pricing))
+            .map(Self::tenant)
     }
 
     /// The tenant pricing version `pricing`.
@@ -348,6 +348,10 @@ pub struct PriceCatalog {
     providers: Vec<(String, Vec<CatalogModel>)>,
 }
 
+/// A model's catalog rates, each with the start date it applies from, or
+/// `None` for rates with no start date.
+type DatedRates = Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>;
+
 /// One catalog model entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CatalogModel {
@@ -355,7 +359,7 @@ struct CatalogModel {
     matcher: Clause,
     /// Supported rates, or `None` when any price condition or kind is
     /// unsupported.
-    prices: Option<Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>>,
+    prices: Option<DatedRates>,
 }
 
 /// A genai-prices model-name predicate.
@@ -545,9 +549,7 @@ impl PriceCatalog {
 
 /// Supported rates of one model's `prices`, or `None` when any entry uses an
 /// unsupported condition or price kind.
-fn catalog_prices(
-    prices: &serde_json::Value,
-) -> Option<Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>> {
+fn catalog_prices(prices: &serde_json::Value) -> Option<DatedRates> {
     let Some(entries) = prices.as_array() else {
         return Some(vec![(None, catalog_rates(prices)?)]);
     };
@@ -797,7 +799,7 @@ mod tests {
             ]},
             {"id": "google", "name": "Google", "api_pattern": "x", "models": [
                 {"id": "gemini", "match": {"starts_with": "gemini-2.5-pro"},
-                 "prices": {"input_mtok": {"base": 1.25, "tiers": [{"start": 200000, "price": 2.5}]}, "output_mtok": 10}}
+                 "prices": {"input_mtok": {"base": 1.25, "tiers": [{"start": 200_000, "price": 2.5}]}, "output_mtok": 10}}
             ]}
         ]);
         let fetched = "2026-11-01T00:00:00Z"

@@ -1552,7 +1552,14 @@ async fn openai_call(
     headers: Option<&HeaderMap>,
 ) -> Response {
     let result = match caller {
-        Ok(caller) => invoke_openai(state, &caller, clock, request, operation, headers).await,
+        // Boxed: the invocation's state machine is larger than a handler
+        // future should carry inline.
+        Ok(caller) => {
+            Box::pin(invoke_openai(
+                state, &caller, clock, request, operation, headers,
+            ))
+            .await
+        }
         Err(WyrdErrorResponse(error)) => Err(error),
     };
     match result {
@@ -1687,8 +1694,8 @@ pub(crate) async fn upload_file(
             let content_type = headers
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok());
-            GatewayBatches::new(&state, context)
-                .upload(&caller, content_type, bytes)
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).upload(&caller, content_type, bytes))
                 .await
         }
     };
@@ -1867,9 +1874,8 @@ pub(crate) async fn create_batch(
         | (Ok(_), Err(error), _)
         | (Ok(_), Ok(_), Err(error)) => Err(error),
         (Ok(caller), Ok(context), Ok(body)) => {
-            GatewayBatches::new(&state, context)
-                .create(&caller, body.into_tree())
-                .await
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).create(&caller, body.into_tree())).await
         }
     };
     batch_response(answer)

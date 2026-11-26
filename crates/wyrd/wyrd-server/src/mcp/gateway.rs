@@ -461,7 +461,7 @@ impl WyrdMcpHandler {
             }
             GET_STATUS => {
                 no_arguments(name, arguments)?;
-                Ok(structured(gateway.status(caller)).await)
+                Ok(structured(Box::pin(gateway.status(caller))).await)
             }
             DELETE_FALLBACK => {
                 no_arguments(name, arguments)?;

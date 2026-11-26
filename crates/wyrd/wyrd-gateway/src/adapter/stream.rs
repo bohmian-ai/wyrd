@@ -366,6 +366,9 @@ fn terminates(wire: Wire, responses: bool, data: &str, event: Option<&Value>) ->
 /// `content_block_delta`; or a Google candidate part with text or a function
 /// call. Role-only, usage-only, and lifecycle events carry none.
 fn has_content(wire: Wire, event: &Value) -> bool {
+    fn array(value: Option<&Value>) -> &[Value] {
+        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
     let present = |value: Option<&Value>| {
         value.is_some_and(|value| match value {
             Value::Null => false,
@@ -374,16 +377,16 @@ fn has_content(wire: Wire, event: &Value) -> bool {
             _ => true,
         })
     };
-    fn array(value: Option<&Value>) -> &[Value] {
-        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
-    }
     match wire {
         Wire::Jev => false,
         Wire::OpenAi => {
             let responses = event
                 .get("type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| kind.ends_with(".delta"))
+                .is_some_and(|kind| {
+                    kind.rsplit_once('.')
+                        .is_some_and(|(_, last)| last == "delta")
+                })
                 && present(event.get("delta"));
             responses
                 || array(event.get("choices")).iter().any(|choice| {

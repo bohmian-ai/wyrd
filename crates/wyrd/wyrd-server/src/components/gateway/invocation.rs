@@ -566,7 +566,11 @@ impl<'a> GatewayInvocation<'a> {
         let (call, plan, admission) = match admitted {
             Ok(admitted) => admitted,
             Err(failure) => {
-                telemetry.answered(self.unsettled(&failure.error, cancel), Duration::ZERO);
+                let outcome = self.unsettled(&failure.error, cancel);
+                telemetry.answered(outcome, Duration::ZERO);
+                if outcome == GatewayCallOutcome::Cancelled {
+                    return Err(failure);
+                }
                 self.record_refusal(Refusal {
                     caller,
                     call_id,
@@ -1348,14 +1352,13 @@ impl<'a> GatewayInvocation<'a> {
     /// metadata row: refused, failed, with the refusal's stable error code
     /// and no attempts.
     ///
-    /// Only a refusal of a tenant whose snapshot is cached is recorded, and a
-    /// drain or cold-snapshot `ServiceUnavailable` is not a refusal. The row
-    /// is staged unreserved without waiting, so recording never delays the
-    /// refusal; a shed row is counted as lost.
+    /// Only a refusal of a tenant whose snapshot is cached is recorded, so a
+    /// cold snapshot's `ServiceUnavailable` is not, and recording never loads
+    /// one. A warm tenant's enforcement refusal is, including the 503 of
+    /// unusable shared usage; drain and caller cancellation are not refusals
+    /// and never reach here. The row is staged unreserved without waiting, so
+    /// recording never delays the refusal; a shed row is counted as lost.
     fn record_refusal(&self, refusal: Refusal<'_>) {
-        if matches!(refusal.error, WyrdError::ServiceUnavailable { .. }) {
-            return;
-        }
         let tenant = refusal.caller.data_tenant_id;
         let Some(snapshot) = self.state.gateway.snapshots().cached(tenant) else {
             return;

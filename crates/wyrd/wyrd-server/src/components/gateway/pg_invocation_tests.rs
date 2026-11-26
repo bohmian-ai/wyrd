@@ -1360,6 +1360,85 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
     drain_gateway(&restarted).await;
 }
 
+/// A warm tenant whose covering limit cannot be checked because its shared
+/// usage is unusable is refused with the retryable 503 before dispatch, and
+/// the refusal is still recorded as one refused metadata row with the stable
+/// code and no attempts under the metadata policy, which captures no
+/// payload; once usage loads the next call runs.
+///
+/// The unusable usage is a replica whose snapshot was reloaded directly,
+/// without the usage synchronization `warm` also runs.
+///
+/// # Panics
+/// Panics when the fixture or a call fails, the refused call dispatches, or
+/// the refusal is not recorded exactly once.
+#[tokio::test]
+async fn warm_unhealthy_policy_refusal_is_recorded() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let limit = json!([serde_json::to_value(GatewayLimit {
+        subject: GatewayLimitSubject::Tenant,
+        target: GatewayPolicyTarget::All,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        concurrent_calls: NonZeroU64::new(1),
+    })
+    .expect("limit encodes")]);
+    let setup = replica(&fixture, Scripted::shared()).await;
+    configure(&setup, tenant, limit, json!([]), "allow_unpriced").await;
+    capture_metadata(&setup, tenant).await;
+    drain_gateway(&setup).await;
+
+    let (dispatch, scribe) = (Scripted::shared(), Arc::new(RecordingScribe::default()));
+    let state = scribe.record(replica(&fixture, dispatch.clone()).await);
+    let snapshots = state.gateway.snapshots();
+    while !snapshots
+        .reload(state.postgres.wyrd(), state.gateway.config(), tenant)
+        .await
+        .expect("snapshot loads")
+    {}
+    assert!(snapshots.cached(tenant).is_some(), "the snapshot is warm");
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("unusable usage refuses the covered call");
+    assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+    assert!(dispatch.seen().is_empty(), "a refused call never dispatches");
+
+    dispatch.push(Step::Return(completed(10, 5)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match GatewayInvocation::new(&state).invoke(&caller, call()).await {
+                Ok(_) => break,
+                Err(WyrdError::ServiceUnavailable { .. }) => tokio::task::yield_now().await,
+                Err(error) => panic!("loading usage is only refused as unavailable: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("background work loads the usage");
+    assert_eq!(dispatch.seen(), ["dep-a"], "only the admitted call dispatched");
+    drain_gateway(&state).await;
+
+    let rows = scribe.calls();
+    let first = rows.first().cloned().map(Value::Object).expect("a row");
+    assert_eq!(first["refused"], json!(true), "{first}");
+    assert_eq!(first["outcome"], json!("failed"), "{first}");
+    assert_eq!(
+        first["error_code"],
+        json!("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
+        "{first}"
+    );
+    assert_eq!(first["attempt_count"], json!(0), "{first}");
+    assert_eq!(
+        rows.iter().filter(|row| row["refused"] == json!(false)).count(),
+        1,
+        "the recovered call is recorded as executed: {rows:?}"
+    );
+}
+
 /// A snapshot reload that fails on storage stops serving the stale policy
 /// with the retryable 503 before any dispatch, and background retry installs
 /// the committed configuration once storage recovers, with no further edit.

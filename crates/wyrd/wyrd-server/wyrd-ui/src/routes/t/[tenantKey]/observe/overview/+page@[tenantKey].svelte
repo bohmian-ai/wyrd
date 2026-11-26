@@ -15,7 +15,7 @@
   import { OVERVIEW_PRESETS, fromOverview, writeOverview, writeState, type HostFilter, type ObserveState, type OverviewState } from '$lib/observe-host';
   import type { PageProps } from './$types';
 
-  let { data }: PageProps = $props();
+  let { data, form }: PageProps = $props();
   const SIGNALS = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' } as const;
   const LABELS: Record<string, string> = { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' };
   /**
@@ -142,7 +142,16 @@
   <nav class="tabs" aria-label="Observe signals" data-testid="observe-tabs">
     <a href={here({})} aria-current="page">Overview</a>
     {#each ['logs', 'metrics', 'traces'] as const as signal (signal)}<a href={signalHref(signal)}>{SIGNALS[signal]}</a>{/each}
+    <a href="{base}/observe/dashboards">Dashboards</a>
   </nav>
+
+  {#if form?.problem}
+    <div class="app-problem" role="alert" data-state={form.problem.status === 403 ? 'unauthorized' : 'error'} data-testid="save-problem">
+      <strong>{form.problem.status === 403 ? '⊘' : '✕'} This Overview was not saved as a dashboard</strong>
+      <p>{form.problem.title}</p>
+      <code>{form.problem.code}</code>
+    </div>
+  {/if}
 
   {#if 'problem' in data && data.problem}
     <div class="app-problem" data-state="error" data-testid="observe-error">
@@ -174,6 +183,9 @@
         {#each choices.services as service (service)}<option value={service}>{service}</option>{/each}
       </select>
       {#if sel.environment || sel.service}<a class="app-control" href={here({ environment: undefined, service: undefined })}>Clear filters</a>{/if}
+      <form method="POST" action="?/save{page.url.search ? `&${page.url.search.slice(1)}` : ''}">
+        <button class="app-control" type="submit" data-testid="save-dashboard">Save as dashboard</button>
+      </form>
       <span class="freshness" data-testid="observe-freshness">
         {#if delayed.length || halted.length}<span class="pill warn"><span class="g" aria-hidden="true">!</span>Partial</span>{/if}
         <span>{sel.from ? `${clock(ov.range.from).replace(' UTC', '')} to ${clock(ov.range.to)}` : `Last ${LABELS[sel.last]} to ${hhmm(Date.parse(ov.range.to))} UTC`}</span>

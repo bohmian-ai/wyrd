@@ -776,11 +776,11 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await requestsChart.locator('ul.latest li').count()).toBeGreaterThan(0);
   await requestsChart.getByRole('button', { name: /Open in Query/ }).click();
   await page.waitForURL(/\/query\?/);
-  expect(await page.locator('pre').textContent()).toContain('parent_span_id IS NULL');
-  expect(await page.locator('.binds').textContent()).toContain(JSON.stringify(OVERVIEW_RANGE.from));
-  await page.getByRole('button', { name: 'Run again' }).click();
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('parent_span_id IS NULL');
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(OVERVIEW_RANGE.from);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
   await expect.poll(() => page.getByRole('status').textContent()).toMatch(/success · 2 rows/);
-  await page.getByRole('link', { name: /Back to/ }).click();
+  await page.getByRole('link', { name: '← Back' }).click();
   await page.waitForURL(overview);
   // Brushing a chart narrows every section to the brushed range, in the URL.
   const plot = requestsChart.locator('svg.plot').first();
@@ -852,6 +852,43 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=1.0.0`);
   // The registered Service names what it is beside its version, from the same page of Service Cards.
   expect(await row.getByTestId('service-what').textContent()).toBe('Checkout API · 1.0.0');
+
+  // S03a: Save as dashboard persists an editable copy through the shared analytics API; the built-in Overview is unchanged.
+  const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
+  const owned = async () => (await analytics.list({ kind: 'dashboard' })).assets.map((each) => each.id);
+  expect(await owned()).toEqual([]);
+  await page.goto(`${overview}&service=checkout&environment=production`);
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.getByTestId('save-dashboard').click();
+  await page.waitForURL((url) => url.pathname.startsWith(`${base}/observe/dashboards/`) && url.searchParams.get('edit') === '1');
+  const copyId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
+  expect(await owned()).toEqual([copyId]);
+  const copy = await analytics.get(copyId);
+  expect([copy.title, copy.revision, copy.summary.access.edit]).toEqual(['Observe Overview · checkout · production', 1, true]);
+  const spec = copy.definition.kind === 'dashboard' ? copy.definition.spec : undefined;
+  expect(spec?.panels.map((panel) => panel.title)).toEqual(['Requests', 'Error rate', 'Latency']);
+  expect(spec?.variables?.map((variable) => [variable.name, variable.default])).toEqual([['service', 'checkout'], ['environment', 'production']]);
+  expect('from' in spec!.default_range && [Date.parse(spec!.default_range.from), Date.parse(spec!.default_range.to)]).toEqual([Date.parse(OVERVIEW_RANGE.from), Date.parse(OVERVIEW_RANGE.to)]);
+  // The viewer's execution of the persisted copy counts the same population the Overview showed.
+  const executed = await analytics.executeDashboard(copyId);
+  const requestsRun = executed.panels.find((panel) => panel.id === 'requests')!;
+  expect(requestsRun.outcome.state).toBe('populated');
+  const rowsOf = (run: typeof requestsRun) => (run.outcome.state === 'populated' ? (run.outcome.result as unknown as { columns: { name: string }[]; rows: unknown[][] }) : { columns: [], rows: [] });
+  const counted = rowsOf(requestsRun);
+  const at = counted.columns.findIndex((column) => column.name === 'requests');
+  expect(counted.rows.reduce((sum, row) => sum + Number(row[at]), 0)).toBe(9);
+  expect(executed.panels.map((panel) => panel.outcome.state)).toEqual(['populated', 'populated', 'populated']);
+  // The copy opens in the browser with its three panels drawn, and an edit saves a new revision of it alone.
+  await page.getByRole('application', { name: /^Requests: / }).waitFor({ timeout: 30_000 });
+  await page.getByLabel('Name').fill('Checkout in production');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForURL((url) => !url.searchParams.has('edit'));
+  await page.getByRole('heading', { name: 'Checkout in production' }).waitFor();
+  expect([(await analytics.get(copyId)).revision, (await analytics.get(copyId)).title]).toEqual([2, 'Checkout in production']);
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  expect(await page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
+  expect(await owned()).toEqual([copyId]);
 
   // S02b: a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
   const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };

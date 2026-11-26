@@ -4,8 +4,20 @@
  * it, writes it, names the shared loader inputs the server loads run, and
  * maps each component intent to the next URL.
  */
+import type { CreateAnalyticsAssetRequest } from 'wyrd-ai';
 import type { ActionIntent, QueryParam } from 'wyrd-ai-ui';
-import { MAX_GROUP_KEYS, METRIC_AGGREGATIONS, SIGNALS, signalColumns, sortColumns, type ListSort, type MetricAggregation, type MetricInput } from 'wyrd-ai-ui/loaders';
+import {
+  MAX_GROUP_KEYS,
+  METRIC_AGGREGATIONS,
+  SIGNALS,
+  overviewQueries,
+  signalColumns,
+  sortColumns,
+  type AbsoluteRange,
+  type ListSort,
+  type MetricAggregation,
+  type MetricInput
+} from 'wyrd-ai-ui/loaders';
 
 /** The Observe signals the host offers. */
 export const OBSERVE_SIGNALS = ['traces', 'logs', 'metrics'] as const;
@@ -384,4 +396,44 @@ export function toOverview(state: ObserveState): OverviewState {
     service: value(OVERVIEW_COLUMNS.service),
     environment: value(OVERVIEW_COLUMNS.environment)
   });
+}
+
+/** The Overview trends a saved copy places, left to right: id, title, visualization and unit. */
+const OVERVIEW_TRENDS = [
+  { id: 'requests', title: 'Requests', visualization: { type: 'timeseries', x: 'at', y: ['requests'], series: 'environment' }, unit: 'spans' },
+  { id: 'errorRate', title: 'Error rate', visualization: { type: 'timeseries', x: 'at', y: ['error_rate'] }, unit: '%' },
+  { id: 'latency', title: 'Latency', visualization: { type: 'timeseries', x: 'at', y: ['p50', 'p95'] }, unit: 'ms' }
+] as const;
+
+/**
+ * The private dashboard "Save as dashboard" creates from the Overview at
+ * `state`: its three trends side by side, each an inline chart of the
+ * trend's own portable SQL. The SQL binds the range and the bucket as the
+ * dashboard resolves them, then the selected Service and environment as
+ * `service` and `environment` variables defaulting to the selection, so the
+ * copy opens on what the reader saw and stays editable. The built-in
+ * Overview is never changed.
+ */
+export function overviewDashboard(state: OverviewState, range: AbsoluteRange): CreateAnalyticsAssetRequest {
+  const chosen = (['service', 'environment'] as const).flatMap((name) => (state[name] ? [{ name, value_type: 'string' as const, default: state[name] }] : []));
+  // The bound values do not change the SQL text: only the dashboard's own range, bucket and variables reach it.
+  const { charts } = overviewQueries({ service: state.service, environment: state.environment }, range, '1 hour');
+  const parameters = [{ binding: 'range_start' as const }, { binding: 'range_end' as const }, { binding: 'bucket' as const }, ...chosen.map((variable) => ({ binding: 'variable' as const, ...variable }))];
+  const named = [state.service, state.environment].filter(Boolean).join(' · ');
+  return {
+    title: named ? `Observe Overview · ${named}` : 'Observe Overview',
+    definition: {
+      kind: 'dashboard',
+      spec: {
+        default_range: state.from !== undefined && state.to !== undefined ? { from: state.from, to: state.to } : { last: state.last },
+        variables: chosen,
+        panels: OVERVIEW_TRENDS.map((trend, at) => ({
+          id: trend.id.toLowerCase(),
+          title: trend.title,
+          layout: { x: at * 4, y: 0, w: 4, h: 6 },
+          chart: { inline: { visualization: trend.visualization, unit: trend.unit, query: { inline: { sql: charts[trend.id].sql, parameters } } } }
+        }))
+      }
+    }
+  };
 }

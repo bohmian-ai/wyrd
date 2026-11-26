@@ -16,12 +16,11 @@
 <header class="top">
   <p class="crumbs"><span>{data.tenant.name}</span> / <span>Observe</span> / {#if library}<strong>Dashboards</strong>{:else}<a href="{base}/dashboards">Dashboards</a>{/if}</p>
   <nav class="tabs" aria-label="Signal">
-    <span aria-disabled="true" title="Overview is not available yet">Overview</span>
+    <a href="{base}/overview">Overview</a>
     <a href="{base}?signal=logs">Logs</a>
     <a href="{base}?signal=metrics">Metrics</a>
     <a href={base}>Traces</a>
     <a href="{base}/dashboards" aria-current="page">Dashboards</a>
-    <span aria-disabled="true" title="GenAI is not available yet">GenAI</span>
   </nav>
 </header>
 
@@ -56,8 +55,7 @@
     max-width: 100%;
     overflow-x: auto;
   }
-  .tabs a,
-  .tabs span {
+  .tabs a {
     display: flex;
     align-items: center;
     padding: 0 14px;
@@ -69,10 +67,6 @@
   .tabs a[aria-current='page'] {
     box-shadow: inset 0 -2px 0 var(--declare);
     color: var(--text);
-  }
-  [aria-disabled='true'] {
-    cursor: not-allowed;
-    opacity: 0.5;
   }
   .board {
     padding: 20px 24px 40px;

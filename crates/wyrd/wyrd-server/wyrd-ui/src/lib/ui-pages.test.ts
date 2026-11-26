@@ -1858,6 +1858,60 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   expect(reads).toEqual([]);
 });
 
+import { overviewDashboard } from '$lib/observe-host';
+import { overviewQueries } from 'wyrd-ai-ui/loaders';
+import { actions as overviewActions } from '../routes/t/[tenantKey]/observe/overview/+page.server';
+
+test('TASK-002: Save as dashboard creates one editable copy of the Overview trends and reads no telemetry', async () => {
+  const range = { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' };
+  const state = { last: '24h', ...range, service: 'checkout', environment: 'production' };
+  const copy = overviewDashboard(state, range);
+  const { charts } = overviewQueries({ service: 'checkout', environment: 'production' }, range, '1 hour');
+  expect(copy.title).toBe('Observe Overview · checkout · production');
+  if (copy.definition.kind !== 'dashboard') throw new Error('not a dashboard');
+  const spec = copy.definition.spec;
+  expect(spec.default_range).toEqual(range);
+  expect(spec.variables).toEqual([
+    { name: 'service', value_type: 'string', default: 'checkout' },
+    { name: 'environment', value_type: 'string', default: 'production' }
+  ]);
+  // Each panel is the trend's own SQL: the range and bucket the dashboard resolves, then the selection as variables, one binding per placeholder.
+  expect(spec.panels.map((panel) => [panel.id, panel.title, panel.layout])).toEqual([
+    ['requests', 'Requests', { x: 0, y: 0, w: 4, h: 6 }],
+    ['errorrate', 'Error rate', { x: 4, y: 0, w: 4, h: 6 }],
+    ['latency', 'Latency', { x: 8, y: 0, w: 4, h: 6 }]
+  ]);
+  for (const [panel, chart] of spec.panels.map((panel, at) => [panel, [charts.requests, charts.errorRate, charts.latency][at]] as const)) {
+    if (!('inline' in panel.chart) || !('inline' in panel.chart.inline.query)) throw new Error('not inline');
+    const query = panel.chart.inline.query.inline;
+    expect(query.sql).toBe(chart.sql);
+    expect(query.parameters?.map((each) => ('name' in each ? each.name : each.binding))).toEqual(['range_start', 'range_end', 'bucket', 'service', 'environment']);
+    expect(Math.max(...[...query.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])))).toBe(query.parameters?.length);
+  }
+  // A preset Overview with no selection saves its preset and no variables.
+  const plain = overviewDashboard({ last: '7d' }, range);
+  expect(plain.title).toBe('Observe Overview');
+  expect(plain.definition.kind === 'dashboard' && [plain.definition.spec.default_range, plain.definition.spec.variables]).toEqual([{ last: '7d' }, []]);
+
+  // The action posts the copy once through the shared analytics API, opens it for editing and reads no Bifrost.
+  const posted: [string, string, unknown][] = [];
+  const session = {
+    client: () => {
+      throw new Error('Save as dashboard reads no telemetry');
+    },
+    api: async (method: string, path: string, body?: unknown) => (posted.push([method, path, body]), Response.json({ summary: { id: 'asset-1' } }, { status: 201 }))
+  };
+  const url = new URL(`http://ui.test/t/acme/observe/overview?/save&${new URLSearchParams(state)}`);
+  const event = { locals: { browserSession: session }, url, request: new Request(url, { method: 'POST', body: new FormData() }), setHeaders: () => {} };
+  await expect(overviewActions.save(event as never)).rejects.toMatchObject({ status: 303, location: '/t/acme/observe/dashboards/asset-1?edit=1' });
+  expect(posted).toEqual([['POST', '/analytics/assets', copy]]);
+  // A malformed range is refused before anything is saved.
+  posted.length = 0;
+  const bad = new URL('http://ui.test/t/acme/observe/overview?/save&from=2026-10-20T00:00:00Z&to=yesterday');
+  expect(await overviewActions.save({ ...event, url: bad, request: new Request(bad, { method: 'POST', body: new FormData() }) } as never)).toMatchObject({ status: 400, data: { problem: { code: 'WYRD_SPEC_400_VALIDATION' } } });
+  expect(posted).toEqual([]);
+});
+
 import { EXAMPLES, rangeBinds, readQuery, workbenchReads, writeQuery } from '$lib/query-host';
 import { computeRanking, insights, layout, statistics } from '$lib/query-profile';
 import { actions as queryActions, load as loadQuery } from '../routes/t/[tenantKey]/query/+page.server';

@@ -54,6 +54,8 @@ fn upstream_batch(status: &str) -> Value {
         "input_file_id": UPSTREAM_FILE,
         "output_file_id": null,
         "error_file_id": null,
+        "request_counts": {"total": 2, "completed": 0, "failed": 0},
+        "metadata": {"team": "provider-extension"},
     })
 }
 
@@ -468,5 +470,100 @@ async fn responses_audio_and_batches_dispatch_through_the_public_server() {
         journey.upstream_calls().await.len(),
         dispatched.len(),
         "no refused operation reaches a provider"
+    );
+}
+
+/// Proves the batch list serves the stored metadata projection and follows
+/// committed changes, while create, read and cancel relay the provider's live
+/// object.
+///
+/// A created batch reads back with the provider's request counts and
+/// metadata. Listing it twice answers the same six-member projection with
+/// Wyrd ids and no request counts or metadata. After a cancel commits the
+/// provider's new status, the next listing shows it.
+///
+/// # Panics
+/// Panics when a status, relayed member, listed projection, or listed status
+/// after the cancel differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_cache_batches() {
+    let journey = Journey::start().await;
+    mount_upstream(&journey).await;
+    journey
+        .deploy("openai", "authorization", &["chat_completions", "batches"])
+        .await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let jsonl = format!("{}\n", batch_line("a", "/v1/chat/completions", PROJECTION));
+    let form = multipart(
+        &[("purpose", "batch")],
+        ("file", "in.jsonl", "application/jsonl", jsonl.as_bytes()),
+    );
+    let uploaded = journey
+        .http
+        .post(format!("{}/v1/files", journey.base))
+        .bearer_auth(&journey.caller)
+        .header("content-type", "multipart/form-data; boundary=wyrd")
+        .body(form)
+        .send()
+        .await
+        .expect("upload sends");
+    assert_eq!(uploaded.status().as_u16(), 200);
+    let file: Value = uploaded.json().await.expect("file json");
+    let created = journey
+        .post(
+            "/v1/batches",
+            &bearer,
+            &json!({"input_file_id": file["id"], "endpoint": "/v1/chat/completions",
+                    "completion_window": "24h"}),
+        )
+        .await;
+    assert_eq!(created.status().as_u16(), 200);
+    let created: Value = created.json().await.expect("batch json");
+    assert_eq!(
+        created["request_counts"]["total"], 2,
+        "creation relays live"
+    );
+    let batch_id = created["id"].as_str().expect("batch id").to_owned();
+
+    let list = || async {
+        let listed = journey
+            .http
+            .get(format!("{}/v1/batches?limit=10", journey.base))
+            .bearer_auth(&journey.caller)
+            .send()
+            .await
+            .expect("batch list sends");
+        assert_eq!(listed.status().as_u16(), 200);
+        let listed: Value = listed.json().await.expect("batch list json");
+        listed["data"].as_array().expect("a batch list").clone()
+    };
+    let projected = json!([{
+        "id": batch_id,
+        "object": "batch",
+        "status": "validating",
+        "input_file_id": file["id"],
+        "output_file_id": null,
+        "error_file_id": null,
+    }]);
+    assert_eq!(
+        Value::Array(list().await),
+        projected,
+        "the stored projection"
+    );
+    assert_eq!(Value::Array(list().await), projected, "a repeated listing");
+
+    let cancelled = journey
+        .post(
+            &format!("/v1/batches/{batch_id}/cancel"),
+            &bearer,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(cancelled.status().as_u16(), 200);
+    let listed = list().await;
+    assert_eq!(
+        listed[0]["status"], "cancelling",
+        "the committed cancel reaches the next listing"
     );
 }

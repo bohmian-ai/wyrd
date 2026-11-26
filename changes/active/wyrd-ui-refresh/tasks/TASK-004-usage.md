@@ -495,3 +495,60 @@ r1 remediation added:
 - No journey runs real compaction and then reads usage; source audit plus the compaction stored-bytes test stand in (S03b).
 - Cross-hour splitting is proven in the owner, not the journey (S02a).
 - The task file still says spec_revision 2. Revisions 3 and 4 do not touch TASK-004.
+
+## UI performance remediation
+
+Audit: `review/ui-performance-audit/TASK-004.md` (UIPERF-004-1..5). Pre-fix commit `ea8f60ea1`; fix commit `9cf05947b`. The rows above in "Bifrost query audit" for tenant state, the catalog cut, and the object aggregate describe the pre-fix shape, and this section supersedes them. The UI loader, page and BFF already made one backend GET per month and none for Chart/Table, legend or CSV. Every fix is in the server's report path behind `GET /v1/usage`.
+
+| Finding | Status | Fix | Pinning test |
+| --- | --- | --- | --- |
+| UIPERF-004-1 (blocking) | closed | Migration `20261126004000` adds the definer `vala.bifrost_table_metadata_locations()`. It joins the tenant's authority rows to `iceberg_catalog.iceberg_tables` as a set on that table's primary key, and derives the physical namespace from `wyrd.current_tenant()`. `BifrostCatalog::stored_bytes` reads it in one statement through `olap_catalog::list_table_metadata_locations`. That replaces the registry listing and the Oracle cut, which ran T nested pointer SELECTs and read every unpublished hot file and revision map. A registered table with no pointer is still an error. Live-snapshot accounting and tenant path validation are unchanged. | `vala-sql pg_oracle_membership::…::table_pointers_list_in_one_tenant_scoped_statement` checks: 1 statement for 2 tables and for 14, tenant isolation, a NULL pointer, the definer's privileges, and no scalar pointer call in its body. `scribe usage::a_read_resolves_its_principal_state_and_pointers_once` checks 1 listing per read and at most the two queries' cuts. `usage::a_read_issues_two_queries_whatever_its_range_or_sources` is tightened from at most 3 cuts to at most 2. `forge::managed_rewrite::compaction_publishes_replacements_without_deleting_inputs` checks exact bytes after a rewrite. |
+| UIPERF-004-2 (blocking) | closed (r1: physical plan pinned; r2: old-partition object proven) | `ObjectInventory::stored_bytes` reads `bifrost.storage.objects` once. A window over `subject_card_uid` flags rows of deleted Cards. Grouping by path keeps the largest completed size from a row whose Card is not deleted, and drops any path a deletion names. There is no month filter, so old live objects still count. r1 changed no production SQL: the plan showed no repeated scan. | `pg_card_declaration_route::deleted_objects_survive_completion_replay` explains the real `stored_bytes_sql` through the production SYSTEM-authority Oracle path, using test-support `ObjectInventory::explain_stored_bytes`, which issues `EXPLAIN` through `ObjectInventory::query`. It asserts 1 `TableScan: bifrost.storage.objects` in the logical plan. In the physical plan it asserts exactly 1 `UnionExec`, 1 `DataSourceExec` (published files) and 1 `LiveScribeExec: storage.objects` (live rows): one scan in the provider's normal published-plus-live form, under one `WindowAggExec` and one path `AggregateExec`. Result: PASS. The same test asserts exact totals: a Card file and envelope replayed three times count once each; a deleted Card counts 0, including after a late completion; an object with no Card replayed twice counts 11 bytes; after its path is deleted it counts 0. `scribe usage::a_read_resolves_its_principal_state_and_pointers_once` asserts that a 1-hour read and a 366-day read report the same non-zero current storage. The r0 text-only unit test was deleted, because the plan assertion replaces it. r2: the same test records a 29-byte object whose intake `accepted_at` is 120 days ago, flushes Bifrost, and asserts that exactly 1 published `storage.objects` row sits in that old day's partition. It asserts `stored_bytes` is exactly 11 + 29. It reads `GET /v1/usage` for a 30-day window around the old day and a 30-day window ending now, and asserts both report the same `storage.stored_bytes`, at least 40. After the 11-byte path is deleted, it asserts 29 remain. r2 changed no production code. |
+| UIPERF-004-3 (blocking) | closed | `UsageReports::read` resolves the SYSTEM principal once, in parallel with the tenant state. It passes the principal to the usage sums and to `ObjectInventory::executed_by`. | `usage::a_read_resolves_its_principal_state_and_pointers_once` checks one SYSTEM SELECT per read, for both the hourly and the 366-day daily read. |
+| UIPERF-004-4 (blocking) | closed | `UsageCustody::tenant_state` replaces `freshness`, `stored_horizon` and `earliest_cutoff` with one statement. It reads the backlog aggregate, LEFT JOINs the tenant policy, and computes the cutoff from the declaration's bounding horizons at `statement_timestamp()`. | `pg_usage_custody::…::one_statement_reads_backlog_and_retention_cutoff` checks 1 statement for each case: no policy, a 24-month policy, a policy shorter than the minimum, a deployment horizon, a retained table, and a tenant table with no default. Calendar months are checked against `ExpirationHorizon::cutoff`. `forge partition_expiry::usage_history_keeps_thirteen_months_by_default_and_longer_by_policy` also covers it. |
+| UIPERF-004-5 (minor) | closed | Each listing row carries its own binding and pointer, so the per-cut `find` is gone. Work is linear in T. | The listing test matches every table once (14 rows for 14 tables). |
+
+### r2 closure (`review/uiperf-004-r2/TASK-004-R2-old-object-proof.md`)
+
+| Packet row | Test | Assertion | Selector | Result |
+| --- | --- | --- | --- | --- |
+| UIPERF-004-2; audit:84-86; R1 scenario 2; REQ-016: an old live object stays in current storage across selected months, and removing it fails | `pg_card_declaration_route::deleted_objects_survive_completion_replay` | It records an object with `intake.accepted_at` 120 days ago. After `flush_bifrost`, `published_hot_files_for_test(storage, objects)` shows exactly 1 row in that day's partition. `ObjectInventory::stored_bytes` == 11 + 29 exactly, so removing the old object gives 11 and fails. `GET /v1/usage?granularity=day` returns the same `storage.stored_bytes`, at least 40, for a window around the old day and for the current window. After the sibling path is deleted, 29 remain. | `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::deleted_objects_survive_completion_replay)'` | PASS |
+| UIPERF-004-2; hard rule 2: the plan pins, the one object-total statement, and deletion/replay semantics stay green | `pg_card_declaration_route::deleted_objects_survive_completion_replay` (1 logical `TableScan`; 1 `UnionExec`, 1 `LiveScribeExec`, 1 `DataSourceExec`; replay, Card-deletion and path-deletion totals), plus scribe `usage::a_read_resolves_its_principal_state_and_pointers_once` and `usage::a_read_issues_two_queries_whatever_its_range_or_sources` (per-read statement counts) | Unchanged assertions | the selector above, plus `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E 'test(/^usage::/)'` | PASS; 7 passed |
+
+Limit: the report windows reuse the tenant's real table bytes, so the Usage check asserts that the two months agree and both hold at least the object bytes. The exact object contribution is asserted on `ObjectInventory::stored_bytes`, which is the summand the report uses.
+
+### Before/after optimization report
+
+Usage page, `/t/{tenant}/settings/usage`. The loader calls `GET /v1/usage` for one month of daily buckets.
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+| --- | --- | --- | --- | --- |
+| Usage initial load | 1 -> 1 backend GET. A full browser-session navigation stays at 7, because the shell is unchanged. | PG data reads: 7, plus 0–1 cut that runs T nested pointer SELECTs on a miss -> 4. PG wire round trips: about 15 -> 10. Bifrost statements: 2 -> 2. Object-table scans: 3 -> 1. | Before the ingress query could start: 3 sequential state SELECTs, then the principal read -> 1 state SELECT and 1 principal read, in parallel. | median 63.40 ms -> 55.58 ms (-12%) |
+| Pick another month | 1 -> 1 page-data request | same as initial load | same as initial load | same route as initial load |
+| Chart/Table, legend, CSV export | 0 -> 0 | 0 -> 0 | 0 -> 0 | unchanged |
+
+The before-counts come from the audit's source trace, because the new count tests fail by design on `ea8f60ea1`. The after-counts are what three tests assert: `a_read_resolves_its_principal_state_and_pointers_once`, `one_statement_reads_backlog_and_retention_cutoff` and `table_pointers_list_in_one_tenant_scoped_statement`.
+
+The 4 direct PG data reads after the fix are the accounting start, the tenant state, the SYSTEM principal, and the pointer listing. Cold query-authority work is unchanged. The 10 wire round trips are 3 tenant transactions (state, principal, listing), each an open, a read and a commit, plus the autocommit accounting read.
+
+Latency was measured with a temporary probe test in the scribe journey binary. It was not committed. Setup: `WyrdTestServer::start_bound`, one tenant with 10 registered custom tables of 3 rows each, one projected usage summary, and no objects. The probe made 2 warm-up reads, then timed 5 `Usage::read` calls over 30 days at day granularity, through the HTTP route.
+- Runs before: 59.82, 62.48, 63.40, 64.27, 66.34 ms.
+- Runs after: 53.59, 55.25, 55.58, 57.96, 59.90 ms.
+
+Both runs used the same seed, the same machine and the same repository Postgres.
+
+### Commands run
+
+All passed.
+- `cargo check --locked -p wyrd-server -p vala-sql -p vala-bifrost-redux -p wyrd-testing --tests`.
+- `cargo clippy --locked -p vala-sql -p vala-bifrost-redux -p wyrd-server -p wyrd-testing --all-targets --features wyrd-server/test-support -- -D warnings`, plus `mise run fmt` and `mise run codegen:check`.
+- `scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p vala-sql --test-threads=1`: 100 passed.
+- r1: `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(=pg_card_declaration_route::deleted_objects_survive_completion_replay)'`: PASS. `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E 'test(/^usage::/)'`: 7 passed. `cargo clippy --locked -p wyrd-server -p wyrd-testing --all-targets --features wyrd-server/test-support -- -D warnings`: clean. `cargo fmt --all --check`: clean.
+- r2: the old-object selector above: PASS. The scribe `usage::` journey lane: 7 passed. `cargo clippy --locked -p wyrd-server --tests --all-features -- -D warnings`: clean. `mise run fmt`: clean.
+- `cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(/deleted_objects_survive_completion_replay|usage/)'`: 3 passed, including `identity_ui_e2e::usage_ui_journey`.
+- `cargo nextest run --locked -p wyrd-testing --test scribe --test forge -P journey --run-ignored=all -E 'test(/^usage::/) | test(/usage_history_keeps_thirteen_months/)'`: 8 passed.
+- `cargo nextest run --locked -p vala-bifrost-redux --test integration --run-ignored=all -E 'test(/compaction_publishes_replacements_without_deleting_inputs/)'`.
+
+No TypeScript or UI file changed, so the ts and ui checks and the browser journeys were not rerun.
+
+Managed-column ruling: no query applies. The object aggregate already partitions on the managed `subject_card_uid` column. The ingress sum filters only `meter_version` and the `hour_start` range, and groups by `source`. No query rebuilds Service, version, environment or Card membership through joins or attribute maps.

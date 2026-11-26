@@ -25,6 +25,7 @@ import type {
   ApprovalStatus,
   AnalyticsAsset,
   AnalyticsAssetList,
+  AnalyticsAssetQuery,
   AnalyticsAssetSummary,
   AnalyticsDefinition,
   AnalyticsExecution,
@@ -44,6 +45,7 @@ import type {
   ArtifactSpec,
   BifrostTableDescription as TableDescriptionWire,
   BifrostTableEntry as TableEntry,
+  ListTablesQuery,
   CancelRunningQueryResponse,
   CardInventoryResponse,
   CardKindCount,
@@ -278,6 +280,7 @@ export type {
   ApprovalStatus,
   AnalyticsAsset,
   AnalyticsAssetList,
+  AnalyticsAssetQuery,
   AnalyticsAssetSummary,
   AnalyticsDefinition,
   AnalyticsExecution,
@@ -420,6 +423,7 @@ export type {
   RoleSource,
   SortKey,
   TableEntry,
+  ListTablesQuery,
   CancelExecutionResponse,
   DownloadInitResponse,
   ExecutionPageQuery,
@@ -1591,7 +1595,10 @@ export class Bifrost {
    * @param options - `deadlineMs`, the query deadline from 1 to 4294967295
    * milliseconds; omitted, the server's default deadline applies. `profile`
    * requests the executed profile on the terminal and records it in query
-   * history for {@link Bifrost.profile}. `signal` stops a query still
+   * history for {@link Bifrost.profile}. `rowLimit`, from 1 to 4294967295,
+   * makes the server produce at most that many rows, applied as the
+   * statement's outermost `LIMIT`; a result of exactly that many rows may
+   * have had more. `signal` stops a query still
    * starting by closing its request. Once the stream is returned, close it
    * with `return()`.
    * @returns The running stream.
@@ -1603,7 +1610,12 @@ export class Bifrost {
   async stream(
     query: string,
     params?: readonly QueryParam[],
-    options: { readonly deadlineMs?: number; readonly profile?: boolean; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly deadlineMs?: number;
+      readonly profile?: boolean;
+      readonly rowLimit?: number;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<BifrostQueryStream> {
     const start = await abortable(options.signal, (abort) =>
       this.#native.query(
@@ -1611,6 +1623,7 @@ export class Bifrost {
           sql: query,
           deadlineMs: options.deadlineMs,
           profile: options.profile,
+          rowLimit: options.rowLimit,
           params: params?.map((value) => {
             switch (typeof value) {
               case "boolean":
@@ -1718,17 +1731,22 @@ export class Bifrost {
   }
 
   /**
-   * List the compact entries of every table the caller may read.
+   * List the compact entries of every table the caller may read, or one
+   * bounded page of them.
    *
    * Visible built-in tables and the tenant's own, without schemas; call
    * {@link Bifrost.describeTable} for one table's schema when it is needed.
    *
+   * @param query - Omitted, every table. Otherwise one page in byte order of
+   * the fully qualified name `<namespace>.<name>`: at most `limit` entries
+   * (1 to 500, default 500) whose name starts with `prefix` and sorts after
+   * `after`. Pass the last name received as `after` for the next page.
    * @returns The server's authorized table entries.
    * @throws {@link WyrdError} when the principal lacks `bifrost_table:read`,
-   * or for a transport failure.
+   * for a limit outside 1 to 500, or for a transport failure.
    */
-  async listTables(): Promise<TableEntry[]> {
-    return lifecycleValue<TableEntry[]>(await this.#native.listTables());
+  async listTables(query?: ListTablesQuery): Promise<TableEntry[]> {
+    return lifecycleValue<TableEntry[]>(await this.#native.listTables(query && JSON.stringify(query)));
   }
 
   /**

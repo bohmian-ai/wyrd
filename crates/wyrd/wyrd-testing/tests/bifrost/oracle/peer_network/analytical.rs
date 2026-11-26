@@ -1205,6 +1205,7 @@ async fn public_query(
             sql: sql.to_owned(),
             deadline_ms: None,
             profile: false,
+            row_limit: None,
         })
         .await
         .map_err(|error| PeerJourneyError::from(error.to_string()))?;
@@ -1606,6 +1607,7 @@ async fn prove_window_blocked_scribe_stop() -> Result<(), PeerJourneyError> {
             sql: format!("SELECT id, filter_key FROM bifrost.bifrost.{table}"),
             deadline_ms: Some(LIVE_OPEN_DEADLINE_MS),
             profile: false,
+            row_limit: None,
         })
         .await
         .map_err(|error| PeerJourneyError::from(error.to_string()))?;
@@ -1678,6 +1680,7 @@ async fn open_paused_remote_live(
             sql: sql.to_owned(),
             deadline_ms: Some(deadline_ms),
             profile: false,
+            row_limit: None,
         })
         .await
         .map_err(|error| PeerJourneyError::from(error.to_string()))

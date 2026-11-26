@@ -245,6 +245,7 @@ impl TryFrom<proto::BifrostQueryRequest> for domain::BifrostQueryRequest {
                 .deadline_ms
                 .map(|deadline| i64::try_from(deadline).unwrap_or(i64::MAX)),
             profile: value.profile,
+            row_limit: value.row_limit,
         };
         request.validate()?;
         Ok(request)
@@ -262,6 +263,7 @@ impl From<domain::BifrostQueryRequest> for proto::BifrostQueryRequest {
                 .deadline_ms
                 .map(|deadline| u64::try_from(deadline).unwrap_or(0)),
             profile: value.profile,
+            row_limit: value.row_limit,
         }
     }
 }
@@ -829,6 +831,7 @@ mod tests {
             sql: "SELECT 1".into(),
             deadline_ms: Some(100),
             profile: false,
+            row_limit: None,
         };
         assert_eq!(
             domain::BifrostQueryRequest::try_from(proto::BifrostQueryRequest::from(

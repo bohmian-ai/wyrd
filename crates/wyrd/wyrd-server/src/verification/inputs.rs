@@ -808,6 +808,7 @@ impl<'q> InputResolver<'q> {
                 sql: sql.to_owned(),
                 deadline_ms: self.deadline_ms,
                 profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);

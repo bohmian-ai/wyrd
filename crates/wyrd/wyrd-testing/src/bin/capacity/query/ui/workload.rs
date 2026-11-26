@@ -339,6 +339,7 @@ pub async fn ask(
         params: params.to_vec(),
         deadline_ms: None,
         profile: false,
+        row_limit: None,
     };
     let sent = Instant::now();
     let mut stream = queries

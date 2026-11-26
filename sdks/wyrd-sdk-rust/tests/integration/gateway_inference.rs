@@ -80,12 +80,7 @@ impl Inference {
             .mount(&upstream)
             .await;
         // Boxed: a starting server is too large a future to hold inline.
-        let deployment = Box::pin(Deployment::start_with(
-            builder.with_gateway_provider_root_for_test(
-                upstream.uri().parse().expect("upstream URL parses"),
-            ),
-        ))
-        .await;
+        let deployment = Box::pin(Deployment::start_with(Self::routed(&upstream, builder))).await;
         put_openai(&deployment, "openai", PROVIDER_KEY, DeploymentAccess::Open).await;
         Gateway::connect_with(&deployment.admin())
             .await
@@ -105,6 +100,34 @@ impl Inference {
             deployment,
             upstream,
             ask,
+        }
+    }
+
+    /// `builder` with every deployment routed to `upstream`.
+    ///
+    /// # Panics
+    /// Panics when the upstream URL does not parse.
+    fn routed(
+        upstream: &MockServer,
+        builder: wyrd_testing::server::WyrdTestServerBuilder,
+    ) -> wyrd_testing::server::WyrdTestServerBuilder {
+        builder.with_gateway_provider_root_for_test(
+            upstream.uri().parse().expect("upstream URL parses"),
+        )
+    }
+
+    /// Restart the server over the same Postgres and upstream, as a process
+    /// restart does: committed state survives and every process cache
+    /// starts cold.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restart(self) -> Self {
+        let builder = Self::routed(&self.upstream, WyrdTestServer::builder());
+        Self {
+            deployment: self.deployment.restart(builder).await,
+            upstream: self.upstream,
+            ask: self.ask,
         }
     }
 
@@ -1213,7 +1236,17 @@ async fn native_ingress_preserves_named_deployments() {
 /// # Panics
 /// Panics when a setup step fails.
 async fn stable_account() -> (Inference, CardRef, CardRef, String, String) {
-    let inference = Inference::start().await;
+    stable_account_with(WyrdTestServer::builder()).await
+}
+
+/// [`stable_account`] on a server `builder` configures further.
+///
+/// # Panics
+/// Panics when a setup step fails.
+async fn stable_account_with(
+    builder: wyrd_testing::server::WyrdTestServerBuilder,
+) -> (Inference, CardRef, CardRef, String, String) {
+    let inference = Inference::start_with(builder).await;
     let cards = inference.deployment.cards().await;
     let service = declare(&cards, "cards/gateway_inference/ask-service.yaml").await;
     let outside = declare(&cards, "cards/observe_a_run/observed-model.yaml").await;

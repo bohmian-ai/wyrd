@@ -59,6 +59,7 @@ pub(super) async fn read_documents(
             deadline_ms: Some(120_000),
             params: Vec::new(),
             profile: false,
+            row_limit: None,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));

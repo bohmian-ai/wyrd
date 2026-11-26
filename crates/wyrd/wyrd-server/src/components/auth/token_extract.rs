@@ -163,6 +163,11 @@ pub(crate) fn verify_authenticated_principal(
 pub(crate) struct VerifiedBearer(wyrd_auth_verify::VerifiedToken);
 
 impl VerifiedBearer {
+    /// The tenant the verified token belongs to.
+    pub(crate) const fn tenant(&self) -> wyrd_spec::DataTenantId {
+        self.0.principal.tenant_id
+    }
+
     /// Resolves the caller's current grants from the process authority cache
     /// and bounds them by the token's ceiling, its credential's current
     /// ceiling and every delegation actor's current grants.

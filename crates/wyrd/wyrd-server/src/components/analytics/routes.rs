@@ -9,11 +9,12 @@ use axum::extract::{Path, Query, State};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wyrd_spec::analytics::{
-    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
-    AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
-    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
-    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
+    AnalyticsExecution, AssetAccessList, AssetReferenceList, AssetRevisionList,
+    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, SetMaintainerRequest,
+    UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::ids::{AnalyticsAssetId, RoleBindingId};
@@ -30,6 +31,7 @@ pub fn analytics_router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_asset, update_asset))
         .routes(routes!(list_revisions))
         .routes(routes!(get_revision))
+        .routes(routes!(get_asset_query))
         .routes(routes!(copy_asset))
         .routes(routes!(archive_asset))
         .routes(routes!(list_references))
@@ -212,6 +214,40 @@ pub(crate) async fn get_revision(
     Ok(Json(
         Analytics::new(&state, &caller)
             .get(id.as_uuid(), Some(revision))
+            .await?,
+    ))
+}
+
+/// Read one saved query or chart with the query it runs, as an editor
+/// reopens it: a chart's pinned saved query revision is read and authorized
+/// in this same request.
+///
+/// # Errors
+/// `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` for an asset or pinned query the
+/// caller cannot read, `WYRD_ANALYTICS_400_INVALID_DEFINITION` for a
+/// dashboard, and an internal error.
+#[utoipa::path(
+    get,
+    path = "/analytics/assets/{id}/query",
+    params(("id" = Uuid, Path, description = "Analytics asset id")),
+    responses(
+        (status = 200, description = "The query or chart at its current revision with the query it runs", body = AnalyticsAssetQuery),
+        (status = 400, description = "A dashboard runs no single query (WYRD_ANALYTICS_400_INVALID_DEFINITION)", body = WyrdProblem),
+        (status = 404, description = "No such asset or pinned query, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
+        (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
+    ),
+    tag = "Analytics"
+)]
+#[tracing::instrument(name = "analytics.asset.query", level = "info", skip(state, caller))]
+pub(crate) async fn get_asset_query(
+    State(state): State<AppState>,
+    caller: Caller,
+    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+) -> Result<Json<AnalyticsAssetQuery>, WyrdErrorResponse> {
+    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    Ok(Json(
+        Analytics::new(&state, &caller)
+            .query_of(id.as_uuid())
             .await?,
     ))
 }

@@ -17,15 +17,17 @@ export type TableExpiration = {
   effective: Horizon | null;
 };
 
-/** Every expirable table the tenant has registered, from one read; a refusal is its safe problem. */
-export const load: PageServerLoad = async ({ locals }) => {
-  if (!locals.browserSession) return { tables: [], problem: problem('upstream') };
+/** One server-bounded page of the tenant's expirable tables, from one read; a refusal is its safe problem. */
+export const load: PageServerLoad = async ({ locals, url }) => {
+  const cursor = url.searchParams.get('cursor');
+  if (!locals.browserSession) return { tables: [], next: null, cursor, problem: problem('upstream') };
   try {
-    const { tables } = await read<{ tables: TableExpiration[] }>(locals.browserSession, '/bifrost/expiration');
-    return { tables, problem: null };
+    const path = cursor ? `/bifrost/expiration?cursor=${id(cursor)}` : '/bifrost/expiration';
+    const { tables, next_cursor } = await read<{ tables: TableExpiration[]; next_cursor?: string }>(locals.browserSession, path);
+    return { tables, next: next_cursor ?? null, cursor, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tables: [], problem: safeProblem(cause) };
+    return { tables: [], next: null, cursor, problem: safeProblem(cause) };
   }
 };
 
@@ -39,6 +41,7 @@ function field(form: FormData, name: string): string {
 /** The policy route of the table a form names. */
 const policyPath = (form: FormData) => `/bifrost/tables/${id(field(form, 'namespace'))}/${id(field(form, 'name'))}/expiration`;
 
+/** Each action answers with the server's view of the one table it changed, so the page replaces that row without reloading the listing. */
 export const actions: Actions = {
   /** Store a horizon; the server checks it against the table's declaration and deletes nothing now. */
   set: (event) =>
@@ -46,13 +49,13 @@ export const actions: Actions = {
       const amount = Number(field(form, 'amount'));
       const unit = field(form, 'unit');
       if (!Number.isInteger(amount) || (unit !== 'days' && unit !== 'months')) reject('validation');
-      await call(session, 'PUT', policyPath(form), { horizon: { amount, unit } });
-      return { done: `${field(form, 'name')} now keeps ${amount} ${unit}. Older partitions leave on the next maintenance pass.` };
+      const table = (await (await call(session, 'PUT', policyPath(form), { horizon: { amount, unit } })).json()) as TableExpiration;
+      return { table, done: `${field(form, 'name')} now keeps ${amount} ${unit}. Older partitions leave on the next maintenance pass.` };
     }),
   /** Remove the tenant's policy; a declared default, if any, applies again. */
   clear: (event) =>
     act(event, async (form, session) => {
-      await call(session, 'DELETE', policyPath(form));
-      return { done: `${field(form, 'name')} has no policy now.` };
+      const table = (await (await call(session, 'DELETE', policyPath(form))).json()) as TableExpiration;
+      return { table, done: `${field(form, 'name')} has no policy now.` };
     })
 };

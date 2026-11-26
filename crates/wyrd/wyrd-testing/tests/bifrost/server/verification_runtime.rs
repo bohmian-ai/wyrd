@@ -1001,6 +1001,7 @@ async fn query_texts(
             sql,
             deadline_ms: Some(30_000),
             profile: false,
+            row_limit: None,
         },
         |batch| {
             batches.push(batch);
@@ -1035,6 +1036,7 @@ async fn query_rows(
         sql,
         deadline_ms: Some(30_000),
         profile: false,
+        row_limit: None,
     })
     .await?;
     Ok(outcome.rows)
@@ -2870,6 +2872,7 @@ async fn query_json(
                 params: Vec::new(),
                 deadline_ms: Some(30_000),
                 profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);
@@ -3539,6 +3542,7 @@ impl StatusJourney {
                 sql,
                 deadline_ms: Some(30_000),
                 profile: false,
+                row_limit: None,
             })
             .await?;
         let mut rows = Vec::new();

@@ -5677,6 +5677,9 @@ withTelemetry('a platform administrator reads Performance and opens a platform t
     await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: 'Memory' }).click();
     await page.waitForURL(/section=memory/);
     expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:first-child').allTextContents()).toEqual(['Active memtable', 'Immutable memtable', 'Staging, live', 'Bifrost resources']);
+    // Each pool's peak is the server's one range peak read, not a figure of the drawn samples.
+    expect(prometheus.queries.some((query) => query.startsWith('max_over_time(('))).toBe(true);
+    expect(await page.locator('[role="region"][aria-label="Memory by pool"] tbody tr td:nth-child(3)').allTextContents()).not.toContain('—');
     expect(await page.getByText('Process metrics not collected').count()).toBe(2);
     for (const section of ['Verification', 'Gateway']) {
       await page.getByRole('navigation', { name: 'Performance sections' }).getByRole('link', { name: section }).click();

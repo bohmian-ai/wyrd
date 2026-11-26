@@ -333,6 +333,20 @@ mod tests {
     fn system_owner_spans_are_admitted_only_inside_the_projection() {
         use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue, any_value};
         use wyrd_tonic::otlp::trace::v1::{ResourceSpans, Span};
+        type Change = Box<dyn FnOnce(&mut ResourceSpans)>;
+        fn span(spans: &mut ResourceSpans) -> &mut Span {
+            &mut spans.scope_spans[0].spans[0]
+        }
+        fn secret() -> KeyValue {
+            KeyValue {
+                key: "customer.secret".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(
+                        "SELECT secret FROM tenant".to_owned(),
+                    )),
+                }),
+            }
+        }
         let owner = DataTenantId::SYSTEM_OWNER;
         let safe = IngestCaptureRequest {
             arrow_ipc: diagnostic_frame(|_| {}),
@@ -340,18 +354,7 @@ mod tests {
         };
         let batch = ScribeCapturePeerGrpc::batch(safe).expect("a projected diagnostic is admitted");
         assert_eq!(batch.tenant, owner);
-        let secret = || KeyValue {
-            key: "customer.secret".to_owned(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::StringValue(
-                    "SELECT secret FROM tenant".to_owned(),
-                )),
-            }),
-        };
-        fn span(spans: &mut ResourceSpans) -> &mut Span {
-            &mut spans.scope_spans[0].spans[0]
-        }
-        let changes: Vec<(&str, Box<dyn FnOnce(&mut ResourceSpans)>)> = vec![
+        let changes: Vec<(&str, Change)> = vec![
             (
                 "span attribute",
                 Box::new(|spans| span(spans).attributes.push(secret())),
@@ -394,7 +397,7 @@ mod tests {
             (
                 "scope schema url",
                 Box::new(|spans| {
-                    spans.scope_spans[0].schema_url = "https://acme.example/secret".to_owned()
+                    spans.scope_spans[0].schema_url = "https://acme.example/secret".to_owned();
                 }),
             ),
             (

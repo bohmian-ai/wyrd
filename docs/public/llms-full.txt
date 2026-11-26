@@ -8341,6 +8341,7 @@ Gateway tools address resources by exact `name` and never call a model.
 | `gateway.get_fallback_policy` | `gateway:read` | `{}` → fallback policy | Read the fallback policy |
 | `gateway.get_governance_policy` | `gateway:read` | `{}` → governance policy | Read limits, budgets, and pricing |
 | `gateway.get_capture_policy` | `gateway:read` | `{}` → versioned capture policy | Read the capture policy |
+| `gateway.get_status` | `gateway:read` | `{}` → Gateway status | Read catalog freshness, prices in force, quota consumption, cooldown, and recording health |
 | `gateway.put_provider_credential` | `gateway:write` | ProviderCredentialWrite → credential view | Create or rotate a credential |
 | `gateway.put_provider_deployment` | `gateway:write` | ProviderDeployment → deployment | Create or replace a deployment |
 | `gateway.apply_provider_deployments` | `gateway:write` | ProviderDeploymentsApply → applied credentials and deployments | Write credentials and deployments in one transaction |

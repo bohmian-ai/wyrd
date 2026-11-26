@@ -10,8 +10,9 @@
 //! missing parent rather than leaking.
 //!
 //! Reads see only the last [`RETENTION_DAYS`] days, whatever physical cleanup
-//! has done. They run inside [`wyrd_telemetry::diagnostic_work`], so reading
-//! diagnostics records no diagnostics of itself, and at most
+//! has done. Their HTTP request carries no span sink (`http::router`) and the
+//! Oracle work runs inside [`wyrd_telemetry::diagnostic_work`], so reading
+//! diagnostics records no diagnostics of itself, from its root down, and at most
 //! [`TRACE_READ_CONCURRENCY`] run per server; another is refused as retryable
 //! rather than queued.
 
@@ -401,6 +402,7 @@ impl TraceReads {
                 sql,
                 params,
                 deadline_ms: i64::try_from(TRACE_READ_DEADLINE.as_millis()).ok(),
+                profile: false,
             };
             match query
                 .run_with(request, |batch| {

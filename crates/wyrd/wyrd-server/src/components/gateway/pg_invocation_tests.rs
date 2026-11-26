@@ -1405,7 +1405,10 @@ async fn warm_unhealthy_policy_refusal_is_recorded() {
         .await
         .expect_err("unusable usage refuses the covered call");
     assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
-    assert!(dispatch.seen().is_empty(), "a refused call never dispatches");
+    assert!(
+        dispatch.seen().is_empty(),
+        "a refused call never dispatches"
+    );
 
     dispatch.push(Step::Return(completed(10, 5)));
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1419,7 +1422,11 @@ async fn warm_unhealthy_policy_refusal_is_recorded() {
     })
     .await
     .expect("background work loads the usage");
-    assert_eq!(dispatch.seen(), ["dep-a"], "only the admitted call dispatched");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a"],
+        "only the admitted call dispatched"
+    );
     drain_gateway(&state).await;
 
     let rows = scribe.calls();
@@ -1433,7 +1440,9 @@ async fn warm_unhealthy_policy_refusal_is_recorded() {
     );
     assert_eq!(first["attempt_count"], json!(0), "{first}");
     assert_eq!(
-        rows.iter().filter(|row| row["refused"] == json!(false)).count(),
+        rows.iter()
+            .filter(|row| row["refused"] == json!(false))
+            .count(),
         1,
         "the recovered call is recorded as executed: {rows:?}"
     );

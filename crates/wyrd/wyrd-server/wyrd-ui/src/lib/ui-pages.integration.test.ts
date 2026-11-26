@@ -4529,7 +4529,7 @@ async function captureGateway(page: Page, url: string, name: string) {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     // The page never scrolls sideways once charts have measured the new width; wide tables scroll inside their own region.
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), `${name} at ${width}`).toBeLessThanOrEqual(1);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), { message: `${name} at ${width}` }).toBeLessThanOrEqual(1);
     for (const mode of ['light', 'dark'] as const) {
       await page.evaluate((next) => ((document.querySelector('.app-root') as HTMLElement).dataset.mode = next), mode);
       if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `gateway-${name}-${mode}-${width}.png`), fullPage: true });

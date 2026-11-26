@@ -623,6 +623,17 @@ test('a reused XHR records each request once and a stopped page sends nothing as
         if (abort) xhr.abort();
       });
     }
+    // The page reuses the object from `onload`, so the first request's `loadend` trails into the second.
+    await new Promise((done) => {
+      xhr.onloadend = null;
+      xhr.onload = () => {
+        xhr.onload = done;
+        xhr.open('GET', '/api/six');
+        xhr.send();
+      };
+      xhr.open('GET', '/api/five');
+      xhr.send();
+    });
     // The last request's own listeners finish dispatching before the page stops collection.
     await new Promise((done) => setTimeout(done));
     window.rum.addAction('held-while-stopped');
@@ -652,9 +663,11 @@ test('a reused XHR records each request once and a stopped page sends nothing as
     ['/api/one', 'ok'],
     ['/api/two', 'ok'],
     ['/api/three', 'aborted'],
-    ['/api/four', 'ok']
+    ['/api/four', 'ok'],
+    ['/api/five', 'ok'],
+    ['/api/six', 'ok']
   ]);
   expect(events.flatMap((event) => (event.kind === 'action' ? [event.action.name] : []))).toEqual(['held-while-stopped']);
-  expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 6, 0]);
-  expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 6, 1]);
+  expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 8, 0]);
+  expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 8, 1]);
 });

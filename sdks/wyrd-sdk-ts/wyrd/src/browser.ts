@@ -715,10 +715,17 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
           const onAbort = () => {
             aborted = true;
           };
-          const onLoadEnd = () => {
+          const finish = () => {
             retire();
             const outcome = aborted ? "aborted" : this.status === 0 ? "error" : "ok";
             settle("xhr", request.method, request.url, started, outcome, this.status || undefined, trace);
+          };
+          // A request's own `loadend` always sees DONE; one that sees another state is the trailing
+          // event of the request an application `load` or `abort` handler just reopened.
+          const onLoadEnd = () => {
+            if (this.readyState === XMLHttpRequest.DONE) {
+              finish();
+            }
           };
           const retire = () => {
             this.removeEventListener("abort", onAbort);
@@ -730,7 +737,7 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
           // reopen mid-flight terminates the request without events, so it settles as aborted.
           listening.set(this, () => {
             aborted ||= this.readyState !== XMLHttpRequest.DONE;
-            onLoadEnd();
+            finish();
           });
           this.addEventListener("abort", onAbort);
           this.addEventListener("loadend", onLoadEnd);

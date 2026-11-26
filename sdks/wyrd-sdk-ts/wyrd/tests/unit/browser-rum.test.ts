@@ -240,9 +240,7 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
     finish(status: number, aborted = false): void {
       this.status = status;
       this.readyState = FakeXhr.DONE;
-      if (aborted) {
-        this.dispatchEvent(new Event("abort"));
-      }
+      this.dispatchEvent(new Event(aborted ? "abort" : status === 0 ? "error" : "load"));
       this.dispatchEvent(new Event("loadend"));
     }
   }
@@ -274,6 +272,26 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
   xhr.send();
   xhr.finish(200);
   xhr.finish(202);
+  // The application reuses the object from `onload`: the first request's `loadend` follows while
+  // the second is only OPENED, and must not settle it.
+  xhr.addEventListener(
+    "load",
+    () => {
+      xhr.open("GET", "/api/eight");
+      xhr.send();
+    },
+    { once: true },
+  );
+  xhr.open("GET", "/api/seven");
+  xhr.send();
+  xhr.finish(200);
+  await rum.flush();
+  expect(
+    batches()
+      .flatMap((batch) => batch.events)
+      .some((event) => event.kind === "resource" && event.resource.url.endsWith("/api/eight")),
+  ).toBe(false);
+  xhr.finish(201);
   await rum.flush();
 
   const resources = batches()
@@ -287,7 +305,10 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
     ["/api/reopened", "aborted"],
     ["/api/five", "ok"],
     ["/api/six", "ok"],
+    ["/api/seven", "ok"],
+    ["/api/eight", "ok"],
   ]);
+  expect(resources.slice(-2).map((resource) => resource.status_code)).toEqual([200, 201]);
 });
 
 test("sampling, filters and redaction apply before events are queued", async () => {

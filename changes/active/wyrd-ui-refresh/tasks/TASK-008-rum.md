@@ -448,6 +448,18 @@ Checks on this candidate, each exit 0:
 
 Earlier usage, expiration and SDK evidence still applies: r1 changed none of those owners.
 
+### r2 remediation (TASK-008-R2, FIND-2 reuse from `onload`)
+
+The record is `review/TASK-008-r2/TASK-008-R2-xhr-onload-reuse.md`. When an application's `onload` handler reopened and resent the XHR, the first request's trailing `loadend` settled the second request while it was only OPENED, and the second request's real completion was then lost.
+
+Fix in `browser.ts`: the instrumentation's `loadend` listener settles only when it sees readyState `DONE`. The XHR spec reaches DONE before every terminal `loadend` (load, error, abort, timeout), so a `loadend` seen in another state is always the trailing event of a request the application has already reopened. The open hook still settles the previous request directly: as finished when it is DONE, and as `aborted` when reopened mid-flight. Application listeners are untouched.
+
+Proof:
+- Unit `a reused XMLHttpRequest records one resource per request`. The fake now fires `load`/`error`/`abort` before `loadend`, as browsers do. It adds an `onload` reuse (`/api/seven` then `/api/eight`): after the first request's `loadend`, no `/api/eight` resource exists yet, and both requests then record `ok` with status 200 and 201. The repeated-success, abort-then-success, mid-flight reopen and `onloadend` reopen expectations are unchanged. This case fails on ad9094f56 with `/api/eight` recorded early. Selector: `npx vitest run tests/unit/browser-rum.test.ts -t "reused XMLHttpRequest"` in `sdks/wyrd-sdk-ts/wyrd`.
+- Browser journey `a reused XHR records each request once and a stopped page sends nothing as it hides` adds an `onload` reuse (`/api/five` then `/api/six`) through the real relay. It asserts exactly one `ok` resource for each, and 8 held, then delivered, events. Against the ad9094f56 SDK build it fails on the resource list; with this fix it passes.
+
+Checks, each exit 0: `mise run fmt`, `ts:format`, `ts:lints`, `ts:typecheck`, `ts:test:unit` (114), `ui:check` (161), `browser-rum.test.ts` (15), then `mise run ts:build` and `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && WYRD_UI_INTEGRATION=1 pnpm exec vitest run src/lib/ui-rum.integration.test.ts"`: 5 passed. Trace propagation (main journey) and stopped collection (unit and journey) still pass.
+
 ### Earlier final verification (candidate a78dedb26 plus the evidence commit)
 
 Every command was run with `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0`; each exited 0.

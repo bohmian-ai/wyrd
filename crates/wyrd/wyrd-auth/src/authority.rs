@@ -620,6 +620,10 @@ impl Roots {
 /// its read began; `None` when the load was superseded before installing.
 type Fill = Option<(Arc<TenantAuthority>, Option<Instant>)>;
 
+/// One resolved unrestricted root graph: `None` when the root is not a
+/// registered Card of the tenant.
+type RootGraph = Result<Option<Arc<CardRefScope>>, WyrdError>;
+
 /// Process-local current authority, one snapshot per tenant.
 // ponytail: an observed-only entry is kept for every notifying tenant, so
 // memory grows with tenant count; drop observed-only entries once no load
@@ -636,7 +640,7 @@ pub struct AuthorityCache {
     /// Unrestricted workload root graphs; see [`Self::root_scope`].
     roots: Mutex<Roots>,
     /// The root resolution in flight for each tenant, root and fence.
-    root_loads: Flights<(DataTenantId, CardUid, u64), Result<Option<Arc<CardRefScope>>, WyrdError>>,
+    root_loads: Flights<(DataTenantId, CardUid, u64), RootGraph>,
     /// Root graph resolutions this cache has run.
     root_reads: AtomicU64,
 }
@@ -768,23 +772,23 @@ impl AuthorityCache {
             }
         };
         loop {
-            let filled = self
-                .loads
-                .share(tenant, async {
-                    if let Some(snapshot) = self.cached(tenant)
-                        && satisfied(&snapshot, None)
-                    {
-                        return Ok(Some((snapshot, None)));
-                    }
-                    let generation = self.generation();
-                    let started = Instant::now();
-                    self.reads.fetch_add(1, Ordering::Relaxed);
-                    let loaded = read().await?;
-                    Ok(self
-                        .install(tenant, generation, loaded)
-                        .map(|snapshot| (snapshot, Some(started))))
-                })
-                .await;
+            // Boxed: only a fill allocates, and the read is too large a
+            // future to hold inline in every authorizing caller.
+            let filled = Box::pin(self.loads.share(tenant, async {
+                if let Some(snapshot) = self.cached(tenant)
+                    && satisfied(&snapshot, None)
+                {
+                    return Ok(Some((snapshot, None)));
+                }
+                let generation = self.generation();
+                let started = Instant::now();
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let loaded = read().await?;
+                Ok(self
+                    .install(tenant, generation, loaded)
+                    .map(|snapshot| (snapshot, Some(started))))
+            }))
+            .await;
             if let Some((snapshot, started)) = filled?
                 && self
                     .cached(tenant)
@@ -928,7 +932,7 @@ impl AuthorityCache {
         postgres: &WyrdPostgres,
         tenant: DataTenantId,
         root: &CardUid,
-    ) -> Result<Option<Arc<CardRefScope>>, WyrdError> {
+    ) -> RootGraph {
         let fence = {
             let mut roots = self.roots();
             if roots.live
@@ -941,24 +945,25 @@ impl AuthorityCache {
             }
             roots.fence(tenant)
         };
-        self.root_loads
-            .share((tenant, root.clone(), fence), async {
-                self.root_reads.fetch_add(1, Ordering::Relaxed);
-                let mut conn = postgres
-                    .tenant_conn(tenant)
-                    .await
-                    .map_err(crate::error::store_error)?;
-                let graph =
-                    match crate::card_scope::resolve_workload_scope(&mut conn, root, None).await {
-                        Ok(graph) => Some(Arc::new(graph)),
-                        Err(WyrdError::WorkloadUidRefused { .. }) => None,
-                        Err(error) => return Err(error),
-                    };
-                drop(conn.commit().await);
-                self.roots().keep(tenant, root, graph.as_ref(), fence);
-                Ok(graph)
-            })
-            .await
+        // Boxed: only a miss allocates, and the traversal is too large a
+        // future to hold inline in every caller.
+        Box::pin(self.root_loads.share((tenant, root.clone(), fence), async {
+            self.root_reads.fetch_add(1, Ordering::Relaxed);
+            let mut conn = postgres
+                .tenant_conn(tenant)
+                .await
+                .map_err(crate::error::store_error)?;
+            let graph = match crate::card_scope::resolve_workload_scope(&mut conn, root, None).await
+            {
+                Ok(graph) => Some(Arc::new(graph)),
+                Err(WyrdError::WorkloadUidRefused { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            drop(conn.commit().await);
+            self.roots().keep(tenant, root, graph.as_ref(), fence);
+            Ok(graph)
+        }))
+        .await
     }
 
     /// Locks the root graphs; a poisoned lock is recovered, because every
@@ -985,16 +990,13 @@ impl AuthorityCache {
         let mut roots = self.roots();
         roots.epoch += 1;
         let epoch = roots.epoch;
-        match tenant {
-            Some(tenant) => {
-                let graphs = roots.tenant(tenant);
-                graphs.fence = epoch;
-                graphs.graphs.clear();
-            }
-            None => {
-                roots.floor = epoch;
-                roots.tenants.clear();
-            }
+        if let Some(tenant) = tenant {
+            let graphs = roots.tenant(tenant);
+            graphs.fence = epoch;
+            graphs.graphs.clear();
+        } else {
+            roots.floor = epoch;
+            roots.tenants.clear();
         }
     }
 

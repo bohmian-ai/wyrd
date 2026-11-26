@@ -4,7 +4,6 @@
 //! access token, or a Wyrd API key ingress exchanges for one, reaching the
 //! shared local upstream through the built-in adapters.
 
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
@@ -587,9 +586,9 @@ async fn decisions(journey: &Journey, request_id: &str) -> Vec<(String, String)>
 /// reader's key is still denied before dispatch, and a second tenant's key
 /// sees only its own deployments and captures. Malformed keys earn the API-key
 /// error in each native envelope, ambiguous and URL-borne keys stay refused,
-/// and no refusal reaches a provider. A retired key, whose principal stays
-/// active, keeps working only from its cached exchange, never beyond sixty
-/// seconds after it, however often it is used. The raw key reaches no provider request, response, refusal,
+/// and no refusal reaches a provider. Retiring a warmed key, whose principal
+/// stays active, ends its cached exchange once the committed change reaches
+/// the server: its next call is refused before dispatch. The raw key reaches no provider request, response, refusal,
 /// captured call row, or production-shaped span.
 ///
 /// # Panics
@@ -599,7 +598,6 @@ async fn decisions(journey: &Journey, request_id: &str) -> Vec<(String, String)>
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
     use secrecy::ExposeSecret as _;
-    use std::time::Instant;
 
     let (_telemetry, traces) = init_test_capture(TelemetryConfig::default())
         .expect("production-shaped trace capture installs");
@@ -682,13 +680,11 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
     let mut bodies = Vec::new();
 
     // Warm the key that is retired below, then retire that one credential
-    // while its principal stays active: the cached exchange keeps working,
-    // but only until sixty seconds after that exchange.
-    let warmed_at = Instant::now();
+    // while its principal stays active: the committed retirement evicts the
+    // cached exchange.
     let warm = journey
         .post("/v1/messages", &anthropic(&keys[0]), &messages)
         .await;
-    let warmed_by = Instant::now();
     assert_eq!(warm.status().as_u16(), 200);
     bodies.push(warm.text().await.expect("answer"));
     let admin = |request: reqwest::RequestBuilder| {
@@ -746,15 +742,33 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
         journey.server.exchange_api_key(&retired).await.is_err(),
         "the retired key no longer exchanges at /auth/token"
     );
-    let cached = journey
-        .post("/v1/messages", &anthropic(&keys[0]), &messages)
-        .await;
-    assert_eq!(
-        cached.status().as_u16(),
-        200,
-        "the cached exchange is reused"
+    let evicted = wyrd_testing::principal::within_propagation(&401, || async {
+        journey
+            .post("/v1/messages", &anthropic(&keys[0]), &messages)
+            .await
+            .status()
+            .as_u16()
+    })
+    .await;
+    assert_eq!(evicted, 401, "the retirement evicts the cached exchange");
+    let dispatched = journey.upstream_calls().await.len();
+    bodies.push(
+        refusal(
+            journey
+                .post("/v1/messages", &anthropic(&keys[0]), &messages)
+                .await,
+            401,
+            "WYRD_AUTH_401_API_KEY_INVALID",
+            anthropic_code,
+        )
+        .await
+        .to_string(),
     );
-    bodies.push(cached.text().await.expect("answer"));
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        dispatched,
+        "the retired key reaches no provider"
+    );
 
     // A cold key is exchanged once and audited as that exchange; every later
     // carrier and dialect reuses the token and audits only its own call.
@@ -972,42 +986,6 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
             .len(),
         1,
         "the second tenant's captures hold only its call"
-    );
-
-    // Repeated hits never extend the retired key's window.
-    let mid = warmed_at + Duration::from_secs(50);
-    assert!(
-        Instant::now() < mid,
-        "the journey reached the mid-window check before it"
-    );
-    tokio::time::sleep_until(mid.into()).await;
-    let late = journey
-        .post("/v1/messages", &anthropic(&keys[0]), &messages)
-        .await;
-    assert_eq!(
-        late.status().as_u16(),
-        200,
-        "a hit inside the window is reused"
-    );
-    bodies.push(late.text().await.expect("answer"));
-    tokio::time::sleep_until((warmed_by + Duration::from_secs(61)).into()).await;
-    let dispatched = journey.upstream_calls().await.len();
-    bodies.push(
-        refusal(
-            journey
-                .post("/v1/messages", &anthropic(&keys[0]), &messages)
-                .await,
-            401,
-            "WYRD_AUTH_401_API_KEY_INVALID",
-            anthropic_code,
-        )
-        .await
-        .to_string(),
-    );
-    assert_eq!(
-        journey.upstream_calls().await.len(),
-        dispatched,
-        "the retired key reaches no provider once its window ends"
     );
 
     // The raw key reaches no provider, response, capture row, or span.

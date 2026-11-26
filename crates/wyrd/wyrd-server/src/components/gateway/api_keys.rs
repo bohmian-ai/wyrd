@@ -252,20 +252,20 @@ impl GatewayApiKeys {
             {
                 return Ok(principal);
             }
-            let exchanged = self
-                .flights
-                .share(entry, async {
-                    let epoch = self.tokens().epoch;
-                    let origin = clock();
-                    let (token, lifetime) = exchange().await?;
-                    Ok(Exchanged {
-                        token,
-                        deadline: origin + TOKEN_REUSE.min(lifetime),
-                        expires: origin + lifetime,
-                        epoch,
-                    })
+            // Boxed: only a miss allocates, and the exchange is too large a
+            // future to hold inline in every ingress request.
+            let exchanged = Box::pin(self.flights.share(entry, async {
+                let epoch = self.tokens().epoch;
+                let origin = clock();
+                let (token, lifetime) = exchange().await?;
+                Ok(Exchanged {
+                    token,
+                    deadline: origin + TOKEN_REUSE.min(lifetime),
+                    expires: origin + lifetime,
+                    epoch,
                 })
-                .await?;
+            }))
+            .await?;
             if clock() >= exchanged.expires {
                 continue;
             }

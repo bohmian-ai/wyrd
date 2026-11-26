@@ -215,8 +215,8 @@ struct Entries {
     /// A miss load queues each snapshot's secrets once, and every one is
     /// completed, so the queue holds no more than the snapshots loaded.
     preparations: Vec<SecretPreparation>,
-    /// Whether the worker holds preparations it took and has not completed.
-    preparing: bool,
+    /// Preparations the worker took and has not completed.
+    preparing: usize,
     /// Per-tenant metadata answers that change independently of the
     /// configuration snapshot; see [`TenantSlots`].
     slots: LruCache<DataTenantId, TenantSlots>,
@@ -240,7 +240,7 @@ impl Default for Entries {
             reloads: HashSet::new(),
             draining: false,
             preparations: Vec::new(),
-            preparing: false,
+            preparing: 0,
             slots: LruCache::new(CACHE_TENANTS),
             slot_epoch: 0,
             slot_floor: [0; DOMAINS],
@@ -290,17 +290,14 @@ impl Entries {
     fn invalidate_slots(&mut self, tenant: Option<DataTenantId>, domain: Domain) {
         self.slot_epoch += 1;
         let epoch = self.slot_epoch;
-        match tenant {
-            Some(tenant) => {
-                let slots = self.tenant_slots(tenant);
-                slots.fences[domain as usize] = epoch;
+        if let Some(tenant) = tenant {
+            let slots = self.tenant_slots(tenant);
+            slots.fences[domain as usize] = epoch;
+            slots.clear(domain);
+        } else {
+            self.slot_floor[domain as usize] = epoch;
+            for (_, slots) in &mut self.slots {
                 slots.clear(domain);
-            }
-            None => {
-                self.slot_floor[domain as usize] = epoch;
-                for (_, slots) in &mut self.slots {
-                    slots.clear(domain);
-                }
             }
         }
     }
@@ -432,7 +429,9 @@ impl GatewaySnapshots {
             .kms
             .as_deref()
             .is_none_or(|kms| kms.backend().is_local());
-        self.share(tenant, async {
+        // Boxed: only a miss allocates, and the load is too large a future
+        // to hold inline in every caller.
+        Box::pin(self.share(tenant, async {
             let (snapshot, preparations) =
                 load_snapshot(postgres, config, tenant, &self.catalogs).await?;
             if local {
@@ -444,7 +443,7 @@ impl GatewaySnapshots {
                 self.prepare.notify_one();
             }
             Ok(snapshot)
-        })
+        }))
         .await
     }
 
@@ -533,7 +532,7 @@ impl GatewaySnapshots {
             let queued = {
                 let mut entries = self.entries();
                 let queued = std::mem::take(&mut entries.preparations);
-                entries.preparing |= !queued.is_empty();
+                entries.preparing = queued.len();
                 queued
             };
             if !queued.is_empty() {
@@ -547,7 +546,7 @@ impl GatewaySnapshots {
             }
         });
         futures_util::future::join_all(opens).await;
-        self.entries().preparing = false;
+        self.entries().preparing = 0;
     }
 
     /// Takes every tenant waiting for a reload, waiting until one is queued,
@@ -584,7 +583,7 @@ impl GatewaySnapshots {
         entries.reloads.is_empty()
             && !entries.draining
             && entries.preparations.is_empty()
-            && !entries.preparing
+            && entries.preparing == 0
     }
 
     /// Loads `tenant`'s snapshot from `postgres` with `config`'s bindings,
@@ -1277,7 +1276,7 @@ mod tests {
         let key = call.await.expect("joined").expect("prepared");
         assert_eq!(key.expose_secret(), "sk-prepared");
         assert_eq!(
-            failing.result().map(|result| result.err()),
+            failing.result().map(Result::err),
             Some(Some(CredentialError::Unavailable)),
             "the refusal completes with its mapped failure"
         );

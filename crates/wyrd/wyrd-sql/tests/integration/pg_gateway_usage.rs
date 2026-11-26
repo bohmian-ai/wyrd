@@ -24,6 +24,10 @@ const KEY: &str = "k";
 /// Version of the migration immediately before the spend-total migration.
 const PRE_SPEND_VERSION: i64 = 20_261_126_020_000;
 
+/// One `wyrd.gateway_usage_spend` row: tenant, subject, period start and
+/// end, owning server, and spend as text.
+type SpendRow = (Uuid, Value, DateTime<Utc>, DateTime<Utc>, Uuid, String);
+
 /// Version of the migration immediately before the batch projection.
 const PRE_PROJECTION_VERSION: i64 = 20_261_126_040_000;
 
@@ -476,7 +480,7 @@ async fn gateway_cache_spend_cutover() {
         .execute(&mut *tx)
         .await
         .expect("operator session");
-    let rows: Vec<(Uuid, Value, DateTime<Utc>, DateTime<Utc>, Uuid, String)> = sqlx::query_as(
+    let rows: Vec<SpendRow> = sqlx::query_as(
         "SELECT data_tenant_id, subject, period_start, period_end, server_id, spend::text \
            FROM wyrd.gateway_usage_spend ORDER BY data_tenant_id = $1 DESC, period_end",
     )

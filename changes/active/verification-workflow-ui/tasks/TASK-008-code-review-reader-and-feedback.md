@@ -300,9 +300,15 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    `the_review_example_fails_on_a_high_finding_and_comments_its_fix`, and
    `the_review_example_cites_the_pinned_pull_request_it_passes` (PASS): real engine
    and extraction with controlled providers, eight sweeps, critic, two versus
-   three distinct supporters, clean, high and incomplete reports. NOT RUN:
-   duplicate/invalid references, complete candidate accounting in the UI, and
-   canonical revision/dev pin consistency.
+   three distinct supporters, clean, high and incomplete reports.
+   `the_review_example_refuses_a_critic_that_misaccounts_candidates` (PASS): a
+   duplicate reference, an unknown reference, an unaccounted candidate and a
+   representative outside its support each fail the consensus step with its
+   reason, leave the verdict inconclusive (Check `action_required`) and publish no
+   finding. NOT DONE: canonical revision/dev pin consistency. `dev:full` pins
+   `wyrd-example-py` at `3222cf1`, whose `review/code-review.yaml` is still the
+   single-agent review, not this eight-sweep pipeline; aligning it needs a commit
+   to that repository and a new pin (maintainer action).
 
 9. **Maintainer can inspect implementation through dev:full.** Basis: REQ-029/AC-022 and AC-009. Start normal mise run dev:full
    without external GitHub/model credentials. It automatically executes the local

@@ -1434,6 +1434,30 @@ fn example_citations() -> Value {
 /// Panics when the example does not declare, eight sweep items do not
 /// succeed, or its Check is never delivered.
 async fn review_example(report: &Value, support: usize) -> (Deployment, Delivered) {
+    let groups: Vec<Value> = report["findings"]
+        .as_array()
+        .expect("report findings")
+        .iter()
+        .enumerate()
+        .map(|(index, _)| json!({
+            "primary": {"sweep": 0, "index": index},
+            "support": (0..support).map(|sweep| json!({"sweep": sweep, "index": index})).collect::<Vec<_>>(),
+            "accepted": true, "reason": "The pinned source confirms the candidate.",
+        }))
+        .collect();
+    critiqued_example(report, support, &json!(groups)).await
+}
+
+/// Run the example as [`review_example`] does, with the critic answering
+/// `groups` over the sweeps' candidates.
+///
+/// # Panics
+/// As [`review_example`].
+async fn critiqued_example(
+    report: &Value,
+    support: usize,
+    groups: &Value,
+) -> (Deployment, Delivered) {
     let example = |file: &str| {
         std::fs::read_to_string(format!(
             "{}/../../../examples/review-a-pull-request/{file}",
@@ -1474,17 +1498,6 @@ async fn review_example(report: &Value, support: usize) -> (Deployment, Delivere
             .mount(&deployment.model)
             .await;
     }
-    let groups: Vec<Value> = report["findings"]
-        .as_array()
-        .expect("report findings")
-        .iter()
-        .enumerate()
-        .map(|(index, _)| json!({
-            "primary": {"sweep": 0, "index": index},
-            "support": (0..support).map(|sweep| json!({"sweep": sweep, "index": index})).collect::<Vec<_>>(),
-            "accepted": true, "reason": "The pinned source confirms the candidate.",
-        }))
-        .collect();
     let critique =
         json!({"summary": report["summary"], "coverage": report["coverage"], "groups": groups});
     Mock::given(method("POST"))
@@ -1714,6 +1727,74 @@ async fn the_review_example_requires_three_sweeps_to_publish_a_finding() {
             "{check}"
         );
         assert_eq!(served["github_delivery"], json!({"status": "delivered"}));
+    }
+}
+
+/// The authored consensus refuses a critic that misaccounts the sweeps'
+/// candidates: a candidate in two groups, a reference to no candidate, a
+/// candidate in no group, and a representative outside its own support.
+/// Each fails the consensus step with its reason, leaves the verdict
+/// inconclusive, and publishes no finding.
+///
+/// # Panics
+/// Panics when a misaccounted critique reaches a report or its reason differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_example_refuses_a_critic_that_misaccounts_candidates() {
+    let findings = json!([{"id": "case", "severity": "high", "confidence": "high",
+        "title": "Mixed-case ids miss their user", "explanation": "The lookup needs lower-case ids.",
+        "locations": [], "evidence": [], "remediation": null}]);
+    let at = |sweep: u32, index: u32| json!({"sweep": sweep, "index": index});
+    let group = |primary: Value, support: Vec<Value>| json!([{"primary": primary, "support": support, "accepted": true, "reason": "Confirmed."}]);
+    for (groups, reason) in [
+        (
+            group(at(0, 0), vec![at(0, 0), at(0, 0), at(1, 0), at(2, 0)]),
+            "The critic assigned a candidate to more than one group.",
+        ),
+        (
+            group(at(0, 0), vec![at(0, 0), at(1, 0), at(2, 0), at(0, 5)]),
+            "The critic referenced an unknown candidate.",
+        ),
+        (
+            group(at(0, 0), vec![at(0, 0), at(1, 0)]),
+            "The critic must account for every sweep candidate.",
+        ),
+        (
+            group(at(2, 0), vec![at(0, 0), at(1, 0)]),
+            "The representative must belong to its support group.",
+        ),
+    ] {
+        let (deployment, Delivered { check, served }) =
+            critiqued_example(&example_report(true, &findings), 3, &groups).await;
+        let execution = served["execution_id"].as_str().expect("execution id");
+        let details = deployment.get(&details_uri(execution)).await;
+        let consensus = details["outcome"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| step["id"] == "consensus")
+            .expect("the consensus step");
+        assert_eq!(consensus["status"], "failed", "{consensus}");
+        assert!(
+            consensus["reason"]
+                .as_str()
+                .is_some_and(|text| text.contains(reason)),
+            "{reason}: {consensus}"
+        );
+        assert_eq!(
+            (
+                &served["result"]["outcome"]["verdict"],
+                &check["conclusion"]
+            ),
+            (&json!("inconclusive"), &json!("action_required")),
+            "{check}"
+        );
+        assert!(
+            !check["output"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Mixed-case ids miss their user"),
+            "{check}"
+        );
     }
 }
 

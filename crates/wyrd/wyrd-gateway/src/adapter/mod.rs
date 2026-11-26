@@ -1290,7 +1290,8 @@ impl<'de> Visitor<'de> for UsageMember {
 #[serde(transparent)]
 struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 
-/// Reads token usage of `wire` from its usage `object`.
+/// Reads token usage of `wire` from its usage `object`: input and output
+/// totals plus each nonzero subset of [`subset_pointers`].
 fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let counts = match wire {
         Wire::OpenAi => typed::<OpenAiUsage>(object)
@@ -1322,8 +1323,16 @@ fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     let Some((input, output, json)) = counts else {
         return AttemptUsage::default();
     };
+    let subsets = subset_pointers(wire).iter().map(|(dimension, pointers)| {
+        let quantity = pointers
+            .iter()
+            .find_map(|pointer| object.pointer(pointer)?.as_u64())
+            .filter(|quantity| *quantity > 0);
+        (*dimension, quantity)
+    });
     let normalized = [("input_tokens", Some(input)), ("output_tokens", output)]
         .into_iter()
+        .chain(subsets)
         .filter_map(|(dimension, quantity)| Some((dimension, quantity?)))
         .map(|(dimension, quantity)| {
             Some(GatewayUsageAmount {
@@ -1339,6 +1348,57 @@ fn counted(wire: Wire, object: &Value) -> AttemptUsage {
     AttemptUsage {
         provider_usage_json: Some(json),
         normalized: Some(normalized),
+    }
+}
+
+/// Usage subset dimensions each wire reports, with the JSON pointers into its
+/// usage object that carry them, first match wins. Each subset is a part of
+/// its parent in [`wyrd_spec::gateway::GATEWAY_USAGE_SUBSETS`], never an
+/// addition to it.
+fn subset_pointers(wire: Wire) -> &'static [(&'static str, &'static [&'static str])] {
+    match wire {
+        Wire::OpenAi => &[
+            (
+                "cache_read_input_tokens",
+                &[
+                    "/prompt_tokens_details/cached_tokens",
+                    "/input_tokens_details/cached_tokens",
+                ],
+            ),
+            (
+                "audio_input_tokens",
+                &["/prompt_tokens_details/audio_tokens"],
+            ),
+            (
+                "reasoning_output_tokens",
+                &[
+                    "/completion_tokens_details/reasoning_tokens",
+                    "/output_tokens_details/reasoning_tokens",
+                ],
+            ),
+            (
+                "audio_output_tokens",
+                &["/completion_tokens_details/audio_tokens"],
+            ),
+        ],
+        Wire::Anthropic => &[
+            ("cache_read_input_tokens", &["/cache_read_input_tokens"]),
+            (
+                "cache_write_input_tokens",
+                &["/cache_creation_input_tokens"],
+            ),
+        ],
+        Wire::Google => &[
+            (
+                "cache_read_input_tokens",
+                &["/cachedContentTokenCount", "/cached_content_token_count"],
+            ),
+            (
+                "reasoning_output_tokens",
+                &["/thoughtsTokenCount", "/thoughts_token_count"],
+            ),
+        ],
+        Wire::Jev => &[],
     }
 }
 

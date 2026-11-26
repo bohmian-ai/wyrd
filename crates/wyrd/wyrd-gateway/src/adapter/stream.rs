@@ -360,6 +360,54 @@ fn terminates(wire: Wire, responses: bool, data: &str, event: Option<&Value>) ->
     }
 }
 
+/// Whether one decoded stream `event` carries answer content: an `OpenAI`
+/// Chat delta with content, a tool call, a refusal, or audio; a Responses
+/// `*.delta` event with a non-empty delta; an Anthropic
+/// `content_block_delta`; or a Google candidate part with text or a function
+/// call. Role-only, usage-only, and lifecycle events carry none.
+fn has_content(wire: Wire, event: &Value) -> bool {
+    fn array(value: Option<&Value>) -> &[Value] {
+        value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
+    let present = |value: Option<&Value>| {
+        value.is_some_and(|value| match value {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        })
+    };
+    match wire {
+        Wire::Jev => false,
+        Wire::OpenAi => {
+            let responses = event
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    kind.rsplit_once('.')
+                        .is_some_and(|(_, last)| last == "delta")
+                })
+                && present(event.get("delta"));
+            responses
+                || array(event.get("choices")).iter().any(|choice| {
+                    ["content", "tool_calls", "refusal", "audio"]
+                        .iter()
+                        .any(|member| present(choice.pointer(&format!("/delta/{member}"))))
+                })
+        }
+        Wire::Anthropic => event.get("type") == Some(&Value::from("content_block_delta")),
+        Wire::Google => array(event.get("candidates")).iter().any(|candidate| {
+            array(candidate.pointer("/content/parts"))
+                .iter()
+                .any(|part| {
+                    present(part.get("text"))
+                        || present(part.get("functionCall"))
+                        || present(part.get("function_call"))
+                })
+        }),
+    }
+}
+
 /// Translation state of one chat completion chunk stream.
 pub(crate) struct ChatChunks {
     /// Chunk identifier; an Anthropic stream adopts its message id.
@@ -566,6 +614,7 @@ pub(crate) fn relay_media(
         memory,
         capture,
         last_byte: None,
+        first_content: None,
     };
     spawn_inherited(relay.run(upstream, end_sender, Arc::clone(&terminated)));
     EventStream::new(receiver, terminated, end)
@@ -599,6 +648,8 @@ struct MediaRelay {
     capture: Option<MediaCapture>,
     /// When the last upstream body chunk arrived.
     last_byte: Option<std::time::Instant>,
+    /// When the first upstream chunk carrying answer content arrived.
+    first_content: Option<std::time::Instant>,
 }
 
 impl MediaRelay {
@@ -629,6 +680,7 @@ impl MediaRelay {
             capture,
             custody,
             last_byte: self.last_byte,
+            first_content: self.first_content,
             relay: Duration::ZERO,
         })
         .ok();
@@ -655,7 +707,9 @@ impl MediaRelay {
                 Ok(None) => return GatewayCallOutcome::Succeeded,
                 Err(_) => return GatewayCallOutcome::Failed,
             };
-            self.last_byte = Some(std::time::Instant::now());
+            let now = std::time::Instant::now();
+            self.last_byte = Some(now);
+            self.first_content.get_or_insert(now);
             relayed = relayed.saturating_add(bytes.len());
             if relayed > self.limit {
                 return GatewayCallOutcome::Failed;
@@ -722,6 +776,7 @@ pub(crate) fn relay(
         memory,
         capture,
         last_byte: None,
+        first_content: None,
         busy: Duration::ZERO,
     };
     spawn_inherited(relay.run(upstream, end_sender, Arc::clone(&terminated)));
@@ -753,6 +808,8 @@ struct Relay {
     capture: Option<StreamCapture>,
     /// When the last upstream body chunk arrived.
     last_byte: Option<std::time::Instant>,
+    /// When the first upstream chunk carrying answer content arrived.
+    first_content: Option<std::time::Instant>,
     /// Time spent decoding, translating, and framing chunks, excluding waits
     /// on the provider and on the caller.
     busy: Duration,
@@ -804,6 +861,7 @@ impl Relay {
             capture,
             custody,
             last_byte: self.last_byte,
+            first_content: self.first_content,
             relay: self.busy,
         })
         .ok();
@@ -893,6 +951,11 @@ impl Relay {
                 read = line;
                 for data in events {
                     let event = serde_json::from_str::<Value>(&data).ok();
+                    if self.first_content.is_none()
+                        && event.as_ref().is_some_and(|event| has_content(wire, event))
+                    {
+                        self.first_content = Some(received);
+                    }
                     if !finished && terminates(wire, responses, &data, event.as_ref()) {
                         finished = true;
                         if responses
@@ -1079,7 +1142,76 @@ mod tests {
 
     use wyrd_runtime::resources::ByteLedger;
 
-    use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, merge_usage};
+    use super::{MediaCapture, StreamCapture, USAGE_MEMBERS, Wire, has_content, merge_usage};
+
+    /// Answer deltas, tool calls, and Google parts count as first content;
+    /// role-only, usage-only, empty, and lifecycle events do not.
+    #[test]
+    fn first_content_is_an_answer_delta_not_a_lifecycle_event() {
+        let content = [
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"content": "Hi"}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.output_text.delta", "delta": "Hi"}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "f"}}]}}]}),
+            ),
+        ];
+        let lifecycle = [
+            (
+                Wire::OpenAi,
+                json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"choices": [], "usage": {"prompt_tokens": 1}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.created", "response": {}}),
+            ),
+            (
+                Wire::OpenAi,
+                json!({"type": "response.output_text.delta", "delta": ""}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "message_start", "message": {}}),
+            ),
+            (
+                Wire::Anthropic,
+                json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+            ),
+            (
+                Wire::Google,
+                json!({"candidates": [{"content": {"parts": [{"text": ""}]}}]}),
+            ),
+            (Wire::Jev, json!({"answer": "Hi"})),
+        ];
+        for (wire, event) in content {
+            assert!(has_content(wire, &event), "{event}");
+        }
+        for (wire, event) in lifecycle {
+            assert!(!has_content(wire, &event), "{event}");
+        }
+    }
 
     /// A provider sending a new usage member in every event cannot grow what
     /// the relay remembers past [`USAGE_MEMBERS`], and a remembered member

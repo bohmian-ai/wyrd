@@ -117,6 +117,28 @@ pub(crate) struct Settled {
     pub entry: GatewayUsageEntry,
 }
 
+/// One limit's consumption in the current window.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LimitUse {
+    /// Requests admitted.
+    pub requests: i64,
+    /// Tokens charged or held.
+    pub tokens: i64,
+    /// Calls running now.
+    pub running: i64,
+}
+
+/// A read of one tenant's quota consumption.
+#[derive(Debug)]
+pub(crate) struct UsageReading {
+    /// Consumption by limit key.
+    pub limits: HashMap<String, LimitUse>,
+    /// Spend by budget key, reserved or settled, local included.
+    pub spend: HashMap<String, GatewayCost>,
+    /// When the shared view of other servers committed.
+    pub refreshed_at: DateTime<Utc>,
+}
+
 /// The decision of one local admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -420,6 +442,64 @@ impl GatewayUsage {
         usage.dirty = true;
         usage.used = Some(now);
         Ok(Outcome::Admitted)
+    }
+
+    /// What `tenant` has consumed of each limit key in `limits` during
+    /// `window_start`'s window and of each budget key in `budgets`, local
+    /// usage plus the last shared view of other servers, with when that view
+    /// committed; `None` when no shared view is loaded, so consumption is
+    /// unknown rather than zero. Reads only; nothing is charged.
+    pub(crate) fn reading(
+        &self,
+        tenant: DataTenantId,
+        window_start: DateTime<Utc>,
+        limits: &[String],
+        budgets: &[String],
+    ) -> Option<UsageReading> {
+        let tenants = self.tenants();
+        let usage = tenants.peek(&tenant)?;
+        let shared = usage.shared.as_ref()?;
+        let limits = limits
+            .iter()
+            .map(|key| {
+                let window = (key.clone(), window_start);
+                let local = usage.windows.get(&window).copied().unwrap_or_default();
+                let other = shared.windows.get(&window).copied().unwrap_or_default();
+                let running = usage.active.get(key).copied().unwrap_or(0)
+                    + shared.active.get(key).copied().unwrap_or(0);
+                (
+                    key.clone(),
+                    LimitUse {
+                        requests: local.requests.saturating_add(other.requests),
+                        tokens: local.tokens.saturating_add(other.tokens),
+                        running,
+                    },
+                )
+            })
+            .collect();
+        let spend = budgets
+            .iter()
+            .map(|key| {
+                let committed = shared
+                    .spend
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(GatewayCost::zero);
+                let local: GatewayCost = usage
+                    .reservations
+                    .values()
+                    .filter(|local| &local.budget == key)
+                    .map(|local| local.cost.saturating_sub(&local.acked))
+                    .sum();
+                (key.clone(), committed + local)
+            })
+            .collect();
+        let age = TimeDelta::from_std(shared.at.elapsed()).unwrap_or(TimeDelta::MAX);
+        Some(UsageReading {
+            limits,
+            spend,
+            refreshed_at: Utc::now() - age,
+        })
     }
 
     /// Applies one call's settlement in memory: corrects each token hold in

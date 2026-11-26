@@ -34,9 +34,9 @@ use wyrd_spec::gateway::openai::{
 };
 use wyrd_spec::gateway::{
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayDecimal,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayUsageAmount, ModelRef,
-    ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayStatusView,
+    GatewayUsageAmount, ModelRef, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_storage::StorageError;
@@ -79,6 +79,7 @@ pub fn gateway_router() -> OpenApiRouter<AppState> {
         .routes(routes!(put_fallback, get_fallback, delete_fallback))
         .routes(routes!(put_governance, get_governance, delete_governance))
         .routes(routes!(put_capture, get_capture))
+        .routes(routes!(get_status))
 }
 
 /// Parses a path segment as a credential name.
@@ -825,6 +826,36 @@ pub(crate) async fn get_governance(
 }
 
 #[utoipa::path(
+    get,
+    path = "/admin/gateway/status",
+    responses(
+        (status = 200, body = GatewayStatusView),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/status`.
+///
+/// Reads price catalog freshness, prices in force, quota consumption,
+/// deployment cooldown, and metadata recording health as the answering
+/// replica's enforcement owners hold them.
+///
+/// # Errors
+/// Returns authentication, permission, or storage errors.
+#[tracing::instrument(skip(state, caller), fields(operation = "gateway.status.get"))]
+pub(crate) async fn get_status(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> GatewayResult<Json<GatewayStatusView>> {
+    Ok(Json(
+        GatewayAdministration::new(&state).status(&caller).await?,
+    ))
+}
+
+#[utoipa::path(
     delete,
     path = "/admin/gateway/governance-policy",
     responses(
@@ -1521,7 +1552,14 @@ async fn openai_call(
     headers: Option<&HeaderMap>,
 ) -> Response {
     let result = match caller {
-        Ok(caller) => invoke_openai(state, &caller, clock, request, operation, headers).await,
+        // Boxed: the invocation's state machine is larger than a handler
+        // future should carry inline.
+        Ok(caller) => {
+            Box::pin(invoke_openai(
+                state, &caller, clock, request, operation, headers,
+            ))
+            .await
+        }
         Err(WyrdErrorResponse(error)) => Err(error),
     };
     match result {
@@ -1656,8 +1694,8 @@ pub(crate) async fn upload_file(
             let content_type = headers
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok());
-            GatewayBatches::new(&state, context)
-                .upload(&caller, content_type, bytes)
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).upload(&caller, content_type, bytes))
                 .await
         }
     };
@@ -1836,9 +1874,8 @@ pub(crate) async fn create_batch(
         | (Ok(_), Err(error), _)
         | (Ok(_), Ok(_), Err(error)) => Err(error),
         (Ok(caller), Ok(context), Ok(body)) => {
-            GatewayBatches::new(&state, context)
-                .create(&caller, body.into_tree())
-                .await
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).create(&caller, body.into_tree())).await
         }
     };
     batch_response(answer)
@@ -2963,6 +3000,7 @@ mod usage_bound_tests {
                     json!({"mode": "disabled", "payload_fields": [], "version": 1}),
                 )
                 .expect("capture"),
+                enforcement_prices: None,
             };
             let body = json!({
                 "model": models[0].to_string(),

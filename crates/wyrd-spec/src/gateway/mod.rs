@@ -18,6 +18,7 @@ pub mod native;
 pub mod openai;
 mod policy;
 mod record;
+mod status;
 
 use std::fmt;
 use std::str::FromStr;
@@ -40,9 +41,16 @@ pub use policy::{
     GatewayPriceRate, MAX_FALLBACK_HEADER_BYTES, MAX_FALLBACK_JSON_BYTES, UnknownCostPolicy,
 };
 pub use record::{
-    GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryId, GatewayAccountingEntryV1,
-    GatewayAttemptSpanFieldsV1, GatewayBudgetReservationId, GatewayCallId, GatewayCallOutcome,
-    GatewayCallPayloadV1, GatewayPayloadObjectRefV1, GatewayUsageAmount,
+    GATEWAY_CALL_ATTEMPTS_MAX, GATEWAY_JSON_MAX_BYTES, GATEWAY_USAGE_SUBSETS,
+    GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayAttemptFailure, GatewayAttemptKind,
+    GatewayAttemptSpanFieldsV1, GatewayBudgetReservationId, GatewayCallAttemptV1, GatewayCallId,
+    GatewayCallOutcome, GatewayCallPayloadV1, GatewayCallTimingV1, GatewayPayloadObjectRefV1,
+    GatewayUsageAmount,
+};
+pub use status::{
+    GatewayCatalogState, GatewayDeploymentHealthView, GatewayModelPriceView,
+    GatewayPriceCatalogStatus, GatewayPriceInForce, GatewayPriceSource, GatewayQuotaMeasure,
+    GatewayQuotaScope, GatewayQuotaView, GatewayRecordingHealth, GatewayStatusView,
 };
 
 use crate::ids::{ModelId, ProviderDeploymentName};

@@ -5,10 +5,13 @@
 //! [`ToolRegistry`] holding only the tools the Agent declared, the optional
 //! [`CodeTool`] that runs `code.run` with a [`ToolBridge`], and a guard that
 //! releases the attempt's resources when dropped. The Agent executor resolves
-//! each declared name through the registry and attaches recording tools to
-//! the ordinary Skald Agent loop.
+//! each declared name through the registry into one selected catalog and
+//! attaches only three fixed controls to the ordinary Skald Agent loop:
+//! `wyrd_search_tools` and `wyrd_describe_tool` answer from that catalog,
+//! and `wyrd_tool` invokes one selected tool by ID. An empty selection
+//! attaches none.
 //!
-//! Direct calls from the model and nested `call_tool` requests from
+//! Control requests from the model and nested `call_tool` requests from
 //! `code.run` share one path: each request first spends one unit of the
 //! logical invocation's [`ToolCalls`] allowance, then its arguments are
 //! bounded, every operation except `code.run` holds one of the session's
@@ -31,13 +34,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use skald_agent::{BeforeModelFn, CallbackOutcome};
+use skald_tool::discovery::{Catalog, Entry, Search};
 use skald_tool::{AgentTool, StructuredInvocationError, ToolError, ToolOutput, ToolRegistry};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection, ToolId};
+use wyrd_spec::discovery::{
+    Authorization, DescribeToolRequest, Effect, InvokeToolRequest, SearchToolsRequest,
+    SearchToolsResponse, ToolDefinition, ToolSummary,
+};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
+use wyrd_spec::schema::schema_for;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{Citation, Producer, ToolCallRecord, ToolRecipient};
@@ -512,7 +521,7 @@ pub struct ExternalBinding {
     pub tool: ExternalTool,
     /// The exact `Mcp` Card the invocation pinned, with its UID.
     pub card: CardRef,
-    /// The executable tool; its name is the provider-safe qualified name.
+    /// The executable tool, catalogued as `<Mcp Card name>.<upstream tool>`.
     pub inner: Arc<dyn AgentTool>,
 }
 
@@ -647,18 +656,23 @@ impl ToolSession {
         })
     }
 
-    /// Resolve every declared built-in and bound external tool into a
-    /// recording tool for the loop.
+    /// Resolve every declared built-in and bound external tool into the
+    /// attempt's selected catalog and return the three controls the model
+    /// reaches it through: `wyrd.search_tools`, `wyrd.describe_tool`, and
+    /// `wyrd.tool`, under their provider-safe names. A session selecting no
+    /// tool returns none.
     ///
-    /// Resolution goes through the Skald [`ToolRegistry`]. The returned tools
-    /// and any [`ToolBridge`] share `calls` and at most `concurrency` active
+    /// Resolution goes through the Skald [`ToolRegistry`]. The controls and
+    /// any [`ToolBridge`] share `calls` and at most `concurrency` active
     /// operations other than `code.run`, which holds no permit so its nested
-    /// calls can always acquire one.
+    /// calls can always acquire one. The controls' names, descriptions, and
+    /// schemas are fixed: selecting more tools grows the searchable catalog,
+    /// never the model's initial tool definitions.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] when the registry lacks a declared
     /// tool, so a tool is never silently omitted, or two tools share one
-    /// provider-facing name.
+    /// catalog ID.
     pub(crate) fn resolve(
         &self,
         tools: &[BuiltinTool],
@@ -673,7 +687,7 @@ impl ToolSession {
                     .map(|inner| Declared {
                         id: tool.into(),
                         card: None,
-                        name: provider_tool_name(tool),
+                        name: tool.as_str().to_owned(),
                         inner,
                     })
                     .map_err(|error| BlockError::Terminal {
@@ -684,16 +698,37 @@ impl ToolSession {
         declared.extend(self.external.iter().map(|bound| Declared {
             id: bound.tool.clone().into(),
             card: Some(bound.card.clone()),
-            name: bound.inner.name().to_owned(),
+            name: format!("{}.{}", bound.card.name, bound.tool.tool),
             inner: Arc::clone(&bound.inner),
         }));
-        for (at, tool) in declared.iter().enumerate() {
-            if declared[..at].iter().any(|other| other.name == tool.name) {
-                return Err(BlockError::Terminal {
-                    reason: format!("two selected tools are both named {}", tool.name),
-                });
-            }
+        if declared.is_empty() {
+            return Ok(Vec::new());
         }
+        let catalog = Catalog::new(declared.iter().enumerate().map(|(at, tool)| {
+            let source = tool
+                .card
+                .as_ref()
+                .map_or_else(|| WYRD_SOURCE.to_owned(), |card| card.name.to_string());
+            let effect = match &tool.id {
+                ToolId::Builtin(
+                    BuiltinTool::FsWrite | BuiltinTool::Publish | BuiltinTool::CodeRun,
+                )
+                | ToolId::External(_) => Effect::Write,
+                ToolId::Builtin(_) => Effect::Read,
+            };
+            let description = tool.inner.description();
+            let entry = Entry {
+                id: tool.name.clone(),
+                summary: summary(description).to_owned(),
+                group: source,
+                effect,
+                input_schema: tool.inner.input_schema(),
+            };
+            (entry, at)
+        }))
+        .map_err(|id| BlockError::Terminal {
+            reason: format!("two selected tools are both named {id}"),
+        })?;
         let dispatch = Arc::new(Dispatch {
             declared,
             code: self.code.clone(),
@@ -702,24 +737,26 @@ impl ToolSession {
             halt: self.halt.clone(),
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
         });
-        Ok((0..dispatch.declared.len())
-            .map(|at| {
-                Arc::new(RecordedTool {
-                    at,
-                    dispatch: Arc::clone(&dispatch),
+        let selected = Arc::new(Selected { dispatch, catalog });
+        Ok([Control::Search, Control::Describe, Control::Invoke]
+            .into_iter()
+            .map(|control| {
+                Arc::new(ControlTool {
+                    control,
+                    selected: Arc::clone(&selected),
                 }) as Arc<dyn AgentTool>
             })
             .collect())
     }
 }
 
-/// The provider-facing name of `tool`.
-///
-/// Provider function names allow only letters, digits, `_`, and `-`, so the
-/// dotted wire name is spelled with underscores toward the model.
-#[must_use]
-pub fn provider_tool_name(tool: BuiltinTool) -> String {
-    tool.as_str().replace('.', "_")
+/// The source of every built-in in the selected catalog.
+const WYRD_SOURCE: &str = "wyrd";
+
+/// The first sentence of `description`, which search returns as a summary.
+fn summary(description: &str) -> &str {
+    let line = description.lines().next().unwrap_or_default().trim();
+    line.find(". ").map_or(line, |end| &line[..=end])
 }
 
 /// A Wyrd error as a structured tool failure keeping its stable problem.
@@ -847,7 +884,9 @@ struct Declared {
     id: ToolId,
     /// The pinned `Mcp` Card of an external tool.
     card: Option<CardRef>,
-    /// Provider-safe name.
+    /// The catalog ID the model names it by: a built-in's wire name, or an
+    /// external tool's `<Mcp Card name>.<upstream tool>`. A display name,
+    /// never authorization identity.
     name: String,
     /// The executable tool.
     inner: Arc<dyn AgentTool>,
@@ -1230,81 +1269,298 @@ impl ToolBridge {
     }
 }
 
-/// A declared tool as the model calls it, recorded with recipient
-/// `model`.
-struct RecordedTool {
-    /// Where the tool sits in the dispatch's declared tools.
-    at: usize,
+/// The attempt's selected tools as the controls see them.
+struct Selected {
     /// The attempt's shared dispatch.
     dispatch: Arc<Dispatch>,
+    /// The selected tools by catalog ID, each naming its declared position.
+    catalog: Catalog<usize>,
 }
 
-impl RecordedTool {
-    /// The executable tool behind this name.
-    fn inner(&self) -> &Arc<dyn AgentTool> {
-        &self.dispatch.declared[self.at].inner
+/// One of the three fixed model-facing controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    /// `wyrd.search_tools`: one bounded page of selected tools.
+    Search,
+    /// `wyrd.describe_tool`: one selected tool's exact definition.
+    Describe,
+    /// `wyrd.tool`: invoke one selected tool.
+    Invoke,
+}
+
+impl Control {
+    /// The logical dotted name.
+    const fn logical(self) -> &'static str {
+        match self {
+            Self::Search => "wyrd.search_tools",
+            Self::Describe => "wyrd.describe_tool",
+            Self::Invoke => "wyrd.tool",
+        }
     }
+
+    /// The provider-safe name the model calls.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Search => "wyrd_search_tools",
+            Self::Describe => "wyrd_describe_tool",
+            Self::Invoke => "wyrd_tool",
+        }
+    }
+
+    /// The fixed description, which carries the discovery instructions.
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Search => {
+                "Find the tools selected for this Agent. Send words or an exact tool ID as \
+                 query, or {} to browse every selected tool by ID; source keeps only `wyrd` \
+                 built-ins or one Mcp Card's tools; pass next_cursor back with the same query \
+                 for more. Then call wyrd_describe_tool for a tool's exact argument schema and \
+                 wyrd_tool to invoke it. Every request counts toward the tool-call allowance."
+            }
+            Self::Describe => {
+                "Return one selected tool's exact description, argument JSON Schema, result \
+                 schema, source, and effect. Call wyrd_tool with arguments matching that \
+                 schema. Describing grants nothing: the tool authorizes its target when invoked."
+            }
+            Self::Invoke => {
+                "Invoke one selected tool with {\"tool\": <ID from wyrd_search_tools>, \
+                 \"arguments\": <object matching its schema from wyrd_describe_tool>}. Returns \
+                 that tool's own result or error. A known ID needs no search first."
+            }
+        }
+    }
+
+    /// The fixed argument schema.
+    fn input_schema(self) -> Value {
+        match self {
+            Self::Search => schema_for::<SearchToolsRequest>(),
+            Self::Describe => schema_for::<DescribeToolRequest>(),
+            Self::Invoke => schema_for::<InvokeToolRequest>(),
+        }
+        .to_value()
+    }
+
+    /// The fixed result schema of a discovery control; `wyrd.tool` returns
+    /// the selected tool's own result.
+    fn output_schema(self) -> Value {
+        match self {
+            Self::Search => schema_for::<SearchToolsResponse>().to_value(),
+            Self::Describe => schema_for::<ToolDefinition>().to_value(),
+            Self::Invoke => Value::Null,
+        }
+    }
+
+    /// The closed envelope every request of this control must match.
+    const fn shape(self) -> &'static str {
+        match self {
+            Self::Search => "optional query, source, limit (1 to 20), and cursor",
+            Self::Describe => "{\"tool\": <selected tool ID>}",
+            Self::Invoke => {
+                "{\"tool\": <selected tool ID>, \"arguments\": <object>} and no other fields"
+            }
+        }
+    }
+}
+
+/// What one control request answered.
+enum Answer {
+    /// A discovery result, answered locally.
+    Found(Value),
+    /// The selected tool's admitted call, recorded under its own identity.
+    Called(Box<Delivery>),
+}
+
+/// A control as the model calls it.
+///
+/// Every request spends one unit of the invocation's allowance, first,
+/// whatever it asks and however it fails, and its whole argument object is
+/// held to the session's argument limit. Search and describe answer from the
+/// attempt's selected catalog and run nothing. `wyrd.tool` resolves one
+/// selected ID, validates its nested arguments against that tool's own
+/// schema, and runs it through [`Dispatch::call`] without spending again: the
+/// record names the underlying tool with recipient `model` and this
+/// provider call's ID, so `publish` keeps its replay anchor. The controls are
+/// not catalogued, so none can reach another.
+struct ControlTool {
+    /// Which control this is.
+    control: Control,
+    /// The selected tools.
+    selected: Arc<Selected>,
+}
+
+impl ControlTool {
+    /// Answer one request for provider call `call_id`.
+    ///
+    /// # Errors
+    /// Returns the spend refusal, [`ToolError::InvalidInput`] for an
+    /// oversized or malformed request, an invalid search, or arguments the
+    /// selected schema refuses, `WYRD_AGENT_404_TOOL_NOT_IN_AGENT` for an ID
+    /// outside the selection, and otherwise the [`Dispatch::call`] failures.
+    async fn answer(&self, call_id: Option<&str>, args: Value) -> Result<Answer, ToolError> {
+        let dispatch = &self.selected.dispatch;
+        dispatch.spend()?;
+        let max = dispatch.limits.max_argument_bytes;
+        if serde_json::to_writer(&mut Capped::new(max), &args).is_err() {
+            return Err(ToolError::InvalidInput(format!(
+                "the {} request exceeds the {max}-byte tool argument limit",
+                self.control.logical()
+            )));
+        }
+        let malformed = || {
+            ToolError::InvalidInput(format!(
+                "{} takes {}",
+                self.control.logical(),
+                self.control.shape()
+            ))
+        };
+        let catalog = &self.selected.catalog;
+        match self.control {
+            Control::Search => {
+                let request: SearchToolsRequest =
+                    serde_json::from_value(args).map_err(|_| malformed())?;
+                let page = catalog
+                    .search(
+                        &Search {
+                            query: request.query.as_deref(),
+                            group: request.source.as_deref(),
+                            effect: None,
+                            limit: request.limit,
+                            cursor: request.cursor.as_deref(),
+                        },
+                        |_| true,
+                    )
+                    .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+                found(&SearchToolsResponse {
+                    tools: page
+                        .items
+                        .into_iter()
+                        .map(|(entry, _)| ToolSummary {
+                            tool: entry.id.clone(),
+                            summary: entry.summary.clone(),
+                            source: entry.group.clone(),
+                            effect: entry.effect,
+                        })
+                        .collect(),
+                    next_cursor: page.next_cursor,
+                })
+            }
+            Control::Describe => {
+                let request: DescribeToolRequest =
+                    serde_json::from_value(args).map_err(|_| malformed())?;
+                let (entry, &at) = selected(catalog, &request.tool)?;
+                let inner = &dispatch.declared[at].inner;
+                let output_schema = inner.output_schema();
+                found(&ToolDefinition {
+                    tool: entry.id.clone(),
+                    description: inner.description().to_owned(),
+                    input_schema: entry.input_schema.clone(),
+                    output_schema: (!output_schema.is_null()).then_some(output_schema),
+                    source: entry.group.clone(),
+                    effect: entry.effect,
+                    authorization: Authorization::EvaluatedOnCall,
+                })
+            }
+            Control::Invoke => {
+                let request: InvokeToolRequest =
+                    serde_json::from_value(args).map_err(|_| malformed())?;
+                let (entry, &at) = selected(catalog, &request.tool)?;
+                let arguments = Value::Object(request.arguments);
+                catalog
+                    .validate(&entry.id, &arguments)
+                    .map_err(ToolError::InvalidInput)?;
+                dispatch
+                    .call(at, call_id, arguments, ToolRecipient::Model)
+                    .await
+                    .map(|delivery| Answer::Called(Box::new(delivery)))
+            }
+        }
+    }
+}
+
+/// `value` as a discovery answer.
+///
+/// # Errors
+/// Returns [`ToolError::OutputSerialization`] when `value` does not encode.
+fn found(value: &impl serde::Serialize) -> Result<Answer, ToolError> {
+    serde_json::to_value(value)
+        .map(Answer::Found)
+        .map_err(|error| ToolError::OutputSerialization(error.to_string()))
+}
+
+/// The selected tool `id` names.
+///
+/// # Errors
+/// Returns `WYRD_AGENT_404_TOOL_NOT_IN_AGENT` for any ID outside the
+/// selection, the controls' own names included.
+fn selected<'a>(
+    catalog: &'a Catalog<usize>,
+    id: &str,
+) -> Result<(&'a Entry, &'a usize), ToolError> {
+    catalog.get(id).ok_or_else(|| {
+        tool_error(&WyrdError::AgentToolNotInAgent {
+            message: "the tool is not selected for this Agent; call wyrd_search_tools for the \
+                      selected tools"
+                .to_owned(),
+            details: json!({}),
+        })
+    })
 }
 
 #[async_trait]
-impl AgentTool for RecordedTool {
-    /// The provider-safe name.
+impl AgentTool for ControlTool {
+    /// The provider-safe control name.
     fn name(&self) -> &str {
-        &self.dispatch.declared[self.at].name
+        self.control.name()
     }
 
-    /// The bound tool's description.
+    /// The fixed description and instructions.
     fn description(&self) -> &str {
-        self.inner().description()
+        self.control.description()
     }
 
-    /// The bound tool's argument schema.
+    /// The fixed argument schema.
     fn input_schema(&self) -> Value {
-        self.inner().input_schema()
+        self.control.input_schema()
     }
 
-    /// The bound tool's result schema.
+    /// The fixed result schema, `null` for `wyrd.tool`.
     fn output_schema(&self) -> Value {
-        self.inner().output_schema()
+        self.control.output_schema()
     }
 
-    /// Spend one request, then run and record the call for the model
-    /// outside any provider call.
+    /// Answer a request made outside any provider call.
     ///
     /// # Errors
-    /// Returns the spend refusal or [`Dispatch::call`] failures.
+    /// Returns [`ControlTool::answer`] failures.
     async fn invoke(&self, args: Value) -> Result<Value, ToolError> {
-        self.dispatch.spend()?;
-        self.dispatch
-            .call(self.at, None, args, ToolRecipient::Model)
-            .await
-            .map(Delivery::deliver)
+        Ok(match self.answer(None, args).await? {
+            Answer::Found(value) => value,
+            Answer::Called(delivery) => (*delivery).deliver(),
+        })
     }
 
-    /// Spend one request, then run and record the model's provider call
-    /// `call_id`, which a `publish` call retains its content under.
+    /// Answer the model's provider call `call_id`; an invocation records the
+    /// underlying tool under it, as `publish` retains its content.
     ///
     /// # Errors
-    /// Returns the spend refusal or [`Dispatch::call`] failures.
+    /// Returns [`ControlTool::answer`] failures.
     async fn invoke_call(&self, call_id: &str, args: Value) -> Result<Value, ToolError> {
-        self.dispatch.spend()?;
-        self.dispatch
-            .call(self.at, Some(call_id), args, ToolRecipient::Model)
-            .await
-            .map(Delivery::deliver)
+        Ok(match self.answer(Some(call_id), args).await? {
+            Answer::Found(value) => value,
+            Answer::Called(delivery) => (*delivery).deliver(),
+        })
     }
 
-    /// Spend one request, then run and record the model's provider call
-    /// `call_id`, keeping the media the tool returns.
+    /// Answer the model's provider call `call_id`, keeping the media the
+    /// invoked tool returns.
     ///
     /// # Errors
-    /// Returns the spend refusal or [`Dispatch::call`] failures.
+    /// Returns [`ControlTool::answer`] failures.
     async fn invoke_content(&self, call_id: &str, args: Value) -> Result<ToolOutput, ToolError> {
-        self.dispatch.spend()?;
-        self.dispatch
-            .call(self.at, Some(call_id), args, ToolRecipient::Model)
-            .await
-            .map(Delivery::deliver_content)
+        Ok(match self.answer(Some(call_id), args).await? {
+            Answer::Found(value) => ToolOutput::from(value),
+            Answer::Called(delivery) => (*delivery).deliver_content(),
+        })
     }
 }
 
@@ -1529,5 +1785,245 @@ mod tests {
         assert!(!known.handle().spend(4));
         assert_eq!(known.spent(), 4);
         assert_eq!(*reported.lock().expect("reports"), [3, 4]);
+    }
+
+    /// A strict `fs.read` double returning the `path` it was given.
+    struct StrictRead;
+
+    #[async_trait::async_trait]
+    impl skald_tool::AgentTool for StrictRead {
+        /// The built-in wire name.
+        fn name(&self) -> &'static str {
+            "fs.read"
+        }
+
+        /// A two-sentence description; search returns the first.
+        fn description(&self) -> &'static str {
+            "Read one workspace file. Returns its text."
+        }
+
+        /// One required string `path` and nothing else.
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false,
+            })
+        }
+
+        /// Any object.
+        fn output_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        /// Return the `path` back.
+        ///
+        /// # Errors
+        /// Never fails.
+        async fn invoke(
+            &self,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, skald_tool::ToolError> {
+            Ok(serde_json::json!({"text": args["path"]}))
+        }
+    }
+
+    /// The controls of a session selecting `tools` and `external` bound
+    /// sentinel tools of one `Mcp` Card, recording into `calls`.
+    ///
+    /// # Panics
+    /// Panics when the double does not register or the selection does not
+    /// resolve.
+    fn controls(
+        tools: &[wyrd_spec::card::agent::BuiltinTool],
+        external: usize,
+        calls: &ToolCallsOwner,
+    ) -> Vec<Arc<dyn skald_tool::AgentTool>> {
+        let registry = skald_tool::ToolRegistry::new();
+        registry
+            .register(Arc::new(StrictRead))
+            .expect("the double registers");
+        let card: wyrd_spec::reference::CardRef = serde_json::from_value(serde_json::json!({
+            "kind": "Mcp", "name": "sentinels", "version": "1.0.0",
+            "uid": "01900000-0000-7000-8000-000000000001",
+        }))
+        .expect("a fixed Card reference");
+        let external = (0..external)
+            .map(|at| super::ExternalBinding {
+                tool: wyrd_spec::card::agent::ExternalTool {
+                    mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
+                    tool: format!("sentinel_{at}"),
+                },
+                card: card.clone(),
+                inner: Arc::new(StrictRead),
+            })
+            .collect();
+        let limits = super::ToolLimits {
+            max_result_bytes: 1024,
+            max_argument_bytes: 256,
+            max_calls: 64,
+        };
+        super::ToolSession::new(registry, limits, Box::new(()))
+            .with_external(external)
+            .resolve(tools, &calls.handle(), 4)
+            .expect("the selection resolves")
+    }
+
+    /// Each control's provider-facing name, description, and both schemas.
+    fn definitions(
+        controls: &[Arc<dyn skald_tool::AgentTool>],
+    ) -> Vec<(String, String, serde_json::Value, serde_json::Value)> {
+        controls
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name().to_owned(),
+                    tool.description().to_owned(),
+                    tool.input_schema(),
+                    tool.output_schema(),
+                )
+            })
+            .collect()
+    }
+
+    /// The model sees exactly the three controls whatever it selects: a
+    /// selection with many bound tools leaves every name, description, and
+    /// schema unchanged, and an empty selection exposes no tools at all.
+    ///
+    /// # Panics
+    /// Panics when the definitions grow with the selection or an empty
+    /// selection exposes a control.
+    #[test]
+    fn controls_are_fixed_and_an_empty_selection_exposes_none() {
+        use wyrd_spec::card::agent::BuiltinTool;
+
+        let calls = ToolCallsOwner::default();
+        let one = definitions(&controls(&[BuiltinTool::FsRead], 0, &calls));
+        let names: Vec<_> = one.iter().map(|(name, ..)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"]
+        );
+        let many = definitions(&controls(&[BuiltinTool::FsRead], 200, &calls));
+        assert_eq!(
+            one, many,
+            "selection grows the catalog, not the definitions"
+        );
+        assert!(controls(&[], 0, &calls).is_empty());
+        assert_eq!(calls.spent(), 0, "resolving spends nothing");
+    }
+
+    /// Search, describe, and invoke each spend exactly one request, success
+    /// or failure, and an invocation is not charged again by the tool it
+    /// runs. Search pages the selection with summaries, describe returns the
+    /// exact schema, and an invocation is recorded under the underlying
+    /// tool with recipient `model`. Unselected IDs and the controls' own
+    /// names are not in the selection, so nothing recurses; nested
+    /// arguments the tool's schema refuses, extra envelope fields, and
+    /// oversized requests are refused before any call starts.
+    ///
+    /// # Panics
+    /// Panics when a request spends other than once, a refusal starts a
+    /// call, or an answer or record differs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_control_request_spends_once_and_refuses_outside_its_selection() {
+        use serde_json::json;
+        use skald_tool::ToolError;
+        use wyrd_spec::card::agent::BuiltinTool;
+        use wyrd_spec::verification::execution::ToolRecipient;
+
+        let calls = ToolCallsOwner::default();
+        let tools = controls(&[BuiltinTool::FsRead], 2, &calls);
+        let [search, describe, invoke] = [&tools[0], &tools[1], &tools[2]];
+
+        let page = search
+            .invoke_call("call_search", json!({"source": "wyrd"}))
+            .await
+            .expect("search answers");
+        assert_eq!(
+            page,
+            json!({"tools": [{
+                "tool": "fs.read", "summary": "Read one workspace file.",
+                "source": "wyrd", "effect": "read",
+            }]}),
+        );
+        assert_eq!(calls.spent(), 1);
+        let page = search
+            .invoke_call("call_page", json!({"limit": 2}))
+            .await
+            .expect("search pages");
+        assert_eq!(page["tools"].as_array().map(Vec::len), Some(2));
+        assert!(page["next_cursor"].is_string(), "{page}");
+        assert_eq!(calls.spent(), 2);
+
+        let definition = describe
+            .invoke_call("call_describe", json!({"tool": "sentinels.sentinel_1"}))
+            .await
+            .expect("describe answers");
+        assert_eq!(
+            definition["input_schema"],
+            skald_tool::AgentTool::input_schema(&StrictRead)
+        );
+        assert_eq!(definition["effect"], "write");
+        assert_eq!(definition["authorization"], "evaluated_on_call");
+        assert_eq!(calls.spent(), 3);
+
+        let read = invoke
+            .invoke_call(
+                "call_read",
+                json!({"tool": "fs.read", "arguments": {"path": "/inputs/a.txt"}}),
+            )
+            .await
+            .expect("the selected tool runs");
+        assert_eq!(read, json!({"text": "/inputs/a.txt"}));
+        assert_eq!(calls.spent(), 4, "the invoked tool spends nothing more");
+
+        let refused = [
+            (
+                invoke,
+                json!({"tool": "fs.write", "arguments": {"path": "/a"}}),
+            ),
+            (invoke, json!({"tool": "wyrd.tool", "arguments": {}})),
+            (
+                invoke,
+                json!({"tool": "wyrd_search_tools", "arguments": {}}),
+            ),
+            (describe, json!({"tool": "wyrd_describe_tool"})),
+            (invoke, json!({"tool": "fs.read", "arguments": {"path": 7}})),
+            (
+                invoke,
+                json!({"tool": "fs.read", "arguments": {"path": "/a"}, "x": 1}),
+            ),
+            (
+                invoke,
+                json!({"tool": "fs.read", "arguments": {"path": "a".repeat(300)}}),
+            ),
+            (search, json!({"query": "read", "cursor": "not a cursor"})),
+        ];
+        for (at, (control, request)) in (0_u32..).zip(&refused) {
+            let error = control
+                .invoke_call("call_refused", request.clone())
+                .await
+                .expect_err("the request is refused");
+            match at {
+                0..=3 => assert!(
+                    matches!(&error, ToolError::StructuredInvocation(problem)
+                        if problem.code == "WYRD_AGENT_404_TOOL_NOT_IN_AGENT"),
+                    "{request}: {error:?}"
+                ),
+                _ => assert!(
+                    matches!(error, ToolError::InvalidInput(_)),
+                    "{request}: {error:?}"
+                ),
+            }
+            assert_eq!(calls.spent(), 5 + at, "{request} spends once");
+        }
+
+        let records = calls.settled();
+        assert_eq!(records.len(), 1, "only the admitted invocation is recorded");
+        assert_eq!(records[0].tool, BuiltinTool::FsRead);
+        assert_eq!(records[0].arguments, json!({"path": "/inputs/a.txt"}));
+        assert_eq!(records[0].recipient, ToolRecipient::Model);
     }
 }

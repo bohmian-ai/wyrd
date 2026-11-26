@@ -283,7 +283,16 @@ fn input(name: &str, value: Value) -> BTreeMap<String, CallInput> {
     )])
 }
 
-/// An OpenAI answer calling `fs_read` once.
+/// The model's `wyrd_tool` call invoking selected tool `tool` with
+/// `arguments`.
+fn routed(tool: &str, arguments: Value) -> OpenAiToolFunctionCall {
+    OpenAiToolFunctionCall {
+        name: "wyrd_tool".to_owned(),
+        arguments: json!({ "tool": tool, "arguments": arguments }).to_string(),
+    }
+}
+
+/// An OpenAI answer invoking `fs.read` once through `wyrd_tool`.
 fn read_call() -> ProviderResponse {
     ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
         id: "resp_tool".to_owned(),
@@ -297,10 +306,7 @@ fn read_call() -> ProviderResponse {
                 tool_calls: Some(vec![OpenAiToolCall {
                     id: "call_1".to_owned(),
                     kind: "function".to_owned(),
-                    function: OpenAiToolFunctionCall {
-                        name: "fs_read".to_owned(),
-                        arguments: json!({"path": "/inputs/report.txt"}).to_string(),
-                    },
+                    function: routed("fs.read", json!({"path": "/inputs/report.txt"})),
                 }]),
                 ..Default::default()
             },
@@ -506,7 +512,7 @@ async fn step_agent_records_declared_tool_calls() {
 }
 
 /// A toolset whose `fs.read` returns an image beside its text, and which
-/// binds `shared` external tools under one provider-facing name.
+/// binds `shared` external tools under one catalog ID.
 struct MediaToolset {
     /// External tools bound under the same name.
     shared: usize,
@@ -602,10 +608,10 @@ impl AgentToolset for MediaToolset {
         }))
         .expect("a fixed Card reference");
         let external = (0..self.shared)
-            .map(|at| vala_verify::blocks::ExternalBinding {
+            .map(|_| vala_verify::blocks::ExternalBinding {
                 tool: wyrd_spec::card::agent::ExternalTool {
                     mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
-                    tool: format!("search.{at}"),
+                    tool: "search".to_owned(),
                 },
                 card: card.clone(),
                 inner: Arc::new(FixedRead),
@@ -616,8 +622,8 @@ impl AgentToolset for MediaToolset {
 }
 
 /// A bound tool's image is delivered with its value: the record's bytes
-/// and digest cover both. Two tools bound under one provider-facing name
-/// are refused before any model call.
+/// and digest cover both. Two bindings sharing one catalog ID are refused
+/// before any model call.
 ///
 /// # Panics
 /// Panics when the image is dropped or the shared name is accepted.
@@ -1833,15 +1839,12 @@ impl AgentToolset for BusyToolset {
     }
 }
 
-/// An OpenAI answer calling `code_run` and `bifrost_query` in parallel.
+/// An OpenAI answer invoking `code.run` and `bifrost.query` in parallel.
 fn busy_and_pending_calls() -> ProviderResponse {
     let call = |id: &str, name: &str| OpenAiToolCall {
         id: id.to_owned(),
         kind: "function".to_owned(),
-        function: OpenAiToolFunctionCall {
-            name: name.to_owned(),
-            arguments: "{}".to_owned(),
-        },
+        function: routed(name, json!({})),
     };
     ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
         id: "resp_tools".to_owned(),
@@ -1853,8 +1856,8 @@ fn busy_and_pending_calls() -> ProviderResponse {
             message: OpenAiChatMessage {
                 role: "assistant".to_owned(),
                 tool_calls: Some(vec![
-                    call("call_code", "code_run"),
-                    call("call_query", "bifrost_query"),
+                    call("call_code", "code.run"),
+                    call("call_query", "bifrost.query"),
                 ]),
                 ..Default::default()
             },
@@ -2118,7 +2121,7 @@ impl AgentToolset for BudgetToolset {
     }
 }
 
-/// An OpenAI answer calling `bifrost_query` once.
+/// An OpenAI answer invoking `bifrost.query` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -2131,8 +2134,7 @@ fn query_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "bifrost_query".clone_into(&mut call.function.name);
-    "{}".clone_into(&mut call.function.arguments);
+    call.function = routed("bifrost.query", json!({}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -2362,6 +2364,11 @@ impl vala_verify::blocks::CodeTool for Script {
             ("cards.get", json!({})),
             ("code.run", json!({"source": "1"})),
             ("fs_read", json!({})),
+            (
+                "wyrd.tool",
+                json!({"tool": "fs.read", "arguments": {"path": "/a"}}),
+            ),
+            ("wyrd_search_tools", json!({})),
             ("fs.read", json!(["/inputs/a.txt"])),
             ("fs.read", json!({"path": "x".repeat(2048)})),
         ] {
@@ -2412,7 +2419,7 @@ impl AgentToolset for ScriptToolset {
     }
 }
 
-/// An OpenAI answer calling `code_run` once.
+/// An OpenAI answer invoking `code.run` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -2425,8 +2432,7 @@ fn code_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "code_run".clone_into(&mut call.function.name);
-    call.function.arguments = json!({"source": "..."}).to_string();
+    call.function = routed("code.run", json!({"source": "..."}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -2509,6 +2515,8 @@ async fn code_bridge_shares_the_recorded_path() {
                 "outcomes": [
                     {"text": "/inputs/a.txt"},
                     {"text": "/inputs/b.txt"},
+                    "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
+                    "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
@@ -3205,7 +3213,7 @@ async fn interrupted_blocking_work_keeps_its_permit() {
     assert_eq!(*invoked.lock().expect("invoked"), ["/after"]);
 }
 
-/// An OpenAI answer calling `fs_extract` once.
+/// An OpenAI answer invoking `fs.extract` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -3218,8 +3226,7 @@ fn extract_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "fs_extract".clone_into(&mut call.function.name);
-    call.function.arguments = json!({"path": "/inputs/report.txt"}).to_string();
+    call.function = routed("fs.extract", json!({"path": "/inputs/report.txt"}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -3841,7 +3848,7 @@ async fn nested_calls_refuse_writable_tools_and_model_calls_keep_their_call_id()
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "publish".clone_into(&mut call.function.name);
+    call.function = routed("publish", json!({"path": "/inputs/report.txt"}));
     let invoked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let executor = executor(vec![
         ProviderResponse::OpenAiChatCompletion(publish),

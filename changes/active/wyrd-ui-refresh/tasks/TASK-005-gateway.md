@@ -378,6 +378,8 @@ Commands and results (sequential):
 - `mise exec -- cargo fmt --all -- --check`: clean. `mise run lints`: clean; `cargo clippy --locked -p wyrd-server --all-features --all-targets -- -D warnings` after the last test edit: clean.
 - `mise run codegen:check`: clean. `mise run check:tenant-isolation`: "tenant isolation check passed".
 
+After a second merge of `change/wyrd-ui-refresh` (750700ab5, TASK-009 integration; conflicts in `icons.ts` and the Settings `+layout.svelte` resolved by keeping both the Gateway and Data expiration entries), these were rerun green: fmt check, `mise run ui:check` (134 passed), `codegen:check`, `check:tenant-isolation`, `mise run lints`, and the Gateway browser journey (1 passed).
+
 Fixed while proving: the journey's cooldown step first ran after the price was removed, so calls were refused `WYRD_GATEWAY_422_COST_UNBOUNDED` under the budget; it now runs before the removal, and a failing provider's 503 passes through (not 502). The first budget-facts layout pushed Remove out of the 1440 table; the facts moved to their own row.
 
 ## Verification and handoff

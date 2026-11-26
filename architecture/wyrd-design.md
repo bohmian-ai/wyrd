@@ -682,7 +682,21 @@ not retarget. An attempt keeps the exact source and discovered definitions for a
 its calls; a later attempt, a recovered run or a new invocation resolves again.
 Catalog selection never replaces source authorization. Hosted Wyrd tools bind the
 same domain handlers as public MCP directly under accepted invocation context,
-without self-HTTP, MCP framing or another login. Workspace tools remain scoped to
+without self-HTTP, MCP framing or another login.
+
+Selected tools are not exposed tools. A session with any selected built-in or
+external tool shows the model exactly three fixed controls, `wyrd.search_tools`,
+`wyrd.describe_tool` and `wyrd.tool` (provider names `wyrd_search_tools`,
+`wyrd_describe_tool`, `wyrd_tool`), whose schemas and instructions never name or
+embed the selection; a session selecting nothing has no tools. Search pages the
+selection's IDs (built-in wire names, `<mcp card>.<tool>` for external tools),
+summaries, source and effect; describe returns one selected tool's exact schemas.
+`wyrd.tool {tool, arguments}` validates the arguments against that tool's schema
+and runs it through the same session dispatch, so the call record names the
+underlying tool, recipient and provider call ID, and `publish` keeps its replay
+anchor. Each control request spends one tool-call allowance; an invocation is
+not charged twice. Discovery grants nothing, the controls cannot invoke
+themselves, and code execution reaches only the bridge's direct built-ins. Workspace tools remain scoped to
 the invocation. External clients use Wyrd's authenticated public MCP; external
 sources use the official MCP client with reused connection resources.
 
@@ -2364,12 +2378,15 @@ status assembly rather than a separate dispatch resource. Binding inspection
 uses `last_execution_id` for its latest admitted execution, not an application
 Run or an unaccepted staged submission.
 
-MCP projects the HTTP contracts as `verification.evidence`,
+MCP projects the HTTP contracts as the operations `verification.evidence`,
 `verification.execute`, `verification.enqueue`,
 `verification.get_execution`, and `verification.get_execution_details`, with
-retained `verification.get_binding`.
+retained `verification.get_binding`. `verification.get_execution` is a direct
+tool; the others are on-demand operations found with
+`wyrd.search_operations`, inspected with `wyrd.describe_operation`, and called
+through `wyrd.read` or `wyrd.write` with unchanged behavior and authorization.
 The old `verification.start_run` and `verification.get_run` have no aliases.
-Read tools remain discoverable; write scopes supplement domain authorization.
+Read operations remain discoverable; write scopes supplement domain authorization.
 
 Execution status is `pending`, `running`, `retrying`, `completed`,
 `cancelled`, `timed_out`, or `errored`, separate from the verdict. The runner

@@ -1535,7 +1535,7 @@ async fn the_card_inventory_counts_only_readable_versions() {
         .iter()
         .map(|card| card.card_uid.clone())
         .collect();
-    assert_eq!(recent, [one.clone()]);
+    assert_eq!(recent, std::slice::from_ref(&one));
 
     let admin = cards.inventory().await.expect("the administrator counts");
     let listed = cards

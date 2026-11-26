@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from wyrd import WyrdError, verify
-from wyrd.cards import CardKind, CardRef, Cards
+from wyrd.cards import CardKind, CardRef, Cards, RepositoryList
 from wyrd.client import WyrdClient
 from wyrd.github import GithubConnection
 from wyrd.testing import GithubAppMock, GithubBrowser, WyrdTestServer, cli
@@ -129,6 +129,61 @@ def test_yaml_repository_declares_through_the_same_lifecycle(admin: WyrdClient) 
     assert receipt.root.name == "web"
     status, bindings = repository(cards, receipt.root)
     assert (status["selected"], status["full_name"], bindings) == (True, "acme/web", 1)
+
+
+def test_the_repository_listing_joins_selection_access_and_bindings(
+    admin: WyrdClient, server: WyrdTestServer
+) -> None:
+    cards = Cards(admin)
+    receipt = cards.declare_from_path(STORY / "repository.yaml")
+
+    def rows(page: RepositoryList) -> list[tuple[str | None, str | None, str]]:
+        return [(row.name, row.full_name, row.readiness) for row in page.items]
+
+    listed = cards.repositories()
+    web = ("web", "acme/web", "ready")
+    api = (None, "acme/api", "undeclared")
+    assert rows(listed) == [web, api]
+    assert (listed.total, listed.undeclared_included, listed.next_cursor) == (2, True, None)
+    entry = listed.items[0]
+    assert (entry.selected_version, entry.versions, entry.bindings, entry.repository_id) == (
+        str(receipt.root.version),
+        1,
+        1,
+        "2",
+    )
+
+    first = cards.repositories(limit=1)
+    rest = cards.repositories(limit=1, cursor=first.next_cursor)
+    assert (rows(first), rows(rest), rest.total) == ([web], [api], 2)
+    assert rows(cards.repositories(repository_id="2")) == [web]
+    assert rows(cards.repositories(show="undeclared")) == [api]
+    assert rows(cards.repositories(query="ACME/W")) == [web]
+
+    reader = WyrdClient(
+        server_url=server.base_url,
+        credential=server.scoped_api_key("repositories_cards_only", ["cards:read"]),
+        grpc_url=server.grpc_url,
+    )
+    hidden = Cards(reader).repositories()
+    assert (rows(hidden), hidden.undeclared_included) == ([web], False)
+
+    for kwargs, code in [
+        ({"limit": 0}, "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"),
+        ({"cursor": "not-a-cursor"}, "WYRD_REGISTRY_400_INVALID_CARD_SPEC"),
+        ({"show": "everything"}, "WYRD_SPEC_400_VALIDATION"),
+    ]:
+        with pytest.raises(WyrdError) as refused:
+            cards.repositories(**kwargs)
+        assert refused.value.code == code
+    none = WyrdClient(
+        server_url=server.base_url,
+        credential=server.scoped_api_key("repositories_no_cards", ["executions:read"]),
+        grpc_url=server.grpc_url,
+    )
+    with pytest.raises(WyrdError) as denied:
+        Cards(none).repositories()
+    assert denied.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
 
 
 def test_repository_identity_is_verified_by_the_connection(

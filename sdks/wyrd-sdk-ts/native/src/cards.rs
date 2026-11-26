@@ -13,7 +13,10 @@ use napi::bindgen_prelude::PromiseRaw;
 use napi_derive::napi;
 use serde::Serialize;
 use wyrd_benchmark::{Cohort, Observation};
-use wyrd_client::cards::{BundleMode, CardKind, CardSelector, Cards, Declarable, ListCardsRequest};
+use wyrd_client::cards::{
+    BundleMode, CardKind, CardLookupRequest, CardSelector, Cards, Declarable, ListCardsRequest,
+    ListRepositoriesRequest,
+};
 use wyrd_client::observe::Run;
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
 use wyrd_client::verify::Submission;
@@ -347,6 +350,59 @@ impl NativeCards {
         let cards = self.cards.clone();
         crate::trace::spawn(env, async move {
             NativeLifecycleResult::outcome(cards.inventory().await)
+        })
+    }
+
+    /// Reads many Cards by exact ref or UID in one request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the response cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn lookup<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<CardLookupRequest>(&request_json) {
+                Ok(request) => cards.lookup(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Lists one page of Repository families with their selection, access
+    /// and binding count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the page cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn repositories<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<ListRepositoriesRequest>(&request_json) {
+                Ok(request) => cards.repositories(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
         })
     }
 

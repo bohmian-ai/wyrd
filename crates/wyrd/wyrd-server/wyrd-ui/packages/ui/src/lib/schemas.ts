@@ -103,9 +103,6 @@ export const CardHeaderInputSchema = z
   })
   .strict();
 
-/** The pages an inventory follows through `cards.list` cursors at most. */
-export const INVENTORY_PAGES = 20;
-
 /** Inventory filters; each maps onto the `cards.list` request field of the same meaning. */
 const inventoryFilters = {
   /**
@@ -118,10 +115,11 @@ const inventoryFilters = {
   include_prerelease: z.boolean().optional()
 };
 
-/** The input of `CardInventory`: filters and how many server pages to show. */
-export const CardInventoryInputSchema = z
-  .object({ ...inventoryFilters, pages: z.number().int().min(1).max(INVENTORY_PAGES).optional() })
-  .strict();
+/** A `cards.list` continuation: the opaque `next_cursor` of the page before. */
+const inventoryCursor = z.string().min(1).max(1000);
+
+/** The input of `CardInventory`: filters and the page; absent `cursor` is the first page. */
+export const CardInventoryInputSchema = z.object({ ...inventoryFilters, cursor: inventoryCursor.optional() }).strict();
 
 /** The input of an exact-Card detail component. */
 export const CardDetailInputSchema = z.object({ cardRef: CardRefSchema }).strict();
@@ -140,9 +138,14 @@ export const VerifierInputSchema = z.object({ cardRef: CardRefSchema.extend({ ki
 
 /** The Show choices of the Repositories index: every row, ready ones, registered ones that start nothing, and repositories with no Card. */
 export const REPOSITORY_SHOWS = ['all', 'ready', 'inactive', 'undeclared'] as const;
-const repositoryFilters = { query: z.string().max(200).optional(), show: z.enum(REPOSITORY_SHOWS).optional() };
+const repositoryFilters = {
+  query: z.string().max(200).optional(),
+  show: z.enum(REPOSITORY_SHOWS).optional(),
+  /** The opaque `next_cursor` of the page before this one; absent for the first page. */
+  cursor: z.string().min(1).max(1000).optional()
+};
 
-/** The input of `RepositoryIndex`: the search text and the Show choice. */
+/** The input of `RepositoryIndex`: the search text, the Show choice and the page. */
 export const RepositoryIndexInputSchema = z.object(repositoryFilters).strict();
 
 /** The input of `RepositoryPolicy`: one exact Repository Card and which declaration text to show. */
@@ -577,8 +580,8 @@ export const components = {
         completion: 'host-navigation'
       },
       'cards.more': {
-        description: "Show one more page, following the last page's server cursor.",
-        input: z.object({ pages: z.number().int().min(2).max(INVENTORY_PAGES) }).strict(),
+        description: "Show the next page, continuing from this page's server cursor; Back returns to this one.",
+        input: z.object({ cursor: inventoryCursor }).strict(),
         completion: 'host-navigation'
       },
       'card.open': openCard
@@ -654,7 +657,7 @@ export const components = {
     input: RepositoryIndexInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
-      'repository.filter': { description: 'Replace the search text and Show choice.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
+      'repository.filter': { description: 'Replace the search text and Show choice, or open the next page of the same filter.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
       'card.open': openCard,
       'repository.declare': declareRepository,
       'connection.open': openConnection

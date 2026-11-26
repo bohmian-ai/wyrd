@@ -779,10 +779,10 @@
           "include_prerelease": {
             "type": "boolean"
           },
-          "pages": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 20
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
           }
         },
         "additionalProperties": false
@@ -844,19 +844,19 @@
         },
         {
           "name": "cards.more",
-          "description": "Show one more page, following the last page's server cursor.",
+          "description": "Show the next page, continuing from this page's server cursor; Back returns to this one.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {
-              "pages": {
-                "type": "integer",
-                "minimum": 2,
-                "maximum": 20
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
               }
             },
             "required": [
-              "pages"
+              "cursor"
             ],
             "additionalProperties": false
           },
@@ -1698,6 +1698,11 @@
               "inactive",
               "undeclared"
             ]
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
           }
         },
         "additionalProperties": false
@@ -1711,7 +1716,7 @@
       "emits": [
         {
           "name": "repository.filter",
-          "description": "Replace the search text and Show choice.",
+          "description": "Replace the search text and Show choice, or open the next page of the same filter.",
           "input": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1728,6 +1733,11 @@
                   "inactive",
                   "undeclared"
                 ]
+              },
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
               }
             },
             "additionalProperties": false

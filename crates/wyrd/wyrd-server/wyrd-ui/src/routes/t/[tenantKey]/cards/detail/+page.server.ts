@@ -1,6 +1,7 @@
 import {
   CardRefSchema,
   loadPanel,
+  loadPromptMessagesOf,
   wyrdProblem,
   type ArtifactTableProps,
   type CardFactsProps,
@@ -77,9 +78,12 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     return { cardRef, tab, compare, header, facts, relationships, verifier: { definition, runsOn } };
   }
   if (cardRef.kind === 'Agent') {
-    // An Agent's behaviour is its Prompts, so each exact Prompt it references is shown with it.
+    // An Agent's behaviour is its Prompts, so each exact Prompt it references is shown with it, all from one lookup.
     const refs = relationships.result.state === 'populated' ? relationships.result.data.outbound.filter((each) => each.ref.kind === 'Prompt') : [];
-    const prompts = (await Promise.all(refs.map((each) => panel('PromptMessages', { cardRef: each.ref })))) as PromptMessagesProps[];
+    const prompts = await loadPromptMessagesOf(
+      refs.map((each) => each.ref),
+      context
+    );
     return { cardRef, tab, compare, header, facts, relationships, prompts };
   }
   if (selection)

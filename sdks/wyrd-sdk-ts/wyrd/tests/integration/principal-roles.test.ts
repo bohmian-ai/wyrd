@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import { Bifrost, Cards, Principals, WyrdClient, WyrdState } from "wyrd-ai";
 import type {
+  CardLookupResponse,
   AccessOperation,
   AccessSummary,
   CreateRoleBindingRequest,
@@ -391,4 +392,43 @@ test("the card inventory counts only readable versions", async ({ server }) => {
   ).inventory();
   expect(outsider.counts.some((count) => count.kind === "Verifier")).toBe(false);
   expect(uids(outsider.recent).filter((uid) => ours.includes(uid))).toEqual([]);
+});
+
+test("the card lookup returns only live readable cards", async ({ server }) => {
+  const admin = await Cards.connect();
+  const one = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review.yaml")));
+  const two = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review-2.yaml")));
+  const other = declared(await admin.declareFromPath(fixture("cards/repository_declaration/unrelated.yaml")));
+  const missing = { kind: "Verifier", name: "code-review", version: "9.9.9" } as const;
+  const names = (response: CardLookupResponse): string[] =>
+    response.items.map((item) => `${item.card.name}@${item.card.version}`);
+  const principals = await Principals.connect();
+  const created = await principals.createServicePrincipal({
+    name: "lookup-family",
+    assignments: [{ role: "viewer", scope: { card: { family: { kind: "Verifier", name: "code-review" } } } }],
+  });
+  const family = await Cards.connect({ client: WyrdClient.connect({ credential: created.credential }) });
+
+  const found = await family.lookup({ refs: [two, other, one, missing], include_inbound: true });
+  expect(names(found)).toEqual(["code-review@1.0.0", "code-review@2.0.0"]);
+  expect(found.items.map((item) => [item.spec, item.inbound_refs])).toEqual([
+    [undefined, []],
+    [undefined, []],
+  ]);
+
+  const byUid = { uids: [other.uid], include_spec: true };
+  const own = await admin.lookup(byUid);
+  expect(names(own)).toEqual(["unrelated-check@1.0.0"]);
+  expect(own.items[0]?.spec).toMatchObject({ description: "Lives beside wyrd.toml but no Repository selects it." });
+  await admin.delete(other);
+  expect((await admin.lookup(byUid)).items).toEqual([]);
+  expect(names(await admin.lookup({ refs: [two, other, one] }))).toEqual(["code-review@1.0.0", "code-review@2.0.0"]);
+
+  const none = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("lookup_no_cards", ["executions:read"]) }),
+  });
+  await expect(none.lookup({ refs: [one] })).rejects.toMatchObject(DENIED);
+  await expect(admin.lookup({ refs: Array.from({ length: 1001 }, () => one) })).rejects.toMatchObject({
+    code: "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
+  });
 });

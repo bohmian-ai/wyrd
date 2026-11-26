@@ -76,11 +76,12 @@ use wyrd_spec::operator_connection::{
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
-    CardInventoryResponse, CardLifecycleStatus, CardLocator, CardSubmission, CardSummary,
-    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
-    DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
-    RelativeArtifactPath, StoredArtifactEntry,
+    CardInventoryResponse, CardLifecycleStatus, CardLocator, CardLookupRequest, CardLookupResponse,
+    CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId,
+    DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest,
+    DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListVersionsResponse, RelativeArtifactPath,
+    StoredArtifactEntry,
 };
 use wyrd_spec::rum::{
     RumApplication, RumApplicationList, RumApplicationWrite, RumBatch, RumBatchReceipt,
@@ -271,6 +272,10 @@ fn contracts() -> Value {
         ListCardsRequest,
         ListCardsResponse,
         CardInventoryResponse,
+        CardLookupRequest,
+        CardLookupResponse,
+        ListRepositoriesRequest,
+        ListRepositoriesResponse,
         ListVersionsResponse,
         CardLocator,
         ArtifactInventoryResponse,

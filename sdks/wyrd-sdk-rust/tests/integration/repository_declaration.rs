@@ -9,6 +9,7 @@ mod pg_tests {
 
     use wyrd_ai::cards::{
         CardKind, CardRef, CardSelector, Cards, DeclarationReceipt, ListCardsRequest,
+        ListRepositoriesRequest, ListRepositoriesResponse, RepositoryReadiness, RepositoryShow,
     };
     use wyrd_ai::cli;
     use wyrd_ai::github::{
@@ -289,6 +290,151 @@ mod pg_tests {
                 .is_none(),
             "a Service carries no Repository selection"
         );
+        deployment.shutdown().await;
+    }
+
+    /// The Repositories listing answers each family with its selected
+    /// version, `owner/name` and binding count, and the connection's
+    /// undeclared repositories after it, for a reader of both. It pages,
+    /// filters by repository id and readiness, hides undeclared rows from a
+    /// Cards-only reader, and refuses a bad page size, a foreign cursor and
+    /// a key without Card read.
+    ///
+    /// # Panics
+    /// Panics when a page, filter or refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the repository-managed Postgres journey lifecycle"]
+    async fn the_repository_listing_joins_selection_access_and_bindings() {
+        let (_mock, deployment, _connection, _key) = connected().await;
+        let cards = deployment.cards().await;
+        let receipt = declare(&cards, "cards/repository_declaration/repository.yaml").await;
+        let rows = |page: &ListRepositoriesResponse| -> Vec<(Option<String>, Option<String>, RepositoryReadiness)> {
+            page.items
+                .iter()
+                .map(|row| {
+                    (
+                        row.name.as_ref().map(ToString::to_string),
+                        row.full_name.clone(),
+                        row.readiness,
+                    )
+                })
+                .collect()
+        };
+
+        let all = cards
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect("the administrator lists repositories");
+        assert_eq!(
+            rows(&all),
+            [
+                (
+                    Some("web".to_owned()),
+                    Some("acme/web".to_owned()),
+                    RepositoryReadiness::Ready
+                ),
+                (
+                    None,
+                    Some("acme/api".to_owned()),
+                    RepositoryReadiness::Undeclared
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                all.total,
+                all.undeclared_included,
+                all.next_cursor.as_deref()
+            ),
+            (2, true, None)
+        );
+        let web = &all.items[0];
+        assert_eq!(web.selected_version.as_ref(), Some(&receipt.root.version));
+        assert_eq!(
+            (web.versions, web.bindings, web.repository_id.as_deref()),
+            (1, 1, Some("2"))
+        );
+
+        let first = cards
+            .repositories(&ListRepositoriesRequest {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("the first page lists");
+        assert_eq!(first.items.len(), 1);
+        let rest = cards
+            .repositories(&ListRepositoriesRequest {
+                limit: Some(1),
+                cursor: first.next_cursor.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("the next page lists");
+        assert_eq!(rows(&rest), [rows(&all)[1].clone()]);
+        assert_eq!(rest.total, 2);
+
+        let one = cards
+            .repositories(&ListRepositoriesRequest {
+                repository_id: Some("2".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("one repository lists");
+        assert_eq!(rows(&one), [rows(&all)[0].clone()]);
+        let undeclared = cards
+            .repositories(&ListRepositoriesRequest {
+                show: Some(RepositoryShow::Undeclared),
+                ..Default::default()
+            })
+            .await
+            .expect("undeclared repositories list");
+        assert_eq!(rows(&undeclared), [rows(&all)[1].clone()]);
+
+        let reader = deployment
+            .scoped_key("repositories_cards_only", &["cards:read"])
+            .await;
+        let reader = Cards::connect_with(&deployment.client(&reader))
+            .await
+            .expect("the key connects")
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect("a Cards reader lists repositories");
+        assert_eq!(rows(&reader), [rows(&all)[0].clone()]);
+        assert!(!reader.undeclared_included);
+
+        for (request, code) in [
+            (
+                ListRepositoriesRequest {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+                "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
+            ),
+            (
+                ListRepositoriesRequest {
+                    cursor: Some("not-a-cursor".to_owned()),
+                    ..Default::default()
+                },
+                "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+            ),
+        ] {
+            let refused = cards
+                .repositories(&request)
+                .await
+                .expect_err("the request is refused");
+            assert_eq!(refused.code(), code);
+        }
+        let none = deployment
+            .scoped_key("repositories_no_cards", &["executions:read"])
+            .await;
+        let refused = Cards::connect_with(&deployment.client(&none))
+            .await
+            .expect("the key connects")
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect_err("no Card read is refused");
+        assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
         deployment.shutdown().await;
     }
 

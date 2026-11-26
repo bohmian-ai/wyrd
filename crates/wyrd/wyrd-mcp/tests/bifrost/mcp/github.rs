@@ -312,6 +312,54 @@ mod pg_tests {
             .map(|item| item["name"].clone())
             .collect();
         assert_eq!(names, [json!("web")]);
+        // One lookup reads the exact Repository with its spec; a ref that
+        // names no Card is omitted, and more than 1000 refs is refused.
+        let missing = json!({ "kind": "Repository", "name": "web", "version": "9.9.9" });
+        let looked = structured(
+            agent
+                .call_tool(call_with(
+                    "cards.lookup",
+                    &json!({ "refs": [&declared.root, &missing], "include_spec": true }),
+                )?)
+                .await?,
+        )?;
+        let items = looked["items"].as_array().ok_or("items")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["card"]["name"], "web");
+        assert_eq!(items[0]["spec"]["repository_id"], "2");
+        let over = agent
+            .call_tool(call_with(
+                "cards.lookup",
+                &json!({ "refs": vec![missing; 1001] }),
+            )?)
+            .await;
+        assert!(
+            !over.is_ok_and(|result| result.is_error != Some(true)),
+            "a lookup past 1000 refs is refused"
+        );
+        // The Repository listing joins the family to the connection's
+        // repository in one read.
+        let repositories = structured(
+            agent
+                .call_tool(call_with("cards.repositories", &json!({}))?)
+                .await?,
+        )?;
+        assert_eq!(repositories["total"], 1);
+        assert_eq!(repositories["undeclared_included"], true);
+        let entry = &repositories["items"][0];
+        assert_eq!(
+            [
+                &entry["name"],
+                &entry["full_name"],
+                &entry["selected_version"]
+            ],
+            [
+                &json!("web"),
+                &json!("acme/web"),
+                &json!(&declared.root.version)
+            ]
+        );
+        assert_eq!(entry["readiness"], "ready");
 
         let binding = card["status"]["verification"]["binding_ids"][0].clone();
         let base = server.base_url().ok_or("bound")?;

@@ -1,5 +1,5 @@
 /**
- * The Cards pages' URL state: inventory filters and pages, and one exact
+ * The Cards pages' URL state: inventory filters and page cursor, and one exact
  * Card's reference, tab and comparison. Every field round-trips through the
  * URL, so reload and Back restore the same view.
  */
@@ -7,26 +7,25 @@ import type { CardInventoryInput, CardRef } from 'wyrd-ai-ui/loaders';
 
 /** The inventory input a URL names; the catalog schema validates it before any read. */
 export function readInventory(params: URLSearchParams): Record<string, unknown> {
-  const pages = params.get('pages');
   return Object.fromEntries(
     Object.entries({
       query: params.get('q') ?? undefined,
       kind: params.get('kind') ?? undefined,
       status: params.get('status') ?? undefined,
       include_prerelease: params.get('prerelease') === '1' ? true : undefined,
-      pages: pages === null ? undefined : Number(pages)
+      cursor: params.get('cursor') ?? undefined
     }).filter(([, value]) => value !== undefined)
   );
 }
 
-/** The inventory URL search for `input`; filters without `pages` start a fresh cursor chain. */
+/** The inventory URL search for `input`; filters without `cursor` start from the first page. */
 export function writeInventory(input: CardInventoryInput): string {
   const params = new URLSearchParams();
   if (input.query) params.set('q', input.query);
   if (input.kind) params.set('kind', input.kind);
   if (input.status) params.set('status', input.status);
   if (input.include_prerelease) params.set('prerelease', '1');
-  if (input.pages && input.pages > 1) params.set('pages', String(input.pages));
+  if (input.cursor) params.set('cursor', input.cursor);
   const search = params.toString();
   return search ? `?${search}` : '';
 }

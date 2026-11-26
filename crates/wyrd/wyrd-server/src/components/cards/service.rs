@@ -706,7 +706,7 @@ fn verify_card_hashes(
 /// or name no longer decodes, `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for a
 /// stored version that no longer parses, and the Card UID error for an invalid
 /// stored UID.
-fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
+pub(crate) fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
     let status = CardStatus::from_db_str(&row.status)
         .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
     let kind = CardKind::from_wire_name(&row.kind)

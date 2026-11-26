@@ -98,6 +98,14 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
       }
       case 'cards.inventory':
         return (await cards()).inventory();
+      case 'cards.lookup': {
+        const { op: _, ...lookup } = request;
+        return (await cards()).lookup(lookup);
+      }
+      case 'cards.repositories': {
+        const { op: _, ...query } = request;
+        return (await cards()).repositories(query);
+      }
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();
       case 'verification.list_invocations':

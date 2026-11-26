@@ -634,7 +634,14 @@ export const stateExecutors: Record<'populated' | 'empty' | 'denied' | 'error' |
 export function connectionExecutor(view: { readonly state: 'suspended' | 'not_connected' }): Executor {
   const value = { ...connection, repositories: [], ...view, ...(view.state === 'not_connected' ? { installation_id: undefined } : {}) };
   return {
-    run: (requests) => Promise.all(requests.map(async (request) => (request.op === 'github.get_connection' ? { ok: true, value } : (await fixtureExecutor.run([request]))[0]))) as never
+    run: (requests) =>
+      Promise.all(
+        requests.map(async (request) => {
+          if (request.op === 'github.get_connection') return { ok: true, value };
+          if (request.op === 'cards.repositories') return { ok: true, value: repositoryListing(request, value.repositories) };
+          return (await fixtureExecutor.run([request]))[0];
+        })
+      ) as never
   };
 }
 
@@ -656,6 +663,70 @@ export function liveExecutor(): Executor {
   };
 }
 
+/** The fixture Card an exact reference reads, if any. */
+function cardByRef(ref: CardRef): RegisteredCard | undefined {
+  if (ref.kind === 'Agent') return agent;
+  if (ref.kind === 'Verifier') return verifiers[`${ref.name}@${ref.version}`];
+  if (ref.kind === 'Service') return service;
+  if (ref.kind === 'Repository') return repositories[`${ref.name}@${ref.version}`];
+  if (ref.name === NATIVE.name) return nativePrompt;
+  if (ref.kind === 'Prompt') return prompts[ref.version];
+  return registered;
+}
+
+/** A `cards.lookup` answer over the fixtures: each found ref and UID once, as the server summarizes it. */
+export function lookup(request: CardTypes.CardLookupRequest): CardTypes.CardLookupResponse {
+  const item = (ref: CardRef, card: RegisteredCard) => ({
+    card: { ...(summary(ref.version, 'active', ref.kind, ref.name) as object), card_uid: card.metadata.uid } as CardTypes.CardSummary,
+    ...(request.include_spec ? { spec: card.spec as CardTypes.CardLookupItem['spec'] } : {}),
+    ...(request.include_inbound ? { inbound_refs: (card.relationships?.inbound_refs ?? []).map((edge) => edge.ref) } : {})
+  });
+  const byRef = (request.refs ?? []).flatMap((ref) => {
+    const card = cardByRef(ref);
+    return card ? [item(ref, card)] : [];
+  });
+  // The executions fixtures name Verifiers by these UIDs, as the Verifier listing summarizes them.
+  const listed: Record<string, string> = { [VERIFIER_UIDS.policy]: 'ticket-policy@1.1.0', [VERIFIER_UIDS.drift]: 'latency-drift@1.0.0' };
+  const byUid = (request.uids ?? []).flatMap((uid) => {
+    const card = Object.values(verifiers).find((each) => each.metadata.uid === uid) ?? verifiers[listed[uid]];
+    return card ? [{ ...item({ kind: 'Verifier', name: card.metadata.name, version: card.metadata.version ?? '' }, card), card: { ...(summary(card.metadata.version ?? '', 'active', 'Verifier', card.metadata.name) as object), card_uid: uid } as CardTypes.CardSummary }] : [];
+  });
+  return { items: [...byRef, ...byUid] };
+}
+
+/** A `cards.repositories` answer over the fixture Repository Cards joined to `reach`, graded as the server grades them; undeclared rows only when the reader may read the connection. */
+export function repositoryListing(
+  request: CardTypes.ListRepositoriesRequest,
+  reach: readonly { repository_id: string; full_name: string }[],
+  undeclaredIncluded = true
+): CardTypes.ListRepositoriesResponse {
+  const families = Map.groupBy(Object.values(repositories), (card) => card.metadata.name);
+  const declared = [...families].map(([name, cards]): CardTypes.RepositoryEntry => {
+    const selected = (cards[0].status as { repository?: { selected_version?: string } }).repository?.selected_version;
+    const newest = cards.map((card) => card.metadata.version ?? '').sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+    const repositoryId = (cards[0].spec as { repository_id: string }).repository_id;
+    const fullName = reach.find((each) => each.repository_id === repositoryId)?.full_name;
+    const selectedCard = cards.find((card) => card.metadata.version === selected);
+    const bindings = ((selectedCard?.spec as { verified_by?: unknown[] } | undefined)?.verified_by ?? []).length;
+    const readiness = selected === undefined ? 'unselected' : !fullName ? 'inactive' : bindings === 0 ? 'none' : 'ready';
+    return { name, repository_id: repositoryId, full_name: fullName ?? null, versions: cards.length, selected_version: selected ?? null, opens: selected ?? newest, bindings, readiness };
+  });
+  const undeclared = (undeclaredIncluded ? reach : [])
+    .filter((each) => !declared.some((row) => row.repository_id === each.repository_id))
+    .map((each): CardTypes.RepositoryEntry => ({ name: null, repository_id: each.repository_id, full_name: each.full_name, versions: 0, selected_version: null, opens: null, bindings: 0, readiness: 'undeclared' }));
+  const rows = [...declared.sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '')), ...undeclared.sort((a, b) => (a.full_name ?? '').localeCompare(b.full_name ?? ''))];
+  const shows = { ready: ['ready'], inactive: ['inactive', 'none', 'unselected'], undeclared: ['undeclared'] } as const;
+  const text = request.query?.toLowerCase();
+  const kept = rows.filter(
+    (row) =>
+      (!text || `${row.name ?? ''} ${row.full_name ?? ''}`.toLowerCase().includes(text)) &&
+      (!request.show || request.show === 'all' || (shows[request.show] as readonly string[]).includes(row.readiness)) &&
+      (!request.repository_id || row.repository_id === request.repository_id) &&
+      (!request.reachable || row.full_name)
+  );
+  return { items: kept.slice(0, request.limit ?? 50), next_cursor: null, total: rows.length, undeclared_included: undeclaredIncluded };
+}
+
 /** An executor serving the fixtures above, for views rendered without a server. */
 export const fixtureExecutor: Executor = {
   run: (requests) =>
@@ -663,15 +734,13 @@ export const fixtureExecutor: Executor = {
       requests.map((request) => {
         switch (request.op) {
           case 'cards.get_by_ref': {
-            const ref = request.card_ref;
-            if (ref.kind === 'Agent') return { ok: true, value: agent };
-            if (ref.kind === 'Verifier') return verifiers[`${ref.name}@${ref.version}`] ? { ok: true, value: verifiers[`${ref.name}@${ref.version}`] } : { ok: false, problem: notFound };
-            if (ref.kind === 'Service') return { ok: true, value: service };
-            if (ref.kind === 'Repository') return repositories[`${ref.name}@${ref.version}`] ? { ok: true, value: repositories[`${ref.name}@${ref.version}`] } : { ok: false, problem: notFound };
-            if (ref.name === NATIVE.name) return { ok: true, value: nativePrompt };
-            if (ref.kind === 'Prompt') return prompts[ref.version] ? { ok: true, value: prompts[ref.version] } : { ok: false, problem: notFound };
-            return { ok: true, value: registered };
+            const found = cardByRef(request.card_ref);
+            return found ? { ok: true, value: found } : { ok: false, problem: notFound };
           }
+          case 'cards.lookup':
+            return { ok: true, value: lookup(request) };
+          case 'cards.repositories':
+            return { ok: true, value: repositoryListing(request, connection.repositories) };
           case 'cards.list':
             if (request.kind === 'Repository')
               return {

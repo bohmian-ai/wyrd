@@ -4,6 +4,7 @@
 mod bundle;
 mod enums;
 mod ids;
+mod lookup;
 mod reads;
 mod submission;
 mod upload;
@@ -12,6 +13,11 @@ pub use crate::reference::{InlineableRef, Ref};
 pub use bundle::{BundleArtifactManifest, BundleCardManifest, BundleManifest, BundleMode};
 pub use enums::{CardLifecycleStatus, DeclarationOutcomeKind};
 pub use ids::{DeclarationOperationId, PathValidationError, RelativeArtifactPath};
+pub use lookup::{
+    CardLookupItem, CardLookupRequest, CardLookupResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, MAX_CARD_LOOKUP, RepositoryEntry, RepositoryReadiness,
+    RepositoryShow,
+};
 pub use reads::{
     ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLocator, CardSummary,
     DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,

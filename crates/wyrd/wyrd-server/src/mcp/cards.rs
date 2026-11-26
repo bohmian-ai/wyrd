@@ -8,11 +8,15 @@ use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
-use wyrd_spec::registry::{GetCardResponse, ListCardsRequest, ListCardsResponse};
+use wyrd_spec::registry::{
+    CardLookupRequest, CardLookupResponse, GetCardResponse, ListCardsRequest, ListCardsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse,
+};
 
 use super::principals::{parse_args, tool};
 use super::{WyrdMcpHandler, structured};
 use crate::components::auth::Caller;
+use crate::components::cards::lookup::{list_repositories_for, lookup_cards_for};
 use crate::components::cards::routes::{get_card_by_ref_for, get_card_for, list_cards_for};
 use crate::state::AppState;
 
@@ -20,6 +24,10 @@ use crate::state::AppState;
 pub(super) const GET: &str = "cards.get";
 /// Wire name of filtered Card discovery.
 pub(super) const LIST: &str = "cards.list";
+/// Wire name of the bounded batch read of exact Cards.
+pub(super) const LOOKUP: &str = "cards.lookup";
+/// Wire name of the joined Repository listing.
+pub(super) const REPOSITORIES: &str = "cards.repositories";
 
 /// One Card selector: an exact `card_ref` alone, or `kind` with `card_uid`.
 ///
@@ -92,6 +100,27 @@ pub(crate) fn descriptors() -> Vec<Tool> {
              No fuzzy search or automatic version selection. Requires cards:read.",
             true,
         ),
+        tool::<CardLookupRequest, CardLookupResponse>(
+            LOOKUP,
+            "Look up Cards",
+            "Read up to 1000 exact Cards in one call, by exact card_ref (kind, name, version) \
+             and by card_uid. Returns each live, readable match once as a summary, with its \
+             spec when include_spec and its inbound Card refs when include_inbound. A missing, \
+             deleted or unreadable Card is omitted, never an error. More than 1000 refs and \
+             UIDs together is refused. Requires cards:read.",
+            true,
+        ),
+        tool::<ListRepositoriesRequest, ListRepositoriesResponse>(
+            REPOSITORIES,
+            "List Repositories",
+            "List Repository Card families joined to the tenant's GitHub connection: each \
+             family's version count, selected version, selected bindings and readiness, then \
+             reachable repositories with no Card when the caller may read the connection \
+             (undeclared_included). Filter by query text, show (ready, inactive, undeclared), \
+             repository_id or reachable; total counts rows before filters. Follow next_cursor \
+             unchanged for the next page. Requires cards:read.",
+            true,
+        ),
     ]
 }
 
@@ -121,5 +150,35 @@ impl WyrdMcpHandler {
     ) -> Result<CallToolResult, WyrdError> {
         let request = parse_args(Some(arguments.unwrap_or_default()), LIST)?;
         structured(&list_cards_for(&self.state, &caller, request).await?)
+    }
+
+    /// Read a bounded batch of exact Cards through HTTP's authorization,
+    /// audit, and lookup operation.
+    ///
+    /// # Errors
+    /// Returns invalid arguments, an over-bound request, permission denials,
+    /// or registry read errors.
+    pub(super) async fn mcp_lookup_cards(
+        &self,
+        caller: Caller,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, WyrdError> {
+        let request = parse_args(Some(arguments.unwrap_or_default()), LOOKUP)?;
+        structured(&lookup_cards_for(&self.state, &caller, &request).await?)
+    }
+
+    /// List Repository families and reachable repositories through HTTP's
+    /// authorization, audit, and listing operation.
+    ///
+    /// # Errors
+    /// Returns invalid arguments or cursor, an out-of-range limit, permission
+    /// denials, or registry read errors.
+    pub(super) async fn mcp_list_repositories(
+        &self,
+        caller: Caller,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, WyrdError> {
+        let request = parse_args(Some(arguments.unwrap_or_default()), REPOSITORIES)?;
+        structured(&list_repositories_for(&self.state, &caller, &request).await?)
     }
 }

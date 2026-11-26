@@ -11,9 +11,11 @@ import {
   loadLogTimeline,
   loadMetricNames,
   loadTraceOverview,
+  verifierLabels,
   type ChartProps,
   type ExecutionChartsProps,
   type FacetRailInput,
+  type FacetRailProps,
   type LoadContext
 } from 'wyrd-ai-ui/loaders';
 import type { ObserveState } from '$lib/observe-host';
@@ -30,14 +32,17 @@ export async function observeSupport(state: ObserveState, rail: FacetRailInput, 
   return { overview, timeline, facets, metrics };
 }
 
-/** Verify's facets and charts over the rail's population, with the Verifiers named. */
+/** The Verifier UIDs the facet rail and the ranked chart show. */
+function shownVerifiers(facets: FacetRailProps, charts: ExecutionChartsProps): unknown[] {
+  const rail = facets.result.state === 'populated' || facets.result.state === 'empty' ? facets.result.data.facets : [];
+  const counted = rail.filter((facet) => facet.column === 'verifier_card_uid').flatMap((facet) => facet.values.rows.map((row) => row[0]));
+  return [...counted, ...charts.verifierSeries.top];
+}
+
+/** Verify's facets and charts over the rail's population, with the Verifiers they show named by one UID lookup. */
 export async function verifySupport(rail: FacetRailInput, context: LoadContext) {
-  const [{ facets, charts }, [verifiers]] = await Promise.all([
-    loadExecutionDiscovery(rail, context),
-    // ponytail: one page of 200 Verifier versions is named; past that a row shows its exact UID.
-    context.executor.run([{ op: 'cards.list', kind: 'Verifier', limit: 200 }], context.signal)
-  ]);
-  const labels: Record<string, string> = verifiers.ok ? Object.fromEntries(verifiers.value.items.map((card) => [card.card_uid, `${card.name}@${card.version}`])) : {};
+  const { facets, charts } = await loadExecutionDiscovery(rail, context);
+  const labels = await verifierLabels(shownVerifiers(facets, charts), context);
   const verifierChart = ranked(charts, labels);
   return { facets, charts: { verdicts: charts.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order }, labels };
 }

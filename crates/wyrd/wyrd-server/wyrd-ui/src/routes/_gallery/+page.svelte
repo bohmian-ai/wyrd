@@ -95,7 +95,7 @@
       regions: [['Cards', 'filter bar, kind nav, version table and footer']],
       cases: [
         { label: 'all kinds · first page, more to load', input: {} },
-        { label: 'two pages kept after Load more', input: { pages: 2 } },
+        { label: 'second page from a cursor', input: { cursor: 'page-2' } },
         { label: 'filtered to Prompts with prereleases', input: { kind: 'Prompt', include_prerelease: true, query: 'support' } },
         { label: 'filtered · no match', input: { query: 'nothing' }, state: 'empty' },
         { label: 'empty tenant', input: {}, state: 'empty' },

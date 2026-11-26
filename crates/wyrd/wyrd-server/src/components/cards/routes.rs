@@ -40,6 +40,8 @@ pub fn cards_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_cards_http, declare_card_http))
         .routes(routes!(card_inventory_http))
+        .routes(routes!(super::lookup::lookup_cards_http))
+        .routes(routes!(super::lookup::list_repositories_http))
         .routes(routes!(get_card_http, delete_card_http))
         .routes(routes!(get_card_by_ref_http, delete_card_by_ref_http))
         .routes(routes!(get_latest_card_http))
@@ -869,7 +871,9 @@ struct VersionListQuery {
 /// # Errors
 /// Returns `WYRD_SPEC_400_VALIDATION` at location `query` when a key is
 /// unknown, such as the removed `space`, missing, or not the expected type.
-fn card_query<T>(extracted: Result<Query<T>, QueryRejection>) -> Result<T, WyrdErrorResponse> {
+pub(super) fn card_query<T>(
+    extracted: Result<Query<T>, QueryRejection>,
+) -> Result<T, WyrdErrorResponse> {
     extracted
         .map(|Query(query)| query)
         .map_err(|rejection| invalid_shape("query", rejection.body_text()))
@@ -882,7 +886,7 @@ fn card_query<T>(extracted: Result<Query<T>, QueryRejection>) -> Result<T, WyrdE
 /// drop. Card selectors and envelopes carry no secret material. Syntax,
 /// content-type, and body-limit rejections never come here: they keep their
 /// native 400, 415, and typed 413 responses.
-fn invalid_shape(location: &str, reason: String) -> WyrdErrorResponse {
+pub(super) fn invalid_shape(location: &str, reason: String) -> WyrdErrorResponse {
     WyrdErrorResponse::from(WyrdError::Validation {
         message: format!(
             "card request {location} does not match the contract; Cards are named by kind, \

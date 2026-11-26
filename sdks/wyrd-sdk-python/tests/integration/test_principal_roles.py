@@ -492,6 +492,39 @@ def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer
     assert not {summary.uid for summary in outsider.recent} & set(ours)
 
 
+def test_the_card_lookup_returns_only_live_readable_cards(server: WyrdTestServer) -> None:
+    cards = Cards(client_of(server))
+    one = declare(cards, "cards/repository_declaration/code-review.yaml")["code-review"]
+    two = declare(cards, "cards/repository_declaration/code-review-2.yaml")["code-review"]
+    other = declare(cards, "cards/repository_declaration/unrelated.yaml")["unrelated-check"]
+    missing = CardRef("Verifier", "code-review", "9.9.9")
+    family = server.scoped_api_key(
+        "lookup_family",
+        [{"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}}}],
+    )
+
+    def names(items: list) -> list[str]:
+        return [f"{item.card.name}@{item.card.version}" for item in items]
+
+    found = Cards(client_of(server, family)).lookup([two, other, one, missing], include_inbound=True)
+    assert names(found) == ["code-review@1.0.0", "code-review@2.0.0"]
+    assert [(item.spec, item.inbound_refs) for item in found] == [(None, []), (None, [])]
+
+    admin = cards.lookup(uids=[str(other.uid)], include_spec=True)
+    assert names(admin) == ["unrelated-check@1.0.0"]
+    assert admin[0].spec["description"] == "Lives beside wyrd.toml but no Repository selects it."
+    cards.delete(other)
+    assert cards.lookup(uids=[str(other.uid)]) == []
+    assert names(cards.lookup([two, other, one])) == ["code-review@1.0.0", "code-review@2.0.0"]
+
+    with pytest.raises(WyrdError) as refused:
+        Cards(client_of(server, server.scoped_api_key("lookup_no_cards", ["executions:read"]))).lookup([one])
+    assert refused.value.code == DENIED
+    with pytest.raises(WyrdError) as over:
+        cards.lookup([one] * 1001)
+    assert over.value.code == "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"
+
+
 def test_a_release_grants_nothing_and_its_account_holds_only_its_grants(
     server: WyrdTestServer, tmp_path: Path
 ) -> None:

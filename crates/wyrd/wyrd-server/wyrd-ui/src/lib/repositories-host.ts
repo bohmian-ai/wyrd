@@ -1,5 +1,5 @@
 /**
- * The Repositories pages' URL state: the index search and Show choice, one
+ * The Repositories pages' URL state: the index search, Show choice and page, one
  * exact Repository version with its declaration tab, one pull request with
  * its pinned review set, and the index state a detail page returns to. Every field round-trips through the URL.
  */
@@ -9,7 +9,7 @@ import { readState, writeState, type HostFilter } from './observe-host';
 
 /** The index input a URL names; the catalog schema validates it before any read. */
 export function readIndex(params: URLSearchParams): Record<string, unknown> {
-  return Object.fromEntries(Object.entries({ query: params.get('q') ?? undefined, show: params.get('show') ?? undefined }).filter(([, value]) => value !== undefined));
+  return Object.fromEntries(Object.entries({ query: params.get('q') ?? undefined, show: params.get('show') ?? undefined, cursor: params.get('cursor') ?? undefined }).filter(([, value]) => value !== undefined));
 }
 
 /** The index URL search for `input`. */
@@ -17,6 +17,7 @@ export function writeIndex(input: RepositoryIndexInput): string {
   const params = new URLSearchParams();
   if (input.query) params.set('q', input.query);
   if (input.show && input.show !== 'all') params.set('show', input.show);
+  if (input.cursor) params.set('cursor', input.cursor);
   return params.size ? `?${params}` : '';
 }
 

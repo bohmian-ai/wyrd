@@ -1307,6 +1307,63 @@ export interface CardKindCount {
 export type CardLifecycleStatus = "pending" | "active" | "deprecated" | "failed" | "expired" | "deleted";
 
 /**
+ * One Card a [`CardLookupRequest`] matched.
+ */
+export interface CardLookupItem {
+  /**
+   * The Card's summary, as a Card listing returns it.
+   */
+  readonly card: CardSummary;
+  /**
+   * The live Cards pointing at this one, UID-bearing and ordered by kind,
+   * name and version, when `include_inbound` was asked.
+   */
+  readonly inbound_refs?: readonly CardRef[] | null;
+  /**
+   * The stored spec, when `include_spec` was asked.
+   */
+  readonly spec?: JsonValue;
+}
+
+/**
+ * Read many Cards by exact identity in one request.
+ *
+ * Each ref names one exact `kind`/`name`/`version`; a ref that also names a
+ * UID matches only the Card holding that UID. Each UID names one Card of
+ * any kind. A Card that is absent, deleted or outside the caller's Card read
+ * grants is omitted, never refused.
+ */
+export interface CardLookupRequest {
+  /**
+   * Return the live Cards whose relationships point at each Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Exact Card references.
+   */
+  readonly refs?: readonly CardRef[];
+  /**
+   * Card UIDs.
+   */
+  readonly uids?: readonly CardUid[];
+}
+
+/**
+ * The Cards a [`CardLookupRequest`] matched, each once, ordered by kind,
+ * name and version.
+ */
+export interface CardLookupResponse {
+  /**
+   * Matched Cards.
+   */
+  readonly items: readonly CardLookupItem[];
+}
+
+/**
  * Human-visible Card name.
  */
 export type CardName = string;
@@ -5254,6 +5311,64 @@ export interface ListCardsResponse {
 }
 
 /**
+ * List the tenant's Repository Card families, and the reachable GitHub
+ * repositories no Card names.
+ */
+export interface ListRepositoriesRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Maximum rows, `1..=200`; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep rows whose family name or `owner/name` contains this text,
+   * ignoring case.
+   */
+  readonly query?: string | null;
+  /**
+   * Keep only rows the GitHub connection currently reaches.
+   */
+  readonly reachable?: boolean;
+  /**
+   * Keep only the row of this provider repository id.
+   */
+  readonly repository_id?: string | null;
+  /**
+   * Keep rows of this readiness group; `all` when omitted.
+   */
+  readonly show?: RepositoryShow | null;
+}
+
+/**
+ * One page of repositories: Card families by name, then undeclared
+ * repositories by `owner/name`.
+ */
+export interface ListRepositoriesResponse {
+  /**
+   * Page rows.
+   */
+  readonly items: readonly RepositoryEntry[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * Every row before the `query`, `show`, `repository_id` and `reachable`
+   * filters.
+   */
+  readonly total: number;
+  /**
+   * Whether undeclared repositories are listed: only for a caller who may
+   * read the GitHub connection. When false, a repository without a row
+   * may still be reachable.
+   */
+  readonly undeclared_included: boolean;
+}
+
+/**
  * A typed location, serialized as a one-key object such as `{"page": 7}`.
  */
 export type Locator = LocatorPage | LocatorSlide | LocatorLines | LocatorJsonPointer | LocatorRegion;
@@ -8470,6 +8585,45 @@ export interface Repeat {
 }
 
 /**
+ * One Repository Card family, or one reachable repository without a Card.
+ */
+export interface RepositoryEntry {
+  /**
+   * Bindings the selected version declares; 0 without one.
+   */
+  readonly bindings: number;
+  /**
+   * The connected `owner/name`; absent when the connection does not reach
+   * the repository.
+   */
+  readonly full_name: string | null;
+  /**
+   * The Card family name; absent for an undeclared repository.
+   */
+  readonly name: CardName | null;
+  /**
+   * The version a reader opens: the selected one, else the newest.
+   */
+  readonly opens: VersionBlock | null;
+  /**
+   * Whether pull requests start verification.
+   */
+  readonly readiness: RepositoryReadiness;
+  /**
+   * The provider repository id.
+   */
+  readonly repository_id: string | null;
+  /**
+   * The family's selected version.
+   */
+  readonly selected_version: VersionBlock | null;
+  /**
+   * Readable versions of the family.
+   */
+  readonly versions: number;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -8478,6 +8632,16 @@ export type RepositoryId = string;
  * Source-hosting provider of a Repository.
  */
 export type RepositoryProvider = "github";
+
+/**
+ * Whether a repository's pull requests start verification.
+ */
+export type RepositoryReadiness = "ready" | "inactive" | "none" | "unselected" | "undeclared";
+
+/**
+ * Which repositories a [`ListRepositoriesRequest`] keeps.
+ */
+export type RepositoryShow = "all" | "ready" | "inactive" | "undeclared";
 
 /**
  * A connected provider repository and the Verifiers bound to it.

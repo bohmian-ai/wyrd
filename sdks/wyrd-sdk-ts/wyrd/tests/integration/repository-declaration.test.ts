@@ -8,7 +8,15 @@ import { join } from "node:path";
 
 import { expect, vi } from "vitest";
 
-import { type CardRef, Cards, GithubConnection, type RepositoryStatus, WyrdClient, verify } from "wyrd-ai";
+import {
+  type CardRef,
+  Cards,
+  GithubConnection,
+  type ListRepositoriesResponse,
+  type RepositoryStatus,
+  WyrdClient,
+  verify,
+} from "wyrd-ai";
 import { cli, signInGithubBrowser } from "@wyrd/testing";
 
 import { fixture, serverTest } from "../support/server.js";
@@ -107,6 +115,45 @@ test("yaml repository declares through the same lifecycle", async ({ cards }) =>
   expect(receipt.root).toMatchObject({ kind: "Repository", name: "web" });
   const [status, bindings] = await repository(cards, receipt.root);
   expect([status?.selected, status?.full_name, bindings]).toEqual([true, "acme/web", 1]);
+});
+
+test("the repository listing joins selection, access and bindings", async ({ server, cards }) => {
+  const receipt = await cards.declareFromPath(fixture("cards/repository_declaration/repository.yaml"));
+  const rows = (page: ListRepositoriesResponse): unknown[] =>
+    page.items.map((row) => [row.name ?? null, row.full_name ?? null, row.readiness]);
+  const web = ["web", "acme/web", "ready"];
+  const api = [null, "acme/api", "undeclared"];
+
+  const listed = await cards.repositories();
+  expect(rows(listed)).toEqual([web, api]);
+  expect([listed.total, listed.undeclared_included, listed.next_cursor ?? null]).toEqual([2, true, null]);
+  expect(listed.items[0]).toMatchObject({
+    selected_version: receipt.root.version,
+    versions: 1,
+    bindings: 1,
+    repository_id: "2",
+  });
+  const first = await cards.repositories({ limit: 1 });
+  const rest = await cards.repositories({ limit: 1, cursor: first.next_cursor });
+  expect([rows(first), rows(rest), rest.total]).toEqual([[web], [api], 2]);
+  expect(rows(await cards.repositories({ repository_id: "2" }))).toEqual([web]);
+  expect(rows(await cards.repositories({ show: "undeclared" }))).toEqual([api]);
+
+  const reader = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("repositories_cards_only", ["cards:read"]) }),
+  });
+  const hidden = await reader.repositories();
+  expect([rows(hidden), hidden.undeclared_included]).toEqual([[web], false]);
+  await expect(cards.repositories({ limit: 0 })).rejects.toMatchObject({
+    code: "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
+  });
+  await expect(cards.repositories({ cursor: "not-a-cursor" })).rejects.toMatchObject({
+    code: "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+  });
+  const none = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("repositories_no_cards", ["executions:read"]) }),
+  });
+  await expect(none.repositories()).rejects.toMatchObject({ code: "WYRD_PERMISSION_403_DENIED_RBAC" });
 });
 
 test("repository identity is verified by the connection", async ({ server, cards }) => {

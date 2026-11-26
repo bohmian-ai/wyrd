@@ -5,8 +5,8 @@
  * read beyond exact Card reads is planned.
  */
 import type { CardTypes } from 'wyrd-ai';
-import { failed, wyrdProblem, type CardRef, type Executor, type Loaded } from './contract.js';
-import { readCard } from './cards.js';
+import { wyrdProblem, type CardRef, type Executor, type Loaded } from './contract.js';
+import { lookupCards, lookupKey, readCard, unlooked } from './cards.js';
 
 type VerifierSpec = CardTypes.VerifierSpec;
 type Requirement = CardTypes.Requirement;
@@ -241,9 +241,6 @@ export interface RunsOnProps {
   readonly result: Loaded<readonly VerifierOwner[]>;
 }
 
-/** The most owner Cards one `RunsOn` reads. */
-const OWNER_READS = 50;
-
 /** When a binding runs, as authored: a Trigger reference, a pull request, a schedule, a group end, or explicit invocation only. */
 export function runsWhen(runsOn: CardTypes.VerificationBinding['runs_on']): string {
   if (runsOn === null || runsOn === undefined) return 'explicit invocation only';
@@ -268,23 +265,21 @@ function bindingsOf(spec: unknown, verifier: CardRef): VerifierBinding[] {
 
 /**
  * Load where an exact Verifier version runs: the Services and Agents that
- * reference it, from its inbound relationships, each read for its bindings.
- * A refused Verifier read issues no owner read; a refused owner keeps its row.
+ * reference it, from its inbound relationships, with each owner's bindings
+ * from one `cards.lookup`. A refused Verifier read issues no lookup; an
+ * owner the lookup omits keeps its row as not readable.
  */
 export async function loadRunsOn(input: { readonly cardRef: CardRef }, context: Context): Promise<RunsOnProps> {
   const read = await readVerifier(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
   const refs = (read.data.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Service' || ref.kind === 'Agent');
   if (refs.length === 0) return { input, result: { state: 'empty', data: [], reason: 'No binding runs this exact version.' } };
-  const owners = await context.executor.run(
-    refs.slice(0, OWNER_READS).map((ref) => ({ op: 'cards.get_by_ref', card_ref: ref }) as const),
-    context.signal
-  );
+  const owners = await lookupCards(refs, { include_spec: true }, context);
+  if (owners.state !== 'populated') return { input, result: owners };
   const data = refs.map((ref, index): VerifierOwner => {
-    const owner = owners[index];
-    if (owner === undefined) return { ref, bindings: { state: 'error', problem: wyrdProblem('validation', `RunsOn reads at most ${OWNER_READS} Cards`) } };
-    if (!owner.ok) return { ref, bindings: failed(owner.problem) };
-    return { ref, bindings: { state: 'populated', data: bindingsOf(owner.value.spec, input.cardRef) } };
+    const owner = owners.data.get(lookupKey(ref));
+    if (!owner) return { ref, bindings: { state: 'error', problem: unlooked(ref, index) } };
+    return { ref, bindings: { state: 'populated', data: bindingsOf(owner.spec, input.cardRef) } };
   });
   return { input, result: { state: 'populated', data } };
 }

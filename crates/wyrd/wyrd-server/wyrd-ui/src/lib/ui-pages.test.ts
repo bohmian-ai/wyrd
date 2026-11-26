@@ -562,8 +562,10 @@ test('an exact Verifier Card page shows its definition, versions and where it ru
     `/t/acme/verify?${new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifiers['ticket-policy@1.1.0'].metadata.uid }]) })}`
   );
   // Only exact Card reads: the header gates the rest, and nothing reads executions or telemetry.
-  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list']));
+  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['cards.get_by_ref', 'cards.list', 'cards.lookup']));
   expect(requests.filter((request) => request.op === 'cards.get_by_ref').every((request) => 'version' in request.card_ref && /^\d/.test(request.card_ref.version))).toBe(true);
+  // Where it runs reads its owners in one lookup, never one read per owner.
+  expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', refs: [SERVICE], include_spec: true }]);
 
   // Version navigation is exact and read-only: choosing a version navigates to that version's URL.
   await fireEvent.change(page.getByRole('combobox'), { target: { value: '1.0.0' } });
@@ -933,8 +935,9 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   expect(table.getAllByText('ticket-policy')).toHaveLength(5);
   expect(page.getByLabelText('WHERE: read-only projection of the active filters')).toHaveTextContent('select facet values to filter');
   // Bounded shared reads only: every query is one batch read of the executions population, and no row is hydrated.
-  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.list']));
-  expect(requests.filter((request) => request.op === 'cards.list')).toEqual([{ op: 'cards.list', kind: 'Verifier', limit: 200 }]);
+  // Verifier names come from one lookup of the UIDs the facets and chart show, never a Verifier listing page.
+  expect(new Set(requests.map((request) => request.op))).toEqual(new Set(['bifrost.query', 'cards.lookup']));
+  expect(requests.filter((request) => request.op === 'cards.lookup')).toEqual([{ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] }]);
   expect(queries()).toHaveLength(2);
   expect(queries().every((query) => query.sql.includes(') AS executions WHERE recorded_at >= $1::timestamptz AND recorded_at < $2::timestamptz'))).toBe(true);
   expect(new Set(queries().map((query) => JSON.stringify(query.params?.slice(0, 2)))).size).toBe(1);
@@ -1002,8 +1005,8 @@ test('the Verify dashboard reads one population and keeps its investigation in t
   const denied = await open('', stateExecutors.denied);
   await waitFor(() => expect(denied.container).toHaveTextContent('WYRD_AUTH_403_FORBIDDEN'));
   expect(denied.container).not.toHaveTextContent('No execution matches');
-  // The refusals end the load: the one batch of independent reads, and nothing after it.
-  expect(requests).toHaveLength(3);
+  // The refusals end the load: the list and discovery reads, and no Verifier-name lookup after a refused discovery.
+  expect(requests).toHaveLength(2);
   denied.unmount();
   // A malformed range or an unknown filter column issues no read.
   for (const bad of ['?from=yesterday&to=today', search({ where: [{ column: 'secret', value: 1 }] })]) {
@@ -1017,6 +1020,7 @@ test('the Verify dashboard reads one population and keeps its investigation in t
 import { pullHref, readIndex, repositoryHref, writeIndex } from '$lib/repositories-host';
 import { load as loadRepositories } from '../routes/t/[tenantKey]/repositories/+page.server';
 import { load as loadAccount } from '../routes/t/[tenantKey]/settings/account/+page.server';
+import { load as loadTenantLayout } from '../routes/t/[tenantKey]/+layout.server';
 import { browserSessions, type LoginMethods } from '$lib/server/auth/browser-sessions';
 import type { RepositoryIndexProps } from 'wyrd-ai-ui/loaders';
 import RepositoriesPage from '../routes/t/[tenantKey]/repositories/+page.svelte';
@@ -1216,7 +1220,7 @@ test('the Repositories index lists its Cards without waiting for the GitHub conn
   const listedBefore: boolean[] = [];
   host.executor = {
     run: async (batch, signal) => {
-      if (batch.some((request) => request.op === 'cards.list')) listedBefore.push(!connected);
+      if (batch.some((request) => request.op === 'cards.repositories')) listedBefore.push(!connected);
       const answers = await fixtureExecutor.run(batch, signal);
       if (batch.some((request) => request.op === 'github.get_connection')) await new Promise((settle) => setTimeout(settle, 10)).then(() => (connected = true));
       return answers;
@@ -1344,6 +1348,25 @@ test('account settings reads the profile and the own key page at once, for the s
 
   expect(data).toMatchObject({ profile: { principal_id: 'p-1' }, keys: { items: [] }, recovery: true, problem: null });
   expect(requested).toEqual(['/principals/me (profile answered: false)', '/principals/p-1/credentials?limit=50&cursor=k-9 (profile answered: false)']);
+});
+
+test('account settings and the tenant layout share one profile read in one request', async () => {
+  const requested: string[] = [];
+  vi.spyOn(browserSessions, 'methods').mockResolvedValueOnce({ email_discovery: false } as LoginMethods);
+  vi.spyOn(browserSessions, 'metadata').mockResolvedValueOnce([] as never);
+  const answer = (path: string) => (path === '/principals/me' ? { principal_id: 'p-1', display_name: 'Ada', email: 'ada@example.test' } : { items: [], next_cursor: null });
+  const browserSession = { principalId: 'p-1', tenantKey: 'acme', api: async (_method: string, path: string) => (requested.push(path), Response.json(answer(path))) };
+  const locals = { browserSession, tenant: { tenant: { key: 'acme', name: 'Acme' } } };
+  const url = new URL('http://ui.test/t/acme/settings/account');
+  const [layout, page] = await Promise.all([
+    loadTenantLayout({ locals, url, cookies: {}, untrack: (read: () => unknown) => read() } as never),
+    loadAccount({ locals, url } as never)
+  ]);
+
+  // One /principals/me for the request: the name block and the page show the same snapshot.
+  expect(requested.filter((path) => path === '/principals/me')).toHaveLength(1);
+  expect(layout).toMatchObject({ me: { name: 'Ada', email: 'ada@example.test' } });
+  expect(page).toMatchObject({ profile: { principal_id: 'p-1', display_name: 'Ada' } });
 });
 
 test('Secrets lists each owner on its own: a refused owner is its problem, never an empty success', async () => {
@@ -1546,8 +1569,9 @@ test('a pull request page follows the latest review set, keeps a pinned set in i
   expect(latest.getAllByRole('link', { name: 'payments-api' }).map((link) => link.getAttribute('href'))).toEqual(['/t/acme/repositories/payments-api?version=1.4.0', '/t/acme/repositories/payments-api?version=1.4.0']);
   expect(latest.queryByRole('status')).toBeNull();
   expect(latest.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1].textContent?.trim())).toEqual(['ticket-policy@1.1.0', 'latency-drift@1.0.0']);
-  // A set is two list reads and the Verifier names: no execution's status or detail is read per member.
-  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.list']);
+  // A set is two list reads and one lookup of its members' Verifier UIDs: no execution's status or detail is read per member.
+  expect(requests.map((request) => request.op)).toEqual(['bifrost.query', 'bifrost.query', 'cards.lookup']);
+  expect(requests[2]).toEqual({ op: 'cards.lookup', uids: [VERIFIER_UIDS.policy, VERIFIER_UIDS.drift] });
 
   // Each set, member and Verifier is a link: the earlier set's URL pins it, a member leads to its exact execution
   // and a Verifier to its exact definition.
@@ -1579,7 +1603,7 @@ test('a pull request page follows the latest review set, keeps a pinned set in i
   gone.unmount();
 
   // A refused Verifier-name read leaves the set readable, each member by its Verifier UID.
-  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.list' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
+  const unnamed = await pull('482', { run: (batch, signal) => (batch[0].op === 'cards.lookup' ? stateExecutors.denied.run(batch, signal) : fixtureExecutor.run(batch, signal)) });
   expect(unnamed.getAllByRole('row')).toHaveLength(3);
   expect(unnamed.container).not.toHaveTextContent('ticket-policy');
   unnamed.unmount();

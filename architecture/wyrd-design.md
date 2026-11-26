@@ -3348,6 +3348,36 @@ the caller's tenant and are authorized and audited as
 `card.read.inventory`; a caller without Card read is refused with
 `WYRD_PERMISSION_403_DENIED_RBAC`, never given zero counts.
 
+### Card lookup
+
+`POST /v1/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
+name, version) and `uids`, at most 1000 together, with optional
+`include_spec` and `include_inbound`. It returns `CardLookupResponse`:
+each live Card the caller may read once, as a summary ordered by kind,
+name and version, with its stored spec and its UID-bearing inbound refs
+when asked. A missing, deleted or unreadable Card is omitted rather than
+refused, so a reader cannot tell them apart. More than 1000 entries is
+`WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. One SQL statement reads the
+batch through the Card identity indexes in the caller's tenant; it is
+authorized and audited as `card.read.lookup`. The MCP tool
+`cards.lookup` is the same read.
+
+### Repository listing
+
+`GET /v1/cards/repositories` takes `ListRepositoriesRequest` query
+parameters (`query`, `show`, `repository_id`, `reachable`, `limit` up to
+200, default 50, and an opaque `cursor`). It returns
+`ListRepositoriesResponse`: one row per Repository Card family, with its
+version count, selected version, the version a row opens, the selected
+version's binding count and readiness, joined to the tenant's GitHub
+connection by provider repository id. Reachable repositories with no
+Card follow, only when the caller may read the GitHub connection
+(`undeclared_included`). Families sort by name, then undeclared rows by
+`owner/name`; `total` counts every row before filters. One SQL statement
+builds the page in the caller's tenant, authorized and audited as
+`card.read.repositories`. The MCP tool `cards.repositories` is the same
+read.
+
 ### Heavy artifacts
 
 A submission whose `artifacts` manifest is non-empty MUST be the sole

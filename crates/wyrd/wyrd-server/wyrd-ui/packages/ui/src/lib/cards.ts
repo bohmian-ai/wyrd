@@ -4,7 +4,7 @@
  * loader; nothing here re-derives what the server owns (status,
  * relationships, compiled variables).
  */
-import type { CardRelationships, ExecutionRoute, PromptSpec } from 'wyrd-ai';
+import type { CardRelationships, CardTypes, ExecutionRoute, PromptSpec } from 'wyrd-ai';
 import {
   failed,
   wyrdProblem,
@@ -12,6 +12,7 @@ import {
   type CardSummary,
   type Executor,
   type Loaded,
+  type Problem,
   type RegisteredCard,
   type StoredArtifactEntry,
   type WireRequest
@@ -99,8 +100,8 @@ export const INVENTORY_PAGE = 50;
 /** Props of `CardInventory`. */
 export interface CardInventoryProps {
   readonly input: CardInventoryInput;
-  /** Rows in registration order; `more` when the last page returned a cursor; `filtered` when any filter applied. */
-  readonly result: Loaded<{ readonly items: readonly CardSummary[]; readonly more: boolean; readonly filtered: boolean }>;
+  /** One page of rows in registration order; `next` continues to the following page; `filtered` when any filter applied. */
+  readonly result: Loaded<{ readonly items: readonly CardSummary[]; readonly next?: string; readonly filtered: boolean }>;
 }
 
 /** One word that is not a query keyword: the inventory matches it against Card names. */
@@ -121,33 +122,27 @@ export function inventoryFilter(query: string | undefined): string | undefined {
 }
 
 /**
- * Load the inventory: follow `next_cursor` for `input.pages` pages, so a
- * reload or Back restores the same rows. A refused page is the panel's state;
- * rows already read are never shown beside a failure.
+ * Load one inventory page: the first, or the one `input.cursor` continues
+ * to, in one `cards.list` read, so a reload or Back restores the same rows
+ * without rereading earlier pages. A refused page is the panel's state.
  */
 export async function loadCardInventory(input: CardInventoryInput, context: Context): Promise<CardInventoryProps> {
   const filter = inventoryFilter(input.query);
   const filtered = filter !== undefined || input.kind !== undefined || input.status !== undefined || input.include_prerelease === true;
-  const items: CardSummary[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < (input.pages ?? 1); page += 1) {
-    context.signal?.throwIfAborted();
-    const request: Extract<WireRequest, { op: 'cards.list' }> = {
-      op: 'cards.list',
-      limit: INVENTORY_PAGE,
-      cursor,
-      ...(filter ? { filter } : {}),
-      ...(input.kind ? { kind: input.kind } : {}),
-      ...(input.status ? { status: input.status } : {}),
-      ...(input.include_prerelease ? { include_prerelease: true } : {})
-    };
-    const [listed] = await context.executor.run([request], context.signal);
-    if (!listed.ok) return { input, result: failed(listed.problem) };
-    items.push(...listed.value.items);
-    cursor = listed.value.next_cursor;
-    if (cursor === null) break;
-  }
-  const data = { items, more: cursor !== null, filtered };
+  const request: Extract<WireRequest, { op: 'cards.list' }> = {
+    op: 'cards.list',
+    limit: INVENTORY_PAGE,
+    cursor: input.cursor ?? null,
+    ...(filter ? { filter } : {}),
+    ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.status ? { status: input.status } : {}),
+    ...(input.include_prerelease ? { include_prerelease: true } : {})
+  };
+  const [listed] = await context.executor.run([request], context.signal);
+  if (!listed.ok) return { input, result: failed(listed.problem) };
+  const items = listed.value.items;
+  const next = listed.value.next_cursor;
+  const data = { items, ...(next ? { next } : {}), filtered };
   if (items.length > 0) return { input, result: { state: 'populated', data } };
   const reason = filtered ? 'No Card version matches these filters.' : 'This tenant has no registered Cards.';
   return { input, result: { state: 'empty', data, reason } };
@@ -162,6 +157,47 @@ export function readCard(ref: CardRef, context: Context): Promise<Read<Registere
     const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref }], context.signal);
     return read.ok ? { state: 'populated' as const, data: read.value } : failed(read.problem);
   });
+}
+
+/** The most refs and UIDs one `cards.lookup` names. */
+export const LOOKUP_LIMIT = 1000;
+
+/** The key a looked-up Card is found under: its exact kind, name and version. */
+export const lookupKey = (ref: Pick<CardRef, 'kind' | 'name' | 'version'>): string => `${ref.kind}\n${ref.name}\n${ref.version}`;
+
+/**
+ * Read up to `LOOKUP_LIMIT` exact Cards in one `cards.lookup`, keyed by
+ * `lookupKey`. A ref the answer omits names a Card that is missing, deleted
+ * or hidden from this reader; a refused lookup is the result.
+ */
+export async function lookupCards(
+  refs: readonly CardRef[],
+  include: Pick<CardTypes.CardLookupRequest, 'include_spec' | 'include_inbound'>,
+  context: Context
+): Promise<Read<ReadonlyMap<string, CardTypes.CardLookupItem>>> {
+  if (refs.length === 0) return { state: 'populated', data: new Map() };
+  const [answer] = await context.executor.run([{ op: 'cards.lookup', refs: refs.slice(0, LOOKUP_LIMIT), ...include }], context.signal);
+  if (!answer.ok) return failed(answer.problem);
+  return { state: 'populated', data: new Map(answer.value.items.map((item) => [lookupKey(item.card), item])) };
+}
+
+/**
+ * Name the Verifiers behind exact Card UIDs as `name@version`, from one
+ * `cards.lookup` of the distinct UIDs. A UID the lookup omits, or every UID
+ * when it is refused, stays unnamed so its row shows the exact UID.
+ */
+export async function verifierLabels(uids: Iterable<unknown>, context: Context): Promise<Record<string, string>> {
+  const wanted = [...new Set([...uids].filter((uid): uid is string => typeof uid === 'string' && uid.length > 0))].slice(0, LOOKUP_LIMIT);
+  if (wanted.length === 0) return {};
+  const [answer] = await context.executor.run([{ op: 'cards.lookup', uids: wanted }], context.signal);
+  return answer.ok ? Object.fromEntries(answer.value.items.map(({ card }) => [card.card_uid, `${card.name}@${card.version}`])) : {};
+}
+
+/** Why a related row has no looked-up Card: past the lookup bound, or not readable. */
+export function unlooked(ref: CardRef, index: number): Problem {
+  return index >= LOOKUP_LIMIT
+    ? wyrdProblem('validation', `One panel reads at most ${LOOKUP_LIMIT} related Cards`)
+    : wyrdProblem('notFound', `${ref.kind} ${ref.name}@${ref.version} is not readable`);
 }
 
 /** Props of `CardFacts`. */
@@ -234,6 +270,21 @@ export async function loadPromptMessages(input: { readonly cardRef: CardRef }, c
   return { input, result: read.state === 'populated' ? { state: 'populated', data: read.data.spec } : read };
 }
 
+/**
+ * Load the authored definition of each exact Prompt from one `cards.lookup`,
+ * for a panel showing several Prompts at once. A Prompt the lookup omits
+ * keeps its panel as not readable; a refused lookup refuses every panel.
+ */
+export async function loadPromptMessagesOf(refs: readonly CardRef[], context: Context): Promise<PromptMessagesProps[]> {
+  const prompts = await lookupCards(refs, { include_spec: true }, context);
+  return refs.map((cardRef, index): PromptMessagesProps => {
+    if (prompts.state !== 'populated') return { input: { cardRef }, result: prompts };
+    const prompt = prompts.data.get(lookupKey(cardRef));
+    if (!prompt) return { input: { cardRef }, result: { state: 'error', problem: unlooked(cardRef, index) } };
+    return { input: { cardRef }, result: { state: 'populated', data: prompt.spec as unknown as PromptSpec } };
+  });
+}
+
 /** One derived Prompt variable. */
 export interface PromptVariable {
   readonly name: string;
@@ -277,31 +328,25 @@ export interface UsedByProps {
   readonly result: Loaded<readonly PromptUser[]>;
 }
 
-/** Agents a `UsedBy` panel reads at most; further Agents still list without a route. */
-const AGENT_READS = 50;
-
 /**
  * Load the Agents whose spec references an exact Prompt, from its inbound
- * relationships, then read each Agent for its route. A refused Prompt read
- * issues no Agent read.
+ * relationships, with each Agent's route and referencing Services from one
+ * `cards.lookup`. A refused Prompt read issues no lookup; an Agent the
+ * lookup omits keeps its row as not readable.
  */
 export async function loadUsedBy(input: { readonly cardRef: CardRef }, context: Context): Promise<UsedByProps> {
   const read = await readPrompt(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
   const refs = (read.data.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Agent');
   if (refs.length === 0) return { input, result: { state: 'empty', data: [], reason: 'No registered Agent uses this Prompt version.' } };
-  const reads = await context.executor.run(
-    refs.slice(0, AGENT_READS).map((ref) => ({ op: 'cards.get_by_ref', card_ref: ref }) as const),
-    context.signal
-  );
+  const agents = await lookupCards(refs, { include_spec: true, include_inbound: true }, context);
+  if (agents.state !== 'populated') return { input, result: agents };
   const data = refs.map((ref, index): PromptUser => {
-    const agent = reads[index];
-    if (agent === undefined)
-      return { ref, agent: { state: 'error', problem: wyrdProblem('validation', `UsedBy reads at most ${AGENT_READS} Agents`) } };
-    if (!agent.ok) return { ref, agent: failed(agent.problem) };
-    if (agent.value.kind !== 'Agent') return { ref, agent: { state: 'error', problem: wyrdProblem('upstream', `${ref.name} is not an Agent`) } };
-    const services = (agent.value.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((each) => each.kind === 'Service');
-    return { ref, agent: { state: 'populated', data: { route: agent.value.spec.execution_route, services } } };
+    const agent = agents.data.get(lookupKey(ref));
+    if (!agent) return { ref, agent: { state: 'error', problem: unlooked(ref, index) } };
+    const route = (agent.spec as unknown as { execution_route: ExecutionRoute }).execution_route;
+    const services = (agent.inbound_refs ?? []).filter((each) => each.kind === 'Service');
+    return { ref, agent: { state: 'populated', data: { route, services } } };
   });
   return { input, result: { state: 'populated', data } };
 }

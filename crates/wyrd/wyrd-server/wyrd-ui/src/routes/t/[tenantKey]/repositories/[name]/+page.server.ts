@@ -1,4 +1,4 @@
-import { loadPanel, resolveRange, type Problem, type RecordTableProps, type RepositoryPolicyProps } from 'wyrd-ai-ui/loaders';
+import { loadPanel, resolveRange, verifierLabels, type Problem, type RecordTableProps, type RepositoryPolicyProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
 import { ACTIVITY_LAST, activityWhere, readBack } from '$lib/repositories-host';
@@ -13,7 +13,8 @@ const ACTIVITY_ROWS = 25;
  * refuses anything else before a read. The Card's read gates the page, so a
  * denied or missing Card issues no other read. Activity is one list read of
  * the shared executions population, on its own: its refusal leaves policy
- * and access readable, and no execution's detail is read here.
+ * and access readable, and no execution's detail is read here. The Verifiers
+ * its rows ran are then named by one UID lookup.
  */
 export const load: PageServerLoad = async ({ locals, params, url, request }) => {
   const session = locals.browserSession ?? reject('unauthenticated');
@@ -25,15 +26,17 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
   };
   const policy = (await loadPanel('RepositoryPolicy', input, { executor, signal: request.signal })) as RepositoryPolicyProps | Problem;
   if ('code' in policy || policy.result.state !== 'populated') return { back, policy };
-  const [activity, [verifiers]] = await Promise.all([
-    loadPanel(
-      'RecordTable',
-      { signal: 'executions', where: activityWhere(params.name), columns: ['recorded_at', 'pull_request', 'head', 'verifier_card_uid', 'policy', 'status', 'verdict'], limit: ACTIVITY_ROWS },
-      { executor, range: resolveRange({ last: ACTIVITY_LAST }), signal: request.signal }
-    ) as Promise<RecordTableProps | Problem>,
-    // ponytail: one page of 200 Verifier versions is named; past that a row shows its exact UID, as on Verify.
-    executor.run([{ op: 'cards.list', kind: 'Verifier', limit: 200 }], request.signal)
-  ]);
-  const labels = verifiers.ok ? Object.fromEntries(verifiers.value.items.map((card) => [card.card_uid, `${card.name}@${card.version}`])) : {};
+  const activity = (await loadPanel(
+    'RecordTable',
+    { signal: 'executions', where: activityWhere(params.name), columns: ['recorded_at', 'pull_request', 'head', 'verifier_card_uid', 'policy', 'status', 'verdict'], limit: ACTIVITY_ROWS },
+    { executor, range: resolveRange({ last: ACTIVITY_LAST }), signal: request.signal }
+  )) as RecordTableProps | Problem;
+  // Only the Verifiers the listed rows ran are named, by one UID lookup.
+  const listed = 'code' in activity || activity.result.state !== 'populated' ? undefined : activity.result.data.rows;
+  const verifier = listed?.columns.findIndex((column) => column.name === 'verifier_card_uid') ?? -1;
+  const labels = await verifierLabels(
+    (listed?.rows ?? []).map((row) => row[verifier]),
+    { executor, signal: request.signal }
+  );
   return { back, policy, activity, labels };
 };

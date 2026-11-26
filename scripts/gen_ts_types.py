@@ -55,6 +55,10 @@ WIRE_ROOTS = [
     "ListCardsRequest",
     "ListCardsResponse",
     "CardInventoryResponse",
+    "CardLookupRequest",
+    "CardLookupResponse",
+    "ListRepositoriesRequest",
+    "ListRepositoriesResponse",
     "DeclarationReceipt",
     # Bifrost.
     "AlterTableRequest",
@@ -157,6 +161,7 @@ WIRE_ROOTS = [
 # only read from a response, so a field the server always serializes is required.
 REQUEST_ROOTS = {
     "BifrostQueryRequest",
+    "CardLookupRequest",
     "CreateOperatorConnectionRequest",
     "CreateServicePrincipalRequest",
     "CredentialListQuery",
@@ -165,6 +170,7 @@ REQUEST_ROOTS = {
     "GatewayFallbackPolicy",
     "GatewayGovernancePolicy",
     "ListCardsRequest",
+    "ListRepositoriesRequest",
     "PrincipalQuery",
     "ProviderDeployment",
     "PublicationSelector",

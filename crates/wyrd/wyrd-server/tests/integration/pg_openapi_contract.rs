@@ -1787,9 +1787,10 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// document names no retired evaluation identifier — neither an abbreviation
 /// (`Eval…`, `…_EVAL_…`) nor an expanded product name (`EvaluationRun`,
 /// `evaluation_runs`, `/evaluations`), while descriptive `Evaluation` prose
-/// and words such as `retrieval` stay legal. A recorded tool call names one
-/// built-in by its dotted identity, the new `fs.write` and `publish`
-/// included, and never by its provider-facing spelling. A step publishes
+/// and words such as `retrieval` stay legal. A recorded tool call names
+/// either one built-in by its dotted identity, the new `fs.write` and
+/// `publish` included and never by its provider-facing spelling, or an
+/// external tool by its exact `Mcp` Card UID and upstream name. A step publishes
 /// its orchestration controls (`depends_on` with its `any_succeeded` form,
 /// `when`, `foreach`, `repeat`, `speculative`) and a Verifier its `limits`;
 /// invocation and publication listings report each producer's speculative
@@ -2015,12 +2016,37 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
         &document,
         &document["components"]["schemas"]["ToolCallRecord"]["properties"]["tool"],
     );
-    let tools: BTreeSet<&str> = tool["enum"]
-        .as_array()
-        .expect("a recorded tool is one built-in")
+    let arms: Vec<&Value> = ["oneOf", "anyOf"]
+        .iter()
+        .find_map(|combinator| tool[*combinator].as_array())
+        .expect("a recorded tool is a built-in or an external tool")
+        .iter()
+        .map(|arm| resolve_schema(&document, arm))
+        .collect();
+    assert_eq!(arms.len(), 2, "{tool}");
+    let tools: BTreeSet<&str> = arms
+        .iter()
+        .find_map(|arm| arm["enum"].as_array())
+        .expect("one arm names every built-in")
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let external = arms
+        .iter()
+        .find(|arm| arm["enum"].is_null())
+        .expect("one arm names an external tool");
+    let mut required: Vec<&str> = external["required"]
+        .as_array()
+        .expect("an external tool requires its identity")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(
+        required,
+        ["mcp_card_uid", "tool"],
+        "an external tool is its exact Mcp Card UID and upstream name: {external}"
+    );
     assert!(
         ["fs.write", "publish", "fs.read", "code.run"]
             .iter()
@@ -2101,7 +2127,8 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
 /// historical results without it still conform, while the compact
 /// requirement result carries none; each record may name its `recipient`,
 /// optional because a historical record without one was model-directed, as
-/// exactly `model` or `code`; and digest, bytes, and error keep their meaning.
+/// exactly `model` or `code`; an external call may name its pinned
+/// `mcp_card`; and digest, bytes, and error keep their meaning.
 ///
 /// # Panics
 /// Panics when the server fails to start or stop, or when a record field,
@@ -2166,6 +2193,7 @@ async fn verification_tool_records_match_served_contract() {
         BTreeSet::from([
             "arguments",
             "error",
+            "mcp_card",
             "output_sha256",
             "recipient",
             "returned_bytes",

@@ -457,17 +457,20 @@ def sharing_verdict(messages: list[dict], *, by_purpose: bool) -> str:
 
 
 def script_call(call: dict, index: int) -> dict:
-    """An assistant turn making scripted ``call``, the ``index``-th of its script."""
+    """An assistant turn making scripted ``call``, the ``index``-th of its script.
+
+    A ``{"control", "arguments"}`` call asks that discovery control directly;
+    a ``{"tool", "arguments"}`` call invokes the tool through ``wyrd_tool``.
+    """
+    function = (
+        {"name": call["control"], "arguments": json.dumps(call["arguments"])}
+        if "control" in call
+        else routed(call["tool"], call["arguments"])
+    )
     return {
         "role": "assistant",
         "content": None,
-        "tool_calls": [
-            {
-                "id": f"probe-{index}",
-                "type": "function",
-                "function": routed(call["tool"], call["arguments"]),
-            }
-        ],
+        "tool_calls": [{"id": f"probe-{index}", "type": "function", "function": function}],
     }
 
 
@@ -513,7 +516,9 @@ def judge_turn(messages: list[dict]) -> dict:
     """The evidence judge's next turn: the next call of its script, else a verdict citing its choices.
 
     The prompt carries ``FS JUDGE: <judge>``, a JSON object whose ``calls``
-    are made one per turn as in ``probe_turn``, quoting earlier results the same way. Once each has returned, the
+    are made one per turn as in ``probe_turn``, quoting earlier results the same way;
+    ``from_result`` and ``result`` count only tool invocations, never discovery
+    ``control`` calls. Once each has returned, the
     judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, a
     direct ``{"slot", "locator"}``, or ``{"result", "item"}`` naming the
     reference of that tool result's match or unit, an ``artifacts.open``
@@ -524,11 +529,21 @@ def judge_turn(messages: list[dict]) -> dict:
     """
     prompt = next(each["content"] for each in messages if each.get("role") == "user")
     judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
-    raw = [each["content"] for each in messages if each.get("role") == "tool"]
+    answered = [each["content"] for each in messages if each.get("role") == "tool"]
+    if len(answered) < len(judge["calls"]):
+        call = judge["calls"][len(answered)]
+        invoked = [
+            content
+            for content, made in zip(answered, judge["calls"], strict=False)
+            if "control" not in made
+        ]
+        return script_call({**call, "arguments": quoted(call["arguments"], invoked)}, len(answered))
+    raw = [
+        content
+        for content, made in zip(answered, judge["calls"], strict=True)
+        if "control" not in made
+    ]
     returned = [json.loads(each) for each in raw]
-    if len(returned) < len(judge["calls"]):
-        call = judge["calls"][len(returned)]
-        return script_call({**call, "arguments": quoted(call["arguments"], raw)}, len(returned))
     citations = []
     for cite in judge["cite"]:
         if "reference" in cite:

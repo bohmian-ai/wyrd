@@ -2103,13 +2103,44 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
         )
         return requirement(result, "supported")
 
+    # Before using them, the judge finds the Run and Artifact tools among its
+    # selection and reads the exact schemas of the two it calls first.
+    browse: list[dict[str, object]] = [
+        {"control": "wyrd_search_tools", "arguments": {"query": "runs artifacts", "limit": 20}},
+        {"control": "wyrd_describe_tool", "arguments": {"tool": "experiments.search_runs"}},
+        {"control": "wyrd_describe_tool", "arguments": {"tool": "artifacts.open"}},
+    ]
     asked = len(receiver.to("/v1/chat/completions"))
-    supported = judged(discover, {"result": 2, "item": 1})
-    *_, opened = [
+    supported = judged([*browse, *discover], {"result": 2, "item": 1})
+    requests = receiver.to("/v1/chat/completions")[asked:]
+    assert all(
+        [tool["function"]["name"] for tool in request.body["tools"]] == CONTROLS
+        for request in requests
+    ), "every turn offers only the three controls"
+    found, runs, opening, *_, opened = [
         json.loads(each["content"])
-        for each in receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+        for each in requests[-1].body["messages"]
         if each.get("role") == "tool"
     ]
+    selected = {
+        "experiments.search_runs",
+        "experiments.list_artifacts",
+        "artifacts.download",
+        "artifacts.open",
+        "fs.write",
+    }
+    assert {each["tool"] for each in found["tools"]} <= selected, found
+    assert {"experiments.search_runs", "artifacts.open"} <= {
+        each["tool"] for each in found["tools"]
+    }, found
+    assert (runs["tool"], runs["source"], runs["effect"]) == (
+        "experiments.search_runs",
+        "wyrd",
+        "read",
+    ), runs
+    assert "experiment" in runs["input_schema"]["properties"], runs
+    assert opening["tool"] == "artifacts.open", opening
+    assert {"source", "selection"} <= set(opening["input_schema"]["properties"]), opening
 
     # Each unit of the exact original carries its own reference.
     assert opened["original"]["path"] == "tables/predictions.csv"

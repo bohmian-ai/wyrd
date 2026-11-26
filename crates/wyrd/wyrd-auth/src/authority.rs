@@ -6,8 +6,11 @@
 //! [`AuthorityCache`] keeps one per tenant in process memory, so a warm
 //! request authorizes with a map lookup and no statement. A miss, a known
 //! newer revision, or expired freshness triggers the sanctioned one-statement
-//! reload; when that fails the request is refused as unavailable, never
-//! allowed from token claims.
+//! reload, which every request missing the same tenant at once shares; when
+//! that fails the request is refused as unavailable, never allowed from token
+//! claims. A reload overtaken by a newer revision or an unknown invalidation
+//! is never installed: its waiters join a load begun under the current fence,
+//! bounded only by their own deadline.
 //!
 //! Freshness is renewed only by background confirmation that reads the
 //! committed revision. An unchanged revision renews the snapshot without
@@ -16,21 +19,25 @@
 //! confirmation. Requests never renew it.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use lru::LruCache;
 use uuid::Uuid;
 use wyrd_auth_verify::VerifiedToken;
 use wyrd_runtime::{
-    DelegationStep, EffectivePermissions, Permission, PermissionSet, Principal, PrincipalId,
-    RoleRef,
+    DelegationStep, EffectivePermissions, Flights, Permission, PermissionSet, Principal,
+    PrincipalId, RoleRef,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
     Operation, PermissionScope, PrincipalKindTag, WorkloadFamily, compile_binding,
 };
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::CardUid;
+use wyrd_spec::reference::CardRefScope;
 use wyrd_sql::queries::auth::{
     AuthorityState, authority_state, current_authorization_revision, workload_family,
 };
@@ -516,6 +523,135 @@ struct Entries {
     generation: u64,
 }
 
+/// Most tenants whose workload root graphs one process retains.
+const ROOT_TENANTS: NonZeroUsize = NonZeroUsize::new(4_096).expect("4096 is non-zero");
+
+/// Most workload root graphs one process retains per tenant.
+const ROOTS_PER_TENANT: usize = 4_096;
+
+/// One tenant's resolved workload root graphs.
+struct TenantRoots {
+    /// Root UID to its unrestricted graph, or `None` for a UID that is not
+    /// a usable root; least recently used evicted beyond
+    /// [`ROOTS_PER_TENANT`].
+    graphs: LruCache<CardUid, Option<Arc<CardRefScope>>>,
+    /// The epoch of the tenant's last Card change.
+    fence: u64,
+}
+
+/// Cached workload root graphs and their Card-change fences, behind one lock.
+struct Roots {
+    /// Graphs by tenant, least recently used evicted beyond [`ROOT_TENANTS`].
+    tenants: LruCache<DataTenantId, TenantRoots>,
+    /// Advanced by every Card change.
+    epoch: u64,
+    /// A resolution begun before this epoch is stale for every tenant: the
+    /// last reset, or a tenant fence the bounded map forgot.
+    floor: u64,
+    /// Whether this process hears every Card change; graphs serve only
+    /// while it does.
+    live: bool,
+}
+
+impl Default for Roots {
+    /// No graphs, not yet listening.
+    fn default() -> Self {
+        Self {
+            tenants: LruCache::new(ROOT_TENANTS),
+            epoch: 0,
+            floor: 0,
+            live: false,
+        }
+    }
+}
+
+impl Roots {
+    /// `tenant`'s cached `root` graph, served only while this process hears
+    /// every Card change; on a miss, the fence a resolution must match to be
+    /// kept.
+    ///
+    /// # Errors
+    /// Returns the fence when no graph serves.
+    fn lookup(
+        &mut self,
+        tenant: DataTenantId,
+        root: &CardUid,
+    ) -> Result<Option<Arc<CardRefScope>>, u64> {
+        let live = self.live;
+        match self
+            .tenants
+            .get_mut(&tenant)
+            .and_then(|graphs| graphs.graphs.get(root))
+        {
+            Some(graph) if live => Ok(graph.clone()),
+            _ => Err(self.fence(tenant)),
+        }
+    }
+
+    /// The fence a resolution for `tenant` must still match to be kept.
+    fn fence(&self, tenant: DataTenantId) -> u64 {
+        self.tenants
+            .peek(&tenant)
+            .map_or(self.floor, |roots| roots.fence.max(self.floor))
+    }
+
+    /// The tenant's graphs, created empty when absent; an evicted tenant
+    /// raises the floor to its fence.
+    fn tenant(&mut self, tenant: DataTenantId) -> &mut TenantRoots {
+        if !self.tenants.contains(&tenant)
+            && let Some((_, evicted)) = self.tenants.push(
+                tenant,
+                TenantRoots {
+                    graphs: LruCache::unbounded(),
+                    fence: 0,
+                },
+            )
+        {
+            self.floor = self.floor.max(evicted.fence);
+        }
+        self.tenants
+            .get_mut(&tenant)
+            .expect("the tenant's graphs were just ensured")
+    }
+
+    /// Keeps `tenant`'s resolved `root` graph when this process hears every
+    /// Card change and no change reached the tenant since the resolution
+    /// began at `fence`, evicting the tenant's least recently used graph
+    /// beyond [`ROOTS_PER_TENANT`]; returns whether it was kept.
+    fn keep(
+        &mut self,
+        tenant: DataTenantId,
+        root: &CardUid,
+        graph: Option<&Arc<CardRefScope>>,
+        fence: u64,
+    ) -> bool {
+        if !self.live || self.fence(tenant) != fence {
+            return false;
+        }
+        let graphs = &mut self.tenant(tenant).graphs;
+        graphs.put(root.clone(), graph.cloned());
+        while graphs.len() > ROOTS_PER_TENANT {
+            graphs.pop_lru();
+        }
+        true
+    }
+}
+
+/// One tenant's in-flight authority load: the snapshot it installed and,
+/// when it read storage rather than finding a usable snapshot, the instant
+/// its read began; `None` when the load was superseded before installing.
+type Fill = Option<(Arc<TenantAuthority>, Option<Instant>)>;
+
+/// One resolved unrestricted root graph: `None` when the root is not a
+/// registered Card of the tenant.
+type RootGraph = Result<Option<Arc<CardRefScope>>, WyrdError>;
+
+/// One root resolution as its waiters share it: the graph, and whether it
+/// is current, so kept or resolved while not listening; a resolution
+/// superseded by a Card change is not current, and its waiters join the
+/// successor.
+type RootFill = Result<(Option<Arc<CardRefScope>>, bool), WyrdError>;
+
 /// Process-local current authority, one snapshot per tenant.
 // ponytail: an observed-only entry is kept for every notifying tenant, so
 // memory grows with tenant count; drop observed-only entries once no load
@@ -524,6 +660,17 @@ struct Entries {
 pub struct AuthorityCache {
     entries: Mutex<Entries>,
     compiles: AtomicU64,
+    /// The authority load in flight for each tenant, held only to join or
+    /// leave a load, never across one.
+    loads: Flights<DataTenantId, Result<Fill, WyrdError>>,
+    /// Authority-state reads this cache has issued.
+    reads: AtomicU64,
+    /// Unrestricted workload root graphs; see [`Self::root_scope`].
+    roots: Mutex<Roots>,
+    /// The root resolution in flight for each tenant, root and fence.
+    root_loads: Flights<(DataTenantId, CardUid, u64), RootFill>,
+    /// Root graph resolutions this cache has run.
+    root_reads: AtomicU64,
 }
 
 impl std::fmt::Debug for AuthorityCache {
@@ -539,6 +686,12 @@ impl AuthorityCache {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many authority-state reads this cache has issued, so tests can
+    /// prove concurrent misses share one read.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// How many snapshots this cache has compiled, so tests can prove warm
@@ -570,6 +723,8 @@ impl AuthorityCache {
     /// The tenant's usable snapshot, reloading it with one statement when
     /// [`Self::cached`] has none.
     ///
+    /// Concurrent misses of the tenant share one reload; see [`Self::reload`].
+    ///
     /// # Errors
     ///
     /// [`WyrdError::AuthorizationUnavailable`] when the reload fails.
@@ -581,34 +736,96 @@ impl AuthorityCache {
         if let Some(snapshot) = self.cached(tenant) {
             return Ok(snapshot);
         }
-        self.reload(postgres, tenant).await
+        self.reload(postgres, tenant, None)
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
-    /// Reloads the tenant's snapshot with one statement and installs it.
+    /// Joins, or starts, the tenant's one in-flight reload until one
+    /// installs a snapshot usable at the current fence, and returns it with
+    /// the instant its read began.
+    ///
+    /// A request carrying `predated` needs a snapshot that read storage
+    /// after `predated`'s instant; any other request takes a usable snapshot
+    /// as it finds it, so a reload that starts once another installed reads
+    /// nothing. A load superseded by a newer observed revision or an unknown
+    /// invalidation is never installed; its waiters join a successor begun
+    /// under the current fence. The caller's own deadline bounds the wait,
+    /// and dropping it leaves its peers' load running.
     ///
     /// # Errors
     ///
-    /// [`WyrdError::AuthorizationUnavailable`] when the reload fails, or
-    /// when a newer revision or an unknown invalidation was observed while
-    /// it ran.
+    /// [`WyrdError::AuthorizationUnavailable`] when a reload fails, shared
+    /// with every request waiting on it and never kept.
     async fn reload(
         &self,
         postgres: &WyrdPostgres,
         tenant: DataTenantId,
-    ) -> Result<Arc<TenantAuthority>, WyrdError> {
-        let generation = self.generation();
-        let loaded = async {
-            let mut conn = postgres.tenant_conn(tenant).await.ok()?;
+        predated: Option<(Instant, &VerifiedToken)>,
+    ) -> Result<(Arc<TenantAuthority>, Option<Instant>), WyrdError> {
+        self.fill(tenant, predated, || async {
+            let mut conn = postgres
+                .tenant_conn(tenant)
+                .await
+                .map_err(|_| WyrdError::authorization_unavailable("reload_failed"))?;
             let snapshot = TenantAuthority::load(&mut conn).await;
             drop(conn.commit().await);
-            snapshot
-                .inspect_err(|error| tracing::warn!(%tenant, %error, "authority reload failed"))
-                .ok()
-        }
+            snapshot.map_err(|error| {
+                tracing::warn!(%tenant, %error, "authority reload failed");
+                WyrdError::authorization_unavailable("reload_failed")
+            })
+        })
         .await
-        .ok_or_else(|| WyrdError::authorization_unavailable("reload_failed"))?;
-        self.install(tenant, generation, loaded)
-            .ok_or_else(|| WyrdError::authorization_unavailable("reload_superseded"))
+    }
+
+    /// [`Self::reload`] over `read`, the one authority-state read a load
+    /// issues.
+    ///
+    /// # Errors
+    ///
+    /// The error of the shared `read`.
+    async fn fill<F>(
+        &self,
+        tenant: DataTenantId,
+        predated: Option<(Instant, &VerifiedToken)>,
+        read: impl Fn() -> F,
+    ) -> Result<(Arc<TenantAuthority>, Option<Instant>), WyrdError>
+    where
+        F: Future<Output = Result<TenantAuthority, WyrdError>>,
+    {
+        let satisfied = |snapshot: &TenantAuthority, started: Option<Instant>| match predated {
+            None => true,
+            Some((arrived, verified)) => {
+                started.is_some_and(|started| started >= arrived) || !snapshot.predates(verified)
+            }
+        };
+        loop {
+            // Boxed: only a fill allocates, and the read is too large a
+            // future to hold inline in every authorizing caller.
+            let filled = Box::pin(self.loads.share(tenant, async {
+                if let Some(snapshot) = self.cached(tenant)
+                    && satisfied(&snapshot, None)
+                {
+                    return Ok(Some((snapshot, None)));
+                }
+                let generation = self.generation();
+                let started = Instant::now();
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let loaded = read().await?;
+                Ok(self
+                    .install(tenant, generation, loaded)
+                    .map(|snapshot| (snapshot, Some(started))))
+            }))
+            .await;
+            if let Some((snapshot, started)) = filled?
+                && self
+                    .cached(tenant)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &snapshot))
+                && satisfied(&snapshot, started)
+            {
+                return Ok((snapshot, started));
+            }
+        }
     }
 
     /// Authorizes a verified token against the tenant's current authority.
@@ -616,11 +833,11 @@ impl AuthorityCache {
     /// A token issued no earlier than the snapshot's load second may name an
     /// account, actor or key committed after the load, before this process
     /// has applied its notification; such a miss reloads once, the
-    /// sanctioned cache-miss statement. The reloaded snapshot then answers
-    /// for that token, so its later requests in the same second stay in
-    /// memory. An older token refused by the snapshot is refused without a
-    /// reload, so a removed account's tokens never cost a statement per
-    /// request.
+    /// sanctioned cache-miss statement, sharing a reload begun after this
+    /// request arrived. The reloaded snapshot then answers for that token, so
+    /// its later requests in the same second stay in memory. An older token
+    /// refused by the snapshot is refused without a reload, so a removed
+    /// account's tokens never cost a statement per request.
     ///
     /// # Errors
     ///
@@ -632,11 +849,17 @@ impl AuthorityCache {
         postgres: &WyrdPostgres,
         verified: &VerifiedToken,
     ) -> Result<Principal, WyrdError> {
+        let arrived = Instant::now();
         let tenant = verified.principal.tenant_id;
         let mut snapshot = self.acquire(postgres, tenant).await?;
         if snapshot.predates(verified) {
-            snapshot = self.reload(postgres, tenant).await?;
-            snapshot.settle(verified);
+            let (reloaded, started) = self
+                .reload(postgres, tenant, Some((arrived, verified)))
+                .await?;
+            if started.is_some_and(|started| started >= arrived) {
+                reloaded.settle(verified);
+            }
+            snapshot = reloaded;
         }
         snapshot
             .authorize(verified)
@@ -695,7 +918,10 @@ impl AuthorityCache {
     /// A malformed one names no revision, so it advances the generation and
     /// no snapshot serves until a read begun after it confirms that tenant;
     /// observed revisions still fence older loads.
-    pub fn notify(&self, payload: &str) {
+    ///
+    /// Returns the tenant a well-formed notification names, `None` for a
+    /// malformed one.
+    pub fn notify(&self, payload: &str) -> Option<DataTenantId> {
         let parsed = payload.split_once(':').and_then(|(tenant, revision)| {
             Some((
                 DataTenantId::new(tenant.parse().ok()?).ok()?,
@@ -704,10 +930,150 @@ impl AuthorityCache {
         });
         if let Some((tenant, revision)) = parsed {
             self.observe(tenant, revision);
+            Some(tenant)
         } else {
             tracing::warn!(payload, "malformed authorization notification");
             self.entries().generation += 1;
+            None
         }
+    }
+
+    /// The unrestricted graph of `tenant`'s workload root `root`, `None` when
+    /// it is not a usable root: memory while this process hears every Card
+    /// change, otherwise one resolution through `postgres` that concurrent
+    /// misses of the same root share and that fills the cache.
+    ///
+    /// The graph is tenant metadata resolved with no principal restriction;
+    /// each request applies its own family restriction, signed ceiling and
+    /// delegation to it. A Card change of the tenant drops its graphs, since
+    /// a descendant may belong to many roots. A resolution begun before such
+    /// a change is never kept or returned: its waiters join the successor
+    /// resolution under the new fence, bounded by the caller's deadline.
+    /// A resolution rechecks memory first and keeps its graph before its
+    /// flight ends, so a miss that joins late finds the kept graph.
+    ///
+    /// # Errors
+    ///
+    /// [`WyrdError::AuthVerifyUnavailable`] when storage is unavailable, and
+    /// every traversal error of [`crate::card_scope::resolve_workload_scope`]
+    /// other than the root refusal, shared only with the requests waiting on
+    /// that resolution.
+    pub async fn root_scope(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+        root: &CardUid,
+    ) -> RootGraph {
+        self.root_graph(tenant, root, || Self::resolve_root(postgres, tenant, root))
+            .await
+    }
+
+    /// Reads `tenant`'s `root` graph from `postgres`, `None` when it is not
+    /// a usable root.
+    ///
+    /// # Errors
+    /// The errors of [`Self::root_scope`].
+    async fn resolve_root(
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+        root: &CardUid,
+    ) -> RootGraph {
+        let mut conn = postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(crate::error::store_error)?;
+        let graph = match crate::card_scope::resolve_workload_scope(&mut conn, root, None).await {
+            Ok(graph) => Some(Arc::new(graph)),
+            Err(WyrdError::WorkloadUidRefused { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        drop(conn.commit().await);
+        Ok(graph)
+    }
+
+    /// `tenant`'s cached `root` graph, else the one `resolve` reads, shared
+    /// by concurrent misses of the same root and fence and kept unless a
+    /// Card change fenced it; see [`Self::root_scope`].
+    ///
+    /// # Errors
+    /// Returns the error of `resolve`, shared only with the requests
+    /// waiting on it.
+    async fn root_graph<F>(
+        &self,
+        tenant: DataTenantId,
+        root: &CardUid,
+        resolve: impl Fn() -> F,
+    ) -> RootGraph
+    where
+        F: Future<Output = RootGraph>,
+    {
+        loop {
+            let fence = match self.roots().lookup(tenant, root) {
+                Ok(graph) => return Ok(graph),
+                Err(fence) => fence,
+            };
+            // Boxed: only a miss allocates, and the traversal is too large a
+            // future to hold inline in every caller.
+            let (graph, current) =
+                Box::pin(self.root_loads.share((tenant, root.clone(), fence), async {
+                    if let Ok(graph) = self.roots().lookup(tenant, root) {
+                        return Ok((graph, true));
+                    }
+                    self.root_reads.fetch_add(1, Ordering::Relaxed);
+                    let graph = resolve().await?;
+                    let mut roots = self.roots();
+                    let current = roots.keep(tenant, root, graph.as_ref(), fence) || !roots.live;
+                    Ok((graph, current))
+                }))
+                .await?;
+            if current {
+                return Ok(graph);
+            }
+        }
+    }
+
+    /// Locks the root graphs; a poisoned lock is recovered, because every
+    /// holder leaves them consistent before anything under it could panic.
+    fn roots(&self) -> MutexGuard<'_, Roots> {
+        self.roots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many root graph resolutions this cache has run, so tests can
+    /// prove warm requests and concurrent misses resolve once.
+    pub fn root_reads(&self) -> u64 {
+        self.root_reads.load(Ordering::Relaxed)
+    }
+
+    /// Applies a Card notification `<tenant>|<card uid>`, or `<tenant>`, by
+    /// dropping that tenant's root graphs, or every tenant's for a payload
+    /// naming none, and fencing resolutions in flight for them.
+    pub fn cards_changed(&self, payload: &str) {
+        let tenant = payload
+            .split('|')
+            .next()
+            .and_then(|tenant| Uuid::parse_str(tenant).ok())
+            .and_then(|tenant| DataTenantId::new(tenant).ok());
+        let mut roots = self.roots();
+        roots.epoch += 1;
+        let epoch = roots.epoch;
+        if let Some(tenant) = tenant {
+            let graphs = roots.tenant(tenant);
+            graphs.fence = epoch;
+            graphs.graphs.clear();
+        } else {
+            roots.floor = epoch;
+            roots.tenants.clear();
+        }
+    }
+
+    /// Forgets every root graph and records whether this process now hears
+    /// every Card change.
+    pub fn cards_listening(&self, live: bool) {
+        let mut roots = self.roots();
+        roots.epoch += 1;
+        roots.floor = roots.epoch;
+        roots.tenants.clear();
+        roots.live = live;
     }
 
     /// Confirms every cached tenant against its committed revision: an
@@ -746,14 +1112,10 @@ impl AuthorityCache {
                     }
                 }
                 Ok(revision) => {
-                    self.observe(tenant, revision);
-                    let loaded = TenantAuthority::load(&mut conn).await;
                     drop(conn.commit().await);
-                    match loaded {
-                        Ok(loaded) => {
-                            self.install(tenant, generation, loaded);
-                        }
-                        Err(error) => tracing::warn!(%tenant, %error, "authority reload failed"),
+                    self.observe(tenant, revision);
+                    if let Err(error) = self.reload(postgres, tenant, None).await {
+                        tracing::warn!(%tenant, %error, "authority reload failed");
                     }
                 }
                 Err(error) => {
@@ -861,7 +1223,7 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::error::WyrdError;
 
-    use super::{AuthorityCache, FRESHNESS_BOUND};
+    use super::{AuthorityCache, FRESHNESS_BOUND, TenantAuthority};
 
     /// With PostgreSQL unreachable, a confirmed snapshot keeps serving until
     /// the freshness bound and is then refused as unavailable authority, as
@@ -947,6 +1309,270 @@ mod pg_tests {
             );
         }
         assert_eq!(cache.compiles(), compiled, "no request recompiled");
+    }
+
+    /// A live user bound to `card:read`, committed with its revision
+    /// advanced, and a token it could present.
+    async fn seed_reader(
+        fixture: &PgFixture,
+        tenant: wyrd_spec::DataTenantId,
+    ) -> wyrd_auth_verify::VerifiedToken {
+        let user = uuid::Uuid::now_v7();
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        wyrd_sql::queries::auth::insert_user(
+            &mut conn,
+            user,
+            Some(&format!("{user}@test.com")),
+            "oidc",
+            None,
+        )
+        .await
+        .expect("user inserts");
+        wyrd_dev_fixtures::pg::bind_test_permissions(
+            &mut conn,
+            wyrd_sql::queries::auth::SubjectColumns {
+                user_id: Some(user),
+                ..Default::default()
+            },
+            &[wyrd_runtime::Permission::card_read()],
+        )
+        .await
+        .expect("binds");
+        conn.commit().await.expect("commits");
+        wyrd_auth_verify::VerifiedToken {
+            principal: wyrd_runtime::Principal::new(
+                wyrd_runtime::PrincipalId::new(user),
+                wyrd_runtime::PrincipalKind::User,
+                tenant,
+                wyrd_runtime::permission::PermissionSet::new(),
+            ),
+            permission_ceiling: None,
+            delegation_chain: Vec::new(),
+            exp: chrono::Utc::now() + chrono::Duration::hours(1),
+            iat: chrono::Utc::now() - chrono::Duration::hours(1),
+        }
+    }
+
+    /// Commits one more authorization revision for `tenant` and returns it.
+    async fn advance(fixture: &PgFixture) -> i64 {
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        let revision = wyrd_sql::queries::auth::advance_authorization_revision(&mut conn)
+            .await
+            .expect("advances");
+        conn.commit().await.expect("commits");
+        revision
+    }
+
+    /// Concurrent cold authorizations of one tenant share one
+    /// authority-state read, a warm one reads nothing, and a committed
+    /// revision's notification makes the next request read current grants.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, concurrent misses read more than once,
+    /// a warm request reads, or the next request after a change is stale.
+    #[tokio::test]
+    async fn gateway_cache_authority_single_flight() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let token = seed_reader(&fixture, tenant).await;
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        let cache = AuthorityCache::default();
+
+        let cold = (0..8).map(|_| cache.authorize(&postgres, &token));
+        for authorized in futures_util::future::join_all(cold).await {
+            authorized.expect("authorized");
+        }
+        assert_eq!(cache.reads(), 1, "eight cold requests shared one read");
+        cache.authorize(&postgres, &token).await.expect("warm");
+        assert_eq!(cache.reads(), 1, "a warm request reads nothing");
+
+        let revision = advance(&fixture).await;
+        cache.notify(&format!("{tenant}:{revision}"));
+        let current = cache.acquire(&postgres, tenant).await.expect("current");
+        assert_eq!(current.revision(), revision);
+        assert_eq!(cache.reads(), 2, "the change caused one successor read");
+    }
+
+    /// A load overtaken by a committed revision's notification is never
+    /// served: its request joins a current reload and is authorized from
+    /// current grants rather than refused as superseded.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, the superseded load is served, or the
+    /// request is refused.
+    #[tokio::test]
+    async fn gateway_cache_authority_superseded() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let token = seed_reader(&fixture, tenant).await;
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        let cache = AuthorityCache::default();
+        let (read, held) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let load = || async {
+            let mut conn = postgres.tenant_conn(tenant).await.expect("conn");
+            let loaded = TenantAuthority::load(&mut conn).await.expect("loads");
+            conn.commit().await.expect("commits");
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                read.notify_one();
+                held.notified().await;
+            }
+            Ok(loaded)
+        };
+        let change = async {
+            read.notified().await;
+            let revision = advance(&fixture).await;
+            cache.notify(&format!("{tenant}:{revision}"));
+            held.notify_one();
+            revision
+        };
+        let (filled, revision) = tokio::join!(cache.fill(tenant, None, load), change);
+        let (snapshot, _) = filled.expect("no supersession refusal");
+        assert_eq!(snapshot.revision(), revision, "the successor is current");
+        assert_eq!(cache.reads(), 2, "one successor read");
+        assert!(
+            snapshot.authorize(&token).is_some(),
+            "current grants authorize"
+        );
+    }
+
+    /// Seeds Service `name` whose components name `components`, returning
+    /// its registry UID.
+    async fn seed_service(
+        conn: &mut wyrd_sql::TenantConn<'_>,
+        name: &str,
+        components: &[&str],
+    ) -> wyrd_spec::ids::CardUid {
+        let card = wyrd_spec::reference::CardRef {
+            kind: wyrd_spec::envelope::CardKind::Service,
+            name: wyrd_spec::ids::CardName::new(name).expect("valid name"),
+            version: wyrd_semver::VersionBlock::parse("1.0.0").expect("valid version"),
+            uid: None,
+        };
+        let components: Vec<serde_json::Value> = components
+            .iter()
+            .map(|component| {
+                serde_json::json!({
+                    "alias": component,
+                    "ref": {"kind": "Service", "name": component, "version": "1.0.0"},
+                })
+            })
+            .collect();
+        let spec = wyrd_spec::envelope::Spec::from_kind_and_value(
+            &wyrd_spec::envelope::CardKind::Service,
+            serde_json::json!({ "components": components }),
+        )
+        .expect("service spec decodes");
+        wyrd_dev_fixtures::cards::seed_card_with_spec(conn, &card, &spec, uuid::Uuid::now_v7())
+            .await;
+        wyrd_sql::queries::cards::get_card_by_ref(
+            conn,
+            card.kind.clone(),
+            &card.name,
+            &card.version,
+        )
+        .await
+        .expect("seeded card loads")
+        .card_uid
+    }
+
+    /// Concurrent misses of one workload root resolve its graph once, a warm
+    /// resolution reads nothing, a genuine absence resolves to none, and a
+    /// committed insert of a Card delivered while a cold resolution of its
+    /// absence is held supersedes that resolution: the original request
+    /// joins the successor and resolves the new root without retrying.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, concurrent misses read more than once,
+    /// a warm resolution reads, or the insert does not reach the next one.
+    #[tokio::test]
+    async fn gateway_cache_root_notifications() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let mut conn = fixture.tenant_conn().await.expect("conn");
+        let root = seed_service(&mut conn, "root-a", &["leaf-b"]).await;
+        let leaf = seed_service(&mut conn, "leaf-b", &[]).await;
+        conn.commit().await.expect("seeds commit");
+        let (postgres, _vala) = fixture.fresh_runtime_handles().await.expect("handles");
+        let cache = AuthorityCache::default();
+        let (live, heard) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let listening = tokio_util::sync::CancellationToken::new();
+        let listener = postgres.listener("wyrd_verification_target");
+        let watch = listener.watch(
+            listening.clone(),
+            |up| {
+                cache.cards_listening(up);
+                if up {
+                    live.notify_one();
+                }
+            },
+            |payload| {
+                cache.cards_changed(payload);
+                heard.notify_waiters();
+            },
+        );
+        let run = async {
+            live.notified().await;
+            let cold = (0..6).map(|_| cache.root_scope(&postgres, tenant, &root));
+            for graph in futures_util::future::join_all(cold).await {
+                let graph = graph.expect("resolves").expect("a root");
+                assert_eq!(graph.len(), 2, "the root and its leaf");
+            }
+            assert_eq!(cache.root_reads(), 1, "concurrent misses resolved once");
+            cache
+                .root_scope(&postgres, tenant, &root)
+                .await
+                .expect("warm");
+            assert_eq!(cache.root_reads(), 1, "a warm resolution reads nothing");
+
+            let gone = wyrd_spec::ids::CardUid::from_uuid(uuid::Uuid::now_v7()).expect("v7");
+            let absent = cache.root_scope(&postgres, tenant, &gone).await;
+            assert!(absent.expect("resolves").is_none(), "an unknown root");
+
+            let late = wyrd_spec::ids::CardUid::from_uuid(uuid::Uuid::now_v7()).expect("v7");
+            let (read, held) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let resolve = || async {
+                let graph = AuthorityCache::resolve_root(&postgres, tenant, &late).await;
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    read.notify_one();
+                    held.notified().await;
+                }
+                graph
+            };
+            let insert = async {
+                read.notified().await;
+                let delivered = heard.notified();
+                let mut conn = fixture.tenant_conn().await.expect("conn");
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, \
+                     spec_hash, artifact_hash, labels, annotations, status, sub_principal_id, act_principal_id) \
+                     SELECT '{late}', data_tenant_id, kind, 'late-root', version, '{{}}'::jsonb, spec_hash, \
+                     NULL, labels, annotations, 'active', sub_principal_id, act_principal_id \
+                     FROM wyrd.cards WHERE card_uid = '{leaf}'"
+                )))
+                .execute(&mut **conn.transaction())
+                .await
+                .expect("insert applies");
+                conn.commit().await.expect("insert commits");
+                delivered.await;
+                held.notify_one();
+            };
+            let reads = cache.root_reads();
+            let (filled, ()) = tokio::join!(cache.root_graph(tenant, &late, resolve), insert);
+            assert!(
+                filled
+                    .expect("resolves")
+                    .is_some_and(|graph| graph.len() == 1),
+                "the held absence is superseded by the committed insert"
+            );
+            assert_eq!(cache.root_reads() - reads, 2, "one obsolete, one successor");
+        };
+        tokio::select! {
+            () = watch => panic!("the listener stopped"),
+            () = run => {}
+        }
+        listening.cancel();
     }
 }
 

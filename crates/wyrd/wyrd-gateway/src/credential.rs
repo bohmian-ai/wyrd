@@ -65,7 +65,7 @@ pub enum CredentialError {
 }
 
 /// Resolves deployment credentials from operator bindings, Vault backends,
-/// and the managed secrets the admitted snapshot already prepared.
+/// and the managed secrets the admitted snapshot's loader prepares.
 #[derive(Debug, Clone, Default)]
 pub struct CredentialResolver {
     /// Vault KV v2 backends keyed by operator-declared identity.
@@ -89,8 +89,11 @@ impl CredentialResolver {
     /// Environment bindings read the operator's environment variable or
     /// restrictive mounted file; Vault sources read the latest version afresh;
     /// a managed secret is the value the snapshot loader opened for `tenant`,
-    /// read from memory with no key-service or Postgres wait, and one whose
-    /// preparation hit a key-service outage is [`CredentialError::Pending`].
+    /// read from memory with no Postgres wait. A call needing a secret whose
+    /// preparation is still running waits for that one preparation within
+    /// the attempt's deadline; one whose preparation hit a key-service outage
+    /// is [`CredentialError::Pending`] and another refused envelope
+    /// [`CredentialError::Unavailable`].
     /// Surrounding whitespace is trimmed and an empty value fails closed.
     ///
     /// # Errors
@@ -140,13 +143,7 @@ impl CredentialResolver {
                     .fetch(reference)
                     .await?
             }
-            GatewayCredentialSource::ManagedSecret { secret, pending } => {
-                secret.clone().ok_or(if *pending {
-                    CredentialError::Pending
-                } else {
-                    CredentialError::Unavailable
-                })?
-            }
+            GatewayCredentialSource::ManagedSecret { secret } => secret.wait().await?,
         };
         let trimmed = raw.expose_secret().trim();
         if trimmed.is_empty() {

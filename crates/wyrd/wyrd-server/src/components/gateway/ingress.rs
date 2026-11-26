@@ -128,9 +128,14 @@ impl GatewayIngress {
     /// refuses, is refused in the protocol's envelope without reading the
     /// body; a refused key never falls back to token verification. An
     /// authenticated request also carries the [`IngressClock`] its handler
-    /// uses to time the call from the request's arrival.
+    /// uses to time the call from the request's arrival, with the call's one
+    /// deadline, [`PUBLIC_CALL_TIMEOUT`] from the start of authentication,
+    /// which already bounds the exchange, authorization and root selection:
+    /// a request still authenticating at it is refused as
+    /// `GatewayDeadlineExceeded`.
     async fn authenticate(self, state: AppState, mut request: Request, next: Next) -> Response {
         let authenticating = std::time::Instant::now();
+        let deadline = tokio::time::Instant::from_std(authenticating) + PUBLIC_CALL_TIMEOUT;
         let native = self.native_header();
         let credential = extract_gateway_access_token(
             request.headers(),
@@ -139,41 +144,58 @@ impl GatewayIngress {
             self.query_names(&request),
         )
         .map(GatewayCredential::classify);
-        let verified = match (credential, workload_uid_header(request.headers())) {
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(GatewayCredential::AccessToken(token)), Ok(root)) => {
-                match verify_access_token(
-                    state.auth.token_verifier.as_deref(),
-                    token,
-                    wyrd_auth_verify::TokenAudience::Wyrd,
-                ) {
-                    Ok(bearer) => match bearer.authorize(&state).await {
-                        Ok(principal) => principal.select_root(&state, root.as_ref()).await,
-                        Err(error) => Err(error),
-                    },
-                    Err(WyrdErrorResponse(error)) => Err(error),
+        let request_id = request
+            .extensions()
+            .get::<RequestId>()
+            .cloned()
+            .unwrap_or_else(RequestId::now_v7);
+        let root = workload_uid_header(request.headers());
+        let verifying = async {
+            match (credential, root) {
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Ok(GatewayCredential::AccessToken(token)), Ok(root)) => {
+                    match verify_access_token(
+                        state.auth.token_verifier.as_deref(),
+                        token,
+                        wyrd_auth_verify::TokenAudience::Wyrd,
+                    ) {
+                        Ok(bearer) => match bearer.authorize(&state).await {
+                            Ok(principal) => principal.select_root(&state, root.as_ref()).await,
+                            Err(error) => Err(error),
+                        },
+                        Err(WyrdErrorResponse(error)) => Err(error),
+                    }
+                }
+                (Ok(GatewayCredential::ApiKey(api_key)), Ok(root)) => {
+                    state
+                        .gateway
+                        .api_keys()
+                        .authenticate(&state, &api_key, root, request_id.as_str())
+                        .await
                 }
             }
-            (Ok(GatewayCredential::ApiKey(api_key)), Ok(root)) => {
-                let request_id = request
-                    .extensions()
-                    .get::<RequestId>()
-                    .cloned()
-                    .unwrap_or_else(RequestId::now_v7);
-                state
-                    .gateway
-                    .api_keys()
-                    .authenticate(&state, &api_key, root, request_id.as_str())
-                    .await
-            }
         };
+        let verified = tokio::time::timeout_at(deadline, verifying)
+            .await
+            .unwrap_or_else(|_| {
+                Err(WyrdError::GatewayDeadlineExceeded {
+                    message: "the gateway call exceeded its deadline while authenticating"
+                        .to_owned(),
+                    details: serde_json::json!({}),
+                })
+            });
         match verified {
             Ok(principal) => {
                 let arrival = request.extensions().get::<RequestArrival>().copied();
                 let body = request.extensions().get::<BodyCustody>().cloned();
                 let extensions = request.extensions_mut();
                 extensions.insert(principal);
-                extensions.insert(IngressClock::authenticated(arrival, authenticating, body));
+                extensions.insert(IngressClock::authenticated(
+                    arrival,
+                    authenticating,
+                    body,
+                    deadline,
+                ));
                 next.run(request).await
             }
             Err(error) => self.error(&error),

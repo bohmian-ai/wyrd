@@ -32,9 +32,8 @@ use wyrd_spec::gateway::{DeploymentAccess, GatewayContractError, GatewayOperatio
 use wyrd_spec::ids::ProviderDeploymentName;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::gateway::{
-    claim_gateway_batch, delete_gateway_batch_file, gateway_batch, gateway_batch_by_request,
-    gateway_batch_file, gateway_batches, insert_gateway_batch_file, record_gateway_batch,
-    release_gateway_batch,
+    claim_gateway_batch, delete_gateway_batch_file, gateway_batch_by_request,
+    insert_gateway_batch_file, record_gateway_batch, release_gateway_batch,
 };
 use wyrd_sql::row_types::gateway::{GatewayBatchFileRow, GatewayBatchRow};
 
@@ -44,6 +43,7 @@ use super::invocation::{
 };
 use super::multipart::{FileSink, FormReader};
 use super::service::{GatewayAdministration, internal, unavailable};
+use super::snapshots::BatchPage;
 use crate::components::auth::Caller;
 use crate::http::error::permission_deny_reason_to_wyrd;
 use crate::state::AppState;
@@ -156,6 +156,35 @@ fn file_object(row: &GatewayBatchFileRow) -> GatewayFile {
         filename: row.filename.clone(),
         purpose: "batch".to_owned(),
     }
+}
+
+/// Provider batch members stored beside `id`: the batch's identity and
+/// lifecycle and the file ids later reads route on.
+const STORED_MEMBERS: [&str; 5] = [
+    "object",
+    "status",
+    "input_file_id",
+    "output_file_id",
+    "error_file_id",
+];
+
+/// The stored projection of provider batch `object` bound to `upstream`:
+/// `id` as `upstream`, and each of [`STORED_MEMBERS`] the provider gave as a
+/// string or null. Nothing else is persisted, so request counts, usage,
+/// errors, metadata and provider extensions never reach storage; the table's
+/// `CHECK` refuses any other shape.
+fn stored(object: &Value, upstream: &str) -> Value {
+    let mut stored = serde_json::Map::new();
+    stored.insert("id".to_owned(), json!(upstream));
+    for member in STORED_MEMBERS {
+        if let Some(value) = object
+            .get(member)
+            .filter(|value| value.is_string() || value.is_null())
+        {
+            stored.insert(member.to_owned(), value.clone());
+        }
+    }
+    Value::Object(stored)
 }
 
 /// Provider batch `object` of `row` with every id replaced by its public id.
@@ -380,6 +409,7 @@ impl<'a> GatewayBatches<'a> {
             .await
             .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
+        self.changed(caller.data_tenant_id);
         BatchAnswer::object(&file_object(&row))
     }
 
@@ -522,6 +552,7 @@ impl<'a> GatewayBatches<'a> {
             return Ok(BatchCreation::Held(holder));
         }
         conn.commit().await.map_err(unavailable)?;
+        self.changed(caller.data_tenant_id);
         self.settle(caller, claim, request, cancel)
             .await
             .map(BatchCreation::Settled)
@@ -646,18 +677,13 @@ impl<'a> GatewayBatches<'a> {
                 .map(|deployment| deployment.name.as_str().to_owned())
                 .collect::<Vec<_>>()
         });
-        let mut conn = self.conn(caller.data_tenant_id).await?;
-        let rows = gateway_batches(
-            &mut conn,
-            cursor,
-            i64::from(limit) + 1,
-            &deployments,
-            &models,
-            granted.as_deref(),
-        )
-        .await
-        .map_err(unavailable)?;
-        conn.commit().await.map_err(unavailable)?;
+        let page = BatchPage::new(cursor, i64::from(limit) + 1, deployments, models, granted);
+        let rows = self
+            .state
+            .gateway
+            .snapshots()
+            .batch_page(self.state.postgres.wyrd(), caller.data_tenant_id, &page)
+            .await?;
         let has_more = rows.len() > limit as usize;
         let invocation = GatewayInvocation::new(self.state);
         let mut verdicts: BTreeMap<&str, bool> = BTreeMap::new();
@@ -795,6 +821,7 @@ impl<'a> GatewayBatches<'a> {
             .await
             .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
+        self.changed(tenant);
         BatchAnswer::object(&GatewayFileDeleted {
             id: id.to_owned(),
             object: "file".to_owned(),
@@ -898,7 +925,7 @@ impl<'a> GatewayBatches<'a> {
             .ok_or_else(|| missing("batch", id))
     }
 
-    /// Reads one stored file row.
+    /// Reads one stored file row through the tenant's cached batch rows.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when storage fails.
@@ -907,15 +934,14 @@ impl<'a> GatewayBatches<'a> {
         tenant: DataTenantId,
         file_id: Uuid,
     ) -> Result<Option<GatewayBatchFileRow>, WyrdError> {
-        let mut conn = self.conn(tenant).await?;
-        let row = gateway_batch_file(&mut conn, file_id)
+        let snapshots = self.state.gateway.snapshots();
+        snapshots
+            .batch_file(self.state.postgres.wyrd(), tenant, file_id)
             .await
-            .map_err(unavailable)?;
-        conn.commit().await.map_err(unavailable)?;
-        Ok(row)
     }
 
-    /// Reads one stored batch row, pending or created.
+    /// Reads one stored batch row, pending or created, through the tenant's
+    /// cached batch rows.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when storage fails.
@@ -924,15 +950,20 @@ impl<'a> GatewayBatches<'a> {
         tenant: DataTenantId,
         batch_id: Uuid,
     ) -> Result<Option<GatewayBatchRow>, WyrdError> {
-        let mut conn = self.conn(tenant).await?;
-        let row = gateway_batch(&mut conn, batch_id)
+        let snapshots = self.state.gateway.snapshots();
+        snapshots
+            .batch(self.state.postgres.wyrd(), tenant, batch_id)
             .await
-            .map_err(unavailable)?;
-        conn.commit().await.map_err(unavailable)?;
-        Ok(row)
     }
 
-    /// Stores a batch's provider id and latest provider object.
+    /// Drops this server's cached batch rows of `tenant` once one of its
+    /// batch writes committed, before that write's notification arrives.
+    fn changed(&self, tenant: DataTenantId) {
+        self.state.gateway.snapshots().batches_changed(tenant);
+    }
+
+    /// Stores a batch's provider id and the [`stored`] projection of its
+    /// latest provider object.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when storage fails and `Internal` when the
@@ -945,10 +976,12 @@ impl<'a> GatewayBatches<'a> {
         object: &Value,
     ) -> Result<(), WyrdError> {
         let mut conn = self.conn(tenant).await?;
-        let recorded = record_gateway_batch(&mut conn, batch_id, upstream, object)
-            .await
-            .map_err(unavailable)?;
+        let recorded =
+            record_gateway_batch(&mut conn, batch_id, upstream, &stored(object, upstream))
+                .await
+                .map_err(unavailable)?;
         conn.commit().await.map_err(unavailable)?;
+        self.changed(tenant);
         if recorded {
             Ok(())
         } else {
@@ -965,19 +998,22 @@ impl<'a> GatewayBatches<'a> {
         release_gateway_batch(&mut conn, batch_id)
             .await
             .map_err(unavailable)?;
-        conn.commit().await.map_err(unavailable)
+        conn.commit().await.map_err(unavailable)?;
+        self.changed(tenant);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Public batch and file id parsing and provider id replacement.
+    //! Public batch and file id parsing, provider id replacement, and the
+    //! stored batch projection.
 
     use serde_json::json;
     use uuid::Uuid;
     use wyrd_sql::row_types::gateway::GatewayBatchRow;
 
-    use super::{FileId, batch_id, public_batch};
+    use super::{FileId, batch_id, public_batch, stored};
 
     /// Public ids parse only in their issued simple form, and a provider batch
     /// object leaves with every id public.
@@ -1030,6 +1066,46 @@ mod tests {
                 "error_file_id": null,
                 "status": "completed",
             })
+        );
+    }
+
+    /// A provider batch is stored as its bound id and the five routing and
+    /// lifecycle members it gave as strings or nulls; counts, usage,
+    /// metadata, provider extensions and non-string values are dropped and a
+    /// missing member stays absent.
+    ///
+    /// # Panics
+    /// Panics when the projection keeps another member or loses one.
+    #[test]
+    fn gateway_cache_batch_projection() {
+        let provider = json!({
+            "id": "b-other",
+            "object": "batch",
+            "status": "completed",
+            "input_file_id": "f-up",
+            "output_file_id": "o-up",
+            "error_file_id": null,
+            "endpoint": "/v1/chat/completions",
+            "request_counts": {"total": 2},
+            "usage": {"total_tokens": 9},
+            "metadata": {"team": "a"},
+            "errors": {"data": []},
+            "x_provider": "extension",
+        });
+        assert_eq!(
+            stored(&provider, "b-up"),
+            json!({
+                "id": "b-up",
+                "object": "batch",
+                "status": "completed",
+                "input_file_id": "f-up",
+                "output_file_id": "o-up",
+                "error_file_id": null,
+            })
+        );
+        assert_eq!(
+            stored(&json!({"status": 3, "object": "batch"}), "b-up"),
+            json!({"id": "b-up", "object": "batch"}),
         );
     }
 }

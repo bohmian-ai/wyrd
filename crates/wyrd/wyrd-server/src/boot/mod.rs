@@ -1510,7 +1510,11 @@ impl AppState {
         if !config.role.serves_api() {
             return workers;
         }
-        workers.push(self.auth.refresh_worker(postgres, shutdown.clone()));
+        workers.push(self.auth.refresh_worker(
+            postgres,
+            shutdown.clone(),
+            Arc::clone(self.gateway.api_keys()),
+        ));
         workers.extend(self.auth.maintenance_worker(shutdown.clone()));
         workers.extend(self.auth.directory_worker(postgres, shutdown.clone()));
         workers.push(self.gateway.refresh_worker(postgres, shutdown.clone()));

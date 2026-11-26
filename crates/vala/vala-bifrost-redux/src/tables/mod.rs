@@ -1342,6 +1342,41 @@ pub fn table_expiration(
     }
 }
 
+/// The system owner's private platform diagnostics binding,
+/// `bifrost.traces.spans` under [`wyrd_spec::DataTenantId::SYSTEM_OWNER`].
+///
+/// The table definition itself is retained, so every tenant's own spans keep
+/// their existing retention; only this one binding carries a horizon.
+pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
+    (crate::namespaces::BifrostNamespace::Traces, "spans");
+
+/// Resolve the declared expiration eligibility of `tenant`'s binding of one
+/// logical table.
+///
+/// The system owner's [`PLATFORM_DIAGNOSTICS`] binding answers a
+/// deployment-owned horizon of the fixed platform trace visibility window,
+/// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
+/// write or clear; every other binding answers its
+/// table's [`table_expiration`]. Forge resolves through this, so the
+/// diagnostics horizon never reaches a tenant's same-named table.
+#[must_use]
+pub fn binding_expiration(
+    tenant: wyrd_spec::DataTenantId,
+    namespace: crate::namespaces::BifrostNamespace,
+    name: &str,
+) -> ExpirationDeclaration {
+    if tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER && (namespace, name) == PLATFORM_DIAGNOSTICS
+    {
+        ExpirationDeclaration::Deployment {
+            horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+                wyrd_spec::platform_telemetry::RETENTION_DAYS,
+            ),
+        }
+    } else {
+        table_expiration(namespace, name)
+    }
+}
+
 /// Every built-in table that declares expiration, as `(namespace, name,
 /// declaration)`.
 ///
@@ -1426,6 +1461,38 @@ mod tests {
                 .iter()
                 .filter(|definition| definition.expiration != ExpirationDeclaration::Retained)
                 .count()
+        );
+    }
+
+    /// Only the system owner's diagnostics binding carries the deployment
+    /// horizon; a tenant's spans and every other system-owned table keep
+    /// their table's declaration.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a binding resolves another declaration.
+    #[test]
+    fn only_the_platform_diagnostics_binding_expires() {
+        use crate::namespaces::BifrostNamespace;
+        use wyrd_spec::DataTenantId;
+        let (namespace, name) = PLATFORM_DIAGNOSTICS;
+        assert_eq!(
+            binding_expiration(DataTenantId::SYSTEM_OWNER, namespace, name),
+            ExpirationDeclaration::Deployment {
+                horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(7)
+            }
+        );
+        assert_eq!(
+            binding_expiration(DataTenantId::new_v7(), namespace, name),
+            ExpirationDeclaration::Retained
+        );
+        assert_eq!(
+            binding_expiration(
+                DataTenantId::SYSTEM_OWNER,
+                BifrostNamespace::Audit,
+                "audit_log"
+            ),
+            table_expiration(BifrostNamespace::Audit, "audit_log")
         );
     }
 

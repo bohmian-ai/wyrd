@@ -1,7 +1,8 @@
 //! The elected leader's partition-expiry pass.
 //!
 //! Each maintenance pass reads, in one operator statement, every active table
-//! with a stored tenant policy or a declared horizon that applies without one.
+//! with a stored tenant policy or a declared horizon that applies without one,
+//! including the system owner's private platform diagnostics binding.
 //! For each, the table's declaration resolves the horizons that bound it and
 //! `PostgreSQL` derives the cutoff from `statement_timestamp()`, so a skewed
 //! process clock never moves it. The live snapshot's manifest list is pruned by its partition summaries before
@@ -41,7 +42,7 @@ use super::scribe_promotion::PROMOTION_BRANCH;
 use super::{Forge, ForgeWorker};
 use crate::catalog::layout::TimePartition;
 use crate::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
-use crate::tables::{expirable_builtins, table_expiration};
+use crate::tables::{PLATFORM_DIAGNOSTICS, binding_expiration, expirable_builtins};
 
 /// The `kind` parameter of a partition-expiry task plan.
 pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
@@ -73,6 +74,11 @@ impl Forge {
         let declared = expirable_builtins()
             .filter(|(_, _, declaration)| !declaration.bounding_horizons(None).is_empty())
             .map(|(namespace, name, _)| format!("{}.{name}", namespace.as_str()))
+            // ponytail: listing the diagnostics name returns every tenant's
+            // spans binding; all but the system owner's resolve no horizon and
+            // are skipped before any read. Filter by owner in the candidate
+            // query if tenant counts make that list costly.
+            .chain([TableRef::new(PLATFORM_DIAGNOSTICS.0, PLATFORM_DIAGNOSTICS.1).fqn()])
             .collect::<Vec<_>>();
         let candidates =
             list_expiration_candidates_for_operator(&self.core.operator_pool, &declared)
@@ -116,8 +122,15 @@ impl Forge {
             TableRef::parse_fqn(&candidate.fqn).ok_or_else(|| ForgeError::Invariant {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
-        let horizons = table_expiration(table_ref.namespace, &table_ref.name)
-            .bounding_horizons(candidate.stored);
+        let horizons = binding_expiration(
+            candidate.data_tenant_id,
+            table_ref.namespace,
+            &table_ref.name,
+        )
+        .bounding_horizons(candidate.stored);
+        if horizons.is_empty() {
+            return Ok(());
+        }
         let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &horizons)
             .await
             .map_err(ForgeError::Sql)?
@@ -195,8 +208,12 @@ impl Forge {
             let stored = table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
                 .await
                 .map_err(ForgeError::Sql)?;
-            let horizons = table_expiration(binding.table_ref.namespace, &binding.table_ref.name)
-                .bounding_horizons(stored);
+            let horizons = binding_expiration(
+                binding.tenant,
+                binding.table_ref.namespace,
+                &binding.table_ref.name,
+            )
+            .bounding_horizons(stored);
             table_expiration::earliest_cutoff(&mut conn, &horizons)
                 .await
                 .map_err(ForgeError::Sql)?

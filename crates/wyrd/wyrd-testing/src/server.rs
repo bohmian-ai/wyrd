@@ -1330,6 +1330,37 @@ impl WyrdTestServer {
         usize::from(self.serve_handle.is_some())
     }
 
+    /// Stage one server span write for `tenant` on the process Scribe outbox,
+    /// the write the server's tenant span sink and its platform diagnostic
+    /// writer stage, carrying a caller-chosen span.
+    ///
+    /// A journey uses it to place spans at instants the server's own clock
+    /// cannot produce, such as diagnostics older than their retention, and
+    /// then reads them back through the production Scribe, Forge and query
+    /// paths. The write is delivered in the background like every staged
+    /// write; [`Self::settle_bifrost_outbox`] waits for it.
+    ///
+    /// # Panics
+    /// Never in practice: the write's permit comes from a fresh one-permit
+    /// semaphore.
+    pub fn stage_server_spans_for_test(
+        &self,
+        tenant: DataTenantId,
+        spans: wyrd_tonic::otlp::trace::v1::ResourceSpans,
+    ) {
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a fresh semaphore grants its only permit");
+        self.inner.state.bifrost.scribe_outbox().stage(
+            tenant,
+            wyrd_server::scribe_outbox::ScribeWrite::ServerSpans {
+                attribution: Attribution::unresolved(),
+                spans: Box::new(spans),
+                permit,
+            },
+        );
+    }
+
     /// Wait until every write staged on the server's Scribe outbox has reached Scribe.
     ///
     /// Audit decisions, gateway captures, and Verifier results are staged on

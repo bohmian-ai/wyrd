@@ -318,6 +318,11 @@ pub struct StagedHotSourceRecordV1 {
     ready_at: DateTime<Utc>,
     /// Current lifecycle position.
     state: StagedMemberState,
+    /// The member's accepted ingress by ingestion hour and source, computed
+    /// before encoding; `None` for a table the meter excludes and for a record
+    /// staged before metering began, which contributes no backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl StagedHotSourceRecordV1 {
@@ -350,7 +355,22 @@ impl StagedHotSourceRecordV1 {
             raw_bytes,
             ready_at,
             state: StagedMemberState::Ready,
+            usage: None,
         }
+    }
+
+    /// Attaches the member's metered ingress, which recovery restores with
+    /// the record so a crash never recounts or loses it.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<crate::usage::UsageSummary>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Returns the member's metered ingress, if it was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
     }
 
     /// Returns the member's immutable identity.
@@ -1465,6 +1485,50 @@ mod tests {
             record.assembly_key(RECORD_FILE_NAME).is_ok(),
             "the audit log admits the system owner"
         );
+    }
+
+    /// A metered record keeps its summary through encoding, and a record
+    /// staged before metering decodes with none, so recovery contributes no
+    /// fabricated backfill for it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the record cannot be encoded or decoded.
+    #[test]
+    fn a_record_keeps_its_usage_and_a_legacy_record_has_none() {
+        let key = fixture_key();
+        let legacy = StagedHotSourceRecordV1::ready(
+            &key,
+            StagedMemberId::new(4, 1),
+            StagedLsnRange { min: 1, max: 2 },
+            Vec::new(),
+            64,
+            ready_at(),
+        );
+        let encoded = serde_json::to_value(&legacy).expect("the record encodes");
+        assert!(
+            encoded.get("usage").is_none(),
+            "an unmetered record encodes as records staged before metering did"
+        );
+        let decoded: StagedHotSourceRecordV1 =
+            serde_json::from_value(encoded).expect("a legacy record decodes");
+        assert_eq!(decoded.usage(), None);
+
+        let usage = crate::usage::UsageSummary {
+            meter_version: 1,
+            entries: vec![crate::usage::UsageEntry {
+                hour_start_micros: 3_600_000_000,
+                source: wyrd_spec::usage::UsageSource::CustomData,
+                bytes: 30,
+                rows: 3,
+                objects: 0,
+            }],
+        };
+        let metered = legacy.with_usage(Some(usage.clone()));
+        let decoded: StagedHotSourceRecordV1 =
+            serde_json::from_slice(&serde_json::to_vec(&metered).expect("the record encodes"))
+                .expect("a metered record decodes");
+        assert_eq!(decoded.usage(), Some(&usage));
     }
 
     /// An incomplete record and the runs it never named are removed and never

@@ -678,6 +678,147 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
+/// Settings → Usage in a real Chromium through a production BFF in front of
+/// one bound Wyrd server.
+///
+/// A seeded tenant's administrator writes three labels of 6 logical bytes
+/// through the SDK and the pod records their usage. The Vitest journey
+/// `src/lib/server/usage.integration.test.ts` signs in on the tenant's API key
+/// page and asserts the exact totals and export, the legend selection across
+/// Table and Chart, one page-data load per month change and none per view
+/// change, the refusal of a viewer, and the session's tenant boundary. The
+/// host then makes the deployment's accounting unreadable and runs the
+/// journey's `unavailable` phase, which must show the outage, never zero.
+///
+/// # Panics
+/// Panics when setup fails or either Vitest phase does not pass.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a built UI; run via `mise run test:identity:ui`"]
+async fn usage_ui_journey() {
+    use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
+    use wyrd_client::{Bifrost, WyrdClient};
+
+    let host = format!("localhost:{}", free_port());
+    let origin = format!("http://{host}");
+    let srv = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
+    srv.seed_tenant("ui-usage-other")
+        .await
+        .expect("tenant seeds");
+    let key = |bootstrap: wyrd_testing::Bootstrap| {
+        bootstrap
+            .api_key()
+            .expect("a service has a key")
+            .expose_secret()
+            .to_owned()
+    };
+    let admin_key = key(srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps"));
+    let viewer_key = key(srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-viewer", &["viewer"])
+        .await
+        .expect("viewer bootstraps"));
+    let admin = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: server.clone(),
+            ..HttpConfig::default()
+        },
+        grpc: GrpcConfig {
+            endpoint: srv.grpc_url().expect("bound server has a gRPC URL"),
+            ..GrpcConfig::default()
+        },
+        credential: Some(admin_key.clone().into()),
+        ..ClientConfig::default()
+    })
+    .expect("client builds");
+    let labels = Bifrost::connect_with(
+        &admin,
+        BifrostOptions {
+            table: Some(
+                TableConfig::from_json_schema(
+                    "bifrost.datasets.usage_labels",
+                    &json!({
+                        "type": "object",
+                        "properties": { "label": { "type": "string" } },
+                        "required": ["label"],
+                    }),
+                )
+                .expect("table declares"),
+            ),
+            ..BifrostOptions::default()
+        },
+    )
+    .await
+    .expect("writer connects");
+    labels.register().await.expect("table registers");
+    for label in ["a", "bb", "ccc"] {
+        labels
+            .insert(
+                serde_json::to_vec(&json!({ "label": label })).expect("row encodes"),
+                Correlation::default(),
+            )
+            .expect("row inserts");
+    }
+    labels.shutdown().await.expect("writer drains");
+    srv.project_usage().await.expect("usage is recorded");
+
+    let bff = start_bff(&server, &origin, None, &[]).await;
+    let fixture = json!({
+        "origin": origin,
+        "bff": bff.url,
+        "tenant": "ui-usage",
+        "otherTenant": "ui-usage-other",
+        "adminKey": admin_key,
+        "viewerKey": viewer_key,
+    });
+    let phase = |name: &str| {
+        let mut vitest = Command::new("pnpm");
+        vitest
+            .current_dir(ui_dir())
+            .args([
+                "exec",
+                "vitest",
+                "run",
+                "src/lib/server/usage.integration.test.ts",
+                "-t",
+                &format!("^{name}:"),
+            ])
+            .env("WYRD_UI_INTEGRATION", "1")
+            .env("WYRD_UI_USAGE", fixture.to_string());
+        vitest
+    };
+    let run = |mut vitest: Command| async move {
+        tokio::task::spawn_blocking(move || vitest.status())
+            .await
+            .expect("vitest task joins")
+            .expect("vitest runs")
+    };
+    let available = run(phase("available")).await;
+    sqlx::query("DELETE FROM vala.usage_accounting")
+        .execute(srv.operator_pool().pool())
+        .await
+        .expect("accounting becomes unreadable");
+    let unavailable = run(phase("unavailable")).await;
+    drop(bff);
+    srv.shutdown().await.expect("server shuts down");
+    assert!(
+        available.success(),
+        "the usage UI journey failed: {available}"
+    );
+    assert!(
+        unavailable.success(),
+        "the unavailable usage UI journey failed: {unavailable}"
+    );
+}
+
 /// The production onboarding UI journey: a real Chromium at the public
 /// origin of a production BFF in front of one bound Wyrd server, with the
 /// repository Mailpit as the deployment's mail relay, and the journey's own

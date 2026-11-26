@@ -3,7 +3,7 @@
  * tests. Shapes follow the real wire types; values are synthetic.
  */
 import type { CardTypes, VerificationExecutionState } from 'wyrd-ai';
-import type { CardRef, Executor, QueryResult, RegisteredCard } from 'wyrd-ai-ui';
+import type { CardRef, Executor, QueryResult, RegisteredCard, StackedSeries } from 'wyrd-ai-ui';
 import type { ChartInput } from 'wyrd-ai-ui/loaders';
 
 /** A terminal for a complete result of `rows` rows. */
@@ -740,4 +740,15 @@ export const fixtureExecutor: Executor = {
         }
       })
     ) as never
+};
+
+/** Six days of accepted bytes in three series: the fifth day is partial and the sixth is not counted yet. */
+export const STACKED = {
+  slots: Array.from({ length: 6 }, (_, d) => Date.UTC(2026, 10, 20 + d)),
+  series: [
+    { key: 'traces', label: 'Traces', values: [4e9, 5e9, 3e9, 6e9, 2e9, null] },
+    { key: 'logs', label: 'Logs', values: [1e9, 1e9, 2e9, 1e9, 1e9, null] },
+    { key: 'object_content', label: 'Object content', values: [0, 3e9, 0, 0, 0, null] }
+  ] satisfies StackedSeries[],
+  partial: 4
 };

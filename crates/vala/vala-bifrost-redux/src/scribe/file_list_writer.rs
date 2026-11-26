@@ -411,14 +411,23 @@ fn artifact_row_id(object_identity: &str) -> Uuid {
 /// principal permission, so `vala.file_list` is its whole lineage record and no
 /// audit event is appended.
 ///
+/// `usage` is the claim's metered ingress. A fresh insert records it as the
+/// publication's one `vala.usage_contributions` row under the same
+/// tenant-qualified identity, in this transaction, so the rows and their
+/// accounting commit together. An exact replay adds nothing: it only checks
+/// that a still-pending contribution is identical, so a recovered or
+/// reconciled publication is never counted twice.
+///
 /// # Errors
 /// Returns a SQL invariant error for an empty/noncontiguous/mixed replay set,
-/// a stale actor fence, identity mismatch, or a fresh insert without a
-/// publication revision, and the SQL error for a failed read or commit.
+/// a stale actor fence, identity mismatch, a replay whose pending usage
+/// contribution differs, or a fresh insert without a publication revision,
+/// and the SQL error for a failed read or commit.
 pub async fn insert_artifact_set_fenced(
     operator_pool: &OperatorPool,
     actor: StreamIdentity,
     rows: &[FileListArtifactInsert],
+    usage: Option<&crate::usage::UsageSummary>,
 ) -> Result<FileListArtifactSetOutcome, SqlError> {
     let first = validate_artifact_set(
         rows,
@@ -499,6 +508,7 @@ pub async fn insert_artifact_set_fenced(
             detail: "writer-v2 replay identity does not match the complete artifact set".to_owned(),
         });
     }
+    record_usage_contribution(&mut transaction, first, usage, inserted != 0).await?;
     let publication_revision: Option<i64> = sqlx::query_scalar(
         "SELECT publication_revision FROM vala.bifrost_table_publication_revisions \
          WHERE data_tenant_id=$1 AND namespace_name=$2 AND table_name=$3 AND node_id=$4",
@@ -523,6 +533,74 @@ pub async fn insert_artifact_set_fenced(
     };
     transaction.commit().await.map_err(SqlError::from)?;
     artifact_set_outcome(first, rows, inserted, publication_revision)
+}
+
+/// Records, or on replay verifies, one publication's usage contribution.
+///
+/// `fresh` is whether this transaction inserted the publication's file-list
+/// rows. Only a fresh publication inserts; a replay compares against the
+/// contribution if it is still pending and accepts its absence, which means
+/// it was delivered and removed, or the publication predates metering.
+async fn record_usage_contribution(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    first: &FileListArtifactInsert,
+    usage: Option<&crate::usage::UsageSummary>,
+    fresh: bool,
+) -> Result<(), SqlError> {
+    let Some(usage) = usage.filter(|usage| !usage.is_empty()) else {
+        return Ok(());
+    };
+    let entries =
+        serde_json::to_value(&usage.entries).map_err(|error| SqlError::InvariantViolation {
+            detail: format!("usage contribution does not encode: {error}"),
+        })?;
+    let meter_version =
+        i16::try_from(usage.meter_version).map_err(|_| SqlError::InvariantViolation {
+            detail: "usage meter version exceeds its stored width".to_owned(),
+        })?;
+    if fresh {
+        sqlx::query(
+            "INSERT INTO vala.usage_contributions \
+             (data_tenant_id,node_id,writer_epoch,wal_lsn_min,wal_lsn_max,meter_version,entries) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(first.data_tenant_id.as_uuid())
+        .bind(first.node_id)
+        .bind(first.writer_epoch)
+        .bind(first.wal_lsn_min)
+        .bind(first.wal_lsn_max)
+        .bind(meter_version)
+        .bind(&entries)
+        .execute(&mut **transaction)
+        .await
+        .map_err(SqlError::from)?;
+        return Ok(());
+    }
+    let pending: Option<(i16, serde_json::Value)> = sqlx::query_as(
+        "SELECT meter_version,entries FROM vala.usage_contributions \
+         WHERE data_tenant_id=$1 AND node_id=$2 AND writer_epoch=$3 AND wal_lsn_min=$4 AND wal_lsn_max=$5",
+    )
+    .bind(first.data_tenant_id.as_uuid())
+    .bind(first.node_id)
+    .bind(first.writer_epoch)
+    .bind(first.wal_lsn_min)
+    .bind(first.wal_lsn_max)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(SqlError::from)?;
+    let identical = pending.is_none_or(|(version, stored)| {
+        version == meter_version
+            && serde_json::from_value::<Vec<crate::usage::UsageEntry>>(stored)
+                .is_ok_and(|stored| stored == usage.entries)
+    });
+    if identical {
+        Ok(())
+    } else {
+        Err(SqlError::InvariantViolation {
+            detail: "replayed publication's usage contribution differs from the recorded one"
+                .to_owned(),
+        })
+    }
 }
 
 /// Reads every table publication revision `node_id` has committed.

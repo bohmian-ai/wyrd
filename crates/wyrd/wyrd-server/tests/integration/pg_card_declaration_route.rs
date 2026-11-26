@@ -24,6 +24,7 @@ use wyrd_loader::{build_declaration_input, load};
 use wyrd_server::components::storage::inventory::{
     ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
 };
+use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_server::verification::authority::BackgroundAuthority;
 use wyrd_spec::auth::{Attribution, TokenAudience};
 use wyrd_spec::envelope::{CardKind, Spec};
@@ -6251,6 +6252,66 @@ async fn completed_objects_use_one_inventory() {
         .expect("test server shuts down");
 }
 
+/// Records the pod's published usage, then returns the tenant's
+/// `object_content` bytes and objects over the last day, read over HTTP by a
+/// workspace admin once they stop growing.
+///
+/// # Panics
+/// Panics when the reader cannot bootstrap, or a flush, the read, or its
+/// body fails.
+async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("usage-reader", &["admin"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let projector = UsageProjector::new(
+        server.state().clone(),
+        server
+            .state()
+            .postgres
+            .operator_pool()
+            .expect("the pod owns an operator pool"),
+    );
+    let now = Utc::now();
+    let uri = format!(
+        "/v1/usage?from={}&to={}&granularity=hour",
+        (now - chrono::TimeDelta::days(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+        (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+    );
+    let mut counted = (0, 0);
+    for _ in 0..40 {
+        server.flush_bifrost().await.expect("accepted rows publish");
+        projector.tick().await;
+        server.flush_bifrost().await.expect("usage rows publish");
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("usage request builds");
+        let (status, body) = send_json(server, &jwt, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let total = body["totals"]
+            .as_array()
+            .expect("totals list")
+            .iter()
+            .find(|total| total["source"] == "object_content")
+            .expect("object content total");
+        let now_counted = (
+            total["bytes"].as_u64().expect("bytes"),
+            total["objects"].as_u64().expect("objects"),
+        );
+        if now_counted == counted && counted.1 > 0 && body["freshness"]["pending_summaries"] == 0 {
+            return counted;
+        }
+        counted = now_counted;
+        sleep(Duration::from_millis(250)).await;
+    }
+    counted
+}
+
 #[tokio::test(flavor = "current_thread")]
 /// Completion replays stay one logical file, and deletion outlives them.
 ///
@@ -6259,7 +6320,9 @@ async fn completed_objects_use_one_inventory() {
 /// the upload still leaves one listed file. Deleting the Card removes its
 /// bytes through existing cleanup. A later completion is refused because
 /// the object is gone, and an old completion fact that lands after the
-/// deletion still cannot resurrect the file.
+/// deletion still cannot resurrect the file. Accepted ingress counts the
+/// file once at its content length; stored object bytes count the file and
+/// envelope once each, and nothing once the Card is deleted.
 ///
 /// # Panics
 /// Panics when setup, a replay, the delete, or an inventory read fails, or
@@ -6277,6 +6340,27 @@ async fn deleted_objects_survive_completion_replay() {
         .await
         .expect("artifacts list after replay");
     assert_eq!(listed.artifacts.len(), 1);
+    let inventory = ObjectInventory::new(server.state());
+    let (_, envelope_size) = inventory
+        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+        .await
+        .expect("inventory reads")
+        .envelope
+        .expect("envelope is recorded");
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        u64::try_from(envelope_size).expect("size fits")
+            + u64::try_from(prompt.artifact.len()).expect("size fits"),
+        "the thrice-recorded file and its envelope are each stored once"
+    );
+    assert_eq!(
+        counted_objects(server).await,
+        (u64::try_from(prompt.artifact.len()).expect("size fits"), 1),
+        "the uploaded file counts once at its content length, whatever its replays"
+    );
 
     prompt
         .cards
@@ -6301,6 +6385,7 @@ async fn deleted_objects_survive_completion_replay() {
         card_uid: Some(prompt.card_uid.clone()),
         relative_path: Some("prompt.txt".to_owned()),
         state: ObjectState::Completed,
+        intake: None,
     };
     ObjectInventory::new(server.state())
         .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
@@ -6314,6 +6399,14 @@ async fn deleted_objects_survive_completion_replay() {
     assert!(objects.deleted);
     assert!(objects.files.is_empty());
     assert_eq!(objects.envelope, None);
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        0,
+        "a deleted Card's objects are no longer stored, even after a late completion"
+    );
 
     prompt
         .server
@@ -6622,6 +6715,7 @@ async fn compensation_records_inventory_deletion() {
         card_uid: Some(card_uid.clone()),
         relative_path: Some("a.txt".to_owned()),
         state: ObjectState::Completed,
+        intake: None,
     };
     ObjectInventory::new(server.state())
         .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])

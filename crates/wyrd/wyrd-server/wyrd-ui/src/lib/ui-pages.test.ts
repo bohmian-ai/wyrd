@@ -1029,6 +1029,8 @@ import PullPage from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]
 import { load as loadGithub } from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.server';
 import GithubPage from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.svelte';
 import { load as loadSecrets } from '../routes/t/[tenantKey]/settings/(admin)/secrets/+page.server';
+import { load as loadUsage } from '../routes/t/[tenantKey]/settings/(admin)/usage/+page.server';
+import UsagePage from '../routes/t/[tenantKey]/settings/(admin)/usage/+page.svelte';
 import StoredSecretsPage from '../routes/platform/ui/secrets/+page.svelte';
 import { connectionExecutor, REVIEW } from '$lib/ui-fixtures';
 import { EventEmitter } from 'node:events';
@@ -1367,6 +1369,90 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
   ]);
   // Operator connections refused: named, not shown as none. A public issuer holds no secret.
   expect(data.problems).toMatchObject([{ owner: 'operator', problem: { status: 403 } }]);
+});
+
+test('Usage reads its month once and shows a refusal or outage as a problem, never zero', async () => {
+  vi.useFakeTimers({ now: Date.UTC(2026, 10, 24, 13, 30), toFake: ['Date'] });
+  const report = {
+    meter_version: 1,
+    accounting_start: '2026-11-03T08:00:00Z',
+    retained_from: '2025-10-01T00:00:00Z',
+    granularity: 'day',
+    from: '2026-10-01T00:00:00Z',
+    to: '2026-11-01T00:00:00Z',
+    buckets: [
+      { start: '2026-11-04T00:00:00Z', source: 'traces', bytes: 3_000_000_000, rows: 10, objects: 0 },
+      { start: '2026-11-04T00:00:00Z', source: 'object_content', bytes: 1_000_000_000, rows: 0, objects: 2 }
+    ],
+    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'object_content', 'other_managed'].map((source) => ({
+      source,
+      bytes: source === 'traces' ? 3_000_000_000 : source === 'object_content' ? 1_000_000_000 : 0,
+      rows: 0,
+      objects: 0
+    })),
+    total_bytes: 4_000_000_000,
+    provisional: true,
+    freshness: { last_projected_at: '2026-11-24T13:24:00Z', pending_summaries: 2, oldest_pending_at: '2026-11-24T13:00:00Z' },
+    storage: { stored_bytes: 312_500_000, measured_at: '2026-11-24T13:30:00Z' }
+  };
+  const requested: string[] = [];
+  const answer = (status: number, body: unknown) => (path: string) => {
+    requested.push(path);
+    return status === 200 ? Response.json(body) : new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/problem+json' } });
+  };
+  const visit = async (search: string, api: (path: string) => Response) => {
+    requested.length = 0;
+    const url = new URL(`http://ui.test/t/acme/settings/usage${search}`);
+    return (await loadUsage({ locals: { browserSession: { api: async (_method: string, path: string) => api(path) } }, url } as never)) as { period: { key: string }; periods: { key: string }[] };
+  };
+
+  // One read per page load, bound to the picked UTC month at daily granularity.
+  const data = await visit('?period=2026-10', answer(200, report));
+  expect(requested).toEqual(['/usage?from=2026-10-01T00%3A00%3A00.000Z&to=2026-11-01T00%3A00%3A00.000Z&granularity=day']);
+  expect((await visit('?period=1999-01', answer(200, report))).period.key).toBe('2026-11');
+  expect(requested).toEqual(['/usage?from=2026-11-01T00%3A00%3A00.000Z&to=2026-12-01T00%3A00%3A00.000Z&granularity=day']);
+  expect(data.periods.map(({ key }) => key)).toEqual(['2026-11', '2026-10', '2026-09']);
+
+  const tenant = { key: 'acme', name: 'Acme' };
+  const shown = render(UsagePage, { data: { ...(await visit('', answer(200, report))), tenant } } as never);
+  expect(shown.getByTestId('usage-total')).toHaveTextContent('4.00 GB');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('Counted through 24 Nov 2026, 13:00 UTC · updated 6 min ago');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('2 summaries still being counted');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('Counted from 3 Nov 2026, 08:00 UTC');
+  expect(shown.getByTestId('usage-provisional')).toBeInTheDocument();
+  // Every server source is charted and listed in the server's order, never regrouped.
+  expect(shown.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+    'Traces',
+    'Logs',
+    'Metrics',
+    'Verification evidence',
+    'Gateway capture',
+    'Custom data',
+    'File and artifact uploads',
+    'Other managed data'
+  ]);
+  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(8);
+  expect(decodeURIComponent(shown.getByTestId('usage-csv').getAttribute('href') ?? '')).toContain(
+    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,object_content,1000000000\n'
+  );
+  expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
+  expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');
+  // The accepted data storage holds and the compression are never inferred from ingress.
+  expect(shown.getByTestId('retained').textContent?.match(/Not measured/g)).toHaveLength(2);
+  shown.unmount();
+
+  for (const [status, code, text] of [
+    [403, 'WYRD_PERMISSION_403_DENIED_RBAC', "You can't read usage in this workspace"],
+    [503, 'WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE', 'Usage is unavailable']
+  ] as const) {
+    const refused = render(UsagePage, { data: { ...(await visit('', answer(status, { title: 'x', status, code }))), tenant } } as never);
+    expect(requested).toHaveLength(1);
+    expect(refused.getByTestId('usage-problem')).toHaveTextContent(text);
+    expect(refused.queryByTestId('usage-total')).toBeNull();
+    expect(refused.queryByTestId('usage-csv')).toBeNull();
+    refused.unmount();
+  }
+  vi.useRealTimers();
 });
 
 test('Settings connects and disconnects GitHub once through the host and reads state back', async () => {

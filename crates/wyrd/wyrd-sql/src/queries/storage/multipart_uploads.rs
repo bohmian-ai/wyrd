@@ -448,25 +448,35 @@ pub async fn find_pending_for_dedupe(
 /// and keeps its original `completed_at`. The row lock taken by the update
 /// serializes the two writers.
 ///
+/// Returns the upload's durable `completed_at`, which every replay of the
+/// completion reports unchanged, so the completion's inventory fact is
+/// identical however often it is retried.
+///
 /// # Errors
 /// Returns [`SqlError`] when the update fails or the row is missing, still
 /// initiating, aborted, or failed.
-pub async fn mark_completed(conn: &mut TenantConn<'_>, id: Uuid) -> Result<(), SqlError> {
-    let result = sqlx::query(
+pub async fn mark_completed(
+    conn: &mut TenantConn<'_>,
+    id: Uuid,
+) -> Result<chrono::DateTime<chrono::Utc>, SqlError> {
+    let completed_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         r"
         UPDATE wyrd.storage_multipart_uploads
         SET status = 'completed',
             completed_at = COALESCE(completed_at, now())
         WHERE id = $1
           AND status IN ('pending', 'completed')
+        RETURNING completed_at
         ",
     )
     .bind(id)
-    .execute(&mut **conn.transaction())
+    .fetch_optional(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)?;
 
-    ensure_one_row(result.rows_affected(), "mark upload completed")
+    completed_at.ok_or_else(|| SqlError::Conflict {
+        detail: "mark upload completed affected 0 rows".to_owned(),
+    })
 }
 
 /// Mark a pending upload completed when the owning workflow verified the object.

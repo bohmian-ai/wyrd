@@ -15,6 +15,7 @@
     EmptyState,
     LineChart,
     Sparkline,
+    StackedBars,
     StatusPill,
     StatusMark,
     type ActionIntent,
@@ -48,7 +49,7 @@
     timeseries,
     TRACE,
     VERIFIER
- , REVIEW } from '$lib/ui-fixtures';
+ , REVIEW, STACKED } from '$lib/ui-fixtures';
 
   let drawer = $state(false);
   let actions = $state<Record<string, ActionState>>({});
@@ -401,6 +402,7 @@
       </div>
       <DurationBar ms={4210} max={8420} label="llm.call" />
       <DurationBar ms={843} max={8420} label="tool.search with a long span name that must ellipsize" />
+      <StackedBars label="Accepted ingress per day" {...STACKED} xFormat={(ms) => new Date(ms).toISOString().slice(5, 10)} yFormat={(v) => `${Math.round(v / 1e9)}`} unit="GB" />
       <LineChart
         label="Managed memory in use"
         x={[0, 1, 2, 3, 4, 5].map((i) => Date.UTC(2026, 10, 25, 9, i * 10))}

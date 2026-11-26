@@ -1408,6 +1408,19 @@ export declare class NativeRun {
   write(table: string | undefined | null, rowJson: string): Promise<NativeLifecycleResult>
 }
 
+/** Tenant-scoped usage handle over the shared `wyrd_client` handle. */
+export declare class NativeUsage {
+  /**
+   * Reads the caller tenant's usage for one JSON-encoded `UsageQuery`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the report cannot be serialized; a
+   * malformed query or a server refusal is returned in the result.
+   */
+  read(queryJson: string): Promise<NativeLifecycleResult>
+}
+
 /**
  * A host argument: canonical JSON plus the authoring values standing at
  * positions inside it, each a copy taken when the argument was composed.
@@ -1636,6 +1649,18 @@ export declare class NativeWyrdClient {
    * Never returns a napi error; failures are carried in the result.
    */
   principals(): Promise<NativePrincipalsConnection>
+  /**
+   * Connects one usage handle that calls the server as this client.
+   *
+   * Completes any credential exchange this client requires before
+   * resolving, as `Usage::connect_with` does. A refused or unreachable
+   * exchange is returned as catalog metadata.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  usage(): Promise<NativeUsageConnection>
   /**
    * Rebuilds the handle of execution `id` as this client's principal.
    *
@@ -2125,6 +2150,17 @@ export interface NativeTableConfigResult {
   /** The table config when it was declared or described. */
   config?: NativeTableConfig
   /** Catalog failure when declaration or description failed. */
+  error?: NativeWyrdError
+}
+
+/**
+ * Closed result of connecting one usage handle: the handle or a catalog
+ * error.
+ */
+export interface NativeUsageConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeUsage
+  /** Catalog failure otherwise. */
   error?: NativeWyrdError
 }
 

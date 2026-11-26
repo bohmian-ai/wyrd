@@ -37,6 +37,7 @@ pub mod schema;
 pub mod security;
 pub mod storage;
 pub mod trace;
+pub mod usage;
 pub mod vala;
 pub mod verification;
 

@@ -117,6 +117,23 @@ impl NativeWyrdTestServer {
             .map_err(|error| thrown(env, &error))
     }
 
+    /// Publish every accepted row and record its usage, so a following usage
+    /// read reports it.
+    ///
+    /// Runs the production usage projector, which the pod otherwise runs every
+    /// minute, until every published summary is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `WyrdError`-shaped error when the harness is closed, the rows
+    /// cannot publish, or a summary is still unrecorded after the harness
+    /// bound.
+    #[napi]
+    pub fn project_usage(&self, env: Env) -> Result<()> {
+        self.control(|server| wyrd_runtime::runtime().block_on(server.project_usage()))
+            .map_err(|error| thrown(env, &error))
+    }
+
     /// Bring binding `binding_id`'s schedule cursor to database time, so the
     /// verification runtime schedules its next occurrence now.
     ///

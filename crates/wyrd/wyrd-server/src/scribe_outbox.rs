@@ -92,6 +92,7 @@ use vala_bifrost_redux::tables::traces::project_resource_spans;
 use vala_bifrost_redux::tables::{
     ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
     ExecutionInputsTable, ExecutionOutputsTable, QueryProfilesTable, ResultsTable, SpansTable,
+    UsageHourlyTable,
 };
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
@@ -360,6 +361,23 @@ pub enum ScribeWrite {
         /// sender instead.
         acked: Mutex<Option<oneshot::Sender<()>>>,
     },
+    /// One persisted usage delivery: a tenant's aggregate
+    /// `bifrost.system.usage_hourly` rows, sent as one frame.
+    ///
+    /// The frame is keyed by `delivery`, the identity the projector
+    /// committed before sending, so every resend after a lost
+    /// acknowledgement or a takeover carries the identical rows under the
+    /// identical batch identity and Scribe's batch-id fence absorbs it.
+    UsageDelivery {
+        /// The persisted delivery identity.
+        delivery: Uuid,
+        /// The delivery's aggregate rows, at most one per hour, source, and
+        /// meter version.
+        rows: RecordBatch,
+        /// Fired once Scribe acknowledges the delivery's frame, and only then;
+        /// a refused, unprojectable, or dropped write drops the sender instead.
+        acked: Mutex<Option<oneshot::Sender<()>>>,
+    },
 }
 
 /// One queued execution whose input record Scribe acknowledged. Only the
@@ -584,6 +602,12 @@ impl ScribeWrite {
                 attribution: *attribution,
                 part: Part::Row(row.clone().ok_or("projection")?),
             }]),
+            // The accounting writer owns usage rows; no caller is attributed.
+            Self::UsageDelivery { rows, .. } => Ok(vec![Rows {
+                table: ScribeTable::UsageHourly,
+                attribution: Attribution::unresolved(),
+                part: Part::Batch(rows.clone()),
+            }]),
         }
     }
 
@@ -672,6 +696,7 @@ impl ScribeWrite {
             | Self::Object { .. }
             | Self::ExecutionState { .. }
             | Self::Fenced { .. }
+            | Self::UsageDelivery { .. }
             | Self::Status { .. } => {
                 return None;
             }
@@ -688,9 +713,8 @@ impl ScribeWrite {
 }
 
 /// The destinations the Scribe outbox writes: retained audit history and
-/// executed query profiles, the two
-/// gateway capture tables, the four Verifier tables, and the storage object
-/// inventory.
+/// executed query profiles, the two gateway capture tables, the four Verifier
+/// tables, the storage object inventory, and the tenant usage table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeTable {
     /// `bifrost.system.audit_log`, one row per authorization decision.
@@ -719,11 +743,14 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
+    /// source, and meter version of a usage delivery.
+    UsageHourly,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -735,6 +762,7 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::UsageHourly,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -752,6 +780,7 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
         }
     }
 
@@ -786,6 +815,7 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
         }
     }
 }
@@ -1645,6 +1675,12 @@ impl ScribeSink {
                     Some(payload.result_id().as_uuid())
                 }
                 ScribeWrite::Fenced { batch, .. } => Some(*batch),
+                ScribeWrite::UsageDelivery { delivery, .. } => Some(*delivery),
+                // An object intake travels under its own stable fence, so a
+                // retried completion is absorbed rather than counted again.
+                ScribeWrite::Object { row, .. } => row
+                    .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
+                    .map(crate::components::storage::inventory::ObjectIntake::batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
                 {
@@ -2171,7 +2207,8 @@ impl ScribeSink {
                         if let Some(
                             ScribeWrite::Object { acked, .. }
                             | ScribeWrite::ExecutionState { acked, .. }
-                            | ScribeWrite::Fenced { acked, .. },
+                            | ScribeWrite::Fenced { acked, .. }
+                            | ScribeWrite::UsageDelivery { acked, .. },
                         ) = items.get(position)
                             && let Some(sender) = acked
                                 .lock()
@@ -2252,7 +2289,8 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::Audit(None)
             | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
-            | ScribeWrite::ServerSpans { .. } => None,
+            | ScribeWrite::ServerSpans { .. }
+            | ScribeWrite::UsageDelivery { .. } => None,
         };
         key.map_or(0, |key| {
             let mut hasher = DefaultHasher::new();
@@ -2278,6 +2316,7 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
             ScribeWrite::ExecutionState { checkpoint, .. } => checkpoint.weight(),
             ScribeWrite::ServerSpans { spans, .. } => spans.encoded_len(),
+            ScribeWrite::UsageDelivery { rows, .. } => rows.get_array_memory_size(),
         }
     }
 
@@ -3440,6 +3479,7 @@ mod tests {
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
             state: ObjectState::Completed,
+            intake: None,
         };
         let (sender, acked) = tokio::sync::oneshot::channel();
         let write = ScribeWrite::Object {

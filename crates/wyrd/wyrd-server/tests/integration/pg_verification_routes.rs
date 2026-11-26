@@ -1273,6 +1273,7 @@ async fn file_reuse_requires_completed_file_inventory() {
             relative_path: card_uid.as_ref().map(|_| "doc.json".to_owned()),
             card_uid,
             state: object,
+            intake: None,
         };
     let card_path = format!("{tenant}/cards/{}/doc.json", fixture.service);
     ObjectInventory::new(state)

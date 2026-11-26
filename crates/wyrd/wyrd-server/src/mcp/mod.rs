@@ -74,6 +74,8 @@ mod operators;
 mod principals;
 #[cfg(feature = "test-support")]
 pub mod probe;
+/// Tenant usage over MCP.
+mod usage;
 mod verification;
 
 /// The only MCP protocol revision Wyrd serves.
@@ -172,7 +174,7 @@ impl WyrdMcpHandler {
     /// Ordinary startup — production and an ordinary `WyrdTestServer` alike —
     /// advertises the three read-only Bifrost tools, the read-only principal
     /// credential listing, the Card, Verification, Operator connection and
-    /// GitHub connection read tools, and the gateway tools, whose replacement and delete
+    /// GitHub connection read tools, the usage read, and the gateway tools, whose replacement and delete
     /// operations require explicit gateway write or delete scopes at dispatch.
     /// Principal write tools are per caller and the test-support probe is
     /// opt-in, so neither belongs here.
@@ -184,6 +186,7 @@ impl WyrdMcpHandler {
         catalog.extend(operators::descriptors_unscoped());
         catalog.extend(github::descriptors_unscoped());
         catalog.extend(gateway::descriptors_unscoped());
+        catalog.extend(usage::descriptors());
         catalog.push(guide::descriptor());
         catalog
     }
@@ -498,6 +501,13 @@ impl WyrdMcpHandler {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation.
                 self.mcp_github(name, caller, request.arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            usage::READ => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited by the read.
+                self.mcp_usage(caller, request.arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }

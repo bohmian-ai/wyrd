@@ -746,3 +746,176 @@ async fn platform_diagnostics_expire_under_their_deployment_horizon() {
         "a tenant's own spans stay retained and accept no horizon: {view}"
     );
 }
+
+/// Records one `custom_data` usage summary of `bytes` for the hour `at` in
+/// `tenant`'s accounting, as a late publication would, and projects it.
+///
+/// # Panics
+/// Panics when the contribution cannot be inserted or projected.
+async fn record_usage(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+    at: DateTime<Utc>,
+    bytes: u64,
+) {
+    let operator = server
+        .state()
+        .postgres
+        .operator_pool()
+        .expect("the pod owns an operator pool");
+    sqlx::query(
+        "INSERT INTO vala.usage_contributions \
+           (data_tenant_id, node_id, writer_epoch, wal_lsn_min, wal_lsn_max, meter_version, entries) \
+         VALUES ($1, $2, 1, 1, 1, 1, $3)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(uuid::Uuid::now_v7())
+    .bind(json!([{
+        "hour_start_micros": at.timestamp_micros(), "source": "custom_data",
+        "bytes": bytes, "rows": 1, "objects": 0
+    }]))
+    .execute(operator.pool())
+    .await
+    .expect("the contribution records");
+    server
+        .project_usage()
+        .await
+        .expect("the summary is recorded");
+}
+
+/// The tenant's `custom_data` bytes over the UTC day holding `at`, read over
+/// HTTP by `jwt`, and the report's `retained_from`.
+///
+/// # Panics
+/// Panics when the read is refused or its body is malformed.
+async fn usage_on(server: &WyrdTestServer, jwt: &str, at: DateTime<Utc>) -> (u64, NaiveDate) {
+    let from = at.date_naive();
+    let uri = format!(
+        "/v1/usage?from={from}T00:00:00Z&to={}T00:00:00Z",
+        from + TimeDelta::days(1)
+    );
+    let (status, report) = call(server, jwt, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let bytes = report["totals"]
+        .as_array()
+        .expect("totals")
+        .iter()
+        .find(|total| total["source"] == "custom_data")
+        .and_then(|total| total["bytes"].as_u64())
+        .expect("a custom_data total");
+    let retained_from = report["retained_from"]
+        .as_str()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .expect("retained_from")
+        .date_naive();
+    (bytes, retained_from)
+}
+
+/// The UTC day `months` calendar months before now.
+fn months_ago(months: u32) -> NaiveDate {
+    Utc::now()
+        .checked_sub_months(chrono::Months::new(months))
+        .expect("the instant is representable")
+        .date_naive()
+}
+
+/// Usage history keeps 13 calendar months by default, longer by a tenant's
+/// policy, never shorter, and Forge expires its old partitions (REQ-016
+/// through REQ-031).
+///
+/// One hour of usage 14 months old and one a day old are recorded and
+/// promoted. With no policy the read serves from the day 13 months back, so
+/// the old hour is not served. A 12-month horizon is refused below the
+/// minimum; a 24-month one serves the old hour again, read exactly. Once the
+/// policy is cleared, the leader's maintenance pass expires the old
+/// partition: storing 24 months again no longer finds it, while the recent
+/// hour still reads exactly.
+///
+/// # Panics
+/// Panics when the pod cannot start, a call is not answered as expected, or a
+/// read differs.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn usage_history_keeps_thirteen_months_by_default_and_longer_by_policy() {
+    let cluster = WyrdTestCluster::start_with_embedded_forge_observer()
+        .await
+        .expect("one bound embedded Bifrost pod starts");
+    cluster.lead_forge_for_test().await;
+    let observer = cluster
+        .forge_completion_observer()
+        .expect("the journey pod carries a Forge completion observer");
+    let server = cluster.server(0).expect("the embedded pod is running");
+    let tenant = cluster.data_tenant_id();
+    let admin = user(server, tenant, "usage-retention-admin", &["admin"]).await;
+    let hour = |at: DateTime<Utc>| {
+        chrono::DurationRound::duration_trunc(at, TimeDelta::hours(1)).expect("the hour truncates")
+    };
+    let old = hour(
+        Utc::now()
+            .checked_sub_months(chrono::Months::new(14))
+            .expect("the instant is representable"),
+    );
+    let recent = hour(Utc::now() - TimeDelta::days(1));
+    record_usage(server, tenant, old, 40).await;
+    record_usage(server, tenant, recent, 2).await;
+    crate::live_rewrite::drain_forge_backlog(&cluster, &observer, &[tenant]).await;
+
+    let before = months_ago(13);
+    let (bytes, retained_from) = usage_on(server, &admin, old).await;
+    assert!(
+        retained_from == before || retained_from == months_ago(13),
+        "no policy serves from the day 13 months back, not {retained_from}"
+    );
+    assert_eq!(
+        bytes, 0,
+        "the 14-month-old hour is past the default history"
+    );
+    assert_eq!(usage_on(server, &admin, recent).await.0, 2);
+
+    let policy_uri = "/v1/bifrost/tables/bifrost.system/usage_hourly/expiration";
+    let (status, refused) = call(
+        server,
+        &admin,
+        "PUT",
+        policy_uri,
+        Some(json!({ "horizon": { "amount": 12, "unit": "months" } })),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM")
+        ),
+        "{refused}"
+    );
+    let longer = json!({ "horizon": { "amount": 24, "unit": "months" } });
+    let (status, stored) = call(server, &admin, "PUT", policy_uri, Some(longer.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let (bytes, retained_from) = usage_on(server, &admin, old).await;
+    assert!(
+        retained_from <= months_ago(24),
+        "a 24-month policy serves from 24 months back, not {retained_from}"
+    );
+    assert_eq!(bytes, 40, "longer history serves the old hour exactly");
+
+    let (status, cleared) = call(server, &admin, "DELETE", policy_uri, None).await;
+    assert!(status.is_success(), "{cleared}");
+    let passes = server.completed_forge_scheduler_passes_for_test();
+    server.request_forge_maintenance_pass_for_test();
+    server
+        .wait_for_forge_scheduler_passes_for_test(passes + 1)
+        .await;
+    let (status, stored) = call(server, &admin, "PUT", policy_uri, Some(longer)).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(
+        usage_on(server, &admin, old).await.0,
+        0,
+        "the default history's maintenance pass expired the old partition"
+    );
+    assert_eq!(
+        usage_on(server, &admin, recent).await.0,
+        2,
+        "the recent hour is retained"
+    );
+}

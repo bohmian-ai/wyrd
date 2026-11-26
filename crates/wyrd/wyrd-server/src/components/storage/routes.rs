@@ -32,7 +32,7 @@ use crate::components::auth::Caller;
 use crate::components::cards::routes::{authorize_card_objects, authorize_card_uid};
 use crate::components::cards::service::card_file;
 use crate::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
+    ObjectFact, ObjectIntake, ObjectInventory, ObjectOrigin, ObjectState,
 };
 use crate::components::verification::service::VerificationControl;
 use crate::http::error::WyrdErrorResponse;
@@ -262,32 +262,20 @@ async fn complete(
     )
     .await?;
     let stored = &response.stored;
-    let (origin, card_uid, relative_path) = match owner {
+    let fact = match owner {
         UploadOwner::Card(card_uid) => {
-            let path =
-                wyrd_storage::tenant_path::validate(&stored.storage_path, caller.data_tenant_id)
-                    .map_err(|error| {
-                        WyrdError::internal(format!("completed object path: {error}"))
-                    })?;
-            (
-                ObjectOrigin::CardFile,
-                Some(card_uid),
-                Some(path.relative_path),
-            )
+            completed_card_file(&state, caller.data_tenant_id, &upload_id, stored, card_uid)?
         }
-        UploadOwner::File => (ObjectOrigin::FileUpload, None, None),
+        UploadOwner::File => completed_file(&state, &upload_id, stored)?,
     };
-    let mut fact = completed_file(&state, &upload_id, stored)?;
-    fact.origin = origin;
-    fact.card_uid = card_uid;
-    fact.relative_path = relative_path;
     ObjectInventory::new(&state)
         .record(caller.data_tenant_id, caller.attribution(), &[fact])
         .await?;
     Ok(Json(response))
 }
 
-/// The inventory fact of upload `upload_id`'s completed File `stored`.
+/// The inventory fact of upload `upload_id`'s completed File `stored`: the
+/// upload's intake, which usage counts once.
 ///
 /// # Errors
 /// Returns an internal error when the stored size overflows.
@@ -309,7 +297,36 @@ pub(crate) fn completed_file(
         card_uid: None,
         relative_path: None,
         state: ObjectState::Completed,
+        intake: Some(ObjectIntake {
+            id: upload_id.to_string(),
+            accepted_at: stored.created_at,
+        }),
     })
+}
+
+/// The inventory fact of upload `upload_id`'s completed Card file `stored`.
+///
+/// The completion route and Card activation both complete Card uploads and
+/// both record through this one constructor, so either completion yields the
+/// identical intake row and Scribe's intake fence absorbs the other.
+///
+/// # Errors
+/// Returns an internal error when the stored path is not `tenant`'s or the
+/// stored size overflows.
+pub(crate) fn completed_card_file(
+    state: &AppState,
+    tenant: wyrd_spec::DataTenantId,
+    upload_id: &UploadId,
+    stored: &wyrd_spec::storage::StoredObjectRef,
+    card_uid: wyrd_spec::ids::CardUid,
+) -> Result<ObjectFact, WyrdError> {
+    let path = wyrd_storage::tenant_path::validate(&stored.storage_path, tenant)
+        .map_err(|error| WyrdError::internal(format!("completed object path: {error}")))?;
+    let mut fact = completed_file(state, upload_id, stored)?;
+    fact.origin = ObjectOrigin::CardFile;
+    fact.card_uid = Some(card_uid);
+    fact.relative_path = Some(path.relative_path);
+    Ok(fact)
 }
 
 /// Abort an upload and release its pending storage state.

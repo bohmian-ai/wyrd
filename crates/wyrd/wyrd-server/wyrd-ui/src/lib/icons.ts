@@ -19,6 +19,7 @@ export const ICONS = {
   integrations: 'M9 3v6M15 3v6M6 9h12v3a6 6 0 0 1-12 0zM12 18v3',
   gateway: 'M4 12h4l2-6 4 12 2-6h4',
   expiration: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2',
+  usage: 'M4 20V10M10 20V4M16 20v-7M22 20H2',
   overview: 'M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z',
   workspaces: 'M3 7h18v13H3zM8 7V4h8v3',
   providers: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2c3 3 3 17 0 20M12 2c-3 3-3 17 0 20',

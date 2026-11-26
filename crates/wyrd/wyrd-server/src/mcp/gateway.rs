@@ -211,6 +211,15 @@ fn gated() -> Vec<(Tool, Permission)> {
             Permission::gateway_read(),
         ),
         (
+            GET_CAPTURE,
+            "Get gateway capture policy",
+            "Read this tenant's effective gateway payload capture policy and its version. \
+             Requires gateway read permission.",
+            literal(NO_INPUT),
+            Effect::Read,
+            Permission::gateway_read(),
+        ),
+        (
             GET_STATUS,
             "Get gateway status",
             "Read this tenant's price catalog freshness, analytics and enforcement prices in \
@@ -219,15 +228,6 @@ fn gated() -> Vec<(Tool, Permission)> {
              replica's enforcement owners hold them. Consumption is approximate across replicas \
              and labelled with its refresh time; null means unknown. Requires gateway read \
              permission.",
-            literal(NO_INPUT),
-            Effect::Read,
-            Permission::gateway_read(),
-        ),
-        (
-            GET_CAPTURE,
-            "Get gateway capture policy",
-            "Read this tenant's effective gateway payload capture policy and its version. \
-             Requires gateway read permission.",
             literal(NO_INPUT),
             Effect::Read,
             Permission::gateway_read(),

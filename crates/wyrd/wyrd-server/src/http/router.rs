@@ -34,6 +34,7 @@ use crate::components::platform::{
 };
 use crate::components::principals::principals_router;
 use crate::components::storage::storage_router;
+use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::authenticate::{
@@ -87,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(identity_router())
         .merge(gateway_router())
         .merge(github_router())
+        .merge(usage_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_tenant_authenticated,

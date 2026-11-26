@@ -88,6 +88,7 @@ import {
   RecordDetail,
   RecordTable,
   Sparkline,
+  StackedBars,
   StatStrip,
   TraceWaterfall,
   StatusPill,
@@ -185,6 +186,7 @@ import {
   logs,
   observeAnswer,
   RANGE,
+  STACKED,
   registered,
   repositories,
   series,
@@ -215,6 +217,23 @@ function recording(answer: (request: WireRequest) => WireResult | Promise<WireRe
   };
   return { executor, calls };
 }
+
+test('stacked bars pair colour with pattern, skip uncounted slots and keep one series shown', async () => {
+  const bars = render(StackedBars, { label: 'Accepted ingress', ...STACKED, xFormat: String, yFormat: String, unit: 'GB' });
+  const slots = () => bars.container.querySelectorAll('svg[role=img] g');
+  expect(slots()).toHaveLength(5);
+  expect(bars.container.querySelectorAll('rect.partial')).toHaveLength(2);
+  const fills = [...bars.container.querySelectorAll('.legendbtn rect')].map((rect) => rect.getAttribute('fill'));
+  expect(new Set(fills).size).toBe(3);
+  const [traces, logs, objects] = bars.getAllByRole('button');
+  await fireEvent.click(traces);
+  await fireEvent.click(logs);
+  await fireEvent.click(objects);
+  expect(objects).toHaveAttribute('aria-pressed', 'true');
+  expect(traces).toHaveAttribute('aria-pressed', 'false');
+  expect(bars.container.querySelectorAll('svg[role=img] rect.seg')).toHaveLength(1);
+  bars.unmount();
+});
 
 test('a facet rail reads every facet in one ranked grouping-set aggregate', async () => {
   const column = (name: string, data_type: string) => ({ name, data_type, nullable: true });

@@ -80,6 +80,14 @@ import type {
   GithubPullRequestReviewRequest,
   GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
+  UsageBucket,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
@@ -192,6 +200,7 @@ type NativeCards = import("../index.cjs").NativeCards;
 type NativeOperatorConnections = import("../index.cjs").NativeOperatorConnections;
 type NativeEvidence = import("../index.cjs").NativeEvidence;
 type NativeGithubConnection = import("../index.cjs").NativeGithubConnection;
+type NativeUsage = import("../index.cjs").NativeUsage;
 type NativePrincipals = import("../index.cjs").NativePrincipals;
 type NativeGateway = import("../index.cjs").NativeGateway;
 type NativeWyrdClient = import("../index.cjs").NativeWyrdClient;
@@ -284,6 +293,14 @@ export type {
   GithubPullRequestReviewRequest,
   GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
+  UsageBucket,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
@@ -2325,6 +2342,51 @@ export class GithubConnection {
     return lifecycleValue<GithubPullRequestReviewResponse>(
       await this.#native.reviewPullRequest(request.host, request.repository_id, request.number, idempotencyKey),
     );
+  }
+}
+
+/**
+ * Tenant usage client over the shared Rust handle: the caller tenant's
+ * accepted logical bytes by hour or day and source, with how current they
+ * are. Failures throw a structured {@link WyrdError}.
+ */
+export class Usage {
+  readonly #native: NativeUsage;
+
+  private constructor(native: NativeUsage) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect a usage client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The usage client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Usage> {
+    const connection = await wyrdClientNative(clientOf(options)).usage();
+    return new Usage(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * Read the caller tenant's usage over a range; requires `usage:read`.
+   *
+   * @param query - The UTC range, widened to whole buckets, and its
+   * `granularity` (`day` when omitted).
+   * @returns Exact totals per bucket and source, the meter version,
+   * accounting start, retention start, freshness and whether the totals may
+   * still grow.
+   * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a malformed or
+   * over-long range, `WYRD_PERMISSION_403_DENIED_RBAC` without `usage:read`,
+   * or `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when accounting cannot
+   * be read.
+   */
+  async read(query: UsageQuery): Promise<UsageReport> {
+    return lifecycleValue<UsageReport>(await this.#native.read(JSON.stringify(query)));
   }
 }
 

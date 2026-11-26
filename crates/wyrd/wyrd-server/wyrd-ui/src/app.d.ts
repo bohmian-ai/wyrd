@@ -15,6 +15,10 @@ declare global {
       sessionProblem: WyrdProblem | null;
       tenant?: TenantContext;
     }
+    /** adapter-node's incoming request; absent outside the Node server. */
+    interface Platform {
+      req: import('node:http').IncomingMessage;
+    }
     interface Error extends WyrdProblem {
       message: string;
     }

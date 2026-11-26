@@ -239,6 +239,7 @@ async fn query_rows(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(60_000),
+            profile: false,
         })
         .await
         .expect("the public query starts");
@@ -449,6 +450,7 @@ async fn assert_empty_table_reads_cleanly(server: &wyrd_testing::WyrdTestServer)
             params: Vec::new(),
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(60_000),
+            profile: false,
         })
         .await
         .expect("empty public query starts");
@@ -575,6 +577,7 @@ async fn scribe_undialable_private_peer_degrades_live_coverage() {
             params: Vec::new(),
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(5_000),
+            profile: false,
         })
         .await
         .expect("a known live loss does not refuse the query");
@@ -1089,6 +1092,7 @@ async fn read_correlation(
             params: Vec::new(),
             sql: sql.clone(),
             deadline_ms: Some(120_000),
+            profile: false,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
@@ -1759,6 +1763,7 @@ async fn mixed_runtime_specifications_preserve_rows_and_pins() {
             params: Vec::new(),
             sql: format!("SELECT value FROM {table}"),
             deadline_ms: Some(120_000),
+            profile: false,
         })
         .await
     {
@@ -1908,6 +1913,7 @@ async fn attributed_documents(
                  FROM {table} ORDER BY value"
             ),
             deadline_ms: Some(120_000),
+            profile: false,
         })
         .await
         .expect("the public query starts");

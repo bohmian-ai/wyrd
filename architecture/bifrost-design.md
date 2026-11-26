@@ -1201,6 +1201,56 @@ publishes nothing: staged members below their object target stay staged, and
 the next process on that staging volume restores and publishes them. Unsettled work retains exact replay evidence. Shutdown
 never deletes WAL or staged files merely to meet a deadline.
 
+### Ingress accounting
+
+The persistence CPU lane meters each frozen generation before encoding: meter
+version 1 counts logical bytes of accepted values (declared widths, content
+lengths, expanded encodings, compact canonical Variant JSON of the
+reconstructed value, shredded or not) by UTC
+`wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
+table itself are excluded. Object completion meters accepted content length
+through the same outbox → memtable path: an inventory row with an intake
+identity counts its content once, and Scribe's batch fence absorbs a replayed
+completion within its receipt retry history. Each retained Gateway capture object stages its own `gateway_capture`
+inventory row whose intake is the call and digest. The append path gains no traversal,
+lock, send, WAL field, SQL or wait.
+
+The summary is stored in the staged record (`usage`, absent for records staged
+before metering, which add no backfill) and so survives WAL retirement and
+restart. A claim combines its members' summaries once. The publication
+transaction inserts one `vala.usage_contributions` row keyed by tenant, node,
+writer epoch and WAL LSN range; a reconciled or recovered replay inserts
+nothing and only checks that a still-pending contribution is identical.
+Compaction and other rewrites never write contributions.
+
+The background `UsageProjector` takes due tenants oldest first and claims one
+leased delivery per tenant (at most 4,096 grouped rows and 1 MiB, an oversized
+contribution alone). It writes the delivery through `ScribeWrite::UsageDelivery`
+into append-only `bifrost.system.usage_hourly` under the delivery id, and resolves
+the custody rows after the write is acknowledged. A lapsed lease is taken over
+with the identical id and rows. The delivery id is the Scribe batch identity,
+so the existing batch fence absorbs a resend or takeover. A stale offer
+arriving after its receipt was cleaned appends exact duplicate rows; reads sum
+each `delivery_id`'s rows once, so it still counts once. One tenant's retry never blocks another. Receipt
+cleanup keeps a usage receipt while its delivery is unresolved. Late deltas
+land in their original hour.
+
+`UsageReports::read` authorizes `usage:read`, runs one grouped Oracle query
+over `usage_hourly`. The query is bounded by the requested range and the
+retained-from bound, both bound as parameters, and it
+reads only the caller tenant's own physical table binding. It reads accounting start and the tenant's backlog
+freshness on an RLS tenant connection. In parallel, it measures stored bytes:
+the alive data files of each table's current Iceberg snapshot, read through one
+cut statement for every table and the shared metadata and manifest caches, plus
+completed, undeleted objects in `bifrost.storage.objects`. Missing accounting is reported
+as pending backlog, never as zero. `usage_hourly` declares tenant-owned
+expiration with a 13-calendar-month default and minimum, so a tenant
+administrator may keep longer history and Forge background expiration removes
+its whole daily partitions past the effective cutoff. The retained-from bound
+is the start of the UTC day holding that cutoff, which `PostgreSQL` derives from
+the tenant's stored horizon in the backlog transaction, so a read never serves
+an expired hour as zero.
+
 ## Query: Oracle
 
 ### Immutable planning and source authority
@@ -1242,6 +1292,18 @@ integrated system can execute. Planning, codec, and worker incompatibilities
 return a stable structured failure. Representative end-to-end queries prove
 scan/filter/projection, grouped aggregation, join, sort/limit, exchange, and
 spill behavior without claiming exhaustive operator coverage.
+
+A Service-scoped read (saved analytics executed against one exact Service
+version) carries a resolved population. Before optimization Oracle places a
+filter directly on every scan, including scans inside views, joins, CTEs and
+subqueries: a row belongs when its `workload_card_uid` is the exact Service
+UID or its `subject_card_uid` is one of the Service's directly declared exact
+component UIDs, applied as one predicate over whichever of the two columns
+the table carries. A scan of a table with neither column
+refuses the whole read with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`
+rather than returning unscoped rows. The filter only narrows what table
+authority and verification row visibility already admit; caller SQL cannot
+widen it, and a read without a population is unchanged.
 
 ### Variant SQL
 
@@ -1697,6 +1759,29 @@ terminal of the one public query operation. The public
 query deadline range is `1..=u32::MAX` milliseconds across Rust, HTTP, gRPC,
 Python, TypeScript, and MCP.
 
+A query request may set `profile`. The query still runs once on its normal
+path; its terminal then carries one `QueryExecutionProfile` snapshotted from
+that execution's own root after the leader settles it: Oracle's measured
+phases, distributed stages, every executed operator with its summed metrics
+and planner row estimate, child-to-parent row edges, and coverage that names
+each gap (`not_completed`, `distributed_metrics_unavailable`, `node_limit`).
+Expressions render with every literal, and so every bind, replaced by `?`; scan
+locators and pushed predicates never render. The profile also lists the source
+permissions the execution's reads relied on. Oracle owns recording: once an
+attempt is classified, its profile is finished exactly once, on the terminal
+or on a failure before the stream opens, and handed to the
+`OracleBuildConfig.profiles` recorder, which the server wires to the process
+Scribe outbox as one `bifrost.system.query_profiles` row keyed by request id.
+Recording never blocks or fails the query, and a lost write is counted like any
+outbox loss; a run whose recording was lost reopens as
+`WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND`. `bifrost.system.query_profiles` is
+readable only by SYSTEM. Reopening by request id never reruns the query: the
+server reads one row as SYSTEM with a request-id bloom predicate and a
+`recorded_at` lower bound of `bifrost.oracle.query_profile_retention_days`
+(default 7), so an older profile is not found even before physical expiry,
+which the generic background expiration owner removes. Reopen authority is in
+[Resource and retained-data visibility](wyrd-security-posture.md#resource-and-retained-data-visibility).
+
 `bifrost.system.audit_log` is the authoritative retained audit history. Every
 audit event is staged in memory on the process Scribe outbox, whose one
 logical dispatcher cuts each tenant's writes into its fixed producer lanes keyed by
@@ -1779,8 +1864,9 @@ Scribe hot-promotion debt is the one durable scheduling input: a new leader
 and every heartbeat read outstanding `file_list` promotion debt, so a
 promotion lost with a dead leader is recovered by its successor. An hourly
 leader timer runs maintenance for tables that joined its sets through a commit
-since the term began: manifest rewrite for opted-in tables, then snapshot
-expiry, then expired-object and never-published orphan cleanup. A failure on
+since the term began: partition expiry for every table with a horizon in
+force, manifest rewrite for opted-in tables, then snapshot expiry, then
+expired-object and never-published orphan cleanup. A failure on
 one table is logged and the pass continues. Durable task rows record attempt
 evidence and recovery; retryable rows are reclaimed with tenant-fair
 admission, but no durable queue decides what runs next.
@@ -1988,6 +2074,30 @@ while it is current, so the snapshot cannot expire before the query's deadline.
 The leader plans an expiry task only when some replaced snapshot is already
 past the window, so a quiet table is rechecked every pass and every planned
 task changes the table.
+Partition expiry removes old live table data; it is a separate Forge task
+kind (`partition_expiry`) beside snapshot expiry and reuses its claim, fence,
+attempt and settlement. Each table declares its eligibility in its definition:
+retained (the default for built-ins), tenant-configured with an optional
+minimum and default horizon, or deployment-configured. Datasets are
+tenant-configured with no default. A tenant administrator stores a horizon in
+whole UTC days or calendar months in `vala.table_expiration_policies` under
+tenant RLS; a table with no policy and no declared default is retained, and
+storing or clearing a policy deletes nothing. Every pass the leader lists, in
+one operator statement, the tables with a horizon in force, so quiet tables
+and late-promoted files are revisited without new writes. It selects from the
+live snapshot's manifests, skipping a manifest whose earliest time partition
+ends after the cutoff, and a data file is eligible only when its whole time
+partition, resolved from its own spec, ends at or before the cutoff; a
+straddling partition stays even when its rows are older. Unpromoted Scribe
+files are not in the snapshot and stay in custody. Under the claim the worker
+re-reads the policy and declaration and applies the earlier of the planned and
+current cutoffs, so a cleared or lengthened policy narrows or cancels the
+removal. The commit is one metadata-only `overwrite` snapshot that deletes data
+files and writes none. The removed objects stay readable through the snapshot
+retention window and are reclaimed by snapshot expiry and expired-object
+cleanup below. Expiry never runs on, or adds a lookup to, ingest, Scribe
+admission or group commit, or query; partition granularity may keep rows
+longer than the horizon.
 Snapshot expiration preserves active refs, unresolved attempts, reconciliation
 evidence, and the lineage snapshot referenced by the branch head. Orphan GC deletes only
 objects proven unreferenced and outside every active or uncertain attempt.
@@ -2196,7 +2306,11 @@ batch as a counted loss.
 The surface includes:
 
 - table creation/registration and describe under `/v1/bifrost/tables`, returning
-  resolved schema/layout, immutable table identity and `table_version`;
+  resolved schema/layout, immutable table identity and `table_version`. Describe
+  classifies columns: `user_fields` are the table's own, `correlation_fields`
+  the writer's `subject_card_uid`/`run_id` inputs, and `envelope_fields` all
+  seven managed columns in stored order, so a reader groups the envelope from
+  the answer rather than a client-side list;
 - authorized `PATCH /v1/bifrost/tables/{namespace}/{name}` with
   `expected_table_version`, optional partial layout, nullable custom-column
   additions and stable-ID custom renames. Validate the complete result; omitted
@@ -2270,7 +2384,8 @@ cursor or consumes the selected pending group generation. A runner that
 still finds the record unreadable retries it as evidence unavailable.
 `bifrost.storage.objects` is the one completed-object inventory:
 each Card file completion, Card envelope write, and Card deletion stages one
-row, keyed by `storage_path` and bound to its Card through `subject_card_uid`
+row (a retained Gateway capture object also stages a `gateway_capture` row,
+unreserved and unwaited like its capture record), keyed by `storage_path` and bound to its Card through `subject_card_uid`
 and `relative_path`, and a deletion row dominates every completion of that
 Card, earlier or later. Each row is staged on its own reserved outbox slot,
 so audit traffic cannot shed it. A completion returns only after Scribe
@@ -2296,7 +2411,10 @@ other table, and for the reserved system tenant unless the table is
 permission governs every column, including GenAI fields stored on trace spans,
 except that any use of `bifrost.gateway.calls` request or response payload
 columns, including predicates, also requires explicit gateway payload-read
-permission. Gateway records retain their deployment boundary. Audit history
+permission. `bifrost.gateway.calls` holds one row per terminal call whatever the
+capture policy, so outcome, refusal, timing, attempts, usage and both
+valuations read under the table grant alone; its payload columns are null when
+nothing was captured. Gateway records retain their deployment boundary. Audit history
 requires explicit tenant audit read; a table grant alone is insufficient for
 these protected records.
 
@@ -2377,3 +2495,20 @@ binds a tenant. Its canonical row is UUID
 `Wyrd System`, status `active`, and `deleted_at IS NULL`. Provisioning and boot
 verification fail closed on conflicting identity or attributes. Unverified
 payload bytes can never select an audit tenant.
+
+The system owner physically owns exactly two tables: `bifrost.system.audit_log`
+for those security decisions, and `bifrost.traces.spans` for the server's safe
+self-collected diagnostics (`WYRD_SELF_COLLECT_SERVER_TRACES`). Every other
+binding refuses the system owner. Diagnostics reach Scribe only through the
+process outbox, as single-span projection-version-1 records of at most 4 KiB
+under an independent 2,048-span producer cap; a full, oversized or unavailable
+recording is dropped and counted, never awaited by a request. A Scribe pod
+revalidates each peer-submitted system-owner spans frame against the closed
+diagnostic policy before admitting it. Oracle reads the system owner only for
+`bifrost.traces.spans`, only under the platform telemetry SYSTEM read authority,
+and never for a token caller; follower assignments for any other system-owner
+table are refused. Platform reads apply a seven-day visibility window whatever
+physical cleanup has done. Physical expiry is Forge partition expiry under a
+deployment-owned seven-day horizon declared for the system owner's
+`bifrost.traces.spans` binding alone; every tenant's spans keep the table's
+retained declaration and accept no policy.

@@ -26,9 +26,17 @@ use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// Card binding, null for an object no Card owns. `state` is a
 /// [`ObjectState`] spelling: a `deleted` row records the existing lifecycle's
 /// deletion of every object of its subject Card and dominates any completion row, earlier or replayed
-/// later. `recorded_at` is the server's recording instant. Only the server
+/// later. `intake_id` is the stable identity of the object's one logical
+/// intake, set only by the completion owner that accepted its bytes, and null
+/// on a reconciliation, envelope-free reconstruction, or deletion row; the
+/// usage meter counts an object's content once, from its intake row.
+/// `recorded_at` is the server's recording instant. Only the server
 /// writes the table; Gate refuses public appends.
 pub struct ObjectsTable;
+
+/// The `intake_id` column: the object's stable logical intake identity, null
+/// on any row that does not record new intake.
+pub const INTAKE_ID: &str = "intake_id";
 
 /// Where a recorded object came from; descriptive only, never an
 /// authorization grant.
@@ -42,6 +50,8 @@ pub enum ObjectOrigin {
     CardEnvelope,
     /// A private browser RUM source map.
     RumSource,
+    /// Binary content a Gateway capture policy retained from a call.
+    GatewayCapture,
 }
 
 impl ObjectOrigin {
@@ -53,6 +63,7 @@ impl ObjectOrigin {
             Self::FileUpload => "file_upload",
             Self::CardEnvelope => "card_envelope",
             Self::RumSource => "rum_source",
+            Self::GatewayCapture => "gateway_capture",
         }
     }
 
@@ -64,6 +75,7 @@ impl ObjectOrigin {
             Self::FileUpload,
             Self::CardEnvelope,
             Self::RumSource,
+            Self::GatewayCapture,
         ]
         .into_iter()
         .find(|origin| origin.as_str() == stored)
@@ -117,6 +129,7 @@ impl DomainTable for ObjectsTable {
             utf8("origin", false),
             utf8("relative_path", true),
             utf8("state", false),
+            utf8(INTAKE_ID, true),
             ts_us_utc("recorded_at", false),
         ])
     }

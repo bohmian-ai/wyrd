@@ -68,3 +68,11 @@ test('a disabled sign-in method keeps its own refusal rather than becoming a per
   expect(refused.status).toBe(403);
   expect(refused.details).toEqual({});
 });
+
+test('an analytics refusal keeps only the structural details its remediation names', () => {
+  const conflict = { ...problem('analyticsConflict'), detail: 'secret', details: { current_revision: 3, sql: 'SELECT secret' } };
+  expect(safeProblem(conflict)).toEqual({ ...problem('analyticsConflict'), details: { current_revision: 3 } });
+  const dependency = { ...problem('analyticsPrivateDependency'), details: { dependencies: ['a'], recipient: 'b' } };
+  expect(safeProblem(dependency).details).toEqual({ dependencies: ['a'] });
+  expect(safeProblem({ ...problem('analyticsNotFound'), details: { id: 'x' } })).toEqual(problem('analyticsNotFound'));
+});

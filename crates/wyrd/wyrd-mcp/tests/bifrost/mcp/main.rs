@@ -1,3 +1,5 @@
+/// An agent saves, revises and runs saved analytics over `/mcp`.
+mod analytics;
 mod connectivity;
 mod discovery;
 mod gateway;
@@ -6,4 +8,6 @@ mod github;
 mod operators;
 mod principals;
 mod query;
+/// An agent reads its tenant's usage over `/mcp`.
+mod usage;
 mod verification;

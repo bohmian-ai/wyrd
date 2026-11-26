@@ -159,6 +159,19 @@ class WyrdTestServer:
         """
         ...
 
+    def project_usage(self) -> None:
+        """Publish every accepted row and record its usage, so a following usage read reports it.
+
+        Runs the server's usage projector, which otherwise runs every minute,
+        until every published summary is recorded.
+
+        Raises:
+            WyrdError: Outside the context manager, when the rows cannot
+                publish, or when a summary is still unrecorded after the
+                harness bound.
+        """
+        ...
+
     def flush_bifrost(self, to: Literal["memtable", "staged", "published"] = "published") -> None:
         """Move every accepted Bifrost row as far as ``to``, then confirm it is there.
 

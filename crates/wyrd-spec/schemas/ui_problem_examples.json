@@ -1,4 +1,49 @@
 {
+  "analyticsArchived": {
+    "code": "WYRD_ANALYTICS_409_ASSET_ARCHIVED",
+    "detail": "Analytics asset is archived",
+    "details": {},
+    "remediation": "Existing references keep working. Copy the archived revision to a new asset and reference the copy instead.",
+    "status": 409,
+    "title": "Analytics asset is archived",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_ASSET_ARCHIVED"
+  },
+  "analyticsConflict": {
+    "code": "WYRD_ANALYTICS_409_REVISION_CONFLICT",
+    "detail": "Analytics asset revision conflict",
+    "details": {},
+    "remediation": "Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy.",
+    "status": 409,
+    "title": "Analytics asset revision conflict",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_REVISION_CONFLICT"
+  },
+  "analyticsInvalid": {
+    "code": "WYRD_ANALYTICS_400_INVALID_DEFINITION",
+    "detail": "Invalid analytics definition",
+    "details": {},
+    "remediation": "Fix the field named in details.field so the definition matches the published analytics schema, then retry.",
+    "status": 400,
+    "title": "Invalid analytics definition",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_400_INVALID_DEFINITION"
+  },
+  "analyticsNotFound": {
+    "code": "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+    "detail": "Analytics asset not found",
+    "details": {},
+    "remediation": "Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible.",
+    "status": 404,
+    "title": "Analytics asset not found",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+  },
+  "analyticsPrivateDependency": {
+    "code": "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY",
+    "detail": "Analytics asset has a private dependency",
+    "details": {},
+    "remediation": "Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted.",
+    "status": 409,
+    "title": "Analytics asset has a private dependency",
+    "type": "https://wyrd.dev/problems/WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY"
+  },
   "conflict": {
     "code": "WYRD_SPEC_409_CONFLICT",
     "detail": "Conflict",
@@ -25,6 +70,66 @@
     "status": 429,
     "title": "Too many email requests",
     "type": "https://wyrd.dev/problems/WYRD_AUTH_429_EMAIL_ATTEMPTS"
+  },
+  "expirationBelowMinimum": {
+    "code": "WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM",
+    "detail": "Expiration horizon below minimum",
+    "details": {
+      "data": {
+        "minimum": {
+          "amount": 1,
+          "unit": "days"
+        },
+        "table": ""
+      },
+      "variant": "expiration_below_minimum"
+    },
+    "remediation": "Send a horizon at least as long as the minimum reported for this table.",
+    "status": 400,
+    "title": "Expiration horizon below minimum",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM"
+  },
+  "expirationDeploymentOwned": {
+    "code": "WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED",
+    "detail": "Table expiration is deployment-owned",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_deployment_owned"
+    },
+    "remediation": "This table's horizon is set by deployment configuration; ask the deployment operator to change it.",
+    "status": 403,
+    "title": "Table expiration is deployment-owned",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED"
+  },
+  "expirationHorizonInvalid": {
+    "code": "WYRD_VALA_400_EXPIRATION_HORIZON_INVALID",
+    "detail": "Expiration horizon out of range",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_horizon_invalid"
+    },
+    "remediation": "Send an amount from 1 to 36500 days or 1 to 1200 months.",
+    "status": 400,
+    "title": "Expiration horizon out of range",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_HORIZON_INVALID"
+  },
+  "expirationNotSupported": {
+    "code": "WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED",
+    "detail": "Table does not support expiration",
+    "details": {
+      "data": {
+        "table": ""
+      },
+      "variant": "expiration_not_supported"
+    },
+    "remediation": "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy.",
+    "status": 400,
+    "title": "Table does not support expiration",
+    "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED"
   },
   "expired": {
     "code": "WYRD_AUTH_401_TOKEN_EXPIRED",
@@ -115,6 +220,15 @@
     "status": 429,
     "title": "Too many sign-in starts",
     "type": "https://wyrd.dev/problems/WYRD_AUTH_429_SIGN_IN_ATTEMPTS"
+  },
+  "telemetryUnavailable": {
+    "code": "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE",
+    "detail": "Platform telemetry unavailable",
+    "details": {},
+    "remediation": "Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently.",
+    "status": 503,
+    "title": "Platform telemetry unavailable",
+    "type": "https://wyrd.dev/problems/WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE"
   },
   "unauthenticated": {
     "code": "WYRD_AUTH_401_UNAUTHENTICATED",

@@ -512,7 +512,7 @@ import { load as loadObserve } from '../routes/t/[tenantKey]/observe/+layout.ser
 // The page's reads run through the fixture executor here; the real BFF path is the integration journey's.
 const host = vi.hoisted(() => ({ executor: undefined as Executor | undefined }));
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => host.executor }));
-vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), invalidate: vi.fn(async () => {}), invalidateAll: vi.fn(async () => {}) }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => {}), invalidate: vi.fn(async () => {}), invalidateAll: vi.fn(async () => {}), replaceState: vi.fn() }));
 
 test('a Card page reads its Card once and lists its versions once, whichever panels its tab shows', async () => {
   const requests: WireRequest[] = [];
@@ -1029,6 +1029,8 @@ import PullPage from '../routes/t/[tenantKey]/repositories/[name]/pulls/[number]
 import { load as loadGithub } from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.server';
 import GithubPage from '../routes/t/[tenantKey]/settings/(admin)/integrations/github/+page.svelte';
 import { load as loadSecrets } from '../routes/t/[tenantKey]/settings/(admin)/secrets/+page.server';
+import { load as loadUsage } from '../routes/t/[tenantKey]/settings/(admin)/usage/+page.server';
+import UsagePage from '../routes/t/[tenantKey]/settings/(admin)/usage/+page.svelte';
 import StoredSecretsPage from '../routes/platform/ui/secrets/+page.svelte';
 import { connectionExecutor, REVIEW } from '$lib/ui-fixtures';
 import { EventEmitter } from 'node:events';
@@ -1369,6 +1371,90 @@ test('Secrets lists each owner on its own: a refused owner is its problem, never
   expect(data.problems).toMatchObject([{ owner: 'operator', problem: { status: 403 } }]);
 });
 
+test('Usage reads its month once and shows a refusal or outage as a problem, never zero', async () => {
+  vi.useFakeTimers({ now: Date.UTC(2026, 10, 24, 13, 30), toFake: ['Date'] });
+  const report = {
+    meter_version: 1,
+    accounting_start: '2026-11-03T08:00:00Z',
+    retained_from: '2025-10-01T00:00:00Z',
+    granularity: 'day',
+    from: '2026-10-01T00:00:00Z',
+    to: '2026-11-01T00:00:00Z',
+    buckets: [
+      { start: '2026-11-04T00:00:00Z', source: 'traces', bytes: 3_000_000_000, rows: 10, objects: 0 },
+      { start: '2026-11-04T00:00:00Z', source: 'object_content', bytes: 1_000_000_000, rows: 0, objects: 2 }
+    ],
+    totals: ['traces', 'logs', 'metrics', 'verification', 'gateway', 'custom_data', 'object_content', 'other_managed'].map((source) => ({
+      source,
+      bytes: source === 'traces' ? 3_000_000_000 : source === 'object_content' ? 1_000_000_000 : 0,
+      rows: 0,
+      objects: 0
+    })),
+    total_bytes: 4_000_000_000,
+    provisional: true,
+    freshness: { last_projected_at: '2026-11-24T13:24:00Z', pending_summaries: 2, oldest_pending_at: '2026-11-24T13:00:00Z' },
+    storage: { stored_bytes: 312_500_000, measured_at: '2026-11-24T13:30:00Z' }
+  };
+  const requested: string[] = [];
+  const answer = (status: number, body: unknown) => (path: string) => {
+    requested.push(path);
+    return status === 200 ? Response.json(body) : new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/problem+json' } });
+  };
+  const visit = async (search: string, api: (path: string) => Response) => {
+    requested.length = 0;
+    const url = new URL(`http://ui.test/t/acme/settings/usage${search}`);
+    return (await loadUsage({ locals: { browserSession: { api: async (_method: string, path: string) => api(path) } }, url } as never)) as { period: { key: string }; periods: { key: string }[] };
+  };
+
+  // One read per page load, bound to the picked UTC month at daily granularity.
+  const data = await visit('?period=2026-10', answer(200, report));
+  expect(requested).toEqual(['/usage?from=2026-10-01T00%3A00%3A00.000Z&to=2026-11-01T00%3A00%3A00.000Z&granularity=day']);
+  expect((await visit('?period=1999-01', answer(200, report))).period.key).toBe('2026-11');
+  expect(requested).toEqual(['/usage?from=2026-11-01T00%3A00%3A00.000Z&to=2026-12-01T00%3A00%3A00.000Z&granularity=day']);
+  expect(data.periods.map(({ key }) => key)).toEqual(['2026-11', '2026-10', '2026-09']);
+
+  const tenant = { key: 'acme', name: 'Acme' };
+  const shown = render(UsagePage, { data: { ...(await visit('', answer(200, report))), tenant } } as never);
+  expect(shown.getByTestId('usage-total')).toHaveTextContent('4.00 GB');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('Counted through 24 Nov 2026, 13:00 UTC · updated 6 min ago');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('2 summaries still being counted');
+  expect(shown.getByTestId('usage-freshness')).toHaveTextContent('Counted from 3 Nov 2026, 08:00 UTC');
+  expect(shown.getByTestId('usage-provisional')).toBeInTheDocument();
+  // Every server source is charted and listed in the server's order, never regrouped.
+  expect(shown.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+    'Traces',
+    'Logs',
+    'Metrics',
+    'Verification evidence',
+    'Gateway capture',
+    'Custom data',
+    'File and artifact uploads',
+    'Other managed data'
+  ]);
+  expect(shown.getByRole('region', { name: 'Accepted ingress by source' }).querySelectorAll('tbody tr')).toHaveLength(8);
+  expect(decodeURIComponent(shown.getByTestId('usage-csv').getAttribute('href') ?? '')).toContain(
+    'date_utc,source,accepted_bytes\n2026-11-04,traces,3000000000\n2026-11-04,object_content,1000000000\n'
+  );
+  expect(shown.getByTestId('retained-stored')).toHaveTextContent('0.31 GB');
+  expect(shown.getByTestId('retained')).toHaveTextContent('312,500,000 bytes');
+  // The accepted data storage holds and the compression are never inferred from ingress.
+  expect(shown.getByTestId('retained').textContent?.match(/Not measured/g)).toHaveLength(2);
+  shown.unmount();
+
+  for (const [status, code, text] of [
+    [403, 'WYRD_PERMISSION_403_DENIED_RBAC', "You can't read usage in this workspace"],
+    [503, 'WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE', 'Usage is unavailable']
+  ] as const) {
+    const refused = render(UsagePage, { data: { ...(await visit('', answer(status, { title: 'x', status, code }))), tenant } } as never);
+    expect(requested).toHaveLength(1);
+    expect(refused.getByTestId('usage-problem')).toHaveTextContent(text);
+    expect(refused.queryByTestId('usage-total')).toBeNull();
+    expect(refused.queryByTestId('usage-csv')).toBeNull();
+    refused.unmount();
+  }
+  vi.useRealTimers();
+});
+
 test('Settings connects and disconnects GitHub once through the host and reads state back', async () => {
   const tenant = { key: 'acme', name: 'Acme' };
   const open = async (executor: Executor) => {
@@ -1618,4 +1704,821 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   const region = page.getByRole('region', { name: 'Rotation failures' });
   expect(region).toHaveAttribute('tabindex', '0');
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
+});
+
+import { EXAMPLES, rangeBinds, readQuery, workbenchReads, writeQuery } from '$lib/query-host';
+import { computeRanking, insights, layout, statistics } from '$lib/query-profile';
+import { actions as queryActions, load as loadQuery } from '../routes/t/[tenantKey]/query/+page.server';
+import QueryPage from '../routes/t/[tenantKey]/query/+page.svelte';
+import type { QueryExecutionProfile } from 'wyrd-ai-ui';
+
+const REQUEST = '0194c5a2-7e1f-7c3a-9b2d-4f6e8a1b2c3d';
+const metric = (name: string, value: number, unit = 'rows', basis = 'actual') => ({ name, value, unit, basis }) as const;
+/** A distributed aggregate: a scan pruned by statistics feeds a filter in stage 1, shuffled to the leader's aggregate and projection. */
+const PROFILE = {
+  version: 1,
+  request_id: REQUEST,
+  query_class: 'distributed',
+  outcome: 'success',
+  wall_time_ns: 20_000,
+  phases: [{ phase: 'physical_planning', elapsed_ns: 1_500 }],
+  stages: [{ id: 1, tasks: 2 }],
+  nodes: [
+    { id: 0, operator: 'ProjectionExec', expressions: ['service_name@0 as service_name'], metrics: [metric('elapsed_compute', 1_000, 'nanoseconds'), metric('output_rows', 2)] },
+    { id: 1, parent: 0, operator: 'AggregateExec', expressions: ['service_name@0', 'count(..)'], metrics: [metric('elapsed_compute', 3_000, 'nanoseconds'), metric('output_rows', 2)] },
+    { id: 2, parent: 1, stage: 1, operator: 'NetworkShuffleExec', expressions: [], metrics: [] },
+    { id: 3, parent: 2, stage: 1, operator: 'FilterExec', expressions: ['status_code@1 = ?'], metrics: [metric('elapsed_compute', 6_000, 'nanoseconds'), metric('output_rows', 10)] },
+    {
+      id: 4,
+      parent: 3,
+      stage: 1,
+      operator: 'DataSourceExec',
+      expressions: [],
+      metrics: [metric('bytes_scanned', 4_096, 'bytes'), metric('output_rows', 1_000), metric('row_groups_pruned_statistics_matched', 1, 'count'), metric('row_groups_pruned_statistics_pruned', 3, 'count'), metric('estimated_rows', 5, 'rows', 'estimated')]
+    }
+  ],
+  edges: [
+    { from: 1, to: 0, rows: 2 },
+    { from: 2, to: 1, rows: 10 },
+    { from: 3, to: 2, rows: 10 },
+    { from: 4, to: 3, rows: 1_000 }
+  ],
+  coverage: { metrics: 'complete', gaps: [], truncated_nodes: 0 },
+  source_permissions: []
+} as unknown as QueryExecutionProfile;
+const RESULT = {
+  columns: [
+    { name: 'service_name', data_type: 'Utf8', nullable: true },
+    { name: 'spans', data_type: 'Int64', nullable: false },
+    { name: 'p95_ms', data_type: 'Float64', nullable: true }
+  ],
+  rows: [
+    ['checkout-api', '48210', 412.6],
+    [null, '488', null]
+  ],
+  terminal: { outcome: 'success', query_class: 'interactive', row_count: 2, warnings: [], source_completion: [{ source: 'iceberg', outcome: 'complete' }], profile: PROFILE }
+};
+const SPANS = {
+  entry: { name: 'spans' },
+  table_version: '3',
+  user_fields: [{ name: 'service_name', data_type: 'Utf8', nullable: true }, { name: 'trace_id', data_type: { FixedSizeBinary: { len: 16 } }, nullable: false }],
+  correlation_fields: [{ name: 'subject_card_uid', data_type: 'Utf8', nullable: true }, { name: 'run_id', data_type: 'Utf8', nullable: true }],
+  envelope_fields: ['workload_card_uid', 'subject_card_uid', 'run_id', 'sub_principal_id', 'act_principal_id', 'wyrd_request_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })).concat({ name: 'wyrd_ingested_at', data_type: { Timestamp: { unit: 'Microsecond', tz: '+00:00' } }, nullable: false } as never)
+};
+/** The workbench's server: two tables, `spans` described, the query answered with RESULT, and `history` for a reopened profile. */
+const workbench = (history: WireResult = { ok: true, value: { profile: PROFILE, recorded_at: '2026-11-25T10:00:00Z' } } as never) =>
+  recording((request): WireResult => {
+    if (request.op === 'bifrost.list_tables') return { ok: true, value: { tables: [{ namespace: 'bifrost.traces', name: 'spans', status: 'active' }, { namespace: 'bifrost.logs', name: 'records', status: 'active' }] } } as never;
+    if (request.op === 'bifrost.describe_table') return { ok: true, value: SPANS } as never;
+    if (request.op === 'bifrost.query_profile') return history;
+    if (request.op === 'bifrost.query') return { ok: true, value: RESULT } as never;
+    throw new Error(`unexpected ${request.op}`);
+  });
+const queryEvent = (search: string) => {
+  const url = new URL(`http://ui.test/t/acme/query${search}`);
+  return { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url) } as never;
+};
+const runEvent = (form: Record<string, string>) => {
+  const body = new FormData();
+  for (const [key, value] of Object.entries(form)) body.set(key, value);
+  const url = new URL('http://ui.test/t/acme/query?/run');
+  return { locals: { browserSession: { client: () => ({}) } }, url, request: new Request(url, { method: 'POST', body }) } as never;
+};
+
+test('Query state round-trips through the URL, and an example binds its range', () => {
+  const now = Date.parse('2026-11-24T14:00:00Z');
+  const opened = readQuery(new URL('http://ui.test/t/acme/query'), now);
+  expect(opened.example?.id).toBe('by-service');
+  expect(opened.params).toEqual(['2026-11-24T08:00:00.000Z', '2026-11-24T14:00:00.000Z']);
+  expect(writeQuery(opened).toString()).toBe('');
+  // $3 binds the range's bucket; a handed-off query keeps its exact binds, back link and view.
+  expect(rangeBinds(EXAMPLES[1].sql, [], { last: '6h' }, now)[2]).toBe('5 minutes');
+  const handed = readQuery(new URL(`http://ui.test/t/acme/query?sql=SELECT+%241&params=${encodeURIComponent('[42]')}&back=%2Ft%2Facme%2Fobserve&view=profile&request=${REQUEST}&limit=100`), now);
+  expect(handed).toMatchObject({ sql: 'SELECT $1', params: [42], ranged: false, back: '/t/acme/observe', view: 'profile', request: REQUEST, limit: 100 });
+  expect(readQuery(new URL(`http://ui.test/t/acme/query?${writeQuery(handed)}`), now)).toEqual(handed);
+  // Handed-off range binds are the range the picker shows.
+  expect(readQuery(new URL(`http://ui.test/t/acme/query?sql=SELECT+%241%2C%242&params=${encodeURIComponent('["2026-10-19T00:00:00.000Z","2026-10-19T12:00:00.000Z"]')}`), now).range).toEqual({ from: '2026-10-19T00:00:00.000Z', to: '2026-10-19T12:00:00.000Z' });
+  // A foreign back link, an unknown limit, view or request id fall back to the defaults.
+  expect(readQuery(new URL('http://ui.test/t/acme/query?back=https%3A%2F%2Fevil.test&limit=7&view=x&request=nope'), now)).toMatchObject({ back: undefined, limit: 1000, view: 'table', request: undefined });
+});
+
+test('Query reads: the page never runs SQL, a run sends one profiled bounded query, and views read nothing', async () => {
+  // Opening the page lists tables and describes only the queried table, in one batch.
+  const opened = workbench();
+  host.executor = opened.executor;
+  const data = await loadQuery(queryEvent(''));
+  expect(opened.calls).toEqual([{ op: 'bifrost.list_tables' }, { op: 'bifrost.describe_table', namespace: 'bifrost.traces', name: 'spans' }]);
+  expect(workbenchReads(readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1')))).toEqual([{ op: 'bifrost.list_tables' }]);
+  // A URL naming a profile reopens it from history in the same batch; still no SQL runs.
+  const reopened = workbench();
+  host.executor = reopened.executor;
+  await loadQuery(queryEvent(`?view=profile&request=${REQUEST}`));
+  expect(reopened.calls.map((call) => call.op)).toEqual(['bifrost.list_tables', 'bifrost.describe_table', 'bifrost.query_profile']);
+  expect(reopened.calls.some((call) => call.op === 'bifrost.query')).toBe(false);
+
+  // Run sends exactly one query: the SQL and binds, bounded by Limit, profiled, under the server deadline.
+  const ran = workbench();
+  host.executor = ran.executor;
+  const form = await queryActions.run(runEvent({ sql: 'SELECT 1', params: '["a",2]', limit: '100' }));
+  expect(ran.calls).toEqual([{ op: 'bifrost.query', sql: 'SELECT 1', params: ['a', 2], max_rows: 100, profile: true }]);
+  // A malformed run is refused before any read.
+  const refused = workbench();
+  host.executor = refused.executor;
+  expect(await queryActions.run(runEvent({ sql: 'SELECT 1', params: '{}', limit: '100' }))).toMatchObject({ status: 400 });
+  expect(await queryActions.run(runEvent({ sql: 'SELECT 1', params: '[]', limit: '5' }))).toMatchObject({ status: 400 });
+  expect(refused.calls).toHaveLength(0);
+
+  // The rendered workbench: Results are the run's rows; Chart, Details and Profile read nothing more.
+  const page = render(QueryPage, { data: { ...data, tenant: { key: 'acme', name: 'Acme' } }, form } as never);
+  const before = ran.calls.length + opened.calls.length;
+  const grid = page.getByRole('region', { name: 'Query rows' });
+  expect(within(grid).getAllByRole('columnheader').map((heading) => heading.textContent?.trim())).toEqual(['Row', 'service_nameUtf8↕', 'spansInt64↕', 'p95_msFloat64↕']);
+  expect(within(grid).getAllByRole('row')[1]).toHaveTextContent(/^1checkout-api48,210412\.6$/);
+  expect(within(grid).getAllByRole('row')[2]).toHaveTextContent(/^2NULL488NULL$/);
+  expect(page.container).toHaveTextContent('2 rows · 3 columns');
+  expect(page.container).toHaveTextContent('in returned order');
+  expect(page.getByRole('status')).toHaveTextContent('✓ success · 2 rows · interactive · max_rows 100');
+  expect(page.getByRole('link', { name: '↧ CSV' }).getAttribute('href')).toContain(encodeURIComponent('service_name,spans,p95_ms\r\ncheckout-api,48210,412.6\r\n,488,'));
+  // The schema lists both namespaces; the queried table is open with its fields apart from the envelope.
+  const tree = page.getByRole('tree', { name: 'bifrost tables' });
+  expect(within(tree).getByRole('treeitem', { name: /spans/ })).toHaveAttribute('aria-selected', 'true');
+  expect(tree).toHaveTextContent('Fields · 2');
+  expect(tree).toHaveTextContent('Wyrd envelope · 7');
+  // The UI groups the envelope from the server's answer: an envelope column is never listed among the fields.
+  expect(tree).toHaveTextContent(/Wyrd envelope · 7.*wyrd_ingested_atTimestamp/);
+  expect(within(tree).getByTitle('trace_id · FixedSizeBinary{"len":16}')).toHaveTextContent('trace_idBinary(16)');
+  await fireEvent.click(page.getByRole('link', { name: 'Details' }));
+  expect(page.getByRole('region', { name: 'Request' })).toHaveTextContent('max_rows100');
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  expect(page.getByRole('form', { name: 'Chart settings' })).toBeInTheDocument();
+  await fireEvent.click(page.getByRole('link', { name: 'Profile' }));
+  expect(page.getByRole('region', { name: 'Profile summary' })).toHaveTextContent(REQUEST);
+  // Selecting an operator shows that executed node's measured detail and redacted expressions.
+  await fireEvent.click(page.getByRole('button', { name: 'FilterExec #3, stage 1' }));
+  const selected = page.getByRole('region', { name: 'Selected operator' });
+  expect(selected).toHaveTextContent('FilterExec #3');
+  expect(selected).toHaveTextContent('status_code@1 = ?');
+  expect(selected).toHaveTextContent('#4 1,000 rows');
+  expect(page.getByRole('region', { name: 'Expensive operators' })).toHaveTextContent(/FilterExec #3\s*6 µs · 60%/);
+  expect(ran.calls.length + opened.calls.length).toBe(before);
+  page.unmount();
+});
+
+test('Query authoring: SQL and typed binds follow the URL without a read, and chart settings outlive a view switch', async () => {
+  const { replaceState } = await import('$app/navigation');
+  const authored = workbench();
+  host.executor = authored.executor;
+  const state = readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1'));
+  const page = render(QueryPage, { data: { state, tables: { ok: true, value: { tables: [] } }, tenant: { key: 'acme', name: 'Acme' } }, form: { ok: true, result: RESULT, run: { sql: 'SELECT 1', params: [], limit: 1000 } } } as never);
+  const shown = () => readQuery(new URL(`http://ui.test/t/acme/query${vi.mocked(replaceState).mock.lastCall?.[0]}`));
+  const sql = 'SELECT $1, $2, $3, $4';
+  await fireEvent.input(page.getByRole('textbox', { name: 'SQL' }), { target: { value: sql } });
+  expect(shown()).toMatchObject({ sql, params: [null, null, null, null] });
+  // Each bind takes its own type; the URL and the Run form carry the typed values.
+  await fireEvent.change(page.getByLabelText('Bind $1 type'), { target: { value: 'number' } });
+  await fireEvent.input(page.getByLabelText('Bind $1'), { target: { value: '42' } });
+  await fireEvent.change(page.getByLabelText('Bind $2 type'), { target: { value: 'boolean' } });
+  await fireEvent.change(page.getByLabelText('Bind $2'), { target: { value: 'true' } });
+  await fireEvent.change(page.getByLabelText('Bind $4 type'), { target: { value: 'string' } });
+  await fireEvent.input(page.getByLabelText('Bind $4'), { target: { value: '42' } });
+  expect(shown()).toMatchObject({ sql, params: [42, true, null, '42'], ranged: false });
+  expect(page.container.querySelector<HTMLInputElement>('input[name="params"]')?.value).toBe('[42,true,null,"42"]');
+  expect(page.getByLabelText('Bind $3')).toBeDisabled();
+  // An emptied number is null and stays a number.
+  await fireEvent.input(page.getByLabelText('Bind $1'), { target: { value: '' } });
+  expect(shown().params[0]).toBeNull();
+  expect(page.getByLabelText('Bind $1 type')).toHaveValue('number');
+
+  // Chart settings chosen for the shown result survive Results and Details.
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  const settings = () => page.getByRole('form', { name: 'Chart settings' });
+  await fireEvent.click(within(settings()).getByRole('button', { name: 'Stat' }));
+  await fireEvent.input(within(settings()).getByLabelText('Unit'), { target: { value: 'spans' } });
+  await fireEvent.input(within(settings()).getByLabelText('Title'), { target: { value: 'By service' } });
+  await fireEvent.click(page.getByRole('link', { name: 'Results' }));
+  await fireEvent.click(page.getByRole('link', { name: 'Details' }));
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  expect(within(settings()).getByRole('button', { name: 'Stat' })).toHaveAttribute('aria-pressed', 'true');
+  expect(within(settings()).getByLabelText('Unit')).toHaveValue('spans');
+  expect(within(settings()).getByLabelText('Title')).toHaveValue('By service');
+  // Picking an example starts its own chart again.
+  await fireEvent.click(within(page.getByRole('navigation', { name: 'Example queries' })).getAllByRole('link')[0]);
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  expect(within(settings()).getByLabelText('Unit')).not.toHaveValue('spans');
+  expect(authored.calls.filter((call) => call.op === 'bifrost.query')).toHaveLength(0);
+  page.unmount();
+});
+
+test('Query profile evidence: ranks, statistics, unknowns and insights come from measured values', () => {
+  const placed = layout(PROFILE);
+  expect(placed.nodes.map((node) => node.depth)).toEqual([0, 1, 2, 3, 4]);
+  expect(placed.edges.map((edge) => edge.exchange)).toEqual([false, true, false, false]);
+  const { summed, ranked, unreported } = computeRanking(PROFILE);
+  expect(summed).toBe(10_000);
+  expect(ranked.map((each) => [each.node.id, each.share])).toEqual([[3, 0.6], [1, 0.3], [0, 0.1]]);
+  expect(unreported).toBe(2);
+  const stats = statistics(PROFILE);
+  expect(stats.scan.map((each) => [each.name, each.value])).toEqual([['bytes_scanned', 4_096]]);
+  expect(stats.pruning.map((each) => each.name)).toEqual(['row_groups_pruned_statistics_matched', 'row_groups_pruned_statistics_pruned']);
+  expect(stats.spill).toEqual([]);
+  expect(stats.memory).toEqual([]);
+  expect(insights(PROFILE).map((each) => each.text)).toEqual([
+    'FilterExec #3 reported 60% of summed operator compute.',
+    'row groups pruned statistics skipped 3 of 4.',
+    'FilterExec #3 kept 10 of 1,000 input rows.',
+    'The planner estimated 5 rows for DataSourceExec #4; it produced 1,000.'
+  ]);
+  // A partial profile says why, and an operator with no metrics is unknown, never zero.
+  const partial = { ...PROFILE, coverage: { metrics: 'partial', gaps: ['distributed_metrics_unavailable'], truncated_nodes: 3 } } as QueryExecutionProfile;
+  expect(insights(partial).slice(-2).map((each) => each.text)).toEqual(['Metrics are partial: remote stage workers returned no metrics.', '3 operators are not in this profile.']);
+  const page = render(QueryPage, {
+    data: { state: { ...readQuery(new URL(`http://ui.test/t/acme/query?view=profile&request=${REQUEST}`)) }, tables: { ok: true, value: { tables: [] } }, history: { ok: true, value: { profile: partial, recorded_at: '2026-11-25T10:00:00Z' } }, tenant: { key: 'acme', name: 'Acme' } },
+    form: null
+  } as never);
+  expect(page.getByRole('region', { name: 'Statistics' })).toHaveTextContent('Unknown: no operator reported a spill metric.');
+  expect(page.getByRole('region', { name: 'Profile summary' })).toHaveTextContent('recorded 2026-11-25 10:00:00 UTC');
+  expect(page.getByRole('region', { name: 'Profile summary' })).toHaveTextContent(/wall time\s*20 µs/);
+  expect(page.getByRole('region', { name: 'Profile summary' })).toHaveTextContent(/summed compute\s*10 µs/);
+  // Results are independent of the reopened profile: nothing ran, so there are no rows.
+  page.unmount();
+});
+
+test('Query failure states: a denied run, a missing recording and an unprofiled failure each say so on their own', async () => {
+  const base = { state: readQuery(new URL(`http://ui.test/t/acme/query?request=${REQUEST}`)), tables: { ok: true, value: { tables: [] } }, tenant: { key: 'acme', name: 'Acme' } };
+  const missing = { ok: false, problem: { code: 'WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND', title: 'Query profile not found', status: 404 } };
+  const denied = { problem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Permission denied', status: 403 }, run: { sql: 'SELECT 1', params: [], limit: 1000 } };
+  const page = render(QueryPage, { data: { ...base, history: missing }, form: denied } as never);
+  // Results show the denial; Profile shows the missing recording; neither borrows the other's state.
+  expect(page.getByRole('region', { name: 'Results' })).toHaveTextContent('WYRD_PERMISSION_403_DENIED_RBAC');
+  await fireEvent.click(page.getByRole('link', { name: 'Profile' }));
+  expect(page.getByRole('region', { name: 'Results' })).toHaveTextContent('No profile is retained for this request');
+  page.unmount();
+  // A reopen the viewer may not read is refused with its code.
+  const forbidden = render(QueryPage, { data: { ...base, state: { ...base.state, view: 'profile' }, history: { ok: false, problem: { code: 'WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN', title: 'Forbidden', status: 403 } } }, form: null } as never);
+  expect(forbidden.container).toHaveTextContent('WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN');
+  forbidden.unmount();
+  // A run that failed with no reopened profile has none to show.
+  const failed = render(QueryPage, { data: { ...base, state: { ...readQuery(new URL('http://ui.test/t/acme/query?view=profile')) } }, form: denied } as never);
+  expect(failed.container).toHaveTextContent('The run returned no profile');
+  failed.unmount();
+});
+
+import { notFound, summary } from '$lib/ui-fixtures';
+
+test('Home, Service, Model and Data overviews read Bifrost a fixed number of times, each read pruned by its time column', async () => {
+  const { load: loadHome } = await import('../routes/t/[tenantKey]/+page.server');
+  const { loadServiceSections, serviceSelection } = await import('$lib/service-host');
+  const { loadSubjectSections } = await import('$lib/subject-host');
+  const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
+  // Three failed groups of three distinct Verifiers: naming them must stay one listing, never one read each.
+  const failedGroups = {
+    columns: ['detail', 'g_workload', 'g_subject', 'g_verifier', 'verifier_card_uid', 'verifier_version', 'subject_kind', 'subject_name', 'subject_version', 'subject_card_uid', 'workload_card_uid', 'passed', 'failed', 'inconclusive', 'results', 'latest', 'latest_failed'].map((name) => column(name)),
+    rows: ['V1', 'V2', 'V3'].map((uid) => [0, 0, 0, 0, uid, '1.0.0', 'Agent', 'a', '1.0.0', 'A1', 'card_Service_support-api_1.0.0', 0, 1, 0, 1, RANGE.to, RANGE.to]),
+    terminal: { outcome: 'success', row_count: 3, warnings: [] }
+  };
+  // Drift reports recorded under seven distinct owner Services, more than any per-owner cap: S1–S6 by D1, which the Model's relationships name, and S7 by tail, which they do not.
+  const tail = 'card_Verifier_tail_1.0.0';
+  const drift = JSON.stringify({ requirements: [{ id: 'latency', detail: { drift: { verdict: 'Pass', features: { latency: { score: 0.1, threshold: 0.2, verdict: 'Pass' } } } } }] });
+  const driftRows = {
+    columns: ['verifier_card_uid', 'workload_card_uid', 'binding_id', 'ended_at', 'window_start', 'window_end', 'output'].map((name) => column(name)),
+    rows: [1, 2, 3, 4, 5, 6, 7].map((n) => [n < 7 ? 'D1' : tail, `S${n}`, `binding-${n}`, RANGE.to, RANGE.from, RANGE.to, drift]),
+    terminal: { outcome: 'success', row_count: 7, warnings: [] }
+  };
+  // Data's drift read names its baseline Verifier, so only D1's reports can answer it.
+  const baselineOnly = (request: WireRequest) =>
+    request.op === 'bifrost.query' && request.sql.includes('verifier_card_uid IN') ? { ...driftRows, rows: driftRows.rows.filter((row) => row[0] === 'D1') } : driftRows;
+  const isVerification = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('grouping(verifier_version)');
+  const isActivity = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((workload_card_uid, at)');
+  // Home's inventory and Observe reads answer only once its verification and activity reads were issued: neither may wait on them.
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const requests: WireRequest[] = [];
+  const answer = (request: WireRequest) => {
+    if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : request.sql.includes('execution_outputs') ? baselineOnly(request) : EMPTY };
+    if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
+    if (request.op === 'cards.list') {
+      const items = request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : request.filter?.includes(tail) ? [summary('1.0.0', 'active', 'Verifier', 'tail')] : [];
+      return { ok: true, value: { items, next_cursor: null } };
+    }
+    return { ok: false, problem: notFound };
+  };
+  const executor: Executor = {
+    run: (batch) =>
+      Promise.all(
+        batch.map(async (request) => {
+          requests.push(request);
+          if (requests.some(isVerification) && requests.some(isActivity)) release();
+          const held = request.op === 'cards.inventory' || (request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((at), ())'));
+          if (held) await released;
+          return answer(request);
+        })
+      ) as never
+  };
+  host.executor = executor;
+  /** The reads one page load issued: Bifrost queries, and Card reads by op. */
+  const issued = async (load: () => unknown) => {
+    requests.length = 0;
+    await load();
+    const queries = requests.flatMap((request) => (request.op === 'bifrost.query' ? [request] : []));
+    for (const query of queries) expect(query.sql, query.sql).toMatch(/(ended_at|started_at|start_time_unix_nano|time_unix_nano) >= \$1::timestamptz AND \S+ < \$2::timestamptz/);
+    return { queries: queries.length, cards: requests.filter((request) => request.op !== 'bifrost.query').map((request) => request.op).sort() };
+  };
+  const listing = () => requests.find((request) => request.op === 'cards.list' && request.kind === 'Verifier');
+
+  const url = new URL('http://ui.test/t/acme');
+  expect(await issued(() => loadHome({ locals: { browserSession: { client: () => ({}) } }, request: new Request(url) } as never))).toEqual({
+    // Observe 1h spans, then one verification read for actions and Service verdicts, and one Service activity read.
+    queries: 3,
+    cards: ['cards.inventory', 'cards.list', 'cards.list']
+  });
+  // The three failed groups' Verifiers are named by one listing filtered to exactly their UIDs.
+  expect(listing()).toMatchObject({ filter: 'card_uid in ["V1", "V2", "V3"]', limit: 3 });
+
+  const context = { executor };
+  const service = {
+    apiVersion: 'wyrd/v1',
+    kind: 'Service',
+    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
+    spec: { components: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }] },
+    relationships: { outbound_refs: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } }, { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }], inbound_refs: [] }
+  } as never;
+  expect(await issued(() => loadServiceSections(context, service, serviceSelection(service, '1.0.0')!))).toEqual({
+    // Verification once; spans, error logs, and Gateway calls with cost and tokens once each.
+    queries: 4,
+    // V1 is named by its binding; V2 and V3 by one listing.
+    cards: ['cards.list']
+  });
+  expect(listing()).toMatchObject({ filter: 'card_uid in ["V2", "V3"]', limit: 2 });
+  // The one verification read is this Service's results only, counted per subject and per binding occurrence.
+  const verification = requests.find(isVerification);
+  expect(verification?.op === 'bifrost.query' && verification.sql).toContain('AND workload_card_uid = $3 AND subject_card_uid IN ($4, $5)');
+  expect(verification?.op === 'bifrost.query' && verification.sql).toContain('(verifier_card_uid = $8 AND subject_card_uid = $9)');
+  expect(verification?.op === 'bifrost.query' && verification.params).toEqual([expect.anything(), expect.anything(), 'S1', 'S1', 'A1', 'S1', 'A1', 'V1', 'A1']);
+
+  const subject = (kind: 'Model' | 'Data') =>
+    ({
+      apiVersion: 'wyrd/v1',
+      kind,
+      metadata: { name: 'm', version: '1.0.0', uid: 'M1' },
+      spec: {},
+      relationships: { outbound_refs: [], inbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
+    }) as never;
+  // Drift once, and spans, logs and metric points in one read. Seven owners read no owner Card: the only Card read names the one Verifier the relationships do not.
+  let sections: Awaited<ReturnType<typeof loadSubjectSections>>;
+  expect(await issued(async () => (sections = await loadSubjectSections(context, subject('Model'))))).toEqual({ queries: 2, cards: ['cards.list'] });
+  expect(requests.find((request) => request.op === 'cards.list')).toMatchObject({ kind: 'Verifier', filter: `card_uid in ["${tail}"]`, limit: 1 });
+  expect(sections!.drift.state === 'populated' && sections!.drift.data.map((window) => window.workload_card_uid)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
+  expect(Object.fromEntries(Object.entries(sections!.verifiers).map(([uid, ref]) => [uid, ref.name]))).toEqual({ D1: 'drift', [tail]: 'tail' });
+  expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: [] });
+});
+
+test('naming Verifiers is one filtered listing: a truncated or refused listing leaves the rest unnamed and reads nothing more', async () => {
+  const { nameVerifiers } = await import('$lib/overview');
+  const requests: WireRequest[] = [];
+  const answering = (value: unknown): Executor => ({ run: (batch) => Promise.resolve(batch.map((request) => (requests.push(request), value))) as never });
+  const truncated = answering({ ok: true, value: { items: [summary('1.0.0', 'active', 'Verifier', 'check')], next_cursor: 'more' } });
+  const named = await nameVerifiers({ executor: truncated }, ['card_Verifier_check_1.0.0', 'V2', 'V2']);
+  expect([...named.keys()]).toEqual(['card_Verifier_check_1.0.0']);
+  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
+  requests.length = 0;
+  expect((await nameVerifiers({ executor: answering({ ok: false, problem: notFound }) }, ['V1', 'V2'])).size).toBe(0);
+  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
+});
+
+import HomePage from '../routes/t/[tenantKey]/+page.svelte';
+import ServiceOverview from '../routes/t/[tenantKey]/cards/detail/ServiceOverview.svelte';
+import SubjectOverview from '../routes/t/[tenantKey]/cards/detail/SubjectOverview.svelte';
+import { failed as failedRead } from 'wyrd-ai-ui/loaders';
+import { serviceBindings, serviceSelection } from '$lib/service-host';
+
+const forbidden = { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Forbidden', status: 403 };
+const noQuery = { sql: 'SELECT 1', params: [RANGE.from, RANGE.to] };
+
+test('Home draws the inventory in the order the server lists it, whatever the totals', async () => {
+  const home = (counts: readonly { kind: string; count: number }[]) => ({
+    tenant: { key: 'acme', name: 'Acme' },
+    session: { subject: { id: 'user', name: 'Jordan Reyes' } },
+    me: null,
+    home: {
+      window: RANGE,
+      checked: RANGE.to,
+      inventory: { state: 'populated', data: { counts, recent: [] } },
+      services: { state: 'empty', data: { rows: [], families: 0, truncated: false }, reason: 'none' },
+      signals: undefined,
+      attention: { state: 'empty', data: [], reason: 'none' },
+      observe: { ...failedRead(forbidden), query: noQuery },
+      queries: { attention: noQuery, services: noQuery }
+    }
+  });
+  const order = (page: { container: HTMLElement }) => [...page.container.querySelectorAll('ul[aria-label="Registered versions by kind"] > li')].map((item) => item.textContent?.replace(/\s+/g, ' ').trim());
+  const server = ['Verifier', 'Service', 'Agent', 'Prompt', 'Model', 'Data'];
+  const page = render(HomePage, { data: home(server.map((kind) => ({ kind, count: 2 }))) } as never);
+  expect(order(page)).toEqual(server.map((kind) => `${kind} 2`));
+  // Unequal totals, then changed totals: the server's order stands.
+  await page.rerender({ data: home(server.map((kind, index) => ({ kind, count: index + 1 }))) } as never);
+  expect(order(page)).toEqual(server.map((kind, index) => `${kind} ${index + 1}`));
+  await page.rerender({ data: home(server.map((kind, index) => ({ kind, count: 10 - index * 3 > 0 ? 10 - index * 3 : 1 + index }))) } as never);
+  expect(order(page).map((text) => text?.split(' ')[0])).toEqual(server);
+});
+
+test('a Service keeps its read spans and Gateway use beside a refused log read, and rates each binding occurrence apart', async () => {
+  const { readServiceTelemetry } = await import('$lib/overview');
+  const table = (columns: string[], rows: unknown[][]) => ({ columns: columns.map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } });
+  const spanRows = table(['whole', 'subject_card_uid', 'spans', 'errors', 'p95', 'requests', 'root_p95'], [[1, null, 8, 1, 2_000_000, 4, 3_000_000], [0, 'A1', 6, 1, 2_000_000, 3, 3_000_000]]);
+  const callRows = table(['g_subject', 'g_currency', 'subject_card_uid', 'currency', 'calls', 'tokens', 'amount'], [[1, 1, null, null, 2, '24', null], [1, 0, null, 'EUR', 2, '24', '0.000017000000']]);
+  // Only the log read is refused.
+  const executor: Executor = {
+    run: (batch) =>
+      Promise.resolve(
+        batch.map((request) =>
+          request.op !== 'bifrost.query' ? { ok: false, problem: notFound } : request.sql.includes('logs.records') ? { ok: false, problem: forbidden } : { ok: true, value: request.sql.includes('gateway.calls') ? callRows : spanRows }
+        )
+      ) as never
+  };
+  const telemetry = await readServiceTelemetry({ executor }, RANGE, 'S1');
+  expect(telemetry.logs).toMatchObject({ state: 'denied', problem: { code: forbidden.code } });
+  expect(telemetry.spans).toMatchObject({ state: 'populated', data: { service: { requests: 4, spans: 8 } } });
+  expect(telemetry.gateway).toMatchObject({ state: 'populated', data: { service: { calls: 2, tokens: '24', cost: [{ currency: 'EUR' }] } } });
+  const card = {
+    apiVersion: 'wyrd/v1',
+    kind: 'Service',
+    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
+    spec: {
+      components: [
+        { alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] },
+        { alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }
+      ]
+    },
+    relationships: {
+      outbound_refs: [
+        { alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } },
+        { alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0', uid: 'M1' } },
+        { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }
+      ],
+      inbound_refs: []
+    }
+  } as never;
+  const selection = serviceSelection(card, '1.0.0')!;
+  const verdicts = (passed: number, failed: number) => ({ passed, failed, inconclusive: 0, results: passed + failed, latest: RANGE.to });
+  const sections = {
+    window: RANGE,
+    attention: { state: 'empty', data: [], reason: 'none' },
+    subjects: { state: 'populated', data: new Map() },
+    occurrences: { state: 'populated', data: new Map([['V1:A1', verdicts(1, 0)], ['V1:M1', verdicts(0, 1)]]) },
+    verification: noQuery,
+    telemetry,
+    bindings: serviceBindings(card, selection)
+  };
+  const page = render(ServiceOverview, { base: '/t/acme', back: '/t/acme', spec: (card as { spec: never }).spec, selection, sections } as never);
+  const signals = page.container.querySelector('dl[aria-label="Signals"]')!;
+  expect(signals).toHaveTextContent('Requests 4 root spans · traces.spans');
+  expect(signals).toHaveTextContent(`Error logs — ${forbidden.code}`);
+  expect(signals).toHaveTextContent('Model usage 24 tok 0.000017 EUR · gateway.calls');
+  const agent = page.container.querySelector('tr[data-component="agent"]')!;
+  expect(agent).toHaveTextContent(/Agent a\s*6\s+16\.7%\s+2ms/);
+  expect(agent).not.toHaveTextContent(forbidden.code);
+  // One Verifier bound on two components: each occurrence has its own rate and its own Verify filter.
+  const rate = (alias: string) => page.container.querySelector(`tr[data-alias="${alias}"] a[title]`)!;
+  expect(rate('agent')).toHaveTextContent('100%');
+  expect(rate('model')).toHaveTextContent('0%');
+  for (const [alias, subject] of [['agent', 'A1'], ['model', 'M1']]) {
+    const where = JSON.parse(new URL(rate(alias).getAttribute('href')!, 'http://ui.test').searchParams.get('where')!);
+    expect(where).toEqual([{ column: 'verifier_card_uid', value: 'V1' }, { column: 'subject_card_uid', value: subject }, { column: 'workload_card_uid', value: 'S1' }]);
+  }
+});
+
+test('a Data Schema shows every check that judged a column, each with its own latest report', () => {
+  const window = (verifier: string, requirement: string, ended_at: string, score: number, threshold: number, verdict: string) => ({
+    verifier_card_uid: verifier,
+    workload_card_uid: null,
+    binding_id: null,
+    requirement,
+    verdict,
+    ended_at,
+    window_start: null,
+    window_end: null,
+    features: { latency: { score, threshold, verdict } },
+    method: 'psi'
+  });
+  // Newest first, interleaved: D2's newest report is newer than D1's.
+  const drift = [
+    window('D2', 'tail', '2026-10-20T04:00:00Z', 0.4, 0.3, 'Fail'),
+    window('D1', 'shape', '2026-10-20T03:00:00Z', 0.1, 0.2, 'Pass'),
+    window('D2', 'tail', '2026-10-20T02:00:00Z', 0.05, 0.3, 'Pass'),
+    window('D1', 'shape', '2026-10-20T01:00:00Z', 0.3, 0.2, 'Fail')
+  ];
+  const card = { apiVersion: 'wyrd/v1', kind: 'Data', metadata: { name: 'events', version: '1.0.0', uid: 'X1' }, spec: { interface: { kind: 'parquet' }, schema: { columns: [{ name: 'latency', dtype: 'float64' }, { name: 'region', dtype: 'string' }] } } };
+  const sections = {
+    drift: { state: 'populated', data: drift, query: noQuery },
+    driftWindow: RANGE,
+    verifiers: { D1: { kind: 'Verifier', name: 'shape-drift', version: '1.0.0', uid: 'D1' }, D2: { kind: 'Verifier', name: 'tail-drift', version: '1.0.0', uid: 'D2' } },
+    telemetry: undefined,
+    telemetryWindow: RANGE
+  };
+  const page = render(SubjectOverview, { base: '/t/acme', back: '/t/acme', card, sections, artifacts: { input: {}, result: { state: 'empty', data: [], reason: 'none' } } } as never);
+  const row = page.container.querySelector('tr[data-column="latency"]')!;
+  const checks = [...row.querySelectorAll('[data-check]')].map((each) => each.textContent?.replace(/\s+/g, ' ').trim());
+  expect(checks).toEqual(['shape-drift · psi · threshold 0.200', 'tail-drift · psi · threshold 0.300']);
+  expect(row).toHaveTextContent('psi 0.100 · Pass');
+  expect(row).toHaveTextContent('psi 0.400 · Fail');
+  expect(page.container.querySelector('tr[data-column="region"]')).toHaveTextContent('no drift report names this column');
+});
+
+import examples from '../../../../../wyrd-spec/schemas/ui_problem_examples.json';
+import { panelReads, spanRows, type MetricsResponse, type PanelWire, type Section, type ServerTraceDetail } from '$lib/performance';
+import type { WyrdProblem } from '$lib/server/problem';
+import { load as loadPerformanceLayout } from '../routes/platform/ui/performance/+layout.server';
+import { load as loadPerformance } from '../routes/platform/ui/performance/+page.server';
+import PerformancePage from '../routes/platform/ui/performance/+page.svelte';
+import { load as loadTrace } from '../routes/platform/ui/traces/[traceId]/+page.server';
+import TracePage from '../routes/platform/ui/traces/[traceId]/+page.svelte';
+
+/** A platform session that answers `/platform/telemetry/*` from `answer` and records every call and the most in flight at once. */
+function telemetrySession(answer: (method: string, path: string, body: Record<string, unknown> | undefined) => Response) {
+  const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+  let open = 0;
+  let peak = 0;
+  return {
+    calls,
+    peak: () => peak,
+    session: {
+      api: async (method: string, path: string, body?: Record<string, unknown>) => {
+        calls.push({ method, path, body });
+        peak = Math.max(peak, ++open);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        open -= 1;
+        return answer(method, path, body);
+      }
+    }
+  };
+}
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const STATUS_AVAILABLE = { metrics: 'available', traces: { state: 'available', sample_ratio: 1, retention_days: 7, staged: 0, dropped: 0 }, scrape_interval_seconds: 15 };
+const T0 = Date.UTC(2026, 10, 25, 9, 0);
+const served = (panel: string, series: MetricsResponse['series'], freshness: MetricsResponse['freshness'] = 'live'): MetricsResponse => ({
+  panel: panel as MetricsResponse['panel'],
+  unit: 'bytes',
+  from: new Date(T0).toISOString(),
+  to: new Date(T0 + 1_200_000).toISOString(),
+  step_seconds: 600,
+  freshness,
+  latest_sample: series.length ? new Date(T0 + 1_200_000).toISOString() : null,
+  series,
+  truncated: false
+});
+/** A metrics answer to `body`: each panel read answered by `answer`, served series or a problem in its place. */
+const batchOf = (body: Record<string, unknown> | undefined, answer: (read: PanelWire) => MetricsResponse | WyrdProblem) => ({
+  from: new Date(T0).toISOString(),
+  to: new Date(T0 + 1_200_000).toISOString(),
+  step_seconds: 600,
+  panels: (body!.panels as PanelWire[]).map((read) => {
+    const outcome = answer(read);
+    return { ...read, outcome: 'code' in outcome ? { problem: outcome } : { series: outcome } };
+  })
+});
+const telemetryAnswer = (method: string, path: string, body: Record<string, unknown> | undefined) =>
+  path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(batchOf(body, (read) => served(read.panel, [])));
+/** Performance's loads as SvelteKit runs them on opening `search`: the layout's status and streamed traces, the page's metrics under it, then the streamed traces once they arrive. */
+const openPerformance = async (search: string, session: { api: unknown }) => {
+  const url = new URL(`http://ui.test/platform/ui/performance${search}`);
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as Record<string, unknown>;
+  return { ...layout, ...page, traces: await layout.traces };
+};
+
+test('each Performance section reads the status, then one metrics read of each panel once over one window beside at most one trace search', async () => {
+  const expected: Record<Section, [number, number]> = { overview: [8, 10], memory: [8, 8], verification: [5, 5], bifrost: [6, 6], gateway: [4, 4] };
+  for (const [section, counts] of Object.entries(expected) as [Section, [number, number]][]) {
+    for (const [replica, count] of [[null, counts[0]], ['wyrd-a', counts[1]]] as const) {
+      const fake = telemetrySession(telemetryAnswer);
+      await openPerformance(`?section=${section}&range=1h${replica ? `&replica=${replica}` : ''}`, fake.session);
+      const where = `${section}${replica ? ' for one replica' : ''}`;
+      const metrics = fake.calls.filter((call) => call.path === '/telemetry/metrics/query').map((call) => call.body!);
+      const searches = fake.calls.filter((call) => call.path === '/telemetry/traces/search').map((call) => call.body!);
+      expect(fake.calls.map((call) => call.path).sort(), where).toEqual(
+        ['/telemetry/status', '/telemetry/metrics/query', ...(section === 'overview' ? [] : ['/telemetry/traces/search'])].sort()
+      );
+      expect(fake.calls[0].path, `${where}: the status decides what else is read`).toBe('/telemetry/status');
+      const [window] = metrics;
+      const panels = (window.panels as PanelWire[]).map((read) => `${read.panel}:${read.replica ?? ''}`);
+      expect(panels, where).toHaveLength(count);
+      expect(new Set(panels).size, `${where}: no panel twice`).toBe(count);
+      expect([...panels].sort()).toEqual(panelReads(section, replica).map(({ panel, scoped }) => `${panel}:${scoped ? replica : ''}`).sort());
+      expect(Date.parse(String(window.to)) - Date.parse(String(window.from))).toBe(3_600_000);
+      expect(window.step_seconds).toBe(120);
+      for (const body of searches) expect(Date.parse(String(body.to)) - Date.parse(String(body.from)), `${where}: the range`).toBe(3_600_000);
+      expect(searches, where).toEqual(section === 'overview' ? [] : [expect.objectContaining({ order: 'slowest', limit: 5 })]);
+      expect(searches[0]?.subsystem).toBe(section === 'overview' || section === 'memory' ? undefined : section);
+      expect(fake.peak(), `${where}: metrics beside at most the trace search`).toBe(section === 'overview' ? 1 : 2);
+    }
+  }
+});
+
+test('Performance shows a refusal, an unconfigured backend and a failed panel each in its own place', async () => {
+  const denied = telemetrySession(() => json(examples.denied, 403));
+  const refused = await openPerformance('', denied.session);
+  expect(denied.calls).toHaveLength(1);
+  const deniedPage = render(PerformancePage, { data: refused } as never);
+  expect(deniedPage.getByTestId('perf-denied')).toHaveTextContent("You can't view platform performance");
+  expect(deniedPage.queryByRole('navigation', { name: 'Performance sections' })).toBeNull();
+  deniedPage.unmount();
+
+  const unconfigured = telemetrySession((method, path) =>
+    path === '/telemetry/status' ? json({ ...STATUS_AVAILABLE, metrics: 'unconfigured' }) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(examples.internal, 500)
+  );
+  const quiet = await openPerformance('?section=bifrost', unconfigured.session);
+  expect(unconfigured.calls.map((call) => call.path)).toEqual(['/telemetry/status', '/telemetry/traces/search']);
+  const quietPage = render(PerformancePage, { data: quiet } as never);
+  expect(quietPage.getByTestId('perf-unconfigured')).toHaveTextContent('No telemetry history is configured');
+  expect(quietPage.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')).toHaveTextContent('No slow traces in this range.');
+  quietPage.unmount();
+
+  const failing = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query' ? json(batchOf(body, (read) => (read.panel === 'bifrost_duration' ? examples.telemetryUnavailable : served(read.panel, [])))) : telemetryAnswer(method, path, body)
+  );
+  const partial = render(PerformancePage, { data: await openPerformance('?section=bifrost', failing.session) } as never);
+  expect(partial.getAllByRole('alert')).toHaveLength(1);
+  expect(partial.getByRole('alert')).toHaveTextContent('WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE');
+  expect(partial.getByRole('img', { name: /^Gate requests, per second/ })).toBeInTheDocument();
+  partial.unmount();
+});
+
+test('Performance draws served series per replica, flags stale samples, and rereads only while visible', async () => {
+  const fleet = served('fleet_replicas', [
+    { labels: { replica: 'wyrd-a' }, points: [{ t: T0 / 1000, v: 1 }] },
+    { labels: { replica: 'wyrd-b' }, points: [{ t: T0 / 1000, v: 1 }] }
+  ], 'stale');
+  const memory = served('managed_memory', [
+    { labels: { replica: 'wyrd-a' }, points: [{ t: T0 / 1000, v: 2 * 2 ** 30 }, { t: T0 / 1000 + 1200, v: 3 * 2 ** 30 }] },
+    { labels: { replica: 'wyrd-b' }, points: [{ t: T0 / 1000 + 600, v: 2 ** 30 }] }
+  ]);
+  const capacity = served('managed_memory_capacity', ['wyrd-a', 'wyrd-b'].map((replica) => ({ labels: { replica }, points: [{ t: T0 / 1000 + 1200, v: 12 * 2 ** 30 }] })));
+  const session = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query'
+      ? json(batchOf(body, (read) => ({ fleet_replicas: fleet, managed_memory: memory, managed_memory_capacity: capacity })[read.panel as string] ?? served(read.panel, [])))
+      : telemetryAnswer(method, path, body)
+  );
+  const data = await openPerformance('', session.session);
+  vi.mocked(invalidate).mockReset().mockResolvedValue(undefined);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  let visibility: DocumentVisibilityState = 'visible';
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  try {
+    const page = render(PerformancePage, { data } as never);
+    expect(page.getByTestId('perf-stale')).toHaveTextContent('the gap is missing data, not zero');
+    expect(page.getByTestId('perf-freshness')).toHaveTextContent('Stale');
+    const rows = within(page.container.querySelector<HTMLElement>('[role="region"][aria-label="Replicas"]')!).getAllByRole('row').slice(1);
+    expect(rows.map((row) => row.querySelector('[data-metric="memory"]')?.textContent)).toEqual(['3.0 GiB of 12 GiB', '1.0 GiB of 12 GiB']);
+    const chart = page.getByRole('img', { name: /^Managed memory in use, GiB/ });
+    expect(chart).toHaveAccessibleName('Managed memory in use, GiB. wyrd-a: latest 3.0; wyrd-b: latest 1.0');
+    expect(page.getAllByText('Plan, 12 GiB').length).toBeGreaterThan(0);
+    expect(within(page.getByRole('combobox', { name: 'Replica' })).getAllByRole('option').map((option) => option.textContent)).toEqual(['All replicas', 'wyrd-a', 'wyrd-b']);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith('platform:performance');
+    visibility = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invalidate, 'a hidden page waits').toHaveBeenCalledTimes(1);
+    visibility = 'visible';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(invalidate, 'a page shown again rereads at once').toHaveBeenCalledTimes(2);
+    page.unmount();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invalidate, 'a closed page stops').toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+test('the Performance refresh rereads metrics only, and an explicit action reads traces once', async () => {
+  const fake = telemetrySession(telemetryAnswer);
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const keys = { layout: [] as string[], page: [] as string[] };
+  const event = (into: string[]) => ({ locals: { platformSession: fake.session }, url, request: new Request(url), depends: (key: string) => into.push(key) });
+  const layout = (await loadPerformanceLayout(event(keys.layout) as never)) as Record<string, unknown>;
+  const page = () => loadPerformance({ ...event(keys.page), parent: async () => layout } as never);
+  await page();
+  const count = (path: string) => fake.calls.filter((call) => call.path === path).length;
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')]).toEqual([1, 1]);
+  // The timer's invalidate('platform:performance') reruns only the loads that depend on it: the page's.
+  expect(keys.page).toEqual(['platform:performance']);
+  expect(keys.layout, 'the trace search is not on the refresh key').toEqual([]);
+  await page();
+  await page();
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')], 'two refresh periods').toEqual([3, 1]);
+  // An explicit action (another section, range or a reload) reruns the layout: one search.
+  await loadPerformanceLayout(event([]) as never);
+  expect(count('/telemetry/traces/search')).toBe(2);
+});
+
+test('the Performance metrics read starts while the trace search is still pending', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const paths: string[] = [];
+  const session = {
+    api: async (method: string, path: string, body?: Record<string, unknown>) => {
+      paths.push(path);
+      if (path === '/telemetry/traces/search') await held;
+      return path === '/telemetry/traces/search' ? json({ traces: [{ trace_id: 'a'.repeat(32), operation: 'gate.query', replica: 'wyrd-a', duration_ns: 2e9 }] }) : telemetryAnswer(method, path, body);
+    }
+  };
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as { panels: Record<string, { ok: boolean }> };
+  expect(paths, 'the metrics batch ran before the search answered').toEqual(['/telemetry/status', '/telemetry/traces/search', '/telemetry/metrics/query']);
+  expect(Object.values(page.panels).every((read) => read.ok)).toBe(true);
+  release();
+  const traces = (await layout.traces) as { ok: true; data: { traces: { trace_id: string }[] } };
+  expect(traces.data.traces.map((trace) => trace.trace_id)).toEqual(['a'.repeat(32)]);
+});
+
+test('a failed trace read while metrics are pending is handled and shown safely in its place', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', record);
+  try {
+    const session = {
+      api: async (method: string, path: string, body?: Record<string, unknown>) => {
+        if (path === '/telemetry/traces/search') throw new Error('connect ECONNREFUSED 10.0.0.7 secret-host');
+        if (path === '/telemetry/metrics/query') await held;
+        return telemetryAnswer(method, path, body);
+      }
+    };
+    const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+    const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+    const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+    const pending = loadPerformance({ ...event, parent: async () => layout } as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(unhandled, 'the trace rejection is handled where it is created').toEqual([]);
+    const traces = (await layout.traces) as { ok: false; problem: WyrdProblem };
+    expect(traces).toEqual({ ok: false, problem: examples.internal });
+    release();
+    const view = render(PerformancePage, { data: { ...layout, ...((await pending) as Record<string, unknown>), traces } } as never);
+    expect(view.getByRole('img', { name: /^Gate requests, per second/ })).toBeInTheDocument();
+    const region = view.container.querySelector('[role="region"][aria-label="Slowest recent traces"]')!;
+    expect(region).toHaveTextContent('WYRD_SPEC_500_INTERNAL');
+    expect(region.textContent).not.toContain('secret-host');
+    view.unmount();
+  } finally {
+    process.off('unhandledRejection', record);
+  }
+});
+
+test('Memory shows each pool at its latest sample and its served range peak', async () => {
+  const pool = (name: string, values: number[]) => ({ labels: { pool: name }, points: values.map((v, i) => ({ t: T0 / 1000 + i * 600, v })) });
+  const GIB = 2 ** 30;
+  const session = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query'
+      ? json(
+          batchOf(body, (read) =>
+            read.panel === 'memory_pools'
+              ? served('memory_pools', [pool('memtable', [1 * GIB, 2 * GIB, 1 * GIB])])
+              : read.panel === 'memory_pool_peaks'
+                ? served('memory_pool_peaks', [pool('memtable', [7 * GIB])])
+                : served(read.panel, [])
+          )
+        )
+      : telemetryAnswer(method, path, body)
+  );
+  const page = render(PerformancePage, { data: await openPerformance('?section=memory', session.session) } as never);
+  const row = within(page.container.querySelector<HTMLElement>('[role="region"][aria-label="Memory by pool"]')!).getAllByRole('row')[1];
+  expect([...row.querySelectorAll('td')].map((cell) => cell.textContent)).toEqual(['Active memtable', '1 GiB', '7 GiB', 'bifrost_scribe_active_memtable_bytes']);
+  expect(page.container.textContent).not.toContain('largest sample shown');
+  page.unmount();
+});
+
+test('a platform trace reads one bounded page, draws its spans and links the next page', async () => {
+  const detail: ServerTraceDetail = {
+    trace_id: '0af7651916cd43dd8448eb211c80319c',
+    spans: [
+      { trace_id: '0af7651916cd43dd8448eb211c80319c', span_id: 'b7ad6b7169203331', parent_span_id: 'ffffffffffffffff', operation: 'POST /bifrost/query', subsystem: 'bifrost', start_time: '2026-11-25T09:00:00.000000000Z', end_time: '2026-11-25T09:00:00.250000000Z', duration_ns: 250_000_000, outcome: 'ok', replica: 'node-1', role: 'server', version: '0.4.2' },
+      { trace_id: '0af7651916cd43dd8448eb211c80319c', span_id: 'c7ad6b7169203332', parent_span_id: 'b7ad6b7169203331', operation: 'oracle.scan', subsystem: 'bifrost', start_time: '2026-11-25T09:00:00.100000000Z', end_time: '2026-11-25T09:00:00.200000000Z', duration_ns: 100_000_000, outcome: 'error', error_code: 'WYRD_SPEC_500_INTERNAL', replica: 'node-1', role: 'server', version: '0.4.2' }
+    ],
+    coverage: { missing_parents: 1, paged: true },
+    next_cursor: 'next-page'
+  };
+  const fake = telemetrySession(() => json(detail));
+  const url = new URL(`http://ui.test/platform/ui/traces/${detail.trace_id}?cursor=first`);
+  const data = await loadTrace({ locals: { platformSession: fake.session }, params: { traceId: detail.trace_id }, url, request: new Request(url) } as never);
+  expect(fake.calls).toEqual([{ method: 'GET', path: `/telemetry/traces/${detail.trace_id}?cursor=first`, body: undefined }]);
+  expect(spanRows(detail).rows[1]).toEqual(['c7ad6b7169203332', 'b7ad6b7169203331', 'oracle.scan', 'node-1', '2026-11-25T09:00:00.100000000Z', 100_000_000, 2]);
+  const page = render(TracePage, { data } as never);
+  expect(page.getByRole('heading', { level: 1 })).toHaveTextContent(`Trace ${detail.trace_id}`);
+  expect(page.getByRole('note')).toHaveTextContent("platform spans only; workspace records and payloads are not included");
+  expect(page.getByTestId('trace-coverage')).toHaveTextContent('1 span has a parent this view does not hold');
+  expect(page.container).toHaveTextContent('oracle.scan');
+  expect(page.getByTestId('trace-next')).toHaveAttribute('href', '?cursor=next-page');
+  expect(page.getByRole('link', { name: 'Back to Performance' })).toHaveAttribute('href', '/platform/ui/performance');
+  page.unmount();
+
+  const missing = await loadTrace({ locals: { platformSession: telemetrySession(() => json(examples.notFound, 404)).session }, params: { traceId: detail.trace_id }, url: new URL('http://ui.test/x'), request: new Request('http://ui.test/x') } as never);
+  const absent = render(TracePage, { data: missing } as never);
+  expect(absent.getByRole('alert')).toHaveTextContent('WYRD_SPEC_404_NOT_FOUND');
 });

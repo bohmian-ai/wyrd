@@ -18,8 +18,18 @@ from wyrd.cards import Cards
 from wyrd.gateway_admin import Gateway
 from wyrd.github import GithubConnection
 from wyrd.operators import OperatorConnections
+from wyrd.usage import Usage
 
-HANDLES = [Bifrost, AsyncBifrost, Cards, Gateway, Principals, OperatorConnections, GithubConnection]
+HANDLES = [
+    Bifrost,
+    AsyncBifrost,
+    Cards,
+    Gateway,
+    Principals,
+    OperatorConnections,
+    GithubConnection,
+    Usage,
+]
 
 FIRST_USE: list[tuple[type, Callable[[Any], object]]] = [
     (Bifrost, lambda handle: handle.list_tables()),
@@ -28,6 +38,10 @@ FIRST_USE: list[tuple[type, Callable[[Any], object]]] = [
     (Principals, lambda handle: handle.list()),
     (OperatorConnections, lambda handle: handle.list()),
     (GithubConnection, lambda handle: handle.get()),
+    (
+        Usage,
+        lambda handle: handle.read({"from": "2026-11-01T00:00:00Z", "to": "2026-11-02T00:00:00Z"}),
+    ),
 ]
 
 

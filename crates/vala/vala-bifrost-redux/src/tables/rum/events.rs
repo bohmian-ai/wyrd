@@ -16,7 +16,9 @@ use arrow::datatypes::Field;
 use wyrd_types::variant::variant_field;
 
 use crate::tables::fields::{float64, int64, ts_us_utc, utf8};
-use crate::tables::{DomainTable, attributed_layout, hourly_layout, with_shared_dimensions};
+use crate::tables::{
+    DomainTable, ExpirationDeclaration, attributed_layout, hourly_layout, with_shared_dimensions,
+};
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 
 /// `bifrost.rum.events`.
@@ -27,6 +29,9 @@ impl DomainTable for EventsTable {
     const NAMESPACE: &'static str = "rum";
     /// Table segment of the fixed `bifrost.rum.events` FQN.
     const NAME: &'static str = "events";
+    /// Browser event retention is customer policy: a tenant administrator may
+    /// set any horizon, and a tenant without one retains every event.
+    const EXPIRATION: ExpirationDeclaration = ExpirationDeclaration::TENANT;
 
     /// Authored columns in order; managed correlation and system columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {

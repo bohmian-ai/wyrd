@@ -634,6 +634,14 @@ pub struct OracleRuntimeConfig {
     /// capped by the workers the query holds. Unset keeps its own default.
     #[serde(default)]
     pub file_scan_bytes_per_task: Option<usize>,
+    /// Days an executed query profile stays reopenable from history.
+    ///
+    /// A read-time visibility bound: a profile recorded earlier is not
+    /// returned. Forge expires `bifrost.system.query_profiles` partitions
+    /// after the same window. `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS`
+    /// overrides it. Default 7; must be within `1..=36500`.
+    #[serde(default = "default_oracle_query_profile_retention_days")]
+    pub query_profile_retention_days: u32,
 }
 
 /// Default waiting places per Oracle node across both query classes.
@@ -651,6 +659,10 @@ fn default_oracle_default_query_deadline_ms() -> u64 {
 /// Default maximum Oracle query deadline in milliseconds: six hours.
 fn default_oracle_max_query_deadline_ms() -> u64 {
     21_600_000
+}
+/// Default executed query profile retention in days: one week.
+fn default_oracle_query_profile_retention_days() -> u32 {
+    7
 }
 fn default_oracle_max_workers_per_query() -> usize {
     2
@@ -678,6 +690,12 @@ impl OracleRuntimeConfig {
     pub const fn max_query_deadline(&self) -> Duration {
         Duration::from_millis(self.max_query_deadline_ms)
     }
+
+    /// Returns how long an executed query profile stays reopenable.
+    #[must_use]
+    pub const fn query_profile_retention(&self) -> Duration {
+        Duration::from_secs(self.query_profile_retention_days as u64 * 86_400)
+    }
 }
 
 impl Default for OracleRuntimeConfig {
@@ -692,6 +710,7 @@ impl Default for OracleRuntimeConfig {
             calibration_profile: PathBuf::new(),
             allow_unapproved_profile: false,
             file_scan_bytes_per_task: None,
+            query_profile_retention_days: default_oracle_query_profile_retention_days(),
         }
     }
 }
@@ -1785,6 +1804,73 @@ impl ScribeRuntimeConfig {
     }
 }
 
+/// The Prometheus-compatible backend platform Performance reads fleet history
+/// from (`[platform_metrics]`).
+///
+/// The URL comes from TOML or `WYRD_PLATFORM_METRICS_URL`; the bearer token
+/// only from `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` or
+/// `WYRD_PLATFORM_METRICS_BEARER_TOKEN`, never TOML. Neither is accepted
+/// from a request or returned to a browser. Unset leaves the metric panels
+/// reporting an unconfigured source.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformMetricsConfig {
+    /// Base URL of the backend's HTTP API, `http` or `https`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bearer token the backend requires; environment or file only.
+    #[serde(skip)]
+    pub bearer_token: Option<SecretString>,
+}
+
+impl PlatformMetricsConfig {
+    /// The validated backend base URL, or `None` when unconfigured.
+    ///
+    /// The URL is operator configuration: it must be `http` or `https` and
+    /// carry no userinfo, query or fragment, so no credential rides in it
+    /// and the API path joins cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Invalid`] naming the field, never its value.
+    pub fn endpoint(&self) -> Result<Option<url::Url>, ConfigError> {
+        let Some(raw) = &self.url else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| ConfigError::Invalid {
+            message: format!("platform_metrics.url {reason}"),
+        };
+        let mut url = url::Url::parse(raw).map_err(|_| invalid("is not a URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid("must use http or https"));
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid("must not carry credentials, a query or a fragment"));
+        }
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        Ok(Some(url))
+    }
+}
+
+impl Debug for PlatformMetricsConfig {
+    /// Redacting debug: prints the URL and whether a token is present.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformMetricsConfig")
+            .field("url", &self.url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 /// Prometheus metrics server configuration.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2683,6 +2769,9 @@ pub struct WyrdServerConfig {
     /// Prometheus metrics server configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// The backend platform Performance reads fleet metric history from.
+    #[serde(default)]
+    pub platform_metrics: PlatformMetricsConfig,
     /// Readiness probe configuration.
     #[serde(default)]
     pub readiness: ReadinessConfig,
@@ -3043,6 +3132,65 @@ pub struct GatewayConfig {
     /// refuses any override at boot.
     #[serde(default)]
     pub endpoints: wyrd_gateway::BuiltinEndpoints,
+    /// Background price catalog source and refresh interval.
+    #[serde(default)]
+    pub price_catalog: GatewayPriceCatalogConfig,
+}
+
+/// `[gateway.price_catalog]`: where and how often the server refreshes the
+/// genai-prices catalog that prices models a tenant does not price itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPriceCatalogConfig {
+    /// Catalog document URL; the public genai-prices `data_slim.json` by
+    /// default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_url")]
+    pub url: Url,
+    /// Seconds between refreshes; hourly by default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_interval")]
+    pub refresh_interval_seconds: std::num::NonZeroU64,
+}
+
+impl GatewayPriceCatalogConfig {
+    /// The public genai-prices catalog.
+    fn default_url() -> Url {
+        Url::parse(
+            "https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/data_slim.json",
+        )
+        .expect("the default price catalog URL parses")
+    }
+
+    /// One hour.
+    const fn default_interval() -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(3_600).expect("3600 is non-zero")
+    }
+}
+
+impl GatewayPriceCatalogConfig {
+    /// A refresh aimed at an unreachable local address, so a test replica
+    /// that runs gateway background work never reaches the public catalog.
+    ///
+    /// # Panics
+    /// Never: the address is a literal URL.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offline_for_test() -> Self {
+        Self {
+            url: Url::parse("http://127.0.0.1:1/prices.json").expect("the literal URL parses"),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for GatewayPriceCatalogConfig {
+    /// The public genai-prices `data_slim.json`, refreshed hourly in the
+    /// background; calls never fetch prices themselves.
+    fn default() -> Self {
+        Self {
+            url: Self::default_url(),
+            refresh_interval_seconds: Self::default_interval(),
+        }
+    }
 }
 
 /// One operator Environment binding and its assignment.
@@ -3483,6 +3631,11 @@ impl WyrdServerConfig {
             Some(self.bifrost.oracle.max_query_deadline_ms),
         )?
         .unwrap_or(self.bifrost.oracle.max_query_deadline_ms);
+        self.bifrost.oracle.query_profile_retention_days = parse_optional_env(
+            "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+            Some(self.bifrost.oracle.query_profile_retention_days),
+        )?
+        .unwrap_or(self.bifrost.oracle.query_profile_retention_days);
         let scribe = &mut self.bifrost.scribe;
         scribe.shard_count =
             parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", Some(scribe.shard_count))?
@@ -3607,6 +3760,23 @@ impl WyrdServerConfig {
                     key: "WYRD_OTLP_SAMPLE_RATIO".to_string(),
                     message: e.to_string(),
                 })?);
+        }
+
+        // telemetry.self_collect_server_traces
+        if let Some(val) = env_opt("WYRD_SELF_COLLECT_SERVER_TRACES")? {
+            self.telemetry.self_collect_server_traces =
+                parse_flag(&val, "WYRD_SELF_COLLECT_SERVER_TRACES")?;
+        }
+
+        // platform_metrics.url and its bearer token
+        if let Some(val) = env_opt("WYRD_PLATFORM_METRICS_URL")? {
+            self.platform_metrics.url = Some(val);
+        }
+        if let Some(token) = load_env_secret(
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE",
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN",
+        )? {
+            self.platform_metrics.bearer_token = Some(token);
         }
 
         // telemetry.export_timeout_ms
@@ -3791,6 +3961,20 @@ impl WyrdServerConfig {
                 message: "forge.snapshot_retention_secs must be at least \
                           bifrost.oracle.max_query_deadline_ms"
                     .to_owned(),
+            });
+        }
+        // Oracle reads and Forge expires query history by the same window, so
+        // every target checks it before either starts.
+        if !wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            self.bifrost.oracle.query_profile_retention_days,
+        )
+        .is_valid()
+        {
+            return Err(ConfigError::Invalid {
+                message: format!(
+                    "bifrost.oracle.query_profile_retention_days must be between 1 and {}",
+                    wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS
+                ),
             });
         }
         if serves_api {
@@ -4009,6 +4193,8 @@ impl WyrdServerConfig {
                 message: format!("telemetry.endpoint is invalid: {msg}"),
             })?;
         }
+
+        self.platform_metrics.endpoint()?;
 
         // 15. telemetry.sample_ratio, when set, must be in [0.0, 1.0].
         self.telemetry
@@ -4404,7 +4590,8 @@ mod tests {
     }
 
     /// Proves the Forge maintenance target ignores malformed settings for
-    /// services it does not own while retaining its local concurrency guard.
+    /// services it does not own while retaining its local concurrency guard,
+    /// and still bounds the query-history window Forge expires by.
     #[test]
     fn maintenance_validation_ignores_api_only_settings() {
         let mut config = WyrdServerConfig {
@@ -4432,6 +4619,26 @@ mod tests {
         config
             .validate()
             .expect("bifrost-maintenance validates only owned Forge, peer, and metrics settings");
+
+        // Forge expires query history by this window, so maintenance checks it.
+        let max = wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS;
+        for days in [0, max + 1] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            let error = config
+                .validate()
+                .expect_err("maintenance refuses a retention outside the horizon range");
+            assert!(
+                matches!(&error, ConfigError::Invalid { message }
+                    if message.contains("bifrost.oracle.query_profile_retention_days")),
+                "{days} days: {error}"
+            );
+        }
+        for days in [1, 2, 7, max] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("maintenance accepts {days} days: {error}"));
+        }
     }
 
     /// Proves API-owning roles reject the same malformed service settings.
@@ -5168,6 +5375,45 @@ maintenance_interval_secs = 45
                 "queue {queue_ms} ms and total {total_ms} ms must be refused"
             );
         }
+    }
+
+    /// Proves executed query profiles stay reopenable for seven days by
+    /// default, that the window has an environment override, and that a zero
+    /// window is refused.
+    #[test]
+    fn query_profile_retention_defaults_overrides_and_validates() {
+        let defaults = OracleRuntimeConfig::default();
+        assert_eq!(
+            defaults.query_profile_retention(),
+            Duration::from_hours(7 * 24)
+        );
+
+        let _guard = ENV_LOCK.lock().expect("environment test lock");
+        temp_env::with_vars(
+            [(
+                "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+                Some("2"),
+            )],
+            || {
+                let mut config = WyrdServerConfig::default();
+                config.apply_env_overrides().expect("valid override");
+                assert_eq!(
+                    config.bifrost.oracle.query_profile_retention(),
+                    Duration::from_hours(2 * 24)
+                );
+            },
+        );
+
+        let mut config = WyrdServerConfig::default();
+        config.bifrost.oracle.allow_unapproved_profile = true;
+        config.bifrost.oracle.query_profile_retention_days = 0;
+        assert!(config.validate().is_err(), "a zero retention is refused");
+        config.bifrost.oracle.query_profile_retention_days =
+            wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS + 1;
+        assert!(
+            config.validate().is_err(),
+            "a retention Forge cannot expire by is refused"
+        );
     }
 
     /// Proves the maximum query deadline defaults to six hours, has an

@@ -12,6 +12,13 @@ use std::path::Path;
 
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
+use wyrd_spec::analytics::{
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
+    AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+};
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
@@ -56,7 +63,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
     GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, ProviderCredentialView,
+    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayStatusView, ProviderCredentialView,
     ProviderCredentialWrite, ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
@@ -68,11 +75,12 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
-    CardLocator, CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan,
-    DeclarationOperationId, DeclarationOutcomeKind, DeclarationReceipt, DeclarationReplaySeed,
-    DeclareCardRequest, DeclareCardResponse, DeleteCardResponse, GetCardResponse, ListCardsRequest,
-    ListCardsResponse, ListVersionsResponse, RelativeArtifactPath, StoredArtifactEntry,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
+    CardInventoryResponse, CardLifecycleStatus, CardLocator, CardSubmission, CardSummary,
+    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    RelativeArtifactPath, StoredArtifactEntry,
 };
 use wyrd_spec::rum::{
     RumApplication, RumApplicationList, RumApplicationWrite, RumBatch, RumBatchReceipt,
@@ -86,6 +94,8 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::usage::{UsageQuery, UsageReport};
+use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
     BifrostTableDescription, BifrostTableEntry, CancelRunningQueryRequest,
@@ -95,6 +105,10 @@ use wyrd_spec::vala::api::{
     RunningQueryLifecycleState, RunningQueryProgress, RunningQuerySummary, SortDirectionWire,
     SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit, ValidatePredicateRequest,
     ValidatePredicateResponse,
+};
+use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_spec::vala::query_profile::{
+    GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
@@ -256,6 +270,7 @@ fn contracts() -> Value {
         CardSummary,
         ListCardsRequest,
         ListCardsResponse,
+        CardInventoryResponse,
         ListVersionsResponse,
         CardLocator,
         ArtifactInventoryResponse,
@@ -299,6 +314,7 @@ fn contracts() -> Value {
         GatewayAccountingEntryV1,
         GatewayCallPayloadV1,
         GatewayAttemptSpanFieldsV1,
+        GatewayStatusView,
         BifrostTableEntry,
         BifrostTableDescription,
         TableStatus,
@@ -325,6 +341,9 @@ fn contracts() -> Value {
         ValidatePredicateRequest,
         ValidatePredicateResponse,
         QueryTerminalFrame,
+        QueryExecutionProfile,
+        GetQueryProfileRequest,
+        QueryProfileHistoryEntry,
         AuditEvent,
         AuthMethod,
         AuditOutcome,
@@ -353,6 +372,8 @@ fn contracts() -> Value {
         GithubConnectionView,
         GithubPullRequestReviewRequest,
         GithubPullRequestReviewResponse,
+        UsageQuery,
+        UsageReport,
         SpanRecord,
         RumApplicationWrite,
         RumApplication,
@@ -368,6 +389,23 @@ fn contracts() -> Value {
         RumErrorGroupList,
         RumErrorDetail,
         RumPerformance,
+        AnalyticsAsset,
+        AnalyticsAssetList,
+        AnalyticsAssetSummary,
+        AnalyticsExecution,
+        AssetAccessList,
+        AssetReferenceList,
+        AssetRevisionList,
+        CopyAnalyticsAssetRequest,
+        CreateAnalyticsAssetRequest,
+        DashboardExecution,
+        ExecuteAnalyticsRequest,
+        ExecuteDashboardDefinitionRequest,
+        ExecuteDashboardRequest,
+        GrantAssetAccessRequest,
+        ListAnalyticsAssetsQuery,
+        SetMaintainerRequest,
+        UpdateAnalyticsAssetRequest,
     )
     .into_iter()
     .collect();
@@ -499,11 +537,82 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
             },
         ),
         (
+            "telemetryUnavailable",
+            WyrdError::PlatformTelemetryUnavailable {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
             "recentLogin",
             WyrdError::RecentLoginRequired {
                 message: String::new(),
                 details: json!({}),
             },
+        ),
+        (
+            "analyticsNotFound",
+            WyrdError::AnalyticsAssetNotFound {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsConflict",
+            WyrdError::AnalyticsRevisionConflict {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsInvalid",
+            WyrdError::AnalyticsInvalidDefinition {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsPrivateDependency",
+            WyrdError::AnalyticsPrivateDependency {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsArchived",
+            WyrdError::AnalyticsAssetArchived {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "expirationNotSupported",
+            BifrostError::ExpirationNotSupported {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationDeploymentOwned",
+            BifrostError::ExpirationDeploymentOwned {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationHorizonInvalid",
+            BifrostError::ExpirationHorizonInvalid {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationBelowMinimum",
+            BifrostError::ExpirationBelowMinimum {
+                table: String::new(),
+                minimum: ExpirationHorizon::days(1),
+            }
+            .into(),
         ),
         (
             "internal",

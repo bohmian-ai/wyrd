@@ -692,6 +692,14 @@ async fn settle_and_finish_stream(inputs: StreamSettlementInputs<'_>) -> QueryTe
     if let Some(owner) = running_query {
         owner.finish(terminal.outcome);
     }
+    // Admission is released, so an Interactive root has folded into the
+    // profile, and the Analytical settlement above has folded or dropped its
+    // root: the snapshot is final and nothing is awaited for it.
+    let mut terminal = terminal;
+    terminal.profile = profile
+        .as_deref()
+        .and_then(|profile| profile.finish(terminal.outcome, terminal.query_class))
+        .map(Box::new);
     // Dropped only here. Every leader-local batch source was dropped by the
     // caller and the distributed and Analytical settlements have joined, so
     // the profile's operator metrics are final.
@@ -948,6 +956,7 @@ fn successful_terminal(
         // The candidate is built before the stream is closed; `close_ipc_stream`
         // attaches the writer's finish delta once, on this exact terminal.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 

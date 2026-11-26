@@ -19,8 +19,12 @@
 <section class="panel" aria-label={title}>
   <header>
     <h3>{title}</h3>
-    {#if note}<span class="note">{note}</span>{/if}
-    {#if tools}<span class="tools">{@render tools()}</span>{/if}
+    {#if note || tools}
+      <span class="aside">
+        {#if note}<span class="note">{note}</span>{/if}
+        {#if tools}<span class="tools">{@render tools()}</span>{/if}
+      </span>
+    {/if}
   </header>
   <div class="body">{@render children()}</div>
 </section>
@@ -51,8 +55,15 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
   }
-  .note {
+  /* The note and the head controls stay one group at the end of the head, as the approved panels place them. */
+  .aside {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 14px;
     margin-left: auto;
+  }
+  .note {
     color: var(--muted);
     font: 11px var(--font-mono);
   }
@@ -61,10 +72,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    margin-left: auto;
-  }
-  .note + .tools {
-    margin-left: 0;
   }
   .body {
     display: flex;

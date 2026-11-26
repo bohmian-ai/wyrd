@@ -84,6 +84,11 @@ pub(crate) fn input_schema() -> JsonValue {
                 "maximum": MAX_BYTES_CEILING,
                 "default": DEFAULT_MAX_BYTES,
                 "description": "Serialized JSON byte ceiling for the complete result. Exceeding it fails; results are never truncated."
+            },
+            "profile": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return this run's executed profile under terminal.profile and record it in query history for bifrost.query_profile. The query still runs once."
             }
         },
         "required": ["sql"],
@@ -125,6 +130,13 @@ pub(crate) struct QueryArguments {
     /// Serialized JSON byte ceiling for the complete result.
     #[serde(default = "default_max_bytes")]
     pub(crate) max_bytes: usize,
+    /// Exact Service population the server resolved for a Service-scoped
+    /// read; never accepted from tool arguments.
+    #[serde(skip)]
+    pub(crate) population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    /// Whether the result's terminal carries this run's executed profile.
+    #[serde(default)]
+    pub(crate) profile: bool,
 }
 
 /// Default row ceiling for an omitted `max_rows`.
@@ -190,6 +202,7 @@ impl QueryArguments {
             params: self.params.clone(),
             sql: self.sql.clone(),
             deadline_ms: self.deadline_ms.map(i64::from),
+            profile: self.profile,
         }
     }
 }
@@ -237,11 +250,12 @@ impl BoundedQuery {
         let tenant = caller.data_tenant_id;
         let request_id = caller.request_id.clone();
         let stream = {
-            let open = pin!(super::service::stream_query(
+            let open = pin!(super::service::stream_scoped_query(
                 self.state.clone(),
                 caller,
                 arguments.to_request(),
                 None,
+                arguments.population.clone(),
             ));
             controls
                 .open_cancellable(
@@ -529,6 +543,7 @@ mod tests {
                 .collect(),
                 error: None,
                 arrow_ipc_eos: eos,
+                profile: None,
             })),
         ];
         let cancellation = CancellationToken::new();

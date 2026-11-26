@@ -160,7 +160,7 @@ pub(super) async fn authorize<'a>(
 ///
 /// # Errors
 /// Returns an internal error when the connection cannot be opened.
-pub(super) async fn tenant_conn<'a>(
+pub(crate) async fn tenant_conn<'a>(
     state: &'a AppState,
     caller: &Caller,
 ) -> Result<TenantConn<'a>, WyrdErrorResponse> {
@@ -995,7 +995,7 @@ fn restriction_write_error(
 /// # Errors
 /// Returns [`WyrdError::PrincipalNotFound`] when no assignable principal has
 /// this id, and an internal error when the lookup fails.
-pub(super) async fn require_assignable(
+pub(crate) async fn require_assignable(
     conn: &mut TenantConn<'_>,
     principal_id: Uuid,
 ) -> Result<(AssignablePrincipalRow, PrincipalKindTag), WyrdErrorResponse> {

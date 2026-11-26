@@ -1197,6 +1197,8 @@ pub enum ForgeTaskStrategy {
     OrphanCleanup,
     /// Merge fragmented data manifests without changing table data.
     ManifestRewrite,
+    /// Remove whole expired time-partition files from the live snapshot.
+    PartitionExpiry,
 }
 
 /// The maintenance-family strategies a reserved worker slot claims first.
@@ -1212,14 +1214,15 @@ pub const MAINTENANCE_STRATEGIES: &[ForgeTaskStrategy] = &[
     ForgeTaskStrategy::ExpiredCleanup,
     ForgeTaskStrategy::OrphanCleanup,
     ForgeTaskStrategy::ManifestRewrite,
+    ForgeTaskStrategy::PartitionExpiry,
 ];
 
 impl ForgeTaskStrategy {
     /// Returns whether this strategy is maintenance-family lifecycle work.
     ///
     /// Maintenance-family strategies keep table metadata and durable storage
-    /// bounded (manifest rewrite, snapshot expiry, and orphan or expired
-    /// cleanup) rather than producing compaction throughput. The reserved worker slot uses this classification so a ready
+    /// bounded (manifest rewrite, snapshot expiry, partition expiry, and
+    /// orphan or expired cleanup) rather than producing compaction throughput. The reserved worker slot uses this classification so a ready
     /// maintenance task stays claimable regardless of compaction backlog. The
     /// set is kept in sync with [`MAINTENANCE_STRATEGIES`].
     #[must_use]
@@ -1230,6 +1233,7 @@ impl ForgeTaskStrategy {
                 | Self::ExpiredCleanup
                 | Self::OrphanCleanup
                 | Self::ManifestRewrite
+                | Self::PartitionExpiry
         )
     }
 
@@ -1243,6 +1247,7 @@ impl ForgeTaskStrategy {
             Self::ExpiredCleanup => "expired_cleanup",
             Self::OrphanCleanup => "orphan_cleanup",
             Self::ManifestRewrite => "manifest_rewrite",
+            Self::PartitionExpiry => "partition_expiry",
         }
     }
 }
@@ -1259,6 +1264,7 @@ impl FromStr for ForgeTaskStrategy {
             "expired_cleanup" => Ok(Self::ExpiredCleanup),
             "orphan_cleanup" => Ok(Self::OrphanCleanup),
             "manifest_rewrite" => Ok(Self::ManifestRewrite),
+            "partition_expiry" => Ok(Self::PartitionExpiry),
             _ => Err(SqlError::InvariantViolation {
                 detail: format!("unknown Forge task strategy {value}"),
             }),

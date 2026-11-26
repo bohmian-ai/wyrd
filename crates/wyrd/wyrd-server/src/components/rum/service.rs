@@ -65,7 +65,7 @@ use super::source_map::{SourceMap, parse_stack, url_path};
 use super::sql::{EVENTS, RumSql};
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::components::storage::inventory::{ObjectFact, ObjectInventory};
+use crate::components::storage::inventory::{ObjectFact, ObjectIntake, ObjectInventory};
 use crate::query::scheduled::ScheduledQueryCaller;
 use crate::scribe_outbox::{ScribeTable, ScribeWrite, fenced_batch_id};
 use crate::state::AppState;
@@ -646,6 +646,9 @@ impl<'s> Rum<'s> {
 
     /// Records `artifact_id`'s completion or deletion in the tenant object
     /// inventory, so storage accounting and cleanup see the private object.
+    ///
+    /// A completion is one usage intake identified by its artifact id, so
+    /// usage counts each uploaded map's bytes once; a deletion carries none.
     async fn record(
         &self,
         caller: &Caller,
@@ -670,6 +673,10 @@ impl<'s> Rum<'s> {
             } else {
                 ObjectState::Deleted
             },
+            intake: completed.map(|_| ObjectIntake {
+                id: artifact_id.to_string(),
+                accepted_at: Utc::now(),
+            }),
         };
         ObjectInventory::new(self.state)
             .record(caller.data_tenant_id, caller.attribution(), &[fact])
@@ -789,6 +796,7 @@ impl<'s> Rum<'s> {
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(i64::try_from(self.budget().as_millis()).unwrap_or(i64::MAX)),
+                profile: false,
             },
             |batch| {
                 batches.push(batch);

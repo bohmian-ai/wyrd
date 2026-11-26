@@ -23,10 +23,30 @@ import type {
   ApprovalOccurrenceState,
   ApprovalReceipt,
   ApprovalStatus,
+  AnalyticsAsset,
+  AnalyticsAssetList,
+  AnalyticsAssetSummary,
+  AnalyticsDefinition,
+  AnalyticsExecution,
+  AssetAccessList,
+  AssetReferenceList,
+  AssetRevisionList,
+  CopyAnalyticsAssetRequest,
+  CreateAnalyticsAssetRequest,
+  DashboardExecution,
+  ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
+  ExecuteDashboardRequest,
+  GrantAssetAccessRequest,
+  ListAnalyticsAssetsQuery,
+  SetMaintainerRequest,
+  UpdateAnalyticsAssetRequest,
   ArtifactSpec,
   BifrostTableDescription as TableDescriptionWire,
   BifrostTableEntry as TableEntry,
   CancelRunningQueryResponse,
+  CardInventoryResponse,
+  CardKindCount,
   CardRef,
   CardDeclarationOutcome,
   CardSummary,
@@ -48,6 +68,17 @@ import type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -82,6 +113,14 @@ import type {
   RumSourceArtifact,
   RumSourceArtifactIdentity,
   RumSourceArtifactList,
+  UsageBucket,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
@@ -106,7 +145,9 @@ import type {
   ProviderCredentialView,
   ProviderDeployment,
   QueryClass,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminalFrame as QueryTerminal,
   RegisteredAgentCard,
   RegisteredCard,
@@ -190,9 +231,11 @@ const {
 type NativeBifrost = import("../index.cjs").NativeBifrost;
 type NativeCards = import("../index.cjs").NativeCards;
 type NativeOperatorConnections = import("../index.cjs").NativeOperatorConnections;
+type NativeAnalytics = import("../index.cjs").NativeAnalytics;
 type NativeEvidence = import("../index.cjs").NativeEvidence;
 type NativeGithubConnection = import("../index.cjs").NativeGithubConnection;
 type NativeRum = import("../index.cjs").NativeRum;
+type NativeUsage = import("../index.cjs").NativeUsage;
 type NativePrincipals = import("../index.cjs").NativePrincipals;
 type NativeGateway = import("../index.cjs").NativeGateway;
 type NativeWyrdClient = import("../index.cjs").NativeWyrdClient;
@@ -232,8 +275,28 @@ export type {
   ApprovalOccurrenceState,
   ApprovalReceipt,
   ApprovalStatus,
+  AnalyticsAsset,
+  AnalyticsAssetList,
+  AnalyticsAssetSummary,
+  AnalyticsDefinition,
+  AnalyticsExecution,
+  AssetAccessList,
+  AssetReferenceList,
+  AssetRevisionList,
+  CopyAnalyticsAssetRequest,
+  CreateAnalyticsAssetRequest,
+  DashboardExecution,
+  ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
+  ExecuteDashboardRequest,
+  GrantAssetAccessRequest,
+  ListAnalyticsAssetsQuery,
+  SetMaintainerRequest,
+  UpdateAnalyticsAssetRequest,
   ArtifactInventoryResponse,
   CardDeclarationOutcome,
+  CardInventoryResponse,
+  CardKindCount,
   CardSummary,
   ColumnRename,
   CompactionType,
@@ -253,6 +316,17 @@ export type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -287,6 +361,14 @@ export type {
   RumSourceArtifact,
   RumSourceArtifactIdentity,
   RumSourceArtifactList,
+  UsageBucket,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
@@ -309,7 +391,9 @@ export type {
   ProviderCredentialSourceView,
   ProviderCredentialView,
   ProviderDeployment,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminal,
   DeclarationReceipt,
   AccessGrant,
@@ -1503,9 +1587,11 @@ export class Bifrost {
    * @param query - One SELECT statement.
    * @param params - Values bound to `$1..$n`, in order.
    * @param options - `deadlineMs`, the query deadline from 1 to 4294967295
-   * milliseconds; omitted, the server's default deadline applies. `signal`
-   * stops a query still starting by closing its request. Once the stream is
-   * returned, close it with `return()`.
+   * milliseconds; omitted, the server's default deadline applies. `profile`
+   * requests the executed profile on the terminal and records it in query
+   * history for {@link Bifrost.profile}. `signal` stops a query still
+   * starting by closing its request. Once the stream is returned, close it
+   * with `return()`.
    * @returns The running stream.
    * @throws {@link WyrdError} for an invalid request, a refused or
    * unauthorized query, or a transport failure when the query starts; later
@@ -1515,13 +1601,14 @@ export class Bifrost {
   async stream(
     query: string,
     params?: readonly QueryParam[],
-    options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
+    options: { readonly deadlineMs?: number; readonly profile?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<BifrostQueryStream> {
     const start = await abortable(options.signal, (abort) =>
       this.#native.query(
         {
           sql: query,
           deadlineMs: options.deadlineMs,
+          profile: options.profile,
           params: params?.map((value) => {
             switch (typeof value) {
               case "boolean":
@@ -1578,6 +1665,22 @@ export class Bifrost {
    */
   async status(requestId: string): Promise<RunningQuery> {
     return runningQuery(lifecycleValue<RunningQuerySummary>(await this.#native.status(requestId)));
+  }
+
+  /**
+   * Reopen one profiled query's executed profile from query history.
+   *
+   * Reopening never reruns the query. Only the query's creator or a holder
+   * of `audit:read` may reopen it, and only while still holding read access
+   * to everything the query read.
+   *
+   * @param requestId - The profiled query's {@link BifrostQueryStream.requestId}.
+   * @returns The recorded profile and when it was recorded.
+   * @throws {@link WyrdError} for a malformed ID, a profile that was never
+   * recorded or has expired, a refused reader, or a transport failure.
+   */
+  async profile(requestId: string): Promise<QueryProfileHistoryEntry> {
+    return lifecycleValue<QueryProfileHistoryEntry>(await this.#native.profile(requestId));
   }
 
   /**
@@ -2037,6 +2140,20 @@ export class Cards {
   }
 
   /**
+   * Count the Card versions the caller may read, per kind, with the newest
+   * registrations.
+   *
+   * @returns Counts in the server's display order (Verifier, Service, Agent,
+   * Prompt, Model, Data, then any other kind) and the newest registrations,
+   * newest first; both cover exactly the versions `list` returns.
+   * @throws {@link WyrdError}: `WYRD_PERMISSION_403_DENIED_RBAC` when the
+   * caller holds no Card read grant, else a transport failure.
+   */
+  async inventory(): Promise<CardInventoryResponse> {
+    return lifecycleValue<CardInventoryResponse>(await this.#native.inventory());
+  }
+
+  /**
    * List metadata-only Card summaries.
    *
    * @param request - Optional filters, page size, and cursor.
@@ -2195,6 +2312,225 @@ export class OperatorConnections {
    */
   async disable(connectionId: string): Promise<OperatorConnectionView> {
     return lifecycleValue<OperatorConnectionView>(await this.#native.disable(connectionId));
+  }
+}
+
+/**
+ * Saved queries, charts and dashboards over the shared Rust handle.
+ *
+ * The server versions every save as an immutable revision, authorizes and
+ * audits each request, and runs every execution with the caller's own data
+ * authority; a refusal or failure of one run is its `outcome`, while a refused
+ * request throws a structured {@link WyrdError}.
+ */
+export class Analytics {
+  readonly #native: NativeAnalytics;
+
+  private constructor(native: NativeAnalytics) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect an analytics client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The analytics client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Analytics> {
+    const connection = await wyrdClientNative(clientOf(options)).analytics();
+    return new Analytics(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * List the assets the caller may read.
+   *
+   * @param query - Optional kind, Service family and archived filters.
+   * @returns The readable asset summaries.
+   * @throws {@link WyrdError} for a transport or authorization failure.
+   */
+  async list(query: ListAnalyticsAssetsQuery = {}): Promise<AnalyticsAssetList> {
+    return lifecycleValue<AnalyticsAssetList>(await this.#native.list(JSON.stringify(query)));
+  }
+
+  /**
+   * Save one new asset at revision 1.
+   *
+   * @param request - Title, definition and optional Service association.
+   * @returns The saved asset.
+   * @throws {@link WyrdError} for an invalid definition, an unreadable or
+   * archived reference, or a transport or authorization failure.
+   */
+  async create(request: CreateAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.create(JSON.stringify(request)));
+  }
+
+  /**
+   * Read one asset at its current revision.
+   *
+   * @param id - The asset id.
+   * @returns The asset.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` when the
+   * caller cannot read it.
+   */
+  async get(id: string): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.get(id));
+  }
+
+  /**
+   * Read one asset at one exact revision.
+   *
+   * @param id - The asset id.
+   * @param revision - The revision number.
+   * @returns The asset at that revision.
+   * @throws {@link WyrdError} when the asset or revision is not readable.
+   */
+  async revision(id: string, revision: number): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.revision(id, revision));
+  }
+
+  /**
+   * List one asset's revisions, newest first.
+   *
+   * @param id - The asset id.
+   * @returns The revision summaries.
+   * @throws {@link WyrdError} when the asset is not readable.
+   */
+  async revisions(id: string): Promise<AssetRevisionList> {
+    return lifecycleValue<AssetRevisionList>(await this.#native.revisions(id));
+  }
+
+  /**
+   * Save a new revision from `base_revision`.
+   *
+   * @param id - The asset id.
+   * @param request - The base revision and the full new content.
+   * @returns The asset at its new revision.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_409_REVISION_CONFLICT` for a
+   * stale base, or a definition, reference or authorization failure.
+   */
+  async update(id: string, request: UpdateAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.update(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Copy one readable revision into a new asset the caller maintains.
+   *
+   * @param id - The source asset id.
+   * @param request - The source revision and the new title.
+   * @returns The copy.
+   * @throws {@link WyrdError} when the source is not readable.
+   */
+  async copy(id: string, request: CopyAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.copy(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Archive one asset; existing pins keep working.
+   *
+   * @param id - The asset id.
+   * @returns The archived summary.
+   * @throws {@link WyrdError} when the caller cannot edit the asset.
+   */
+  async archive(id: string): Promise<AnalyticsAssetSummary> {
+    return lifecycleValue<AnalyticsAssetSummary>(await this.#native.archive(id));
+  }
+
+  /**
+   * List the readable assets pinning one asset and how many are hidden.
+   *
+   * @param id - The asset id.
+   * @returns The references.
+   * @throws {@link WyrdError} when the asset is not readable.
+   */
+  async references(id: string): Promise<AssetReferenceList> {
+    return lifecycleValue<AssetReferenceList>(await this.#native.references(id));
+  }
+
+  /**
+   * Show the maintainer, association and explicit grants.
+   *
+   * @param id - The asset id.
+   * @returns The asset's access.
+   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   */
+  async access(id: string): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.access(id));
+  }
+
+  /**
+   * Grant an account or group access.
+   *
+   * @param id - The asset id.
+   * @param request - Subject, level and whether to share private dependencies.
+   * @returns The asset's access after the grant.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` when a
+   * pinned dependency is private and `include_dependencies` is not set.
+   */
+  async grant(id: string, request: GrantAssetAccessRequest): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.grant(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Revoke one explicit grant.
+   *
+   * @param id - The asset id.
+   * @param bindingId - The grant's binding id from {@link Analytics.access}.
+   * @returns The asset's access after the revocation.
+   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   */
+  async revoke(id: string, bindingId: string): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.revoke(id, bindingId));
+  }
+
+  /**
+   * Reassign who maintains one asset.
+   *
+   * @param id - The asset id.
+   * @param request - The new maintainer.
+   * @returns The updated summary.
+   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   */
+  async setMaintainer(id: string, request: SetMaintainerRequest): Promise<AnalyticsAssetSummary> {
+    return lifecycleValue<AnalyticsAssetSummary>(await this.#native.setMaintainer(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Run one saved or draft query or chart as the caller.
+   *
+   * @param request - The target and selections.
+   * @returns The execution; a refusal or failure is its `outcome`.
+   * @throws {@link WyrdError} when the target is not readable.
+   */
+  async execute(request: ExecuteAnalyticsRequest): Promise<AnalyticsExecution> {
+    return lifecycleValue<AnalyticsExecution>(await this.#native.execute(JSON.stringify(request)));
+  }
+
+  /**
+   * Run one dashboard's visible panels as the caller.
+   *
+   * @param id - The dashboard id.
+   * @param request - Optional revision, panel subset and selections.
+   * @returns Every panel's execution, each with its own outcome.
+   * @throws {@link WyrdError} when the dashboard is not readable.
+   */
+  async executeDashboard(id: string, request: ExecuteDashboardRequest = {}): Promise<DashboardExecution> {
+    return lifecycleValue<DashboardExecution>(await this.#native.executeDashboard(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Run one unsaved dashboard definition's panels as the caller; nothing is
+   * stored, and every saved chart a panel pins is read-checked.
+   *
+   * @param request - The definition and selections.
+   * @returns Every panel's execution, each with its own outcome; `dashboard` is absent.
+   * @throws {@link WyrdError} when the definition is invalid or a scoped Service is not readable.
+   */
+  async executeDashboardDefinition(request: ExecuteDashboardDefinitionRequest): Promise<DashboardExecution> {
+    return lifecycleValue<DashboardExecution>(await this.#native.executeDashboardDefinition(JSON.stringify(request)));
   }
 }
 
@@ -2444,6 +2780,51 @@ export class Rum {
   /** Summarize application `name`'s view vitals and resources inside `range`. */
   async performance(name: string, range: RumRange): Promise<RumPerformance> {
     return lifecycleValue<RumPerformance>(await this.#native.performance(name, JSON.stringify(range)));
+  }
+}
+
+/**
+ * Tenant usage client over the shared Rust handle: the caller tenant's
+ * accepted logical bytes by hour or day and source, with how current they
+ * are. Failures throw a structured {@link WyrdError}.
+ */
+export class Usage {
+  readonly #native: NativeUsage;
+
+  private constructor(native: NativeUsage) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect a usage client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The usage client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Usage> {
+    const connection = await wyrdClientNative(clientOf(options)).usage();
+    return new Usage(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * Read the caller tenant's usage over a range; requires `usage:read`.
+   *
+   * @param query - The UTC range, widened to whole buckets, and its
+   * `granularity` (`day` when omitted).
+   * @returns Exact totals per bucket and source, the meter version,
+   * accounting start, retention start, freshness and whether the totals may
+   * still grow.
+   * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a malformed or
+   * over-long range, `WYRD_PERMISSION_403_DENIED_RBAC` without `usage:read`,
+   * or `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when accounting cannot
+   * be read.
+   */
+  async read(query: UsageQuery): Promise<UsageReport> {
+    return lifecycleValue<UsageReport>(await this.#native.read(JSON.stringify(query)));
   }
 }
 
@@ -4365,5 +4746,20 @@ export class Gateway {
    */
   async capturePolicy(): Promise<GatewayCapturePolicy> {
     return lifecycleValue(await this.#native.capturePolicy());
+  }
+
+  /**
+   * Read Gateway status as the answering server's enforcement owners hold
+   * it: price catalog freshness, analytics and enforcement prices in force,
+   * each quota's limit, consumption, remaining allowance, reset and refusal
+   * code, server-local deployment cooldown, and metadata recording health.
+   * Consumption is approximate across servers; `null` is unknown.
+   *
+   * @returns The tenant's Gateway status.
+   * @throws {@link WyrdError} without `gateway:read`, or for a transport
+   * failure.
+   */
+  async status(): Promise<GatewayStatusView> {
+    return lifecycleValue(await this.#native.status());
   }
 }

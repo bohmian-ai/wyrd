@@ -18,6 +18,7 @@ use wyrd_spec::vala::api::{
     NullOrderWire, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
     SortDirectionWire, SortKeyWire,
 };
+pub use wyrd_spec::vala::expiration::ExpirationDeclaration;
 use wyrd_spec::vala::managed_columns::{
     DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION, SUBJECT_CARD_UID, SUBJECT_KIND,
     SUBJECT_NAME, SUBJECT_VERSION, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
@@ -39,7 +40,9 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::AuditLogTable;
+pub use audit::{
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, UsageHourlyTable,
+};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
@@ -165,7 +168,8 @@ pub fn hourly_layout(
 }
 
 /// The six nullable Utf8 Service and subject dimensions every system table
-/// declares once, in ledger order.
+/// but `bifrost.system.usage_hourly` declares once, in ledger order; the
+/// usage projector's rows have no Service or subject.
 ///
 /// They are domain columns, not managed ones: a dynamic table never carries
 /// them, and the canonical signals already declare the three Service
@@ -339,6 +343,8 @@ pub struct BuiltinTableDefinition {
     /// row, the Parquet Bloom recipe, and every partition identity — is derived
     /// from that one canonical layout.
     pub physical_layout: fn() -> PhysicalLayoutWire,
+    /// Declared expiration eligibility; see [`DomainTable::EXPIRATION`].
+    pub expiration: ExpirationDeclaration,
 }
 
 /// Enforce the Variant contract over one supplied batch at the trust boundary.
@@ -608,6 +614,16 @@ pub trait DomainTable: Send + Sync + 'static {
     /// The pre-declared validator refuses a row that sets only some children
     /// of one of these columns; see [`refuse_partial_structs`].
     const WHOLE_STRUCTS: &'static [&'static str] = &[];
+
+    /// Whether, and under whose horizon, Forge may expire this table's whole
+    /// UTC time partitions.
+    ///
+    /// Retained by default: Wyrd makes no retention decision for a tenant. A
+    /// table opts in by declaring [`ExpirationDeclaration::Tenant`] (tenant
+    /// administrators set the horizon, optionally bounded below and
+    /// defaulted) or [`ExpirationDeclaration::Deployment`] (deployment
+    /// configuration sets it and tenants cannot write it).
+    const EXPIRATION: ExpirationDeclaration = ExpirationDeclaration::Retained;
 
     /// User-owned fields, excluding correlation and system fields.
     fn arrow_fields() -> Vec<Field>;
@@ -1270,11 +1286,12 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
         canonical_validator: T::CANONICAL_VALIDATOR,
         derived_columns: T::DERIVED_COLUMNS,
         physical_layout: T::physical_layout,
+        expiration: T::EXPIRATION,
     }
 }
 
-/// The single canonical list of fifteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
+/// The single canonical list of seventeen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 17] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1287,14 +1304,16 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
     definition::<RumEventsTable>(),
+    definition::<UsageHourlyTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 17] {
     &BUILTIN_TABLES
 }
 
@@ -1306,7 +1325,74 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the fifteen built-in logical FQNs in canonical order.
+/// Resolve the declared expiration eligibility of one logical table.
+///
+/// A built-in answers its own [`DomainTable::EXPIRATION`]; every
+/// caller-registered `bifrost.datasets` table is tenant-owned with no bound or
+/// default, so it is retained until a tenant administrator stores a horizon;
+/// any other name is retained.
+#[must_use]
+pub fn table_expiration(
+    namespace: crate::namespaces::BifrostNamespace,
+    name: &str,
+) -> ExpirationDeclaration {
+    let builtin = BUILTIN_TABLES.iter().find(|definition| {
+        definition.name == name
+            && crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)
+                == Some(namespace)
+    });
+    match builtin {
+        Some(definition) => definition.expiration,
+        None if namespace == crate::namespaces::BifrostNamespace::Datasets => {
+            ExpirationDeclaration::TENANT
+        }
+        None => ExpirationDeclaration::Retained,
+    }
+}
+
+/// The system owner's private platform diagnostics binding,
+/// `bifrost.traces.spans` under [`wyrd_spec::DataTenantId::SYSTEM_OWNER`].
+///
+/// The table definition itself is retained, so every tenant's own spans keep
+/// their existing retention; only this one binding carries a horizon.
+pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
+    (crate::namespaces::BifrostNamespace::Traces, "spans");
+
+/// The deployment-owned expiration of the [`PLATFORM_DIAGNOSTICS`] binding:
+/// the fixed platform trace visibility window,
+/// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
+/// write or clear.
+pub const PLATFORM_DIAGNOSTICS_EXPIRATION: ExpirationDeclaration =
+    ExpirationDeclaration::Deployment {
+        horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            wyrd_spec::platform_telemetry::RETENTION_DAYS,
+        ),
+    };
+
+/// Every built-in table that declares expiration, as `(namespace, name,
+/// declaration)`.
+///
+/// Forge reads this to find tables whose horizon applies without any tenant
+/// policy row: deployment-owned tables and tenant tables with a default.
+pub fn expirable_builtins() -> impl Iterator<
+    Item = (
+        crate::namespaces::BifrostNamespace,
+        &'static str,
+        ExpirationDeclaration,
+    ),
+> {
+    BUILTIN_TABLES.iter().filter_map(|definition| {
+        let namespace =
+            crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)?;
+        (definition.expiration != ExpirationDeclaration::Retained).then_some((
+            namespace,
+            definition.name,
+            definition.expiration,
+        ))
+    })
+}
+
+/// Return the seventeen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1335,6 +1421,54 @@ mod tests {
     use wyrd_spec::vala::api::{VARIANT_MAX_DEPTH, VARIANT_MAX_ENCODED_BYTES};
     use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
     use wyrd_types::variant::variant_field;
+
+    /// Usage history keeps 13 calendar months by default and at least, every
+    /// other built-in is retained, every dataset is tenant-owned with no bound
+    /// or default, and an unknown name is retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a resolved declaration differs from its table's.
+    #[test]
+    fn table_expiration_resolves_declarations() {
+        use crate::namespaces::BifrostNamespace;
+        for definition in &BUILTIN_TABLES {
+            let namespace = BifrostNamespace::from_domain_namespace(definition.namespace)
+                .expect("built-in namespace resolves");
+            assert_eq!(
+                table_expiration(namespace, definition.name),
+                definition.expiration
+            );
+        }
+        let thirteen_months = Some(wyrd_spec::vala::expiration::ExpirationHorizon::months(13));
+        assert_eq!(
+            table_expiration(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            ExpirationDeclaration::Tenant {
+                minimum: thirteen_months,
+                default: thirteen_months,
+            }
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Datasets, "events"),
+            ExpirationDeclaration::TENANT
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Rum, RumEventsTable::NAME),
+            ExpirationDeclaration::TENANT,
+            "browser events retain until a tenant administrator sets a horizon"
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Traces, "not_a_table"),
+            ExpirationDeclaration::Retained
+        );
+        assert_eq!(
+            expirable_builtins().count(),
+            BUILTIN_TABLES
+                .iter()
+                .filter(|definition| definition.expiration != ExpirationDeclaration::Retained)
+                .count()
+        );
+    }
 
     /// The registry owns three `OTel` signal tables and no removed physical name.
     ///
@@ -1437,8 +1571,9 @@ mod tests {
     /// non-null zoned timestamp, partitioned alone at the ledger granularity;
     /// attributable tables sort environment, Service name, and Service version
     /// nulls first, then time newest first, while audit sorts on time alone;
-    /// each Bloom default is exactly the ledger's; and every table declares
-    /// the six shared dimensions once.
+    /// each Bloom default is exactly the ledger's; and every table but usage
+    /// declares the six shared dimensions once. Usage sorts hour then source,
+    /// blooms its delivery id, and declares none of them.
     ///
     /// # Panics
     ///
@@ -1535,9 +1670,18 @@ mod tests {
                         &["application_id", "session_id", "event_id", "trace_id"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
+                    ("system", "query_profiles") => (
+                        "recorded_at",
+                        PartitionTransformWire::Day,
+                        &["wyrd_request_id"],
+                    ),
+                    ("system", "usage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
+                    }
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
-            let audit = definition.name == "audit_log";
+            let usage = definition.name == "usage_hourly";
+            let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
             assert_eq!(
@@ -1545,7 +1689,9 @@ mod tests {
                 vec![PartitionFieldWire::new(column, transform)],
                 "{fqn} partitions only on its time column"
             );
-            let sort = if audit {
+            let sort = if usage {
+                vec![sort_asc(column), sort_asc("source")]
+            } else if audit {
                 vec![sort_desc(column)]
             } else {
                 vec![
@@ -1556,7 +1702,9 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if audit {
+            let blooms: Vec<&str> = if usage || definition.name == "query_profiles" {
+                lookup.to_vec()
+            } else if audit {
                 vec![
                     "sub_principal_id",
                     "act_principal_id",
@@ -1574,6 +1722,10 @@ mod tests {
                     .iter()
                     .filter(|field| field.name() == dimension)
                     .collect();
+                if usage {
+                    assert!(declared.is_empty(), "{fqn} declares no {dimension}");
+                    continue;
+                }
                 assert_eq!(declared.len(), 1, "{fqn} declares {dimension} once");
                 assert_eq!(
                     declared[0].data_type(),

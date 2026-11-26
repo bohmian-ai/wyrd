@@ -409,6 +409,17 @@ pub fn sealed_pin_count_for_test() -> usize {
 #[cfg(any(test, feature = "test-support"))]
 static TEST_CUT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Cut metadata documents read from object storage, past the node's
+/// metadata cache, in serialized tests.
+#[cfg(any(test, feature = "test-support"))]
+static TEST_METADATA_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Resets and returns the cut metadata documents read from object storage.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_metadata_reads_for_test() -> usize {
+    TEST_METADATA_READS.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Metadata reads still to be failed as object-store `NotFound`.
 #[cfg(any(test, feature = "test-support"))]
 static TEST_METADATA_NOT_FOUND_FAULTS: std::sync::atomic::AtomicUsize =
@@ -676,17 +687,7 @@ impl BifrostCatalog {
             let missing = format!("{}.removed", acquired.metadata_location);
             TableMetadata::read_from(&self.file_io, &missing).await?;
         }
-        let metadata = if let Some(metadata) = self.metadata_cache.get(&acquired.metadata_location)
-        {
-            metadata
-        } else {
-            let metadata = Arc::new(
-                TableMetadata::read_from(&self.file_io, &acquired.metadata_location).await?,
-            );
-            self.metadata_cache
-                .insert(acquired.metadata_location.clone(), Arc::clone(&metadata));
-            metadata
-        };
+        let metadata = self.cut_metadata(&acquired.metadata_location).await?;
         let iceberg_table =
             self.cached_table(&identifier, metadata, Some(acquired.metadata_location))?;
         let pinned = self.pin_iceberg_snapshot(&iceberg_table, &binding).await?;
@@ -734,6 +735,26 @@ impl BifrostCatalog {
             estimated_bytes,
             publication_revisions,
         })
+    }
+
+    /// The metadata document a cut names at `location`, from the node's
+    /// metadata cache when this location was already parsed, else read once
+    /// and cached; a location names one immutable document.
+    ///
+    /// # Errors
+    /// Returns [`BifrostCatalogError::Iceberg`] when the document cannot be
+    /// read; a missing document reports
+    /// [`BifrostCatalogError::is_missing_object`].
+    async fn cut_metadata(&self, location: &str) -> Result<TableMetadataRef, BifrostCatalogError> {
+        if let Some(metadata) = self.metadata_cache.get(&location.to_owned()) {
+            return Ok(metadata);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        TEST_METADATA_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let metadata = Arc::new(TableMetadata::read_from(&self.file_io, location).await?);
+        self.metadata_cache
+            .insert(location.to_owned(), Arc::clone(&metadata));
+        Ok(metadata)
     }
 
     /// Builds one immutable read table over this catalog's storage and the
@@ -1853,6 +1874,86 @@ impl BifrostCatalog {
             .collect()
     }
 
+    /// Compressed bytes `tenant`'s tables hold now: the sum of every live
+    /// file's stored size in each registered table's current snapshot.
+    ///
+    /// Read from the snapshot's manifests, never from `vala.file_list`,
+    /// which names no compaction output. Files a replaced snapshot still
+    /// pins until cleanup, and rows not yet published, are not counted. A
+    /// table with no snapshot holds nothing. The registrations are one
+    /// statement and every table's cut one more, through the node's cut
+    /// cache; each cut's metadata document and manifests come from the
+    /// node-wide metadata and manifest caches, so an unchanged snapshot is
+    /// read from object storage once. Up to eight tables are pinned at once.
+    ///
+    /// # Errors
+    /// Returns a catalog error when the registrations, a cut, a table's
+    /// metadata, or one of its manifests cannot be read, or a manifest names
+    /// a file outside the tenant's table.
+    pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, BifrostCatalogError> {
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        let tables = self
+            .list_tables(tenant)
+            .await?
+            .into_iter()
+            .filter_map(|entry| {
+                BifrostNamespace::from_wire(&entry.namespace)
+                    .map(|namespace| TableRef::new(namespace, &entry.name))
+            })
+            .collect::<Vec<_>>();
+        if tables.is_empty() {
+            return Ok(0);
+        }
+        let bindings = tables
+            .iter()
+            .map(|table| {
+                TenantTableBinding::resolve((tenant, table.clone()))
+                    .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let cuts = self.read_cut_cached(tenant, &tables, None).await?;
+        futures_util::stream::iter(cuts)
+            .map(|cut| {
+                let binding = bindings.iter().find(|binding| {
+                    binding.logical_namespace == cut.identity.namespace_name
+                        && binding.table_name == cut.identity.table_name
+                });
+                self.live_file_bytes(binding, cut)
+            })
+            .buffer_unordered(8)
+            .try_fold(0_u64, |total, bytes| async move { Ok(total + bytes) })
+            .await
+    }
+
+    /// Stored bytes of every live file in the current snapshot `cut` names,
+    /// read under `binding`, the requested table the cut resolved.
+    ///
+    /// # Errors
+    /// Returns a catalog error when no requested table matches the cut, its
+    /// metadata or a manifest cannot be read, or a manifest names a file
+    /// outside the binding.
+    async fn live_file_bytes(
+        &self,
+        binding: Option<&TenantTableBinding>,
+        cut: TableCut,
+    ) -> Result<u64, BifrostCatalogError> {
+        let binding = binding.ok_or_else(|| {
+            BifrostCatalogError::MetadataMismatch(
+                "a cut names a table the read did not request".to_owned(),
+            )
+        })?;
+        let metadata = self.cut_metadata(&cut.metadata_location).await?;
+        let table = self.cached_table(
+            &binding.table_ident(),
+            metadata,
+            Some(cut.metadata_location),
+        )?;
+        Ok(self
+            .pin_iceberg_snapshot(&table, binding)
+            .await?
+            .estimated_bytes)
+    }
+
     /// Describe one tenant-qualified table and its stored physical schema.
     ///
     /// The version and physical layout are the current metadata's, so a
@@ -2071,8 +2172,9 @@ fn describe_metadata(
     Ok(BifrostTableDescription {
         entry: entry_from_row(row)?,
         table_version: definition.table_version,
-        user_fields: described.user_fields,
-        correlation_fields: described.correlation_fields,
+        user_fields: described.user,
+        correlation_fields: described.correlation,
+        envelope_fields: described.envelope,
         canonical_physical_fingerprint: builtin
             .and_then(|definition| (definition.canonical_physical_fingerprint)())
             .map(crate::tables::CanonicalPhysicalFingerprint::to_hex),

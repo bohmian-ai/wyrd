@@ -7,9 +7,12 @@
 //! payload. Once every referenced object is persisted, the capture is staged
 //! on the process [`crate::scribe_outbox::ScribeOutbox`], which owns its
 //! encoding and delivery. Capture holds no token, evaluates no permission,
-//! and writes no audit decision; projection and object persistence are
-//! bounded by the call's deadline, and no outcome ever changes the call. A
-//! disabled policy never reaches this module.
+//! and writes no audit decision; payload resolution and object persistence
+//! are bounded by the call's deadline, and no outcome ever changes the call.
+//!
+//! Non-content metadata is recorded under every policy, including a disabled
+//! one: a payload that is not selected, cannot be encoded, or cannot be
+//! persisted leaves both payload columns null while the row is still staged.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
@@ -27,15 +30,17 @@ use uuid::Uuid;
 use vala_bifrost_redux::tables::DomainTable;
 use vala_bifrost_redux::tables::gateway::{CallsTable, REQUEST_PAYLOAD, RESPONSE_PAYLOAD};
 use vala_bifrost_redux::tables::signal::correlation_fields;
-use wyrd_gateway::{AttemptRecord, IngressDialect, MediaRequest, UploadContent};
+use wyrd_gateway::{AttemptRecord, FailureClass, IngressDialect, MediaRequest, UploadContent};
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::gateway::{
-    GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallId,
-    GatewayCallOutcome, GatewayCallPayloadV1, GatewayCaptureMode, GatewayCapturePolicy,
-    GatewayOperation, GatewayPayloadField, GatewayPayloadObjectRefV1, ModelRef,
+    GATEWAY_CALL_ATTEMPTS_MAX, GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryV1,
+    GatewayAttemptFailure, GatewayAttemptKind, GatewayAttemptSpanFieldsV1, GatewayCallAttemptV1,
+    GatewayCallId, GatewayCallOutcome, GatewayCallPayloadV1, GatewayCallTimingV1,
+    GatewayCaptureMode, GatewayCapturePolicy, GatewayOperation, GatewayPayloadField,
+    GatewayPayloadObjectRefV1, ModelRef,
 };
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::request_id::RequestId;
@@ -53,8 +58,10 @@ use wyrd_tonic::otlp::trace::v1::span::SpanKind;
 use wyrd_tonic::otlp::trace::v1::status::StatusCode;
 use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 
+use super::GatewayRecorder;
 use super::invocation::GatewayCallContext;
 use super::routes::SerializedLength;
+use crate::components::storage::inventory::{ObjectFact, ObjectIntake, ObjectOrigin, ObjectState};
 use crate::scribe_outbox::{Owner, ScribeTable, project_spans};
 use crate::state::AppState;
 
@@ -101,6 +108,8 @@ pub(crate) enum CaptureDrop {
     /// storage, so the whole capture is dropped rather than referencing bytes
     /// that may not be retrievable.
     Storage,
+    /// The row was shed by a full Scribe outbox, or staged after shutdown.
+    Shed,
 }
 
 impl CaptureDrop {
@@ -112,6 +121,7 @@ impl CaptureDrop {
             Self::Projection => "projection",
             Self::Unavailable => "unavailable",
             Self::Storage => "storage",
+            Self::Shed => "shed",
         }
     }
 }
@@ -144,13 +154,23 @@ pub(crate) struct CallFacts {
     /// prevented the answer even though the provider attempt succeeded.
     pub(crate) outcome: GatewayCallOutcome,
     /// Stable error code of the settled call: the caller's actual error when
-    /// the call failed after its attempts, otherwise the code of `outcome`.
+    /// the call failed after its attempts or was refused, otherwise the code
+    /// of `outcome`.
     pub(crate) error_code: Option<String>,
+    /// Whether the Gateway refused the authenticated call before any
+    /// provider attempt.
+    pub(crate) refused: bool,
+    /// Admission and provider phase waits plus first-content and generation
+    /// timing; unknown parts stay null.
+    pub(crate) timing: GatewayCallTimingV1,
     /// Every attempt in ordinal order.
     pub(crate) attempts: Vec<AttemptRecord>,
     /// Ledger entries this call's accounting appended; empty when accounting
     /// failed, which leaves usage and cost unknown.
     pub(crate) entries: Vec<GatewayAccountingEntryV1>,
+    /// Budget-enforcement valuation, present only when it differs from the
+    /// analytics cost.
+    pub(crate) budget: Option<super::ledger::BudgetValuation>,
     /// Capture policy admitted with the call.
     pub(crate) policy: GatewayCapturePolicy,
     /// Authorized Run and Card attribution, its Card carrying the UID.
@@ -194,6 +214,8 @@ pub struct CallCapture {
     response: Option<ArrayRef>,
     /// Bytes of every object the row references, persisted before delivery.
     objects: PayloadObjects,
+    /// Why the selected payload was left out of a row still recorded.
+    payload_drop: Option<CaptureDrop>,
     /// One span's admitted-adapter provider and fields per attempt, in
     /// ordinal order.
     spans: Vec<(&'static str, GatewayAttemptSpanFieldsV1)>,
@@ -213,30 +235,44 @@ impl CallCapture {
     /// Projects `facts` into the exact version-1 row and attempt spans.
     ///
     /// Usage, cost, and pricing come only from the appended ledger entries, so
-    /// unknown values stay null. `Metadata` writes both payload columns null;
-    /// `Payload` writes only the selected fields, each redacted and encoded as
-    /// a Variant here, on the capturing task. Arrow rows are
-    /// built later by [`Self::project`], for many captures at once.
+    /// unknown values stay null; each attempt summary carries its own
+    /// accounted usage and cost, which the call's totals already sum, never
+    /// adding to them. `Disabled` and `Metadata` write both payload columns
+    /// null; `Payload` writes only the selected fields, each redacted and
+    /// encoded as a Variant here, on the capturing task. A selected payload
+    /// that cannot be encoded within [`GATEWAY_JSON_MAX_BYTES`], or that the
+    /// facts carry as dropped, leaves both payload columns and every object
+    /// reference null and is reported by [`Self::payload_drop`]; the row is
+    /// kept. Arrow rows are built later by [`Self::project`], for many
+    /// captures at once.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureDrop::Payload`] when a selected payload cannot be
-    /// encoded within [`GATEWAY_JSON_MAX_BYTES`] or the facts carry that
-    /// drop for the response, and
-    /// [`CaptureDrop::Invalid`] when the row or a span violates its contract.
+    /// Returns [`CaptureDrop::Invalid`] when the row or a span violates its
+    /// contract.
     pub(crate) fn from_facts(facts: CallFacts) -> Result<Self, CaptureDrop> {
         let selected = |field| selects(&facts.policy, field);
         let mut objects = facts.objects;
-        let request = selected(GatewayPayloadField::Request)
-            .then_some(facts.request)
-            .flatten()
-            .map(|value| redacted_payload(value, &mut objects))
-            .transpose()?;
-        let response = selected(GatewayPayloadField::Response)
-            .then_some(facts.response?)
-            .flatten()
-            .map(|value| redacted_payload(value, &mut objects))
-            .transpose()?;
+        let payloads = (|| {
+            let request = selected(GatewayPayloadField::Request)
+                .then_some(facts.request)
+                .flatten()
+                .map(|value| redacted_payload(value, &mut objects))
+                .transpose()?;
+            let response = selected(GatewayPayloadField::Response)
+                .then_some(facts.response?)
+                .flatten()
+                .map(|value| redacted_payload(value, &mut objects))
+                .transpose()?;
+            Ok((request, response))
+        })();
+        let ((request, response), payload_drop) = match payloads {
+            Ok(payloads) => (payloads, None),
+            Err(drop) => {
+                objects = PayloadObjects::default();
+                ((None, None), Some(drop))
+            }
+        };
         let (usage, cost, currency, pricing_versions) = facts
             .entries
             .iter()
@@ -266,6 +302,38 @@ impl CallCapture {
                 )
             })
             .collect::<Vec<_>>();
+        let attempts = facts
+            .attempts
+            .iter()
+            .zip(&spans)
+            .take(GATEWAY_CALL_ATTEMPTS_MAX)
+            .map(|(attempt, (provider, span))| GatewayCallAttemptV1 {
+                ordinal: attempt.ordinal,
+                kind: if attempt.ordinal.get() == 1 {
+                    GatewayAttemptKind::Initial
+                } else if attempt.model == facts.requested {
+                    GatewayAttemptKind::Retry
+                } else {
+                    GatewayAttemptKind::Fallback
+                },
+                deployment: attempt.deployment.clone(),
+                model: attempt.model.clone(),
+                provider: (*provider).to_owned(),
+                outcome: attempt.outcome,
+                error_code: span.error_code.clone(),
+                failure: attempt.failure.map(attempt_failure),
+                started_at: attempt.started_at,
+                duration_ms: (attempt.terminal_at - attempt.started_at)
+                    .num_milliseconds()
+                    .try_into()
+                    .unwrap_or(0),
+                billable: attempt.billable,
+                usage: span.normalized_usage.clone(),
+                cost: span.cost.clone(),
+                currency: span.currency.clone(),
+                pricing_version: span.pricing_version.clone(),
+            })
+            .collect();
         let payload = GatewayCallPayloadV1 {
             schema_version: 1,
             call_id: facts.call_id,
@@ -293,6 +361,15 @@ impl CallCapture {
             request_payload_json: None,
             response_payload_json: None,
             payload_object_refs: objects.refs(),
+            refused: facts.refused,
+            timing: facts.timing,
+            attempts,
+            budget_cost: facts.budget.as_ref().map(|budget| budget.cost.clone()),
+            budget_currency: facts.budget.as_ref().map(|budget| budget.currency.clone()),
+            budget_pricing_versions: facts
+                .budget
+                .map(|budget| budget.versions)
+                .unwrap_or_default(),
         };
         payload.validate().map_err(|_| CaptureDrop::Invalid)?;
         for (_, span) in &spans {
@@ -305,6 +382,7 @@ impl CallCapture {
             request,
             response,
             objects,
+            payload_drop,
             spans,
             attribution: facts.attribution,
             subject: facts.subject,
@@ -613,13 +691,26 @@ impl CallCapture {
         self.custody.take()
     }
 
-    /// Tenant the record belongs to.
-    pub(crate) const fn tenant(&self) -> DataTenantId {
-        self.tenant
+    /// Why the selected payload was left out of this still-recorded row.
+    pub(crate) const fn payload_drop(&self) -> Option<CaptureDrop> {
+        self.payload_drop
+    }
+
+    /// Leaves both payload columns and every object reference out of the
+    /// row for `drop`, keeping its non-content metadata.
+    pub(crate) fn drop_payload(&mut self, drop: CaptureDrop) {
+        self.request = None;
+        self.response = None;
+        self.objects = PayloadObjects::default();
+        self.payload.payload_object_refs.clear();
+        self.custody = None;
+        self.payload_drop.get_or_insert(drop);
     }
 
     /// Writes and verifies every object the row references, then releases
-    /// their bytes so the staged record holds only the row and spans.
+    /// their bytes so the staged record holds only the row and spans, and
+    /// returns each object's inventory completion for the caller to stage
+    /// with the record.
     ///
     /// Every referenced object is stored *before* the record is staged, so a
     /// published reference always had bytes behind it. Bytes that persist
@@ -630,18 +721,49 @@ impl CallCapture {
     ///
     /// Returns [`CaptureDrop::Storage`] when any object cannot be stored or
     /// verified; the held bytes are kept.
-    pub(crate) async fn persist(&mut self, state: &AppState) -> Result<(), CaptureDrop> {
+    pub(crate) async fn persist(
+        &mut self,
+        state: &AppState,
+    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
         self.objects.persist(state, self.tenant).await?;
+        let facts = self
+            .objects
+            .facts(state, self.tenant, &self.payload.call_id)?;
         self.objects = PayloadObjects::default();
-        Ok(())
+        Ok(facts)
+    }
+
+    /// Subject and actor pair the record, and its objects' inventory rows,
+    /// are stamped with.
+    pub(crate) const fn attribution(&self) -> Attribution {
+        self.attribution
     }
 }
 
-/// Counts and logs one capture outcome: staged, or the reason it was dropped
-/// before staging. The call is unaffected either way.
-pub(crate) fn record(call_id: GatewayCallId, result: Result<(), CaptureDrop>) {
+/// Counts and logs one capture outcome, and records it in `tenant`'s
+/// recording health on `recorder`. The call is unaffected either way.
+///
+/// `Ok` is a row staged with every selected payload; [`CaptureDrop::Payload`],
+/// [`CaptureDrop::Storage`], and [`CaptureDrop::Unavailable`] are a row
+/// staged without its payload; [`CaptureDrop::Shed`], [`CaptureDrop::Invalid`]
+/// and [`CaptureDrop::Projection`] are a row lost. The capture metric's
+/// `outcome` is `staged` or the drop reason either way.
+pub(crate) fn record(
+    recorder: &GatewayRecorder,
+    tenant: DataTenantId,
+    call_id: GatewayCallId,
+    result: Result<(), CaptureDrop>,
+) {
     let outcome = result.err().map_or("staged", CaptureDrop::reason);
     metrics::counter!("wyrd_gateway_capture_total", "outcome" => outcome).increment(1);
+    match result {
+        Ok(()) | Err(CaptureDrop::Payload | CaptureDrop::Storage | CaptureDrop::Unavailable) => {
+            recorder.staged(tenant);
+        }
+        Err(drop @ (CaptureDrop::Shed | CaptureDrop::Invalid | CaptureDrop::Projection)) => {
+            recorder.dropped(tenant, drop.reason());
+        }
+    }
     if outcome != "staged" {
         tracing::warn!(
             call_id = %call_id.as_uuid(),
@@ -784,6 +906,56 @@ impl PayloadObjects {
     /// The sorted, duplicate-free references the row publishes.
     fn refs(&self) -> Vec<GatewayPayloadObjectRefV1> {
         self.objects.keys().cloned().collect()
+    }
+
+    /// The inventory completion of every held object under `tenant`, each
+    /// the new intake of call `call_id`.
+    ///
+    /// The intake identity is the call and the object's digest, so staging
+    /// the same capture again is absorbed by its Scribe fence, while another
+    /// call submitting identical bytes is its own intake; the stored object
+    /// is one path, which retained storage counts once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureDrop::Storage`] when a key cannot be derived or a
+    /// length or digest does not fit its inventory column.
+    fn facts(
+        &self,
+        state: &AppState,
+        tenant: DataTenantId,
+        call_id: &GatewayCallId,
+    ) -> Result<Vec<ObjectFact>, CaptureDrop> {
+        let accepted_at = Utc::now();
+        self.objects
+            .iter()
+            .map(|(reference, bytes)| {
+                let path = object_path(tenant, &reference.digest).ok_or(CaptureDrop::Storage)?;
+                let sha256 = reference
+                    .digest
+                    .strip_prefix("sha256:")
+                    .and_then(|digest| hex::decode(digest).ok())
+                    .map(|digest| STANDARD.encode(digest))
+                    .ok_or(CaptureDrop::Storage)?;
+                Ok(ObjectFact {
+                    storage_path: path.full,
+                    upload_id: None,
+                    backend: state.storage.backend().to_string(),
+                    sha256: Some(sha256),
+                    size_bytes: i64::try_from(bytes.len()).map_err(|_| CaptureDrop::Storage)?,
+                    content_type: Some(reference.content_type.clone()),
+                    sse_marker: None,
+                    origin: ObjectOrigin::GatewayCapture,
+                    card_uid: None,
+                    relative_path: None,
+                    state: ObjectState::Completed,
+                    intake: Some(ObjectIntake {
+                        id: format!("{}/{}", call_id.as_uuid(), reference.digest),
+                        accepted_at,
+                    }),
+                })
+            })
+            .collect()
     }
 
     /// Persists and verifies every held object under `tenant`.
@@ -1088,6 +1260,17 @@ fn attempt_span(
     }
 }
 
+/// The record category of an engine failure class.
+const fn attempt_failure(class: FailureClass) -> GatewayAttemptFailure {
+    match class {
+        FailureClass::BeforeDispatch => GatewayAttemptFailure::BeforeDispatch,
+        FailureClass::Upstream => GatewayAttemptFailure::Upstream,
+        FailureClass::Rejected => GatewayAttemptFailure::Rejected,
+        FailureClass::AfterOutput => GatewayAttemptFailure::AfterOutput,
+        FailureClass::CredentialPending => GatewayAttemptFailure::CredentialPending,
+    }
+}
+
 /// The parent's trace id, span id, and trace state as OTLP bytes.
 ///
 /// # Errors
@@ -1206,8 +1389,9 @@ pub(crate) mod tests {
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::{Attribution, PrincipalId};
     use wyrd_spec::gateway::{
-        GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
-        GatewayCapturePolicy, GatewayOperation, GatewayPayloadField, ModelRef,
+        GATEWAY_JSON_MAX_BYTES, GatewayAttemptFailure, GatewayAttemptKind, GatewayCallId,
+        GatewayCallOutcome, GatewayCallTimingV1, GatewayCaptureMode, GatewayCapturePolicy,
+        GatewayOperation, GatewayPayloadField, ModelRef,
     };
     use wyrd_spec::ids::ProviderDeploymentName;
 
@@ -1257,18 +1441,22 @@ pub(crate) mod tests {
             terminal_at: now,
             outcome: GatewayCallOutcome::Succeeded,
             error_code: None,
+            refused: false,
+            timing: GatewayCallTimingV1::default(),
             attempts: vec![AttemptRecord {
                 ordinal: NonZeroU32::MIN,
                 deployment: ProviderDeploymentName::new("dep-a").expect("name"),
                 model,
                 provider: "openai",
                 outcome: GatewayCallOutcome::Succeeded,
+                failure: None,
                 billable: true,
                 usage: AttemptUsage::default(),
                 started_at: now,
                 terminal_at: now,
             }],
             entries: Vec::new(),
+            budget: None,
             policy,
             subject: None,
             trace: None,
@@ -1677,18 +1865,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// Proves a payload over the fixed ceiling drops the capture.
+    /// Proves a payload over the fixed ceiling drops only the payload: the
+    /// metadata row is kept with both payload columns null.
     #[test]
-    fn oversized_payload_drops_capture() {
+    fn oversized_payload_keeps_metadata() {
         let mut facts = facts(policy(
             GatewayCaptureMode::Payload,
-            &[GatewayPayloadField::Request],
+            &[GatewayPayloadField::Request, GatewayPayloadField::Response],
         ));
         facts.request = Some(json!({"input": "x".repeat(GATEWAY_JSON_MAX_BYTES)}));
+        let capture = CallCapture::from_facts(facts).expect("metadata is kept");
+        assert_eq!(capture.payload_drop(), Some(CaptureDrop::Payload));
+        assert_eq!(capture.request, None);
+        assert_eq!(capture.response, None, "no partial payload is kept");
+        assert!(capture.payload.payload_object_refs.is_empty());
+        assert_eq!(capture.payload.attempt_count, 1);
+    }
+
+    /// Proves attempt summaries carry their kind, failure category, stable
+    /// error, and duration, and the timing and refusal facts reach the row.
+    #[test]
+    fn attempts_and_timing_reach_the_row() {
+        let mut facts = facts(policy(GatewayCaptureMode::Disabled, &[]));
+        let first = facts.attempts[0].clone();
+        let fallback = ModelRef::from_projection("dep-b/b").expect("model");
+        facts.attempts = vec![
+            AttemptRecord {
+                outcome: GatewayCallOutcome::Failed,
+                failure: Some(wyrd_gateway::FailureClass::Upstream),
+                terminal_at: first.started_at + chrono::TimeDelta::milliseconds(40),
+                ..first.clone()
+            },
+            AttemptRecord {
+                ordinal: NonZeroU32::new(2).expect("nonzero"),
+                ..first.clone()
+            },
+            AttemptRecord {
+                ordinal: NonZeroU32::new(3).expect("nonzero"),
+                deployment: ProviderDeploymentName::new("dep-b").expect("name"),
+                model: fallback,
+                ..first
+            },
+        ];
+        facts.timing.admission_ms = Some(3);
+        let capture = CallCapture::from_facts(facts).expect("disabled capture keeps metadata");
+        let attempts = &capture.payload.attempts;
         assert_eq!(
-            CallCapture::from_facts(facts).err(),
-            Some(CaptureDrop::Payload)
+            attempts
+                .iter()
+                .map(|attempt| attempt.kind)
+                .collect::<Vec<_>>(),
+            [
+                GatewayAttemptKind::Initial,
+                GatewayAttemptKind::Retry,
+                GatewayAttemptKind::Fallback
+            ]
         );
+        assert_eq!(attempts[0].failure, Some(GatewayAttemptFailure::Upstream));
+        assert_eq!(attempts[0].duration_ms, 40);
+        assert!(attempts[0].error_code.is_some());
+        assert_eq!(attempts[1].error_code, None);
+        assert_eq!(capture.payload.timing.admission_ms, Some(3));
+        assert!(!capture.payload.refused);
+        assert_eq!(capture.payload_drop(), None);
+        CallCapture::calls_batch(&[&capture]).expect("the row projects");
     }
 
     /// Proves redaction and Variant encoding keep the selected content
@@ -1764,12 +2004,12 @@ pub(crate) mod tests {
     }
 
     /// Proves malformed inline base64 — a `b64_json` member, a media `data`
-    /// member, and a data URL — drops the whole capture instead of storing the
-    /// encoded text as the object's bytes.
+    /// member, and a data URL — drops the payload instead of storing the
+    /// encoded text as the object's bytes, keeping the metadata row.
     ///
     /// # Panics
     ///
-    /// Panics when any malformed encoding still projects a capture.
+    /// Panics when any malformed encoding still projects a payload.
     #[test]
     fn malformed_inline_base64_drops_capture() {
         for response in [
@@ -1782,8 +2022,14 @@ pub(crate) mod tests {
                 &[GatewayPayloadField::Response],
             ));
             facts.response = Ok(Some(response.clone()));
-            let dropped = CallCapture::from_facts(facts);
-            assert_eq!(dropped.err(), Some(CaptureDrop::Payload), "{response}");
+            let kept = CallCapture::from_facts(facts).expect("metadata is kept");
+            assert_eq!(
+                kept.payload_drop(),
+                Some(CaptureDrop::Payload),
+                "{response}"
+            );
+            assert_eq!(kept.response, None, "{response}");
+            assert!(kept.payload.payload_object_refs.is_empty(), "{response}");
         }
     }
 }

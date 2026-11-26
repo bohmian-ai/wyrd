@@ -64,6 +64,8 @@ impl Mcp {
     }
 }
 
+/// Saved analytics tools.
+mod analytics;
 pub(crate) mod bifrost;
 pub(crate) mod cards;
 mod gateway;
@@ -74,6 +76,8 @@ mod operators;
 mod principals;
 #[cfg(feature = "test-support")]
 pub mod probe;
+/// Tenant usage over MCP.
+mod usage;
 mod verification;
 
 /// The only MCP protocol revision Wyrd serves.
@@ -172,7 +176,7 @@ impl WyrdMcpHandler {
     /// Ordinary startup — production and an ordinary `WyrdTestServer` alike —
     /// advertises the three read-only Bifrost tools, the read-only principal
     /// credential listing, the Card, Verification, Operator connection and
-    /// GitHub connection read tools, and the gateway tools, whose replacement and delete
+    /// GitHub connection read tools, the usage read, and the gateway tools, whose replacement and delete
     /// operations require explicit gateway write or delete scopes at dispatch.
     /// Principal write tools are per caller and the test-support probe is
     /// opt-in, so neither belongs here.
@@ -184,6 +188,8 @@ impl WyrdMcpHandler {
         catalog.extend(operators::descriptors_unscoped());
         catalog.extend(github::descriptors_unscoped());
         catalog.extend(gateway::descriptors_unscoped());
+        catalog.extend(analytics::descriptors_unscoped());
+        catalog.extend(usage::descriptors());
         catalog.push(guide::descriptor());
         catalog
     }
@@ -235,6 +241,7 @@ impl ServerHandler for WyrdMcpHandler {
             .chain(github::write_descriptors())
             .chain(github::review_descriptors())
             .chain(gateway::descriptors())
+            .chain(analytics::write_descriptors())
             .chain(self.probe_descriptors())
             .find(|tool| tool.name == name)
     }
@@ -275,6 +282,9 @@ impl ServerHandler for WyrdMcpHandler {
                 catalog.extend(github::write_descriptors());
             }
             catalog.extend(gateway::write_descriptors(&caller));
+            if analytics::may_save(&caller) {
+                catalog.extend(analytics::write_descriptors());
+            }
         }
         catalog.extend(self.probe_descriptors());
         // Protocol 2026-07-28 requires cache metadata on list results. The
@@ -386,6 +396,10 @@ impl WyrdMcpHandler {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 self.validate_predicate(caller, request.arguments).await
             }
+            bifrost::QUERY_PROFILE => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                self.query_profile(caller, request.arguments).await
+            }
             principals::LIST_CREDENTIALS => {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 self.mcp_list_credentials(caller, request.arguments)
@@ -475,6 +489,13 @@ impl WyrdMcpHandler {
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
+            name if analytics::TOOLS.contains(&name) => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited per asset by the operation.
+                self.mcp_analytics(name, caller, request.arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
             name if gateway::TOOLS.contains(&name) => {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 self.gateway_tool(name, caller, request.arguments).await
@@ -494,6 +515,13 @@ impl WyrdMcpHandler {
                 let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation.
                 self.mcp_github(name, caller, request.arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            usage::READ => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited by the read.
+                self.mcp_usage(caller, request.arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
@@ -577,7 +605,7 @@ pub(crate) fn wyrd_error_to_mcp(error: WyrdError) -> ErrorData {
 
 #[cfg(test)]
 mod tests {
-    use super::{WyrdMcpHandler, gateway, github, operators, principals, verification};
+    use super::{WyrdMcpHandler, analytics, gateway, github, operators, principals, verification};
 
     /// Top-level input keywords OpenAI function tools refuse, rejecting the
     /// whole tool list when any advertised tool carries one.
@@ -603,6 +631,7 @@ mod tests {
             .chain(github::write_descriptors())
             .chain(github::review_descriptors())
             .chain(gateway::descriptors())
+            .chain(analytics::write_descriptors())
             .collect();
         assert!(catalog.iter().any(|tool| tool.name == operators::CREATE));
         for tool in &catalog {

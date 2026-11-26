@@ -204,7 +204,8 @@ fn invocable(caller: &Caller) -> (Vec<String>, Vec<String>, bool) {
             PermissionScope::Bifrost(_)
             | PermissionScope::Card(_)
             | PermissionScope::GithubConnection(_)
-            | PermissionScope::Tool(_) => {}
+            | PermissionScope::Tool(_)
+            | PermissionScope::Analytics(_) => {}
         }
     }
     (deployments, models, all)
@@ -465,9 +466,14 @@ impl<'a> GatewayBatches<'a> {
             .gateway
             .tasks()
             .spawn(async move {
-                GatewayBatches::new(&state, context)
-                    .claim_and_settle(&task_caller, claim, &digest, request, &cancel)
-                    .await
+                Box::pin(GatewayBatches::new(&state, context).claim_and_settle(
+                    &task_caller,
+                    claim,
+                    &digest,
+                    request,
+                    &cancel,
+                ))
+                .await
             })
             .await
             .map_err(unavailable)??;

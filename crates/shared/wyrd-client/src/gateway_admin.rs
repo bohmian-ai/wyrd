@@ -40,6 +40,8 @@ const FALLBACK: &str = "/v1/admin/gateway/fallback-policy";
 const GOVERNANCE: &str = "/v1/admin/gateway/governance-policy";
 /// Singleton capture-policy route.
 const CAPTURE: &str = "/v1/admin/gateway/capture-policy";
+/// Read-only Gateway status route.
+const STATUS: &str = "/v1/admin/gateway/status";
 
 /// Tenant gateway administration handle over one shared [`WyrdClient`].
 ///
@@ -247,6 +249,21 @@ impl Gateway {
     /// Returns the server's permission or availability error.
     pub async fn capture_policy(&self) -> Result<GatewayCapturePolicy, WyrdError> {
         self.send(Method::GET, CAPTURE, None::<&()>).await
+    }
+
+    /// Reads the tenant's Gateway status as the answering server's
+    /// enforcement owners hold it: price catalog freshness, analytics and
+    /// enforcement prices in force, each quota's limit, consumption,
+    /// remaining allowance, reset, and refusal code, replica-local deployment
+    /// cooldown, and metadata recording health.
+    ///
+    /// Quota consumption is approximate across servers and labelled with its
+    /// refresh time; a value the server does not hold is `None`.
+    ///
+    /// # Errors
+    /// Returns the server's permission or availability error.
+    pub async fn status(&self) -> Result<GatewayStatusView, WyrdError> {
+        self.send(Method::GET, STATUS, None::<&()>).await
     }
 
     /// Sends one JSON administration request through the shared transport.

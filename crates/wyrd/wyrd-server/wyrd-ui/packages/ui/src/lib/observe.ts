@@ -67,8 +67,11 @@ export interface Page {
 /** Props of `TraceWaterfall`: every retained span of the trace, in start order. */
 export interface TraceWaterfallProps {
   readonly input: TraceWaterfallInput;
-  readonly result: Loaded<QueryResult>;
+  readonly result: Loaded<SpanRows>;
 }
+
+/** Span rows by canonical column name; a host with its own span read passes just these. */
+export type SpanRows = Pick<QueryResult, 'columns' | 'rows'>;
 
 /** Props of `RecordDetail`: the whole stored row; more than one row shares a log key only on a duplicate write. */
 export interface RecordDetailProps {
@@ -1703,6 +1706,16 @@ export function cellText(column: string, value: unknown): string {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+/** `columns` of `rows` as RFC 4180 CSV, each cell its exact returned text; null is empty and nested values are JSON. */
+export function rowsCsv(rows: QueryResult, columns: readonly string[]): string {
+  const quote = (value: unknown) => {
+    const text = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const at = columns.map((column) => rows.columns.findIndex((each) => each.name === column));
+  return [columns.map(quote).join(','), ...rows.rows.map((row) => at.map((index) => quote(row[index])).join(','))].join('\r\n');
+}
+
 /** One span placed in its trace: depth under its parent and offset from the trace start. */
 export interface WaterfallSpan {
   readonly spanId: string;
@@ -1721,7 +1734,7 @@ export interface WaterfallSpan {
  * retained or not readable, or whose parents form a cycle, becomes a root,
  * so no span is dropped.
  */
-export function spanTree(result: QueryResult): WaterfallSpan[] {
+export function spanTree(result: SpanRows): WaterfallSpan[] {
   const at = (name: string) => columnIndex(result, name);
   const [id, parent, name, service, start, duration, status] = [
     'span_id', 'parent_span_id', 'name', 'service_name', 'start_time_unix_nano', 'duration_nano', 'status_code'

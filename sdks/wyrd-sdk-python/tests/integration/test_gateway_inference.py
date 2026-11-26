@@ -17,6 +17,7 @@ from wyrd.testing import WyrdTestServer, cli
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
+    from wyrd.gateway_admin import GatewayPolicyTarget
     from wyrd.observe import Run
 
 from .gateway.support import PROVIDER_KEY, calls, deploy
@@ -171,6 +172,55 @@ def test_caller_without_gateway_invoke_is_refused(
         )
     assert refused.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
     assert model_calls(upstream) == 0
+
+
+def test_status_reports_the_request_quota_a_refused_call_met(
+    server: WyrdTestServer, admin: WyrdClient
+) -> None:
+    deploy(server, "openai", name="openai-limited")
+    gateway = Gateway(admin)
+    target: GatewayPolicyTarget = {"deployment": {"deployment": "openai-limited"}}
+    gateway.put_governance_policy(
+        {
+            "limits": [
+                {
+                    "subject": "tenant",
+                    "target": target,
+                    "requests_per_minute": 1,
+                    "tokens_per_minute": None,
+                    "concurrent_calls": None,
+                }
+            ],
+            "budgets": [],
+            "pricing": [],
+            "unknown_cost": "allow_unpriced",
+        }
+    )
+    try:
+        before = gateway.status()["recording"]["staged"]
+        ask = openai_client(admin).chat.completions.create
+        ask(model="openai-limited/gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        with pytest.raises(openai.RateLimitError) as refused:
+            ask(model="openai-limited/gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        assert refused.value.code == "WYRD_GATEWAY_429_LIMIT_EXCEEDED"
+
+        status = gateway.status()
+        [quota] = status["quotas"]
+        assert quota["scope"] == {"limit": {"subject": "tenant", "target": target}}
+        assert (quota["measure"], quota["limit"], quota["consumed"], quota["remaining"]) == (
+            "requests_per_minute",
+            "1",
+            "1",
+            "0",
+        )
+        assert quota["refusal_code"] == "WYRD_GATEWAY_429_LIMIT_EXCEEDED"
+        assert quota["approximate"] is True
+        assert quota["resets_at"] is not None
+        assert quota["currency"] is None
+        assert status["recording"]["staged"] == before + 2
+        assert status["catalog"]["source"] == "genai-prices"
+    finally:
+        gateway.delete_governance_policy()
 
 
 def test_cli_writes_a_provider_credential(admin: WyrdClient, ask: CardRef) -> None:

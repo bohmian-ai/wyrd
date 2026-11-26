@@ -14,6 +14,7 @@ import type {
   ListCardsRequest,
   ListCardsResponse,
   QueryParam,
+  QueryProfileHistoryEntry,
   RegisteredCard,
   TableDescription,
   VerificationExecutionState
@@ -21,7 +22,17 @@ import type {
 
 import problems from './problems.json' with { type: 'json' };
 
-export type { ArtifactInventoryResponse, CardRef, CardSummary, GithubConnectionView, QueryColumn, QueryParam, RegisteredCard } from 'wyrd-ai';
+export type {
+  ArtifactInventoryResponse,
+  CardRef,
+  CardSummary,
+  GithubConnectionView,
+  QueryColumn,
+  QueryExecutionProfile,
+  QueryParam,
+  QueryProfileHistoryEntry,
+  RegisteredCard
+} from 'wyrd-ai';
 
 /** One file registration recorded for a Card version. */
 export type StoredArtifactEntry = ArtifactInventoryResponse['artifacts'][number];
@@ -60,7 +71,11 @@ export type WireRequest =
       readonly deadline_ms?: number;
       readonly max_rows?: number;
       readonly max_bytes?: number;
+      /** Ask the server to snapshot and retain this execution's profile on its terminal. */
+      readonly profile?: boolean;
     }
+  /** The retained profile of one earlier profiled query, by its request id. */
+  | { readonly op: 'bifrost.query_profile'; readonly request_id: string }
   | { readonly op: 'bifrost.list_tables' }
   | { readonly op: 'bifrost.describe_table'; readonly namespace: string; readonly name: string }
   | { readonly op: 'bifrost.validate_predicate'; readonly namespace: string; readonly name: string; readonly expression: string }
@@ -69,6 +84,8 @@ export type WireRequest =
   | { readonly op: 'github.get_connection' }
   /** One Card by kind and server-minted UID: the existing `cards/by-uid` read, for an execution that retains only its Verifier's UID. */
   | { readonly op: 'cards.get_by_uid'; readonly kind: CardRef['kind']; readonly card_uid: string }
+  /** The caller's readable Card versions counted per kind, and the newest registrations: the `cards/inventory` read. */
+  | { readonly op: 'cards.inventory' }
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
   | ({ readonly op: 'verification.list_invocations'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
   | ({ readonly op: 'verification.list_publications'; readonly execution_id: string } & CardTypes.ExecutionPageQuery)
@@ -99,12 +116,14 @@ export interface WireResponses {
   'cards.list': ListCardsResponse;
   'cards.list_artifacts': ArtifactInventoryResponse;
   'bifrost.query': QueryResult;
+  'bifrost.query_profile': QueryProfileHistoryEntry;
   'bifrost.list_tables': TableListing;
   'bifrost.describe_table': TableDescriptionWire;
   'bifrost.validate_predicate': { readonly expression: string };
   'verification.get_execution': VerificationExecutionState;
   'github.get_connection': GithubConnectionView;
   'cards.get_by_uid': RegisteredCard;
+  'cards.inventory': CardTypes.CardInventoryResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
   'verification.list_invocations': CardTypes.InvocationPage;
   'verification.list_publications': CardTypes.PublicationPage;

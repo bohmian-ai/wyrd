@@ -6,7 +6,7 @@
 import { fail, isHttpError, type RequestEvent } from '@sveltejs/kit';
 import { reject } from '$lib/server/auth/session';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
-import { retryAfter, safeProblem, upstreamProblem } from '$lib/server/problem';
+import { retryAfter, safeProblem, upstreamProblem, type WyrdProblem } from '$lib/server/problem';
 
 /** Call `/v1` as the signed-in principal; a non-2xx answer becomes its safe problem. */
 export async function call(session: BrowserSession, method: string, path: string, body?: unknown): Promise<Response> {
@@ -17,6 +17,16 @@ export async function call(session: BrowserSession, method: string, path: string
 
 /** Read one `/v1` JSON answer as the signed-in principal. */
 export const read = async <T>(session: BrowserSession, path: string) => (await (await call(session, 'GET', path)).json()) as T;
+
+/** A refused read as its safe problem; anything else is rethrown. */
+export async function settle<T>(read: Promise<T>): Promise<T | { problem: WyrdProblem }> {
+  try {
+    return await read;
+  } catch (cause) {
+    if (!isHttpError(cause)) throw cause;
+    return { problem: safeProblem(cause) };
+  }
+}
 
 /** A path segment, encoded. */
 export const id = (value: string) => encodeURIComponent(value);

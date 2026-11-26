@@ -130,6 +130,34 @@ pub struct ListCardsResponse {
     pub next_cursor: Option<String>,
 }
 
+/// How many listed Card versions of one kind the caller may read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct CardKindCount {
+    /// Card kind.
+    pub kind: CardKind,
+    /// Readable, non-deleted versions of this kind, prereleases included.
+    pub count: i64,
+}
+
+/// The caller's readable Card inventory at a glance.
+///
+/// Counts and the newest registrations cover exactly the versions the
+/// caller's `cards:read` grants make visible, the same ones a Card listing
+/// returns: deleted versions are absent and prereleases are present.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct CardInventoryResponse {
+    /// One count per kind holding at least one readable version, in display
+    /// order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+    /// kind by kind name.
+    pub counts: Vec<CardKindCount>,
+    /// The most recently registered readable versions, newest first.
+    pub recent: Vec<CardSummary>,
+}
+
 /// Versions available for one card identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

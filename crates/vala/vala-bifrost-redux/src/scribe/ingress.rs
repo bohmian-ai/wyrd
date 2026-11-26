@@ -10,7 +10,6 @@ use crate::scribe::preprocess::{
     AdmittedAppend, AdmittedRows, NativeAdmittedRows, PreparedAppend, prepare_append,
 };
 use crate::scribe::profile::WriteProfile;
-use crate::tables::AuditLogTable;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,8 +52,9 @@ fn validate_decoded_request_size(
 
 /// Validates authenticated identity and the raw transport ceiling.
 ///
-/// The system owner is admitted only for the server's internal audit
-/// publication: the platform audit principal writing the retained audit log.
+/// The system owner is admitted only for the server's internal writer: the
+/// platform audit principal writing a system-owned table, the retained audit
+/// log or the server's diagnostic spans.
 /// Row-carried attribution is admitted only from the server-internal writer's
 /// reserved transport principal, which no token can name, so a client frame
 /// always stamps the one pair its token verified.
@@ -67,11 +67,11 @@ fn validate_logical_transport_frame(
     frame: &ScribeIngressFrame,
     request_limit_bytes: usize,
 ) -> Result<(), ScribeError> {
-    let system_audit_publication = frame.principal.id == PLATFORM_AUDIT_PRINCIPAL
-        && AuditLogTable::admits_system_owner(&frame.table);
+    let system_publication =
+        frame.principal.id == PLATFORM_AUDIT_PRINCIPAL && frame.table.system_owned();
     if frame.authenticated_tenant != frame.principal.tenant_id
         || (frame.authenticated_tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
-            && !system_audit_publication)
+            && !system_publication)
     {
         return Err(ScribeError::InvalidFrame);
     }

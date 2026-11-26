@@ -62,3 +62,24 @@ test("streamed answer relays through the gateway", async ({ gpt4o: _ }) => {
   // `join` writes a missing delta as nothing.
   expect(deltas.join("")).toBe("hi");
 });
+
+test("status counts the streamed call's metadata row and reports no quota", async ({ gpt4o: _ }) => {
+  const gateway = await Gateway.connect();
+  const before = (await gateway.status()).recording.staged;
+  const caller = WyrdClient.connect();
+  const client = new OpenAI({ baseURL: `${caller.serverUrl}/v1`, apiKey: await caller.accessToken() });
+  for await (const _chunk of await client.chat.completions.create({
+    model: "openai/gpt-4o",
+    messages: [{ role: "user", content: "hi" }],
+    stream: true,
+  })) {
+    // Read the stream to its end.
+  }
+
+  // The row is staged once the relay ends, after the client reads `[DONE]`.
+  await expect.poll(async () => (await gateway.status()).recording.staged).toBeGreaterThan(before);
+  const status = await gateway.status();
+  expect(status.recording.dropped).toBe(0);
+  expect(status.quotas).toEqual([]);
+  expect(status.catalog).toMatchObject({ source: "genai-prices", state: "unavailable", revision: null });
+});

@@ -139,7 +139,21 @@ Proof owner/tier: Browser → actual analytics API/Postgres → dashboard journe
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: AWAITING_DEPENDENCY on TASK-003. It is still not integrated into `change/wyrd-ui-refresh` as of 7bbf60488. Build target: `POST /v1/analytics/assets`, then `/assets/{id}/copy` (records `provenance.copy`), then `/dashboards/{id}/execute`, with each chart's `executed` portable SQL as the saved definition.
+Evidence (after TASK-003 was integrated, merged at 07d6fbcda from 7a875f1fb):
+- The Overview toolbar has a "Save as dashboard" form. Its `save` action is in `observe/overview/+page.server.ts`, and `overviewDashboard` builds the request in `src/lib/observe-host.ts`. The action issues one `POST /v1/analytics/assets` through TASK-003's shared `call`/`act` owners, then redirects 303 to `/observe/dashboards/{id}?edit=1`. It issues no Bifrost read. A malformed range is refused with `WYRD_SPEC_400_VALIDATION` before anything is saved.
+- The copy is a private dashboard. Its three panels, Requests, Error rate and Latency, sit side by side at `w: 4, h: 6`. Each is an inline chart whose SQL is that trend's own portable SQL from `overviewQueries`. The parameters bind `range_start`, `range_end` and `bucket` as the dashboard resolves them, then the selected Service and environment as `service`/`environment` string variables that default to the selection. Its `default_range` is the Overview's absolute range or preset.
+  - The selection is bound as variables, not as the `service`/`environment` roles. Those roles fail when the viewer selects nothing, while the variables open on what the reader saw and stay editable in the dashboard toolbar.
+  - The dashboard buckets by its own `ResolvedRange::bucket` (at most 200 points), not by the Overview's 30-point bucket. Counts are exact either way.
+- Unit test `ui-pages.test.ts` "TASK-002: Save as dashboard creates one editable copy…". It asserts that each panel's SQL equals the Overview chart's SQL, that there is one binding per placeholder, the variables and default range, the preset/no-selection form, the single POST with the exact body, the redirect, that no telemetry client is used, and the 400 refusal. Command (from `crates/wyrd/wyrd-server/wyrd-ui`): `pnpm exec vitest run src/lib/ui-pages.test.ts -t 'TASK-002'`, result `Tests 4 passed`.
+- Journey `ui-pages.integration.test.ts` "TASK-002: Observe Overview investigates…", S03a block:
+  - It opens the Overview filtered to checkout/production (9 requests) and clicks Save as dashboard. It lands on the copy in edit mode.
+  - Through the TS SDK `Analytics`, it reads the persisted Postgres definition: title, revision 1, edit access, panel titles, variable defaults and the absolute default range.
+  - It runs `executeDashboard` as the viewer: all three panels are populated, and the Requests panel sums to exactly 9.
+  - In the browser the Requests panel draws. Renaming and Save stores revision 2 of the copy alone.
+  - The built-in Overview still reads 10 with its charts, and the owner holds exactly one dashboard.
+  - Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'TASK-002'`, result `Tests 1 passed`.
+- The mock has no Save control, so the "Save as dashboard" button is a spec-required addition (REQ-005). The Overview tabs gain Dashboards, and the Dashboards layout's Overview tab is now a link instead of disabled, with its GenAI tab removed (REQ-001 navigation removal).
+- No missing-behavior RED was captured for S03a. The behavior was built together with the merge, and per the 2026-11-25 process ruling the proof here is behavioral. Build target: `POST /v1/analytics/assets`, then `/assets/{id}/copy` (records `provenance.copy`), then `/dashboards/{id}/execute`, with each chart's `executed` portable SQL as the saved definition.
 
 ### S04a — Navigation and visual proof
 
@@ -160,7 +174,7 @@ Evidence:
   - absolute and preset freshness ("Last 24 hours to HH:MM UTC");
   - lagging traces show the Partial pill and note, the "· through HH:MM UTC" requests suffix and a Delayed coverage row;
   - a stopped Service shows a warn pill in Last signal and is named in the note.
-- The journey asserts the Requests plot box is 140px tall with its unit and key, and that Open in Query → Run again → Back works.
+- The journey asserts the Requests plot box is 140px tall with its unit and key, and that Open in Query → Run → Back works in the TASK-007 workbench (the SQL textbox and `Bind $1` hold the chart's SQL and range).
 - Side-by-side screenshots (production `WYRD_UI_CAPTURE_DIR`, mock `node selfcheck.mjs --shots`, `observe-populated`/`observe-partial`) were taken at the mock's 1440/390 breakpoints in both modes. Production matches the mock's composition: toolbar; five stats; population label; three trend cards with title + muted subtitle, unit, axes and latest-value key; Services table with blue Service links, version line, Last signal ages and signal links; Recent failures with the operation in bold; Signal coverage with `HH:MM UTC`.
 - Service description (maintainer reversal, 2026-11-25). The Services row reads "{description} · {version}", as the mock does, for example "Checkout API · 1.0.0". `CardSummary.description` projects a Service Card's `spec.description` from the same list row, and every other kind gets `None`. It is carried by `wyrd-spec`, the server's `summary_from_row`, the generated TS `card-types.ts` (`codegen:regen`), the Python `CardSummary.description` getter and `.pyi`, and the Rust client through its re-export. `architecture/wyrd-design.md` (Heavy artifacts, Card reads paragraph) records it. Each journey lists `support-desk` (Service, `description: Support agent`) and `support-model` (Model):
   - Rust `declare_and_pull::a_listed_service_names_its_description`. RED (projection disabled): `left: None right: Some("Support agent")`. GREEN: 1 passed. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner >/dev/null 2>&1 && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(=declare_and_pull::a_listed_service_names_its_description)'"`.
@@ -193,6 +207,15 @@ Authority: role names follow `RoleRef::new`, `^[a-z0-9_]{1,64}$` (`crates/shared
   - "development environment lifecycle" fails because host port 1080 is held by a local ssh tunnel.
   - "an exact Verifier Card page…" finds the Verifier description twice. TASK-001's `CardHeader` now prints `spec.description`, and `VerifierDefinition` prints it too. This is a TASK-001 regression on the change branch.
 - The lifecycle journey's Live step once read `[1, 3]` against `[1, 1]`. That is a timing race in the support hold, and two reruns passed.
+
+## Pre-review gate on 5a12feadf (merge of change/wyrd-ui-refresh 7a875f1fb)
+
+- Merge 07d6fbcda keeps both sides of every conflict. `ui-fixtures.ts` keeps `overviewExecutor` and `STACKED`. `ui-pages.test.ts` keeps the Overview tests and the Query workbench tests. `ui-pages.integration.test.ts` keeps both import lines. In the Observe layout, the Dashboards tab stays and GenAI is gone. `codegen:regen` left `card-types.ts` unchanged.
+- The Overview's Open in Query journey step now drives the TASK-007 workbench: the SQL textbox, `Bind $1`, `▶ Run ⌘↵` and `← Back`.
+- `cargo fmt --all --check`, `mise run codegen:check` and `mise run lints` passed. `mise run ui:check` passed: svelte-check 0 errors and 0 warnings in both packages, and 163 unit tests.
+- `mise run test:bifrost:journey:observe` passed on the same tree before the host restart: 23 tests, plus two single-test runs (1 + 1).
+- The TASK-002 browser journey, including S03a, passed: `-t 'TASK-002'`, `Tests 1 passed`.
+- The full two-file UI integration rerun was cut off by the host restart. After the restart, colima/Docker is not running, so no Postgres-backed lane can start (`Cannot connect to the Docker daemon`). That rerun, and a confirming rerun of the observe lane, are pending until Docker is back.
 
 ## Verification and handoff
 

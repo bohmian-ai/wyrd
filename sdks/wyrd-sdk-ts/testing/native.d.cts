@@ -15,6 +15,17 @@ export declare class NativeGithubAppMock {
   /** Make the install page select installation `id`. */
   installTarget(id: number): void
   /**
+   * Serve retained PR source from an installation repository's exact
+   * `GET` path, including its query, with a successful response.
+   *
+   * This projects the shared GitHub fixture's existing source reader;
+   * the bytes may contain JSON, a raw blob, or a repository archive.
+   *
+   * # Panics
+   * Panics only if the invariant HTTP success status cannot be represented.
+   */
+  serveRepository(repository: number, path: string, body: Buffer): void
+  /**
    * Make pull request `number` of `repository` open on `main` at
    * `base_sha` with head `head_sha` from the same repository, or a draft
    * or closed one, replacing any earlier state.

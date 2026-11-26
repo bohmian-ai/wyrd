@@ -70,6 +70,31 @@ impl NativeGithubAppMock {
         self.mock.install_target(u64::from(id));
     }
 
+    /// Serve retained PR source from an installation repository's exact
+    /// `GET` path, including its query, with a successful response.
+    ///
+    /// This projects the shared GitHub fixture's existing source reader;
+    /// the bytes may contain JSON, a raw blob, or a repository archive.
+    ///
+    /// # Panics
+    /// Panics only if the invariant HTTP success status cannot be represented.
+    #[napi]
+    pub fn serve_repository(
+        &self,
+        repository: u32,
+        path: String,
+        body: napi::bindgen_prelude::Buffer,
+    ) {
+        self.mock.serve_repository(
+            u64::from(repository),
+            &path,
+            200_u16
+                .try_into()
+                .expect("200 is a valid HTTP success status"),
+            body.to_vec(),
+        );
+    }
+
     /// Make pull request `number` of `repository` open on `main` at
     /// `base_sha` with head `head_sha` from the same repository, or a draft
     /// or closed one, replacing any earlier state.

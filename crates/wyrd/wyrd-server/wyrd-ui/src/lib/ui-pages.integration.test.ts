@@ -5,6 +5,7 @@
  * evidence exported over stock OTLP. Nothing here mocks the server or the BFF.
  */
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
@@ -2822,6 +2823,121 @@ reviewing('a person reads a completed code review report in the execution page a
 
     // Feedback never changes the report or its verdict.
     expect((await execution.details()).outcome).toEqual(before);
+  } finally {
+    await browser.close();
+    bff.stop();
+  }
+});
+
+reviewing('a person follows a pull request into its code review report, reads each finding with its retained source and unapplied suggestion, follows the producer step and returns to the finding and the pull request', async ({ server }) => {
+  // Setup: `acme/web` binds `pull-request-review` to pull requests. Pull request 7 changes src/handler.ts; the review step answers one report with F-1 (high, located, with evidence and a suggestion) and F-2 (low, no location).
+  const github = server.githubApp;
+  const FULL_NAME = 'acme/web';
+  github.addInstallation(101, [{ id: 1, fullName: FULL_NAME }]);
+  github.addUser('octo', [101]);
+  github.signIn('octo');
+  github.installTarget(101);
+  const [baseSha, headSha] = ['b1'.repeat(20), 'a1'.repeat(20)];
+  const USER = 'export function lookupUser(id: string): string {\n  return id;\n}\n';
+  const handler = (id: string) => `import { lookupUser } from "./user";\n\nexport const handle = (id: string) => lookupUser(${id});\n`;
+  const blob = (text: string) => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
+  const serve = (path: string, value: unknown) => github.serveRepository(1, path, Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)));
+  const commit = (sha: string, tree: string, files: Record<string, string>) => {
+    serve(`/git/commits/${sha}`, { sha, tree: { sha: tree }, committer: { date: '2026-03-01T00:00:00Z' } });
+    for (const text of Object.values(files)) serve(`/git/blobs/${blob(text)}`, text);
+    serve(`/git/trees/${tree}?recursive=1`, { sha: tree, truncated: false, tree: Object.entries(files).map(([path, text]) => ({ path, mode: '100644', type: 'blob', sha: blob(text), size: Buffer.byteLength(text) })) });
+  };
+  serve('', { id: 1, full_name: FULL_NAME, default_branch: 'main', private: true });
+  serve('/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=1', []);
+  serve('/branches/main', { name: 'main', commit: { sha: baseSha, commit: { tree: { sha: '71'.repeat(20) }, committer: { date: '2026-02-01T12:00:00Z' } } } });
+  commit(baseSha, '71'.repeat(20), { 'src/user.ts': USER, 'src/handler.ts': handler('id') });
+  commit(headSha, '81'.repeat(20), { 'src/user.ts': USER, 'src/handler.ts': handler('id.trim()') });
+  serve(`/compare/${baseSha}...${headSha}`, {
+    status: 'ahead', base_commit: { sha: baseSha }, merge_base_commit: { sha: baseSha }, commits: [{ sha: headSha }],
+    files: [{ filename: 'src/handler.ts', status: 'modified', sha: blob(handler('id.trim()')), patch: '@@ -1,3 +1,3 @@\n import { lookupUser } from "./user";\n \n-export const handle = (id: string) => lookupUser(id);\n+export const handle = (id: string) => lookupUser(id.trim());' }]
+  });
+  const tenant = server.tenantSlug;
+  const adminKey = server.bootstrapService(['admin'], 'pull_review_admin');
+  const admin = WyrdClient.connect({ credential: adminKey });
+  const cards = await Cards.connect({ client: admin });
+  buildUi();
+  const bff = await startBff(server.baseUrl);
+  const browser = await chromium.launch();
+  try {
+    const base = `${bff.url}/t/${tenant}`;
+    const page = await signIn(browser, bff.url, tenant, adminKey);
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await connectGithub(page, base);
+    const repository = (await declarePolicy(cards, github.host, FULL_NAME, 'reviewed')).name;
+    github.setPullRequest(1, 7, baseSha, headSha);
+    const set = await (await GithubConnection.connect({ client: admin })).reviewPullRequest({ host: github.host, repository_id: '1', number: 7 }, 'reviewed');
+    const [member] = set.executions;
+    expect((await (await verify.Execution.connect(member, { client: admin })).wait({ timeoutMs: 60_000 })).outcome.verdict).toBe('passed');
+
+    // The pull request lists its one review set member; its link opens that execution, and the report entry selects the report and reads details on demand.
+    const pull = `${base}/repositories/${repository}/pulls/7`;
+    const members = page.getByRole('region', { name: /^Members of review set/ }).locator('tbody tr');
+    await expect
+      .poll(async () => {
+        server.flushBifrost();
+        await page.goto(pull);
+        return members.count();
+      }, { timeout: 30_000, interval: 500 })
+      .toBe(1);
+    await members.first().getByRole('link').first().click();
+    const memberPage = `${base}/verify/executions/${member}`;
+    await page.waitForURL(memberPage);
+    await page.getByRole('button', { name: 'Code review report', exact: true }).click();
+    await page.waitForURL(`${memberPage}?node=report`);
+    const report = page.locator('[data-report]');
+    await expect.poll(() => report.locator('[data-report-summary]').textContent(), { timeout: 30_000 }).toContain('The handler trims ids but still compares them case-sensitively.');
+    expect(await report.locator('[data-count]').evaluateAll((all) => all.map((each) => [each.getAttribute('data-count'), each.querySelector('b')?.textContent]))).toEqual(
+      expect.arrayContaining([['high', '1'], ['low', '1']])
+    );
+    expect(await report.locator('[data-coverage]').getAttribute('data-coverage')).toBe('incomplete');
+    expect(await report.textContent()).toContain('Tests were not read.');
+
+    // F-1 opens with its located head line, its evidence and the unapplied replacement beside the retained current line.
+    const first = report.locator('[data-finding="F-1"]');
+    await first.locator('summary').first().click();
+    await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
+    const located = first.locator('[data-anchor="location:src/handler.ts:3"]');
+    expect(await located.textContent()).toContain('lookupUser(id.trim())');
+    expect(await located.locator('[data-language-label]').textContent()).toBe('TypeScript');
+    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"]').textContent()).toContain('return id;');
+    const suggestion = first.locator('[data-suggestion]');
+    await suggestion.locator('summary').click();
+    expect(await suggestion.getByLabel('Current lines').textContent()).toContain('lookupUser(id.trim())');
+    expect(await suggestion.getByLabel('Suggested replacement').textContent()).toContain('id.trim().toLowerCase()');
+    expect(await first.locator('[data-on-github]').getAttribute('data-on-github')).toBe('inline');
+    const second = report.locator('[data-finding="F-2"]');
+    expect(await second.textContent()).toContain('No source location.');
+    expect(await second.getAttribute('open')).toBeNull();
+    await captureRepositories(page, 'execution-report-pull-request');
+
+    // The raw report value is the step's own JSON.
+    await report.locator('[data-raw] > summary').click();
+    expect(await report.locator('[data-raw]').textContent()).toContain('"id": "F-2"');
+
+    // The producer step opens the authored review step, and Back to finding returns to F-1 open.
+    await report.getByRole('button', { name: 'Producer step · review' }).click();
+    await expect.poll(() => page.locator('[data-node="step:review"]').getAttribute('aria-pressed')).toBe('true');
+    await page.getByRole('button', { name: 'Back to finding F-1' }).click();
+    await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
+    await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open')).not.toBeNull();
+
+    // Reload and a copied link keep the same finding open; an unknown finding opens nothing in its place.
+    await page.reload();
+    await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open'), { timeout: 30_000 }).not.toBeNull();
+    await page.getByRole('button', { name: 'Copy link' }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${memberPage}?node=report&finding=F-1`);
+    await page.goto(`${memberPage}?node=report&finding=F-9`);
+    await expect.poll(() => page.locator('[data-finding-missing]').count(), { timeout: 30_000 }).toBe(1);
+    expect(await page.locator('details.finding[data-finding][open]').count()).toBe(0);
+
+    // The pull request on the page returns to the review set it reviewed.
+    await page.getByRole('button', { name: `${repository}#7` }).click();
+    await page.waitForURL(`${pull}?set=${set.generation}`);
   } finally {
     await browser.close();
     bff.stop();

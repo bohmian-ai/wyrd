@@ -169,14 +169,19 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    another. Preserve independent member verdicts and exact source/result identity.
    Tier: production BFF/browser over real records and portable-host integration.
    First failure: the connected report/findings experience is missing.
-   **Evidence:** PARTIAL. Server: `pg_github_delivery` (15/15 PASS) proves the
-   PR execution's selected report, finding placement and pinned PR citations;
-   component: `ui-library.test.ts` review-set and PR tests (12/12 PASS with the
-   report tests). NOT RUN: the production-browser walk from the PR page through
-   the review set into the report and findings with retained source. The TS GitHub
-   mock cannot serve PR file contents in a committed revision (`serveRepository`
-   exists only as another contributor's uncommitted change), so that journey is
-   blocked on it.
+   **Evidence:** PASS. Production browser over a real server and Postgres:
+   `ui-pages.integration.test.ts` "a person follows a pull request into its code
+   review report…" admits PR 7 of `acme/web` through the GitHub App mock serving
+   its exact source (`serveRepository`), runs the real extraction and review step,
+   then opens the PR, follows its review-set member, selects the report and reads
+   summary, severity counts and incomplete coverage. It opens F-1 with its located
+   head line, evidence, TypeScript label, unapplied suggestion beside the retained
+   current line and inline GitHub placement, reads F-2 without a location, opens
+   the raw value, follows the producer step and Back to finding, reloads, copies the
+   link, gets an unknown F-9 with nothing opened in its place, and returns to the
+   pinned set. Multi-member and historical sets are walked in the same browser by
+   "a pinned earlier review set member keeps its recorded GitHub delivery…".
+   Server: `pg_github_delivery` (15/15 PASS); component: `ui-library.test.ts`.
 
 3. **Selection, evidence and unavailable states are authoritative.** Basis:
    REQ-024/AC-017 and REQ-005/006/009/014/021; design Authoritative review inspection. Drive the

@@ -324,14 +324,14 @@ its reads in one concurrent batch. The page did not exist before this task.
 
 | Tab | Bifrost reads per load | Purpose | Table | Predicates and bounds | REST |
 |---|---|---|---|---|---|
-| Overview | 2 | (1) One `GROUPING SETS` scan: totals, hourly or daily buckets, per-model and per-currency counts, exact `DECIMAL` cost, exact `percentile_cont` p50/p95. (2) One `unnest(usage)` token sum per model and dimension. | `bifrost.gateway.calls` | `started_at` range, optional deployment; `max_rows` 5000 | 2 (deployments; status for recording health, added in R1, concurrent) |
-| Controls | 1 | This UTC month's unpriced-call count, using `count(*) FILTER` | `bifrost.gateway.calls` | `started_at` [month start, now); `max_rows` 1 | 7 |
-| Deployments | 0 | — | — | — | 4 |
-| Pricing | 0 | — | — | — | 3 |
+| Overview | 1 | One `GROUPING SETS` scan: totals, buckets, per-model and per-currency counts, exact `DECIMAL` cost and token sums, exact `percentile_cont` p50/p95 | `bifrost.gateway.calls` | `started_at` range, optional `requested_deployment = $3`; `max_rows` 5000 | 1 (`views/overview`) |
+| Controls | 1 | This UTC month's unpriced-call count, using `count(*) FILTER` | `bifrost.gateway.calls` | `started_at` [month start, now); `max_rows` 1 | 2 (`views/controls`, `principals/choices`), plus one `ids` batch only for stored subjects beyond page one |
+| Deployments | 0 | — | — | — | 1 (`views/deployments`) |
+| Pricing | 0 | — | — | — | 1 (`views/pricing`, history included when `model` is set) |
 
-A save does GET governance, then one PUT, then a tab reload. Nothing runs a
-query per row, per deployment or per model. The regression test is `gateway.test.ts`
-› "each Gateway tab issues its Bifrost reads in one batch…".
+Each save is one section or model mutation, then a tab reload. Nothing runs a
+query per row, per deployment or per model. Superseded by the UI performance
+remediation below.
 
 ## Pre-fix failures and diagnoses
 
@@ -381,6 +381,124 @@ Commands and results (sequential):
 After a second merge of `change/wyrd-ui-refresh` (750700ab5, TASK-009 integration; conflicts in `icons.ts` and the Settings `+layout.svelte` resolved by keeping both the Gateway and Data expiration entries), these were rerun green: fmt check, `mise run ui:check` (134 passed), `codegen:check`, `check:tenant-isolation`, `mise run lints`, and the Gateway browser journey (1 passed).
 
 Fixed while proving: the journey's cooldown step first ran after the price was removed, so calls were refused `WYRD_GATEWAY_422_COST_UNBOUNDED` under the budget; it now runs before the removal, and a failing provider's 503 passes through (not 502). The first budget-facts layout pushed Remove out of the 1440 table; the facts moved to their own row.
+
+## UI performance remediation
+
+This section answers audit `review/ui-performance-audit/TASK-005.md`, findings
+UIPERF-005-1 to UIPERF-005-8. The fixes are in commits d4910689e, 02910d83c and
+05ea14902.
+
+Selectors below use these prefixes:
+
+- `RS` = `CARGO_TARGET_DIR=$PWD/target CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server`
+- `VT` = `mise run ui:check`, which runs vitest on the named test.
+- `BJ` = `(CARGO_BUILD_JOBS=4 mise run ts:build ::: ts:build:testing ::: build:server && mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t '<name>')`
+
+### Fixes
+
+- **UIPERF-005-1.** Overview makes one Bifrost read. It reads `bifrost.gateway.calls` once:
+  - `unnest(array_prepend(NULL, usage))` produces exactly one marker row per call, so call counts, costs and percentile inputs are never multiplied.
+  - `GROUPING SETS` produces totals, buckets, per-model and per-currency rows.
+  - `FILTER` and `CASE` keep exact `DECIMAL` sums and `percentile_cont`.
+  - The Overview view and that read are the page's only calls.
+- **UIPERF-005-2.** `requested_deployment` is a managed column of `bifrost.gateway.calls` with a Bloom filter. The layout is `attributed_layout(hourly, "started_at", ["call_id", "requested_deployment"])`.
+  - The Overview filter binds `requested_deployment = $3`.
+  - It does not get a sort key: the managed environment, service, version and time keys already fill Bifrost's four. Adding a fifth fails `SortKey/TooManyKeys` at server start.
+  - Existing warehouses keep their old files until rebuilt under the built-in schema rule (`architecture/wyrd-design.md`, "Gateway pricing and status").
+- **UIPERF-005-3.** These administration views are bounded and keyset-paged, at most 200 rows, with an `after`/`limit` and `next` cursor:
+  - `GET /gateway/views/{overview,deployments,controls,pricing,inventory}`.
+  - Pricing history is a separate page (`model`, `before`), newest first.
+  - Controls reads no price history.
+- **UIPERF-005-4.** Saves are section or model mutations, each with a fixed statement count:
+  - `PATCH /gateway/governance` makes one section edit.
+  - `POST /gateway/model-prices` and `POST /gateway/model-prices/retire` each make one set-based write.
+  - The full `PUT` replacement is a set-based upsert.
+  - No save reads the stored policy first.
+- **UIPERF-005-5.** The views build status from configuration SQL and in-memory health only, so they prepare no inference secret and make no KMS call.
+- **UIPERF-005-6.** Each tab reads one joined view, and the policy row is read once.
+  - Controls takes Role names from the Settings layout result.
+  - The partial index `gateway_model_pricing_active_idx` (migration `20261125005100`) keeps the in-force and currency lookups off retained history.
+- **UIPERF-005-7.** Secrets reads `GET /gateway/views/inventory`, one joined, keyset-paged statement for credentials and their deployment usage. It is one Gateway HTTP call.
+- **UIPERF-005-8.** `GET /principals/choices` returns `{principal_id, label}` pages, at most 200 per page, plus an `ids` batch for stored subjects beyond page one.
+  - It hides deleted, `tenant_admin` and foreign principals, and keeps suspended ones selectable.
+  - It returns no member counts.
+
+### Closure table
+
+Each statement count comes from `StatementLog::capture(...).naming(GATEWAY_TABLES | auth tables).committed()`. That is the actual statement stream that `sqlx` executes, not a match on the SQL text. The post-commit warm refresh is excluded and listed under the known limits below. Scan counts come from `EXPLAIN ANALYZE` executed through Bifrost: the test counts the plan's scan operators and reads `files_opened` and `output_rows`.
+
+| Finding | Required proof | Test | Assertion | Selector | Result |
+|---|---|---|---|---|---|
+| 005-1 | Loader request count | `gateway.test.ts` "each Gateway tab reads one administration view, and Overview one scan of its calls" | Overview issues exactly 1 view request and 1 `bifrost.query`; the old two-operation expectation is removed | `VT` | pass |
+| 005-1 | Executed-plan scan count; refusals; interpolated p50/p95 | `ui-pages.integration.test.ts` "the Gateway Overview reads its calls in one scan, and a deployment filter prunes the other deployments" | Overview plan scan count = plain `SELECT` reference = 1. Totals `{requests:8, failed:1, refused:1, unpriced:6}`. openai p95 equals the interpolated percentile of the raw latencies. Tokens are 400k/200k and 200k/100k. The failed and refused calls carry no usage, which covers empty usage | `BJ` with `-t 'reads its calls in one scan'` | pass |
+| 005-1 | Multiple currencies; empty buckets | `gateway.test.ts` "Overview totals come from SQL rows, keep currencies apart, and leave empty buckets as gaps" | Per-currency rows stay separate, and an empty bucket becomes a gap, not a zero | `VT` | pass |
+| 005-1 | Percentiles only for displayed groups | **Partially disputed** | One `GROUPING SETS` aggregate evaluates every aggregate for every set, so the currency sets also compute p50/p95. Avoiding that needs a second scan, which is what the finding removes. Measured: 1 scan over 8 rows vs 2 scans before | — | disputed, measured |
+| 005-2 | Mixed deployments; constant request count; executed pruning counters | same journey as above | Whole window: `files_opened` 2, `output_rows` 8. `requested_deployment = 'backup'`: `files_opened` 1, rows 2. The nested `requested_model['deployment']` field opens 2, so pruning comes from the column. Request count is 1 read with or without the filter | `BJ` with `-t 'reads its calls in one scan'` | pass |
+| 005-2 | Retained file layout | `vala-bifrost-redux` `tables::tests` Bloom pin (`tables/mod.rs:1616`) | `bifrost.gateway.calls` Bloom columns = `["call_id", "requested_deployment"]` | `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/tables::/)'` | 63 passed |
+| 005-2 | Sort-key pruning | **Partially disputed** | A deployment sort key is impossible, because the managed keys fill all four slots. The 1-of-2 file pruning above came from file min/max statistics, with the Bloom filter declared as well. Same-file pruning would rely on the Bloom filter alone | — | disputed, measured |
+| 005-3 | Fixed request and statement counts; many inactive versions; more than one page; model filter; stable cursor; server order | `pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements` | Seed: 201 deployments, 1000 gpt-4o versions and 201 models. Overview, Deployments, Controls, Pricing and Inventory each cost 1 statement. Deployments returns 200 in order, `next` = `d199`, then the next page is `["d200"]` in 1 statement. Pricing returns 200 models with `next`, and the next page has 2 and no `next`. Pricing history holds only gpt-4o, newest first, with `since == start+999h`; the older page is 1 statement. Controls returns 1 limit and no history | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements)'` | pass |
+| 005-4 | P=0, 1, 1000 with the same budget; zero price writes on a limit-only edit; constant full replacement | same test | Full `PUT` costs `[5,5,5]` for P = 0, 1 and 1000. Patch costs 3 statements, with no `INTO`/`UPDATE wyrd.gateway_model_pricing`. Add price costs 4 and retire costs 4, within the audit's 5. The history of older versions is unchanged | same selector | pass |
+| 005-4 | One mutation, no read first (client) | `gateway.test.ts` "each save is one section or model mutation, never a read of the stored policy first" | Each save sends 1 request and no GET first | `VT` | pass |
+| 005-5 | Zero KMS calls with 1 and many managed keys, including an unavailable KMS; recording, cooldown, price and quota facts | `pg_administration_tests::gateway_credential_inventory_is_one_statement_and_keyless` | The state has no KMS at all, so any secret preparation would fail. Five managed keys are listed. Every view succeeds: dep-c is Active with no cooldown, Controls quotas are empty, Pricing succeeds, Overview recording staged is 0. Each view costs 1 statement | `RS --lib -E 'test(=components::gateway::pg_administration_tests::gateway_credential_inventory_is_one_statement_and_keyless)'` | pass |
+| 005-6 | Layout plus page; one policy read; one roles request | `gateway.test.ts` "Controls takes Role names from the Settings layout, so one render lists Roles once" | Layout and Controls together list Roles once | `VT` | pass |
+| 005-6 | One configuration statement per view | the two pg tests above | Each view costs 1 gateway statement | as above | pass |
+| 005-7 | Joined listing count with multiple, shared and unused credentials and a tenant neighbor; bounded page | `pg_administration_tests::gateway_credential_inventory_is_one_statement_and_keyless` | Inventory costs 1 statement, with usage pairs exactly `shared: dep-a, dep-b` and `managed: dep-c`; `unused` has none. `limit=2` gives `next` = `managed-2`. The neighbor sees only `["neighbor-key"]`. No secret material appears | same selector | pass |
+| 005-7 | One Gateway HTTP call in the Secrets loader | `ui-pages.test.ts` "Secrets lists each owner on its own: a refused owner is its problem, never an empty success" | The loader makes 1 Gateway request and 3 requests to other owners | `VT` | pass |
+| 005-7 | Credential return journey | `ui-pages.integration.test.ts` "secrets in Settings" | It passes on the real server | `BJ` with `-t 'secrets in Settings'` | pass |
+| 005-8 | Request and statement count with more than 200 principals, a selected id beyond page one, suspended entries and a tenant neighbor | `principals::routes::pg_tests::principal_choices_cost_one_statement_per_page` | Seed: 205 services, plus 3 in a neighbor tenant. Each page and the ids batch costs 1 statement. Page 1 has 200 choices, including the suspended one. Page 2 has 5 and no `next`. The ids batch returns `["choice-000", "choice-204"]` | `RS --lib -E 'test(=components::principals::routes::pg_tests::principal_choices_cost_one_statement_per_page)'` | pass |
+| 005-8 | Choice fields and cursor only, over HTTP | `pg_principal_roles::principal_choices_page_and_resolve_referenced_ids` | Fields are exactly `["label", "principal_id"]`. Deleted, `tenant_admin` and foreign principals are hidden. The ids batch is exactly `{"choices":[{beyond, "pc-service-204"}],"next":null}`. Validation errors return 400 and a viewer gets 403 | `RS --test integration -E 'test(=pg_principal_roles::principal_choices_page_and_resolve_referenced_ids)'` | pass |
+| 005-8 | Second wave only for stored subjects beyond page one | `gateway.test.ts` "a stored subject beyond the first page of choices is named in one batch" | Controls makes exactly 1 `ids` batch call | `VT` | pass |
+
+### Before and after
+
+The counts on each side come from different places:
+
+- "Before" request and statement counts come from the audit's table and findings, at baseline ea8f60ea1.
+- "After" counts come from the count tests above. A statement count of 2 for Overview means 1 SQL statement plus 1 Bifrost statement.
+
+Latency was measured with Playwright request timing on page GETs and form POSTs:
+
+- Each figure is the median of 5 runs after 1 warmup, on the same seed, against ea8f60ea1 and 05ea14902.
+- The seed: 60 deployments on 1 credential, 1000 tenant pricing versions (20 models × 50), 1 limit and 30 recorded calls.
+- The measurement test was temporary and is not committed. Its data is in the scratchpad.
+
+| Page / interaction | HTTP requests before -> after | SQL/Bifrost statements before -> after | Sequential waves before -> after | Measured load latency before -> after |
+|---|---|---|---|---|
+| Overview | 4 -> 2 | 3 + 2 scans -> 1 + 1 (1 scan) | 1 -> 1 | 119 ms -> 112 ms |
+| Deployments | 4 -> 1 | 3 -> 1 | 1 -> 1 | 68 ms -> 39 ms |
+| Controls | 8 -> 3 (+1 `ids` batch only when needed) | 9 (8 SQL + 1 Bifrost) -> 3 | 1 -> 1 (2 only when needed) | 135 ms -> 74 ms |
+| Pricing | 3 -> 1 | 3 -> 1 | 1 -> 1 | 104 ms -> 34 ms |
+| Pricing history (model selected) | 3 -> 1 | 3 -> 1 | 1 -> 1 | 96 ms -> 41 ms |
+| Secrets (Gateway slice) | 5 -> 4 (Gateway 2 -> 1) | Gateway 2 -> 1 | 1 -> 1 | 73 ms -> 40 ms |
+| Limits/budgets save | 2 -> 1 | P+8 (1008 at P=1000) -> 3 | 2 -> 1 | 1428 ms -> 179 ms |
+| Add price override | 2 -> 1 | P+8 -> 4 | 2 -> 1 | 997 ms -> 187 ms |
+| Retire price override | 2 -> 1 | P+8 -> 4 | 2 -> 1 | 1020 ms -> 182 ms |
+| Full policy PUT | 1 -> 1 | P+6 -> 5 | 1 -> 1 | not measured |
+| Principal choices | 1 -> 1 | 2 -> 1 | 1 -> 1 | not measured |
+| Views on a cold KMS | — | K KMS calls -> 0 | — | not measured |
+
+Managed columns: none applicable. Overview filters only on `started_at` and `requested_deployment`. It rebuilds no Service, version, environment or Card membership.
+
+### Known limits
+
+- The Overview deployment selector and the Secrets inventory show the first 200 entries.
+- Post-commit warm refresh (6 to 9 statements) still runs after each mutation, and the counts above exclude it.
+- The new routes are HTTP-only. They are covered by the server pg tests and the browser journeys.
+
+### Commands and results
+
+All exited 0:
+
+- `mise run fmt`, `mise run lints`.
+- `mise run ts:format`, `mise run ts:lints`, `mise run ts:typecheck`.
+- `mise run ui:check`: 170 vitest tests passed.
+- `mise run codegen:check`.
+- `RS --lib -E 'test(/components::gateway::/) | test(/components::principals::/)'`: 95 passed.
+- `RS --lib` with the three exact selectors above: 3 passed.
+- `RS --test integration -E 'test(=pg_principal_roles::principal_choices_page_and_resolve_referenced_ids)'`: 1 passed.
+- `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/tables::/)'`: 63 passed.
+- `cargo nextest run --locked -p wyrd-spec --lib -E 'test(/gateway::record/)'`: 6 passed.
+- `BJ` with `-t 'Gateway calls|secrets in Settings|reads its calls in one scan'`: 3 passed.
 
 ## Verification and handoff
 

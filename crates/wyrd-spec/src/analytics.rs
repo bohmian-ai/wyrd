@@ -425,7 +425,9 @@ impl RangeSpec {
                 ];
                 let (digits, unit) = units
                     .iter()
-                    .find_map(|(suffix, unit)| last.strip_suffix(*suffix).map(|digits| (digits, unit)))
+                    .find_map(|(suffix, unit)| {
+                        last.strip_suffix(*suffix).map(|digits| (digits, unit))
+                    })
                     .ok_or_else(invalid)?;
                 let count: i64 = Some(digits)
                     .filter(|digits| {

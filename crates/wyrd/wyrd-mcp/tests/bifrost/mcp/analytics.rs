@@ -18,8 +18,7 @@ mod pg_tests {
     use wyrd_testing::{Bootstrap, WyrdTestServer};
 
     /// One aggregate read of a built-in table returning columns `t` and `n`.
-    const SQL: &str =
-        "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
+    const SQL: &str = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
 
     /// Unwrap a machine bootstrap into an API-key credential.
     ///

@@ -1689,18 +1689,19 @@ impl<'a> Analytics<'a> {
                                     AnalyticsDefinition::Chart(definition) => {
                                         Ok((definition, row.title))
                                     }
-                                    _ => Err(
-                                        internal("a panel pins a revision that is not a chart").0
-                                    ),
+                                    _ => {
+                                        Err(internal("a panel pins a revision that is not a chart")
+                                            .0)
+                                    }
                                 }
                             }
                             Err(error) => Err(error.0),
                         };
                         charts.insert(*reference, chart);
                     }
-                    charts[reference]
-                        .clone()
-                        .map(|(definition, title)| (definition, panel.title.clone().or(Some(title))))
+                    charts[reference].clone().map(|(definition, title)| {
+                        (definition, panel.title.clone().or(Some(title)))
+                    })
                 }
             };
             let prepared = match resolved {
@@ -1846,12 +1847,21 @@ fn conform(chart: Option<&ChartDefinition>, outcome: ExecutionOutcome) -> Execut
                 .iter()
                 .filter_map(|column| {
                     let name = column.get("name").and_then(Value::as_str)?;
-                    Some((name, column.get("data_type").and_then(Value::as_str).unwrap_or("")))
+                    Some((
+                        name,
+                        column
+                            .get("data_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ))
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let rows = result.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let rows = result
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let temporal = |kind: &str| kind.starts_with("Timestamp") || kind.starts_with("Date");
     let numeric = |kind: &str| {
         ["Int", "UInt", "Float", "Decimal"]
@@ -1861,14 +1871,15 @@ fn conform(chart: Option<&ChartDefinition>, outcome: ExecutionOutcome) -> Execut
     let text = |kind: &str| matches!(kind, "Utf8" | "LargeUtf8" | "Utf8View");
     let mut problems = Vec::new();
     // The first column of a name is the one the chart draws.
-    let mut need = |name: &str, fits: &dyn Fn(&str) -> bool, role: &str| {
-        match columns.iter().find(|(column, _)| *column == name) {
-            None => problems.push(format!("{role} column {name:?} is not in the result")),
-            Some((_, kind)) if !fits(kind) => {
-                problems.push(format!("{role} column {name:?} is {kind}"));
-            }
-            Some(_) => {}
+    let mut need = |name: &str, fits: &dyn Fn(&str) -> bool, role: &str| match columns
+        .iter()
+        .find(|(column, _)| *column == name)
+    {
+        None => problems.push(format!("{role} column {name:?} is not in the result")),
+        Some((_, kind)) if !fits(kind) => {
+            problems.push(format!("{role} column {name:?} is {kind}"));
         }
+        Some(_) => {}
     };
     match &chart.visualization {
         Visualization::Timeseries { x, y, series, .. } => {
@@ -1965,7 +1976,9 @@ mod tests {
             vec!["x column \"t\" is Utf8", "y column \"n\" is Utf8"]
         );
         let stat = |y: Option<&str>| ChartDefinition {
-            visualization: wyrd_spec::analytics::Visualization::Stat { y: y.map(Into::into) },
+            visualization: wyrd_spec::analytics::Visualization::Stat {
+                y: y.map(Into::into),
+            },
             ..chart("n")
         };
         assert!(drift(&stat(None), populated(&[("n", "Float64")], 1)).is_empty());

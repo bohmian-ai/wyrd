@@ -23,8 +23,8 @@ import { loadServiceSections, serviceSelection, type ServiceSelection } from '$l
 import { act, call, id, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { safeProblem, upstreamProblem } from '$lib/server/problem';
-import { RANGES, addPanel, type Dashboard } from '$lib/dashboards-host';
-import { CHARTS_RANGE, chartsDefinition, editedChart, nextMinor, scopedSelections } from '$lib/service-charts';
+import { RANGES, addPanel, type ChartDefinition, type Dashboard } from '$lib/dashboards-host';
+import { CHARTS_RANGE, chartsDefinitions, editedBindings, editedChart, nextMinor, scopedSelections, type Binding } from '$lib/service-charts';
 import { Cards, type AnalyticsAsset, type AnalyticsAssetList, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import { fail, redirect } from '@sveltejs/kit';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -108,12 +108,14 @@ const post = <T>(session: BrowserSession, path: string, body: unknown, signal: A
   );
 
 /**
- * The Charts tab of one exact Service: one execution of the built-in and
- * declared charts as an unsaved definition, concurrent with one list of the
- * family's saved dashboards as viewed in this version, then one execution of
- * the family dashboard. Both executions are scoped to this exact Service, so
- * the server keeps only its population at every scan, as this viewer. The
- * range is `last` when the toolbar offers it, else the last 24 hours.
+ * The Charts tab of one exact Service: the built-in and declared charts run
+ * as unsaved definitions of at most 24 panels each, normally one, concurrent
+ * with one list of the family's saved dashboards as viewed in this version,
+ * whose family dashboard runs as soon as the list answers. Every execution
+ * is scoped to this exact Service, so the server keeps only its population
+ * at every scan, as this viewer. The range is `last` when the toolbar
+ * offers it, else the last 24 hours. A later batch's refusal is reported as
+ * `declaredProblem` beside the charts it held.
  */
 async function loadCharts(session: BrowserSession, card: RegisteredCard, selection: ServiceSelection, last: string | null, signal: AbortSignal) {
   const range = last && (RANGES as readonly string[]).includes(last) ? last : CHARTS_RANGE;
@@ -125,10 +127,15 @@ async function loadCharts(session: BrowserSession, card: RegisteredCard, selecti
       return (await response.json()) as AnalyticsAssetList;
     })
   );
-  const [defined, list] = await Promise.all([post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition: chartsDefinition(spec), selections }, signal), listed]);
-  const family = 'problem' in list ? undefined : list.assets.find((asset) => !asset.archived_at);
-  const saved = family ? await post<DashboardExecution>(session, `/analytics/dashboards/${id(family.id)}/execute`, { selections }, signal) : undefined;
-  return { range, selection, spec, defined, family: family ? { summary: family, execution: saved } : undefined, listProblem: 'problem' in list ? list.problem : undefined };
+  const batches = Promise.all(chartsDefinitions(spec).map((definition) => post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition, selections }, signal)));
+  const familyRun = listed.then(async (list) => {
+    const family = 'problem' in list ? undefined : list.assets.find((asset) => !asset.archived_at);
+    return { list, family, saved: family ? await post<DashboardExecution>(session, `/analytics/dashboards/${id(family.id)}/execute`, { selections }, signal) : undefined };
+  });
+  const [[first, ...rest], { list, family, saved }] = await Promise.all([batches, familyRun]);
+  const defined = 'problem' in first ? first : { ...first, panels: [...first.panels, ...rest.flatMap((each) => ('problem' in each ? [] : each.panels))] };
+  const declaredProblem = rest.flatMap((each) => ('problem' in each ? [each.problem] : []))[0];
+  return { range, selection, spec, defined, declaredProblem, family: family ? { summary: family, execution: saved } : undefined, listProblem: 'problem' in list ? list.problem : undefined };
 }
 
 /**
@@ -145,9 +152,9 @@ function declarable(value: unknown): unknown {
 /** One form field, trimmed. */
 const field = (form: FormData, name: string) => String(form.get(name) ?? '').trim();
 
-/** The chart the editor's fields describe. */
-const chartOf = (form: FormData) =>
-  editedChart({ sql: String(form.get('sql') ?? ''), type: field(form, 'type'), x: field(form, 'x'), y: field(form, 'y'), series: field(form, 'series'), mark: field(form, 'mark'), unit: field(form, 'unit') });
+/** The chart the editor's fields describe, with `parameters` or the page binds its SQL uses. */
+const chartOf = (form: FormData, parameters?: readonly Binding[]) =>
+  editedChart({ sql: String(form.get('sql') ?? ''), type: field(form, 'type'), x: field(form, 'x'), y: field(form, 'y'), series: field(form, 'series'), mark: field(form, 'mark'), unit: field(form, 'unit') }, parameters);
 
 export const actions: Actions = {
   /**
@@ -182,7 +189,9 @@ export const actions: Actions = {
   /**
    * Edit one chart this Service version declares by registering the next
    * minor version with it changed; the edited version is never mutated. The
-   * reader lands on the new version's Charts tab.
+   * chart keeps its typed bindings while its SQL is unchanged; new SQL that
+   * would drop a typed variable binding is refused and nothing registers.
+   * The reader lands on the new version's Charts tab.
    */
   declare: (event) =>
     act(event, async (form, session) => {
@@ -195,7 +204,13 @@ export const actions: Actions = {
         const cards = await Cards.connect({ client: session.client() });
         const card = await cards.get(ref);
         const spec = card.spec as CardTypes.ServiceSpec;
-        const charts = (spec.charts ?? []).map((each, at) => (at === index ? { ...each, title: field(form, 'title') || each.title, chart: chartOf(form) } : each));
+        const original = spec.charts?.[index];
+        const parameters = editedBindings(original?.chart as ChartDefinition | undefined, String(form.get('sql') ?? ''));
+        if (!original || !parameters)
+          return fail(400, {
+            problem: wyrdProblem('validation', original ? 'This chart binds typed variables; change its SQL in the Service declaration, where its bindings are declared.' : 'The edited chart is not declared by this version.')
+          });
+        const charts = (spec.charts ?? []).map((each, at) => (at === index ? { ...each, title: field(form, 'title') || each.title, chart: chartOf(form, parameters) } : each));
         const file = join(dir, 'service.yaml');
         // JSON is YAML: the declaration is the stored Card at the next version with this chart changed.
         writeFileSync(file, JSON.stringify({ apiVersion: 'wyrd/v1', kind: 'Service', metadata: { name: ref.name, version: next, ...(card.metadata.labels ? { labels: card.metadata.labels } : {}) }, spec: declarable({ ...spec, charts }) }));

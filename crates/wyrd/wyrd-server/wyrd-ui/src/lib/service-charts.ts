@@ -15,13 +15,13 @@ import { panelInput, panelProps, type ChartDefinition, type Dashboard, type Pane
 export const CHARTS_RANGE = '24h';
 
 /** One query binding as the wire spells it. */
-type Binding = ChartDefinition extends { query: infer Q } ? (Q extends { inline: { parameters?: readonly (infer B)[] } } ? B : never) : never;
+export type Binding = ChartDefinition extends { query: infer Q } ? (Q extends { inline: { parameters?: readonly (infer B)[] } } ? B : never) : never;
 
 /** The binds every Service chart may use: `$1` range start, `$2` range end, `$3` bucket. */
 const BINDS: readonly Binding[] = [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }] as Binding[];
 
-/** What each page-supplied bind means, by position. */
-export const BIND_LABELS = ['range start', 'range end', 'bucket for the range'] as const;
+/** What each page-supplied bind means. */
+export const BIND_LABELS: Readonly<Record<string, string>> = { range_start: 'range start', range_end: 'range end', bucket: 'bucket for the range' };
 
 /** The page binds `sql` uses: `$1` through its highest placeholder, at most `$3`. */
 export function bindsOf(sql: string): Binding[] {
@@ -107,17 +107,26 @@ export const METRICS: BuiltIn = {
 /** The panel id of the declared chart at `index`. */
 export const declaredId = (index: number) => `declared-${index}`;
 
-/** At most this many declared charts run beside the built-ins in one execution. */
-export const DECLARED_LIMIT = 24 - BUILT_INS.length - 1;
+/** The most panels one dashboard execution runs. */
+const EXECUTION_PANELS = 24;
 
-/** The unsaved definition of every built-in chart and each chart `spec` declares, run as one execution. */
-export function chartsDefinition(spec: CardTypes.ServiceSpec): Dashboard {
+/**
+ * The unsaved definitions that run every built-in chart and every chart
+ * `spec` declares: the built-ins first, then the declared charts in order,
+ * at most 24 panels per definition, so no declared chart is left out.
+ */
+export function chartsDefinitions(spec: CardTypes.ServiceSpec): Dashboard[] {
   const place = (index: number): Panel['layout'] => ({ x: (index % 2) * 6, y: Math.floor(index / 2) * 6, w: 6, h: 6 });
-  const panels: Panel[] = [...BUILT_INS, METRICS].map((each, index) => ({ id: each.id, title: each.title, layout: place(index), chart: { inline: each.chart } }));
-  (spec.charts ?? []).slice(0, DECLARED_LIMIT).forEach((declared, index) =>
-    panels.push({ id: declaredId(index), title: declared.title, layout: place(panels.length), chart: { inline: declared.chart as ChartDefinition } })
-  );
-  return { default_range: { last: CHARTS_RANGE }, panels };
+  const panels: Omit<Panel, 'layout'>[] = [
+    ...[...BUILT_INS, METRICS].map((each) => ({ id: each.id, title: each.title, chart: { inline: each.chart } })),
+    ...(spec.charts ?? []).map((declared, index) => ({ id: declaredId(index), title: declared.title, chart: { inline: declared.chart as ChartDefinition } }))
+  ];
+  const definitions: Dashboard[] = [];
+  for (let start = 0; start < panels.length; start += EXECUTION_PANELS) {
+    const batch = panels.slice(start, start + EXECUTION_PANELS).map((panel, index) => ({ ...panel, layout: place(index) }) as Panel);
+    definitions.push({ default_range: { last: CHARTS_RANGE }, panels: batch });
+  }
+  return definitions;
 }
 
 /** The selections of one scoped execution: the range and the exact Service whose population every scan keeps. */
@@ -172,8 +181,30 @@ export function nextMinor(version: string): string | undefined {
   return match ? `${match[1]}.${Number(match[2]) + 1}.0` : undefined;
 }
 
-/** A chart definition from the editor's fields: SQL and its page binds, the shape and the unit. */
-export function editedChart(fields: { sql: string; type: string; x: string; y: string; series: string; mark: string; unit: string }): ChartDefinition {
+/** The page-supplied bindings. */
+const PAGE_BINDINGS = new Set(BINDS.map((bind) => bind.binding));
+
+/**
+ * The bindings an edit of `original` carries for `sql`: the chart's own
+ * typed bindings while its SQL is unchanged, else the page binds `sql` uses.
+ * Undefined when new SQL would silently drop a typed binding the page does
+ * not supply, which this editor cannot declare.
+ */
+export function editedBindings(original: ChartDefinition | undefined, sql: string): Binding[] | undefined {
+  const query = original && 'inline' in original.query ? original.query.inline : undefined;
+  const kept = [...((query?.parameters ?? []) as Binding[])];
+  if (query && query.sql === sql) return kept;
+  return kept.every((bind) => PAGE_BINDINGS.has(bind.binding)) ? bindsOf(sql) : undefined;
+}
+
+/**
+ * A chart definition from the editor's fields: SQL and its bindings, the
+ * shape and the unit. `parameters` defaults to the page binds the SQL uses.
+ */
+export function editedChart(
+  fields: { sql: string; type: string; x: string; y: string; series: string; mark: string; unit: string },
+  parameters: readonly Binding[] = bindsOf(fields.sql)
+): ChartDefinition {
   const y = fields.y
     .split(',')
     .map((each) => each.trim())
@@ -186,5 +217,5 @@ export function editedChart(fields: { sql: string; type: string; x: string; y: s
         : fields.type === 'bar'
           ? { type: 'bar' as const, x: fields.x, y }
           : { type: 'timeseries' as const, x: fields.x, y, ...(fields.series ? { series: fields.series } : {}), ...(fields.mark === 'bar' ? { mark: 'bar' as const } : {}) };
-  return { visualization, ...(fields.unit ? { unit: fields.unit } : {}), query: { inline: { sql: fields.sql, parameters: bindsOf(fields.sql) } } } as ChartDefinition;
+  return { visualization, ...(fields.unit ? { unit: fields.unit } : {}), query: { inline: { sql: fields.sql, parameters } } } as ChartDefinition;
 }

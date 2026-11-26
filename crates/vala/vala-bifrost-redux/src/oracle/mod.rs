@@ -5765,7 +5765,10 @@ mod tests {
             ("SELECT id FROM bifrost.bifrost.spans", vec!["1", "3"]),
             ("SELECT id FROM bifrost.bifrost.events", vec!["1", "3"]),
             ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
-            ("SELECT id FROM bifrost.bifrost.records", vec!["1", "2", "4"]),
+            (
+                "SELECT id FROM bifrost.bifrost.records",
+                vec!["1", "2", "4"],
+            ),
             (
                 "SELECT id FROM bifrost.bifrost.spans WHERE workload_card_uid <> '01927b4c-0000-7000-8000-0000000000a1'",
                 vec![],

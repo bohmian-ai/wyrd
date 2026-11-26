@@ -85,7 +85,9 @@ impl Analytics {
         service_uid: Option<&str>,
     ) -> WyrdPyResult<Py<PyAny>> {
         let query = ListAnalyticsAssetsQuery {
-            kind: kind.map(|kind| decode("kind", Value::from(kind))).transpose()?,
+            kind: kind
+                .map(|kind| decode("kind", Value::from(kind)))
+                .transpose()?,
             service_family: service_family
                 .map(|name| decode("service_family", Value::from(name)))
                 .transpose()?,

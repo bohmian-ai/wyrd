@@ -31,8 +31,10 @@ pub mod github;
 /// `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
 /// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
 /// One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
-/// coordination state, which no production owner performs yet. The remaining
-/// members start, address, or credential the server.
+/// coordination state, which no production owner performs yet. One probe,
+/// `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+/// journey asserts how many queries it ran. The remaining members start,
+/// address, or credential the server.
 #[napi]
 pub struct NativeWyrdTestServer {
     /// Owned Rust harness dropped only after explicit asynchronous shutdown.
@@ -114,6 +116,24 @@ impl NativeWyrdTestServer {
     pub fn flush_bifrost(&self, env: Env) -> Result<()> {
         self.control(|server| wyrd_runtime::runtime().block_on(server.flush_bifrost()))
             .map_err(|error| thrown(env, &error))
+    }
+
+    /// Count the fixture tenant's retained Bifrost read decisions, one per
+    /// query the server read, after every staged decision is retained.
+    ///
+    /// The count is cumulative, so a before/after pair measures the reads
+    /// between them.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `WyrdError`-shaped error when the harness is closed or the
+    /// retained history cannot be read.
+    #[napi]
+    pub fn bifrost_read_decision_count(&self, env: Env) -> Result<i64> {
+        self.control(|server| {
+            wyrd_runtime::runtime().block_on(server.bifrost_read_decision_count())
+        })
+        .map_err(|error| thrown(env, &error))
     }
 
     /// Bring binding `binding_id`'s schedule cursor to database time, so the

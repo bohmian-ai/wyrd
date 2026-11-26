@@ -71,8 +71,10 @@ export declare class NativeHeldMemory {
  * `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
  * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
  * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
- * coordination state, which no production owner performs yet. The remaining
- * members start, address, or credential the server.
+ * coordination state, which no production owner performs yet. One probe,
+ * `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+ * journey asserts how many queries it ran. The remaining members start,
+ * address, or credential the server.
  */
 export declare class NativeWyrdTestServer {
   /** Returns the bound HTTP base URL. */
@@ -112,6 +114,19 @@ export declare class NativeWyrdTestServer {
    * fails.
    */
   flushBifrost(): void
+  /**
+   * Count the fixture tenant's retained Bifrost read decisions, one per
+   * query the server read, after every staged decision is retained.
+   *
+   * The count is cumulative, so a before/after pair measures the reads
+   * between them.
+   *
+   * # Errors
+   *
+   * Throws a `WyrdError`-shaped error when the harness is closed or the
+   * retained history cannot be read.
+   */
+  bifrostReadDecisionCount(): number
   /**
    * Bring binding `binding_id`'s schedule cursor to database time, so the
    * verification runtime schedules its next occurrence now.

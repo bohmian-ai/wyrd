@@ -4,7 +4,9 @@
   the Service family and the charts this version declares in
   ServiceSpec.charts, each drawn by the shared Chart from its own execution.
   New chart saves to the family; editing a declared chart registers the next
-  version. Open in Query carries the exact SQL, binds and Service scope.
+  version and keeps its typed bindings. The editor's Preview runs the edited
+  chart once in this Service's scope and never gates saving. Open in Query
+  carries the exact SQL, binds and Service scope.
 -->
 <script lang="ts">
   import { enhance } from '$app/forms';
@@ -13,7 +15,7 @@
   import type { CardTypes, DashboardExecution } from 'wyrd-ai';
   import type { ChartProps, Problem } from 'wyrd-ai-ui/loaders';
   import { RANGES, panelProps, type ChartDefinition } from '$lib/dashboards-host';
-  import { BIND_LABELS, BUILT_INS, METRICS, bindsOf, costTotal, declaredId, editedChart, metricCharts, nextMinor, runOf } from '$lib/service-charts';
+  import { BIND_LABELS, BUILT_INS, METRICS, costTotal, declaredId, editedBindings, editedChart, metricCharts, nextMinor, runOf } from '$lib/service-charts';
   import type { ServiceSelection } from '$lib/service-host';
   import type { AnalyticsAssetSummary } from 'wyrd-ai';
 
@@ -24,12 +26,13 @@
     selection: ServiceSelection;
     spec: CardTypes.ServiceSpec;
     defined: DashboardExecution | { problem: Problem };
+    declaredProblem?: Problem;
     family?: { summary: AnalyticsAssetSummary; execution?: DashboardExecution | { problem: Problem } };
     listProblem?: Problem;
     form?: { problem?: Problem; done?: string } | null;
   }
 
-  let { base, back, range, selection, spec, defined, family, listProblem, form }: Props = $props();
+  let { base, back, range, selection, spec, defined, declaredProblem, family, listProblem, form }: Props = $props();
   const service = $derived(selection.service.ref);
   const execution = $derived('problem' in defined ? undefined : defined);
   const saved = $derived(family?.execution && !('problem' in family.execution) ? family.execution : undefined);
@@ -43,6 +46,8 @@
 
   function edit(target: { index: number } | { new: true }) {
     editing = target;
+    previewing?.abort();
+    previewed = undefined;
     const chart = 'index' in target ? (declared[target.index]?.chart as ChartDefinition | undefined) : undefined;
     const shown = chart?.visualization;
     fields = {
@@ -57,12 +62,33 @@
     };
   }
 
+  /** The edited chart's bindings: its own typed ones while its SQL is unchanged; undefined when new SQL would drop one. */
+  const bindings = $derived(editing ? editedBindings(editingDeclared?.chart as ChartDefinition | undefined, fields.sql) : []);
+  const edited = $derived(editing && bindings ? editedChart(fields, bindings) : undefined);
   /** The declaration the editor would save, as the YAML the Card carries. */
-  const preview = $derived(
-    editing ? fmtYaml(editingDeclared ? { charts: [{ name: editingDeclared.name, title: fields.title, chart: editedChart(fields) }] } : { title: fields.title, chart: editedChart(fields) }) : ''
-  );
-  const binds = $derived(editing ? bindsOf(fields.sql) : []);
-  const bindValues = $derived(execution ? [execution.range.from, execution.range.to, execution.bucket] : []);
+  const preview = $derived(edited ? fmtYaml(editingDeclared ? { charts: [{ name: editingDeclared.name, title: fields.title, chart: edited }] } : { title: fields.title, chart: edited }) : '');
+  const pageValues = $derived<Record<string, string>>(execution ? { range_start: execution.range.from, range_end: execution.range.to, bucket: execution.bucket } : {});
+
+  /** The edited chart's one preview, run in this Service's scope as this viewer. */
+  let previewed = $state<ChartProps | Problem | undefined>();
+  let previewing: AbortController | undefined;
+  async function runPreview() {
+    if (!edited) return;
+    const chart = edited;
+    previewing?.abort();
+    const controller = (previewing = new AbortController());
+    previewed = undefined;
+    const response = await fetch(`${base}/observe/dashboards/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ chart, range: { last: range }, scope: { service_uid: selection.service.uid } }),
+      signal: controller.signal
+    }).catch(() => undefined);
+    if (!response || controller.signal.aborted) return;
+    const answer = (await response.json()) as { executed?: { sql: string; params: unknown[] } | null; outcome: Parameters<typeof panelProps>[0]['outcome']; chart?: ChartDefinition | null } | Problem;
+    if ('code' in answer) return void (previewed = answer);
+    previewed = panelProps({ id: 'preview', title: fields.title || 'Preview', chart: answer.chart ?? chart, executed: answer.executed as never, outcome: answer.outcome });
+  }
 
   /** Open the exact SQL and binds in Query, keeping this Service's population. */
   function onaction(intent: ActionIntent) {
@@ -147,11 +173,16 @@
 
     <div class="sec"><h2>Defined in ServiceSpec.charts · {declared.length}</h2><span class="vs">versioned with {service.name} · edit opens a new version</span></div>
     {#if declared.length}
-      <section class="grid" aria-label="Declared charts">
+      <section class="declared-grid" aria-label="Declared charts">
         {#each declared as chart, index (chart.name)}
           {@const run = drawn(runOf(execution, declaredId(index)))}
-          <div class="declared" class:selected={editing && 'index' in editing && editing.index === index} data-chart={chart.name}>
-            {#if run}<Chart {...run} {onaction} note="ServiceSpec.charts · {chart.name}" />{/if}
+          <div
+            class="declared"
+            class:stat={(chart.chart as ChartDefinition).visualization.type === 'stat'}
+            class:selected={editing && 'index' in editing && editing.index === index}
+            data-chart={chart.name}
+          >
+            {#if run}<Chart {...run} {onaction} note="ServiceSpec.charts · {chart.name}" />{:else if declaredProblem}<EmptyState state={declaredProblem.status === 403 ? 'denied' : 'error'} problem={declaredProblem} />{/if}
             <button type="button" class="app-control edit" onclick={() => edit({ index })}>Edit {chart.title}</button>
           </div>
         {/each}
@@ -194,13 +225,30 @@
           </div>
           <pre class="code" aria-label="Chart definition">{preview}</pre>
           <div>
-            <div class="h">Binds · supplied by the page</div>
-            {#if binds.length}
+            <div class="h">Binds</div>
+            {#if !bindings}
+              <p class="vs" role="note">This chart binds typed variables, which this editor cannot declare. Restore its SQL, or change it in the Service declaration.</p>
+            {:else if bindings.length}
               <dl class="kv binds">
-                {#each binds as _bind, index (index)}<dt>${index + 1}</dt><dd>{bindValues[index] ?? ''} · {BIND_LABELS[index]}</dd>{/each}
+                {#each bindings as bind, index (index)}
+                  <dt>${index + 1}</dt>
+                  <dd>
+                    {bind.binding === 'variable'
+                      ? `${bind.name}: ${bind.value_type}${bind.default === undefined || bind.default === null ? '' : ` = ${JSON.stringify(bind.default)}`} · declared`
+                      : `${pageValues[bind.binding] ?? ''} · ${BIND_LABELS[bind.binding]}`}
+                  </dd>
+                {/each}
               </dl>
             {:else}
               <p class="vs">This SQL uses no page binds.</p>
+            {/if}
+          </div>
+          <div class="previewed">
+            <button type="button" class="app-control" disabled={!edited || !fields.sql.trim()} onclick={runPreview}>Preview</button>
+            {#if previewed && 'code' in previewed}
+              <EmptyState state={previewed.status === 403 ? 'denied' : 'error'} problem={previewed} />
+            {:else if previewed}
+              <Chart {...previewed} />
             {/if}
           </div>
           <div class="buttons">
@@ -280,11 +328,25 @@
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
     gap: 16px;
   }
+  .declared-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
   .declared {
     display: flex;
+    flex: 2 1 0;
     flex-direction: column;
     gap: 6px;
-    min-width: 0;
+    min-width: min(100%, 320px);
+  }
+  .declared.stat {
+    flex: 1 1 0;
+    min-width: min(100%, 200px);
+  }
+  .previewed {
+    display: grid;
+    gap: 12px;
   }
   .declared.selected :global(.panel),
   .declared.selected > :global(*:first-child) {

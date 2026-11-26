@@ -63,7 +63,8 @@ async fn user(server: &WyrdTestServer, name: &str, roles: &[&str]) -> (Uuid, Str
 }
 
 /// One aggregate read of the traces table returning columns `t` and `n`.
-const SPANS: &str = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.traces.spans";
+const SPANS: &str =
+    "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.traces.spans";
 
 /// Start the server with its traces table provisioned.
 ///
@@ -170,7 +171,11 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     assert_eq!(invalid["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
     let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
-    assert_eq!(listed["assets"], json!([]), "a refused definition stores nothing");
+    assert_eq!(
+        listed["assets"],
+        json!([]),
+        "a refused definition stores nothing"
+    );
 
     let q = created(&server, &alice, "requests", query(SPANS)).await;
     let c = created(
@@ -666,7 +671,9 @@ async fn an_update_keeps_archived_placements_but_adds_none() {
     let (_, stored) = send(&server, &alice, Method::GET, &path, None).await;
     assert_eq!(stored["summary"]["revision"], 2);
     assert_eq!(
-        stored["definition"]["spec"]["panels"].as_array().map(Vec::len),
+        stored["definition"]["spec"]["panels"]
+            .as_array()
+            .map(Vec::len),
         Some(1)
     );
 }
@@ -885,15 +892,20 @@ async fn unsaved_definitions_run_in_one_request() {
         &alice,
         Method::POST,
         "/v1/analytics/dashboards/execute",
-        Some(json!({"definition": {"default_range": {"last": "6h"}, "panels": [
-            shaped("int-x", json!({"type": "timeseries", "x": "n", "y": ["n"]}), SPANS),
-            shaped("one", json!({"type": "stat", "y": "n"}), SPANS),
-            shaped("many", json!({"type": "stat", "y": "n"}), &two_rows),
-        ]}})),
+        Some(
+            json!({"definition": {"default_range": {"last": "6h"}, "panels": [
+                shaped("int-x", json!({"type": "timeseries", "x": "n", "y": ["n"]}), SPANS),
+                shaped("one", json!({"type": "stat", "y": "n"}), SPANS),
+                shaped("many", json!({"type": "stat", "y": "n"}), &two_rows),
+            ]}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{run}");
-    assert_eq!(run["panels"][0]["outcome"]["state"], "schema_mismatch", "{run}");
+    assert_eq!(
+        run["panels"][0]["outcome"]["state"], "schema_mismatch",
+        "{run}"
+    );
     assert_eq!(
         run["panels"][0]["outcome"]["problems"],
         json!(["x column \"n\" is Int64"])

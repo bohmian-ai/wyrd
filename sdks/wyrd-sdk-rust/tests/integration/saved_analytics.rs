@@ -17,7 +17,8 @@ use wyrd_ai::analytics::{
 use crate::support::Deployment;
 
 /// One aggregate read of a built-in table returning columns `t` and `n`.
-const SQL: &str = "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
+const SQL: &str =
+    "SELECT max(wyrd_ingested_at) AS t, CAST($1 AS BIGINT) AS n FROM bifrost.drift.observations";
 
 /// A query binding `$1` to the integer variable `n`, defaulting to 7.
 ///

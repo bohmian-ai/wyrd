@@ -35,7 +35,7 @@ use wyrd_spec::verification::execution::{
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
 use wyrd_spec::verification::report::{
-    InspectionUnavailableReason, ReviewInspection, select_report,
+    InspectionUnavailableReason, ReportSelection, ReviewInspection, select_report,
 };
 use wyrd_spec::verification::{
     VerificationBindingStatus, VerificationExecutionStatus, VerifierReadiness,
@@ -421,43 +421,19 @@ impl<'a> VerificationControl<'a> {
 
     /// The code review report `outcome`'s final steps hold, selected
     /// against the executed Verifier's own declarations, and where its
-    /// extraction retains each finding anchor.
-    ///
-    /// The Verifier is read by its trusted executed identity with no
-    /// permission check of its own: the caller already reads the execution,
-    /// and the definition only says which steps fan out; nothing of it is
-    /// returned. A definition that cannot be read makes the inspection
-    /// unavailable rather than failing the read.
+    /// extraction retains each finding anchor; unavailable when the
+    /// definition is, as [`Self::select_review`] reads it.
     async fn inspect_review(
         &self,
         caller: &Caller,
         verifier: &CardRef,
         outcome: &OutcomeDetails,
     ) -> ReviewInspection {
-        let unavailable = ReviewInspection::Unavailable {
-            reason: InspectionUnavailableReason::DefinitionUnavailable,
+        let Some(selection) = self.select_review(caller, verifier, outcome).await else {
+            return ReviewInspection::Unavailable {
+                reason: InspectionUnavailableReason::DefinitionUnavailable,
+            };
         };
-        let Some(uid) = verifier.uid.as_ref() else {
-            return unavailable;
-        };
-        let read = async {
-            let mut conn = self
-                .state
-                .registry_tenant_conn(caller.data_tenant_id)
-                .await?;
-            let row = get_card_for_reconciliation(&mut conn, uid).await?;
-            conn.commit().await.map_err(registry_db_error)?;
-            Ok::<_, WyrdError>(row.spec)
-        };
-        let spec = match read.await {
-            Ok(Spec::Verifier(spec)) => spec,
-            Ok(_) => return unavailable,
-            Err(error) => {
-                tracing::warn!(%error, "the executed Verifier definition is unreadable");
-                return unavailable;
-            }
-        };
-        let selection = select_report(&spec, &outcome.steps);
         ReviewInspection::of(&selection, |report| {
             let extraction = retained_extraction(&outcome.steps);
             inspect(
@@ -467,6 +443,41 @@ impl<'a> VerificationControl<'a> {
                     .map(|(step, extraction)| (*step, extraction)),
             )
         })
+    }
+
+    /// The code review report `outcome`'s final steps hold, selected
+    /// against the executed Verifier's own declarations, without placing
+    /// any anchor; `None` when the definition cannot be read.
+    ///
+    /// The Verifier is read by its trusted executed identity with no
+    /// permission check of its own: the caller already reads the execution,
+    /// and the definition only says which steps fan out; nothing of it is
+    /// returned. A definition that cannot be read makes the selection
+    /// unavailable rather than failing the read.
+    async fn select_review(
+        &self,
+        caller: &Caller,
+        verifier: &CardRef,
+        outcome: &OutcomeDetails,
+    ) -> Option<ReportSelection> {
+        let uid = verifier.uid.as_ref()?;
+        let read = async {
+            let mut conn = self
+                .state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await?;
+            let row = get_card_for_reconciliation(&mut conn, uid).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            Ok::<_, WyrdError>(row.spec)
+        };
+        match read.await {
+            Ok(Spec::Verifier(spec)) => Some(select_report(&spec, &outcome.steps)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "the executed Verifier definition is unreadable");
+                None
+            }
+        }
     }
 
     /// Plan uploads of the caller's evidence files that are not completed

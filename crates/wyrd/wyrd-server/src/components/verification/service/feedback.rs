@@ -17,7 +17,7 @@ use wyrd_spec::verification::feedback::{
     FeedbackAuthor, FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery,
     FindingTarget, MAX_FEEDBACK_NOTE_CHARS, SaveFindingFeedbackRequest,
 };
-use wyrd_spec::verification::report::ReviewInspection;
+use wyrd_spec::verification::report::ReportSelection;
 use wyrd_sql::queries::verification_feedback::{
     FeedbackRow, FeedbackTarget, FeedbackValue, author_feedback, insert_feedback, other_feedback,
     update_feedback,
@@ -216,7 +216,8 @@ impl VerificationControl<'_> {
 
     /// Read execution `execution_id` as a details read does, authorized and
     /// audited as `operation`, and resolve `target` against the one valid
-    /// report its selected result holds.
+    /// report its selected result holds. Membership is decided by report
+    /// selection alone: no anchor is placed and no source is read.
     ///
     /// # Errors
     /// The errors of [`Self::retained`], and
@@ -244,13 +245,16 @@ impl VerificationControl<'_> {
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
         let found = match self
-            .inspect_review(caller, &identity.verifier, &outcome)
+            .select_review(caller, &identity.verifier, &outcome)
             .await
         {
-            ReviewInspection::Selected { source, findings } => {
+            Some(ReportSelection::One { source, report }) => {
                 source.step == target.step
                     && source.item == target.item
-                    && findings.iter().any(|finding| finding.id == target.finding)
+                    && report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.id == target.finding)
             }
             _ => false,
         };

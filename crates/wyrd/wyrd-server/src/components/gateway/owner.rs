@@ -16,6 +16,7 @@ use wyrd_gateway::GatewayEngine;
 use wyrd_kms::WyrdKms;
 use wyrd_sql::WyrdPostgres;
 
+use super::catalog::CATALOG_CHANNEL;
 use super::snapshots::CARD_CHANNEL;
 use super::{
     GatewayApiKeys, GatewayPriceCatalogs, GatewayRecorder, GatewaySnapshots, GatewayUsage,
@@ -174,7 +175,9 @@ impl Gateway {
     ///
     /// A Card listener on [`CARD_CHANNEL`] drops a named tenant's cached Card
     /// kinds and its API-key exchanges that selected a workload root; a
-    /// payload naming no tenant, or a listener reset, drops them all.
+    /// payload naming no tenant, or a listener reset, drops them all. A
+    /// catalog listener on [`CATALOG_CHANNEL`] queues adoption of the latest
+    /// stored price catalog revision on each change and reconnect.
     pub(crate) fn refresh_worker(
         &self,
         postgres: &WyrdPostgres,
@@ -213,10 +216,21 @@ impl Gateway {
                         None => api_keys.evict_all(),
                     },
                 );
+                let catalog_listener = postgres.listener(CATALOG_CHANNEL);
+                let catalog_changes = catalog_listener.watch(
+                    shutdown.clone(),
+                    |live| {
+                        if live {
+                            catalogs.changed();
+                        }
+                    },
+                    |_| catalogs.changed(),
+                );
                 tokio::select! {
                     () = shutdown.cancelled() => {}
                     () = snapshots.watch(&postgres, shutdown.clone()) => {}
                     () = cards => {}
+                    () = catalog_changes => {}
                     () = usage.run(&postgres, shutdown.clone()) => {}
                     () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}

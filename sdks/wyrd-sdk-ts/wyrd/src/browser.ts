@@ -691,9 +691,16 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
       const prototype = XMLHttpRequest.prototype;
       const open = prototype.open;
       const send = prototype.send;
+      const abort = prototype.abort;
       const requests = new WeakMap<XMLHttpRequest, { method: string; url: URL }>();
       /** Settles a request's instrumentation when its object is reopened before its own `loadend` ran. */
       const listening = new WeakMap<XMLHttpRequest, () => void>();
+      /** Marks a request aborted before the native `abort` dispatches, whatever handler runs first. */
+      const aborting = new WeakMap<XMLHttpRequest, () => void>();
+      prototype.abort = function (this: XMLHttpRequest) {
+        aborting.get(this)?.();
+        return abort.call(this);
+      };
       prototype.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
         listening.get(this)?.();
         try {
@@ -731,10 +738,12 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
             this.removeEventListener("abort", onAbort);
             this.removeEventListener("loadend", onLoadEnd);
             listening.delete(this);
+            aborting.delete(this);
           };
           listening.get(this)?.();
           // A reopen inside a `loadend` handler runs before this listener, so it settles here; a
           // reopen mid-flight terminates the request without events, so it settles as aborted.
+          aborting.set(this, onAbort);
           listening.set(this, () => {
             aborted ||= this.readyState !== XMLHttpRequest.DONE;
             finish();

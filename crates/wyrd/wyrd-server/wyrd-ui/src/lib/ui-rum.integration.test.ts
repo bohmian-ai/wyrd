@@ -634,6 +634,19 @@ test('a reused XHR records each request once and a stopped page sends nothing as
       xhr.open('GET', '/api/five');
       xhr.send();
     });
+    // The page reuses the object from its own `onabort`, which runs before the SDK's abort listener.
+    await new Promise((done) => {
+      xhr.onload = null;
+      xhr.onabort = () => {
+        xhr.onabort = null;
+        xhr.onload = done;
+        xhr.open('GET', '/api/eight');
+        xhr.send();
+      };
+      xhr.open('GET', '/api/seven');
+      xhr.send();
+      xhr.abort();
+    });
     // The last request's own listeners finish dispatching before the page stops collection.
     await new Promise((done) => setTimeout(done));
     window.rum.addAction('held-while-stopped');
@@ -665,9 +678,11 @@ test('a reused XHR records each request once and a stopped page sends nothing as
     ['/api/three', 'aborted'],
     ['/api/four', 'ok'],
     ['/api/five', 'ok'],
-    ['/api/six', 'ok']
+    ['/api/six', 'ok'],
+    ['/api/seven', 'aborted'],
+    ['/api/eight', 'ok']
   ]);
   expect(events.flatMap((event) => (event.kind === 'action' ? [event.action.name] : []))).toEqual(['held-while-stopped']);
-  expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 8, 0]);
-  expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 8, 1]);
+  expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 10, 0]);
+  expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 10, 1]);
 });

@@ -460,6 +460,23 @@ Proof:
 
 Checks, each exit 0: `mise run fmt`, `ts:format`, `ts:lints`, `ts:typecheck`, `ts:test:unit` (114), `ui:check` (161), `browser-rum.test.ts` (15), then `mise run ts:build` and `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && WYRD_UI_INTEGRATION=1 pnpm exec vitest run src/lib/ui-rum.integration.test.ts"`: 5 passed. Trace propagation (main journey) and stopped collection (unit and journey) still pass.
 
+### r3 remediation (FIND-2 reuse from `onabort`)
+
+The record is `review/TASK-008-r3/findings-validation.md`. When an application's `onabort` handler, installed before `send`, reopened and resent the XHR, the handler ran before the SDK's abort listener. The patched `open` then finished request one with `aborted` still false and recorded it as an error.
+
+Fix in `browser.ts`: `XMLHttpRequest.prototype.abort` is patched to mark the current request aborted before calling the native `abort`. This is the conventional approach; Datadog's RUM SDK does the same. The mark is the request's existing `onAbort` closure, held in a per-object `WeakMap` and cleared when the request settles. Listener order no longer matters, and the `abort` listener stays for any abort that does not go through `abort()`.
+
+Proof:
+- Unit `a reused XMLHttpRequest records one resource per request` adds the order where the application's abort handler reuses the object (`/api/nine` aborted, `/api/ten` sent from `onabort`). It asserts:
+  - one `aborted` result for `/api/nine`, with no status;
+  - nothing for `/api/ten` until it completes;
+  - then one `ok` result for `/api/ten` with status 204.
+
+  Every earlier step and assertion is unchanged. This case fails on 9a0f807cd.
+- Browser journey `a reused XHR records each request once and a stopped page sends nothing as it hides` adds the same order through the real relay (`/api/seven` aborted, `/api/eight` ok), now with 10 held, then delivered, events. It fails against the 9a0f807cd SDK build and passes with this fix.
+
+Checks, each exit 0: `mise run fmt`, `ts:format`, `ts:lints`, `ts:typecheck`, `ts:test:unit` (114), `ui:check` (161), `browser-rum.test.ts` (15), then `mise run ts:build` and `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && WYRD_UI_INTEGRATION=1 pnpm exec vitest run src/lib/ui-rum.integration.test.ts"`: 5 passed.
+
 ### Earlier final verification (candidate a78dedb26 plus the evidence commit)
 
 Every command was run with `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0`; each exited 0.

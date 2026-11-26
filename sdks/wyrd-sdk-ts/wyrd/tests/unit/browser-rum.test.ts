@@ -237,6 +237,9 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
     }
     send(_body?: unknown): void {}
     setRequestHeader(_name: string, _value: string): void {}
+    abort(): void {
+      this.finish(0, true);
+    }
     finish(status: number, aborted = false): void {
       this.status = status;
       this.readyState = FakeXhr.DONE;
@@ -293,6 +296,26 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
   ).toBe(false);
   xhr.finish(201);
   await rum.flush();
+  // The application reuses the object from its own `onabort` handler, which runs before the SDK's.
+  xhr.addEventListener(
+    "abort",
+    () => {
+      xhr.open("GET", "/api/ten");
+      xhr.send();
+    },
+    { once: true },
+  );
+  xhr.open("GET", "/api/nine");
+  xhr.send();
+  xhr.abort();
+  await rum.flush();
+  expect(
+    batches()
+      .flatMap((batch) => batch.events)
+      .some((event) => event.kind === "resource" && event.resource.url.endsWith("/api/ten")),
+  ).toBe(false);
+  xhr.finish(204);
+  await rum.flush();
 
   const resources = batches()
     .flatMap((batch) => batch.events)
@@ -307,8 +330,10 @@ test("a reused XMLHttpRequest records one resource per request", async () => {
     ["/api/six", "ok"],
     ["/api/seven", "ok"],
     ["/api/eight", "ok"],
+    ["/api/nine", "aborted"],
+    ["/api/ten", "ok"],
   ]);
-  expect(resources.slice(-2).map((resource) => resource.status_code)).toEqual([200, 201]);
+  expect(resources.slice(-4).map((resource) => resource.status_code)).toEqual([200, 201, null, 204]);
 });
 
 test("sampling, filters and redaction apply before events are queued", async () => {

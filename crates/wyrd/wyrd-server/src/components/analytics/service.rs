@@ -1885,14 +1885,18 @@ fn conform(chart: Option<&ChartDefinition>, outcome: ExecutionOutcome) -> Execut
     match &chart.visualization {
         Visualization::Timeseries { x, y, series, .. } => {
             need(x, &temporal, "x");
-            y.iter().for_each(|y| need(y, &numeric, "y"));
+            for y in y {
+                need(y, &numeric, "y");
+            }
             if let Some(series) = series {
                 need(series, &text, "series");
             }
         }
         Visualization::Bar { x, y } => {
             need(x, &text, "x");
-            y.iter().for_each(|y| need(y, &numeric, "y"));
+            for y in y {
+                need(y, &numeric, "y");
+            }
         }
         Visualization::Stat { y } => {
             match (y, columns.as_slice()) {

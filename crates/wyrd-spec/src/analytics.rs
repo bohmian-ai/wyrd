@@ -418,15 +418,11 @@ impl RangeSpec {
                 let invalid = || {
                     DefinitionError::new("range.last", "must be 1-99999 of m, h or d, such as 6h")
                 };
-                let units: [(char, fn(i64) -> chrono::Duration); 3] = [
-                    ('m', chrono::Duration::minutes),
-                    ('h', chrono::Duration::hours),
-                    ('d', chrono::Duration::days),
-                ];
-                let (digits, unit) = units
-                    .iter()
-                    .find_map(|(suffix, unit)| {
-                        last.strip_suffix(*suffix).map(|digits| (digits, unit))
+                // Minutes per unit; at most 99999 days stays far inside `Duration`.
+                let (digits, minutes) = [('m', 1), ('h', 60), ('d', 1440)]
+                    .into_iter()
+                    .find_map(|(suffix, minutes)| {
+                        last.strip_suffix(suffix).map(|digits| (digits, minutes))
                     })
                     .ok_or_else(invalid)?;
                 let count: i64 = Some(digits)
@@ -437,7 +433,7 @@ impl RangeSpec {
                     })
                     .and_then(|digits| digits.parse().ok())
                     .ok_or_else(invalid)?;
-                let span = unit(count);
+                let span = chrono::Duration::minutes(count * minutes);
                 Ok(ResolvedRange {
                     from: now - span,
                     to: now,

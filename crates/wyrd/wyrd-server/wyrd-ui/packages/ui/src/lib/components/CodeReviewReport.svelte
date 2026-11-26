@@ -234,7 +234,8 @@
     margin: 0;
   }
   ul {
-    padding-left: 20px;
+    padding-left: 18px;
+    font-size: 13px;
   }
   .push {
     margin-left: auto;

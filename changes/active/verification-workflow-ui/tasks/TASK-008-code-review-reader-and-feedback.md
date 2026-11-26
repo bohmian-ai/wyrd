@@ -263,15 +263,27 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    List any remaining mock differences for maintainer disposition. Tier: brand/
    component checks plus real browser screenshots and visual inspection. A screenshot
    of a mock, gallery or inert fixture does not establish production completion.
-   **Evidence:** PARTIAL. Production captures at 1440/390 in light and dark from
-   the browser journey (`execution-report-feedback-saved`, `-viewer`); mock
-   captured with `selfcheck.mjs --shots`. Differences for maintainer ruling:
+   **Evidence:** PARTIAL, pending maintainer rulings. Production captures at
+   1440/390 in light and dark from the PR journey (`execution-report-pull-request`)
+   and the feedback journey (`execution-report-feedback-saved`, `-viewer`), beside
+   the mock's `report-findings` captures from `selfcheck.mjs --shots`. Matching:
+   four uniform severity badges, light code surfaces, TypeScript-labelled excerpts
+   with escaped tokens and exact line numbers, located/evidence excerpts with their
+   retained pointers, the collapsed unapplied suggestion with current and replacement
+   lines, the GitHub placement field, raw value and feedback form. Fixed: the
+   limitations list used the page's larger body size instead of the mock's 13px.
+   Differences for ruling:
    (a) summary counts are inline badges, the mock uses a boxed count grid;
-   (b) the feedback block sits flush with the finding border, the mock indents it
-   with the body; (c) the step graph shows a directly-run completed step as
-   "not run" because direct runs record no invocations. The PR-backed comparison
-   (locations, evidence, suggestions, Reviewed source/GitHub delivery side panels,
-   retained analysis) is NOT RUN, blocked with scenario 2.
+   (b) the feedback block sits flush with the finding border, the mock indents it;
+   (c) a directly run completed step shows "not run" (direct runs record no
+   invocations);
+   (d) the mock's Reviewed source and GitHub delivery side cards are absent; the
+   pull request, head and delivery show in the execution header instead;
+   (e) the mock's per-finding "How the pipeline reached it" trail and "N candidates
+   not in the report" section are absent; the analysis is reached through the graph
+   and producer step, as this task's ownership table assigns;
+   (f) anchors carry no "changed line"/"context" role chip;
+   (g) at 390px the graph's edge label runs past the graph panel's right edge.
 
 8. **Canonical stages demonstrate the delivered UI.** Basis: REQ-028/AC-021 and REQ-017/AC-011;
    design Canonical authored example. Extend the shipped and canonical review with

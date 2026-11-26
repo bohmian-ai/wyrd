@@ -158,6 +158,33 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    text/structure to Agents. Tier 2 parser/render/resource tests plus real Tier 1
    tool/media readback for supported forms.
 5. **Enforce transfer, custody and source authority** (REQ-014–016; security
+   - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_deferred_evidence.py::test_a_published_ci_plot_reaches_the_waiting_reviewer`
+     (fixtures `fixtures/cards/deferred_artifacts/`). A GitHub pull request
+     starts a registered review that waits on the declared `ci_plot` input.
+     The assertions check:
+     - that the execution is `waiting` on `["ci_plot"]`;
+     - that publishing to another input is refused with
+       `WYRD_VERIFICATION_409_EVIDENCE_UNMATCHED`, and a CSV for the PNG slot
+       with `WYRD_VERIFICATION_400_INPUT_INVALID`;
+     - that a plot for another commit is accepted but does not resume this
+       review;
+     - that the matching publication resumes it, and the probe step opens the
+       exact content: digest, original Card and path, and 4×2 PNG pixels;
+     - that a second publication for the same input is refused with
+       `WYRD_VERIFICATION_409_EVIDENCE_CONFLICT`.
+
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_deferred_evidence.py -k ci_plot'`.
+     RED: the matching publication failed at `:245` with "input ci_plot: the
+     slot does not accept the Artifact file's format", because uploaded
+     Artifact files store no format. GREEN: 1 passed; the whole file passes.
+   - Implementation: `StoredFile.listed` carries the format that
+     `artifacts.list_files` reports, and both the slot check and
+     `artifacts.open` use it. That format comes from the stored format or,
+     failing that, the file extension.
+   - Limitations:
+     - Wrong tenant is covered by scenario 5 and the existing deferred-input
+       tests.
+     - Timeout stays with the existing deferred-input wait-deadline coverage.
    authority). Test traversal, overwrite, budget exhaustion, cancellation and
    corrupted/partial transfer through actual storage faults. Failed staging leaves
    no usable partial file; modification invalidates original-source mapping.
@@ -168,6 +195,50 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
 6. **Consume a registered external experiment** (REQ-013, REQ-015–016 and spec
    external-MCP acceptance). Through TASK-001/002's actual registered controlled MCP,
    search an external Run, list files and consume image/table content through this
+   - Tier 1: `sdks/wyrd-sdk-python/tests/integration/test_verifier_building_blocks.py::test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges`
+     (fixtures `fixtures/cards/artifact_workspaces/inspect-desk{,-check}.yaml`).
+     One Artifact holds 205 small files, a two-frame GIF, a three-page PDF,
+     an XLSX workbook, an HTML page, a Markdown file, an 80 KB single-line text
+     file and a 20,000-row CSV. The assertions check:
+     - listings at the default 50 and the maximum 200, in path order, and the
+       continuation that returns the last 5;
+     - GIF frame 2 decoded and sent to the model as its own blue PNG pixels,
+       and `auto` resolving to `image`;
+     - PDF page 3 as one text unit located by page, the `Refunds` sheet as
+       table cells (an empty header gets its column letter), and HTML as its
+       source lines, never rendered;
+     - a Markdown line range and a CSV row window, each continued by its
+       cursor with no gap or overlap;
+     - `image` on a PDF refused with `selection_kind`, and a line too long
+       for the result limit refused with `result_limit`, not truncated;
+     - a listing cursor on another prefix refused with `cursor`, and a table
+       cursor on another file refused.
+   - Tier 2: `crates/shared/wyrd-loader/src/inspect.rs` tests
+     `gif_pages_are_frames` and `xlsx_sheets_read_as_tables`. Command:
+     `mise exec -- cargo nextest run --locked -p wyrd-loader --lib -E 'test(gif_pages_are_frames) | test(xlsx_sheets_read_as_tables)'`.
+
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k bounded_pages_frames'`.
+     RED: `:2689` raised `KeyError: 'content'`, because the GIF frame
+     selection was refused instead of opened. GREEN: 1 passed.
+   - Implementation:
+     - `ArtifactSelection` gains `text` and `auto`; `image.page` selects a GIF
+       frame; `table.sheet` selects an XLSX sheet.
+     - Text, Markdown, HTML and CSV stream lines; PDF, DOCX, XLSX and PPTX
+       reuse `Extraction` units.
+     - New refusals: `image_page`, `text_selection`, `text_cursor`, and
+       `result_limit` for text.
+     - The reference doc lists the selections and rules.
+   - Limitations:
+     - No TIFF (`MediaFormat` has none) and no PDF rendering: `image` on a
+       PDF is a `selection_kind` refusal.
+     - GIF frames composite in order and ignore disposal.
+     - Memory is bounded by `MAX_DECODED_PIXELS` and the extraction limits,
+       but decoded pixels are not charged to a per-attempt budget.
+     - IO is bounded by stored size; no RSS measurement was taken.
+     - "Full download fails while bounded open succeeds" is not shown as a
+       separate case; `artifacts.open` reads without the `/work` budget.
+     - Image downscaling for `artifacts.open` is exercised by scenario 6's
+       shared path, not here.
    shared path. Preserve external server/tool/Run/file identity and consumed digest,
    without automatic native Run/Card import. Standard protected/unprotected servers
    work; denied credentials, absent artifact access and disallowed destinations
@@ -176,6 +247,44 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
 
 ## Verification owners and runners
 
+   Include a protected reread after access is revoked: the retained source or
+   accepted ceiling cannot grant access without current authority. Check through
+   the existing authorization owner under its documented freshness policy,
+   without inventing an immediate-revocation or per-read SQL requirement.
+   - Tier 2: `crates/wyrd/wyrd-server/src/verification/hosted/workspace/tests.rs::downloads_stage_outside_mounts_and_place_only_new_work_files`.
+     It checks `output_path` refusals for `/inputs`, traversal, `/work/./x`,
+     `/etc/x`, `/work` and a symlinked parent, and a `work_budget` refusal that
+     creates no parent. A dropped staging (cancellation) leaves nothing behind,
+     a raced placement is refused with `output_exists`, and a digest change
+     clears the original mapping. Command: `mise exec -- cargo nextest run
+     --locked -p wyrd-server --lib -E
+     'test(downloads_stage_outside_mounts_and_place_only_new_work_files)'`.
+   - Tier 1 (Rust, real storage): `crates/wyrd/wyrd-server/tests/integration/pg_hosted_artifacts.rs::downloads_place_only_verified_bytes_the_caller_may_read`.
+     An honest download places the exact bytes. Each of these is refused with
+     `artifact_read` and places nothing:
+     - a caller without `card:read`;
+     - another tenant;
+     - a changed byte, appended bytes and a truncated object in the store.
+
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(downloads_place_only_verified_bytes_the_caller_may_read)'"`.
+   - Tier 1 (Python): `test_verifier_building_blocks.py::test_a_revoked_reviewer_cannot_reread_a_retained_output`
+     (fixtures `kept-desk{,-check}.yaml`). The reviewer downloads and opens an
+     output. Its role is then revoked, and a fresh submission with the same key
+     is refused with `WYRD_PERMISSION_403_DENIED_RBAC`, with no new model
+     request. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k revoked_reviewer'`.
+   - RED/GREEN: characterization. Every assertion passed on its first run
+     against the custody code shipped with scenario 2 (`begin_download`,
+     `TenantEvidence::stage`, `place_download`), so no production change was
+     needed. GREEN: the Rust lib tests pass 50/50, `pg_hosted_artifacts`
+     21/21, and the Python test 1 passed.
+   - Limitations:
+     - Within one running execution, hosted protected reads check the frozen
+       PermissionSet of the accepted principal, not current grants.
+       `AuthorityCache`/`StreamAuthority::revalidate` is the existing owner;
+       wiring it into hosted reads is a decision for the maintainer. The test
+       proves only that a new submission is refused after revocation.
+     - Capture retention of consumed originals, and an explicit
+       missing-retention result, are not covered.
 Extend hosted tools/workspace/custody journeys, shared extractor/provider tests,
 Card storage journeys and the existing MCP capability binary. Existing runners:
 `mise run test:wyrd`, `mise run test:skald`,
@@ -185,3 +294,38 @@ Card storage journeys and the existing MCP capability binary. Existing runners:
 Record exact new selectors before RED. Run Rust format/lints/check:deps/
 check:tenant-isolation/codegen:check and changed SDK export/type checks. No new
 large-file search index or separate evidence.open namespace.
+   - Tier 1: `test_verifier_building_blocks.py::test_a_reviewer_consumes_an_external_run_through_its_registered_server`
+     (fixtures `external-reviewer.yaml`, `external-desk{,-check}.yaml`; the
+     MLflow-shaped mock in `conftest.py`). Through the registered `mlflow`
+     Mcp Card, the reviewer calls `search_runs`, `list_artifacts` twice
+     (following `next_page_token`) and `get_artifact` for a thumbnail, a
+     256×256 plot, a CSV and a missing file. The assertions check:
+     - that upstream pages pass unchanged;
+     - that the CSV cells and the thumbnail reach the model unchanged;
+     - that the plot reaches it downscaled, with "downscaled" in the result;
+     - that only the missing file errors;
+     - that every record names `{mcp_card_uid, tool}` and the exact Mcp Card,
+       with distinct output digests;
+     - that the server received all seven `tools/call`s;
+     - that no external Run appears in native `search_runs`;
+     - that a key granted only `search_runs` is denied `get_artifact`, with
+       nothing reaching the server and no image sent.
+
+     Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k external_run'`.
+     RED: `:2821` found one image where two were expected, because the
+     oversized plot never reached the model. GREEN: 1 passed.
+   - Implementation: `remote_output` bounds each PNG, JPEG or GIF through
+     `bound_images`, the same `Selection::image` path `artifacts.open` uses,
+     with an equal share of the result budget. It appends the limitations to
+     the text. No MLflow-specific adapter.
+   - Limitations: disallowed destinations and protected servers rely on
+     TASK-001/002 coverage (`test_agent_calls_a_registered_mcp_server_by_its_exact_identity`
+     and the gateway tests).
+
+## Surfaces
+
+The hosted built-ins ship with the Agent tool surface and the reference doc.
+Standalone HTTP, MCP, SDK and CLI projections of `artifacts.list_files`,
+`artifacts.download` and `artifacts.open` are not built. The task asks for
+them "as surfaces ship"; none of those surfaces is required by these
+scenarios.

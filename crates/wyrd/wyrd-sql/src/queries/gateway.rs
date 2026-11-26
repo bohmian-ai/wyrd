@@ -399,6 +399,7 @@ const CREDENTIAL_INVENTORY_SQL: &str = r"
                   ORDER BY d.name) AS deployments
       FROM wyrd.gateway_provider_credentials c
      WHERE c.name > COALESCE($1, '')
+       AND ($3::text IS NULL OR c.name = $3)
      ORDER BY c.name
      LIMIT $2
 ";
@@ -974,10 +975,12 @@ pub async fn gateway_credential_inventory(
     conn: &mut TenantConn<'_>,
     after: Option<&str>,
     limit: i64,
+    name: Option<&str>,
 ) -> Result<Vec<GatewayCredentialUseRow>, Error> {
     sqlx::query_as::<_, GatewayCredentialUseRow>(CREDENTIAL_INVENTORY_SQL)
         .bind(after)
         .bind(limit)
+        .bind(name)
         .fetch_all(&mut **conn.transaction())
         .await
 }

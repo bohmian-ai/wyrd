@@ -19,7 +19,7 @@ use super::{
     GatewayQuotaView, GatewayRecordingHealth, ModelRef, ProviderAdapter, ProviderCredentialState,
     ProviderCredentialView, ProviderDeployment, UnknownCostPolicy,
 };
-use crate::ids::{ModelId, ProviderDeploymentName};
+use crate::ids::{ModelId, ProviderCredentialName, ProviderDeploymentName};
 
 /// Largest page any administration view returns.
 pub const GATEWAY_VIEW_MAX_PAGE: u32 = 200;
@@ -50,6 +50,10 @@ pub struct GatewayViewQuery {
     /// instant, the previous history page's `next_before`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<DateTime<Utc>>,
+    /// Credentials view only: list just the credential of this name, so a
+    /// selected credential beyond the first page is still shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<ProviderCredentialName>,
 }
 
 /// `GET /admin/gateway/views/overview`: what the Overview needs besides its

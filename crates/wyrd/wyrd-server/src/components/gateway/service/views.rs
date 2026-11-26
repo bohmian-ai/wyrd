@@ -21,7 +21,7 @@ use wyrd_spec::gateway::{
     GatewayViewQuery, ModelRef, ProviderAdapter, ProviderCredentialInventory,
     ProviderCredentialState, ProviderCredentialUse, ProviderDeployment,
 };
-use wyrd_spec::ids::ProviderDeploymentName;
+use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_sql::queries::gateway::{
     GatewayPriceProbe, GatewayPricingViewPage, GatewayPricingWrite, gateway_controls_view,
     gateway_credential_inventory, gateway_deployment_names, gateway_deployments_view,
@@ -402,7 +402,8 @@ impl GatewayAdministration<'_> {
         })
     }
 
-    /// One page of redacted credentials with the deployments naming each.
+    /// One page of redacted credentials with the deployments naming each,
+    /// or only the credential `query.name` names.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:read`,
@@ -415,6 +416,7 @@ impl GatewayAdministration<'_> {
     ) -> Result<ProviderCredentialInventory, WyrdError> {
         let page = Page::of(query)?;
         let (after, probe) = (page.after.clone(), page.probe());
+        let name = query.name.clone();
         let mut rows = self
             .audited(
                 caller,
@@ -422,7 +424,8 @@ impl GatewayAdministration<'_> {
                 "gateway.provider_credential.list",
                 "gateway_provider_credentials",
                 |mut conn| async move {
-                    let rows = gateway_credential_inventory(&mut conn, after.as_deref(), probe)
+                    let name = name.as_ref().map(ProviderCredentialName::as_str);
+                    let rows = gateway_credential_inventory(&mut conn, after.as_deref(), probe, name)
                         .await
                         .map_err(unavailable)?;
                     conn.commit().await.map_err(unavailable)?;

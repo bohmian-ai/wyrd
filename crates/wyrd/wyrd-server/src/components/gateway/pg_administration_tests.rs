@@ -2174,8 +2174,21 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
         limits: Some(Vec::new()),
         ..GatewayGovernancePatch::default()
     };
-    let (patched, log) = StatementLog::capture(gateway.patch_governance(&admin, patch)).await;
-    assert!(patched.expect("patch").limits.is_empty());
+    // A save is the section mutation, this server's post-commit warm, and one
+    // re-read of the saved tab's view that the page applies in place.
+    let (patched, log) = StatementLog::capture(async {
+        let patched = gateway.patch_governance(&admin, patch).await;
+        (patched, gateway.controls_view(&admin, &query).await)
+    })
+    .await;
+    assert!(patched.0.expect("patch").limits.is_empty());
+    assert!(patched.1.expect("controls after save").limits.is_empty());
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        0,
+        "limits save, warm and view: {:#?}",
+        log.naming(GATEWAY_TABLES)
+    );
     let patch_log = log.committed();
     let patch_statements = patch_log.naming(GATEWAY_TABLES);
     assert_eq!(patch_statements.len(), 3, "patch: {patch_statements:?}");
@@ -2193,18 +2206,44 @@ async fn gateway_views_and_section_writes_cost_fixed_statements() {
         "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "3.00"}],
     }))
     .expect("price write decodes");
-    let (added, log) = StatementLog::capture(gateway.add_price(&admin, write)).await;
-    added.expect("add price");
+    let opened = GatewayViewQuery {
+        model: Some("openai/gpt-4o".to_owned()),
+        ..GatewayViewQuery::default()
+    };
+    let (added, log) = StatementLog::capture(async {
+        let added = gateway.add_price(&admin, write).await;
+        (added, gateway.pricing_view(&admin, &opened).await)
+    })
+    .await;
+    added.0.expect("add price");
+    added.1.expect("pricing after add");
     let add_statements = log.committed().naming(GATEWAY_TABLES).len();
     assert_eq!(add_statements, 4, "add price: {:?}", log.0);
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        0,
+        "add price, warm and view: {:#?}",
+        log.naming(GATEWAY_TABLES)
+    );
 
     let retirement: GatewayPriceRetirement =
         serde_json::from_value(json!({"model": {"deployment": "openai", "model": "gpt-4o"}}))
             .expect("retirement decodes");
-    let (retired, log) = StatementLog::capture(gateway.retire_price(&admin, retirement)).await;
-    assert!(retired.expect("retire").retired >= 1);
+    let (retired, log) = StatementLog::capture(async {
+        let retired = gateway.retire_price(&admin, retirement).await;
+        (retired, gateway.pricing_view(&admin, &opened).await)
+    })
+    .await;
+    assert!(retired.0.expect("retire").retired >= 1);
+    retired.1.expect("pricing after retire");
     let retire_statements = log.committed().naming(GATEWAY_TABLES).len();
     assert_eq!(retire_statements, 4, "retire: {:?}", log.0);
+    assert_eq!(
+        log.naming(GATEWAY_TABLES).len(),
+        0,
+        "retire, warm and view: {:#?}",
+        log.naming(GATEWAY_TABLES)
+    );
     settle_audit(&state).await;
 }
 
@@ -2321,6 +2360,33 @@ async fn gateway_credential_inventory_is_one_statement_and_keyless() {
         .expect("bounded inventory");
     assert_eq!(bounded.credentials.len(), 2);
     assert_eq!(bounded.next.as_deref(), Some("managed-2"));
+
+    // A selected key beyond that page is read on its own, with its deployments, in one statement.
+    let named = |name: &str| GatewayViewQuery {
+        limit: Some(2),
+        name: Some(credential_name(name)),
+        ..GatewayViewQuery::default()
+    };
+    let (selected, log) =
+        StatementLog::capture(keyless_gateway.credential_inventory(&admin, &named("shared"))).await;
+    let selected = selected.expect("selected inventory");
+    assert_eq!(log.naming(GATEWAY_TABLES).len(), 1, "selected: {:?}", log.0);
+    assert_eq!(selected.credentials.len(), 1);
+    assert_eq!(selected.credentials[0].credential.name.as_str(), "shared");
+    assert_eq!(
+        selected.credentials[0]
+            .deployments
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["dep-a", "dep-b"]
+    );
+    assert!(selected.next.is_none());
+    let foreign = keyless_gateway
+        .credential_inventory(&admin, &named("neighbor-key"))
+        .await
+        .expect("foreign name");
+    assert!(foreign.credentials.is_empty(), "a neighbor's key is never selectable");
 
     // Each view's facts come from storage and this replica's memory alone.
     let deployments = keyless_gateway

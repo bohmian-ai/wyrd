@@ -347,6 +347,30 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
+## Cancel journey regression (candidate 30acc7289)
+
+Merged `change/wyrd-ui-refresh` at bcf54e2bc (TASK-006 and TASK-004), a fast-forward. The browser journey "the Query workbench cancels an executing query…" timed out clicking `■ Cancel` because the query finished first.
+
+Diagnosis: (b). The count was correct, and the query really executed.
+- The tenant fixture has 3 spans (`SELECT count(*) FROM bifrost.traces.spans` → 3). `EXPLAIN ANALYZE` of the nine-way cross join shows eight executed `CrossJoinExec` nodes ending at `output_rows=19.68 K`, with join times in microseconds, and the query returns `19683` = 3^9.
+- The "119,683" read from the page is the grid's row number `1` followed by `19,683`.
+- Earlier passes were a race: the query finished in about 2 ms, before the Cancel click.
+
+Making the slow query genuinely execute exposed a real defect. RED: with a query that runs, the journey failed `expected true to be false` at the server running-list poll. The server kept executing the query for more than 30 s after `■ Cancel`.
+- Cause: SvelteKit's node `getRequest` aborts `request.signal` only when the request body is cut off before it ends. A `?/run` POST whose body has fully arrived never aborts when the browser closes the connection, so the BFF kept reading the stream.
+- Fix at the run action (`routes/t/[tenantKey]/query/+page.server.ts`): the run also aborts when adapter-node's `platform.req.socket` closes, through `AbortSignal.any([request.signal, closed.signal])`. The listener is removed when the run settles. `App.Platform` declares `req`.
+- Slow query: `WITH RECURSIVE steps(i) AS (SELECT 1 FROM (SELECT 1 FROM bifrost.traces.spans LIMIT 1) UNION ALL SELECT i + 1 FROM steps WHERE i < 1000000000) SELECT count(*) AS steps FROM steps`. Statistics cannot answer it, it materializes little, and it does not depend on fixture size. The Oracle needs a Bifrost table reference, hence the span seed. A probe showed it still `admitted` on the server after 8 s, ending only on cancel. No sleeps were added and no assertions changed.
+- GREEN: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query'` (after `mise run ts:build ::: ts:build:testing ::: build:server`) → 4 passed. The cancel journey alone passed on 2 further runs.
+- `mise run ui:check` → svelte-check 0 errors / 0 warnings (660 and 1293 files); vitest 12 files, 149 tests passed. `git diff --check` → clean.
+- `CARGO_BUILD_JOBS=8 mise run lints` at 30acc7289 → pass. Log:
+  ```
+  [lints] $ cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 55s
+  [lints] $ cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings
+      Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 29s
+  ```
+- S03b stays AWAITING_DEPENDENCY on TASK-003.
+
 ## r2 remediation verification (candidate f5fa482cd)
 
 FIND-TASK-007-6: the retention bound sat in the API-only branch of `WyrdServerConfig::validate`, so a maintenance target, which runs Forge, accepted 0 or 36501 days. The `ExpirationHorizon::days(..).is_valid()` check now runs on every target before Forge starts, with the error `bifrost.oracle.query_profile_retention_days must be between 1 and 36500`. Maintenance's other API-only exemptions are unchanged. Boot and Forge propagation did not change, so the Forge journey under S02b carries forward.

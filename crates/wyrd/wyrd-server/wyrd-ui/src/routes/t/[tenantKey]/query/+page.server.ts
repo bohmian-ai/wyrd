@@ -37,29 +37,40 @@ export const actions: Actions = {
    * restricts every scan to that population on top of this session's own
    * authority, under the analytics execution's own bounds.
    */
-  run: async ({ locals, request }) => {
+  run: async ({ locals, request, platform }) => {
     const session = locals.browserSession ?? reject('unauthenticated');
     const form = await request.formData();
     const run = readRun(form);
     if ('code' in run) return fail(400, { problem: run });
-    const serviceUid = String(form.get('service_uid') ?? '').trim();
-    if (serviceUid) {
-      const body = { target: { definition: { kind: 'query', spec: { sql: run.sql, parameters: run.params.map(variable) } } }, selections: { scope: { service_uid: serviceUid } } };
-      const response = await session.api('POST', '/analytics/execute', body, request.signal);
-      if (!response.ok) {
-        const problem = await upstreamProblem(response);
-        return fail(problem.status, { run, problem });
+    // SvelteKit aborts `request.signal` only while the body is still arriving.
+    // A reader who cancels after sending it closes the connection instead.
+    const closed = new AbortController();
+    const abort = () => closed.abort();
+    const socket = platform?.req.socket;
+    socket?.once('close', abort);
+    const signal = AbortSignal.any([request.signal, closed.signal]);
+    try {
+      const serviceUid = String(form.get('service_uid') ?? '').trim();
+      if (serviceUid) {
+        const body = { target: { definition: { kind: 'query', spec: { sql: run.sql, parameters: run.params.map(variable) } } }, selections: { scope: { service_uid: serviceUid } } };
+        const response = await session.api('POST', '/analytics/execute', body, signal);
+        if (!response.ok) {
+          const problem = await upstreamProblem(response);
+          return fail(problem.status, { run, problem });
+        }
+        const ran = (await response.json()) as AnalyticsExecution;
+        const population = ran.executed?.population ?? null;
+        if (ran.outcome.state !== 'populated') {
+          const problem = 'problem' in ran.outcome ? safeProblem(ran.outcome.problem) : wyrdProblem('validation', ran.outcome.problems.join('; '));
+          return fail(problem.status ?? 400, { run, problem, population });
+        }
+        return { run, result: ran.outcome.result as unknown as QueryResult, population };
       }
-      const ran = (await response.json()) as AnalyticsExecution;
-      const population = ran.executed?.population ?? null;
-      if (ran.outcome.state !== 'populated') {
-        const problem = 'problem' in ran.outcome ? safeProblem(ran.outcome.problem) : wyrdProblem('validation', ran.outcome.problems.join('; '));
-        return fail(problem.status ?? 400, { run, problem, population });
-      }
-      return { run, result: ran.outcome.result as unknown as QueryResult, population };
+      const [result] = await nodeExecutor(session.client()).run([runRequest(run)], signal);
+      return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
+    } finally {
+      socket?.off('close', abort);
     }
-    const [result] = await nodeExecutor(session.client()).run([runRequest(run)], request.signal);
-    return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
   },
   /** Describe one table the reader opened in the schema browser. */
   describe: async ({ locals, request }) => {

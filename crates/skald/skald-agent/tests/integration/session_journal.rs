@@ -815,6 +815,208 @@ async fn a_failed_tool_result_stays_failed_in_a_continued_anthropic_request() {
     );
 }
 
+/// A tool double named `name` that counts its invocations and answers
+/// `output`, with `media` when the caller takes content.
+struct Counted {
+    /// Tool name the scripted calls target.
+    name: &'static str,
+    /// Fixed answer.
+    output: Value,
+    /// Media returned beside `output`.
+    media: Vec<skald_spec::MediaRef>,
+    /// Invocations so far, shared with the test.
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for Counted {
+    /// Tool name the scripted calls target.
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    /// Fixed description.
+    fn description(&self) -> &'static str {
+        "counted test tool"
+    }
+
+    /// Accepts any object.
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    /// Any output.
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+
+    /// Count the call and answer `output`.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.output.clone())
+    }
+
+    /// Count the call and answer `output` with `media`.
+    async fn invoke_content(
+        &self,
+        _call_id: &str,
+        args: Value,
+    ) -> Result<skald_tool::ToolOutput, ToolError> {
+        Ok(skald_tool::ToolOutput {
+            value: self.invoke(args).await?,
+            media: self.media.clone(),
+        })
+    }
+}
+
+/// A continuation whose history lost an inspected tool schema finds it
+/// again through the discovery control, while the earlier invocation keeps
+/// its call, result and image and its effect never runs again.
+///
+/// The first run describes a tool through `wyrd_describe_tool`, then
+/// invokes it through `wyrd_tool`. The continuation is seeded with that
+/// history minus the describe exchange, as a compacted session would keep
+/// it. Its request carries the invocation's call and result whole with the
+/// image and nothing of the dropped exchange; the model describes the tool
+/// again and receives the same schema; the invoked tool ran exactly once.
+///
+/// # Panics
+/// Panics when a run fails or an assertion above does not hold.
+#[tokio::test]
+async fn a_continuation_rediscovers_a_lost_schema_without_replaying_effects() {
+    let image = vec![skald_spec::MediaRef::image_base64(
+        "image/png",
+        "iVBORw0KGgo=",
+    )];
+    let schema = json!({"tool": "charts.render", "input_schema": {"type": "object"}});
+    let described = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let invoked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let session_id = SessionId::new("compacted");
+    let agent = |responses, session: Arc<RecordingSession>| {
+        let provider = RecordingProvider::new(responses);
+        (
+            provider.clone(),
+            registry(provider),
+            Agent::from_resolved("test", test_prompt())
+                .add_tool(Arc::new(Counted {
+                    name: "wyrd_describe_tool",
+                    output: schema.clone(),
+                    media: Vec::new(),
+                    calls: described.clone(),
+                }))
+                .add_tool(Arc::new(Counted {
+                    name: "wyrd_tool",
+                    output: json!({"cells": [[1, 2]]}),
+                    media: image.clone(),
+                    calls: invoked.clone(),
+                }))
+                .with_journal(Arc::new(RecordingJournal::new()))
+                .with_session(session),
+        )
+    };
+    let describe = |id: &str| tool_call(id, "wyrd_describe_tool", json!({"tool": "charts.render"}));
+
+    let first_session = Arc::new(RecordingSession::new());
+    let (_, providers, first) = agent(
+        vec![
+            openai_tool_call_response(vec![describe("c1")]),
+            openai_tool_call_response(vec![tool_call(
+                "c2",
+                "wyrd_tool",
+                json!({"tool": "charts.render", "arguments": {}}),
+            )]),
+            openai_text_response("done"),
+        ],
+        first_session.clone(),
+    );
+    first
+        .run_with(&providers, Some(session_id.clone()), "chart it")
+        .await
+        .expect("run ok");
+
+    let compacted: Vec<SessionTurn> = first_session
+        .appends()
+        .into_iter()
+        .filter(|turn| {
+            !turn.exchange.as_ref().is_some_and(|exchange| {
+                exchange
+                    .results
+                    .iter()
+                    .any(|result| result.call_id.as_deref() == Some("c1"))
+            })
+        })
+        .collect();
+    assert_eq!(
+        compacted.len() + 1,
+        first_session.append_count(),
+        "only the describe exchange is dropped"
+    );
+    let (provider, providers, second) = agent(
+        vec![
+            openai_tool_call_response(vec![describe("c3")]),
+            openai_text_response("again"),
+        ],
+        Arc::new(RecordingSession::new().seed_recent(compacted)),
+    );
+    let run = second
+        .run_with(&providers, Some(session_id), "and now?")
+        .await
+        .expect("run ok");
+
+    let messages = provider.last_messages();
+    let ids: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["c2", "c3"],
+        "the kept invocation and the rediscovery: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["role"] == "user"
+            && message["content"].to_string().contains("c2")
+            && message["content"]
+                .to_string()
+                .contains("data:image/png;base64,iVBORw0KGgo=")),
+        "the kept invocation's image follows its result: {messages:?}"
+    );
+    let rediscovered = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "c3")
+        .expect("the rediscovery result is sent");
+    assert!(
+        rediscovered["content"]
+            .to_string()
+            .contains("charts.render"),
+        "{rediscovered}"
+    );
+    let results: Vec<(String, Value)> = run
+        .conversation
+        .turns()
+        .iter()
+        .filter_map(|turn| match turn {
+            ConversationTurn::ToolResult {
+                call_id, content, ..
+            } => Some((call_id.clone(), content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results.last(),
+        Some(&("c3".to_owned(), schema.clone())),
+        "the rediscovered schema is the one first inspected"
+    );
+    assert_eq!(
+        (
+            described.load(std::sync::atomic::Ordering::SeqCst),
+            invoked.load(std::sync::atomic::Ordering::SeqCst)
+        ),
+        (2, 1),
+        "the schema is described again; the completed invocation never reruns"
+    );
+}
+
 #[tokio::test]
 async fn same_session_id_round_trips_history_across_runs() {
     let session = Arc::new(RecordingSession::new());

@@ -1,10 +1,11 @@
-import { render } from '@testing-library/svelte';
+import { fireEvent, render } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import type { Executor, WireRequest } from 'wyrd-ai-ui/loaders';
 import { draftOf, shapeOverview, windowOf, withLimits } from './gateway';
 import { actions, load } from '../routes/t/[tenantKey]/settings/(admin)/gateway/+page.server';
 import OverviewTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Overview.svelte';
 import ControlsTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Controls.svelte';
+import DeploymentsTab from '../routes/t/[tenantKey]/settings/(admin)/gateway/Deployments.svelte';
 
 /** Every Bifrost read the Gateway pages issue, per executor batch. */
 const batches: WireRequest[][] = [];
@@ -17,6 +18,9 @@ const executor: Executor = {
   }
 };
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => executor }));
+/** The page URL Deployments reads its open row from. */
+const here = vi.hoisted(() => ({ url: new URL('http://ui.test/') }));
+vi.mock('$app/state', () => ({ page: here }));
 
 const NOW = Date.UTC(2026, 10, 24, 13, 30);
 const governance = {
@@ -35,9 +39,22 @@ const answers: Record<string, unknown> = {
   '/admin/gateway/status': {
     catalog: { source: 'genai-prices', state: 'current', revision: 'catalog:abc', refresh_interval_seconds: 3600 },
     prices: [],
-    quotas: [{ scope: { budget: { subject: 'tenant', period: 'calendar_month_utc' } }, measure: 'spend', limit: '900', consumed: '12.5', remaining: '887.5', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true, refreshed_at: '2026-11-24T13:29:00Z' }],
+    quotas: [
+      {
+        scope: { budget: { subject: 'tenant', period: 'calendar_month_utc' } },
+        measure: 'spend',
+        limit: '900',
+        consumed: '12.5',
+        remaining: '887.5',
+        currency: 'USD',
+        refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED',
+        approximate: true,
+        refreshed_at: '2026-11-24T13:29:00Z',
+        resets_at: '2026-12-01T00:00:00Z'
+      }
+    ],
     deployments: [],
-    recording: { staged: 0, dropped: 0 }
+    recording: { staged: 41, dropped: 2, last_staged_at: '2026-11-24T13:28:00Z', last_dropped_at: '2026-11-24T13:20:00Z', last_drop_reason: 'shed' }
   },
   '/principals?limit=200': { principals: [], counts: { active: 0, suspended: 0 } },
   '/access/roles': { roles: [] }
@@ -83,7 +100,8 @@ test('each Gateway tab issues its Bifrost reads in one batch, every one bound to
   expect(grouped).toContain('percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_s) AS p50');
   expect(grouped).toContain('percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_s) AS p95');
   expect(grouped).not.toMatch(/approx_/);
-  expect(overview.calls).toEqual(['GET /admin/gateway/provider-deployments']);
+  // Recording health is one status read beside the list, never another Bifrost read.
+  expect(overview.calls.toSorted()).toEqual(['GET /admin/gateway/provider-deployments', 'GET /admin/gateway/status']);
 
   // Controls: one bounded count of this month's unpriced calls.
   const controls = await visit('?tab=controls');
@@ -140,6 +158,56 @@ test('Overview totals come from SQL rows, keep currencies apart, and leave empty
   expect(refused.queryByTestId('gateway-stats')).toBeNull();
 });
 
+test('Overview shows this server recording health from status, and unknown when status cannot be read', async () => {
+  const { data } = await visit('');
+  const page = render(OverviewTab, { data, here: () => '?', to: () => '/' } as never);
+  const recording = page.getByTestId('recording');
+  expect(recording).toHaveTextContent('This server only');
+  expect(page.getByTestId('recording-staged')).toHaveTextContent('41 · last 24 Nov 2026, 13:28 UTC');
+  expect(page.getByTestId('recording-dropped')).toHaveTextContent('2 · last 24 Nov 2026, 13:20 UTC · reason shed');
+  page.unmount();
+
+  const quiet = render(OverviewTab, { data: { ...data, recording: { staged: 0, dropped: 0 } }, here: () => '?', to: () => '/' } as never);
+  expect(quiet.getByTestId('recording-staged')).toHaveTextContent('0 · last never on this server');
+  expect(quiet.getByTestId('recording-dropped')).toHaveTextContent('0 · last never on this server');
+  expect(quiet.getByTestId('recording-dropped')).not.toHaveTextContent('reason');
+  quiet.unmount();
+
+  const failed = render(OverviewTab, {
+    data: { ...data, recording: null, recordingProblem: { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } },
+    here: () => '?',
+    to: () => '/'
+  } as never);
+  expect(failed.getByTestId('recording-problem')).toHaveTextContent("Recording health is unknown: this server's status could not be read. WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+  expect(failed.queryByTestId('recording-staged')).toBeNull();
+  failed.unmount();
+});
+
+test('Deployments never call a deployment healthy from a failed read, and describe cooldown as this server', async () => {
+  const { data } = await visit('?tab=deployments');
+  const pill = (d: Record<string, unknown>) => {
+    const page = render(DeploymentsTab, { data: d, here: () => '?', to: () => '/' } as never);
+    const text = page.getByRole('row', { name: /openai/ }).textContent;
+    page.unmount();
+    return text;
+  };
+  const failure = { value: null, problem: { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 } };
+  expect(pill(data)).toContain('Admitting calls');
+  expect(pill({ ...data, credentials: failure })).toContain('Status unknown');
+  expect(pill({ ...data, status: failure })).toContain('Status unknown');
+
+  const status = data.status as { value: Record<string, unknown> };
+  const cooling = { ...data, status: { ...status, value: { ...status.value, deployments: [{ deployment: 'openai', cooling_down: true }] } } };
+  expect(pill(cooling)).toContain('Cooling down');
+  here.url = new URL('http://ui.test/?d=openai');
+  const detail = render(DeploymentsTab, { data: cooling, here: () => '?', to: () => '/' } as never);
+  const note = detail.getByTestId('deployment-state');
+  expect(note).toHaveTextContent('Cooling down. Its provider failed recently. Until the cooldown ends this server tries its other candidates first and calls it only when none answers');
+  expect(note).not.toHaveTextContent('active key');
+  detail.unmount();
+  here.url = new URL('http://ui.test/');
+});
+
 test('saving limits replaces only the limits of the stored governance policy', async () => {
   const calls: string[] = [];
   const draft = draftOf(governance as never, { rules: [] }, { mode: 'disabled', payload_fields: [], version: 1 });
@@ -157,11 +225,24 @@ test('saving limits replaces only the limits of the stored governance policy', a
   expect(withLimits(governance as never, draft.limits).limits).toEqual(governance.limits);
 });
 
-test('Budgets show enforcement known cost so far and this month unpriced count', async () => {
+test('Budgets show the stored budget enforcement facts, unchanged by unsaved edits, and this month unpriced count', async () => {
   const { data } = await visit('?tab=controls');
   const page = render(ControlsTab, { data, form: null, to: () => '/' } as never);
-  expect(page.getByTestId('spent')).toHaveTextContent('$12.50');
+  const facts = 'of $900.00 enforced · $887.50 left Resets 1 Dec 2026, 00:00 UTC · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED Approximate across servers · refreshed 13:29 UTC';
+  expect(page.getByTestId('spent')).toHaveTextContent(`$12.50 ${facts}`);
+  await fireEvent.input(page.getByLabelText('Amount in USD'), { target: { value: '50' } });
+  expect(page.getByTestId('status-budgets')).toHaveTextContent('Unsaved changes.');
+  expect(page.getByTestId('spent')).toHaveTextContent(`$12.50 ${facts}`);
   expect(page.getByTestId('unpriced-month')).toHaveTextContent('0 calls this month had no usable price.');
   expect(page.getByTestId('status-limits')).toHaveTextContent('No changes.');
   page.unmount();
+
+  // Unknown enforcement facts stay unknown, never zero.
+  const quotas = data.quotas as Record<string, unknown>[];
+  const unknown = render(ControlsTab, { data: { ...data, quotas: [{ ...quotas[0], consumed: null, remaining: null, resets_at: null, refreshed_at: null }] }, form: null, to: () => '/' } as never);
+  expect(unknown.getByTestId('spent')).toHaveTextContent('Unknown of $900.00 enforced · unknown left Reset unknown · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED Approximate across servers · never refreshed');
+  unknown.unmount();
+  const unread = render(ControlsTab, { data: { ...data, quotas: null }, form: null, to: () => '/' } as never);
+  expect(unread.getByTestId('spent')).toHaveTextContent(/^Unknown\s*Enforcement status could not be read$/);
+  unread.unmount();
 });

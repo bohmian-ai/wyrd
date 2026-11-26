@@ -20,12 +20,18 @@
   const ACCESS = { open: 'Open', granted: 'Granted only' } as const;
   const credentialState = (name: string | null) => (name ? data.credentials.value?.find((c) => c.name === name)?.state : undefined);
   const cooling = (name: string) => data.status.value?.deployments.some((d) => d.deployment === name && d.cooling_down) ?? false;
-  /** Whether new calls are refused, and why, from the credential's owner; a missing or revoked key refuses. */
+  /**
+   * Whether new calls are refused, and why, from the credential's owner and this server's status; a missing or
+   * revoked key refuses, and a failed read leaves the state unknown rather than healthy.
+   */
   function state(d: (typeof deployments)[number]) {
     const credential = credentialOf(d);
     const known = credentialState(credential);
-    if (credential && data.credentials.value && known !== 'active') return ['danger', '✕', 'Refusing calls', known === 'revoked' ? 'Its credential was revoked' : 'Its credential does not exist'] as const;
-    if (cooling(d.name)) return ['warn', '!', 'Cooling down', 'Its provider failed recently; this server is trying fallbacks first'] as const;
+    if (credential && data.credentials.value && known !== 'active')
+      return ['danger', '✕', 'Refusing calls', `${known === 'revoked' ? 'Its credential was revoked' : 'Its credential does not exist'}. New calls are refused until the deployment uses an active key.`] as const;
+    if (cooling(d.name)) return ['warn', '!', 'Cooling down', 'Its provider failed recently. Until the cooldown ends this server tries its other candidates first and calls it only when none answers; other servers keep their own.'] as const;
+    if ((credential && !data.credentials.value) || !data.status.value)
+      return ['off', '?', 'Status unknown', `${credential && !data.credentials.value ? 'Its credential' : "This server's status"} could not be read, so whether new calls are admitted is unknown.`] as const;
     return ['ok', '✓', 'Admitting calls', null] as const;
   }
   const naming = (name: string) =>
@@ -63,15 +69,17 @@
   </div>
 
   {#if open}
-    {@const [, , , reason] = state(open)}
+    {@const [tone, , label, reason] = state(open)}
     {@const credential = credentialOf(open)}
     <section class="card detail" aria-labelledby="dep-title" data-testid="deployment-detail">
       <header>
         <h2 id="dep-title">{open.name}</h2>
         <span class="right"><a class="app-control" href={here({ d: null })}>Close</a></span>
       </header>
-      {#if reason && credential}
-        <div class="cardbody"><div class="note warn"><span class="g" aria-hidden="true">!</span><div class="grow">{reason}. New calls are refused until the deployment uses an active key. <a href={to('secrets', { key: credential })}>Open {credential} in Secrets</a></div></div></div>
+      {#if reason}
+        <div class="cardbody" data-testid="deployment-state">
+          <div class="note warn"><span class="g" aria-hidden="true">!</span><div class="grow"><b>{label}.</b> {reason}{#if tone === 'danger' && credential} <a href={to('secrets', { key: credential })}>Open {credential} in Secrets</a>{/if}</div></div>
+        </div>
       {/if}
       <div class="cardbody">
         <dl class="dl">

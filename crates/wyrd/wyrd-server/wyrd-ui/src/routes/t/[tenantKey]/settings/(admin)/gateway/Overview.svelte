@@ -1,12 +1,12 @@
 <!--
   Gateway → Overview: traffic, failures and latency over a range, then usage and known cost per deployment and
   model. Token kinds stay in their own columns and costs in their own currency; unpriced calls are counted, and
-  their cost is unknown rather than zero.
+  their cost is unknown rather than zero. Call recording health is the answering server's own, from status.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
   import LineChart from '$lib/LineChart.svelte';
-  import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds } from '$lib/gateway';
+  import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen } from '$lib/gateway';
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
 
@@ -20,6 +20,8 @@
   const xFormat = $derived(data.range === '24h' ? fmtClock : fmtDay);
   /** Gateway call spans in Observe over this range. */
   const calls = $derived(to('/observe', { signal: 'traces', last: data.range, where: JSON.stringify([{ column: 'service_name', value: 'wyrd.gateway' }]) }));
+  /** A status time, or that this server has none. */
+  const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
   const pick = (event: Event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
     void goto(here({ deployment: value === 'all' ? null : value }), { keepFocus: true, noScroll: true });
@@ -135,12 +137,33 @@
       </div>
     </section>
   {/if}
+
+  <section class="card" aria-labelledby="gw-rec" data-testid="recording">
+    <header><h2 id="gw-rec">Call recording</h2><span class="muted small">This server only, counted in its memory; other servers keep their own</span></header>
+    <div class="cardbody">
+      {#if data.recording}
+        {@const r = data.recording}
+        <dl class="dl">
+          <dt>Rows staged for Bifrost</dt><dd data-testid="recording-staged">{fmtInt(r.staged)} · last {at(r.last_staged_at)}</dd>
+          <dt>Rows lost</dt>
+          <dd data-testid="recording-dropped" class:bad={r.dropped > 0}>{fmtInt(r.dropped)} · last {at(r.last_dropped_at)}{#if r.last_drop_reason}{' · reason '}<code>{r.last_drop_reason}</code>{/if}</dd>
+        </dl>
+      {:else}
+        <p class="muted" role="status" data-testid="recording-problem">
+          Recording health is unknown: this server's status could not be read.{#if data.recordingProblem?.code}{' '}<code>{data.recordingProblem.code}</code>{/if}
+        </p>
+      {/if}
+    </div>
+  </section>
 {/if}
 
 <style>
   .flat {
     border: 0;
     border-radius: 0;
+  }
+  .bad {
+    color: var(--danger);
   }
   .cardfoot a.inline {
     margin-left: 0;

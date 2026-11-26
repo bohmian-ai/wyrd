@@ -253,23 +253,24 @@ const targetKey = (target: CardTypes.GatewayPolicyTarget) =>
   target === 'all' ? 'all' : 'deployment' in target ? `deployment:${target.deployment.deployment}` : `model:${modelPath(target.model.model)}`;
 const count = (value: number | null | undefined) => (value ? String(value) : '');
 
-/** The Controls draft of the stored governance, fallback and capture policies. */
+/**
+ * The Controls draft of the stored governance, fallback and capture policies. Row ids count within their own
+ * section, so saving one card leaves another card's rows matching their stored rows.
+ */
 export function draftOf(governance: CardTypes.GatewayGovernancePolicy, fallback: CardTypes.GatewayFallbackPolicy, capture: CardTypes.GatewayCapturePolicy): Draft {
-  let next = 0;
-  const id = () => `r${++next}`;
   return {
-    limits: governance.limits.map((limit) => ({
-      id: id(),
+    limits: governance.limits.map((limit, i) => ({
+      id: `l${i + 1}`,
       subject: subjectKey(limit.subject),
       target: targetKey(limit.target),
       rpm: count(limit.requests_per_minute),
       tpm: count(limit.tokens_per_minute),
       concurrent: count(limit.concurrent_calls)
     })),
-    budgets: governance.budgets.map((budget) => ({ id: id(), subject: subjectKey(budget.subject), period: budget.period === 'calendar_day_utc' ? 'day' : 'month', amount: budget.amount })),
+    budgets: governance.budgets.map((budget, i) => ({ id: `b${i + 1}`, subject: subjectKey(budget.subject), period: budget.period === 'calendar_day_utc' ? 'day' : 'month', amount: budget.amount })),
     unknown: { cost: governance.unknown_cost },
-    fallback: fallback.rules.map((rule) => ({
-      id: id(),
+    fallback: fallback.rules.map((rule, i) => ({
+      id: `f${i + 1}`,
       scope: rule.scope === 'global' ? 'global' : 'operation' in rule.scope ? `operation:${rule.scope.operation.operation}` : `model:${modelPath(rule.scope.model.model)}`,
       candidates: rule.candidates.map(modelPath)
     })),

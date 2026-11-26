@@ -47,7 +47,8 @@ async function principals(session: BrowserSession) {
 
 /**
  * One tab's reads as this session, issued together. Every tab lists the
- * deployments; Overview adds the two grouped `bifrost.gateway.calls` reads,
+ * deployments; Overview adds the two grouped `bifrost.gateway.calls` reads
+ * and this server's recording health from status,
  * Deployments the credentials, fallback rules and replica-local cooldown,
  * Controls the three policies, the names its selects offer, enforcement's
  * quota view and one count of this month's unpriced calls, and Pricing the
@@ -68,8 +69,8 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     const range = rangeOf(url.searchParams.get('range'));
     // The deployment filter is a bound parameter, so the calls are read alongside the list; a name no deployment has matches no call.
     const deployment = url.searchParams.get('deployment') || null;
-    const [listed, { overview, problem }] = await Promise.all([deployments, loadOverview(executor(), range, now, deployment, request.signal)]);
-    return { tab: 'overview' as const, now, deployments: listed, range, deployment, overview, overviewProblem: problem };
+    const [listed, { overview, problem }, health] = await Promise.all([deployments, loadOverview(executor(), range, now, deployment, request.signal), status()]);
+    return { tab: 'overview' as const, now, deployments: listed, range, deployment, overview, overviewProblem: problem, recording: health.value?.recording ?? null, recordingProblem: health.problem };
   }
   if (tab === 'deployments') {
     const [listed, credentials, rules, health] = await Promise.all([

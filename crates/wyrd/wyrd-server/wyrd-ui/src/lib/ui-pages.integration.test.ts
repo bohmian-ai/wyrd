@@ -19,7 +19,7 @@ import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, ve
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtSeconds } from '$lib/gateway';
+import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 
@@ -4521,8 +4521,10 @@ const COMPLETION = {
   choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
   usage: { prompt_tokens: 100_000, completion_tokens: 50_000, total_tokens: 150_000 }
 };
-/** A server whose Gateway upstream is a local provider answering every call with `COMPLETION`. */
-const routed = serverTest({ perTest: true, provider: () => ({ status: 200, body: COMPLETION }) });
+/** Whether the local provider fails every call, as an outage does. */
+let providerDown = false;
+/** A server whose Gateway upstream is a local provider answering every call with `COMPLETION`, or failing while `providerDown`. */
+const routed = serverTest({ perTest: true, provider: () => (providerDown ? { status: 503, body: { error: { message: 'overloaded' } } } : { status: 200, body: COMPLETION }) });
 
 /** Draw the Gateway page at `url` at desktop and phone width in both themes; with a capture directory set, keep each as a full-page screenshot. */
 async function captureGateway(page: Page, url: string, name: string) {
@@ -4546,8 +4548,11 @@ async function captureGateway(page: Page, url: string, name: string) {
  * `bifrost.gateway.calls` rows, unpriced calls stay unknown until a
  * negotiated price applies, Controls saves limits and budgets each on its
  * own, a deployment's key opens in Secrets and Secrets links back, and a
- * removed price stops applying. A non-administrator sees the refusal and
- * their direct post changes nothing.
+ * removed price stops applying. Overview shows this server's recording
+ * health, Budgets the enforcement facts status holds for the saved budget,
+ * and a failing provider's deployment this server's cooldown, each as status
+ * reports it. A non-administrator sees the refusal and their direct post
+ * changes nothing.
  */
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
   vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
@@ -4565,14 +4570,16 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
   }
   const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
   /** One Chat Completions call to `openai/gpt-4o` through the Gateway, as an OpenAI client sends it. */
-  const ask = async () => {
+  const ask = async (status = 200, bound: Record<string, number> = {}) => {
     const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }] })
+      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...bound })
     });
-    expect(answer.status, await answer.clone().text()).toBe(200);
+    expect(answer.status, await answer.clone().text()).toBe(status);
   };
+  const status = async () => (await api('GET', '/admin/gateway/status')).body as CardTypes.GatewayStatusView;
+  const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never on this server');
   const governance = async () => (await api('GET', '/admin/gateway/governance-policy')).body as CardTypes.GatewayGovernancePolicy;
   await ask();
   await ask();
@@ -4637,6 +4644,12 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     const below = Math.floor(rank);
     const p95 = latencies[below] + (latencies[Math.ceil(rank)] - latencies[below]) * (rank - below);
     expect(await usage.getByTestId('p95').textContent()).toBe(fmtSeconds(p95));
+    // Recording health is this server's own, as status reports it: three rows staged, none lost.
+    const recording = (await status()).recording;
+    expect(recording).toMatchObject({ staged: 3, dropped: 0 });
+    expect(await page.getByTestId('recording').textContent()).toContain('This server only');
+    expect(await page.getByTestId('recording-staged').textContent()).toBe(`3 · last ${at(recording.last_staged_at)}`);
+    expect(await page.getByTestId('recording-dropped').textContent()).toBe('0 · last never on this server');
     await captureGateway(page, `${gateway}?range=24h`, 'overview');
 
     // Limits and budgets each save on their own and keep the other sections as stored.
@@ -4656,8 +4669,25 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(stored.budgets).toEqual([{ subject: 'tenant', period: 'calendar_month_utc', amount: '50', currency: 'USD' }]);
     expect(stored.limits).toHaveLength(1);
     expect(stored.pricing).toHaveLength(1);
+    // A bounded, priced call is charged to the budget; the row shows enforcement's facts, which an unsaved edit leaves alone.
+    await ask(200, { max_completion_tokens: 16 });
     await page.reload();
     expect(await page.getByTestId('unpriced-month').textContent()).toContain('2 calls this month had no usable price.');
+    const quota = (await status()).quotas.find((q) => typeof q.scope !== 'string' && 'budget' in q.scope)!;
+    expect(quota).toMatchObject({ limit: '50', currency: 'USD', refusal_code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED', approximate: true });
+    expect(Number(quota.consumed)).toBeGreaterThan(0);
+    const facts = [
+      fmtMoney(quota.consumed!, 'USD'),
+      `of ${fmtMoney('50', 'USD')} enforced · ${fmtMoney(quota.remaining!, 'USD')} left`,
+      `Resets ${fmtWhen(Date.parse(quota.resets_at!))} · then refused with WYRD_GATEWAY_429_BUDGET_EXCEEDED`,
+      `Approximate across servers · refreshed ${fmtClock(Date.parse(quota.refreshed_at!))} UTC`
+    ].join('');
+    const spent = budgets.getByTestId('spent');
+    expect((await spent.innerText()).split('\n').map((line) => line.trim()).filter(Boolean).join('')).toBe(facts);
+    await budgets.getByLabel('Amount in USD').fill('75');
+    expect(await page.getByTestId('status-budgets').textContent()).toContain('Unsaved changes.');
+    expect((await spent.innerText()).split('\n').map((line) => line.trim()).filter(Boolean).join('')).toBe(facts);
+    await page.reload();
     await captureGateway(page, `${gateway}?tab=controls`, 'controls');
 
     // Removing the price keeps its version, inactive, so the recorded call keeps its provenance.
@@ -4665,6 +4695,20 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     await page.getByRole('button', { name: 'Remove override' }).click();
     await expect.poll(() => priced.textContent()).toContain('No price: calls unpriced');
     expect((await governance()).pricing).toMatchObject([{ active: false }]);
+
+    // Five failed calls cool the deployment on this server; its active key is not blamed.
+    providerDown = true;
+    try {
+      for (let i = 0; i < 5; i++) await ask(502, { max_completion_tokens: 16 });
+    } finally {
+      providerDown = false;
+    }
+    expect((await status()).deployments).toEqual([expect.objectContaining({ deployment: 'openai', cooling_down: true })]);
+    await page.goto(`${gateway}?tab=deployments&d=openai`);
+    expect(await deployment.textContent()).toContain('Cooling down');
+    const cooling = await page.getByTestId('deployment-state').textContent();
+    expect(cooling).toContain('Until the cooldown ends this server tries its other candidates first and calls it only when none answers');
+    expect(cooling).not.toContain('active key');
 
     // Someone without Gateway access sees the refusal, and their direct post changes nothing.
     const reader = await signIn(browser, bff.url, tenant, readerKey);

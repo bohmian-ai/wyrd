@@ -8,7 +8,7 @@
   import { enhance } from '$app/forms';
   import type { SubmitFunction } from '@sveltejs/kit';
   import { guidance } from '$lib/Entry.svelte';
-  import { SECTIONS, fmtClock, fmtInt, fmtMoney, modelPaths, type Draft, type Section } from '$lib/gateway';
+  import { SECTIONS, fmtClock, fmtInt, fmtMoney, fmtWhen, modelPaths, type Draft, type Section } from '$lib/gateway';
   import type { WyrdProblem } from '$lib/server/problem';
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
@@ -119,15 +119,22 @@
   const principalLabel = (key: string) => data.principals.find((p) => `principal:${p.id}` === key)?.label ?? key.slice('principal:'.length);
   /** Stored choices the lists no longer offer stay selectable, so a save never silently changes them. */
   const extra = (values: string[], offered: string[]) => [...new Set(values.filter((v) => !offered.includes(v)))];
-  /** Enforcement's view of a budget's known cost so far: approximate across servers, null when unknown. */
-  function spent(subject: string, period: 'day' | 'month') {
-    const quota = data.quotas?.find((q) => {
-      if (typeof q.scope === 'string' || !('budget' in q.scope)) return false;
-      const b = q.scope.budget;
-      const key = b.subject === 'tenant' ? 'tenant' : 'principal' in b.subject ? `principal:${b.subject.principal.principal_id}` : `role:${b.subject.role.role_name}`;
-      return key === subject && b.period === (period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
-    });
-    return quota?.consumed && quota.currency ? { amount: quota.consumed, currency: quota.currency, at: quota.refreshed_at ?? null } : null;
+  /**
+   * Enforcement's quota for the stored budget a row was loaded from, so unsaved edits never change it: `unsaved`
+   * for a row not yet saved, `unknown` when status could not be read, and null when status holds no quota for it.
+   */
+  function enforced(id: string) {
+    const stored = data.draft?.budgets.find((b) => b.id === id);
+    if (!stored) return 'unsaved' as const;
+    if (!data.quotas) return 'unknown' as const;
+    return (
+      data.quotas.find((q) => {
+        if (typeof q.scope === 'string' || !('budget' in q.scope)) return false;
+        const b = q.scope.budget;
+        const key = b.subject === 'tenant' ? 'tenant' : 'principal' in b.subject ? `principal:${b.subject.principal.principal_id}` : `role:${b.subject.role.role_name}`;
+        return key === stored.subject && b.period === (stored.period === 'day' ? 'calendar_day_utc' : 'calendar_month_utc');
+      }) ?? null
+    );
   }
 </script>
 
@@ -211,7 +218,7 @@
         <thead><tr><th>Who</th><th>Period</th><th>Amount, {CURRENCY}</th><th class="right">Known cost so far</th><th><span class="sr-only">Remove</span></th></tr></thead>
         <tbody>
           {#each draft.budgets as r (r.id)}
-            {@const spend = spent(r.subject, r.period)}
+            {@const q = enforced(r.id)}
             <tr>
               <td>
                 <select class="app-input" bind:value={r.subject} aria-label="Who" aria-invalid={!!errors.budgets[`${r.id}.subject`]}>
@@ -231,7 +238,20 @@
                 <input class="app-input mono short" inputmode="decimal" bind:value={r.amount} aria-label="Amount in {CURRENCY}" aria-invalid={!!errors.budgets[`${r.id}.amount`]} />
                 {@render err('budgets', `${r.id}.amount`)}
               </td>
-              <td class="num" data-testid="spent" title={spend?.at ? `Approximate across servers; refreshed ${fmtClock(Date.parse(spend.at))} UTC` : undefined}>{spend ? fmtMoney(spend.amount, spend.currency) : '—'}</td>
+              <td class="num" data-testid="spent">
+                {#if q === 'unsaved'}<span class="muted">Not saved</span>
+                {:else if q === 'unknown'}<span class="muted">Unknown</span><span class="facts">Enforcement status could not be read</span>
+                {:else if !q}—
+                {:else}
+                  {@const money = (v: string | null | undefined) => (v ? fmtMoney(v, q.currency ?? CURRENCY) : 'unknown')}
+                  {q.consumed ? money(q.consumed) : 'Unknown'}
+                  <span class="facts" data-testid="budget-enforcement">
+                    <span>of {money(q.limit)} enforced · {money(q.remaining)} left</span>
+                    <span>{q.resets_at ? `Resets ${fmtWhen(Date.parse(q.resets_at))}` : 'Reset unknown'} · then refused with <code>{q.refusal_code}</code></span>
+                    <span>{q.approximate ? 'Approximate across servers' : 'Exact'} · {q.refreshed_at ? `refreshed ${fmtClock(Date.parse(q.refreshed_at))} UTC` : 'never refreshed'}</span>
+                  </span>
+                {/if}
+              </td>
               <td><button class="app-control" type="button" onclick={() => (draft!.budgets = draft!.budgets.filter((x) => x.id !== r.id))}>Remove</button></td>
             </tr>
           {:else}
@@ -372,6 +392,13 @@
     gap: 8px;
     align-items: center;
     font-size: 13px;
+  }
+  .facts {
+    display: grid;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
   }
   .hint {
     font-size: 12px;

@@ -68,6 +68,15 @@ Evidence:
 - Server: `GET /v1/cards/inventory` (`card.read.inventory`, `CardInventoryResponse` in `wyrd-spec`, one tenant transaction in `wyrd-sql` `card_inventory`). `CARGO_BUILD_JOBS=8 mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::cards::service::pg_tests::the_card_inventory_counts_and_orders_only_readable_versions)'` → 1 passed. TDD: this pg test was written with the implementation, not RED-first.
 - Browser: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Home counts what the server lists'` → GREEN, 1 passed. It asserts per-kind counts and `Cards · N registered` equal to `cards.list` (prereleases included), and the five newest registrations in server order.
 - RED: the same selector with Home's base `+page.svelte` and no `+page.server.ts` failed `expected 'Test Tenant' to match /^(Good (morning|afternoon|evening)|Hello), /`.
+- r1 closure, FIND-12: the same selector, rerun on the candidate → 1 passed. The legend order equals `cards.inventory().counts` (server display order, not totals). The recent links equal the newest registrations by name, and each href carries its exact version. The Service row's trend cell reads `1 root spans` with a Sparkline named `assistant: 1 root spans, per bucket`.
+- r1 closure, FIND-13/14: the inventory is projected through every SDK (`Cards::inventory` in Rust, `Cards.inventory()` in Python, `cards.inventory()` in TypeScript), and each SDK has a journey against `WyrdTestServer` and repository Postgres: `the card inventory counts only readable versions`. Each journey covers:
+  - family- and version-scoped readers counting only what they may read;
+  - an admin count equal to the listing;
+  - recent registrations newest first;
+  - a no-read key refused with `WYRD_PERMISSION_403_DENIED_RBAC`;
+  - another tenant seeing none.
+
+  The served-OpenAPI contract runs under `test:principals:integration`. Commands and results are under S04b "Candidate checks".
 
 ### S01b — Actions and activity
 
@@ -85,14 +94,22 @@ Evidence:
 - RED: shared with S01a (base Home has none of these sections).
 - Query audit (unit): `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run src/lib/ui-pages.test.ts -t 'overviews read Bifrost'` → GREEN. Every SQL carries a `>= $1::timestamptz AND … < $2::timestamptz` pruning predicate. RED with the HEAD~1 loaders: `expected { queries: 5 … } to deeply equal { queries: 3 … }`.
 
-| Page | Before (Bifrost queries + Card reads) | After |
+| Page | Before (Bifrost queries + Card reads) | After r1 remediation |
 |---|---|---|
-| Home | 5 + up to 20 `cards.get_by_uid` Verifier names | 3 (Observe 1h with GROUPING SETS; one verification read for actions and Service verdicts; one Service activity read) + inventory + Services list + one Verifier listing |
-| Service | 10 + up to 20 `cards.get_by_uid` | 5 (one GROUPING SETS verification read; four concurrent telemetry reads: spans, logs, calls/cost, tokens) + one Verifier listing only for unbound names |
-| Model | 5 | 2 (drift JOIN with both `ended_at` ranges; one UNION ALL telemetry read) + one Verifier listing only when drift names an unrelated Verifier |
-| Data | 1 | 1 |
+| Home | 5 + up to 20 `cards.get_by_uid` Verifier names | 3 Bifrost (Observe 1h with GROUPING SETS; one verification read for actions and Service verdicts; one Service activity read) + `cards.inventory` + Services `cards.list` + one Verifier `cards.list` filtered `card_uid in [...]`. Verification and activity start as soon as the Services listing arrives; neither waits for inventory or Observe. |
+| Service | 10 + up to 20 `cards.get_by_uid` | 4 Bifrost, concurrent: verification scoped to the workload with subject and binding-occurrence sets; root spans with exact p95; error logs; Gateway calls, tokens and cost per currency in one scan. Plus one filtered Verifier listing only for names no binding gives. |
+| Model | 5 | 2 Bifrost (drift JOIN with both `ended_at` ranges and the `"drift":` filter before `LIMIT`; one UNION ALL telemetry read) + a filtered Verifier listing only when drift names an unbound Verifier + at most 5 owner-Service `cards.get_by_uid` reads for binding cadence/context. |
+| Data | 1 | 1 Bifrost, no Card reads. |
 
-All results are bounded with `LIMIT` or by grouping; independent reads run in `Promise.all`; no per-row reads (names come from one listing and fall back to per-UID reads only past a truncated listing).
+All results are bounded with `LIMIT` or by grouping, and independent reads run in `Promise.all`. There are no per-row reads: Verifier names come from one listing filtered by UID (`card_uid in [...]`, limit = the number of UIDs). A truncated or refused listing leaves the rest unnamed and reads nothing more (FIND-5).
+- r1 closure, FIND-5/6/7/12: `mise exec -- pnpm exec vitest run src/lib/ui-pages.test.ts` (from `crates/wyrd/wyrd-server/wyrd-ui`) → 32 passed.
+  - `'Home, Service, Model and Data overviews read Bifrost a fixed number of times, each read pruned by its time column'` pins the counts above, the exact Card ops and filters, and the Service verification SQL and binds (`workload_card_uid = $3 AND subject_card_uid IN ($4, $5)`, occurrence `(verifier_card_uid = $8 AND subject_card_uid = $9)`).
+  - In the same test, the executor holds `cards.inventory` and the Observe read until both the verification and activity requests are issued. This proves that scheduling.
+  - The Model leg asserts the binding's `runsOn`.
+  - `'naming Verifiers is one filtered listing: a truncated or refused listing leaves the rest unnamed and reads nothing more'` covers FIND-5.
+  - `'Home draws the inventory in the order the server lists it, whatever the totals'` covers FIND-12. The Home journey also asserts the legend equals `cards.inventory().counts`.
+  - FIND-6/7 run against real Bifrost: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-library.integration.test.ts -t 'a Service reads its exact root-span p95'` → 1 passed. Twenty root spans of 1..20 ms give `percentile_cont` p95 = 19.05 ms exactly. One EUR call, two USD calls and one unmetered call give calls 4, tokens 24 and cost `0.000017 EUR` + `0.000068 USD` from one Gateway scan.
+- Pre-fix status: these tests were written after the production fixes. No RED was recorded for them, and none is claimed.
 
 ### S01c — removed
 
@@ -128,6 +145,12 @@ Evidence:
 - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service page binds one exact release'` → GREEN. Agent node `✕ 0%`; Model `no results`. Signals `REQUESTS 1 root spans … ERRORS 50.0%`, with Open in Query binding the Service UID. The By component rows are agent `1 100.0%`, model `no records carry this card_uid` and no component `1 0.0%`. The Verification row shows the recorded rate and `Agent component · agent`. Telemetry correlation shows `receiving`, or `nothing in 6h` for 2.0.0. Needs attention opens Verify filtered to subject and workload.
 - Permissions: a `cards:read`-only key keeps the graph, Needs attention and Verification rate; Signals and By component show the refusal and never `0.0%` or `REQUESTS 0`.
 - RED: shared with S02a.
+- r1 closure, FIND-1 (binding occurrences): the same selector → 1 passed on the candidate.
+  - The journey declares a twin Service, `assistant-twin@1.0.0`, binding the exact `answer-check` on both agent and model. It is run under its own runtime account: the agent run passes and the model run fails.
+  - Occurrence oracles from `bifrost.verification.results` are `0%`, `100%` and `0%`. Each Verification row (`[data-alias=agent|model]`) carries its own title, rate and Verify link, filtered to exactly verifier, subject and workload.
+  - On `assistant` the Entry node carries no pill.
+  - Unit: `'a Service keeps its read spans and Gateway use beside a refused log read, and rates each binding occurrence apart'` asserts V1 bound on agent and model reads 100% and 0%, each with its own filters.
+- r1 closure, FIND-2 (independent reads): the same unit test refuses only the logs read (403). Signals keeps `Requests 4 root spans`, shows `Error logs — WYRD_PERMISSION_403_DENIED_RBAC` and `Model usage 24 tok 0.000017 EUR · gateway.calls`, and By component keeps `Agent a 6 16.7% 2ms`. Each Signals tile and By component column owns its read's state.
 
 ### S03a — Model detail
 
@@ -144,6 +167,16 @@ Evidence:
 - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Model and Data pages show'` → GREEN, 1 passed. Signature shows `INPUTS · 1 latency float64 assistant.LatencyModel … OUTPUTS · 1 score float64`; Interface `Custom 0.1.0 · task Other`. The Artifacts row reads `latency-model.bin application/octet-stream sha256 … ⧉` with a copy button. Telemetry vitals match a `traces.spans` count oracle for `subject_card_uid` (absent logs/metrics read `—`). Drift score, threshold and verdict equal the recorded `execution_outputs` of the scheduled drift execution, with the Verifier named. The Drift `Open in Query` binds the Model UID. Relationships show `component of Service/assistant@1.0.0`. Metadata reads `interface Custom 0.1.0 task Other`.
 - Artifact permissions: a `cards:read`-only key keeps Artifacts and Drift but Telemetry shows `WYRD_VALA_403_QUERY_FORBIDDEN`. A `bifrost_query:read`-only key gets `WYRD_PERMISSION_403_DENIED_RBAC` and no Card content.
 - RED: RED ran the same selector with the detail route (`cards/detail/+page.server.ts`, `+page.svelte`) and `src/lib/cards-host.ts` checked out from task base `e262ec5d7`, then restored: `expect.poll()` timed out waiting for the Drift region.
+- r1 closure: the same selector → 1 passed on the candidate.
+  - FIND-3: a `model-checked` Service binds `answer-check` on the Model and records 31 runs before the page opens (the oracle counts 31 results). Drift still shows the retained drift report, because the read filters `"drift":` outputs before `LIMIT`.
+  - FIND-10: the Drift note reads `latency-drift · bound on Service assistant · schedule 0 0 * * *` (the owning binding's cadence and context, from at most 5 owner-Service reads), with no threshold invented.
+  - FIND-8: the Artifacts row's `Download` link is `cards/artifact?uid=<uid>&path=latency-model.bin`. It is served by the new BFF route `cards/artifact/+server.ts` over the existing `POST /v1/cards/download/init` owner, and returns 200 with the fixture bytes and `content-disposition: attachment`. `missing.bin` returns 404 with the server's `WYRD_` problem. A `bifrost_query:read`-only key gets 403 `WYRD_PERMISSION_403_DENIED_RBAC`.
+  - FIND-11: Model Metadata lists exactly `interface`, `task`, `spec hash`, `updated`.
+- Diagnosis during remediation:
+  - Symptom: the Drift note read `binding context unavailable (WYRD_CLIENT_400_CONFIG_INVALID)`.
+  - Evidence: `WYRD_LOG=info` server trace with no by-UID request.
+  - Cause: the detail loader built `nodeExecutor(session.client())` without the session GET, so `cards.get_by_uid` fell back to `client.httpAuth`, which a browser-session client refuses.
+  - Fix site: `cards/detail/+page.server.ts` passes `(path) => session.api('GET', path)`, as Home and the executions routes already do.
 
 ### S03b — Data detail and absent drift
 
@@ -159,6 +192,9 @@ record the exact failing assertion/command before implementing it.
 Evidence:
 - `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Model and Data pages show'` → GREEN. Before any observation, the Model shows `No drift reported` and the telemetry empty state with the `state.run(card_uid="<uid>")` snippet. The Data Schema shows `No drift reported`, `no drift report names this column` and no chart. After the drift window, the `latency` row reads `latency float64 latency-drift · Psi · threshold … Psi <recorded score> · Drift`. `tier` stays `no drift report names this column`, with one per-window chart. Declared shows `none declared · file-backed Parquet`. Relationships show `baseline for Verifier/latency-drift@1.0.0`. Metadata reads `interface Parquet · Snappy rows 100 · spec.stats … sha256 <short> ⧉ artifact data/data.parquet`. Versions and YAML stay on the exact version.
 - RED: shared with S03a.
+- r1 closure, FIND-4: unit `'a Data Schema shows every check that judged a column, each with its own latest report'` → passed. One column judged by two checks lists `shape-drift · psi · threshold 0.200` (`psi 0.100 · Pass`) and `tail-drift · psi · threshold 0.300` (`psi 0.400 · Fail`), each from its own latest report.
+- r1 closure, FIND-9: the `Model and Data pages show` selector → 1 passed. Data's primary action is the `.actions` link `Open in Query ↗` (no Observe button). It opens `/t/<tenant>/query` with the drift SQL (`r.verifier_card_uid IN ($3)`) and the bound Verifier UID. On a copied `latency-baseline@1.1.0` that no Verifier binds, the version switch updates the URL and the action becomes plain `/t/<tenant>/query`. No ingestion or invented table is required.
+- r1 closure, FIND-11 (Data metadata): the Metadata aside has no generic rows. The assertion is tightened to end at `artifact data/data.parquet`.
 
 ### S04a — Missing or denied source
 
@@ -197,13 +233,54 @@ Evidence:
   - Observe bars stretched; they now take fixed time slots.
   - Data metadata lacked compression, short sha256 and artifact rows.
   - Greeting used the principal UID; it now uses the sidebar name.
-- Deviations (spec or security over mock):
-  - No header `NEEDS ATTENTION` pill (REQ-003: the UI makes no health judgment).
-  - No artifact `Download` (no download route for Card artifacts in the UI host).
-  - No `space` metadata (not a server field).
-  - Model relationships lack `verified by` for a Verifier bound through a Service (relationships are server-derived; the drift Verifier is named in the Drift section instead).
-  - p95 is not threshold-coloured (the UI never judges).
-  - The Drift note says `last 30d` rather than the binding cadence.
+- r1 recomparison (FIND-11): `scratchpad/side-r2` holds 24 side-by-side images from fresh mock shots (`selfcheck.mjs --shots` → ok) and candidate captures. The candidate captures come from the three journeys run with `WYRD_UI_CAPTURE_DIR`. Fixed to match the mock:
+  - Panel heads and flush tables;
+  - the component graph and node sublines;
+  - Drift threshold placement;
+  - Model and Data metadata composition;
+  - the inventory legend in server order;
+  - the Download link;
+  - Data's `Open in Query ↗` primary action;
+  - the Drift binding cadence.
+- Mock differences and rulings (follow the mock unless the server lacks the data; spec revision 4 over the mock):
+  - No header `NEEDS ATTENTION` pill: accepted. REQ-003 says the UI makes no health judgment.
+  - No `space` metadata row: accepted. It is not a server field.
+  - Model relationships lack `verified by` for a Verifier bound through a Service: accepted. Relationships are server-derived, and the Drift section names the Verifier and its binding.
+  - p95 is not threshold-coloured: accepted. The UI never judges.
+  - No Change Requests panel, `CR` attention rows, `+ New Change Request` action or `Changes` nav item: spec revision 4.
+  - No `Charts` tab on Service: TASK-003 owns it.
+  - Verification `On failure` reads `—`: the fixture binds no Operator, and the column renders whatever the binding declares.
+  - Telemetry correlation lists each component's `wyrd.card_uid`, not one deployment attribute: spans record `subject_card_uid` per component, so each exact component needs its own attribute.
+  - Not defects: fixture identities, counts, versions, times, prices, the description line (absent from the fixture `assistant`; shown for 2.0.0), the entry point and the sparkline density.
+- Candidate checks (FIND-16). Code candidate is `48f22e263`; later commits change only `changes/`. Each check was run from the worktree root, sequentially, with `CARGO_BUILD_JOBS=8` on every cargo-backed command. Native addons were rebuilt on this candidate (`mise run ts:build && mise run ts:build:testing`, `mise run py:setup` → exit 0) before any journey ran.
+  - `mise run fmt` → exit 0, with no diff under `crates/` or `sdks/`.
+  - `mise run lints` → exit 0. This is the workspace `--all-features --all-targets` clippy plus `wyrd-server --bin` without features.
+  - `mise run codegen:check` → exit 0.
+  - `mise run ts:napi:check` → exit 0.
+  - `mise run test:principals:integration` → 13 passed. It includes `pg_openapi_contract`, whose path-wide tests (`every_authenticated_path_declares_the_one_wyrd_scheme`, `every_problem_response_declares_its_media_type_and_stable_code`, `unauthenticated_requests_match_each_operation_declared_security`) cover the served `/v1/cards/inventory` operation; no test names it individually.
+  - `cargo nextest run --locked -p wyrd-sql --lib -E 'test(/card_uid_in_compiles_to_one_bound_array/)'` → 1 passed.
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::cards::service::pg_tests::the_card_inventory_counts_and_orders_only_readable_versions)'` → 1 passed.
+  - Rust journey: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai -P journey --run-ignored=all -E 'test(/principal_roles::the_card_inventory_counts_only_readable_versions/)'"` → 1 passed.
+  - Python journey: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_principal_roles.py -k inventory"` → 1 passed.
+  - TypeScript journey: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/principal-roles.test.ts -t 'the card inventory counts only readable versions'"` → 1 passed.
+  - `src/lib/ui-pages.test.ts` (vitest) → 32 passed.
+  - The three page journeys (`Home counts what the server lists`, `a Service page binds one exact release`, `Model and Data pages show`) and `ui-library.integration.test.ts -t 'a Service reads its exact root-span p95'` → each 1 passed. All run with `WYRD_UI_INTEGRATION=1 WYRD_LOG=info` under `with-test-postgres.sh`.
+  - `git diff --check change/wyrd-ui-refresh...HEAD` → exit 0.
+  - The remaining checks ran on `419aa9024`, which differs from `48f22e263` only in `crates/shared/wyrd-client/src/cards/handle.rs`, a file none of them read:
+    - `mise run py:format` → exit 0, with no diff;
+    - `mise run py:lints` → exit 0;
+    - `mise run py:typecheck` → exit 0;
+    - `mise run ts:typecheck` → exit 0;
+    - `mise run ts:lints` → exit 0;
+    - `mise run ts:format:check` → exit 0;
+    - `mise run ui:check` → exit 0.
+  - Failures found by these checks and fixed before the candidate:
+    - clippy `cloned_ref_to_slice_refs` in the Rust journey;
+    - `CardInventory` missing from the Python stub `__all__` (`check_stubs.py`);
+    - `card-types.ts` stale against the inventory rustdoc (regenerated);
+    - `Cards::inventory` calling the `internal`-gated `request_json`. It failed `wyrd-server --bin` clippy, and now goes through the ungated `client.http.request_json`, as `reads::list` does;
+    - unformatted Rust and Python inventory journeys.
+- FIND-15: `card_inventory_http` (routes.rs) and every new or changed fallible Rust item carry `# Errors`: `Cards::inventory`, `card_inventory_for`, wyrd-sql `card_inventory`, the PyO3 `inventory` and the napi `inventory`.
 
 ## Verification and handoff
 

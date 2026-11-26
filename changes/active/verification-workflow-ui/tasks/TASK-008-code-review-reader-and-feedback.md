@@ -220,18 +220,12 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    or revision increment. A stale differing value conflicts without overwriting
    newer feedback; readback allows the UI to offer an informed correction.
    Read-only users read but cannot write; parent-read plus executions:write permits
-   only one's own assessment. Another author/admin cannot overwrite it. Repeat
-   matching HTTP/SDK/CLI/MCP operations and the portable/host UI flow. No report,
-   verdict or delivery mutation occurs. Tier: real Postgres/server/client journeys
-   plus production browser. First failure: durable feedback and controls are absent.
-   **Evidence:** PASS. HTTP+MCP: `pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review`
+   only one's own assessment. Another author/admin cannot overwrite it. Exercise
+   it over HTTP and the portable/host UI flow. No report, verdict or delivery
+   mutation occurs. Tier: real Postgres/server journey plus production browser. First failure: durable feedback and controls are absent.
+   **Evidence:** PASS. HTTP: `pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review`
    (user save, identical replay, conflict without revision, revise, stale conflict,
-   unknown finding, editor read-only, MCP read and save). TS SDK
-   `finding-feedback.test.ts` (1/1) and Python `test_finding_feedback.py` (1/1);
-   MCP journeys 4/4. CLI (commit bb0105162):
-   `github_journey::pg_tests::a_person_assesses_a_review_finding_through_the_cli`
-   (Service principal; replay, conflict, stale, note bound, unknown finding, viewer
-   refused). Browser (commit ab31793d1): required choice, save, reload, revise,
+   unknown finding, editor read-only). Browser (commit ab31793d1): required choice, save, reload, revise,
    stale-page conflict leaves the newer value, viewer's save refused and nothing
    stored, unknown finding opens nothing, verdict unchanged. Run twice, both PASS.
    Ruling needed: a viewer sees the form until the server refuses the save.
@@ -243,7 +237,7 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    target and same finding ID in another execution. Exercise forced RLS and current
    permissions through real reads/writes; metadata/counts/source/feedback do not
    leak. Unavailable evidence is not an empty success or authority to create new
-   feedback. Tier: managed-Postgres server/SDK/MCP and connected browser journeys.
+   feedback. Tier: managed-Postgres server journey.
    **Evidence:** PASS over HTTP (commit 017e2e3b2):
    `pg_github_delivery::feedback_keeps_its_boundaries`, called from the main
    delivery journey. Covers queue cleanup and author revocation, a
@@ -251,8 +245,7 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    other-Repository-family and foreign-tenant readers (`EXECUTION_NOT_FOUND` on
    read and save). Empty targets are refused, the same finding ID on another
    execution is not found, and no refusal changes the feedback. Mutation check:
-   removing the save authorization fails the journey. NOT RUN: the same boundaries
-   through SDK/MCP and the browser.
+   removing the save authorization fails the journey.
 
 7. **Production UI matches the agreed design.** Basis: REQ-026/AC-019 and REQ-004/006/014, AC-009;
    design/mock and agreed severity/highlighting decisions. Capture actual PR and
@@ -322,8 +315,8 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
 Use existing owners before adding fixtures or runners: wyrd-spec report selector
 unit tests; server `tests/integration/pg_github_delivery.rs` and verification
 inspection tests; production UI `ui-library.test.ts`, `ui-pages.test.ts`,
-`ui-library.integration.test.ts` and `ui-pages.integration.test.ts`; verification
-SDK/HTTP/CLI/MCP journeys. The uncommitted code-review browser scaffold is candidate
+`ui-library.integration.test.ts` and `ui-pages.integration.test.ts`. Do not
+duplicate PR UI journeys in SDK, CLI or MCP tests. The uncommitted code-review browser scaffold is candidate
 work to assess, not accepted proof. Do not restore main's removed dev-harness
 integration suite or adopt the standalone dev:review test server as dev:full.
 

@@ -752,6 +752,7 @@ impl DriftEngine {
                         i64::try_from(self.query_timeout.as_millis()).unwrap_or(i64::MAX),
                     ),
                     profile: false,
+                    row_limit: None,
                 },
                 |batch| {
                     let ids = batch
@@ -1035,6 +1036,7 @@ impl Reader<'_> {
                 i64::try_from(self.engine.query_timeout.as_millis()).unwrap_or(i64::MAX),
             ),
             profile: false,
+            row_limit: None,
         };
         let mut malformed = None;
         let settled = query

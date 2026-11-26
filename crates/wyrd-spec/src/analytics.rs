@@ -1016,6 +1016,22 @@ pub struct AnalyticsAsset {
     pub revision_created_at: DateTime<Utc>,
 }
 
+/// One saved query or chart at its current revision with the query it runs,
+/// as an editor reopens it.
+///
+/// A query runs its own definition and a chart its inline query. A chart
+/// that pins a saved query revision runs that exact revision, read and
+/// authorized for the caller in the same request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnalyticsAssetQuery {
+    /// The query or chart at its current revision.
+    pub asset: AnalyticsAsset,
+    /// The query the asset runs.
+    pub query: QueryDefinition,
+}
+
 /// Create one asset at revision 1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

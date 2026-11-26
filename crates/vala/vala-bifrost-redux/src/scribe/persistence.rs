@@ -3232,6 +3232,7 @@ mod tests {
                     false,
                 ),
                 arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Int64, false),
+                crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
             ]))
         }
 
@@ -3301,6 +3302,12 @@ mod tests {
                             .with_timezone("+00:00"),
                         ),
                         Arc::new(arrow::array::Int64Array::from(vec![1_i64])),
+                        Arc::new(
+                            arrow::array::TimestampMicrosecondArray::from(vec![
+                                1_767_225_600_000_000_i64,
+                            ])
+                            .with_timezone("+00:00"),
+                        ),
                     ],
                 )
                 .expect("valid persistence fixture batch"),

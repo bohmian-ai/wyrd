@@ -90,6 +90,7 @@ async fn published_values(
             sql: format!("SELECT value FROM bifrost.bifrost.{table} ORDER BY value"),
             deadline_ms: Some(30_000),
             profile: false,
+            row_limit: None,
         },
         |batch| {
             batches.push(batch);

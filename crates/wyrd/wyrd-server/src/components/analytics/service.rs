@@ -21,14 +21,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_runtime::{Action, CardPermissionScope, Permission, PermissionScope, Resource};
 use wyrd_spec::analytics::{
-    AccessLevel, AnalyticsAsset, AnalyticsAssetKind, AnalyticsAssetList, AnalyticsAssetSummary,
-    AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution, AssetAccess, AssetAccessGrant,
-    AssetAccessList, AssetProvenance, AssetReference, AssetReferenceList, AssetRevisionList,
-    AssetRevisionRef, AssetRevisionSummary, BindingContext, ChartDefinition, ChartQuery,
-    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardDefinition,
-    DashboardExecution, DashboardPanel, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
-    ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget,
-    GrantAssetAccessRequest, LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
+    AccessLevel, AnalyticsAsset, AnalyticsAssetKind, AnalyticsAssetList, AnalyticsAssetQuery,
+    AnalyticsAssetSummary, AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution,
+    AssetAccess, AssetAccessGrant, AssetAccessList, AssetProvenance, AssetReference,
+    AssetReferenceList, AssetRevisionList, AssetRevisionRef, AssetRevisionSummary, BindingContext,
+    ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
+    DashboardDefinition, DashboardExecution, DashboardPanel, DefinitionError,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
+    LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
     MAX_EXECUTION_DEFINITIONS, MAX_RESULT_ROWS, PanelChart, PanelExecution, PanelLayout,
     QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange, SetMaintainerRequest,
     UpdateAnalyticsAssetRequest, validate_text,
@@ -43,9 +44,9 @@ use wyrd_spec::vala::api::{AuditOutcome, QueryParam};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::analytics::{
     AnalyticsAssetRow, AnalyticsPinRow, AnalyticsRevisionRow, AssetListFilter, NewAsset,
-    NewRevision, Visible, analytics_asset_at, analytics_pins, analytics_referencing,
-    analytics_revisions, append_revision, archive_analytics_asset, insert_asset,
-    latest_family_dashboard, list_analytics_assets, set_analytics_maintainer,
+    NewRevision, Visible, analytics_asset_at, analytics_asset_query, analytics_pins,
+    analytics_referencing, analytics_revisions, append_revision, archive_analytics_asset,
+    insert_asset, latest_family_dashboard, list_analytics_assets, set_analytics_maintainer,
 };
 use wyrd_sql::queries::auth::{
     ScopeBindingRow, advance_authorization_revision, delete_scope_binding, insert_role_bindings,
@@ -1225,6 +1226,79 @@ impl<'a> Analytics<'a> {
             .await?;
         conn.commit().await.map_err(internal)?;
         self.asset(&loaded, row)
+    }
+
+    /// Read one saved query or chart at its current revision with the query
+    /// it runs, in one statement.
+    ///
+    /// A chart pinning a saved query revision reads that exact revision in
+    /// the same statement; the caller's read of the chart and of the pinned
+    /// query are decided and audited separately, as reading each would.
+    ///
+    /// # Errors
+    /// `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` when the asset or the query it
+    /// pins does not exist or is unreadable,
+    /// `WYRD_ANALYTICS_400_INVALID_DEFINITION` for a dashboard, which runs
+    /// no single query, and an internal error.
+    pub(crate) async fn query_of(
+        &self,
+        id: Uuid,
+    ) -> Result<AnalyticsAssetQuery, WyrdErrorResponse> {
+        let mut conn = tenant_conn(self.state, self.caller).await?;
+        let mut rows = analytics_asset_query(&mut conn, id)
+            .await
+            .map_err(internal)?;
+        conn.commit().await.map_err(internal)?;
+        let at = rows.iter().position(|row| row.opened);
+        let (row, revision) = at
+            .map(|at| {
+                let opened = rows.swap_remove(at);
+                let revision = AnalyticsRevisionRow {
+                    revision: opened.revision,
+                    title: opened.revision_title,
+                    description: opened.revision_description,
+                    definition: opened.definition,
+                    created_by: opened.revision_created_by,
+                    created_at: opened.revision_created_at,
+                };
+                (opened.asset, revision)
+            })
+            .unzip();
+        let loaded = self.admit(id, row, "analytics.asset.get", None)?;
+        let revision = revision.ok_or_else(|| not_found(id))?;
+        let asset = self.asset(&loaded, revision)?;
+        let query = match &asset.definition {
+            AnalyticsDefinition::Query(query)
+            | AnalyticsDefinition::Chart(ChartDefinition {
+                query: ChartQuery::Inline(query),
+                ..
+            }) => query.clone(),
+            AnalyticsDefinition::Chart(ChartDefinition {
+                query: ChartQuery::Saved(reference),
+                ..
+            }) => {
+                let target = reference.id.as_uuid();
+                let pinned = stored(reference.revision)?;
+                let row = rows
+                    .into_iter()
+                    .find(|row| row.asset.id == target && row.revision == pinned);
+                let (asset_row, definition) = row.map(|row| (row.asset, row.definition)).unzip();
+                self.admit(target, asset_row, "analytics.asset.reference", None)?;
+                let definition = definition.ok_or_else(|| not_found(target))?;
+                match serde_json::from_value(definition).map_err(internal)? {
+                    AnalyticsDefinition::Query(query) => query,
+                    _ => return Err(internal("a chart pins a revision that is not a query")),
+                }
+            }
+            AnalyticsDefinition::Dashboard(_) => {
+                return Err(WyrdError::from(DefinitionError::new(
+                    "definition.kind",
+                    "a dashboard runs no single query",
+                ))
+                .into());
+            }
+        };
+        Ok(AnalyticsAssetQuery { asset, query })
     }
 
     /// Save one new revision from the editor's base.

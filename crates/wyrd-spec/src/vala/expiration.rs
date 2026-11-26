@@ -340,13 +340,46 @@ impl TableExpirationView {
     }
 }
 
-/// `GET /v1/bifrost/expiration` response: every expirable table the calling
-/// tenant has registered, ordered by namespace and name.
+/// Largest page of `GET /v1/bifrost/expiration`.
+pub const TABLE_EXPIRATION_PAGE_MAX: u32 = 200;
+
+/// Page size of `GET /v1/bifrost/expiration` when the query names none.
+pub const TABLE_EXPIRATION_PAGE_DEFAULT: u32 = 100;
+
+/// Longest `GET /v1/bifrost/expiration` continuation cursor accepted, in bytes.
+pub const TABLE_EXPIRATION_CURSOR_MAX_BYTES: usize = 512;
+
+/// Query of `GET /v1/bifrost/expiration`: one bounded page of the calling
+/// tenant's expirable tables, ordered by fully-qualified name.
+///
+/// A cursor resumes strictly after the last table of the page that issued
+/// it. It confers no authority: every page is tenant-scoped and re-checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct TableExpirationListQuery {
+    /// Page size, 1–200; 100 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: Option<u32>,
+    /// Opaque continuation from the previous page's `next_cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 512))]
+    pub cursor: Option<String>,
+}
+
+/// `GET /v1/bifrost/expiration` response: one page of the expirable tables
+/// the calling tenant has registered, ordered by namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct TableExpirationList {
-    /// Expirable tables; retained tables are omitted.
+    /// Expirable tables on this page; retained tables are omitted.
     pub tables: Vec<TableExpirationView>,
+    /// Present when more tables may follow; pass it as `cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
+    pub next_cursor: Option<String>,
 }
 
 #[cfg(test)]

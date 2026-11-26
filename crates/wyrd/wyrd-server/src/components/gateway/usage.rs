@@ -14,14 +14,22 @@
 //! Window and concurrency usage is persisted as this process's absolute
 //! totals under its random `server` identity, and the shared view excludes
 //! that identity, so neither a retried write nor a refresh counts a local
-//! charge twice. Budget spend is read from the reservation ledger, which
-//! includes this process's committed entries; each local reservation counts
-//! only the part of its cost the last committed view does not include.
+//! charge twice. Budget spend is persisted the same way: one absolute total
+//! per budget period, holding the reserved cost of unsettled calls and the
+//! actual cost of settled ones. Reservations live only in memory and no row
+//! names a call.
 //!
-//! A tenant with no shared view, a view older than [`STALE_AFTER`], or
-//! [`PENDING_ENTRIES`] unpersisted ledger entries refuses covered calls with
-//! the retryable 503 and wakes background recovery. Usage not yet persisted
-//! is lost if the process dies; it is never written to local storage.
+//! A covered call for a tenant with no shared view, or one older than
+//! [`STALE_AFTER`], waits for one read-through synchronization that every
+//! concurrent miss and the background refresh of that tenant share
+//! ([`GatewayUsage::ready`]), then decides in memory; a miss never refuses a
+//! valid call. A committed change of another server's usage notifies
+//! [`USAGE_CHANNEL`], which marks the tenant's view due for a read that
+//! writes nothing. A tenant with [`PENDING_ENTRIES`] unsettled reservations
+//! refuses covered calls with the retryable 503 and wakes background
+//! persistence. Usage not
+//! yet persisted is lost if the process dies; it is never written to local
+//! storage.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -32,23 +40,29 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt as _;
 use lru::LruCache;
 use serde_json::json;
+use sqlx::types::Json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_gateway::GatewayCost;
+use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::GatewayPolicySubject;
 use wyrd_sql::WyrdPostgres;
 use wyrd_sql::queries::gateway_admission::{
-    GatewayBudgetSpend, GatewayUsageConcurrency, GatewayUsageEntry, GatewayUsageView,
-    GatewayUsageWindow, GatewayUsageWrite, sync_gateway_usage,
+    GatewayBudgetSpend, GatewayUsageConcurrency, GatewayUsageView, GatewayUsageWindow,
+    GatewayUsageWrite, sync_gateway_usage,
 };
 
-/// A shared view older than this refuses covered calls.
+/// Postgres channel committed usage changes notify on, with payload
+/// `<tenant>|<server>`.
+pub(crate) const USAGE_CHANNEL: &str = "wyrd_gateway_usage";
+
+/// A shared view older than this is reloaded before a covered call decides.
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(30);
 
-/// Unpersisted ledger entries one tenant may hold before refusing calls.
+/// Unsettled reservations one tenant may hold before refusing calls.
 pub(crate) const PENDING_ENTRIES: usize = 4_096;
 
 /// Refresh interval of a tenant used within [`RECENT`] or holding unpersisted
@@ -68,6 +82,10 @@ const DRAIN_RETRY: Duration = Duration::from_millis(250);
 
 /// How long a persisted concurrency count lasts unless renewed.
 const CONCURRENCY_LEASE: Duration = Duration::from_secs(30);
+
+/// How often a tenant running calls renews its persisted concurrency, well
+/// inside [`CONCURRENCY_LEASE`], when nothing else changed.
+const LEASE_RENEWAL: Duration = Duration::from_secs(10);
 
 /// Most tenants whose usage one process retains.
 const TENANTS: NonZeroUsize = NonZeroUsize::new(4_096).expect("4096 is non-zero");
@@ -95,15 +113,32 @@ pub(crate) struct LimitCharge {
 /// One budget an admission checks and reserves against.
 #[derive(Debug)]
 pub(crate) struct BudgetCharge {
-    /// Budget subject and period key; see [`budget_key`].
-    pub key: String,
+    /// The budget's subject and period; its key is their [`budget_key`].
+    pub period: BudgetPeriod,
     /// Budget amount.
     pub amount: GatewayCost,
     /// Cost the call reserves.
     pub reserve: GatewayCost,
-    /// The reservation's identity and creation entry, or `None` for a zero
-    /// reserve.
-    pub reservation: Option<(Uuid, GatewayUsageEntry)>,
+    /// The reservation's identity, or `None` for a zero reserve.
+    pub reservation: Option<Uuid>,
+}
+
+/// One budget subject's period.
+#[derive(Debug, Clone)]
+pub(crate) struct BudgetPeriod {
+    /// Budget subject.
+    pub subject: GatewayPolicySubject,
+    /// Period start.
+    pub start: DateTime<Utc>,
+    /// Period end.
+    pub end: DateTime<Utc>,
+}
+
+impl BudgetPeriod {
+    /// The period's [`budget_key`].
+    pub(crate) fn key(&self) -> String {
+        budget_key(&self.subject, self.start, self.end)
+    }
 }
 
 /// One reservation's settlement.
@@ -113,8 +148,6 @@ pub(crate) struct Settled {
     pub reservation: Uuid,
     /// Actual cost the reservation now counts.
     pub actual: GatewayCost,
-    /// The settlement entry.
-    pub entry: GatewayUsageEntry,
 }
 
 /// One limit's consumption in the current window.
@@ -144,6 +177,9 @@ pub(crate) struct UsageReading {
 pub(crate) enum Outcome {
     /// Every limit and budget had room; all were charged.
     Admitted,
+    /// The tenant has no usable shared view; nothing was charged. Await
+    /// [`GatewayUsage::ready`] and decide again.
+    Unready,
     /// These limit keys are exhausted; nothing was charged.
     Exhausted(Vec<String>),
     /// No limit is exhausted but a budget cannot cover its reserve; nothing
@@ -160,20 +196,9 @@ pub(crate) fn budget_key(
     json!([subject, period_start, period_end]).to_string()
 }
 
-/// The [`budget_key`] of one committed spend row, or `None` when its stored
-/// subject or period no longer decodes.
-fn spend_key(row: &GatewayBudgetSpend) -> Option<String> {
-    let subject = serde_json::from_value(row.subject.clone()).ok()?;
-    let at = |text: &str| {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|at| at.to_utc())
-    };
-    Some(budget_key(
-        &subject,
-        at(&row.period_start)?,
-        at(&row.period_end)?,
-    ))
+/// The [`budget_key`] of one spend row.
+fn spend_key(row: &GatewayBudgetSpend) -> String {
+    budget_key(&row.subject, row.period_start, row.period_end)
 }
 
 /// Requests and tokens in one window.
@@ -191,25 +216,26 @@ struct Shared {
     windows: HashMap<(String, DateTime<Utc>), Counts>,
     /// Running calls by limit key.
     active: HashMap<String, i64>,
-    /// Committed spend by [`budget_key`], this process's committed entries
-    /// included.
+    /// Other servers' spend by [`budget_key`].
     spend: HashMap<String, GatewayCost>,
     /// When the refresh committed.
     at: Instant,
 }
 
-/// One budget reservation this process made.
+/// One unsettled budget reservation this process made.
 struct Local {
     /// The budget's [`budget_key`].
     budget: String,
-    /// Cost it counts: reserved, then actual once settled.
-    cost: GatewayCost,
-    /// Cost the shared view already includes.
-    acked: GatewayCost,
-    /// Creation entry not yet persisted.
-    created: Option<GatewayUsageEntry>,
-    /// Settlement entry not yet persisted.
-    settled: Option<GatewayUsageEntry>,
+    /// Cost it reserved, which its budget's total counts until settlement.
+    reserved: GatewayCost,
+}
+
+/// This process's absolute spend of one budget period.
+struct Spend {
+    /// The budget's subject and period.
+    period: BudgetPeriod,
+    /// Reserved cost of unsettled calls plus actual cost of settled ones.
+    total: GatewayCost,
 }
 
 /// One tenant's usage.
@@ -221,13 +247,23 @@ struct TenantUsage {
     windows: HashMap<(String, DateTime<Utc>), Counts>,
     /// This process's running calls by limit key.
     active: HashMap<String, i64>,
-    /// This process's reservations the shared view does not fully include.
+    /// This process's spend by [`budget_key`].
+    spend: HashMap<String, Spend>,
+    /// This process's unsettled reservations.
     reservations: HashMap<Uuid, Local>,
-    /// Unpersisted ledger entries.
-    pending: usize,
-    /// Whether windows or concurrency changed since the last persisted
-    /// batch was taken.
-    dirty: bool,
+    /// Advanced by every change of windows, concurrency or spend.
+    changes: u64,
+    /// The [`changes`](Self::changes) count the last committed write
+    /// captured; usage is unpersisted while the two differ, so a write
+    /// that fails or is cancelled after taking its batch acknowledges
+    /// nothing, and one committed later acknowledges only what it captured.
+    persisted: u64,
+    /// When the batch of this process's last committed write was taken.
+    published: Option<Instant>,
+    /// Committed changes of other servers' usage heard for the tenant.
+    heard: u64,
+    /// The [`heard`](Self::heard) count the shared view was read after.
+    seen: u64,
     /// Serializes the tenant's synchronizations, so a later one never
     /// commits or installs before an earlier one.
     ///
@@ -242,20 +278,46 @@ struct TenantUsage {
 
 impl TenantUsage {
     /// Whether nothing would be lost by forgetting the tenant: no usage is
-    /// held and no synchronization is in flight.
+    /// held unpersisted or live, and no synchronization is in flight.
+    /// Persisted spend totals are read back as this process's own when the
+    /// tenant is retained again, so they never pin it.
     fn clean(&self) -> bool {
         Arc::strong_count(&self.sync) == 1
-            && !self.dirty
-            && self.pending == 0
+            && !self.unpersisted()
             && self.windows.is_empty()
             && self.active.is_empty()
             && self.reservations.is_empty()
     }
 
     /// Whether the tenant holds usage no committed synchronization has
-    /// persisted yet; committed window and concurrency totals are not.
+    /// persisted yet; committed totals are not.
     fn unpersisted(&self) -> bool {
-        self.dirty || self.pending > 0
+        self.changes != self.persisted
+    }
+
+    /// Whether a synchronization at `now` must write: usage changed, or
+    /// running calls are due their lease renewal.
+    fn publishes(&self, now: Instant) -> bool {
+        self.unpersisted()
+            || (!self.active.is_empty()
+                && self
+                    .published
+                    .is_none_or(|at| now.duration_since(at) >= LEASE_RENEWAL))
+    }
+
+    /// Budget `key`'s spend: other servers' as of `shared` plus this
+    /// process's whole current total, each counted once.
+    fn spent(&self, shared: &Shared, key: &str) -> GatewayCost {
+        let other = shared
+            .spend
+            .get(key)
+            .cloned()
+            .unwrap_or_else(GatewayCost::zero);
+        let local = self
+            .spend
+            .get(key)
+            .map_or_else(GatewayCost::zero, |spend| spend.total.clone());
+        other + local
     }
 
     /// Whether the tenant is due a synchronization at `now`.
@@ -263,8 +325,11 @@ impl TenantUsage {
         let Some(shared) = &self.shared else {
             return true;
         };
-        let busy = self.dirty
-            || self.pending > 0
+        if self.heard != self.seen {
+            return true;
+        }
+        let busy = self.unpersisted()
+            || !self.reservations.is_empty()
             || !self.active.is_empty()
             || self
                 .used
@@ -280,11 +345,16 @@ struct Batch {
     windows: Vec<GatewayUsageWindow>,
     /// Running calls per limit.
     concurrency: Vec<GatewayUsageConcurrency>,
-    /// Ledger entries.
-    entries: Vec<GatewayUsageEntry>,
-    /// Each persisted reservation's identity, whether its entry settles it,
-    /// and the cost the entry commits.
-    acked: Vec<(Uuid, bool, GatewayCost)>,
+    /// Absolute spend per budget period.
+    spend: Vec<GatewayBudgetSpend>,
+    /// Whether to write the batch, or only read the shared view.
+    publish: bool,
+    /// The tenant's [`changes`](TenantUsage::changes) the batch captured.
+    changes: u64,
+    /// When the batch was taken.
+    taken: Instant,
+    /// The tenant's heard changes when the batch was taken.
+    heard: u64,
     /// Windows starting before this are pruned.
     floor: DateTime<Utc>,
 }
@@ -297,8 +367,11 @@ pub struct GatewayUsage {
     server: Uuid,
     /// Tenants' usage, least recently used evicted first while clean.
     tenants: Mutex<LruCache<DataTenantId, TenantUsage>>,
-    /// Wakes [`Self::run`] for a tenant that needs its first view.
+    /// Wakes [`Self::run`] for a tenant whose view is due.
     wake: Notify,
+    /// The synchronization in flight for each tenant, shared by its
+    /// covered calls and its background refresh.
+    loads: Flights<DataTenantId, Result<(), WyrdError>>,
 }
 
 impl Default for GatewayUsage {
@@ -308,6 +381,7 @@ impl Default for GatewayUsage {
             server: Uuid::new_v4(),
             tenants: Mutex::new(LruCache::new(TENANTS)),
             wake: Notify::new(),
+            loads: Flights::default(),
         }
     }
 }
@@ -342,9 +416,12 @@ impl GatewayUsage {
     ///
     /// Charges stay in memory until [`Self::run`] persists them.
     ///
+    /// Returns [`Outcome::Unready`], charging nothing, when the tenant has no
+    /// shared view younger than [`STALE_AFTER`].
+    ///
     /// # Errors
-    /// Returns `ServiceUnavailable`, and wakes background recovery, when the
-    /// tenant has no usable shared view or its pending entries are full.
+    /// Returns `ServiceUnavailable`, and wakes background persistence, when
+    /// usage capacity is full or the tenant's unsettled reservations are.
     pub(crate) fn admit(
         &self,
         tenant: DataTenantId,
@@ -365,12 +442,10 @@ impl GatewayUsage {
             .as_ref()
             .filter(|shared| now.duration_since(shared.at) < STALE_AFTER)
         else {
-            drop(tenants);
-            self.wake.notify_one();
-            return Err(refused("gateway usage is not yet loaded"));
+            return Ok(Outcome::Unready);
         };
-        let entries = budgets.iter().filter(|b| b.reservation.is_some()).count();
-        if usage.pending + entries > PENDING_ENTRIES {
+        let reserving = budgets.iter().filter(|b| b.reservation.is_some()).count();
+        if usage.reservations.len() + reserving > PENDING_ENTRIES {
             drop(tenants);
             self.wake.notify_one();
             return Err(refused("gateway usage awaiting persistence is full"));
@@ -397,18 +472,7 @@ impl GatewayUsage {
             return Ok(Outcome::Exhausted(exhausted));
         }
         for budget in &budgets {
-            let committed = shared
-                .spend
-                .get(&budget.key)
-                .cloned()
-                .unwrap_or_else(GatewayCost::zero);
-            let local: GatewayCost = usage
-                .reservations
-                .values()
-                .filter(|local| local.budget == budget.key)
-                .map(|local| local.cost.saturating_sub(&local.acked))
-                .sum();
-            if committed + local + budget.reserve.clone() > budget.amount {
+            if usage.spent(shared, &budget.period.key()) + budget.reserve.clone() > budget.amount {
                 return Ok(Outcome::BudgetExceeded);
             }
         }
@@ -425,21 +489,24 @@ impl GatewayUsage {
             }
         }
         for budget in budgets {
-            if let Some((id, entry)) = budget.reservation {
-                usage.reservations.insert(
-                    id,
-                    Local {
-                        budget: budget.key,
-                        cost: budget.reserve,
-                        acked: GatewayCost::zero(),
-                        created: Some(entry),
-                        settled: None,
-                    },
-                );
-            }
+            let Some(id) = budget.reservation else {
+                continue;
+            };
+            let key = budget.period.key();
+            let spend = usage.spend.entry(key.clone()).or_insert_with(|| Spend {
+                period: budget.period,
+                total: GatewayCost::zero(),
+            });
+            spend.total = spend.total.clone() + budget.reserve.clone();
+            usage.reservations.insert(
+                id,
+                Local {
+                    budget: key,
+                    reserved: budget.reserve,
+                },
+            );
         }
-        usage.pending += entries;
-        usage.dirty = true;
+        usage.changes += 1;
         usage.used = Some(now);
         Ok(Outcome::Admitted)
     }
@@ -479,20 +546,7 @@ impl GatewayUsage {
             .collect();
         let spend = budgets
             .iter()
-            .map(|key| {
-                let committed = shared
-                    .spend
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(GatewayCost::zero);
-                let local: GatewayCost = usage
-                    .reservations
-                    .values()
-                    .filter(|local| &local.budget == key)
-                    .map(|local| local.cost.saturating_sub(&local.acked))
-                    .sum();
-                (key.clone(), committed + local)
-            })
+            .map(|key| (key.clone(), usage.spent(shared, key)))
             .collect();
         let age = TimeDelta::from_std(shared.at.elapsed()).unwrap_or(TimeDelta::MAX);
         Some(UsageReading {
@@ -534,34 +588,102 @@ impl GatewayUsage {
             }
         }
         for settlement in settled {
-            if let Some(local) = usage.reservations.get_mut(&settlement.reservation)
-                && local.settled.is_none()
-            {
-                local.cost = settlement.actual;
-                local.settled = Some(settlement.entry);
-                usage.pending += 1;
+            let Some(local) = usage.reservations.remove(&settlement.reservation) else {
+                continue;
+            };
+            if let Some(spend) = usage.spend.get_mut(&local.budget) {
+                spend.total = spend.total.saturating_sub(&local.reserved) + settlement.actual;
             }
         }
-        usage.dirty = true;
+        usage.changes += 1;
     }
 
-    /// Takes `tenant`'s next batch, or `None` when it is not retained.
-    fn batch(&self, tenant: DataTenantId) -> Option<Batch> {
+    /// Waits until `tenant` has a shared view younger than [`STALE_AFTER`]:
+    /// at once from memory when it has one, otherwise after one
+    /// synchronization through `postgres` that concurrent misses of the
+    /// tenant and its background refresh share. Cancelling the wait leaves
+    /// the synchronization to its peers; the caller's deadline bounds it.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when storage fails or usage capacity is
+    /// full, shared with the calls waiting on that synchronization and never
+    /// kept.
+    pub(crate) async fn ready(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+    ) -> Result<(), WyrdError> {
+        if self.fresh(tenant) {
+            return Ok(());
+        }
+        self.loads
+            .share(tenant, async {
+                if self.fresh(tenant) {
+                    return Ok(());
+                }
+                self.sync(postgres, tenant).await
+            })
+            .await
+    }
+
+    /// Whether `tenant` has a shared view younger than [`STALE_AFTER`].
+    fn fresh(&self, tenant: DataTenantId) -> bool {
+        self.tenants()
+            .peek(&tenant)
+            .and_then(|usage| usage.shared.as_ref())
+            .is_some_and(|shared| shared.at.elapsed() < STALE_AFTER)
+    }
+
+    /// Applies a committed usage change `<tenant>|<server>`: another
+    /// server's change makes that tenant's view due for a read, and a payload
+    /// naming no tenant makes every retained tenant's due. A change this
+    /// process made itself is already in its memory. The payload is a hint;
+    /// no usage value is taken from it.
+    pub(crate) fn changed(&self, payload: &str) {
+        let mut parts = payload.split('|');
+        let tenant = parts
+            .next()
+            .and_then(|tenant| Uuid::parse_str(tenant).ok())
+            .and_then(|tenant| DataTenantId::new(tenant).ok());
+        let server = parts.next().and_then(|server| Uuid::parse_str(server).ok());
+        if tenant.is_some() && server == Some(self.server) {
+            return;
+        }
         let mut tenants = self.tenants();
-        let usage = tenants.peek_mut(&tenant)?;
-        usage.dirty = false;
-        let mut entries = Vec::new();
-        let mut acked = Vec::new();
-        for (id, local) in &usage.reservations {
-            if let Some(entry) = &local.settled {
-                entries.extend(local.created.clone());
-                entries.push(entry.clone());
-                acked.push((*id, true, local.cost.clone()));
-            } else if let Some(entry) = &local.created {
-                entries.push(entry.clone());
-                acked.push((*id, false, local.cost.clone()));
+        match tenant {
+            Some(tenant) => {
+                if let Some(usage) = tenants.peek_mut(&tenant) {
+                    usage.heard += 1;
+                }
+            }
+            None => {
+                for (_, usage) in tenants.iter_mut() {
+                    usage.heard += 1;
+                }
             }
         }
+        drop(tenants);
+        self.wake.notify_one();
+    }
+
+    /// Records the usage listener's state: once it listens again, every
+    /// retained tenant's view is due for a read, since changes made while
+    /// it was not listening went unheard.
+    pub(crate) fn listening(&self, live: bool) {
+        if live {
+            self.changed("");
+        }
+    }
+
+    /// Takes `tenant`'s next batch, or `None` when it is not retained; the
+    /// batch writes only when the tenant [`publishes`](TenantUsage::publishes).
+    /// Taking a batch acknowledges nothing; only [`Self::apply`] after its
+    /// commit does.
+    fn batch(&self, tenant: DataTenantId) -> Option<Batch> {
+        let now = Instant::now();
+        let tenants = self.tenants();
+        let usage = tenants.peek(&tenant)?;
+        let publish = usage.publishes(now);
         Some(Batch {
             windows: usage
                 .windows
@@ -581,15 +703,28 @@ impl GatewayUsage {
                     active: *active,
                 })
                 .collect(),
-            entries,
-            acked,
+            spend: usage
+                .spend
+                .values()
+                .map(|spend| GatewayBudgetSpend {
+                    subject: Json(spend.period.subject.clone()),
+                    period_start: spend.period.start,
+                    period_end: spend.period.end,
+                    spend: spend.total.to_decimal().as_str().to_owned(),
+                })
+                .collect(),
+            publish,
+            changes: usage.changes,
+            taken: now,
+            heard: usage.heard,
             floor: window_floor(Utc::now()),
         })
     }
 
-    /// Installs a committed `view` of `batch`: replaces the shared view,
-    /// marks the batch's reservation entries persisted, forgets
-    /// reservations the view now fully includes, and prunes closed windows.
+    /// Installs a committed `view` of `batch`: acknowledges the changes a
+    /// written batch captured, replaces the shared view, adopts this process's persisted totals for periods it no longer
+    /// holds, and prunes closed windows and ended periods no live
+    /// reservation can still change.
     fn apply(&self, tenant: DataTenantId, batch: &Batch, view: GatewayUsageView) {
         let shared = Shared {
             windows: view
@@ -610,8 +745,8 @@ impl GatewayUsage {
                 .collect(),
             spend: view
                 .spend
-                .into_iter()
-                .filter_map(|row| Some((spend_key(&row)?, GatewayCost::parse(&row.spend).ok()?)))
+                .iter()
+                .filter_map(|row| Some((spend_key(row), GatewayCost::parse(&row.spend).ok()?)))
                 .collect(),
             at: Instant::now(),
         };
@@ -619,20 +754,35 @@ impl GatewayUsage {
         let Some(usage) = tenants.peek_mut(&tenant) else {
             return;
         };
+        if batch.publish {
+            usage.persisted = usage.persisted.max(batch.changes);
+            usage.published = Some(batch.taken);
+        }
         usage.shared = Some(shared);
-        for (id, settles, cost) in &batch.acked {
-            let Some(local) = usage.reservations.get_mut(id) else {
-                continue;
-            };
-            if local.created.take().is_some() {
-                usage.pending -= 1;
-            }
-            local.acked = cost.clone();
-            if *settles {
-                usage.pending -= 1;
-                usage.reservations.remove(id);
+        usage.seen = batch.heard;
+        for row in view.own {
+            let total = GatewayCost::parse(&row.spend).ok();
+            if let Some(total) = total {
+                usage.spend.entry(spend_key(&row)).or_insert_with(|| Spend {
+                    period: BudgetPeriod {
+                        subject: row.subject.0,
+                        start: row.period_start,
+                        end: row.period_end,
+                    },
+                    total,
+                });
             }
         }
+        let now = Utc::now();
+        let live: std::collections::HashSet<&String> = usage
+            .reservations
+            .values()
+            .map(|local| &local.budget)
+            .collect();
+        let dirty = usage.unpersisted();
+        usage
+            .spend
+            .retain(|key, spend| spend.period.end > now || dirty || live.contains(key));
         usage.windows.retain(|(_, start), _| *start >= batch.floor);
     }
 
@@ -640,10 +790,12 @@ impl GatewayUsage {
     /// transaction; a tenant not yet retained is retained first, so this
     /// also establishes a first view.
     ///
-    /// Waits for an in-flight synchronization of the tenant first. A failed
-    /// or uncertain commit installs nothing and keeps every pending charge
-    /// for the next attempt, which replaces rows and fences entries rather
-    /// than adding to them.
+    /// Waits for an in-flight synchronization of the tenant first. Writes
+    /// only when usage changed or running calls are due lease renewal, so a
+    /// read prompted by another server's change writes nothing. A failed or
+    /// uncertain commit, or one whose future is dropped, installs and
+    /// acknowledges nothing and keeps every charge for the next attempt,
+    /// which replaces absolute totals rather than adding to them.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when storage fails.
@@ -666,7 +818,7 @@ impl GatewayUsage {
         let Some(batch) = self.batch(tenant) else {
             return Ok(());
         };
-        let result = async {
+        let result: Result<_, WyrdError> = async {
             let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
             let view = sync_gateway_usage(
                 &mut conn,
@@ -676,7 +828,8 @@ impl GatewayUsage {
                     window_floor: batch.floor,
                     concurrency: &batch.concurrency,
                     concurrency_lease_seconds: CONCURRENCY_LEASE.as_secs_f64(),
-                    entries: &batch.entries,
+                    spend: &batch.spend,
+                    publish: batch.publish,
                 },
             )
             .await
@@ -685,18 +838,8 @@ impl GatewayUsage {
             Ok(view)
         }
         .await;
-        match result {
-            Ok(view) => {
-                self.apply(tenant, &batch, view);
-                Ok(())
-            }
-            Err(error) => {
-                if let Some(usage) = self.tenants().peek_mut(&tenant) {
-                    usage.dirty = true;
-                }
-                Err(error)
-            }
-        }
+        self.apply(tenant, &batch, result?);
+        Ok(())
     }
 
     /// Synchronizes every tenant `due` selects, at most
@@ -710,7 +853,8 @@ impl GatewayUsage {
             .collect();
         futures_util::stream::iter(tenants)
             .for_each_concurrent(SYNC_CONCURRENCY, |tenant| async move {
-                if let Err(error) = self.sync(postgres, tenant).await {
+                let synced = self.loads.share(tenant, self.sync(postgres, tenant)).await;
+                if let Err(error) = synced {
                     tracing::warn!(tenant = %tenant.as_uuid(), error = %error, "gateway usage synchronization failed");
                 }
             })
@@ -741,7 +885,7 @@ impl GatewayUsage {
     /// is still unpersisted until all of it commits, as the final step of
     /// shutdown drain.
     ///
-    /// Each retry replaces rows and fences entries, so a write that failed
+    /// Each retry replaces absolute totals, so a write that failed
     /// or committed uncertainly is counted once. Never returns while storage
     /// keeps failing; shutdown drain bounds it by its deadline.
     pub(crate) async fn drain(&self, postgres: &WyrdPostgres) {
@@ -817,19 +961,29 @@ mod tests {
         }
     }
 
-    /// A reservation creation entry.
-    fn created() -> GatewayUsageEntry {
-        GatewayUsageEntry {
-            entry_id: Uuid::new_v4(),
-            call_id: Uuid::new_v4(),
-            kind: "budget_reservation_created",
-            entry: json!({}),
+    /// A charge against a 10-unit tenant budget for the day starting at
+    /// `start`, reserving `reserve` under `reservation`.
+    fn budget(start: DateTime<Utc>, reserve: &str, reservation: Option<Uuid>) -> BudgetCharge {
+        BudgetCharge {
+            period: BudgetPeriod {
+                subject: GatewayPolicySubject::Tenant,
+                start,
+                end: start + TimeDelta::days(1),
+            },
+            amount: cost("10"),
+            reserve: cost(reserve),
+            reservation,
         }
     }
 
-    /// A tenant without a view refuses and is woken; admission charges
-    /// local headroom once, keeps tenants apart, and releases concurrency on
-    /// settlement.
+    /// An exact cost.
+    fn cost(text: &str) -> GatewayCost {
+        GatewayCost::parse(text).expect("cost")
+    }
+
+    /// A tenant without a view is unready and charges nothing; admission
+    /// charges local headroom once, keeps tenants apart, and releases
+    /// concurrency on settlement.
     ///
     /// # Panics
     /// Panics when a decision differs from the one described.
@@ -838,18 +992,15 @@ mod tests {
         let usage = GatewayUsage::default();
         let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
         let window = window_floor(Utc::now());
-        let refusal = usage
-            .admit(tenant, window, &[one_request("k")], Vec::new())
-            .expect_err("no view");
-        assert_eq!(refusal.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
-
-        fresh(&usage, tenant);
-        fresh(&usage, other);
         let admit = |tenant, limits: &[LimitCharge]| {
             usage
                 .admit(tenant, window, limits, Vec::new())
-                .expect("admits")
+                .expect("decides")
         };
+        assert_eq!(admit(tenant, &[one_request("k")]), Outcome::Unready);
+
+        fresh(&usage, tenant);
+        fresh(&usage, other);
         assert_eq!(admit(tenant, &[one_request("k")]), Outcome::Admitted);
         assert_eq!(
             admit(tenant, &[one_request("k")]),
@@ -866,140 +1017,141 @@ mod tests {
         assert_eq!(admit(tenant, &[one_call("c")]), Outcome::Admitted);
     }
 
-    /// A reservation counts in full until committed, then only the part the
-    /// committed spend lacks; settlement lowers it to its actual cost.
+    /// A budget's spend is this process's one absolute total plus other
+    /// servers' committed totals, each counted once: a reservation adds its
+    /// reserve, settlement replaces it with the actual cost, lower or
+    /// higher, a duplicate settlement changes nothing, and a settlement
+    /// during a flush stays to be published by the next one.
     ///
     /// # Panics
-    /// Panics when a decision, acknowledgement, or pending count differs from
-    /// the one described.
+    /// Panics when a total, decision, or published batch differs from the
+    /// one described.
     #[test]
-    fn budget_reservations_count_once_across_refreshes() {
+    fn gateway_cache_spend_settlement() {
         let usage = GatewayUsage::default();
         let tenant = DataTenantId::new_v7();
         let window = window_floor(Utc::now());
+        let key = budget(window, "0", None).period.key();
         fresh(&usage, tenant);
-        let cost = |text: &str| GatewayCost::parse(text).expect("cost");
-        let (start, end) = (window, window + TimeDelta::days(1));
-        let key = budget_key(&GatewayPolicySubject::Tenant, start, end);
-        let charge = |reserve: &str, reservation: Option<Uuid>| BudgetCharge {
-            key: key.clone(),
-            amount: cost("10"),
-            reserve: cost(reserve),
-            reservation: reservation.map(|id| (id, created())),
+        let spent = |usage: &GatewayUsage| {
+            usage
+                .reading(tenant, window, &[], std::slice::from_ref(&key))
+                .expect("a view")
+                .spend[&key]
+                .clone()
         };
-        let first = Uuid::new_v4();
-        assert_eq!(
-            usage
-                .admit(tenant, window, &[], vec![charge("6", Some(first))])
-                .expect("admits"),
-            Outcome::Admitted
-        );
-        assert_eq!(
-            usage
-                .admit(tenant, window, &[], vec![charge("5", None)])
-                .expect("decides"),
-            Outcome::BudgetExceeded
-        );
+        let settle = |reservation, actual: &str| {
+            usage.settle(
+                tenant,
+                window,
+                &[],
+                &[],
+                vec![Settled {
+                    reservation,
+                    actual: cost(actual),
+                }],
+            );
+        };
 
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let admit = |charge| {
+            usage
+                .admit(tenant, window, &[], vec![charge])
+                .expect("decides")
+        };
+        assert_eq!(admit(budget(window, "6", Some(first))), Outcome::Admitted);
+        assert_eq!(admit(budget(window, "5", None)), Outcome::BudgetExceeded);
+        assert_eq!(spent(&usage), cost("6"));
+        settle(first, "2");
+        settle(first, "1");
+        assert_eq!(spent(&usage), cost("2"), "settled lower once");
+
+        assert_eq!(admit(budget(window, "3", Some(second))), Outcome::Admitted);
         let batch = usage.batch(tenant).expect("batch");
-        assert_eq!(batch.entries.len(), 1);
-        let view = GatewayUsageView {
+        assert_eq!(batch.spend.len(), 1);
+        assert_eq!(cost(&batch.spend[0].spend), cost("5"), "an absolute total");
+        settle(second, "4");
+        let other = GatewayUsageView {
             spend: vec![GatewayBudgetSpend {
-                subject: json!("tenant"),
-                period_start: start.to_rfc3339(),
-                period_end: end.to_rfc3339(),
-                spend: "6".to_owned(),
+                spend: "3".to_owned(),
+                ..batch.spend[0].clone()
             }],
             ..GatewayUsageView::default()
         };
-        usage.apply(tenant, &batch, view);
-        let local = usage
-            .tenants()
-            .peek(&tenant)
-            .map(|usage| (usage.pending, usage.reservations[&first].acked.clone()))
-            .expect("tenant");
-        assert_eq!(local, (0, cost("6")), "committed creation is acknowledged");
-
-        usage.settle(
-            tenant,
-            window,
-            &[],
-            &[],
-            vec![Settled {
-                reservation: first,
-                actual: cost("2"),
-                entry: created(),
-            }],
+        usage.apply(tenant, &batch, other);
+        assert_eq!(
+            spent(&usage),
+            cost("9"),
+            "settled higher, others counted once"
         );
-        let pending = usage.tenants().peek(&tenant).map(|usage| usage.pending);
-        assert_eq!(pending, Some(1), "the settlement awaits persistence");
+        assert!(
+            usage
+                .tenants()
+                .peek(&tenant)
+                .is_some_and(TenantUsage::unpersisted),
+            "the settlement during the flush awaits the next one"
+        );
+        let next = usage.batch(tenant).expect("batch");
+        assert_eq!(cost(&next.spend[0].spend), cost("6"));
+        assert!(next.publish);
     }
 
-    /// A view older than [`STALE_AFTER`] and a full pending buffer each
-    /// refuse with the retryable 503, charge nothing, and wake background
-    /// recovery; a committed refresh or acknowledgement restores admission.
+    /// A full reservation buffer refuses with the retryable 503, charges
+    /// nothing, and wakes background persistence; settlement frees it.
     ///
     /// # Panics
-    /// Panics when a refusal differs, charges, or does not wake recovery, or
-    /// when recovery does not restore admission.
+    /// Panics when the refusal differs, charges, or does not wake, or when
+    /// settlement does not restore admission.
     #[test]
-    fn stale_and_full_usage_refuse_until_background_recovery() {
+    fn full_reservations_refuse_until_settled() {
         use futures_util::FutureExt as _;
 
         let usage = GatewayUsage::default();
         let tenant = DataTenantId::new_v7();
         let window = window_floor(Utc::now());
-        let refused = |limits: &[LimitCharge], budgets: Vec<BudgetCharge>| {
-            let error = usage
-                .admit(tenant, window, limits, budgets)
-                .expect_err("refused before charging");
-            assert_eq!(error.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
-            assert!(
-                usage.wake.notified().now_or_never().is_some(),
-                "refusal wakes background recovery"
-            );
-        };
-
         fresh(&usage, tenant);
-        if let Some(shared) = usage
-            .tenants()
-            .peek_mut(&tenant)
-            .and_then(|usage| usage.shared.as_mut())
-        {
-            shared.at = Instant::now()
-                .checked_sub(STALE_AFTER)
-                .expect("the clock has run longer than the staleness bound");
-        }
-        refused(&[one_request("k")], Vec::new());
-        fresh(&usage, tenant);
-
-        let cost = |text: &str| GatewayCost::parse(text).expect("cost");
-        let key = budget_key(
-            &GatewayPolicySubject::Tenant,
-            window,
-            window + TimeDelta::days(1),
-        );
-        let reservation = || BudgetCharge {
-            key: key.clone(),
-            amount: cost("10"),
-            reserve: cost("0"),
-            reservation: Some((Uuid::new_v4(), created())),
-        };
-        let fill = (0..PENDING_ENTRIES).map(|_| reservation()).collect();
+        let ids: Vec<Uuid> = (0..PENDING_ENTRIES).map(|_| Uuid::new_v4()).collect();
+        let fill = ids
+            .iter()
+            .map(|id| budget(window, "0.001", Some(*id)))
+            .collect();
         assert_eq!(
             usage.admit(tenant, window, &[], fill).expect("fills"),
             Outcome::Admitted
         );
-        refused(&[one_request("k")], vec![reservation()]);
-        let batch = usage.batch(tenant).expect("batch");
-        usage.apply(tenant, &batch, GatewayUsageView::default());
+        let error = usage
+            .admit(
+                tenant,
+                window,
+                &[one_request("k")],
+                vec![budget(window, "0.001", Some(Uuid::new_v4()))],
+            )
+            .expect_err("refused before charging");
+        assert_eq!(error.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+        assert!(
+            usage.wake.notified().now_or_never().is_some(),
+            "the refusal wakes persistence"
+        );
 
+        let settled = ids
+            .iter()
+            .map(|id| Settled {
+                reservation: *id,
+                actual: cost("0"),
+            })
+            .collect();
+        usage.settle(tenant, window, &[], &[], settled);
         assert_eq!(
             usage
-                .admit(tenant, window, &[one_request("k")], vec![reservation()])
+                .admit(
+                    tenant,
+                    window,
+                    &[one_request("k")],
+                    vec![budget(window, "1", Some(Uuid::new_v4()))]
+                )
                 .expect("admits"),
             Outcome::Admitted,
-            "neither refusal charged the one-request limit"
+            "the refusal charged nothing"
         );
     }
 }
@@ -1009,9 +1161,282 @@ mod pg_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use tracing::Instrument as _;
     use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_testing::StatementCapture;
 
     use super::*;
+
+    /// A one-request limit under `key`.
+    fn one_request(key: &str) -> LimitCharge {
+        LimitCharge {
+            key: key.to_owned(),
+            requests: Some(1),
+            tokens: None,
+            concurrent: None,
+            hold: 0,
+            lease: false,
+        }
+    }
+
+    /// A cold tenant's concurrent covered calls share one shared-view read,
+    /// after which the first call is admitted without another attempt and a
+    /// held view issues no SQL; an exhausted quota still denies.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, the misses read more than once, a
+    /// warm readiness issues SQL, or an admission decides otherwise.
+    #[tokio::test]
+    async fn gateway_cache_usage_coalesces() {
+        let capture = StatementCapture::installed(&["gateway_cache"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let postgres = fixture.wyrd_postgres().clone();
+        let tenant = fixture.data_tenant_id();
+        let usage = GatewayUsage::default();
+        let window = window_floor(Utc::now()) + TimeDelta::minutes(1);
+        let admit = || usage.admit(tenant, window, &[one_request("k")], Vec::new());
+        assert_eq!(admit().expect("decides"), Outcome::Unready);
+        capture.take();
+
+        let misses = (0..4).map(|_| usage.ready(&postgres, tenant));
+        for ready in futures_util::future::join_all(misses)
+            .instrument(tracing::info_span!("gateway_cache_usage"))
+            .await
+        {
+            ready.expect("the shared view loads");
+        }
+        let reads = capture.take_touching(&["gateway_usage_windows"]);
+        assert_eq!(reads.len(), 1, "four misses read once: {reads:?}");
+
+        assert_eq!(admit().expect("decides"), Outcome::Admitted, "first call");
+        usage
+            .ready(&postgres, tenant)
+            .instrument(tracing::info_span!("gateway_cache_usage"))
+            .await
+            .expect("held");
+        assert_eq!(capture.take(), Vec::new(), "a held view issues no SQL");
+        assert_eq!(
+            admit().expect("decides"),
+            Outcome::Exhausted(vec!["k".to_owned()])
+        );
+    }
+
+    /// Another server's committed usage reaches this server's shared view
+    /// through the usage listener, well before its idle refresh, and the
+    /// read that applies it writes nothing back.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, the change is not applied in time, or
+    /// the reading server wrote usage.
+    #[tokio::test]
+    async fn gateway_cache_usage_notifications() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let postgres = fixture.wyrd_postgres().clone();
+        let tenant = fixture.data_tenant_id();
+        let (writer, reader) = (GatewayUsage::default(), GatewayUsage::default());
+        let window = window_floor(Utc::now()) + TimeDelta::minutes(1);
+        let key = "k".to_owned();
+        reader.ready(&postgres, tenant).await.expect("reader view");
+        writer.ready(&postgres, tenant).await.expect("writer view");
+        let counted = || {
+            reader
+                .reading(tenant, window, std::slice::from_ref(&key), &[])
+                .map_or(0, |reading| reading.limits[&key].requests)
+        };
+
+        let shutdown = CancellationToken::new();
+        let live = Notify::new();
+        let listener = postgres.listener(USAGE_CHANNEL);
+        let watch = listener.watch(
+            shutdown.clone(),
+            |up| {
+                reader.listening(up);
+                if up {
+                    live.notify_one();
+                }
+            },
+            |payload| reader.changed(payload),
+        );
+        let run = async {
+            live.notified().await;
+            let charge = [LimitCharge {
+                requests: Some(10),
+                ..one_request("k")
+            }];
+            assert_eq!(
+                writer
+                    .admit(tenant, window, &charge, Vec::new())
+                    .expect("decides"),
+                Outcome::Admitted
+            );
+            writer
+                .sync(&postgres, tenant)
+                .await
+                .expect("writer publishes");
+            while counted() != 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = watch => panic!("the listener stopped"),
+            () = reader.run(&postgres, shutdown.clone()) => panic!("the refresh stopped"),
+            result = tokio::time::timeout(IDLE_REFRESH / 2, run) => {
+                result.expect("the committed change is applied before the idle refresh");
+            }
+        }
+        shutdown.cancel();
+
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        let written: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM wyrd.gateway_usage_windows WHERE server_id = $1) \
+                  + (SELECT count(*) FROM wyrd.gateway_usage_concurrency WHERE server_id = $1) \
+                  + (SELECT count(*) FROM wyrd.gateway_usage_spend WHERE server_id = $1)",
+        )
+        .bind(reader.server)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("rows read");
+        assert_eq!(written, 0, "a notification-driven read writes nothing");
+    }
+
+    /// Waits until a synchronization's spend write is blocked behind the
+    /// lock another session holds on the spend table.
+    ///
+    /// # Panics
+    /// Panics when no write blocks within ten seconds.
+    async fn spend_write_blocked(pool: &sqlx::PgPool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                      WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+                        AND query LIKE '%INSERT INTO wyrd.gateway_usage_spend%'",
+                )
+                .fetch_one(pool)
+                .await
+                .expect("activity reads");
+                if blocked > 0 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the spend write blocks");
+    }
+
+    /// Completed budget-only spend, with no window, reservation or running
+    /// call left, survives a synchronization cancelled after it took its
+    /// batch: drain still persists it. A commit acknowledges only the
+    /// spend its batch captured, so a settlement made while that commit
+    /// was pending stays unpersisted until drain writes it, and the stored
+    /// absolute total counts each settlement exactly once.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, cancelled or newer spend is reported
+    /// persisted, or the stored total differs from the settled spend.
+    #[tokio::test]
+    async fn gateway_cache_spend_publication() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let postgres = fixture.wyrd_postgres().clone();
+        let tenant = fixture.data_tenant_id();
+        let admin = fixture.superuser_pool().expect("superuser pool");
+        let usage = Arc::new(GatewayUsage::default());
+        usage.ready(&postgres, tenant).await.expect("first view");
+        let window = window_floor(Utc::now());
+        let spend = |actual: &str| {
+            let reservation = Uuid::new_v4();
+            let charge = BudgetCharge {
+                period: BudgetPeriod {
+                    subject: GatewayPolicySubject::Tenant,
+                    start: window,
+                    end: window + TimeDelta::days(1),
+                },
+                amount: GatewayCost::parse("10").expect("cost"),
+                reserve: GatewayCost::parse("1").expect("cost"),
+                reservation: Some(reservation),
+            };
+            assert_eq!(
+                usage
+                    .admit(tenant, window, &[], vec![charge])
+                    .expect("decides"),
+                Outcome::Admitted
+            );
+            usage.settle(
+                tenant,
+                window,
+                &[],
+                &[],
+                vec![Settled {
+                    reservation,
+                    actual: GatewayCost::parse(actual).expect("cost"),
+                }],
+            );
+        };
+        let unpersisted = || {
+            usage
+                .tenants()
+                .peek(&tenant)
+                .is_some_and(TenantUsage::unpersisted)
+        };
+        let stored = || async {
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+            let total: Option<String> = sqlx::query_scalar(
+                "SELECT spend::text FROM wyrd.gateway_usage_spend WHERE server_id = $1",
+            )
+            .bind(usage.server)
+            .fetch_optional(&mut **conn.transaction())
+            .await
+            .expect("spend reads");
+            total.map(|total| GatewayCost::parse(&total).expect("stored cost"))
+        };
+        let sync = || {
+            let (usage, postgres) = (Arc::clone(&usage), postgres.clone());
+            tokio::spawn(async move { usage.sync(&postgres, tenant).await })
+        };
+        let lock = || async {
+            let mut lock = admin.begin().await.expect("lock transaction");
+            sqlx::query("LOCK TABLE wyrd.gateway_usage_spend IN SHARE MODE")
+                .execute(&mut *lock)
+                .await
+                .expect("spend table locked");
+            lock
+        };
+
+        spend("0.25");
+        let held = lock().await;
+        let cancelled = sync();
+        spend_write_blocked(&admin).await;
+        cancelled.abort();
+        assert!(cancelled.await.is_err_and(|error| error.is_cancelled()));
+        held.rollback().await.expect("lock released");
+        assert!(unpersisted(), "cancelled spend stays to be persisted");
+
+        let held = lock().await;
+        let pending = sync();
+        spend_write_blocked(&admin).await;
+        spend("0.5");
+        held.rollback().await.expect("lock released");
+        pending
+            .await
+            .expect("synchronization joins")
+            .expect("synchronization commits");
+        assert_eq!(
+            stored().await,
+            Some(GatewayCost::parse("0.25").expect("cost"))
+        );
+        assert!(unpersisted(), "a commit acknowledges only what it captured");
+
+        tokio::time::timeout(Duration::from_secs(10), usage.drain(&postgres))
+            .await
+            .expect("drain persists before its deadline");
+        assert!(!unpersisted());
+        assert_eq!(
+            stored().await,
+            Some(GatewayCost::parse("0.75").expect("cost")),
+            "each settlement counted exactly once"
+        );
+    }
 
     /// Usage retaining at most one tenant.
     fn one_tenant() -> Arc<GatewayUsage> {

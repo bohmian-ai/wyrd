@@ -17,6 +17,7 @@ pub mod principal;
 pub mod profile;
 pub mod release_server;
 pub mod server;
+pub mod statements;
 pub mod time;
 pub mod verification;
 
@@ -28,6 +29,7 @@ pub use server::{
     OracleRuntimeInspection, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
     reserve_loopback_addr, server_postgres_from_fixture,
 };
+pub use statements::StatementCapture;
 pub use time::ClockHandle;
 /// Isolated empty database for a test that runs a deployment's own migration,
 /// projected to the Python SDK's testing module.

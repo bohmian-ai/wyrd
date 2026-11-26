@@ -7,8 +7,10 @@
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
 //! never sees another tenant's totals or queues. Storage is measured apart:
 //! the live files of the tenant's own tables and one aggregate over its object
-//! inventory. The accounting start, freshness, sums and storage are
-//! independent and read concurrently.
+//! inventory. The accounting start, table storage, and the tenant's state and
+//! SYSTEM principal are read concurrently; the sums and the object aggregate
+//! start once the state and principal they need are read, and both run
+//! under that one principal.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
-use vala_sql::queries::table_expiration;
 use vala_sql::queries::usage::{UsageBacklog, UsageCustody};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
@@ -91,7 +92,12 @@ impl<'s> UsageReports<'s> {
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
         let now = Utc::now();
-        let (accounting_start, (backlog, retained_from, batches), storage) = tokio::try_join!(
+        let catalog = self
+            .state
+            .bifrost
+            .catalog()
+            .ok_or_else(|| unavailable(&"no Bifrost catalog"))?;
+        let (accounting_start, (backlog, retained_from, batches, objects), tables) = tokio::try_join!(
             async {
                 custody
                     .accounting_start()
@@ -99,19 +105,32 @@ impl<'s> UsageReports<'s> {
                     .map_err(|error| unavailable(&error))
             },
             async {
-                let (backlog, retained_from) = self.tenant_state(tenant).await?;
-                let batches = self
-                    .rows(
+                let ((backlog, retained_from), system) =
+                    tokio::try_join!(self.tenant_state(tenant), self.system_principal(tenant))?;
+                let inventory = ObjectInventory::new(self.state).executed_by(system);
+                let (batches, objects) = tokio::try_join!(
+                    self.rows(
                         tenant,
+                        system,
                         query.granularity,
                         query.from.max(retained_from),
                         query.to,
-                    )
-                    .await?;
-                Ok((backlog, retained_from, batches))
+                    ),
+                    inventory.stored_bytes(tenant),
+                )?;
+                Ok((backlog, retained_from, batches, objects))
             },
-            self.storage(tenant),
+            async {
+                catalog
+                    .stored_bytes(tenant)
+                    .await
+                    .map_err(|error| unavailable(&error))
+            },
         )?;
+        let storage = UsageStorage {
+            stored_bytes: tables + objects,
+            measured_at: Utc::now(),
+        };
         let sums = fold(&batches)?;
         let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
         let buckets = sums
@@ -161,36 +180,26 @@ impl<'s> UsageReports<'s> {
         })
     }
 
-    /// What `tenant`'s data occupies now: its tables' live files and its
-    /// uploaded objects, measured concurrently.
+    /// `tenant`'s SYSTEM principal, read once per report so the sums and
+    /// the object aggregate both run under it.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the catalog
-    /// or a table cannot be read, and the object inventory's errors.
-    async fn storage(&self, tenant: DataTenantId) -> Result<UsageStorage, WyrdError> {
-        let catalog = self
-            .state
-            .bifrost
-            .catalog()
-            .ok_or_else(|| unavailable(&"no Bifrost catalog"))?;
-        let inventory = ObjectInventory::new(self.state);
-        let (tables, objects) = tokio::try_join!(
-            async {
-                catalog
-                    .stored_bytes(tenant)
-                    .await
-                    .map_err(|error| unavailable(&error))
-            },
-            inventory.stored_bytes(tenant),
-        )?;
-        Ok(UsageStorage {
-            stored_bytes: tables + objects,
-            measured_at: Utc::now(),
-        })
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
+    /// read, and the registry connection's error.
+    async fn system_principal(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<Option<PrincipalId>, WyrdError> {
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let system = system_principal_id(&mut conn)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        conn.commit().await.map_err(|error| unavailable(&error))?;
+        Ok(system.map(PrincipalId::new))
     }
 
     /// `tenant`'s recording backlog and the first hour its history still
-    /// serves, read in one transaction on its own RLS-bound connection.
+    /// serves, read in one statement on its own RLS-bound connection.
     ///
     /// The history bound is the start of the UTC day holding the cutoff Forge
     /// enforces for the tenant's usage table, its stored horizon or else the
@@ -213,16 +222,14 @@ impl<'s> UsageReports<'s> {
             .tenant_conn(tenant)
             .await
             .map_err(|error| unavailable(&error))?;
-        let backlog = UsageCustody::freshness(&mut conn, tenant)
-            .await
-            .map_err(|error| unavailable(&error))?;
-        let policy = table_expiration::stored_horizon(&mut conn, USAGE_HOURLY_TABLE)
-            .await
-            .map_err(|error| unavailable(&error))?;
-        let horizons = UsageHourlyTable::EXPIRATION.bounding_horizons(policy);
-        let cutoff = table_expiration::earliest_cutoff(&mut conn, &horizons)
-            .await
-            .map_err(|error| unavailable(&error))?;
+        let (backlog, cutoff) = UsageCustody::tenant_state(
+            &mut conn,
+            tenant,
+            USAGE_HOURLY_TABLE,
+            UsageHourlyTable::EXPIRATION,
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
         Ok((backlog, cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start)))
     }
@@ -230,7 +237,8 @@ impl<'s> UsageReports<'s> {
     /// `tenant`'s sums per `granularity` bucket and source over the hours in
     /// `[from, to)`, aggregated by one grouped query whose `hour_start`
     /// range prunes the table's daily partitions, under the tenant SYSTEM
-    /// principal granted only the usage table. A table the tenant never wrote
+    /// principal `system` granted only the usage table. A table the tenant
+    /// never wrote
     /// reads as no rows.
     ///
     /// Each delivered delta counts once by its delivery identity: a
@@ -240,12 +248,12 @@ impl<'s> UsageReports<'s> {
     /// `DISTINCT` keeps once.
     ///
     /// # Errors
-    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
-    /// principal or read authority is unavailable, and the query's own error
-    /// when it fails.
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the read
+    /// authority is unavailable, and the query's own error when it fails.
     async fn rows(
         &self,
         tenant: DataTenantId,
+        system: Option<PrincipalId>,
         granularity: UsageGranularity,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
@@ -254,19 +262,13 @@ impl<'s> UsageReports<'s> {
         if from >= to {
             return Ok(batches);
         }
-        let mut conn = self.state.registry_tenant_conn(tenant).await?;
-        let system = system_principal_id(&mut conn)
-            .await
-            .map_err(|error| unavailable(&error))?;
-        conn.commit().await.map_err(|error| unavailable(&error))?;
         let table = [TableRef::new(
             BifrostNamespace::Audit,
             UsageHourlyTable::NAME,
         )];
-        let read =
-            SystemReadAuthority::resolve(self.state, tenant, system.map(PrincipalId::new), &table)
-                .await
-                .map_err(|error| unavailable(&error))?;
+        let read = SystemReadAuthority::resolve(self.state, tenant, system, &table)
+            .await
+            .map_err(|error| unavailable(&error))?;
         let query = ScheduledQueryCaller::new(
             self.state.clone(),
             read.into_context(),
@@ -295,6 +297,7 @@ impl<'s> UsageReports<'s> {
                 params: vec![instant(from), instant(to)],
                 deadline_ms: Some(i64::try_from(budget.as_millis()).unwrap_or(i64::MAX)),
                 profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);

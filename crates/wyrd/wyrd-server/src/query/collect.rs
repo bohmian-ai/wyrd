@@ -207,6 +207,7 @@ impl QueryArguments {
             sql: self.sql.clone(),
             deadline_ms: self.deadline_ms.map(i64::from),
             profile: self.profile,
+            row_limit: None,
         }
     }
 }

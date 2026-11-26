@@ -18,7 +18,7 @@
 //!   unresolved
 //! - a node's receipt streams are discovered across tenants and epochs
 
-mod pg_tests {
+pub(crate) mod pg_tests {
     use std::sync::{Mutex, OnceLock};
     use std::thread::ThreadId;
 
@@ -47,7 +47,7 @@ mod pg_tests {
     struct StatementCapture(Mutex<Vec<(ThreadId, String)>>);
 
     /// Summaries of the statements one captured future executed.
-    struct StatementLog(Vec<String>);
+    pub(crate) struct StatementLog(Vec<String>);
 
     impl StatementLog {
         /// Runs `work` and returns its output with the statements it executed.
@@ -58,7 +58,7 @@ mod pg_tests {
         /// # Panics
         ///
         /// Panics when another global subscriber is already installed.
-        async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
+        pub(crate) async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
             let capture = STATEMENTS.get_or_init(|| {
                 let capture: &'static StatementCapture = Box::leak(Box::default());
                 tracing::subscriber::set_global_default(
@@ -79,7 +79,7 @@ mod pg_tests {
         }
 
         /// Counts executed statements whose summary starts with `prefix`.
-        fn count(&self, prefix: &str) -> usize {
+        pub(crate) fn count(&self, prefix: &str) -> usize {
             self.0
                 .iter()
                 .filter(|summary| summary.starts_with(prefix))

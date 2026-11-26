@@ -3,7 +3,7 @@ mod pg_tests {
 
     use uuid::Uuid;
     use vala_sql::queries::forge_catalog_operator::list_active_tables_for_operator;
-    use vala_sql::queries::olap_catalog::{get_by_fqn, upsert_table};
+    use vala_sql::queries::olap_catalog::{get_by_fqn, list_table_page, upsert_table};
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::{Attribution, PrincipalId};
@@ -124,6 +124,115 @@ mod pg_tests {
                 creator.sub_principal_id.as_uuid(),
                 creator.act_principal_id.as_uuid()
             )
+        );
+    }
+
+    /// A table page is one bounded index range: the tenant's own names in byte
+    /// order, narrowed by prefix, continued after the last name, capped by limit.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding, registration, page read, or plan read
+    /// fails, a page is not the expected names, or the plan skips the index.
+    #[tokio::test]
+    async fn table_page_is_one_bounded_tenant_range_in_byte_order() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let other = DataTenantId::new_v7();
+        fixture
+            .seed_additional_tenant_with_uuid(other, &format!("test-{}", other.as_uuid().simple()))
+            .await
+            .expect("seed tenant");
+        let mut foreign = TenantConn::acquire(fixture.app_pool(), other)
+            .await
+            .expect("foreign connection");
+        upsert_table(
+            &mut foreign,
+            &[1_u8; 16],
+            "bifrost.traces.another",
+            &[7_u8; 32],
+            &layout_fixture(),
+            Attribution::unresolved(),
+        )
+        .await
+        .expect("foreign registration");
+        foreign.commit().await.expect("commit foreign");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        // `Spans` sorts before `logs` in bytes, though not in a linguistic collation.
+        for (uid, fqn) in [
+            (2_u8, "bifrost.traces.spans"),
+            (3, "bifrost.traces.Spans"),
+            (4, "bifrost.traces.events"),
+            (5, "bifrost.logs.records"),
+            (6, "bifrost.tracesx.other"),
+        ] {
+            upsert_table(
+                &mut conn,
+                &[uid; 16],
+                fqn,
+                &[7_u8; 32],
+                &layout_fixture(),
+                Attribution::unresolved(),
+            )
+            .await
+            .expect("registration");
+        }
+        let names = |rows: Vec<vala_sql::row_types::olap_catalog::BifrostTableListingRow>| {
+            rows.into_iter().map(|row| row.fqn).collect::<Vec<_>>()
+        };
+        let first = names(
+            list_table_page(&mut conn, "bifrost.traces.", "", 2)
+                .await
+                .expect("first page"),
+        );
+        assert_eq!(first, ["bifrost.traces.Spans", "bifrost.traces.events"]);
+        let next = names(
+            list_table_page(&mut conn, "bifrost.traces.", "bifrost.traces.events", 2)
+                .await
+                .expect("next page"),
+        );
+        assert_eq!(
+            next,
+            ["bifrost.traces.spans"],
+            "the prefix excludes bifrost.tracesx and the other tenant"
+        );
+        let all = names(
+            list_table_page(&mut conn, "", "", 500)
+                .await
+                .expect("unbounded prefix"),
+        );
+        assert_eq!(
+            all,
+            [
+                "bifrost.logs.records",
+                "bifrost.traces.Spans",
+                "bifrost.traces.events",
+                "bifrost.traces.spans",
+                "bifrost.tracesx.other"
+            ]
+        );
+
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("disable sequential scans");
+        let plan: Vec<String> = sqlx::query_scalar(
+            r#"EXPLAIN SELECT fqn FROM vala.bifrost_tables
+                WHERE data_tenant_id = wyrd.current_tenant()
+                  AND fqn COLLATE "C" >= $1 AND fqn COLLATE "C" < $1 || chr(1114111)
+                  AND fqn COLLATE "C" > $2
+                ORDER BY fqn COLLATE "C" LIMIT $3"#,
+        )
+        .bind("bifrost.traces.")
+        .bind("")
+        .bind(101_i64)
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("plan");
+        let plan = plan.join("\n");
+        assert!(plan.contains("bifrost_tables_fqn_bytes_idx"), "{plan}");
+        assert!(
+            !plan.contains("Sort"),
+            "the index already orders the page: {plan}"
         );
     }
 }

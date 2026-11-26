@@ -33,6 +33,7 @@ fn request(sql: &str) -> BifrostQueryRequest {
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
         profile: false,
+        row_limit: None,
     }
 }
 
@@ -2282,5 +2283,80 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
         }
     }
     cluster.shutdown().await?;
+    Ok(())
+}
+
+/// One table-listing page is one bounded catalog statement.
+///
+/// With three datasets under one prefix, `GET /v1/bifrost/tables` with that
+/// prefix and `limit=2` returns the first two in name order, and the page
+/// after the last of them returns the third. Each page executes exactly one
+/// statement against `vala.bifrost_tables` inside its handler, apart from the
+/// tenant binding and transaction control, and that statement carries the
+/// `LIMIT`.
+///
+/// # Errors
+/// Returns the server, bootstrap or request failure.
+///
+/// # Panics
+/// Panics when a page exceeds its limit, its order differs, or a page runs
+/// other than one bounded catalog statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourneyError> {
+    use super::expiration::{admin, call, register};
+    use axum::http::StatusCode;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["bifrost.table.list"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "table-page-admin").await?;
+    let prefix = format!("listed_{}_", uuid::Uuid::now_v7().simple());
+    let names = (0..3)
+        .map(|index| format!("{prefix}{index}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        register(&server, &jwt, name).await?;
+    }
+    let fqn = |name: &str| format!("bifrost.datasets.{name}");
+
+    let mut pages = Vec::new();
+    for after in [None, Some(fqn(&names[1]))] {
+        let after = after
+            .map(|after| format!("&after={after}"))
+            .unwrap_or_default();
+        let uri = format!("/v1/bifrost/tables?prefix=bifrost.datasets.{prefix}&limit=2{after}");
+        statements.take();
+        let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let catalog = statements.take_touching(&["vala.bifrost_tables"]);
+        assert_eq!(
+            catalog.len(),
+            1,
+            "one catalog statement per page: {catalog:?}"
+        );
+        assert!(
+            catalog[0].1.contains("LIMIT"),
+            "the page is bounded: {catalog:?}"
+        );
+        pages.push(
+            page.as_array()
+                .ok_or("a page is an array")?
+                .iter()
+                .map(|table| {
+                    format!(
+                        "{}.{}",
+                        table["namespace"].as_str().unwrap_or_default(),
+                        table["name"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        pages,
+        vec![vec![fqn(&names[0]), fqn(&names[1])], vec![fqn(&names[2])]],
+        "pages follow name order within the prefix"
+    );
+    server.shutdown().await?;
     Ok(())
 }

@@ -44,7 +44,9 @@ SELECT b.id, b.role_id, r.name AS role_name, r.permissions AS role_operations,
 ";
 
 /// Lists the bindings of the named roles at any of the given exact scopes,
-/// with each Service account's kind, in one statement.
+/// with each Service account's kind, in one statement. The scopes match on
+/// their canonical text `scope_key`, whose leakproof `text` equality lets
+/// the scope index serve the read under row-level security.
 const LIST_SCOPE_BINDINGS_SQL: &str = r"
 SELECT b.id, b.role_id, r.name AS role_name, r.permissions AS role_operations,
        b.user_id, b.service_account_id, b.group_id, b.scope, b.source,
@@ -54,7 +56,7 @@ SELECT b.id, b.role_id, r.name AS role_name, r.permissions AS role_operations,
   LEFT JOIN wyrd.auth_service_accounts s
     ON s.data_tenant_id = b.data_tenant_id AND s.id = b.service_account_id
    AND s.principal_kind <> 'system'
- WHERE b.scope = ANY($1::jsonb[]) AND r.name = ANY($2::text[])
+ WHERE b.scope_key = ANY($1::jsonb[]::text[]) AND r.name = ANY($2::text[])
  ORDER BY b.id
 ";
 
@@ -567,6 +569,109 @@ fn decode_source(source: &str) -> Result<RoleSource, sqlx::Error> {
         other => Err(sqlx::Error::Decode(
             format!("unknown role binding source {other:?}").into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::{Value, json};
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::LIST_SCOPE_BINDINGS_SQL;
+
+    /// An asset's access list reads only the bindings at its scopes: under
+    /// the tenant policy, with 60,000 analyzed bindings at other scopes, the
+    /// bindings scan is a lookup on `auth_role_bindings_by_scope`, and the
+    /// read returns exactly the asked-for scope's binding.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding, `EXPLAIN` or the read
+    /// fails, or the plan reads bindings other than through the scope index.
+    #[tokio::test]
+    async fn an_access_list_reads_only_its_scopes_however_many_bindings_the_tenant_holds() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let mut seed = superuser.begin().await.expect("seed transaction");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        let role = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+             VALUES ($1, $2, 'analytics-reader', '[]')",
+        )
+        .bind(role)
+        .bind(tenant)
+        .execute(&mut *seed)
+        .await
+        .expect("role seed");
+        sqlx::query(
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, service_account_id, scope, source)
+             SELECT $1, gen_random_uuid(), $2, gen_random_uuid(),
+                    jsonb_build_object('analytics', gen_random_uuid()), 'direct'
+               FROM generate_series(1, 60000)",
+        )
+        .bind(tenant)
+        .bind(role)
+        .execute(&mut *seed)
+        .await
+        .expect("bindings seed");
+        let scope = json!({"analytics": Uuid::now_v7()});
+        sqlx::query(
+            "INSERT INTO wyrd.auth_role_bindings
+                 (data_tenant_id, id, role_id, service_account_id, scope, source)
+             VALUES ($1, gen_random_uuid(), $2, gen_random_uuid(), $3, 'direct')",
+        )
+        .bind(tenant)
+        .bind(role)
+        .bind(Json(&scope))
+        .execute(&mut *seed)
+        .await
+        .expect("asked-for binding seed");
+        seed.commit().await.expect("seed commits");
+        sqlx::query("ANALYZE wyrd.auth_role_bindings, wyrd.auth_roles")
+            .execute(&superuser)
+            .await
+            .expect("bindings analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {LIST_SCOPE_BINDINGS_SQL}"
+        )))
+        .bind([Json(&scope)])
+        .bind(["analytics-reader"])
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("access list explains");
+        let mut scans = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Relation Name"] == "auth_role_bindings" {
+                scans.push(node["Index Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        assert_eq!(
+            scans,
+            [Value::from("auth_role_bindings_by_scope")],
+            "{plan}"
+        );
+
+        let scopes: Vec<(Json<Value>,)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT scope FROM ({LIST_SCOPE_BINDINGS_SQL}) AS listed"
+        )))
+        .bind([Json(&scope)])
+        .bind(["analytics-reader"])
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("access list reads");
+        assert_eq!(scopes, [(Json(scope),)]);
     }
 }
 

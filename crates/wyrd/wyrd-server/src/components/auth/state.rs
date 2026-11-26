@@ -122,21 +122,45 @@ impl ServerAuth {
     /// [`CONFIRM_INTERVAL`](wyrd_auth::authority::CONFIRM_INTERVAL), which
     /// bounds propagation when a notification is missed and is the only
     /// renewal of a snapshot's freshness. Requests never renew it.
+    ///
+    /// A Card listener drops cached workload root graphs of the tenant a
+    /// Card change names, and every graph on a reset or a payload naming no
+    /// tenant; graphs serve only while it listens.
+    ///
+    /// The same notification evicts the tokens gateway ingress exchanged for
+    /// the named tenant's API keys from `api_keys`; a malformed notification
+    /// or a listener reset evicts them all, so a committed credential or
+    /// scope change never waits for an exchanged token's reuse window.
     pub(crate) fn refresh_worker(
         &self,
         postgres: &wyrd_sql::WyrdPostgres,
         shutdown: tokio_util::sync::CancellationToken,
+        api_keys: Arc<crate::components::gateway::GatewayApiKeys>,
     ) -> crate::state::EngineWorker {
         let postgres = postgres.clone();
         let authority = Arc::clone(&self.authority);
         (
             "authorization_cache",
             Box::pin(async move {
-                let listener = postgres.listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL);
-                let listen = listener.watch(
+                let listener = postgres
+                    .listener(wyrd_sql::queries::auth::AUTHORIZATION_CHANNEL)
+                    .with_channel(crate::components::gateway::CARD_CHANNEL);
+                let listen = listener.watch_channels(
                     shutdown.clone(),
-                    |_| {},
-                    |payload| authority.notify(payload),
+                    |live| {
+                        api_keys.evict_all();
+                        authority.cards_listening(live);
+                    },
+                    |channel, payload| {
+                        if channel == crate::components::gateway::CARD_CHANNEL {
+                            authority.cards_changed(payload);
+                            return;
+                        }
+                        match authority.notify(payload) {
+                            Some(tenant) => api_keys.evict_tenant(tenant, false),
+                            None => api_keys.evict_all(),
+                        }
+                    },
                 );
                 let confirm = async {
                     let mut ticks = tokio::time::interval(wyrd_auth::authority::CONFIRM_INTERVAL);

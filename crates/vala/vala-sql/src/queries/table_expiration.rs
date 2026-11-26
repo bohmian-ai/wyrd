@@ -20,26 +20,45 @@ pub struct RegisteredTableExpiration {
     pub policy: Option<TableExpirationPolicy>,
 }
 
-/// Lists every active registered table of the bound tenant with its stored
-/// policy, ordered by name, in one statement.
+/// Lists one page of the bound tenant's active registered tables that may
+/// expire, with each stored policy, ordered by name, in one statement.
+///
+/// A table may expire when its name is one of `builtins` or starts with
+/// `prefix` (the caller-registered namespace); both predicates run in SQL
+/// before the page limit, so a page never needs a follow-up read. The page
+/// resumes strictly after `after` (empty for the first page) and holds at
+/// most `limit` rows. Both sides seek from the cursor: the registration walk
+/// uses the active-row `(data_tenant_id, fqn)` index, and the joined policy
+/// scan repeats the cursor bound so it does not read the policies of earlier
+/// pages.
 ///
 /// # Errors
 ///
 /// Returns [`SqlError`] when the query fails or a stored row does not decode.
-pub async fn list_registered(
+pub async fn list_expirable_page(
     conn: &mut TenantConn<'_>,
+    builtins: &[String],
+    prefix: &str,
+    after: &str,
+    limit: i64,
 ) -> Result<Vec<RegisteredTableExpiration>, SqlError> {
     let rows: Vec<PolicyRow> = sqlx::query_as(
         r"
         SELECT t.fqn, p.horizon_amount, p.horizon_unit, p.updated_at
           FROM vala.bifrost_tables t
           LEFT JOIN vala.table_expiration_policies p
-            ON p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn
-         WHERE t.data_tenant_id = $1 AND t.status = 'active'
+            ON p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn AND p.fqn > $4
+         WHERE t.data_tenant_id = $1 AND t.status = 'active' AND t.fqn > $4
+           AND (t.fqn = ANY($2::text[]) OR starts_with(t.fqn, $3))
          ORDER BY t.fqn
+         LIMIT $5
         ",
     )
     .bind(conn.data_tenant_id().as_uuid())
+    .bind(builtins)
+    .bind(prefix)
+    .bind(after)
+    .bind(limit)
     .fetch_all(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)?;
@@ -76,7 +95,9 @@ pub async fn get_registered(
     row.map(PolicyRow::decode).transpose()
 }
 
-/// Stores `horizon` as the bound tenant's policy for one active table.
+/// Stores `horizon` as the bound tenant's policy for one active table, in
+/// one statement that locks the table's registration row for the rest of the
+/// caller's transaction.
 ///
 /// `PostgreSQL` stamps `updated_at` with `statement_timestamp()`. Returns
 /// `None`, writing nothing, when the tenant has no active table of that name.
@@ -91,11 +112,14 @@ pub async fn put(
 ) -> Result<Option<TableExpirationPolicy>, SqlError> {
     let row: Option<(DateTime<Utc>,)> = sqlx::query_as(
         r"
+        WITH t AS (
+            SELECT data_tenant_id, fqn FROM vala.bifrost_tables
+             WHERE data_tenant_id = $1 AND fqn = $2 AND status = 'active'
+               FOR UPDATE
+        )
         INSERT INTO vala.table_expiration_policies
                (data_tenant_id, fqn, horizon_amount, horizon_unit, updated_at)
-        SELECT t.data_tenant_id, t.fqn, $3, $4, statement_timestamp()
-          FROM vala.bifrost_tables t
-         WHERE t.data_tenant_id = $1 AND t.fqn = $2 AND t.status = 'active'
+        SELECT t.data_tenant_id, t.fqn, $3, $4, statement_timestamp() FROM t
         ON CONFLICT (data_tenant_id, fqn) DO UPDATE
            SET horizon_amount = EXCLUDED.horizon_amount,
                horizon_unit   = EXCLUDED.horizon_unit,
@@ -120,21 +144,35 @@ pub async fn put(
     }))
 }
 
-/// Removes the bound tenant's policy for one table; a missing row is a no-op.
+/// Removes the bound tenant's policy for one active table, in one statement
+/// that locks the table's registration row for the rest of the caller's
+/// transaction; a table with no policy is a no-op.
+///
+/// Returns `false`, removing nothing, when the tenant has no active table of
+/// that name.
 ///
 /// # Errors
 ///
 /// Returns [`SqlError`] when the statement fails.
-pub async fn clear(conn: &mut TenantConn<'_>, fqn: &str) -> Result<(), SqlError> {
-    sqlx::query(
-        "DELETE FROM vala.table_expiration_policies WHERE data_tenant_id = $1 AND fqn = $2",
+pub async fn clear(conn: &mut TenantConn<'_>, fqn: &str) -> Result<bool, SqlError> {
+    sqlx::query_scalar(
+        r"
+        WITH t AS (
+            SELECT data_tenant_id, fqn FROM vala.bifrost_tables
+             WHERE data_tenant_id = $1 AND fqn = $2 AND status = 'active'
+               FOR UPDATE
+        ), gone AS (
+            DELETE FROM vala.table_expiration_policies p USING t
+             WHERE p.data_tenant_id = t.data_tenant_id AND p.fqn = t.fqn
+        )
+        SELECT EXISTS (SELECT 1 FROM t)
+        ",
     )
     .bind(conn.data_tenant_id().as_uuid())
     .bind(fqn)
-    .execute(&mut **conn.transaction())
+    .fetch_one(&mut **conn.transaction())
     .await
-    .map_err(SqlError::from)?;
-    Ok(())
+    .map_err(SqlError::from)
 }
 
 /// Reads the bound tenant's stored horizon for one table, without locking.

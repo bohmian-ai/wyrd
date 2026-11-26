@@ -2,23 +2,19 @@
 //!
 //! A server admits Gateway calls against memory and, off the request path,
 //! writes what it charged and reads every other server's contribution on one
-//! tenant transaction: [`sync_gateway_usage`]. Window and concurrency rows
-//! are absolute per server, and ledger entries are fenced by their unique
-//! indexes, so a retried or uncertain write never adds a charge twice and no
-//! server overwrites another's usage. FORCE RLS is the tenant boundary, so
-//! statements carry no tenant-only predicate.
-//!
-//! During a rolling deployment the previous release still charges its
-//! shared counters and leases (`gateway_limit_windows`,
-//! `gateway_call_leases`); the shared view counts them beside other
-//! servers' rows, and that release's admission counts this one's rows
-//! (migration `20261111000001`), so each side sees the other's usage once.
+//! tenant transaction: [`sync_gateway_usage`]. Window, concurrency and
+//! budget spend rows are absolute per server, so a retried or uncertain write
+//! replaces its own totals rather than adding to them and no server
+//! overwrites another's usage. No row names a call: per-call cost lives in
+//! Bifrost. FORCE RLS is the tenant boundary, so statements carry no
+//! tenant-only predicate.
 // raw-query grep allowlist: the usage tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 use sqlx::Error;
+use sqlx::types::Json;
 use uuid::Uuid;
+use wyrd_spec::gateway::GatewayPolicySubject;
 
 use crate::TenantConn;
 
@@ -44,32 +40,20 @@ pub struct GatewayUsageConcurrency {
     pub active: i64,
 }
 
-/// One budget reservation ledger entry to append.
-#[derive(Debug, Clone)]
-pub struct GatewayUsageEntry {
-    /// Entry identity.
-    pub entry_id: Uuid,
-    /// Logical call the entry belongs to.
-    pub call_id: Uuid,
-    /// `budget_reservation_created` or `budget_reservation_settled`.
-    pub kind: &'static str,
-    /// The complete ledger document.
-    pub entry: Value,
-}
-
-/// Committed spend of one budget subject in one period.
+/// Spend of one budget subject in one period: one server's absolute total
+/// when written, other servers' summed total when read.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct GatewayBudgetSpend {
-    /// Budget subject JSON, as reservations store it.
-    pub subject: Value,
-    /// RFC 3339 period start, as reservations store it.
-    pub period_start: String,
-    /// RFC 3339 period end, as reservations store it.
-    pub period_end: String,
-    /// Settled actual cost plus unsettled reserved cost, as decimal text.
+    /// Budget subject.
+    pub subject: Json<GatewayPolicySubject>,
+    /// Period start.
+    pub period_start: DateTime<Utc>,
+    /// Period end.
+    pub period_end: DateTime<Utc>,
+    /// Reserved cost of unsettled calls plus actual cost of settled ones, as
+    /// exact decimal text.
     pub spend: String,
 }
-
 /// One server's usage to persist.
 #[derive(Debug)]
 pub struct GatewayUsageWrite<'a> {
@@ -84,8 +68,13 @@ pub struct GatewayUsageWrite<'a> {
     pub concurrency: &'a [GatewayUsageConcurrency],
     /// How long a concurrency row counts unless renewed, in seconds.
     pub concurrency_lease_seconds: f64,
-    /// Ledger entries to append; a replay appends nothing.
-    pub entries: &'a [GatewayUsageEntry],
+    /// The server's absolute spend per budget period; each replaces its
+    /// row, never adding to it.
+    pub spend: &'a [GatewayBudgetSpend],
+    /// Whether to write at all: `false` only reads the shared view, so a
+    /// read prompted by another server's change neither rewrites rows nor
+    /// renews leases.
+    pub publish: bool,
 }
 
 /// Every other server's usage and the committed budget spend.
@@ -95,9 +84,13 @@ pub struct GatewayUsageView {
     pub windows: Vec<GatewayUsageWindow>,
     /// Other servers' unexpired running calls, summed per limit.
     pub concurrency: Vec<GatewayUsageConcurrency>,
-    /// Spend of every budget period that has not ended, every server's
-    /// committed reservations included.
+    /// Other servers' spend of every budget period that has not ended,
+    /// summed.
     pub spend: Vec<GatewayBudgetSpend>,
+    /// This server's own persisted spend of every budget period that has
+    /// not ended, which a process that forgot a tenant reads back rather
+    /// than later overwriting it with a smaller total.
+    pub own: Vec<GatewayBudgetSpend>,
 }
 
 /// Replaces the server's window rows with its absolute totals.
@@ -139,13 +132,21 @@ const UPSERT_CONCURRENCY_SQL: &str = r"
         expires_at = EXCLUDED.expires_at
 ";
 
-/// Appends reservation entries; the reservation fences make a replay a no-op.
-const INSERT_ENTRIES_SQL: &str = r"
-    INSERT INTO wyrd.gateway_accounting_entries (data_tenant_id, entry_id, call_id, kind, entry)
-    SELECT $1, u.entry_id, u.call_id, u.kind, u.entry
-      FROM UNNEST($2::uuid[], $3::uuid[], $4::text[], $5::jsonb[])
-           AS u(entry_id, call_id, kind, entry)
-    ON CONFLICT DO NOTHING
+/// Replaces the server's spend totals.
+const UPSERT_SPEND_SQL: &str = r"
+    INSERT INTO wyrd.gateway_usage_spend AS s (
+        data_tenant_id, subject, period_start, period_end, server_id, spend
+    )
+    SELECT $1, u.subject, u.period_start, u.period_end, $2, u.spend::numeric
+      FROM UNNEST($3::jsonb[], $4::timestamptz[], $5::timestamptz[], $6::text[])
+           AS u(subject, period_start, period_end, spend)
+    ON CONFLICT (data_tenant_id, subject, period_start, period_end, server_id)
+    DO UPDATE SET spend = EXCLUDED.spend
+";
+
+/// Prunes spend of ended periods, which no admission reads.
+const PRUNE_SPEND_SQL: &str = r"
+    DELETE FROM wyrd.gateway_usage_spend WHERE period_end <= statement_timestamp()
 ";
 
 /// Other servers' window totals: every other current server's rows plus the
@@ -182,33 +183,24 @@ const CONCURRENCY_SQL: &str = r"
      GROUP BY limit_key
 ";
 
-/// Committed spend per budget subject and unfinished period: settled actual
-/// cost, or reserved cost while unsettled.
-// ponytail: scans the tenant's reservations of unfinished periods each
-// refresh; keep a per-period spend row if reservation volume makes it slow.
+/// Other servers' spend per budget subject and unfinished period.
 const SPEND_SQL: &str = r"
-    SELECT c.entry -> 'budget_reservation_created' -> 'subject' AS subject,
-           c.entry -> 'budget_reservation_created' ->> 'period_start' AS period_start,
-           c.entry -> 'budget_reservation_created' ->> 'period_end' AS period_end,
-           SUM(COALESCE(
-               (s.entry -> 'budget_reservation_settled' ->> 'actual_cost')::numeric,
-               (c.entry -> 'budget_reservation_created' ->> 'reserved_cost')::numeric
-           ))::text AS spend
-      FROM wyrd.gateway_accounting_entries c
-      LEFT JOIN wyrd.gateway_accounting_entries s
-        ON s.data_tenant_id = c.data_tenant_id
-       AND s.kind = 'budget_reservation_settled'
-       AND s.entry -> 'budget_reservation_settled' ->> 'reservation_id'
-         = c.entry -> 'budget_reservation_created' ->> 'reservation_id'
-     WHERE c.kind = 'budget_reservation_created'
-       AND (c.entry -> 'budget_reservation_created' ->> 'period_end')::timestamptz
-           > statement_timestamp()
-     GROUP BY 1, 2, 3
+    SELECT subject, period_start, period_end, SUM(spend)::text AS spend
+      FROM wyrd.gateway_usage_spend
+     WHERE server_id <> $1 AND period_end > statement_timestamp()
+     GROUP BY subject, period_start, period_end
 ";
 
-/// Persists one server's usage and reads every other server's on the
-/// caller's transaction; the caller commits, and only a committed result is
-/// a shared view that includes this write.
+/// This server's own spend per unfinished budget period.
+const OWN_SPEND_SQL: &str = r"
+    SELECT subject, period_start, period_end, spend::text AS spend
+      FROM wyrd.gateway_usage_spend
+     WHERE server_id = $1 AND period_end > statement_timestamp()
+";
+
+/// Persists one server's usage, unless the write does not publish, and reads
+/// every other server's on the caller's transaction; the caller commits, and
+/// only a committed result is a shared view that includes this write.
 ///
 /// # Errors
 /// Returns the SQLx error of the first statement Postgres rejects.
@@ -216,6 +208,36 @@ pub async fn sync_gateway_usage(
     conn: &mut TenantConn<'_>,
     write: &GatewayUsageWrite<'_>,
 ) -> Result<GatewayUsageView, Error> {
+    if write.publish {
+        publish(conn, write).await?;
+    }
+    let tx = conn.transaction();
+    Ok(GatewayUsageView {
+        windows: sqlx::query_as(WINDOWS_SQL)
+            .bind(write.server_id)
+            .bind(write.window_floor)
+            .fetch_all(&mut **tx)
+            .await?,
+        concurrency: sqlx::query_as(CONCURRENCY_SQL)
+            .bind(write.server_id)
+            .fetch_all(&mut **tx)
+            .await?,
+        spend: sqlx::query_as(SPEND_SQL)
+            .bind(write.server_id)
+            .fetch_all(&mut **tx)
+            .await?,
+        own: sqlx::query_as(OWN_SPEND_SQL)
+            .bind(write.server_id)
+            .fetch_all(&mut **tx)
+            .await?,
+    })
+}
+
+/// Writes one server's absolute totals and prunes rows no admission reads.
+///
+/// # Errors
+/// Returns the SQLx error of the first statement Postgres rejects.
+async fn publish(conn: &mut TenantConn<'_>, write: &GatewayUsageWrite<'_>) -> Result<(), Error> {
     let tenant = conn.data_tenant_id().as_uuid();
     let tx = conn.transaction();
     if !write.windows.is_empty() {
@@ -271,32 +293,29 @@ pub async fn sync_gateway_usage(
             .execute(&mut **tx)
             .await?;
     }
-    if !write.entries.is_empty() {
-        sqlx::query(INSERT_ENTRIES_SQL)
+    if !write.spend.is_empty() {
+        sqlx::query(UPSERT_SPEND_SQL)
             .bind(tenant)
-            .bind(write.entries.iter().map(|e| e.entry_id).collect::<Vec<_>>())
-            .bind(write.entries.iter().map(|e| e.call_id).collect::<Vec<_>>())
-            .bind(write.entries.iter().map(|e| e.kind).collect::<Vec<_>>())
+            .bind(write.server_id)
+            .bind(write.spend.iter().map(|s| &s.subject).collect::<Vec<_>>())
             .bind(
                 write
-                    .entries
+                    .spend
                     .iter()
-                    .map(|e| e.entry.clone())
+                    .map(|s| s.period_start)
+                    .collect::<Vec<_>>(),
+            )
+            .bind(write.spend.iter().map(|s| s.period_end).collect::<Vec<_>>())
+            .bind(
+                write
+                    .spend
+                    .iter()
+                    .map(|s| s.spend.as_str())
                     .collect::<Vec<_>>(),
             )
             .execute(&mut **tx)
             .await?;
     }
-    Ok(GatewayUsageView {
-        windows: sqlx::query_as(WINDOWS_SQL)
-            .bind(write.server_id)
-            .bind(write.window_floor)
-            .fetch_all(&mut **tx)
-            .await?,
-        concurrency: sqlx::query_as(CONCURRENCY_SQL)
-            .bind(write.server_id)
-            .fetch_all(&mut **tx)
-            .await?,
-        spend: sqlx::query_as(SPEND_SQL).fetch_all(&mut **tx).await?,
-    })
+    sqlx::query(PRUNE_SPEND_SQL).execute(&mut **tx).await?;
+    Ok(())
 }

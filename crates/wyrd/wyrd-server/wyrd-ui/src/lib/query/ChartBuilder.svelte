@@ -3,11 +3,25 @@
   builder that edits only chart-definition fields. Nothing is re-queried or
   re-aggregated: the chart plots the rows as returned.
 -->
-<script lang="ts">
-  import { Chart, type QueryParam, type QueryResult } from 'wyrd-ai-ui';
+<script lang="ts" module>
   import type { ExampleChart } from '$lib/query-host';
 
-  let { sql, params, result, start, title }: { sql: string; params: readonly QueryParam[]; result: QueryResult; start?: ExampleChart; title?: string } = $props();
+  /** What the builder edits: the chart's type, axes, unit and title. */
+  export type ChartSettings = { type: ExampleChart['type']; x?: string; y: string[]; series?: string; unit: string; title: string };
+</script>
+
+<script lang="ts">
+  import { Chart, type QueryParam, type QueryResult } from 'wyrd-ai-ui';
+
+  /** `chart` is bindable so the host keeps the settings while this view is closed; unset, they start from `start`. */
+  let {
+    sql,
+    params,
+    result,
+    start,
+    title,
+    chart = $bindable()
+  }: { sql: string; params: readonly QueryParam[]; result: QueryResult; start?: ExampleChart; title?: string; chart?: ChartSettings } = $props();
 
   const TYPES = [
     ['timeseries', 'Time series'],
@@ -22,29 +36,31 @@
   const textCols = $derived(result.columns.filter((c) => !NUMERIC.test(c.data_type) && !TIME.test(c.data_type)).map((c) => c.name));
 
   /** The example's chart when its columns came back, else a bar of the first text and number columns. */
-  function initial(): { type: ExampleChart['type']; x?: string; y: string[]; series?: string; unit: string; title: string } {
+  function initial(): ChartSettings {
     const names = result.columns.map((c) => c.name);
     if (start && (!start.x || names.includes(start.x)) && (start.y ?? []).every((y) => names.includes(y)))
       return { type: start.type, x: start.x, y: [...(start.y ?? [])], series: start.series, unit: start.unit ?? '', title: title ?? '' };
     if (!numericCols.length) return { type: 'table', y: [], unit: '', title: title ?? '' };
     return { type: 'bar', x: textCols[0] ?? names[0], y: numericCols.slice(0, 1), unit: '', title: title ?? '' };
   }
-  let chart = $state(initial());
+  // svelte-ignore state_referenced_locally: the settings start once, from the result first shown
+  if (!chart) chart = initial();
+  const settings = $derived(chart ?? initial());
 
   function setType(type: ExampleChart['type']) {
     const x = type === 'timeseries' ? timeCols[0] : (textCols[0] ?? result.columns[0]?.name);
-    chart = { ...chart, type, x, y: chart.y.length ? (type === 'stat' ? chart.y.slice(0, 1) : chart.y) : numericCols.slice(0, 1) };
+    chart = { ...settings, type, x, y: settings.y.length ? (type === 'stat' ? settings.y.slice(0, 1) : settings.y) : numericCols.slice(0, 1) };
   }
   function toggleY(name: string) {
-    const y = chart.y.includes(name) ? chart.y.filter((n) => n !== name) : [...chart.y, name];
-    if (y.length) chart = { ...chart, y: chart.type === 'stat' ? [name] : y };
+    const y = settings.y.includes(name) ? settings.y.filter((n) => n !== name) : [...settings.y, name];
+    if (y.length) chart = { ...settings, y: settings.type === 'stat' ? [name] : y };
   }
   /** The chart definition: only the fields its type allows. */
   const input = $derived.by(() => {
-    const common = { sql, ...(chart.title ? { title: chart.title } : {}), ...(chart.unit ? { unit: chart.unit } : {}) };
-    if (chart.type === 'timeseries') return { type: 'timeseries' as const, ...common, x: chart.x ?? '', y: chart.y, ...(chart.series ? { series: chart.series } : {}) };
-    if (chart.type === 'bar') return { type: 'bar' as const, ...common, x: chart.x ?? '', y: chart.y };
-    if (chart.type === 'stat') return { type: 'stat' as const, ...common, y: chart.y.slice(0, 1) };
+    const common = { sql, ...(settings.title ? { title: settings.title } : {}), ...(settings.unit ? { unit: settings.unit } : {}) };
+    if (settings.type === 'timeseries') return { type: 'timeseries' as const, ...common, x: settings.x ?? '', y: settings.y, ...(settings.series ? { series: settings.series } : {}) };
+    if (settings.type === 'bar') return { type: 'bar' as const, ...common, x: settings.x ?? '', y: settings.y };
+    if (settings.type === 'stat') return { type: 'stat' as const, ...common, y: settings.y.slice(0, 1) };
     return { type: 'table' as const, ...common };
   });
 </script>
@@ -60,8 +76,8 @@
         {#each TYPES as [type, label] (type)}
           <button
             type="button"
-            class:on={chart.type === type}
-            aria-pressed={chart.type === type}
+            class:on={settings.type === type}
+            aria-pressed={settings.type === type}
             disabled={(type === 'timeseries' && !timeCols.length) || (type !== 'table' && !numericCols.length)}
             title={type === 'timeseries' && !timeCols.length ? 'Needs a Timestamp column' : type !== 'table' && !numericCols.length ? 'Needs a numeric column' : undefined}
             onclick={() => setType(type)}>{label}</button
@@ -69,20 +85,20 @@
         {/each}
       </div>
     </fieldset>
-    {#if chart.type === 'timeseries' || chart.type === 'bar'}
-      <label><span class="h">X axis</span><select bind:value={chart.x}>{#each chart.type === 'timeseries' ? timeCols : result.columns.map((c) => c.name) as c (c)}<option>{c}</option>{/each}</select></label>
+    {#if settings.type === 'timeseries' || settings.type === 'bar'}
+      <label><span class="h">X axis</span><select bind:value={() => settings.x, (x) => (chart = { ...settings, x })}>{#each settings.type === 'timeseries' ? timeCols : result.columns.map((c) => c.name) as c (c)}<option>{c}</option>{/each}</select></label>
     {/if}
-    {#if chart.type !== 'table'}
+    {#if settings.type !== 'table'}
       <fieldset>
-        <legend class="h">{chart.type === 'stat' ? 'Value' : 'Y axis'}</legend>
-        {#each numericCols as c (c)}<label class="opt"><input type={chart.type === 'stat' ? 'radio' : 'checkbox'} name="y" checked={chart.y.includes(c)} onchange={() => toggleY(c)} />{c}</label>{/each}
+        <legend class="h">{settings.type === 'stat' ? 'Value' : 'Y axis'}</legend>
+        {#each numericCols as c (c)}<label class="opt"><input type={settings.type === 'stat' ? 'radio' : 'checkbox'} name="y" checked={settings.y.includes(c)} onchange={() => toggleY(c)} />{c}</label>{/each}
       </fieldset>
     {/if}
-    {#if chart.type === 'timeseries'}
-      <label><span class="h">Series</span><select bind:value={chart.series}><option value={undefined}>None</option>{#each textCols as c (c)}<option>{c}</option>{/each}</select></label>
+    {#if settings.type === 'timeseries'}
+      <label><span class="h">Series</span><select bind:value={() => settings.series, (series) => (chart = { ...settings, series })}><option value={undefined}>None</option>{#each textCols as c (c)}<option>{c}</option>{/each}</select></label>
     {/if}
-    <label><span class="h">Unit</span><input class="mono" bind:value={chart.unit} placeholder="ms, tokens…" /></label>
-    <label><span class="h">Title</span><input bind:value={chart.title} /></label>
+    <label><span class="h">Unit</span><input class="mono" bind:value={() => settings.unit, (unit) => (chart = { ...settings, unit })} placeholder="ms, tokens…" /></label>
+    <label><span class="h">Title</span><input bind:value={() => settings.title, (title) => (chart = { ...settings, title })} /></label>
     <p class="vs">Plots the rows above as returned; nothing is re-queried or re-aggregated.</p>
   </form>
 </div>

@@ -28,10 +28,12 @@
     type QueryView,
     type Workbench
   } from '$lib/query-host';
-  import ChartBuilder from './ChartBuilder.svelte';
+  import ChartBuilder, { type ChartSettings } from './ChartBuilder.svelte';
   import ProfileView from './ProfileView.svelte';
   import SchemaBrowser from './SchemaBrowser.svelte';
   import SqlEditor from './SqlEditor.svelte';
+
+  type BindType = 'string' | 'number' | 'boolean' | 'null';
 
   /** What the last Run answered: its request and result, or its refusal. */
   type Ran = { run?: { sql: string; params: readonly QueryParam[]; limit: number }; result?: QueryResult; problem?: Problem } | null | undefined;
@@ -78,6 +80,8 @@
     sql = next.sql;
     binds = rangeBinds(next.sql, [], range);
     ranged = true;
+    types = [];
+    chart = undefined;
     describeQueried();
     sync();
   }
@@ -93,19 +97,23 @@
     ranged = true;
     sync();
   }
-  /** One bind edited: it keeps its type when the text still reads as that type. */
-  function editBind(at: number, text: string) {
-    const before = shownBinds[at];
-    const value: QueryParam =
-      typeof before === 'number' && text.trim() !== '' && Number.isFinite(Number(text))
-        ? Number(text)
-        : typeof before === 'boolean' && (text === 'true' || text === 'false')
-          ? text === 'true'
-          : before === null && text === ''
-            ? null
-            : text;
-    binds = shownBinds.map((each, index) => (index === at ? value : each));
+  /** Each bind's chosen type: its value's, until the reader picks another; an emptied number stays a number. */
+  let types = $state<BindType[]>([]);
+  const typeOf = (value: QueryParam): BindType => (value === null ? 'null' : typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : 'string');
+  const shownTypes = $derived(shownBinds.map((value, at) => (value === null && types[at] ? types[at] : typeOf(value))));
+  /** `text` as a `type` bind: a number from its digits (empty is null), a boolean from `true`, null for null. */
+  const typed = (text: string, type: BindType): QueryParam =>
+    type === 'string' ? text : type === 'number' ? (text.trim() === '' || !Number.isFinite(Number(text)) ? null : Number(text)) : type === 'boolean' ? text === 'true' : null;
+  /** One bind edited, as text or as a new type; the URL follows without reading anything. */
+  function editBind(at: number, text: string, type = shownTypes[at]) {
+    types = shownTypes.map((each, index) => (index === at ? type : each));
+    binds = shownBinds.map((each, index) => (index === at ? typed(text, type) : each));
     ranged = false;
+    sync();
+  }
+  function editSql(next: string) {
+    sql = next;
+    sync();
   }
 
   // Described tables by key: the page load's, then each one the reader opens, read once.
@@ -137,6 +145,9 @@
     const table = queriedTable(sql);
     return table ? `${table.namespace}.${table.name}` : undefined;
   });
+
+  // The chart settings of the current result, kept across views; a new run or example starts them again.
+  let chart = $state<ChartSettings>();
 
   // Run and cancel.
   let runner = $state<HTMLFormElement>();
@@ -223,6 +234,7 @@
         cancelled = false;
         return async ({ result: answer, update }) => {
           running = undefined;
+          chart = undefined;
           await update({ reset: false, invalidateAll: false });
           if (answer.type === 'success') {
             const id = (answer.data as Ran)?.result?.terminal.profile?.request_id;
@@ -243,19 +255,30 @@
           <span class="h">SQL</span>
           <span class="vs">one read-only SELECT · server deadline 2 h</span>
         </div>
-        <SqlEditor bind:value={sql} onrun={run} />
+        <SqlEditor bind:value={() => sql, editSql} onrun={run} />
         {#if shownBinds.length}
           <div class="binds mono" role="group" aria-label="Bind values">
             {#each shownBinds as value, at (at)}
-              <label title="${at + 1} · {value === null ? 'null' : typeof value}"
-                ><b>${at + 1}</b><input
-                  class="mono"
-                  value={value === null ? '' : String(value)}
-                  placeholder="NULL"
-                  size={Math.max(4, String(value ?? '').length)}
-                  aria-label="Bind ${at + 1}"
-                  oninput={(event) => editBind(at, event.currentTarget.value)}
-                /></label
+              {@const type = shownTypes[at]}
+              <span class="bind"
+                ><b>${at + 1}</b>{#if type === 'boolean'}<select class="mono" aria-label="Bind ${at + 1}" value={String(value)} onchange={(event) => editBind(at, event.currentTarget.value)}
+                    ><option value="true">true</option><option value="false">false</option></select
+                  >{:else}<input
+                    class="mono"
+                    type={type === 'number' ? 'number' : 'text'}
+                    value={value === null ? '' : String(value)}
+                    placeholder="NULL"
+                    disabled={type === 'null'}
+                    size={Math.max(4, String(value ?? '').length)}
+                    aria-label="Bind ${at + 1}"
+                    oninput={(event) => editBind(at, event.currentTarget.value)}
+                  />{/if}<select
+                  class="mono type"
+                  aria-label="Bind ${at + 1} type"
+                  value={type}
+                  onchange={(event) => editBind(at, value === null ? '' : String(value), event.currentTarget.value as BindType)}
+                  >{#each ['string', 'number', 'boolean', 'null'] as each (each)}<option value={each}>{each}</option>{/each}</select
+                ></span
               >
             {/each}
             {#if ranged}<span class="vs">$1 and $2 bind the time range{bindCount(sql) >= 3 ? ', $3 its bucket' : ''}</span>{/if}
@@ -310,7 +333,7 @@
         {:else if !result}
           <EmptyState state="empty" title="Run the query to see its rows." />
         {:else if view === 'chart'}
-          <ChartBuilder sql={ranRun?.sql ?? sql} params={ranRun?.params ?? shownBinds} {result} start={example?.chart} title={example?.title} />
+          <ChartBuilder sql={ranRun?.sql ?? sql} params={ranRun?.params ?? shownBinds} {result} start={example?.chart} title={example?.title} bind:chart />
         {:else if view === 'details'}
           <div class="details">
             <section class="panel" aria-label="Terminal frame">
@@ -561,16 +584,22 @@
     border-top: 1px solid var(--border-soft);
     font-size: 11.5px;
   }
-  .binds label {
+  .binds .bind {
     display: inline-flex;
     align-items: center;
+    gap: 4px;
+    max-width: 100%;
+  }
+  .binds .bind input {
+    min-width: 0;
   }
   .binds b {
     color: var(--declare);
     font-weight: 400;
     margin-right: 4px;
   }
-  .binds input {
+  .binds input,
+  .binds select {
     max-width: 100%;
     padding: 0 2px;
     border: 0;
@@ -579,7 +608,11 @@
     color: var(--text);
     font: inherit;
   }
-  .binds input:focus {
+  .binds .type {
+    color: var(--text-muted);
+  }
+  .binds input:focus,
+  .binds select:focus {
     outline: none;
     border-bottom: 1px solid var(--declare);
   }

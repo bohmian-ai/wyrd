@@ -1778,6 +1778,51 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   page.unmount();
 });
 
+test('Query authoring: SQL and typed binds follow the URL without a read, and chart settings outlive a view switch', async () => {
+  const { replaceState } = await import('$app/navigation');
+  const authored = workbench();
+  host.executor = authored.executor;
+  const state = readQuery(new URL('http://ui.test/t/acme/query?sql=SELECT+1'));
+  const page = render(QueryPage, { data: { state, tables: { ok: true, value: { tables: [] } }, tenant: { key: 'acme', name: 'Acme' } }, form: { ok: true, result: RESULT, run: { sql: 'SELECT 1', params: [], limit: 1000 } } } as never);
+  const shown = () => readQuery(new URL(`http://ui.test/t/acme/query${vi.mocked(replaceState).mock.lastCall?.[0]}`));
+  const sql = 'SELECT $1, $2, $3, $4';
+  await fireEvent.input(page.getByRole('textbox', { name: 'SQL' }), { target: { value: sql } });
+  expect(shown()).toMatchObject({ sql, params: [null, null, null, null] });
+  // Each bind takes its own type; the URL and the Run form carry the typed values.
+  await fireEvent.change(page.getByLabelText('Bind $1 type'), { target: { value: 'number' } });
+  await fireEvent.input(page.getByLabelText('Bind $1'), { target: { value: '42' } });
+  await fireEvent.change(page.getByLabelText('Bind $2 type'), { target: { value: 'boolean' } });
+  await fireEvent.change(page.getByLabelText('Bind $2'), { target: { value: 'true' } });
+  await fireEvent.change(page.getByLabelText('Bind $4 type'), { target: { value: 'string' } });
+  await fireEvent.input(page.getByLabelText('Bind $4'), { target: { value: '42' } });
+  expect(shown()).toMatchObject({ sql, params: [42, true, null, '42'], ranged: false });
+  expect(page.container.querySelector<HTMLInputElement>('input[name="params"]')?.value).toBe('[42,true,null,"42"]');
+  expect(page.getByLabelText('Bind $3')).toBeDisabled();
+  // An emptied number is null and stays a number.
+  await fireEvent.input(page.getByLabelText('Bind $1'), { target: { value: '' } });
+  expect(shown().params[0]).toBeNull();
+  expect(page.getByLabelText('Bind $1 type')).toHaveValue('number');
+
+  // Chart settings chosen for the shown result survive Results and Details.
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  const settings = () => page.getByRole('form', { name: 'Chart settings' });
+  await fireEvent.click(within(settings()).getByRole('button', { name: 'Stat' }));
+  await fireEvent.input(within(settings()).getByLabelText('Unit'), { target: { value: 'spans' } });
+  await fireEvent.input(within(settings()).getByLabelText('Title'), { target: { value: 'By service' } });
+  await fireEvent.click(page.getByRole('link', { name: 'Results' }));
+  await fireEvent.click(page.getByRole('link', { name: 'Details' }));
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  expect(within(settings()).getByRole('button', { name: 'Stat' })).toHaveAttribute('aria-pressed', 'true');
+  expect(within(settings()).getByLabelText('Unit')).toHaveValue('spans');
+  expect(within(settings()).getByLabelText('Title')).toHaveValue('By service');
+  // Picking an example starts its own chart again.
+  await fireEvent.click(within(page.getByRole('navigation', { name: 'Example queries' })).getAllByRole('link')[0]);
+  await fireEvent.click(page.getByRole('link', { name: 'Chart' }));
+  expect(within(settings()).getByLabelText('Unit')).not.toHaveValue('spans');
+  expect(authored.calls.filter((call) => call.op === 'bifrost.query')).toHaveLength(0);
+  page.unmount();
+});
+
 test('Query profile evidence: ranks, statistics, unknowns and insights come from measured values', () => {
   const placed = layout(PROFILE);
   expect(placed.nodes.map((node) => node.depth)).toEqual([0, 1, 2, 3, 4]);

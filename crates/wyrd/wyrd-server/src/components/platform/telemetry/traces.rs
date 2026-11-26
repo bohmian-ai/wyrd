@@ -30,6 +30,7 @@ use tracing::Instrument as _;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::rows::{attribute_column, bytes, instant, int32, text};
+use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
@@ -139,130 +140,14 @@ impl TraceReads {
         caller: &PlatformCaller,
         request: &TraceSearchRequest,
     ) -> Result<TraceSearchResponse, WyrdError> {
-        let invalid = |message: &str, field: &str| WyrdError::Validation {
-            message: message.to_owned(),
-            details: serde_json::json!({ "field": field }),
-        };
-        let now = Utc::now();
-        let to = request.to.unwrap_or(now).min(now);
-        let from = request
-            .from
-            .unwrap_or(to - TimeDelta::minutes(TRACE_SEARCH_DEFAULT_MINUTES));
-        if from >= to {
-            return Err(invalid("from must be before to", "from"));
-        }
-        if to - from > TimeDelta::hours(TRACE_SEARCH_MAX_HOURS) {
-            return Err(invalid("the range is longer than seven days", "from"));
-        }
-        let limit = request.limit.unwrap_or(TRACE_SEARCH_DEFAULT_LIMIT);
-        if !(1..=TRACE_SEARCH_MAX_LIMIT).contains(&limit) {
-            return Err(invalid("limit must be between 1 and 200", "limit"));
-        }
-        let from = from.max(retained_since(now));
-        let slowest = request.order == Some(TraceOrder::Slowest);
-        if slowest && request.cursor.is_some() {
-            return Err(invalid("a slowest-first search has no cursor", "cursor"));
-        }
-        let order = if slowest {
-            "duration_nano DESC, trace_id DESC"
-        } else {
-            "start_time_unix_nano DESC, trace_id DESC"
-        };
-        // Each trace has one position, its first matching entry in `order`,
-        // chosen before the cursor and the limit so no page repeats a trace.
-        let mut sql = format!(
-            "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, \
-             row_number() OVER (PARTITION BY trace_id ORDER BY {order}, span_id DESC) AS position \
-             FROM bifrost.traces.spans \
-             WHERE start_time_unix_nano >= $1::timestamptz \
-             AND start_time_unix_nano < $2::timestamptz \
-             AND (parent_span_id IS NULL OR (flags & {REMOTE_PARENT_FLAGS}) = {REMOTE_PARENT_FLAGS})"
-        );
-        let mut params = vec![
-            QueryParam::String(from.to_rfc3339()),
-            QueryParam::String(to.to_rfc3339()),
-        ];
-        let mut bind = |sql: &mut String, clause: &str, param: QueryParam| {
-            params.push(param);
-            sql.push_str(&clause.replace('?', &format!("${}", params.len())));
-        };
-        if let Some(operation) = &request.operation {
-            let operation = DiagnosticPolicy::operation(operation).ok_or_else(|| {
-                invalid(
-                    "operation is not a registered server operation",
-                    "operation",
-                )
-            })?;
-            bind(
-                &mut sql,
-                " AND name = ?",
-                QueryParam::String(operation.name.to_owned()),
-            );
-        }
-        if let Some(subsystem) = request.subsystem {
-            // Catalog names are static server constants, never caller text.
-            // Any span of the trace in the window may be the subsystem's work:
-            // a request's local Bifrost or Gateway spans sit under its HTTP root.
-            let names: Vec<String> = OPERATIONS
-                .iter()
-                .filter(|operation| operation.subsystem == subsystem)
-                .map(|operation| format!("'{}'", operation.name))
-                .collect();
-            let _ = write!(
-                sql,
-                " AND trace_id IN (SELECT trace_id FROM bifrost.traces.spans \
-                 WHERE start_time_unix_nano >= $1::timestamptz \
-                 AND start_time_unix_nano < $2::timestamptz AND name IN ({}))",
-                names.join(", ")
-            );
-        }
-        if let Some(replica) = &request.replica {
-            if !DiagnosticPolicy::bounded_label(replica) {
-                return Err(invalid("replica is not a server replica id", "replica"));
-            }
-            bind(
-                &mut sql,
-                " AND service_instance_id = ?",
-                QueryParam::String(replica.clone()),
-            );
-        }
-        match request.outcome {
-            Some(SpanOutcome::Error) => {
-                let _ = write!(sql, " AND status_code = {STATUS_ERROR}");
-            }
-            Some(SpanOutcome::Ok) => {
-                let _ = write!(
-                    sql,
-                    " AND (status_code IS NULL OR status_code <> {STATUS_ERROR})"
-                );
-            }
-            None => {}
-        }
-        if let Some(min) = request.min_duration_ms {
-            let nanos = i64::try_from(min).unwrap_or(i64::MAX / 1_000_000) * 1_000_000;
-            bind(&mut sql, " AND duration_nano >= ?", QueryParam::Int(nanos));
-        }
-        sql.push_str(") WHERE position = 1");
-        if let Some(cursor) = &request.cursor {
-            let cursor = Cursor::parse(cursor, 32)?;
-            let start = cursor.start_param();
-            params.push(start);
-            let at = params.len();
-            {
-                let _ = write!(
-                    sql,
-                    " AND (start_time_unix_nano < ${at}::timestamptz OR \
-                 (start_time_unix_nano = ${at}::timestamptz AND trace_id < X'{}'))",
-                    cursor.id
-                );
-            };
-        }
-        // A newest-first page reads one row past the limit to know more follow.
-        let _ = write!(
+        let SearchQuery {
             sql,
-            " ORDER BY {order} LIMIT {}",
-            limit + u32::from(!slowest)
-        );
+            params,
+            slowest,
+            limit,
+            from,
+            to,
+        } = SearchQuery::of(request, Utc::now())?;
         let rows = self.read(state, caller, sql, params).await?;
         let more = !slowest && rows.len() > limit as usize;
         let traces: Vec<ServerTraceSummary> = rows
@@ -364,6 +249,31 @@ impl TraceReads {
         })
     }
 
+    /// The plans Oracle selects for `request`'s search, explained through
+    /// the same system-owner authority and query path as the search itself,
+    /// on behalf of platform principal `principal`: one `logical_plan` and
+    /// one `physical_plan` row of `plan_type` and `plan` text.
+    ///
+    /// # Errors
+    /// Returns the search's validation errors, and the unavailable error
+    /// when the read is refused, times out or fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn explain_search(
+        &self,
+        state: &AppState,
+        principal: PrincipalId,
+        request: &TraceSearchRequest,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let search = SearchQuery::of(request, Utc::now())?;
+        self.batches(
+            state,
+            Some(principal),
+            format!("EXPLAIN {}", search.sql),
+            search.params,
+        )
+        .await
+    }
+
     /// Run one fixed statement under the system owner's span-table read
     /// authority and decode its rows.
     ///
@@ -377,11 +287,34 @@ impl TraceReads {
         sql: String,
         params: Vec<QueryParam>,
     ) -> Result<Vec<ServerSpan>, WyrdError> {
+        let principal = caller.context.platform().map(|principal| principal.id);
+        let batches = self.batches(state, principal, sql, params).await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                rows.extend(decode(batch, row));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Run one fixed statement for `principal` under the system owner's
+    /// span-table read authority and collect its batches.
+    ///
+    /// # Errors
+    /// Returns the unavailable error when no permit is free, the authority
+    /// cannot form, the read exceeds its deadline or fails.
+    async fn batches(
+        &self,
+        state: &AppState,
+        principal: Option<PrincipalId>,
+        sql: String,
+        params: Vec<QueryParam>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| unavailable("busy"))?;
-        let principal = caller.context.platform().map(|principal| principal.id);
         let spans = TableRef::new(BifrostNamespace::Traces, "spans");
         let read = async {
             let authority = SystemReadAuthority::resolve(
@@ -417,16 +350,9 @@ impl TraceReads {
             }
         }
         .instrument(wyrd_telemetry::diagnostic_work());
-        let batches = tokio::time::timeout(TRACE_READ_DEADLINE, read)
+        tokio::time::timeout(TRACE_READ_DEADLINE, read)
             .await
-            .map_err(|_| unavailable("deadline"))??;
-        let mut rows = Vec::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                rows.extend(decode(batch, row));
-            }
-        }
-        Ok(rows)
+            .map_err(|_| unavailable("deadline"))?
     }
 }
 
@@ -494,6 +420,199 @@ pub(crate) fn admits_diagnostic_frame(ipc: &[u8]) -> bool {
             })
         })
     })
+}
+
+/// One validated trace search: its statement, binds, order, page size and
+/// served window.
+struct SearchQuery {
+    /// The statement, ending in its order and limit.
+    sql: String,
+    /// Its binds.
+    params: Vec<QueryParam>,
+    /// Whether it is slowest first, which pages no further.
+    slowest: bool,
+    /// The page size.
+    limit: u32,
+    /// The served window start, clamped to retention.
+    from: DateTime<Utc>,
+    /// The served window end.
+    to: DateTime<Utc>,
+}
+
+impl SearchQuery {
+    /// Validate `request` at `now` and build its statement.
+    ///
+    /// # Errors
+    /// Returns a validation error for a bad window, cursor, limit, operation
+    /// or replica, or a cursor on a slowest-first search.
+    fn of(request: &TraceSearchRequest, now: DateTime<Utc>) -> Result<Self, WyrdError> {
+        let invalid = |message: &str, field: &str| WyrdError::Validation {
+            message: message.to_owned(),
+            details: serde_json::json!({ "field": field }),
+        };
+        let to = request.to.unwrap_or(now).min(now);
+        let from = request
+            .from
+            .unwrap_or(to - TimeDelta::minutes(TRACE_SEARCH_DEFAULT_MINUTES));
+        if from >= to {
+            return Err(invalid("from must be before to", "from"));
+        }
+        if to - from > TimeDelta::hours(TRACE_SEARCH_MAX_HOURS) {
+            return Err(invalid("the range is longer than seven days", "from"));
+        }
+        let limit = request.limit.unwrap_or(TRACE_SEARCH_DEFAULT_LIMIT);
+        if !(1..=TRACE_SEARCH_MAX_LIMIT).contains(&limit) {
+            return Err(invalid("limit must be between 1 and 200", "limit"));
+        }
+        let from = from.max(retained_since(now));
+        let slowest = request.order == Some(TraceOrder::Slowest);
+        if slowest && request.cursor.is_some() {
+            return Err(invalid("a slowest-first search has no cursor", "cursor"));
+        }
+        let order = if slowest {
+            "duration_nano DESC, trace_id DESC"
+        } else {
+            "start_time_unix_nano DESC, trace_id DESC"
+        };
+        let (mut sql, mut params) = search_statement(request, from, to, order)?;
+        if let Some(cursor) = &request.cursor {
+            let cursor = Cursor::parse(cursor, 32)?;
+            let start = cursor.start_param();
+            params.push(start);
+            let at = params.len();
+            {
+                let _ = write!(
+                    sql,
+                    " AND (start_time_unix_nano < ${at}::timestamptz OR \
+                 (start_time_unix_nano = ${at}::timestamptz AND trace_id < X'{}'))",
+                    cursor.id
+                );
+            };
+        }
+        // A newest-first page reads one row past the limit to know more follow.
+        let _ = write!(
+            sql,
+            " ORDER BY {order} LIMIT {}",
+            limit + u32::from(!slowest)
+        );
+        Ok(Self {
+            sql,
+            params,
+            slowest,
+            limit,
+            from,
+            to,
+        })
+    }
+}
+
+/// The representative-selection statement of a trace search over
+/// `[from, to)` in `order`, ending at its `WHERE position = 1`, and its binds.
+///
+/// Each trace has one position, its first qualifying entry span in `order`,
+/// chosen before any cursor and limit so no page repeats a trace. A
+/// subsystem search reads the window's spans once: every span of a trace
+/// counts toward its subsystem membership, while only qualifying entries
+/// (the entry test plus the request's operation, replica, outcome and
+/// duration filters) compete for its position.
+///
+/// # Errors
+/// Returns a validation error for an unregistered operation or a replica
+/// outside the bounded label vocabulary.
+fn search_statement(
+    request: &TraceSearchRequest,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    order: &str,
+) -> Result<(String, Vec<QueryParam>), WyrdError> {
+    let invalid = |message: &str, field: &str| WyrdError::Validation {
+        message: message.to_owned(),
+        details: serde_json::json!({ "field": field }),
+    };
+    let mut params = vec![
+        QueryParam::String(from.to_rfc3339()),
+        QueryParam::String(to.to_rfc3339()),
+    ];
+    let mut qualifies = format!(
+        "(parent_span_id IS NULL OR (flags & {REMOTE_PARENT_FLAGS}) = {REMOTE_PARENT_FLAGS})"
+    );
+    let mut bind = |sql: &mut String, clause: &str, param: QueryParam| {
+        params.push(param);
+        sql.push_str(&clause.replace('?', &format!("${}", params.len())));
+    };
+    if let Some(operation) = &request.operation {
+        let operation = DiagnosticPolicy::operation(operation).ok_or_else(|| {
+            invalid(
+                "operation is not a registered server operation",
+                "operation",
+            )
+        })?;
+        bind(
+            &mut qualifies,
+            " AND name = ?",
+            QueryParam::String(operation.name.to_owned()),
+        );
+    }
+    if let Some(replica) = &request.replica {
+        if !DiagnosticPolicy::bounded_label(replica) {
+            return Err(invalid("replica is not a server replica id", "replica"));
+        }
+        bind(
+            &mut qualifies,
+            " AND service_instance_id = ?",
+            QueryParam::String(replica.clone()),
+        );
+    }
+    match request.outcome {
+        Some(SpanOutcome::Error) => {
+            let _ = write!(qualifies, " AND status_code = {STATUS_ERROR}");
+        }
+        Some(SpanOutcome::Ok) => {
+            let _ = write!(
+                qualifies,
+                " AND (status_code IS NULL OR status_code <> {STATUS_ERROR})"
+            );
+        }
+        None => {}
+    }
+    if let Some(min) = request.min_duration_ms {
+        let nanos = i64::try_from(min).unwrap_or(i64::MAX / 1_000_000) * 1_000_000;
+        bind(
+            &mut qualifies,
+            " AND duration_nano >= ?",
+            QueryParam::Int(nanos),
+        );
+    }
+    let window = "FROM bifrost.traces.spans \
+         WHERE start_time_unix_nano >= $1::timestamptz \
+         AND start_time_unix_nano < $2::timestamptz";
+    let sql = match request.subsystem {
+        None => format!(
+            "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, \
+             row_number() OVER (PARTITION BY trace_id ORDER BY {order}, span_id DESC) AS position \
+             {window} AND {qualifies}) WHERE position = 1"
+        ),
+        Some(subsystem) => {
+            // Catalog names are static server constants, never caller text.
+            // Any span of the trace in the window may be the subsystem's work:
+            // a request's local Bifrost or Gateway spans sit under its HTTP root.
+            let names: Vec<String> = OPERATIONS
+                .iter()
+                .filter(|operation| operation.subsystem == subsystem)
+                .map(|operation| format!("'{}'", operation.name))
+                .collect();
+            format!(
+                "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, qualifies, \
+                 bool_or(name IN ({names})) OVER (PARTITION BY trace_id) AS touches, \
+                 row_number() OVER (PARTITION BY trace_id, qualifies ORDER BY {order}, span_id DESC) \
+                 AS position \
+                 FROM (SELECT {COLUMNS}, duration_nano, {qualifies} AS qualifies {window})) \
+                 WHERE qualifies AND touches AND position = 1",
+                names = names.join(", ")
+            )
+        }
+    };
+    Ok((sql, params))
 }
 
 /// The oldest start a platform read may see at `now`.
@@ -578,5 +697,62 @@ fn unavailable(cause: &'static str) -> WyrdError {
     WyrdError::PlatformTelemetryUnavailable {
         message: "platform server traces are unavailable; retry shortly".to_owned(),
         details: serde_json::json!({ "source": "traces", "cause": cause }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The search statement's shape; its answers are pinned by the platform
+    //! telemetry journeys against a real server.
+
+    use chrono::{TimeDelta, Utc};
+    use wyrd_spec::platform_telemetry::{Subsystem, TraceSearchRequest};
+
+    use super::search_statement;
+
+    /// Every search, a subsystem search included, reads the span table once:
+    /// subsystem membership is computed over the same time-pruned input that
+    /// selects each trace's entry, not by a second scan of the window.
+    #[test]
+    fn a_search_reads_the_span_window_once() {
+        let to = Utc::now();
+        let from = to - TimeDelta::days(7);
+        for subsystem in [
+            None,
+            Some(Subsystem::Bifrost),
+            Some(Subsystem::Gateway),
+            Some(Subsystem::Verification),
+        ] {
+            let request = TraceSearchRequest {
+                subsystem,
+                operation: Some("request".to_owned()),
+                replica: Some("wyrd-0".to_owned()),
+                min_duration_ms: Some(5),
+                ..TraceSearchRequest::default()
+            };
+            let (sql, params) = search_statement(
+                &request,
+                from,
+                to,
+                "start_time_unix_nano DESC, trace_id DESC",
+            )
+            .expect("a valid search");
+            assert_eq!(
+                sql.matches("bifrost.traces.spans").count(),
+                1,
+                "{subsystem:?}: {sql}"
+            );
+            assert_eq!(
+                sql.matches("start_time_unix_nano >= $1").count(),
+                1,
+                "{sql}"
+            );
+            assert_eq!(
+                params.len(),
+                5,
+                "window, operation, replica and duration binds"
+            );
+            assert!(sql.ends_with("position = 1"), "{sql}");
+        }
     }
 }

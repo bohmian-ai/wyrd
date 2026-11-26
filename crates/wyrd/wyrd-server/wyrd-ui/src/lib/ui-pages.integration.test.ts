@@ -6257,7 +6257,7 @@ async function startFakePrometheus() {
       let result: { metric: Record<string, string>; values: [number, string][] }[];
       if (query.includes('process_')) result = [];
       else if (query.startsWith('histogram_quantile') || query.includes('histogram_quantile'))
-        result = ['0.5', '0.95'].flatMap((quantile) => perReplica(quantile === '0.5' ? 0.04 : 0.3, { quantile }));
+        result = ['0.5', '0.95', '0.99'].filter((quantile) => query.includes(`"quantile", "${quantile}"`)).flatMap((quantile) => perReplica(quantile === '0.5' ? 0.04 : 0.3, { quantile }));
       else if (query.includes('governed_used')) result = perReplica(3 * GIB);
       else if (query.includes('kind="managed"')) result = replicas.map((replica) => series({ replica }, 12 * GIB));
       else if (query.includes('acquisitions_total')) result = [series({ result: 'refused' }, 0.2)];
@@ -6267,6 +6267,8 @@ async function startFakePrometheus() {
       else if (query.includes('run_failures_total')) result = [series({ outcome: 'timeout' }, 3)];
       else if (query.includes('bifrost_gate_rejections_total')) result = [series({ reason: 'memory' }, 2), series({ reason: 'maintenance_failure' }, 1)];
       else if (query.includes('wyrd_gateway_provider_failures_total')) result = [series({ class: 'upstream' }, 4), series({ class: 'credential' }, 1)];
+      else if (query.startsWith('sum by (replica, operation)')) result = replicas.flatMap((replica) => [series({ replica, operation: 'write' }, 20), series({ replica, operation: 'query' }, 6)]);
+      else if (query.startsWith('sum by (replica, outcome)')) result = replicas.flatMap((replica) => [series({ replica, outcome: 'ok' }, 4.5), series({ replica, outcome: 'error' }, 0.25)]);
       else if (query.startsWith('sum by (operation)')) result = [series({ operation: 'write' }, 40), series({ operation: 'query' }, 12)];
       else if (query.startsWith('sum by (outcome)')) result = [series({ outcome: 'ok' }, 9), series({ outcome: 'error' }, 0.5)];
       else if (query.startsWith('sum(')) result = [series({}, 3)];
@@ -6324,6 +6326,7 @@ withTelemetry('a platform administrator reads Performance and opens a platform t
     expect(await memory.getAttribute('aria-label')).toBe('Managed memory in use, GiB. wyrd-a: latest 3.0; wyrd-b: latest 6.0');
     expect(await page.getByText('Plan, 12 GiB').count()).toBeGreaterThan(0);
     await expectScrollRegion(page, 'Replicas');
+    expect(prometheus.queries.some((query) => query.includes('"0.99"')), 'no chart draws p99').toBe(false);
 
     // One replica applies to every chart: percentiles become that replica's p50 and p95.
     prometheus.queries.length = 0;

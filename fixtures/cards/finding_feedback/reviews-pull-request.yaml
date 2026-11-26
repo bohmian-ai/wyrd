@@ -1,0 +1,31 @@
+# A code step answers each pull request in the standard code_review format
+# with one finding; the requirement only checks that the review ran.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: reviews-pull-request
+  version: 1.0.0
+spec:
+  description: The pull request is reviewed and its findings reported.
+  steps:
+    - id: review
+      action:
+        kind: code
+        entrypoint: review
+        source:
+          inline: |
+            def review():
+                return {
+                    "format": "code_review", "version": 1,
+                    "summary": "The change is small.",
+                    "coverage": {"complete": True, "limitations": []},
+                    "findings": [{
+                        "id": "F-1", "severity": "medium", "confidence": "high",
+                        "title": "Untested change", "explanation": "No test covers it.",
+                        "locations": [], "evidence": [], "remediation": None,
+                    }],
+                }
+  requirements:
+    - id: reviewed
+      statement: The review covered the change
+      check: {kind: assert, path: steps.review.output.coverage.complete, operator: equals, expected: true}

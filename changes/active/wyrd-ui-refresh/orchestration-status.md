@@ -17,8 +17,8 @@ below.
 - Scope: N3, N4, N5, F4, F2, N1a-c, N2, F5, F7 projection. F6 stays with
   TASK-005.
 - Steps:
-  1. Codex writes `tasks/TASK-010-gateway-cache-remediation.md`, decision
-     complete. In progress.
+  1. Codex wrote `tasks/TASK-010-gateway-cache-remediation.md`, decision
+     complete. Done.
   2. A Claude implementer in its own worktree implements it.
   3. A Codex `$wyrd-task-review`; FIX_REQUIRED goes back to the implementer;
      merge `--no-ff` on PASS.

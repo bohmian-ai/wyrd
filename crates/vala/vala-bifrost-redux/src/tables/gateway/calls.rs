@@ -16,7 +16,8 @@ use wyrd_types::variant::variant_field;
 
 use crate::tables::fields::{boolean, int32, int64, ts_us_utc, utf8};
 use crate::tables::{
-    DomainTable, PayloadClass, attributed_layout, hourly_layout, with_shared_dimensions,
+    DomainTable, PayloadClass, attributed_layout, hourly_layout, sort_asc,
+    with_shared_dimensions,
 };
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 
@@ -28,6 +29,10 @@ pub const RESPONSE_PAYLOAD: &str = "response_payload";
 
 /// Optional resolved `ModelRef` Struct column; present exactly when routing resolved a model.
 pub const RESOLVED_MODEL: &str = "resolved_model";
+
+/// The requested model's deployment as a top-level scalar, the column a
+/// deployment filter targets so the layout can cluster and Bloom-prune it.
+pub const REQUESTED_DEPLOYMENT: &str = "requested_deployment";
 
 /// Built-in definition of `bifrost.gateway.calls`.
 pub struct CallsTable;
@@ -158,6 +163,7 @@ impl DomainTable for CallsTable {
                 ])),
                 false,
             ),
+            utf8(REQUESTED_DEPLOYMENT, false),
             // Optional, so both children are nullable: a required Parquet leaf
             // under a null Struct reads back padded values that a field query
             // would expose. The table validator still refuses a partial model.
@@ -201,10 +207,24 @@ impl DomainTable for CallsTable {
         ])
     }
 
-    /// Hourly partitions on `started_at`, attribution-sorted, Bloom-pruned on
-    /// the shared attribution set and `call_id`.
+    /// Hourly partitions on `started_at`, attribution-sorted then clustered
+    /// on the requested deployment, Bloom-pruned on the shared attribution
+    /// set, `call_id` and the requested deployment.
+    ///
+    /// Gateway calls are read tenant-wide, often without Service attribution,
+    /// so the deployment sort key ahead of time keeps one deployment's calls
+    /// in few row groups and its Bloom skips the others.
     fn physical_layout() -> PhysicalLayoutWire {
-        attributed_layout(hourly_layout, "started_at", &["call_id"])
+        let mut layout = attributed_layout(
+            hourly_layout,
+            "started_at",
+            &["call_id", REQUESTED_DEPLOYMENT],
+        );
+        let time = layout.sort_keys.len() - 1;
+        layout
+            .sort_keys
+            .insert(time, sort_asc(REQUESTED_DEPLOYMENT));
+        layout
     }
 }
 
@@ -244,6 +264,7 @@ mod tests {
                 ("operation", false),
                 ("ingress_dialect", false),
                 ("requested_model", false),
+                ("requested_deployment", false),
                 ("resolved_model", true),
                 ("resolved_deployment", true),
                 ("streaming", false),

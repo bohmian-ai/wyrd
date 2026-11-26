@@ -1,7 +1,7 @@
 <!--
   Gateway → Overview: traffic, failures and latency over a range, then usage and known cost per deployment and
   model. Token kinds stay in their own columns and costs in their own currency; unpriced calls are counted, and
-  their cost is unknown rather than zero. Call recording health is the answering server's own, from status.
+  their cost is unknown rather than zero. Call recording health is the answering server's own, from its Overview view.
 -->
 <script lang="ts">
   import { goto } from '$app/navigation';
@@ -28,8 +28,8 @@
   };
 </script>
 
-{#if data.deployments.problem}
-  <Refusal problem={data.deployments.problem} action="Manage the LLM Gateway" />
+{#if data.problem || !data.deployments || !data.recording}
+  <Refusal problem={data.problem} action="Manage the LLM Gateway" />
 {:else}
   <div class="toolbar">
     <nav class="seg" aria-label="Range">
@@ -38,7 +38,8 @@
     <label class="sr-only" for="gw-deployment">Deployment</label>
     <select id="gw-deployment" class="app-input" value={data.deployment ?? 'all'} onchange={pick}>
       <option value="all">All deployments</option>
-      {#each data.deployments.value as d (d.name)}<option value={d.name}>{d.name}</option>{/each}
+      <!-- The view lists the first page of names; a chosen deployment beyond it stays selectable. -->
+      {#each data.deployment && !data.deployments.includes(data.deployment) ? [...data.deployments, data.deployment] : data.deployments as name (name)}<option value={name}>{name}</option>{/each}
     </select>
   </div>
 
@@ -148,10 +149,6 @@
           <dt>Rows lost</dt>
           <dd data-testid="recording-dropped" class:bad={r.dropped > 0}>{fmtInt(r.dropped)} · last {at(r.last_dropped_at)}{#if r.last_drop_reason}{' · reason '}<code>{r.last_drop_reason}</code>{/if}</dd>
         </dl>
-      {:else}
-        <p class="muted" role="status" data-testid="recording-problem">
-          Recording health is unknown: this server's status could not be read.{#if data.recordingProblem?.code}{' '}<code>{data.recordingProblem.code}</code>{/if}
-        </p>
       {/if}
     </div>
   </section>

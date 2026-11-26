@@ -68,8 +68,9 @@ pub use login_state::{
     insert_github_login_state, insert_login_state, insert_social_login_state,
 };
 pub use principal_directory::{
-    AssignablePrincipalRow, PrincipalFilter, PrincipalStatusCountsRow, assignable_principal,
-    count_assignable_principals, list_assignable_principals,
+    AssignablePrincipalRow, PrincipalChoiceRow, PrincipalFilter, PrincipalStatusCountsRow,
+    assignable_principal, count_assignable_principals, list_assignable_principals,
+    list_principal_choices,
 };
 pub use refresh_tokens::{
     consume_active_refresh, insert_human_refresh_token, lock_refresh_family, refresh_by_hash,

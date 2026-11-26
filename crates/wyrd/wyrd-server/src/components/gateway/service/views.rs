@@ -17,6 +17,7 @@ use wyrd_spec::gateway::{
     GatewayControlsView, GatewayDeploymentModels, GatewayDeploymentState, GatewayDeploymentsView,
     GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy, GatewayModelPricing,
     GatewayModelPricingSummary, GatewayOverviewView, GatewayPriceHistory, GatewayPriceRetired,
+    GatewayPriceSource,
     GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayViewQuery,
     ModelRef, ProviderAdapter, ProviderCredentialInventory, ProviderCredentialState,
     ProviderCredentialUse, ProviderDeployment,
@@ -342,10 +343,20 @@ impl<'a> GatewayAdministration<'a> {
             .collect();
         let analytics = PriceBook::new(&governance, &deployments, analytics_catalog.as_deref());
         let enforcement = PriceBook::new(&governance, &deployments, enforcement_catalog.as_deref());
-        let summary = |model: ModelRef, adapter: Option<ProviderAdapter>, overridden: bool| {
+        let summary = |model: ModelRef,
+                       adapter: Option<ProviderAdapter>,
+                       in_force: Option<&GatewayModelPricing>,
+                       overridden: bool| {
+            let analytics = price_in_force(&analytics, &model, now);
+            let since = analytics
+                .as_ref()
+                .filter(|price| price.source == GatewayPriceSource::Tenant)
+                .and(in_force)
+                .map(|entry| entry.effective_at);
             GatewayModelPricingSummary {
-                analytics: price_in_force(&analytics, &model, now),
+                analytics,
                 enforcement: price_in_force(&enforcement, &model, now),
+                since,
                 model,
                 adapter,
                 overridden,
@@ -360,6 +371,7 @@ impl<'a> GatewayAdministration<'a> {
                         model: m.model,
                     },
                     m.stored.map(|d| d.adapter),
+                    m.in_force.as_ref(),
                     m.overridden,
                 )
             })
@@ -371,7 +383,12 @@ impl<'a> GatewayAdministration<'a> {
                 h.versions.last().map(|v| v.effective_at)
             });
             GatewayPriceHistory {
-                summary: summary(model, h.stored.map(|d| d.adapter), h.overridden),
+                summary: summary(
+                    model,
+                    h.stored.map(|d| d.adapter),
+                    h.in_force.as_ref(),
+                    h.overridden,
+                ),
                 versions: h.versions,
                 next_before: next_before.flatten(),
             }

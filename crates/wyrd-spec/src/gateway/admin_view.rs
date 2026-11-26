@@ -145,6 +145,9 @@ pub struct GatewayModelPricingSummary {
     pub analytics: Option<GatewayPriceInForce>,
     /// Price budgets and unknown-cost refusal value new calls at.
     pub enforcement: Option<GatewayPriceInForce>,
+    /// When the tenant version `analytics` uses took effect; null for a
+    /// catalog price or none.
+    pub since: Option<DateTime<Utc>>,
     /// Whether any tenant pricing version of the model is active.
     pub overridden: bool,
 }

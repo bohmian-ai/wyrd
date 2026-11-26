@@ -26,8 +26,7 @@
     ['embeddings', 'Embeddings'],
     ['batches', 'Batches']
   ] as const;
-  const deployments = $derived(data.deployments.value ?? []);
-  const MODEL_REFS = $derived(modelPaths(deployments));
+  const MODEL_REFS = $derived(modelPaths(data.deployments));
   const CURRENCY = $derived(data.currency);
 
   const copy = <T,>(value: T): T => structuredClone($state.snapshot(value) as T);
@@ -145,6 +144,7 @@
 {#snippet footer(k: Section)}
   <form class="cardfoot controlsfoot" method="POST" action="?/{k}" use:enhance={submit(k)}>
     {#each SECTIONS[k] as p (p)}<input type="hidden" name={p} value={draft ? JSON.stringify(draft[p]) : ''} />{/each}
+    {#if k === 'budgets'}<input type="hidden" name="currency" value={CURRENCY} />{/if}
     <span role="status" data-testid="status-{k}">
       {#if Object.keys(errors[k]).length}<span class="bad-g">⊘</span> Not saved: fix the marked fields.
       {:else if answered === k && form?.problem}<span class="bad-g">⊘</span> Not saved: {form.problem.title}. {guidance(form.problem)}
@@ -159,8 +159,8 @@
   </form>
 {/snippet}
 
-{#if data.deployments.problem || data.problem || !draft}
-  <Refusal problem={data.deployments.problem ?? data.problem} action="Manage the LLM Gateway" />
+{#if data.problem || !draft}
+  <Refusal problem={data.problem} action="Manage the LLM Gateway" />
 {:else}
   <div class="note" role="note">
     <span class="g" aria-hidden="true">●</span>
@@ -187,9 +187,9 @@
               <td>
                 <select class="app-input" bind:value={r.target} aria-label="Applies to">
                   <option value="all">All deployments</option>
-                  {#each deployments as d (d.name)}<option value="deployment:{d.name}">{d.name}, every model</option>{/each}
+                  {#each data.deployments as d (d.name)}<option value="deployment:{d.name}">{d.name}, every model</option>{/each}
                   {#each MODEL_REFS as m (m)}<option value="model:{m}">{m}</option>{/each}
-                  {#each extra([r.target], ['all', ...deployments.map((d) => `deployment:${d.name}`), ...MODEL_REFS.map((m) => `model:${m}`)]) as v (v)}<option value={v}>{v.slice(v.indexOf(':') + 1)}</option>{/each}
+                  {#each extra([r.target], ['all', ...data.deployments.map((d) => `deployment:${d.name}`), ...MODEL_REFS.map((m) => `model:${m}`)]) as v (v)}<option value={v}>{v.slice(v.indexOf(':') + 1)}</option>{/each}
                 </select>
               </td>
               {#each [['rpm', 'Requests per minute'], ['tpm', 'Tokens per minute'], ['concurrent', 'Concurrent calls']] as const as [f, label] (f)}

@@ -8,7 +8,7 @@
   import { page } from '$app/state';
   import type { SubmitFunction } from '@sveltejs/kit';
   import { guidance } from '$lib/Entry.svelte';
-  import { PRICE_DIMENSIONS, adapterLabel, currencyOf, fmtClock, fmtMoney, fmtWhen, modelPath, perMillion, tiered, type PriceField } from '$lib/gateway';
+  import { PRICE_DIMENSIONS, adapterLabel, fmtClock, fmtMoney, fmtWhen, modelPath, perMillion, tiered, type PriceField } from '$lib/gateway';
   import type { WyrdProblem } from '$lib/server/problem';
   import Refusal from '../Refusal.svelte';
   import type { PageData } from './$types';
@@ -21,23 +21,21 @@
     to: (path: string, params?: Record<string, string>) => string;
   }
   let { data, form, here, to }: Props = $props();
-  const status = $derived(data.status.value);
-  const catalog = $derived(status?.catalog);
-  const prices = $derived(status?.prices ?? []);
-  const pricing = $derived(data.governance.value?.pricing ?? []);
-  const CURRENCY = $derived(data.governance.value ? currencyOf(data.governance.value) : 'USD');
-  const open = $derived(prices.find((p) => modelPath(p.model) === page.url.searchParams.get('model')) ?? null);
+  const view = $derived(data.view.value);
+  const catalog = $derived(view?.catalog);
+  const prices = $derived(view?.models ?? []);
+  const CURRENCY = $derived(view?.currency ?? 'USD');
+  /** The opened model, with one page of its retained versions; the server reads them only when a model is open. */
+  const history = $derived(view?.history ?? null);
+  const open = $derived(history?.summary ?? null);
   const at = (iso: string | null | undefined) => (iso ? fmtWhen(Date.parse(iso)) : 'never');
   const day = (iso: string) => iso.slice(0, 10);
-  const deploymentOf = (name: string) => data.deployments.value?.find((d) => d.name === name);
-  const tenantVersions = (path: string) => pricing.filter((entry) => modelPath(entry.model) === path).sort((a, b) => b.effective_at.localeCompare(a.effective_at));
-  const overridden = (path: string) => tenantVersions(path).some((entry) => entry.active);
   const price = (v: number | null) => (v === null ? null : fmtMoney(v, CURRENCY, 2));
   const refresh = (seconds: number) => (seconds === 3600 ? 'Hourly' : seconds % 3600 === 0 ? `Every ${seconds / 3600} hours` : seconds % 60 === 0 ? `Every ${seconds / 60} minutes` : `Every ${seconds} seconds`);
   /** Version rows, newest first; the one analytics uses for new calls is marked. */
-  function versions(p: (typeof prices)[number]) {
+  function versions(p: NonNullable<typeof open>) {
     const inForce = p.analytics?.version;
-    const rows = tenantVersions(modelPath(p.model)).map((entry) => ({
+    const rows = (history?.versions ?? []).map((entry) => ({
       version: entry.version,
       from: day(entry.effective_at),
       source: entry.active ? 'Tenant override' : 'Tenant override, removed',
@@ -93,8 +91,8 @@
   };
 </script>
 
-{#if data.status.problem || data.governance.problem || !catalog}
-  <Refusal problem={data.status.problem ?? data.governance.problem} action="Manage the LLM Gateway" />
+{#if data.view.problem || !catalog}
+  <Refusal problem={data.view.problem} action="Manage the LLM Gateway" />
 {:else}
   <section class="card" aria-labelledby="p-catalog" data-testid="catalog">
     <header>
@@ -134,13 +132,11 @@
           {#each prices as p (modelPath(p.model))}
             {@const e = p.analytics}
             {@const path = modelPath(p.model)}
-            {@const deployment = deploymentOf(p.model.deployment)}
-            {@const entry = e?.source === 'tenant' ? pricing.find((x) => modelPath(x.model) === path && x.version === e.version) : undefined}
             <tr class:selected={open && modelPath(open.model) === path} data-model={path}>
-              <td><span class="mono">{p.model.model}</span><br /><span class="muted small">{deployment ? adapterLabel(deployment.adapter) : 'Provider'} · {p.model.deployment}</span></td>
+              <td><span class="mono">{p.model.model}</span><br /><span class="muted small">{p.adapter ? adapterLabel(p.adapter) : 'Provider'} · {p.model.deployment}</span></td>
               <td class="nowrap">
                 {#if !e}<span class="muted">None</span>
-                {:else if e.source === 'tenant'}Tenant override<br /><span class="muted small">from {entry ? day(entry.effective_at) : e.version}</span>
+                {:else if e.source === 'tenant'}Tenant override<br /><span class="muted small">from {p.since ? day(p.since) : e.version}</span>
                 {:else}Catalog<br /><span class="muted small mono">{catalog.revision}</span>{/if}
               </td>
               {#each PRICE_DIMENSIONS as [f, dimension] (f)}
@@ -155,7 +151,7 @@
                 {#if !e}<span class="pill warn"><span class="g" aria-hidden="true">!</span>No price: calls unpriced</span>
                 {:else}<span class="pill ok"><span class="g" aria-hidden="true">✓</span>Priced</span>{/if}
               </td>
-              <td class="right nowrap"><a class="app-control" href={here({ model: open && modelPath(open.model) === path ? null : path })} aria-expanded={!!open && modelPath(open.model) === path} onclick={() => (editing = false)}>{open && modelPath(open.model) === path ? 'Close' : 'Details'}</a></td>
+              <td class="right nowrap"><a class="app-control" href={here({ model: open && modelPath(open.model) === path ? null : path, before: null })} aria-expanded={!!open && modelPath(open.model) === path} onclick={() => (editing = false)}>{open && modelPath(open.model) === path ? 'Close' : 'Details'}</a></td>
             </tr>
           {:else}
             <tr><td colspan="7" class="muted">No deployment names a model yet, so no price is in force.</td></tr>
@@ -163,12 +159,14 @@
         </tbody>
       </table>
     </div>
+    {#if view?.next}<div class="cardfoot"><span></span><a class="app-control" href={here({ after: view.next, model: null, before: null })}>Next models</a></div>{/if}
 
     {#if open}
       {@const e = open.analytics}
       {@const path = modelPath(open.model)}
       <div class="cardbody detail" data-testid="price-detail">
         <h3><span class="mono">{path}</span></h3>
+        {#if !prices.some((p) => modelPath(p.model) === path)}<p class="small muted">This model is not on the page of prices above.</p>{/if}
         {#if e && tiered(e.rates)}<p class="small"><b>Condition.</b> Rates change once a call's input passes a token threshold; the table shows the lowest tier.</p>{/if}
         {#if !e}<p class="small">The catalog has no price for this model, so its calls are unpriced and their cost is unknown. A negotiated price applies to calls admitted from its start; earlier calls stay unpriced.</p>{/if}
         {#if open.enforcement && open.enforcement.version !== e?.version}<p class="small">Budgets value calls at <span class="mono">{open.enforcement.version}</span> until the budget policy is saved again.</p>{/if}
@@ -189,11 +187,12 @@
             </tbody>
           </table>
         </div>
+        {#if history?.next_before}<a class="app-control" href={here({ before: history.next_before })}>Older versions</a>{/if}
 
         {#if editing}
           <form class="override" method="POST" action="?/price" use:enhance={save} novalidate data-testid="override-form">
             <input type="hidden" name="model" value={path} />
-            <h4>{overridden(path) ? 'Edit negotiated price' : 'Set negotiated price'}</h4>
+            <h4>{open.overridden ? 'Edit negotiated price' : 'Set negotiated price'}</h4>
             <div class="formgrid">
               {#each PRICE_DIMENSIONS as [f, , label] (f)}
                 <div class="field">
@@ -222,8 +221,8 @@
           </form>
         {:else}
           <div class="buttons">
-            <button class="app-control" type="button" onclick={() => start(open)} data-testid="override-start">{overridden(path) ? 'Edit negotiated price' : 'Set negotiated price'}</button>
-            {#if overridden(path)}
+            <button class="app-control" type="button" onclick={() => start(open)} data-testid="override-start">{open.overridden ? 'Edit negotiated price' : 'Set negotiated price'}</button>
+            {#if open.overridden}
               <form method="POST" action="?/unprice" use:enhance={removed} class="inline"><input type="hidden" name="model" value={path} /><button class="app-control danger" type="submit">Remove override</button></form>
             {/if}
             <a class="app-control" href={to('gateway', { deployment: open.model.deployment })}>Usage for this model</a>

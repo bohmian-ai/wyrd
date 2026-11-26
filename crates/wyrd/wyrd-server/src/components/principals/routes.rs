@@ -27,8 +27,9 @@ use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
     AccountAuthentication, Attribution, CreateServicePrincipalRequest,
     CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
-    CredentialListResponse, CredentialMetadata, IssuedCredential, PrincipalId, PrincipalKindTag,
-    PrincipalPage, PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary,
+    CredentialListResponse, CredentialMetadata, IssuedCredential, PrincipalChoice,
+    PrincipalChoicePage, PrincipalChoiceQuery, PrincipalId, PrincipalKindTag, PrincipalPage,
+    PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary,
     SecretBearer, SocialProvider, WorkloadFamily, WorkloadRestriction,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
@@ -38,7 +39,8 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
     ApiKeyMetadataRow, AssignablePrincipalRow, PrincipalFilter, SubjectColumns,
     assignable_principal, count_assignable_principals, credential_belongs_to, insert_api_key,
-    insert_service_account, list_api_key_metadata, list_assignable_principals, revoke_api_key,
+    insert_service_account, list_api_key_metadata, list_assignable_principals,
+    list_principal_choices, revoke_api_key,
     service_account_by_id, set_workload_restriction, user_by_id,
 };
 
@@ -74,6 +76,7 @@ pub fn principals_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(crate::auth::revoke::revoke_principal))
         .routes(routes!(list_principals, create_service_principal))
+        .routes(routes!(list_principal_choices_route))
         .routes(routes!(super::access::principal_access))
         .routes(routes!(super::access::list_access_roles))
         .routes(routes!(
@@ -866,6 +869,109 @@ async fn list_principals(
             suspended: count(counts.suspended)?,
         },
     }))
+}
+
+/// Ids and labels of the tenant's assignable principals, for a choice list.
+///
+/// One statement per page: no Roles, identities or status counts. With
+/// `ids`, the page holds exactly those of the listed principals that are
+/// assignable, so a screen resolves the principals it already references in
+/// one batch.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query, a page size
+/// outside 1–200, or more than 200 or malformed `ids`; the RBAC denial
+/// without principal administration; and an internal error when the read
+/// fails.
+#[utoipa::path(
+    get,
+    path = "/principals/choices",
+    params(PrincipalChoiceQuery),
+    responses(
+        (status = 200, description = "One page of principal choices", body = PrincipalChoicePage),
+        (status = 400, description = "The query is malformed, its limit is outside 1-200, or \
+          ids holds more than 200 or a malformed id (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Tenant principal administration required \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 500, description = "A tenant store read failed \
+          (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "No verifier is configured for the access token (\
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Principals"
+)]
+#[tracing::instrument(level = "info", skip(state, caller, query))]
+async fn list_principal_choices_route(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<PrincipalChoiceQuery>, QueryRejection>,
+) -> Result<Json<PrincipalChoicePage>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| {
+        invalid(
+            "principal choice query is malformed",
+            serde_json::json!({ "query": rejection.body_text() }),
+        )
+    })?;
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+        return Err(invalid(
+            "limit must be between 1 and 200",
+            serde_json::json!({ "limit": limit }),
+        ));
+    }
+    let ids = query
+        .ids
+        .as_deref()
+        .map(|ids| {
+            ids.split(',')
+                .map(|id| id.trim().parse::<Uuid>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .filter(|ids| ids.len() <= MAX_PAGE_SIZE as usize)
+                .ok_or_else(|| {
+                    invalid(
+                        "ids must be at most 200 comma-separated principal ids",
+                        serde_json::json!({ "ids": ids }),
+                    )
+                })
+        })
+        .transpose()?;
+    let mut conn = authorize(
+        &state,
+        &caller,
+        "list tenant principal choices",
+        "auth.principal.choices",
+        "principals",
+    )
+    .await?;
+    let after = if ids.is_some() {
+        None
+    } else {
+        query.after.map(|after| after.as_uuid())
+    };
+    // One row past the page says whether another page exists.
+    let mut rows = list_principal_choices(&mut conn, ids.as_deref(), after, i64::from(limit) + 1)
+        .await
+        .map_err(internal)?;
+    conn.commit().await.map_err(internal)?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let choices: Vec<PrincipalChoice> = rows
+        .into_iter()
+        .map(|row| PrincipalChoice {
+            principal_id: PrincipalId::new(row.id),
+            label: row.label,
+        })
+        .collect();
+    let next = if more {
+        choices.last().map(|last| last.principal_id)
+    } else {
+        None
+    };
+    Ok(Json(PrincipalChoicePage { choices, next }))
 }
 
 /// Replace one Service account's workload restriction.

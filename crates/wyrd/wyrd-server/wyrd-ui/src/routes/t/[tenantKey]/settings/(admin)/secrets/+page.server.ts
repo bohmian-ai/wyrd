@@ -1,6 +1,5 @@
 import { isHttpError } from '@sveltejs/kit';
 import type { CardTypes } from 'wyrd-ai';
-import { credentialOf } from '$lib/gateway';
 import { act, call, id, read } from '$lib/server/admin';
 import { reject } from '$lib/server/auth/session';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
@@ -136,14 +135,11 @@ export const load: PageServerLoad = async ({ locals }) => {
     }
   };
   const results = await Promise.all([
-    owned('provider', async () => {
-      // The deployments name their credential; a session that may not list them still sees its keys.
-      const [views, deployments] = await Promise.all([
-        read<CardTypes.ProviderCredentialView[]>(session, '/admin/gateway/provider-credentials'),
-        read<CardTypes.ProviderDeployment[]>(session, '/admin/gateway/provider-deployments').catch(() => [])
-      ]);
-      return views.map((view) => providerRow(view, deployments.filter((d) => credentialOf(d) === view.name).map((d) => d.name)));
-    }),
+    // One page of keys, each with the deployments naming it, joined by the server.
+    // ponytail: shows the first 200 provider keys; follow `next` here when a workspace holds more.
+    owned('provider', async () =>
+      (await read<CardTypes.ProviderCredentialInventory>(session, '/admin/gateway/views/credentials')).credentials.map((use) => providerRow(use.credential, [...use.deployments]))
+    ),
     owned('operator', async () => (await read<CardTypes.OperatorConnectionView[]>(session, '/operator-connections')).map(operatorRow)),
     owned('oidc', async () => oidcRows(await read<Connections>(session, '/identity/oidc/connections'))),
     owned('issuer', async () =>

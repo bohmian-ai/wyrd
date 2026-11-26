@@ -340,6 +340,7 @@ impl CallCapture {
             request_id: facts.request_id,
             operation: facts.operation,
             ingress_dialect: ingress_dialect(facts.ingress, facts.operation),
+            requested_deployment: facts.requested.deployment.clone(),
             requested_model: facts.requested,
             resolved_deployment: facts
                 .resolved

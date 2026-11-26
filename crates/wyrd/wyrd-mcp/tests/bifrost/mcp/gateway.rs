@@ -59,7 +59,8 @@ mod pg_tests {
         }
     }
 
-    /// MCP gateway reads return the HTTP-configured redacted resources,
+    /// MCP gateway reads return the HTTP-configured redacted resources and
+    /// the same Gateway status prices,
     /// a composite apply commits its credentials and deployments together,
     /// redacted, while a refused one commits nothing,
     /// including a named deployment's model allowlist and access level; MCP
@@ -172,6 +173,28 @@ mod pg_tests {
             capture,
             serde_json::to_value(gateway.capture_policy().await?)?
         );
+        // Status reports the served model as unpriced while no catalog
+        // answers, the same price view HTTP reads.
+        let status = structured(
+            client
+                .call_tool(CallToolRequestParams::new("gateway.get_status"))
+                .await?,
+        )?;
+        assert_eq!(
+            status["prices"],
+            serde_json::to_value(gateway.status().await?.prices)?,
+            "MCP projects the same prices in force as HTTP"
+        );
+        assert_eq!(
+            status["prices"],
+            serde_json::json!([{
+                "model": {"deployment": "primary", "model": "gpt-4o"},
+                "analytics": null,
+                "enforcement": null,
+            }])
+        );
+        assert_eq!(status["catalog"]["state"], "unavailable", "{status}");
+        assert_eq!(status["quotas"], serde_json::json!([]));
         let credential = structured(
             client
                 .call_tool(
@@ -380,6 +403,12 @@ mod pg_tests {
                 .await?,
         )?;
         assert_eq!(denied["status"], 403, "{denied}");
+        let denied_status = problem(
+            reader_client
+                .call_tool(CallToolRequestParams::new("gateway.get_status"))
+                .await?,
+        )?;
+        assert_eq!(denied_status["status"], 403, "{denied_status}");
         let denied_write = problem(
             reader_client
                 .call_tool(CallToolRequestParams::new("gateway.delete_fallback_policy"))

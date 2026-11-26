@@ -514,7 +514,8 @@ impl Cards {
     pub async fn inventory(&self) -> Result<CardInventoryResponse, WyrdError> {
         self.engine
             .client
-            .request_json(Method::GET, "/v1/cards/inventory", None::<&()>)
+            .http
+            .request_json(reqwest::Method::GET, "/v1/cards/inventory", None::<&()>)
             .await
     }
 

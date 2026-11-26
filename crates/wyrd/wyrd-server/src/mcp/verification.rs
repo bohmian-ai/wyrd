@@ -25,10 +25,6 @@ use wyrd_spec::verification::execution::{
     PublishEvidenceResponse, VerificationDetails, VerificationExecutionState, VerificationRequest,
     VerificationResult,
 };
-use wyrd_spec::verification::feedback::{
-    FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, FindingTarget,
-    SaveFindingFeedbackRequest,
-};
 use wyrd_spec::verification::{PublicationName, TaskId, VerificationBindingStatus};
 
 use super::principals::{parse_args, tool};
@@ -74,12 +70,6 @@ pub(super) const ENQUEUE: &str = "verification.enqueue";
 
 /// Wire name of the approval decision.
 pub(super) const DECIDE_APPROVAL: &str = "verification.decide_approval";
-
-/// Wire name of the finding feedback read.
-pub(super) const GET_FINDING_FEEDBACK: &str = "verification.get_finding_feedback";
-
-/// Wire name of the finding feedback save.
-pub(super) const SAVE_FINDING_FEEDBACK: &str = "verification.save_finding_feedback";
 
 /// Arguments of `verification.get_binding`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -152,45 +142,6 @@ struct DecideApprovalArgs {
     reason: Option<String>,
 }
 
-/// Arguments of `verification.get_finding_feedback`: the HTTP path and query.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct FindingFeedbackArgs {
-    /// The completed execution whose selected report holds the finding.
-    execution_id: ExecutionId,
-    /// The step whose output holds the report, as `review.source.step`.
-    step: TaskId,
-    /// The fanout item holding the report, as `review.source.item`.
-    #[serde(default)]
-    item: Option<u32>,
-    /// The report-local finding ID.
-    finding: String,
-    /// Other authors' assessments per page, 1–100; 50 when omitted.
-    #[serde(default)]
-    limit: Option<u32>,
-    /// `next_cursor` of the previous page.
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
-/// Arguments of `verification.save_finding_feedback`: the HTTP path and body.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SaveFindingFeedbackArgs {
-    /// The completed execution whose selected report holds the finding.
-    execution_id: ExecutionId,
-    /// The finding, as `review` in the execution's details names it.
-    target: FindingTarget,
-    /// `correct`, `incorrect`, or `not_actionable`.
-    assessment: FindingAssessment,
-    /// Plain-text note of at most 2000 characters.
-    #[serde(default)]
-    note: Option<String>,
-    /// `revision` of your assessment as last read; omit for a first save.
-    #[serde(default)]
-    expected_revision: Option<u64>,
-}
-
 /// The read tools every authenticated caller may be shown.
 #[must_use]
 pub(super) fn descriptors_unscoped() -> Vec<Tool> {
@@ -261,19 +212,6 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
              verification.get_publication. \
              Requires executions:read on the execution's trusted parent: the subject Card, the \
              Repository for pull request work, or the Verifier for subjectless direct work.",
-            true,
-        ),
-        tool::<FindingFeedbackArgs, FindingFeedbackPage>(
-            GET_FINDING_FEEDBACK,
-            "Read feedback on a code review finding",
-            "Read your own assessment (mine) of one finding of a completed execution's \
-             selected code review report and one page of other authors' assessments \
-             (correct, incorrect or not_actionable, with note, revision and author), oldest \
-             first. Name the finding as verification.get_execution_details' review gives it: \
-             step and item from review.source, finding from a findings[].id. Pass \
-             next_cursor back as cursor; limit defaults to 50, at most 100. Not found unless \
-             the selected result holds one valid report naming the finding. Requires \
-             executions:read on the execution's trusted parent.",
             true,
         ),
         tool::<GetExecutionArgs, VerificationDetails>(
@@ -374,39 +312,6 @@ pub(super) fn approve_descriptors() -> Vec<Tool> {
     )]
 }
 
-/// The feedback save tool shown only to a caller holding any
-/// `executions:write` grant.
-///
-/// A planning convenience, not the boundary: [`VerificationControl`]
-/// authorizes `executions:write` on the execution's trusted parent, and
-/// audits that decision, when the tool is named directly.
-#[must_use]
-pub(super) fn feedback_descriptors() -> Vec<Tool> {
-    vec![tool::<SaveFindingFeedbackArgs, FindingFeedback>(
-        SAVE_FINDING_FEEDBACK,
-        "Assess a code review finding",
-        "Save your own assessment of one finding of a completed execution's selected code \
-         review report: correct, incorrect or not_actionable, with an optional note of at \
-         most 2000 characters. Name the finding as verification.get_finding_feedback does, \
-         under target. A first save omits expected_revision; a change passes the revision \
-         last read, and a stale one is refused (409 feedback conflict). Saving the same \
-         assessment and note again returns it unchanged. Feedback never changes the report, \
-         the verdict or GitHub delivery, and nobody else can change yours. Requires \
-         executions:read and executions:write on the execution's trusted parent.",
-        false,
-    )]
-}
-
-/// Whether this caller's token carries any `executions:write` grant.
-///
-/// Coarse admission only, as [`may_run_verifiers`].
-pub(super) fn may_write_executions(caller: &Caller) -> bool {
-    caller
-        .principal
-        .effective_permissions
-        .covers_operation(&Resource::Executions, &Action::Write)
-}
-
 /// Whether this caller's token carries any `verifier:approve` grant.
 ///
 /// Coarse admission only, as [`may_run_verifiers`].
@@ -466,7 +371,7 @@ impl WyrdMcpHandler {
     }
 
     /// Run one verification inspection read: an invocation or publication
-    /// page, a publication, a publication download plan, or finding feedback.
+    /// page, a publication, or a publication download plan.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] for malformed arguments, and every
@@ -492,21 +397,6 @@ impl WyrdMcpHandler {
                 structured(
                     &control
                         .publications(&caller, args.execution_id, &args.page)
-                        .await?,
-                )
-            }
-            GET_FINDING_FEEDBACK => {
-                let args: FindingFeedbackArgs = parse_args(arguments, name)?;
-                let query = FindingFeedbackQuery {
-                    step: args.step,
-                    item: args.item,
-                    finding: args.finding,
-                    limit: args.limit,
-                    cursor: args.cursor,
-                };
-                structured(
-                    &control
-                        .finding_feedback(&caller, args.execution_id, &query)
                         .await?,
                 )
             }
@@ -561,8 +451,7 @@ impl WyrdMcpHandler {
     }
 
     /// Run one verification write tool: `evidence`, `publish_evidence`,
-    /// `execute`, `enqueue`, `cancel`, `decide_approval`, or
-    /// `save_finding_feedback`.
+    /// `execute`, `enqueue`, `cancel`, or `decide_approval`.
     ///
     /// Decodes the arguments exactly as the HTTP body; `enqueue` also takes
     /// the optional `idempotency_key`, validated with the shared key
@@ -611,21 +500,6 @@ impl WyrdMcpHandler {
             CANCEL => {
                 let args: GetExecutionArgs = serde_json::from_value(arguments).map_err(invalid)?;
                 structured(&control.cancel(&caller, args.execution_id).await?)
-            }
-            SAVE_FINDING_FEEDBACK => {
-                let args: SaveFindingFeedbackArgs =
-                    serde_json::from_value(arguments).map_err(invalid)?;
-                let request = SaveFindingFeedbackRequest {
-                    target: args.target,
-                    assessment: args.assessment,
-                    note: args.note,
-                    expected_revision: args.expected_revision,
-                };
-                structured(
-                    &control
-                        .save_finding_feedback(&caller, args.execution_id, &request)
-                        .await?,
-                )
             }
             DECIDE_APPROVAL => {
                 let args: DecideApprovalArgs =

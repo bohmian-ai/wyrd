@@ -2753,6 +2753,9 @@ reviewing('a person reads a completed code review report in the execution page a
   const execution = await verify.Execution.connect(executionId, { client: admin });
   const before = (await execution.details()).outcome;
   const target = { step: 'review', finding: 'F-1' };
+  const feedbackUri = `${server.baseUrl}/v1/verification/executions/${executionId}/feedback`;
+  const asAdmin = async (init: RequestInit = {}): Promise<RequestInit> => ({ ...init, headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await admin.accessToken()}` } });
+  const feedback = async (): Promise<{ mine?: unknown; others: unknown[] }> => (await fetch(`${feedbackUri}?step=review&finding=F-1`, await asAdmin())).json();
 
   buildUi();
   const bff = await startBff(server.baseUrl);
@@ -2769,7 +2772,7 @@ reviewing('a person reads a completed code review report in the execution page a
     const form = finding.locator('[data-feedback-form]');
     await form.getByRole('button', { name: 'Submit feedback' }).click();
     expect(await form.getByRole('alert').textContent()).toContain('Choose an assessment before submitting.');
-    expect((await execution.findingFeedback(target)).mine).toBeUndefined();
+    expect((await feedback()).mine).toBeUndefined();
 
     // A first save is stored and read back after reload as revision 1, for this exact finding.
     await form.getByLabel('Incorrect').check();
@@ -2790,12 +2793,12 @@ reviewing('a person reads a completed code review report in the execution page a
     await expect.poll(() => saved.textContent(), { timeout: 30_000 }).toContain('revision 2');
 
     // Saved elsewhere meanwhile, a change from this stale page conflicts and overwrites nothing; a reload offers the newer value to correct.
-    const newer = await execution.saveFindingFeedback({ target, assessment: 'not_actionable', expected_revision: 2 });
+    const newer: unknown = await (await fetch(feedbackUri, await asAdmin({ method: 'PUT', body: JSON.stringify({ target, assessment: 'not_actionable', expected_revision: 2 }) }))).json();
     await finding.getByRole('button', { name: 'Change feedback' }).click();
     await form.getByLabel('Incorrect').check();
     await form.getByRole('button', { name: 'Submit feedback' }).click();
     await expect.poll(() => finding.textContent(), { timeout: 30_000 }).toContain('WYRD_VERIFICATION_409_FEEDBACK_CONFLICT');
-    expect((await execution.findingFeedback(target)).mine).toEqual(newer);
+    expect((await feedback()).mine).toEqual(newer);
     await page.reload();
     expect(await saved.textContent()).toContain('revision 3');
 
@@ -2809,7 +2812,7 @@ reviewing('a person reads a completed code review report in the execution page a
     await expect.poll(() => theirs.textContent(), { timeout: 30_000 }).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
     expect(await theirs.locator('[data-feedback-form]').count()).toBe(0);
     expect(await theirs.locator('[data-feedback-readonly]').count()).toBe(1);
-    expect((await execution.findingFeedback(target)).others).toEqual([]);
+    expect((await feedback()).others).toEqual([]);
     await captureRepositories(viewer, 'execution-report-feedback-viewer');
 
     // An unknown finding is reported missing, and no other finding opens in its place.

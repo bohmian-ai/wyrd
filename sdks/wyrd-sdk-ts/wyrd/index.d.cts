@@ -861,24 +861,6 @@ export declare class NativeExecution {
    * [`NativeLifecycleResult`].
    */
   decide(approvalId: string, decision: string, reason?: string | undefined | null): Promise<NativeLifecycleResult>
-  /**
-   * Reads the caller's own assessment of one finding and one page of
-   * other authors'.
-   *
-   * # Errors
-   * Returns a napi error only when the page cannot be projected; a
-   * malformed `query_json` and every server refusal are returned in
-   * [`NativeLifecycleResult`].
-   */
-  findingFeedback(queryJson: string): Promise<NativeLifecycleResult>
-  /**
-   * Saves the caller's own assessment of one finding and resolves to it
-   * as stored; the same assessment and note replay it.
-   *
-   * # Errors
-   * As [`Self::finding_feedback`].
-   */
-  saveFindingFeedback(requestJson: string): Promise<NativeLifecycleResult>
 }
 
 /**

@@ -2385,7 +2385,7 @@ fetches live provider source, reruns verification or changes its verdict.
 
 Finding feedback is separate mutable control data, not verification outcome
 content. The verification service owns typed reads and conditional own-assessment
-writes across HTTP, Rust/Python/TypeScript SDKs, CLI and MCP. Store one current
+writes over HTTP only; no SDK, CLI or MCP surface carries feedback. Store one current
 `correct`, `incorrect` or `not_actionable` assessment and optional plain-text note
 (up to 2,000 Unicode scalar values) per subject principal and exact tenant/
 execution/selected-result/report-producer/item/finding. Validate the target against

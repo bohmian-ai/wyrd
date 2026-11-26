@@ -17,13 +17,7 @@ import {
 } from "./native.js";
 import type {
   AlterTableRequest as AlterTableRequestWire,
-  FindingAssessment,
-  FindingFeedback,
-  FindingFeedbackPage,
-  FindingFeedbackQuery,
-  FindingTarget,
   ReviewInspection,
-  SaveFindingFeedbackRequest,
   ArtifactInventoryResponse,
   ApprovalDecision,
   ApprovalId,
@@ -218,13 +212,7 @@ export interface CancelRunningQueryResult {
 export type { WyrdErrorCode } from "./error-codes.js";
 /** Wire contracts generated from the `wyrd-spec` Rust types, under their SDK names. */
 export type {
-  FindingAssessment,
-  FindingFeedback,
-  FindingFeedbackPage,
-  FindingFeedbackQuery,
-  FindingTarget,
   ReviewInspection,
-  SaveFindingFeedbackRequest,
   ApprovalDecision,
   ApprovalId,
   ApprovalOccurrenceState,
@@ -3036,35 +3024,6 @@ export namespace verify {
      */
     async decide(approvalId: ApprovalId, decision: ApprovalDecision, reason?: string): Promise<ApprovalReceipt> {
       return lifecycleValue(await this.#native.decide(approvalId, decision, reason));
-    }
-
-    /**
-     * Read your own assessment of one finding of the execution's selected
-     * code review report, and one page of other authors'.
-     *
-     * @param query - The finding as `details().review` names it, with an
-     * optional `limit` (1–100, default 50) and the previous page's `cursor`.
-     * @throws {@link WyrdError} validation for a bad target, limit, or cursor;
-     * `executions:read` denial; `WYRD_VERIFICATION_404_FINDING_NOT_FOUND` unless
-     * the selected result holds one valid report naming the finding.
-     */
-    async findingFeedback(query: FindingFeedbackQuery): Promise<FindingFeedbackPage> {
-      return lifecycleValue(await this.#native.findingFeedback(JSON.stringify(query)));
-    }
-
-    /**
-     * Save your own assessment of one finding and return it as stored. The
-     * same assessment and note again returns it unchanged, so a retry is
-     * safe; feedback never changes the report or the verdict.
-     *
-     * @param request - The finding, assessment, optional note, and the
-     * `revision` last read as `expected_revision`, omitted for a first save.
-     * @throws {@link WyrdError} the errors of {@link Execution.findingFeedback};
-     * `executions:write` denial; `WYRD_VERIFICATION_409_FEEDBACK_CONFLICT` when
-     * your assessment changed since `expected_revision`.
-     */
-    async saveFindingFeedback(request: SaveFindingFeedbackRequest): Promise<FindingFeedback> {
-      return lifecycleValue(await this.#native.saveFindingFeedback(JSON.stringify(request)));
     }
 
     /**

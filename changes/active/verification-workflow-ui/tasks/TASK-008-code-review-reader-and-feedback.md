@@ -103,9 +103,11 @@ Mitari is a workflow reference, while Wyrd branding and output structures govern
   `20261125000000_verification_finding_feedback.sql`; add that new migration
   without editing applied migrations. Keep feedback after queue cleanup and principal
   deactivation; unavailable report evidence cannot become orphan finding proof.
-- Carry inspection and feedback consistently through existing HTTP, Rust/Python/
-  TypeScript SDKs, CLI and MCP contracts, with explicitly scoped MCP writes.
-  Regenerate wire projections from their owners; author Python stubs normally.
+- Serve inspection in the existing execution details read on every surface that
+  already carries it. Serve feedback over HTTP only: the UI host reads and saves
+  it through `/v1/verification/executions/{id}/feedback`. Add no SDK, CLI or MCP
+  feedback surface; the MCP App adapter's feedback read is refused like its
+  other reads without an MCP tool. Regenerate wire projections from their owners.
   No UI-only durable workflow or browser credential is introduced.
 
 ### UI integration and presentation

@@ -29,7 +29,7 @@ mod pg_tests {
     /// caller that also holds tenant administration (`*`), `verifier:run`,
     /// `operators:write`, `gateway:write`, and `gateway:delete`: every read
     /// tool, then that caller's write tools.
-    const ADVERTISED_TOOLS: [&str; 65] = [
+    const ADVERTISED_TOOLS: [&str; 63] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
@@ -48,7 +48,6 @@ mod pg_tests {
         "verification.list_publications",
         "verification.get_publication",
         "verification.download_publication",
-        "verification.get_finding_feedback",
         "verification.get_execution_details",
         "operator_connections.list",
         "operator_connections.get",
@@ -78,7 +77,6 @@ mod pg_tests {
         "verification.cancel",
         "github_connection.review_pull_request",
         "verification.decide_approval",
-        "verification.save_finding_feedback",
         "operator_connections.create",
         "operator_connections.update",
         "operator_connections.disable",

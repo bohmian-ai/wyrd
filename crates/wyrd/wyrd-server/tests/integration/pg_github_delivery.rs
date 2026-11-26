@@ -794,27 +794,6 @@ async fn reads_and_assesses_the_review(deployment: &Deployment, execution: &str)
         json!({"others": [revised.clone()]}),
         "the editor reads it as another's"
     );
-    let over_mcp = deployment
-        .mcp_call(
-            &deployment.jwt,
-            "verification.get_finding_feedback",
-            json!({"execution_id": execution, "step": "review", "finding": "F-1"}),
-        )
-        .await;
-    assert_eq!(over_mcp, theirs, "MCP serves the same page");
-    let over_mcp = deployment
-        .mcp_call(
-            &assessor,
-            "verification.save_finding_feedback",
-            json!({"execution_id": execution, "target": {"step": "review", "finding": "F-2"},
-                   "assessment": "correct"}),
-        )
-        .await;
-    assert_eq!(
-        (&over_mcp["revision"], &over_mcp["target"]["finding"]),
-        (&json!(1), &json!("F-2")),
-        "{over_mcp}"
-    );
     assert_eq!(
         deployment.get(&details_uri(execution)).await["outcome"],
         details["outcome"],

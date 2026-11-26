@@ -17,7 +17,6 @@ use wyrd_client::verify::{
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{ApprovalId, ExecutionId};
-use wyrd_spec::verification::feedback::{FindingFeedbackQuery, SaveFindingFeedbackRequest};
 
 use crate::cards::parse_card_ref;
 use crate::client::NativeWyrdClient;
@@ -383,52 +382,6 @@ impl NativeExecution {
                 Ok((id, decision)) => execution.decide(id, decision, reason).await,
                 Err(error) => Err(error),
             })
-        })
-    }
-
-    /// Reads the caller's own assessment of one finding and one page of
-    /// other authors'.
-    ///
-    /// # Errors
-    /// Returns a napi error only when the page cannot be projected; a
-    /// malformed `query_json` and every server refusal are returned in
-    /// [`NativeLifecycleResult`].
-    #[napi]
-    pub fn finding_feedback<'env>(
-        &self,
-        env: &'env Env,
-        query_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        let execution = self.execution.clone();
-        crate::trace::spawn(env, async move {
-            NativeLifecycleResult::outcome(
-                match parsed::<FindingFeedbackQuery>("query", &query_json) {
-                    Ok(query) => execution.finding_feedback(&query).await,
-                    Err(error) => Err(error),
-                },
-            )
-        })
-    }
-
-    /// Saves the caller's own assessment of one finding and resolves to it
-    /// as stored; the same assessment and note replay it.
-    ///
-    /// # Errors
-    /// As [`Self::finding_feedback`].
-    #[napi]
-    pub fn save_finding_feedback<'env>(
-        &self,
-        env: &'env Env,
-        request_json: String,
-    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
-        let execution = self.execution.clone();
-        crate::trace::spawn(env, async move {
-            NativeLifecycleResult::outcome(
-                match parsed::<SaveFindingFeedbackRequest>("request", &request_json) {
-                    Ok(request) => execution.save_finding_feedback(&request).await,
-                    Err(error) => Err(error),
-                },
-            )
         })
     }
 }

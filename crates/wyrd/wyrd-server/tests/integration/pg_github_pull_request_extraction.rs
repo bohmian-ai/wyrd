@@ -495,15 +495,6 @@ impl Deployment {
     /// # Panics
     /// Panics when the call fails or answers no structured content.
     pub(super) async fn mcp_read(&self, tool: &str, execution: Uuid) -> Value {
-        self.mcp_call(&self.jwt, tool, json!({"execution_id": execution}))
-            .await
-    }
-
-    /// Call the `/mcp` `tool` with `arguments` as the holder of `jwt`.
-    ///
-    /// # Panics
-    /// Panics when the call fails or answers no structured content.
-    pub(super) async fn mcp_call(&self, jwt: &str, tool: &str, arguments: Value) -> Value {
         let version = "2026-07-28";
         let body = json!({
             "jsonrpc": "2.0",
@@ -511,7 +502,7 @@ impl Deployment {
             "method": "tools/call",
             "params": {
                 "name": tool,
-                "arguments": arguments,
+                "arguments": {"execution_id": execution},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": version,
                     "io.modelcontextprotocol/clientInfo": {"name": "extraction-reader", "version": "1"},
@@ -532,7 +523,7 @@ impl Deployment {
             .expect("MCP request builds");
         let response = self
             .server
-            .oneshot_authenticated(jwt, request)
+            .oneshot_authenticated(&self.jwt, request)
             .await
             .expect("MCP responds");
         let status = response.status();

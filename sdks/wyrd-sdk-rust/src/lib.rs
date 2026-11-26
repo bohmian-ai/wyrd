@@ -198,13 +198,6 @@ pub use wyrd_spec::verification::report::{
     ReviewInspection,
 };
 
-/// The bodies `Execution::finding_feedback` and
-/// `Execution::save_finding_feedback` take and return.
-pub use wyrd_spec::verification::feedback::{
-    FeedbackAuthor, FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery,
-    FindingTarget, SaveFindingFeedbackRequest,
-};
-
 /// The identity of one queued Verifier execution, as `submit` returns it and
 /// `Execution::connect` takes it.
 pub use wyrd_spec::ids::ExecutionId;

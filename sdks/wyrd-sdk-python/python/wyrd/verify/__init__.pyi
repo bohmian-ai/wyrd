@@ -764,48 +764,6 @@ class ReviewInspection(TypedDict):
     reason: NotRequired[str]
     message: NotRequired[str]
 
-class FindingTarget(TypedDict):
-    """One finding of an execution's selected code review report."""
-
-    step: str
-    finding: str
-    item: NotRequired[int]
-
-FindingAssessment: TypeAlias = Literal["correct", "incorrect", "not_actionable"]
-
-class FeedbackDelegationStep(TypedDict):
-    """One principal that acted for a feedback author."""
-
-    principal_id: str
-    principal_kind: str
-    workload_uid: NotRequired[str]
-
-class FeedbackAuthor(TypedDict):
-    """Who recorded one assessment."""
-
-    principal_id: str
-    principal_kind: str
-    delegation: NotRequired[list[FeedbackDelegationStep]]
-
-class FindingFeedback(TypedDict):
-    """One principal's current assessment of one finding."""
-
-    target: FindingTarget
-    result_id: str
-    author: FeedbackAuthor
-    assessment: FindingAssessment
-    note: NotRequired[str]
-    revision: int
-    created_at: str
-    updated_at: str
-
-class FindingFeedbackPage(TypedDict):
-    """``Execution.finding_feedback()``: the caller's assessment and a page of others'."""
-
-    mine: NotRequired[FindingFeedback]
-    others: list[FindingFeedback]
-    next_cursor: NotRequired[str]
-
 class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""
 
@@ -1299,57 +1257,6 @@ class Execution:
                 ``WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING`` once another
                 decision was accepted or the execution ended or expired; and
                 the client's connection or transport error.
-        """
-        ...
-
-    def finding_feedback(
-        self,
-        target: FindingTarget,
-        limit: int | None = None,
-        cursor: str | None = None,
-    ) -> FindingFeedbackPage:
-        """Read your assessment of one finding and a page of other authors'.
-
-        Args:
-            target: The finding, as ``details()["review"]`` names it.
-            limit: Other authors' assessments per page, 1-100; 50 when omitted.
-            cursor: The previous page's ``next_cursor``.
-
-        Raises:
-            WyrdError: ``WYRD_SPEC_400_VALIDATION`` or
-                ``WYRD_VERIFICATION_400_INPUT_INVALID`` for a bad target,
-                limit, or cursor; ``WYRD_PERMISSION_403_DENIED_RBAC`` without
-                ``executions:read`` on the execution's parent;
-                ``WYRD_VERIFICATION_404_FINDING_NOT_FOUND`` unless the selected
-                result holds one valid report naming the finding; and the
-                client's connection or transport error.
-        """
-        ...
-
-    def save_finding_feedback(
-        self,
-        target: FindingTarget,
-        assessment: FindingAssessment,
-        note: str | None = None,
-        expected_revision: int | None = None,
-    ) -> FindingFeedback:
-        """Save your assessment of one finding and return it as stored.
-
-        Saving the same assessment and note again returns it unchanged, so a
-        retry is safe. Feedback never changes the report or the verdict.
-
-        Args:
-            target: The finding, as ``details()["review"]`` names it.
-            assessment: ``"correct"``, ``"incorrect"``, or ``"not_actionable"``.
-            note: Plain text of at most 2000 characters.
-            expected_revision: The ``revision`` last read; omit for a first save.
-
-        Raises:
-            WyrdError: The errors of ``finding_feedback``;
-                ``WYRD_PERMISSION_403_DENIED_RBAC`` without
-                ``executions:write`` on the execution's parent; and
-                ``WYRD_VERIFICATION_409_FEEDBACK_CONFLICT`` when your
-                assessment changed since ``expected_revision``.
         """
         ...
 

@@ -19,7 +19,7 @@ import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, Wy
 import { z } from 'zod';
 import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
+import { fmtClock, fmtMoney, fmtSeconds, fmtWhen, overviewRead, shapeOverview, windowOf } from '$lib/gateway';
 import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
@@ -4887,6 +4887,120 @@ async function captureGateway(page: Page, url: string, name: string) {
  * reports it. A non-administrator sees the refusal and their direct post
  * changes nothing.
  */
+/** The scan operators of an `EXPLAIN ANALYZE` plan, with the files they opened and the rows they emitted. */
+function scanWork(plan: string) {
+  const scans = plan.split('\n').filter((line) => /(DataSource|Scan|Memtable|Parquet)\w*Exec/.test(line));
+  const sum = (name: string) => scans.reduce((total, line) => total + Number(line.match(new RegExp(`[ ,\\[]${name}=([0-9]+)`))?.[1] ?? 0), 0);
+  return { scans: scans.length, files: sum('files_opened'), rows: sum('output_rows'), lines: scans };
+}
+
+/**
+ * The Overview reads real `bifrost.gateway.calls` rows in one statement and
+ * one scan of the table, whatever the usage each call reported: successful
+ * calls with two token amounts, a failed call with none and a refused call
+ * count once each, tokens sum exactly, and p50/p95 are the exact interpolated
+ * percentiles of the recorded latencies. Filtering one deployment prunes the
+ * other deployment's flushed file through `requested_deployment`, which the
+ * nested `requested_model` field it replaces could not.
+ */
+routed('the Gateway Overview reads its calls in one scan, and a deployment filter prunes the other deployments', async ({ server }) => {
+  vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
+  const adminKey = server.bootstrapService(['admin'], 'gateway_scan_admin');
+  const api = await tenantApi(server.baseUrl, adminKey);
+  const must = async (method: string, path: string, body: unknown) => {
+    const answer = await api(method, path, body);
+    expect(answer.status, `${path} ${JSON.stringify(answer.body)}`).toBeLessThan(300);
+  };
+  await must('PUT', '/admin/gateway/provider-credentials/openai-key', { name: 'openai-key', provider: 'openai', source: { environment: { binding: 'test-provider-key' } } });
+  for (const name of ['openai', 'backup'])
+    await must('PUT', `/admin/gateway/provider-deployments/${name}`, { name, adapter: 'openai', auth: { bearer: { credential: 'openai-key' } }, capabilities: ['chat_completions'], models: ['gpt-4o'] });
+  await must('PUT', '/admin/gateway/capture-policy', { mode: 'metadata', payload_fields: [] });
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }).accessToken();
+  const ask = async (deployment: string, status: number) => {
+    const answer = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `${deployment}/gpt-4o`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answer.status, await answer.clone().text()).toBe(status);
+  };
+  // Each deployment's calls land in their own flushed file within the same hour.
+  for (let n = 0; n < 3; n++) await ask('openai', 200);
+  providerDown = true;
+  try {
+    await ask('openai', 503);
+  } finally {
+    providerDown = false;
+  }
+  await must('PUT', '/admin/gateway/governance-policy', {
+    limits: [{ subject: 'tenant', target: { deployment: { deployment: 'openai' } }, requests_per_minute: 1, tokens_per_minute: null, concurrent_calls: null }],
+    budgets: [],
+    pricing: [],
+    unknown_cost: 'allow_unpriced'
+  });
+  // The limit admits one more call in this minute and refuses the next.
+  await ask('openai', 200);
+  await ask('openai', 429);
+  server.flushBifrost();
+  for (let n = 0; n < 2; n++) await ask('backup', 200);
+  server.flushBifrost();
+
+  const run = nodeExecutor(WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }));
+  const window = windowOf('24h', Date.now());
+  const query = async (sql: string, params: readonly unknown[] = []) => {
+    const [result] = await run.run([{ op: 'bifrost.query', sql, params } as never]);
+    if (!result.ok) throw new Error(`${sql}: ${JSON.stringify(result.problem)}`);
+    return result.value as { columns: { name: string }[]; rows: unknown[][] };
+  };
+  /** A Bifrost read's SQL and parameters. */
+  type Read = { sql: string; params?: readonly unknown[] };
+  const explained = async (read: Read) => scanWork((await query(`EXPLAIN ANALYZE ${read.sql}`, read.params)).rows.map((row) => String(row[1])).join('\n'));
+
+  // Independent facts from the raw rows.
+  const raw = await query(
+    "SELECT requested_deployment, outcome, refused, usage IS NOT NULL AS has_usage, date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls",
+    []
+  );
+  const facts = raw.rows.map(([deployment, outcome, refused, usage, latency]) => ({ deployment, outcome, refused, usage, latency: Number(latency) }));
+  expect(facts.filter((row) => row.deployment === 'openai').map((row) => [row.outcome === 'succeeded', row.refused, row.usage]).sort()).toEqual(
+    [[false, false, false], [false, true, false], [true, false, true], [true, false, true], [true, false, true], [true, false, true]].sort()
+  );
+  const percentile = (values: number[], at: number) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const rank = at * (sorted.length - 1);
+    const below = Math.floor(rank);
+    return sorted[below] + (sorted[Math.ceil(rank)] - sorted[below]) * (rank - below);
+  };
+
+  const all = overviewRead('24h', window, null);
+  const overview = shapeOverview('24h', window, (await query(all.sql, all.params)) as never);
+  expect(overview.totals).toEqual({ requests: 8, failed: 1, refused: 1, unpriced: 6 });
+  const openai = overview.models.find((row) => row.deployment === 'openai');
+  expect(openai).toMatchObject({ requests: 6, failed: 1, refused: 1, tokens: { input_tokens: 400_000, output_tokens: 200_000 } });
+  expect(openai?.p95).toBeCloseTo(percentile(facts.filter((row) => row.deployment === 'openai').map((row) => row.latency), 0.95), 9);
+  expect(overview.models.find((row) => row.deployment === 'backup')).toMatchObject({ requests: 2, tokens: { input_tokens: 200_000, output_tokens: 100_000 } });
+
+  // One statement, and the same scans as a plain read of the table over the range.
+  const plain = { sql: 'SELECT count(*) FROM bifrost.gateway.calls WHERE started_at >= $1::timestamptz AND started_at < $2::timestamptz', params: (all.params ?? []).slice(0, 2) };
+  const reference = { ...plain, ...(await explained(plain)) };
+  const whole = await explained(all);
+  expect(whole.scans, whole.lines.join('\n')).toBe(reference.scans);
+  expect(whole.rows).toBe(8);
+
+  // One deployment's Overview reads only its own file; the other is pruned.
+  const filtered = overviewRead('24h', window, 'backup');
+  const backup = await explained(filtered);
+  expect(backup.scans).toBe(reference.scans);
+  expect(whole.files, whole.lines.join('\n')).toBe(2);
+  expect(backup.files, backup.lines.join('\n')).toBe(1);
+  expect(backup.rows).toBe(2);
+  // The same filter on the nested model field has no file statistics or Bloom filter to prune by.
+  const nested = await explained({ sql: `${reference.sql} AND requested_model['deployment'] = $3`, params: [...(reference.params ?? []), 'backup'] });
+  expect(nested.files, nested.lines.join('\n')).toBe(2);
+  expect(shapeOverview('24h', window, (await query(filtered.sql, filtered.params)) as never).totals.requests).toBe(2);
+  if (process.env.WYRD_QUERY_DIAGNOSTICS) writeFileSync(process.env.WYRD_QUERY_DIAGNOSTICS, JSON.stringify({ reference, whole, backup, nested }, null, 2));
+});
+
 routed('an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back', async ({ server }) => {
   vi.stubEnv('WYRD_TEST_GATEWAY_PROVIDER_KEY', 'sk-ui-upstream');
   const tenant = server.tenantSlug;

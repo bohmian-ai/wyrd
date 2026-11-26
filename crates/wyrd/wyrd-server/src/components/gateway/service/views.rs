@@ -17,17 +17,16 @@ use wyrd_spec::gateway::{
     GatewayControlsView, GatewayDeploymentModels, GatewayDeploymentState, GatewayDeploymentsView,
     GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy, GatewayModelPricing,
     GatewayModelPricingSummary, GatewayOverviewView, GatewayPriceHistory, GatewayPriceRetired,
-    GatewayPriceSource,
-    GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayViewQuery,
-    ModelRef, ProviderAdapter, ProviderCredentialInventory, ProviderCredentialState,
-    ProviderCredentialUse, ProviderDeployment,
+    GatewayPriceRetirement, GatewayPriceSource, GatewayPriceVersionWrite, GatewayPricingView,
+    GatewayViewQuery, ModelRef, ProviderAdapter, ProviderCredentialInventory,
+    ProviderCredentialState, ProviderCredentialUse, ProviderDeployment,
 };
 use wyrd_spec::ids::ProviderDeploymentName;
 use wyrd_sql::queries::gateway::{
-    GatewayPriceProbe, GatewayPricingViewPage, gateway_controls_view,
+    GatewayPriceProbe, GatewayPricingViewPage, GatewayPricingWrite, gateway_controls_view,
     gateway_credential_inventory, gateway_deployment_names, gateway_deployments_view,
-    gateway_pricing_view, lock_gateway_governance, retire_gateway_pricing,
-    update_gateway_policies, upsert_gateway_pricing, GatewayPricingWrite,
+    gateway_pricing_view, lock_gateway_governance, retire_gateway_pricing, update_gateway_policies,
+    upsert_gateway_pricing,
 };
 use wyrd_sql::row_types::gateway::GatewayPolicyRow;
 
@@ -126,7 +125,7 @@ struct StoredHistory {
     versions: Vec<GatewayModelPricing>,
 }
 
-impl<'a> GatewayAdministration<'a> {
+impl GatewayAdministration<'_> {
     /// The Overview's deployment names and this replica's recording health.
     ///
     /// One statement; recording counts are read from memory.
@@ -554,8 +553,15 @@ impl<'a> GatewayAdministration<'a> {
                         "budgets and active pricing must use one currency",
                     )));
                 }
-                let version = (1..)
-                    .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+                // One more label than are taken always leaves one free.
+                let version = (1..=locked.taken.len() + 1)
+                    .map(|n| {
+                        if n == 1 {
+                            base.clone()
+                        } else {
+                            format!("{base}-{n}")
+                        }
+                    })
                     .find(|label| !locked.taken.contains(label))
                     .ok_or_else(|| internal("no free pricing version label"))?;
                 let entry = GatewayModelPricing {

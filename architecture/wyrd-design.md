@@ -1245,6 +1245,26 @@ refusal code a covered call meets, always labelled approximate with its
 refresh time; replica-local deployment cooldown; and recording counts.
 Unknown values stay null. Status is not a strict cluster-wide total.
 
+The administration screens read bounded views instead of status, each needing
+`gateway:read` and costing one SQL statement plus facts this replica holds in
+memory; none loads the runtime snapshot or opens a credential through KMS.
+`GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
+page by name with `after` and `limit` (1–200, default 200) and answer `next`;
+`pricing` also takes `model` for one model's version history, newest first,
+paged by `before`. Controls carries governance without pricing. Section writes
+need `gateway:write`: `PATCH /admin/gateway/governance-policy` replaces only the
+named `limits`, `budgets` or `unknown_cost`; `POST /admin/gateway/model-prices`
+adds one tenant version (the server names it and refuses a clashing start or a
+second currency); `POST /admin/gateway/model-prices/retire` deactivates one
+model's versions, which are retained. A full governance `PUT` writes pricing in
+one set-based statement, so its cost does not grow with retained history.
+`GET /principals/choices` (`service_accounts:write`) pages assignable principals
+as id and label only, or resolves up to 200 `ids` in one batch, for subject
+pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
+model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
+other deployments' files; a warehouse holding the older built-in schema is
+rebuilt under the built-in schema rule.
+
 #### Request correlator — `Wyrd-Request-Id`
 
 A Wyrd-owned, request-scoped opaque ID that joins every hop of a logical

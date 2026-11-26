@@ -16,8 +16,8 @@ use uuid::Uuid;
 use crate::TenantConn;
 use crate::row_types::gateway::{
     GatewayBatchFileRow, GatewayBatchRow, GatewayControlsViewRow, GatewayCredentialRow,
-    GatewayCredentialUseRow, GatewayDeploymentsViewRow, GatewayGovernanceLockRow,
-    GatewayPolicyRow, GatewayPricingRow, GatewayPricingViewRow, GatewaySnapshotRow,
+    GatewayCredentialUseRow, GatewayDeploymentsViewRow, GatewayGovernanceLockRow, GatewayPolicyRow,
+    GatewayPricingRow, GatewayPricingViewRow, GatewaySnapshotRow,
 };
 
 /// Creates an active credential or replaces the provider and source of an active

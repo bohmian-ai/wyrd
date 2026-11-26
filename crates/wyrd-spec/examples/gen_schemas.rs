@@ -24,9 +24,8 @@ use wyrd_spec::auth::{
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
     CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList, IssuedCredential,
     IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag,
-    PrincipalPage, PrincipalQuery, PutRoleRequest,
-    RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, TokenAudience,
-    TokenRequest, TokenResponse,
+    PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
+    RoleBindingQuery, RoleList, TokenAudience, TokenRequest, TokenResponse,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -63,12 +62,12 @@ use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
-    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
-    GatewayControlsView, GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayControlsView, GatewayDeploymentsView,
+    GatewayFallbackOverride, GatewayFallbackPolicy, GatewayGovernancePatch,
     GatewayGovernancePolicy, GatewayModelPricing, GatewayOverviewView, GatewayPriceRetired,
     GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
-    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialView,
-    ProviderCredentialWrite, ProviderDeployment,
+    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
     GithubConnectResponse, GithubConnectionView, GithubPullRequestReviewRequest,

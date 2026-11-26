@@ -16,8 +16,7 @@ use wyrd_types::variant::variant_field;
 
 use crate::tables::fields::{boolean, int32, int64, ts_us_utc, utf8};
 use crate::tables::{
-    DomainTable, PayloadClass, attributed_layout, hourly_layout, sort_asc,
-    with_shared_dimensions,
+    DomainTable, PayloadClass, attributed_layout, hourly_layout, with_shared_dimensions,
 };
 use wyrd_spec::vala::api::PhysicalLayoutWire;
 
@@ -31,7 +30,7 @@ pub const RESPONSE_PAYLOAD: &str = "response_payload";
 pub const RESOLVED_MODEL: &str = "resolved_model";
 
 /// The requested model's deployment as a top-level scalar, the column a
-/// deployment filter targets so the layout can cluster and Bloom-prune it.
+/// deployment filter targets so its Bloom filter can prune files.
 pub const REQUESTED_DEPLOYMENT: &str = "requested_deployment";
 
 /// Built-in definition of `bifrost.gateway.calls`.
@@ -207,24 +206,17 @@ impl DomainTable for CallsTable {
         ])
     }
 
-    /// Hourly partitions on `started_at`, attribution-sorted then clustered
-    /// on the requested deployment, Bloom-pruned on the shared attribution
-    /// set, `call_id` and the requested deployment.
+    /// Hourly partitions on `started_at`, attribution-sorted, Bloom-pruned on
+    /// the shared attribution set, `call_id` and the requested deployment.
     ///
-    /// Gateway calls are read tenant-wide, often without Service attribution,
-    /// so the deployment sort key ahead of time keeps one deployment's calls
-    /// in few row groups and its Bloom skips the others.
+    /// The managed sort keys already fill the layout's four, so a deployment
+    /// filter prunes through its Bloom filter rather than a sort key.
     fn physical_layout() -> PhysicalLayoutWire {
-        let mut layout = attributed_layout(
+        attributed_layout(
             hourly_layout,
             "started_at",
             &["call_id", REQUESTED_DEPLOYMENT],
-        );
-        let time = layout.sort_keys.len() - 1;
-        layout
-            .sort_keys
-            .insert(time, sort_asc(REQUESTED_DEPLOYMENT));
-        layout
+        )
     }
 }
 

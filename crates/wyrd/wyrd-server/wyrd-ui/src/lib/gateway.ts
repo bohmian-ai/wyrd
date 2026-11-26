@@ -58,14 +58,14 @@ export function windowOf(range: RangeKey, now: number): Window {
  * bucket, per deployment model, per deployment model and currency, per
  * currency and over the range, with the token totals per deployment model.
  * `deployment`, when set, narrows it to one deployment through the
- * `requested_deployment` column the table clusters and Bloom-filters.
+ * `requested_deployment` column, which file statistics and a Bloom filter prune.
  *
  * Each call expands to one marker row (`u IS NULL`) followed by one row per
  * usage amount, so call counts, costs and latency percentiles read only marker
  * rows and token sums read only amount rows: a call is never counted once per
  * usage amount and every sum stays an exact DECIMAL.
  */
-export function overviewRead(range: RangeKey, window: Window, deployment: string | null): WireRequest {
+export function overviewRead(range: RangeKey, window: Window, deployment: string | null): Extract<WireRequest, { op: 'bifrost.query' }> {
   const params: string[] = [new Date(window.from).toISOString(), new Date(window.to).toISOString()];
   const scope = `started_at >= $1::timestamptz AND started_at < $2::timestamptz${deployment ? ' AND requested_deployment = $3' : ''}`;
   if (deployment) params.push(deployment);

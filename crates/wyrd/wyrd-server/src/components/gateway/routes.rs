@@ -33,13 +33,13 @@ use wyrd_spec::gateway::openai::{
     GatewayTranslationForm, OpenAiErrorEnvelope,
 };
 use wyrd_spec::gateway::{
-    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayDecimal,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayStatusView,
-    GatewayUsageAmount, ModelRef, ProviderCredentialView, ProviderCredentialWrite,
-    GatewayControlsView, GatewayDeploymentsView, GatewayGovernancePatch, GatewayModelPricing,
-    GatewayOverviewView, GatewayPriceRetired, GatewayPriceRetirement, GatewayPriceVersionWrite,
-    GatewayPricingView, GatewayViewQuery, ProviderCredentialInventory,
-    ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayControlsView,
+    GatewayDecimal, GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch,
+    GatewayGovernancePolicy, GatewayModelPricing, GatewayOperation, GatewayOverviewView,
+    GatewayPriceRetired, GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView,
+    GatewayStatusView, GatewayUsageAmount, GatewayViewQuery, ModelRef, ProviderCredentialInventory,
+    ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
+    ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_storage::StorageError;
@@ -875,7 +875,10 @@ pub(crate) async fn get_governance(
 /// # Errors
 /// Returns `GatewayInvalidConfiguration` for invalid paging, and
 /// authentication, permission, or storage errors.
-#[tracing::instrument(skip(state, caller, query), fields(operation = "gateway.view.overview"))]
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.overview")
+)]
 pub(crate) async fn overview_view(
     State(state): State<AppState>,
     caller: Caller,
@@ -911,7 +914,10 @@ pub(crate) async fn overview_view(
 /// # Errors
 /// Returns `GatewayInvalidConfiguration` for invalid paging, and
 /// authentication, permission, or storage errors.
-#[tracing::instrument(skip(state, caller, query), fields(operation = "gateway.view.deployments"))]
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.deployments")
+)]
 pub(crate) async fn deployments_view(
     State(state): State<AppState>,
     caller: Caller,
@@ -947,7 +953,10 @@ pub(crate) async fn deployments_view(
 /// # Errors
 /// Returns `GatewayInvalidConfiguration` for invalid paging, and
 /// authentication, permission, or storage errors.
-#[tracing::instrument(skip(state, caller, query), fields(operation = "gateway.view.controls"))]
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.controls")
+)]
 pub(crate) async fn controls_view(
     State(state): State<AppState>,
     caller: Caller,
@@ -1018,7 +1027,10 @@ pub(crate) async fn pricing_view(
 /// # Errors
 /// Returns `GatewayInvalidConfiguration` for invalid paging, and
 /// authentication, permission, or storage errors.
-#[tracing::instrument(skip(state, caller, query), fields(operation = "gateway.view.credentials"))]
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.credentials")
+)]
 pub(crate) async fn credential_inventory(
     State(state): State<AppState>,
     caller: Caller,
@@ -1097,11 +1109,14 @@ pub(crate) async fn add_price(
     write: Result<Json<GatewayPriceVersionWrite>, JsonRejection>,
 ) -> GatewayResult<(StatusCode, Json<GatewayModelPricing>)> {
     let write = body(write)?;
-    Ok((StatusCode::CREATED, Json(
-        GatewayAdministration::new(&state)
-            .add_price(&caller, write)
-            .await?,
-    )))
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            GatewayAdministration::new(&state)
+                .add_price(&caller, write)
+                .await?,
+        ),
+    ))
 }
 
 #[utoipa::path(

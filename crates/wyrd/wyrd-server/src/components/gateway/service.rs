@@ -33,12 +33,13 @@ use wyrd_spec::gateway::{
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, ProviderId};
 use wyrd_sql::queries::gateway::{
-    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingSetRow, delete_gateway_credential,
-    delete_gateway_deployment, gateway_credential, gateway_credential_for_share,
-    gateway_credential_secret, gateway_credentials, gateway_deployment, gateway_deployments,
-    gateway_policies, gateway_pricing, gateway_snapshot, lock_gateway_policies,
-    renew_gateway_credential, revoke_gateway_credential, update_gateway_policies,
-    upsert_gateway_credential, upsert_gateway_deployment, upsert_gateway_pricing_set,
+    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingSetRow,
+    delete_gateway_credential, delete_gateway_deployment, gateway_credential,
+    gateway_credential_for_share, gateway_credential_secret, gateway_credentials,
+    gateway_deployment, gateway_deployments, gateway_policies, gateway_pricing, gateway_snapshot,
+    lock_gateway_policies, renew_gateway_credential, revoke_gateway_credential,
+    update_gateway_policies, upsert_gateway_credential, upsert_gateway_deployment,
+    upsert_gateway_pricing_set,
 };
 use wyrd_sql::row_types::gateway::{GatewayCredentialRow, GatewayPricingRow};
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
@@ -1401,11 +1402,16 @@ async fn replace_governance(
         .map_err(unavailable)?;
     // The stored order: deployment, model, then effective time.
     merged.pricing.sort_by(|a, b| {
-        (a.model.deployment.as_str(), a.model.model.as_str(), a.effective_at).cmp(&(
-            b.model.deployment.as_str(),
-            b.model.model.as_str(),
-            b.effective_at,
-        ))
+        (
+            a.model.deployment.as_str(),
+            a.model.model.as_str(),
+            a.effective_at,
+        )
+            .cmp(&(
+                b.model.deployment.as_str(),
+                b.model.model.as_str(),
+                b.effective_at,
+            ))
     });
     Ok(merged)
 }

@@ -29,8 +29,8 @@ use wyrd_spec::auth::{
     CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
     CredentialListResponse, CredentialMetadata, IssuedCredential, PrincipalChoice,
     PrincipalChoicePage, PrincipalChoiceQuery, PrincipalId, PrincipalKindTag, PrincipalPage,
-    PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary,
-    SecretBearer, SocialProvider, WorkloadFamily, WorkloadRestriction,
+    PrincipalQuery, PrincipalStatus, PrincipalStatusCounts, PrincipalSummary, SecretBearer,
+    SocialProvider, WorkloadFamily, WorkloadRestriction,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::vala::api::AuditOutcome;
@@ -40,8 +40,8 @@ use wyrd_sql::queries::auth::{
     ApiKeyMetadataRow, AssignablePrincipalRow, PrincipalFilter, SubjectColumns,
     assignable_principal, count_assignable_principals, credential_belongs_to, insert_api_key,
     insert_service_account, list_api_key_metadata, list_assignable_principals,
-    list_principal_choices, revoke_api_key,
-    service_account_by_id, set_workload_restriction, user_by_id,
+    list_principal_choices, revoke_api_key, service_account_by_id, set_workload_restriction,
+    user_by_id,
 };
 
 use super::accounts::{credential_page, is_principal_admin, is_self, mint_user_credential};
@@ -1224,4 +1224,146 @@ pub(super) fn internal(error: impl Display) -> WyrdErrorResponse {
         "tenant principal administration failed",
         &error,
     ))
+}
+
+/// Postgres-backed statement budget of the principal choice list.
+#[cfg(test)]
+mod pg_tests {
+    use std::sync::Arc;
+
+    use axum::Json;
+    use axum::extract::{Query, State};
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalId, PrincipalKind};
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::auth::{Attribution, PrincipalChoiceQuery};
+    use wyrd_spec::request_id::RequestId;
+    use wyrd_sql::queries::auth::{insert_service_account, suspend_service_account_principal};
+    use wyrd_storage::{LocalSigner, StorageHandle};
+
+    use super::list_principal_choices_route;
+    use crate::components::auth::Caller;
+    use crate::state::AppState;
+    use crate::test_support::StatementLog;
+
+    /// Server state over `fixture`'s Postgres.
+    async fn state(fixture: &PgFixture) -> AppState {
+        let root = tempfile::tempdir()
+            .expect("storage tempdir")
+            .keep()
+            .join("principal-storage");
+        std::fs::create_dir_all(&root).expect("storage root creates");
+        crate::test_support::test_app_state(
+            Arc::new(crate::postgres::ServerPostgres::from_parts(
+                fixture.wyrd_postgres().clone(),
+                fixture.vala_postgres().clone(),
+            )),
+            Arc::new(StorageHandle::new(
+                LocalSigner::new(root).expect("local signer creates"),
+            )),
+            crate::test_support::test_catalog().await,
+        )
+    }
+
+    /// A caller in `tenant` that administers principals.
+    fn administrator(tenant: DataTenantId) -> Caller {
+        Caller {
+            data_tenant_id: tenant,
+            principal: Principal::new(
+                PrincipalId::new(Uuid::now_v7()),
+                PrincipalKind::User,
+                tenant,
+                PermissionSet::from_iter([Permission::service_accounts_write()]),
+            ),
+            request_id: RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        }
+    }
+
+    /// Proves every choices page, and a batch of referenced ids, costs one
+    /// directory statement with more than one page of principals, a
+    /// suspended account and a tenant neighbor present.
+    #[tokio::test]
+    async fn principal_choices_cost_one_statement_per_page() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let neighbor = fixture
+            .seed_additional_tenant("principal-choices-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let mut ids = Vec::new();
+        for (owner, count) in [(tenant, 205), (neighbor, 3)] {
+            let mut conn = fixture.tenant_conn_for(owner).await.expect("tenant conn");
+            for index in 0..count {
+                let id = Uuid::now_v7();
+                insert_service_account(
+                    &mut conn,
+                    id,
+                    "service",
+                    None,
+                    &format!("choice-{index:03}"),
+                    None,
+                    Attribution::direct(wyrd_spec::auth::PrincipalId::new(Uuid::nil())),
+                )
+                .await
+                .expect("service inserts");
+                if owner == tenant {
+                    ids.push(id);
+                }
+            }
+            conn.commit().await.expect("fixture commits");
+        }
+        let suspended = ids[3];
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        assert!(
+            suspend_service_account_principal(&mut conn, suspended)
+                .await
+                .expect("suspends")
+        );
+        conn.commit().await.expect("suspension commits");
+        let state = state(&fixture).await;
+        let caller = administrator(tenant);
+        let directory = ["wyrd.auth_users", "wyrd.auth_service_accounts"];
+        let page = |query: PrincipalChoiceQuery| {
+            list_principal_choices_route(State(state.clone()), caller.clone(), Ok(Query(query)))
+        };
+
+        let (first, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            limit: Some(200),
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(first) = first.expect("first page");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        assert_eq!(first.choices.len(), 200);
+        let suspended_id = wyrd_spec::auth::PrincipalId::new(suspended);
+        assert!(
+            first.choices.iter().any(|c| c.principal_id == suspended_id),
+            "a suspended account a policy may still name is a choice"
+        );
+
+        let (second, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            limit: Some(200),
+            after: first.next,
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(second) = second.expect("second page");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        assert_eq!(second.choices.len(), 5, "205 tenant accounts, no neighbor");
+        assert!(second.next.is_none());
+
+        let beyond = ids[204];
+        let (batch, log) = StatementLog::capture(page(PrincipalChoiceQuery {
+            ids: Some(format!("{beyond},{}", ids[0])),
+            ..PrincipalChoiceQuery::default()
+        }))
+        .await;
+        let Json(batch) = batch.expect("id batch");
+        assert_eq!(log.naming(&directory).len(), 1, "{:?}", log.0);
+        let labels: Vec<&str> = batch.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["choice-000", "choice-204"]);
+    }
 }

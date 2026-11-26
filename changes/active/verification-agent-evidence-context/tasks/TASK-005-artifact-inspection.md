@@ -58,6 +58,14 @@ this task does not add per-Experiment authorization.
 
 Append actual assertion locations, exact commands, RED/GREEN and limitations.
 
+R1 runner (`PY` below), run after `mise run py:setup`:
+`mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_verifier_building_blocks.py -k "<selector>"'`.
+R1 checks at `33c1c1e5e`, all passed: `mise run lints`, `py:lints`,
+`py:typecheck`, `codegen:check`, `check:tenant-isolation`, `check:deps`
+(at `c8472bdcf`), and `docs:check` (at `9df90ac68`). A slice of 21 artifact
+journeys passed:
+`-k "artifact or open or download or external or judge or cite or reviewer"`.
+
 1. **Open a mounted image and table** (REQ-013, REQ-015–016). Starting from ordinary
    exact Artifact publication and an existing admitted mount, the hosted Agent lists
    its inventory then opens a selected image/table portion. Actual pixels and ordered
@@ -97,6 +105,31 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
      changed evidence views and failed
      `test_uploaded_artifacts_are_reused_by_service_judges` and
      `test_a_judge_cites_the_evidence_its_tools_returned`.
+   - R1 (TASK-005-R1, FIND-1, FIND-2; commit `1c6ea93bf`). The scenario 1
+     memory limitations above are closed.
+     - FIND-1: `crates/wyrd/wyrd-server/src/verification/hosted/tools.rs::tests::open_descriptor_accepts_every_typed_selection`
+       (`:1887`) validates the exact descriptor sent to the provider with
+       `jsonschema`. It accepts `auto`, image `page`/`crop`, table
+       `sheet`/`columns`/`limit`/`cursor` and text `page`/`start`/`limit`/`cursor`
+       over the artifact, workspace and external sources. The typed request
+       parses each one. Mixed, unknown and over-limit selections are refused.
+       The scenario 4 journey then sends those shapes through the real server.
+     - FIND-2, unit: `hosted/inspection.rs::tests::selections_charge_working_memory_only_while_they_read`
+       (`:778`) and `hosted/workspace/tests.rs::opened_files_stay_charged_with_their_bytes`
+       (`:1096`). Workspace bytes stay charged while the open holds them.
+       Pixel and extraction buffers are charged before they are allocated and
+       released when the selection reads or is refused. A cramped ledger
+       stops the call busy and reads nothing.
+     - FIND-2, hosted: `crates/wyrd/wyrd-server/tests/integration/pg_hosted_artifacts.rs::artifacts_open_refused_capacity_sends_no_image`
+       (`:1673`). A cramped ledger stops the step busy, and the provider
+       receives no image.
+     - Commands:
+       - `mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(/verification::hosted/)'`
+         (inside the Postgres wrapper; 55 passed at `33c1c1e5e`);
+       - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && cargo nextest run --locked -p wyrd-server --test integration -E 'test(/pg_hosted_artifacts/)'"`
+         (22 passed at `c8472bdcf`).
+     - No pre-fix failing run was recorded for FIND-1 or FIND-2.
+     - Limitation: no RSS measurement was taken, as the remediation allows.
 2. **Discover and consume a downloaded original** (REQ-007, REQ-014–016).
    Produce two Runs using TASK-003A and existing Artifact declaration, then invoke a
    reviewer without prebound outputs. It searches finished/recording-complete,
@@ -151,6 +184,39 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
      - Metric history and `get_run` are not hosted built-ins; `search_runs`
        already returns `recording` and `source`.
      - Transfer faults are left to scenario 5.
+   - R1 (FIND-7; commit `130250d8a`): a citation-requiring check can now cite
+     the output it discovered.
+     - Journey: `test_verifier_building_blocks.py::test_a_judge_cites_a_prior_run_output_it_opened`
+       (`:2192`; fixtures `opened-{judge,desk,desk-check}.yaml`;
+       `citations_required: true`; no evidence bound). The judge calls
+       `experiments.search_runs` and `experiments.list_artifacts`, then opens
+       `tables/predictions.csv` of the exact output Card it found. Each text
+       unit carries its own `reference`.
+     - The cited reference is accepted (`:2250`) and recorded as
+       `{slot: consumed_<n>, locator: lines 2}`.
+     - These are refused as `inconclusive` with "did not return" and no
+       citation (`:2261`): a reference from an earlier attempt, an invented
+       reference, and a direct `consumed_<n>` citation in a run that opened
+       nothing (`:2268`).
+     - Implementation:
+       - `TenantEvidence::consume` admits the exact original under a
+         `consumed_<n>` slot, reusing a pinned slot for the same file.
+       - `artifacts.open` issues references through `Workspace::issue`, which
+         charges their memory.
+       - `CheckOutput.consumed` widens citation reachability to the slots the
+         resolved references name.
+       - `TenantEvidence::validate` reads consumed slots beside the pinned
+         ones.
+     - Command: the `PY` runner below with `-k prior_run_output_it_opened`,
+       after `mise run py:setup`. 1 passed.
+     - Also: `mise exec -- cargo nextest run --locked -p vala-verify --lib`
+       (101 passed).
+     - No pre-fix failing run was recorded.
+     - Limitation: the direct-`verify` service stores only declared input
+       slots. Like the engine's `attachment_<n>` slots, a `consumed_<n>` slot
+       is in the engine outcome's evidence but not in `details().outcome.evidence`.
+       The stored citation names the slot. The check's recorded
+       `artifacts.open` call names the Card and path.
 3. **Consume the required CI publication** (REQ-015–016; existing deferred-input
    authority). Start a registered review with a declared delayed input and existing
    independent work. Publish matching CI artifacts through the existing public
@@ -239,6 +305,35 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
        separate case; `artifacts.open` reads without the `/work` budget.
      - Image downscaling for `artifacts.open` is exercised by scenario 6's
        shared path, not here.
+   - R1 (FIND-3, FIND-4, FIND-5; commits `1c6ea93bf`, `c8472bdcf`). The GIF
+     disposal, TIFF/PDF rendering and memory limitations above are closed.
+     - Journey: `test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges`
+       (`:2778`).
+       - GIF frame 3 of a hand-built partial-frame GIF arrives as
+         `[clear, blue, blue, green]`: the red patch is disposed to the
+         background (`:2878`).
+       - PDF page 2 arrives as 40×20 rendered pixels, red at (5,10) and white
+         at (35,10).
+       - A TIFF page-2 crop arrives as 2×1 blue (`:2890`). Each carries the
+         exact source, digest and selection.
+       - PDF page 3 is refused with `image_page`.
+       - The edited-cursor refusals are checked in the same file.
+     - Reader tests, `crates/shared/wyrd-loader/src/inspect.rs::tests`:
+       - `gif_frames_honour_partial_frame_disposal` (`:804`) covers Background
+         and Previous disposal;
+       - `tiff_pages_are_images` (`:876`) and `pdf_pages_render_to_pixels`
+         (`:902`) cover page bounds, an invalid page and the pixel cap.
+     - Cursor test: `hosted/inspection.rs::tests::cursors_cannot_widen_past_the_page_ceiling`
+       (`:702`). A 201-row table with its cursor limit or position edited is
+       refused, and ordinary continuation still returns the exact rows.
+     - Commands:
+       - `mise exec -- cargo nextest run --locked -p wyrd-loader --lib` (70
+         passed);
+       - the `PY` runner with `-k reads_bounded_pages` (passed at
+         `33c1c1e5e`).
+     - No pre-fix failing runs were recorded.
+     - New dependencies: `hayro` 0.9 for PDF pages and `tiff` 0.11 for TIFF
+       pages. `MediaFormat::Tiff` was added. `check:deps` passed.
 5. **Enforce transfer, custody and source authority** (REQ-014–016; security
    authority). Test traversal, overwrite, budget exhaustion, cancellation and
    corrupted/partial transfer through actual storage faults. Failed staging leaves
@@ -281,7 +376,24 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
        revocation applies from the next run (maintainer decision, matching
        `architecture/wyrd-security-posture.md`).
      - Capture retention of consumed originals, and an explicit
-       missing-retention result, are not covered.
+       missing-retention result, are not covered. R1 closes this; see below.
+   - R1 (FIND-8; commit `33c1c1e5e`): custody of a consumed original is now
+     proved in the same journey as scenario 2's R1 entry (`:2271`–`:2310`).
+     - The judge downloads `tables/predictions.csv` to `/work`, opens the copy
+       and gets the original with referenced units and no limitations. It then
+       overwrites the copy with `fs.write` and reopens it.
+     - The reopened copy reports `original: null` and no references. Its one
+       limitation says it "matches no exact Artifact original" and "nothing
+       retains it" (`:2306`).
+     - The reference issued before the overwrite is still accepted, as the
+       original's `consumed_<n>` line (`:2308`).
+     - An external file carries the limitation "held only while this step
+       runs" (`:3057`).
+     - Production change: `artifacts.open` adds those two limitations. No
+       retention policy was added.
+     - Command: the `PY` runner with `-k "prior_run_output_it_opened or registered_server"`.
+       Both passed.
+     - Limitation: the actual compaction trigger stays with TASK-007.
 6. **Consume a registered external experiment** (REQ-013, REQ-015–016 and spec
    external-MCP acceptance). Through TASK-001/002's actual registered controlled MCP,
    search an external Run, list files and consume image/table content through this
@@ -318,6 +430,33 @@ Append actual assertion locations, exact commands, RED/GREEN and limitations.
    - Limitations: disallowed destinations and protected servers rely on
      TASK-001/002 coverage (`test_agent_calls_a_registered_mcp_server_by_its_exact_identity`
      and the gateway tests).
+   - R1 (FIND-6; commit `7fa785484`): registered servers' files can now be
+     opened.
+     - Journey: `test_a_reviewer_consumes_an_external_run_through_its_registered_server`
+       (`:2966`). The registered MLflow fixture's `get_artifact` returns
+       report.csv as an embedded resource.
+       - The tool result lists it under `files` as
+         `{handle, mcp, tool, uri, mime_type, sha256, size_bytes}`, and no
+         bytes reach the model.
+       - `artifacts.open` by handle returns the projected `score` column, with
+         `external` provenance, the digest and `original: null`.
+       - A later run's open of the same handle is refused with
+         `external_source` (`:3073`) and leaks no cells.
+     - Unit test: `hosted/tools.rs::tests::remote_resources_are_admitted_under_attempt_scoped_handles`
+       (`:2029`). A handle resolves only in its own attempt's files. The value
+       holds provenance and digest, never the bytes. The bytes stay charged
+       while admitted, and a file that process memory cannot hold stops busy
+       and admits nothing.
+     - Commands:
+       - the `PY` runner with `-k registered_server` (passed at `33c1c1e5e`);
+       - `mise run check:tenant-isolation` (passed).
+     - No pre-fix failing run was recorded.
+     - Limitations:
+       - Handles are scoped structurally: each step attempt's `Invocation`
+         owns its `ExternalFiles`. Only the foreign-run case is exercised; no
+         cross-tenant handle case is.
+       - Embedded resources are admitted; `resource_link` URIs are not
+         fetched (no arbitrary URL fetch).
 
 ## Surfaces
 

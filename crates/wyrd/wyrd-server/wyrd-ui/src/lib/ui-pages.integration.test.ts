@@ -15,12 +15,13 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
+import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
 
 vi.setConfig({ testTimeout: 300_000 });
 
@@ -4508,5 +4509,137 @@ withConsole('the console saves signup settings and keeps the challenge secret', 
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+/** A loopback hop recording each saved-analytics and query request the BFF sends the server, as `METHOD /path?query`. */
+async function analyticsTap(target: string) {
+  const seen: string[] = [];
+  const server = createHttpServer((req, res) => {
+    if (/^\/v1\/(analytics|query)/.test(req.url ?? '')) seen.push(`${req.method} ${req.url}`);
+    const upstream = httpRequest(new URL(req.url ?? '/', target), { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode ?? 502, answer.headers);
+      answer.pipe(res);
+    });
+    res.once('close', () => upstream.destroy());
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    /** The requests recorded since the last call, which it clears. */
+    take: () => seen.splice(0),
+    stop: () => server.close()
+  };
+}
+
+test('a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates', async ({ ui }) => {
+  const SPANS =
+    'SELECT date_bin(CAST($3 AS INTERVAL), start_time_unix_nano) AS at, count(*) AS spans FROM bifrost.traces.spans ' +
+    'WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMPTZ) AND start_time_unix_nano < CAST($2 AS TIMESTAMPTZ) GROUP BY 1 ORDER BY 1';
+  const ranged = [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }] as const;
+  const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  const chart = async (title: string, visualization: ChartDefinition['visualization']) =>
+    (await analytics.create({ title, definition: { kind: 'chart', spec: { visualization, query: { inline: { sql: SPANS, parameters: ranged } } } } })).summary;
+  const spans = await chart('Spans', { type: 'timeseries', x: 'at', y: ['spans'] });
+  const table = await chart('Span table', { type: 'table' });
+  const spare = await chart('Spare', { type: 'bar', x: 'at', y: ['spans'] });
+  const spec: Dashboard = {
+    default_range: RANGE,
+    variables: [],
+    panels: [
+      { id: 'spans', layout: { x: 0, y: 0, w: 6, h: 6 }, chart: { saved: { id: spans.id, revision: 1 } } },
+      { id: 'table', layout: { x: 6, y: 0, w: 6, h: 6 }, chart: { saved: { id: table.id, revision: 1 } } }
+    ]
+  };
+  const board = (await analytics.create({ title: 'Agent overview', definition: { kind: 'dashboard', spec } })).summary;
+  const tap = await analyticsTap(ui.serverUrl);
+  const bff = await startBff(tap.url);
+  try {
+    const page = await signIn(ui.browser, bff.url, TENANT, ui.adminKey);
+    let runs = 0;
+    page.on('request', (request) => void (request.method() === 'POST' && request.url().endsWith('/run') && (runs += 1)));
+    const root = `${bff.url}/t/${TENANT}/observe/dashboards`;
+    tap.take();
+
+    // The library is one list read.
+    await page.goto(root);
+    await page.getByRole('link', { name: 'Agent overview' }).waitFor();
+    expect(tap.take()).toEqual(['GET /v1/analytics/assets?kind=dashboard']);
+
+    // Opening it runs every panel in one execution beside the definition and the chart picker; the browser reads nothing more.
+    await page.getByRole('link', { name: 'Agent overview' }).click();
+    await page.waitForURL(`${root}/${board.id}`);
+    await page.getByRole('region', { name: 'Span table table' }).waitFor();
+    await page.getByRole('application', { name: /^Spans: / }).waitFor();
+    expect(tap.take().sort()).toEqual([`GET /v1/analytics/assets/${board.id}`, 'GET /v1/analytics/assets?kind=chart', `POST /v1/analytics/dashboards/${board.id}/execute`].sort());
+    expect(runs).toBe(0);
+
+    // A new range is one execution for every panel, kept in the URL.
+    await page.getByRole('button', { name: /^Time range:/ }).click();
+    await page.getByRole('button', { name: 'Last 15 minutes' }).click();
+    await expect.poll(() => runs).toBe(1);
+    await expect.poll(() => tap.take()).toEqual([`POST /v1/analytics/dashboards/${board.id}/execute`]);
+    expect(new URL(page.url()).searchParams.get('last')).toBe('15m');
+
+    // Editing reads nothing: moving a panel and placing a saved chart change only the draft.
+    await page.getByRole('link', { name: 'Edit', exact: true }).click();
+    await page.getByRole('complementary', { name: 'Edit panels' }).waitFor();
+    await page.getByRole('button', { name: 'Move or resize table' }).focus();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.getByLabel('Add a saved chart').selectOption({ label: 'Spare · r1' });
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByText('Save the dashboard to run this panel.').waitFor();
+    expect(tap.take()).toEqual([]);
+    expect(runs).toBe(1);
+
+    // Someone else saves first: the save is refused, names their revision and keeps this draft until it is saved over it.
+    await analytics.update(board.id, { base_revision: 1, title: 'Agent overview', definition: { kind: 'dashboard', spec } });
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByText('Revision 2 was saved while you edited.').waitFor();
+    expect(await page.locator('[data-panel]').count()).toBe(3);
+    await page.getByRole('button', { name: 'Save over r2' }).click();
+    await page.waitForURL((url) => !url.searchParams.has('edit'));
+    await page.getByRole('region', { name: 'Spare', exact: true }).waitFor();
+    const saved = await analytics.get(board.id);
+    expect(saved.revision).toBe(3);
+    const panels = saved.definition.kind === 'dashboard' ? saved.definition.spec.panels : [];
+    expect(panels.map((each) => [each.id, each.layout.y, 'saved' in each.chart ? each.chart.saved : each.chart])).toEqual([
+      ['spans', 0, { id: spans.id, revision: 1 }],
+      ['table', 1, { id: table.id, revision: 1 }],
+      ['panel-3', 7, { id: spare.id, revision: 1 }]
+    ]);
+
+    const shots = process.env.WYRD_UI_CAPTURE_DIR;
+    if (shots)
+      for (const width of [1280, 390])
+        for (const [state, search] of [['view', ''], ['edit', '?edit=1'], ['library', null]] as const)
+          for (const mode of ['light', 'dark'] as const) {
+            await page.setViewportSize({ width, height: 900 });
+            await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: bff.url }]);
+            await page.goto(search === null ? root : `${root}/${board.id}${search}`, { waitUntil: 'networkidle' });
+            await page.screenshot({ path: join(shots, `dashboards-${state}-${mode}-${width}.png`), fullPage: true });
+          }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Duplicating opens a private copy pinning the same charts.
+    await page.goto(`${root}/${board.id}`);
+    await page.getByRole('link', { name: 'Duplicate', exact: true }).click();
+    await page.getByLabel('Name').fill('Agent overview, mine');
+    await page.getByRole('button', { name: 'Duplicate', exact: true }).click();
+    await page.waitForURL((url) => url.pathname.startsWith(`/t/${TENANT}/observe/dashboards/`) && !url.pathname.endsWith(board.id));
+    await page.getByRole('heading', { name: 'Agent overview, mine' }).waitFor();
+
+    // A caller who was never shared it cannot tell it exists.
+    const reader = await signIn(ui.browser, bff.url, TENANT, ui.readerKey);
+    await reader.goto(`${root}/${board.id}`);
+    await reader.getByText('WYRD_ANALYTICS_404_ASSET_NOT_FOUND').waitFor();
+    await reader.context().close();
+  } finally {
+    bff.stop();
+    tap.stop();
   }
 });

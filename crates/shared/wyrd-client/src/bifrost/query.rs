@@ -2029,6 +2029,12 @@ mod tests {
                 { "name": "run_id", "data_type": "Utf8", "nullable": true,
                   "metadata": { "PARQUET:field_id": "1000" } }
             ],
+            "envelope_fields": [
+                { "name": "subject_card_uid", "data_type": "Utf8", "nullable": true,
+                  "metadata": { "PARQUET:field_id": "1001" } },
+                { "name": "run_id", "data_type": "Utf8", "nullable": true,
+                  "metadata": { "PARQUET:field_id": "1000" } }
+            ],
             "canonical_physical_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "physical_layout": { "partition_by": [{ "column": "start_time", "transform": "hour" }] }
         }"#;

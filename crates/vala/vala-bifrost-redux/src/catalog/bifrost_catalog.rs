@@ -2073,6 +2073,7 @@ fn describe_metadata(
         table_version: definition.table_version,
         user_fields: described.user_fields,
         correlation_fields: described.correlation_fields,
+        envelope_fields: described.envelope_fields,
         canonical_physical_fingerprint: builtin
             .and_then(|definition| (definition.canonical_physical_fingerprint)())
             .map(crate::tables::CanonicalPhysicalFingerprint::to_hex),

@@ -4522,7 +4522,10 @@ test('the Query workbench browses the schema, runs one profiled query per Run, a
   const tree = page.getByRole('tree', { name: 'bifrost tables' });
   await expect.poll(() => tree.getByRole('treeitem', { name: /spans/ }).getAttribute('aria-selected')).toBe('true');
   await expect.poll(() => tree.textContent()).toMatch(/Fields · \d+/);
-  expect(await tree.textContent()).toContain('Wyrd envelope · 2');
+  // The envelope is the server's grouping: all seven managed columns, never among the table's own fields.
+  const envelope = await tree.textContent();
+  expect(envelope).toMatch(/Wyrd envelope · 7\s*workload_card_uidUtf8subject_card_uidUtf8run_idUtf8sub_principal_idUtf8act_principal_idUtf8wyrd_request_idUtf8wyrd_ingested_atTimestamp/);
+  expect(envelope!.split('Wyrd envelope')[0]).not.toMatch(/wyrd_request_id|sub_principal_id/);
   expect(await tree.textContent()).toContain('logs');
   // The filter narrows tables and described columns; opening another table describes it once.
   await page.getByLabel('Filter tables and columns').fill('duration_nano');

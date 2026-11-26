@@ -2216,7 +2216,11 @@ batch as a counted loss.
 The surface includes:
 
 - table creation/registration and describe under `/v1/bifrost/tables`, returning
-  resolved schema/layout, immutable table identity and `table_version`;
+  resolved schema/layout, immutable table identity and `table_version`. Describe
+  classifies columns: `user_fields` are the table's own, `correlation_fields`
+  the writer's `subject_card_uid`/`run_id` inputs, and `envelope_fields` all
+  seven managed columns in stored order, so a reader groups the envelope from
+  the answer rather than a client-side list;
 - authorized `PATCH /v1/bifrost/tables/{namespace}/{name}` with
   `expected_table_version`, optional partial layout, nullable custom-column
   additions and stable-ID custom renames. Validate the complete result; omitted

@@ -1676,7 +1676,8 @@ const SPANS = {
   entry: { name: 'spans' },
   table_version: '3',
   user_fields: [{ name: 'service_name', data_type: 'Utf8', nullable: true }, { name: 'trace_id', data_type: { FixedSizeBinary: { len: 16 } }, nullable: false }],
-  correlation_fields: [{ name: 'subject_card_uid', data_type: 'Utf8', nullable: true }, { name: 'run_id', data_type: 'Utf8', nullable: true }]
+  correlation_fields: [{ name: 'subject_card_uid', data_type: 'Utf8', nullable: true }, { name: 'run_id', data_type: 'Utf8', nullable: true }],
+  envelope_fields: ['workload_card_uid', 'subject_card_uid', 'run_id', 'sub_principal_id', 'act_principal_id', 'wyrd_request_id'].map((name) => ({ name, data_type: 'Utf8', nullable: true })).concat({ name: 'wyrd_ingested_at', data_type: { Timestamp: { unit: 'Microsecond', tz: '+00:00' } }, nullable: false } as never)
 };
 /** The workbench's server: two tables, `spans` described, the query answered with RESULT, and `history` for a reopened profile. */
 const workbench = (history: WireResult = { ok: true, value: { profile: PROFILE, recorded_at: '2026-11-25T10:00:00Z' } } as never) =>
@@ -1756,7 +1757,9 @@ test('Query reads: the page never runs SQL, a run sends one profiled bounded que
   const tree = page.getByRole('tree', { name: 'bifrost tables' });
   expect(within(tree).getByRole('treeitem', { name: /spans/ })).toHaveAttribute('aria-selected', 'true');
   expect(tree).toHaveTextContent('Fields · 2');
-  expect(tree).toHaveTextContent('Wyrd envelope · 2');
+  expect(tree).toHaveTextContent('Wyrd envelope · 7');
+  // The UI groups the envelope from the server's answer: an envelope column is never listed among the fields.
+  expect(tree).toHaveTextContent(/Wyrd envelope · 7.*wyrd_ingested_atTimestamp/);
   expect(within(tree).getByTitle('trace_id · FixedSizeBinary{"len":16}')).toHaveTextContent('trace_idBinary(16)');
   await fireEvent.click(page.getByRole('link', { name: 'Details' }));
   expect(page.getByRole('region', { name: 'Request' })).toHaveTextContent('max_rows100');

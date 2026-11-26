@@ -126,6 +126,15 @@ pub struct BifrostTableDescription {
     /// pair and a null `subject_card_uid`. A supplied UID is stored only once the server has
     /// confirmed the writer may correlate to that Card.
     pub correlation_fields: Vec<FieldSpec>,
+    /// Every managed envelope column the server appends to the table, in
+    /// stored order, each with the field id its physical column holds.
+    ///
+    /// Exactly `workload_card_uid`, `subject_card_uid`, `run_id`,
+    /// `sub_principal_id`, `act_principal_id`, `wyrd_request_id` and
+    /// `wyrd_ingested_at`. Every one is readable in SQL, and no writer declares
+    /// one; the two writer-supplied correlation inputs appear here as stored
+    /// columns as well as in `correlation_fields` as write inputs.
+    pub envelope_fields: Vec<FieldSpec>,
     /// Lower-case 64-character hex of the complete canonical physical
     /// fingerprint, present only for a canonical `OTel` signal built-in.
     ///
@@ -3051,7 +3060,7 @@ mod bifrost_wire_tests {
     }
 
     /// A table entry and its full description survive a JSON round trip,
-    /// including correlation fields, field-id metadata, managed candidates,
+    /// including correlation and envelope fields, field-id metadata, managed candidates,
     /// physical layout, and the compaction target and type.
     ///
     /// # Panics
@@ -3099,6 +3108,15 @@ mod bifrost_wire_tests {
                     )]),
                 },
             ],
+            envelope_fields: vec![FieldSpec {
+                name: "wyrd_ingested_at".to_string(),
+                data_type: DataTypeSpec::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    tz: Some("+00:00".to_string()),
+                },
+                nullable: false,
+                metadata: BTreeMap::from([(PARQUET_FIELD_ID_KEY.to_string(), "1006".to_string())]),
+            }],
             canonical_physical_fingerprint: None,
             physical_layout: PhysicalLayoutWire {
                 time_column: Some("wyrd_ingested_at".to_string()),

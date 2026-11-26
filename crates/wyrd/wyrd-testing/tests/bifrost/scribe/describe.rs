@@ -19,12 +19,14 @@ use super::support::{start_scribe_server, tenant_client, unique_table};
 /// table, batches prepared straight from the description are accepted by the
 /// real ingest wire and land with optional Card correlation: the correlated
 /// row keeps its `subject_card_uid`, the uncorrelated row stores none and still
-/// carries its authenticated principal.
+/// carries its authenticated principal. Both kinds describe all seven managed
+/// envelope columns, in stored order, apart from their own fields.
 ///
 /// # Panics
 ///
 /// Panics when a described schema diverges from the stored physical schema,
-/// the canonical fingerprint differs from the registry's, or a
+/// the canonical fingerprint differs from the registry's, the envelope is not
+/// exactly the managed columns, or a
 /// description-built batch is refused or reads back with other correlation.
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
@@ -149,6 +151,29 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         dynamic.canonical_physical_fingerprint.is_none(),
         "a dynamic table publishes no canonical physical fingerprint"
     );
+    // Both kinds describe the whole managed envelope apart from their own fields.
+    let managed: Vec<&str> = vala_bifrost_redux::tables::managed_columns::MANAGED_COLUMNS
+        .iter()
+        .map(|column| column.field.name)
+        .collect();
+    for description in [&canonical, &dynamic] {
+        let envelope: Vec<&str> = description
+            .envelope_fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(
+            envelope, managed,
+            "describe groups every managed column, in stored order, as the envelope"
+        );
+        assert!(
+            description
+                .user_fields
+                .iter()
+                .all(|field| !managed.contains(&field.name.as_str())),
+            "no envelope column is presented as a user field"
+        );
+    }
     assert!(
         wyrd_types::writable_schema(&dynamic)
             .expect("the dynamic description projects an Arrow schema")

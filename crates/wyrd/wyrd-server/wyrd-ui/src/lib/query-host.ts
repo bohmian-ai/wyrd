@@ -284,7 +284,7 @@ export function typeName(type: TableDescriptionWire['user_fields'][number]['data
 /** The columns of one described table. */
 export function describedColumns(table: TableDescriptionWire): DescribedColumns {
   const row = (field: TableDescriptionWire['user_fields'][number]) => [field.name, ...typeName(field.data_type)] as const;
-  return { fields: table.user_fields.map(row), envelope: table.correlation_fields.map(row) };
+  return { fields: table.user_fields.map(row), envelope: table.envelope_fields.map(row) };
 }
 
 /** Listed tables grouped by namespace, the `bifrost.` prefix dropped, in listed order. */

@@ -1644,13 +1644,15 @@ class TableDescription(_TableDescriptionOptional):
     ``table_version`` is the exact version the schema and layout describe;
     a writer sends it with every batch, and a batch naming any other version
     is refused. ``user_fields`` are the declared columns,
-    ``correlation_fields`` the write-time ``subject_card_uid``/``run_id`` inputs.
+    ``correlation_fields`` the write-time ``subject_card_uid``/``run_id`` inputs,
+    ``envelope_fields`` every managed column the server appends, in stored order.
     """
 
     entry: TableEntry
     table_version: int
     user_fields: list[FieldSpec]
     correlation_fields: list[FieldSpec]
+    envelope_fields: list[FieldSpec]
     physical_layout: PhysicalLayout
 
 

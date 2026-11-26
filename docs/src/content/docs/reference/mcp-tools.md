@@ -59,7 +59,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
 | `bifrost.list_tables` | `bifrost_table:read` | `{}` → `{tables}` | List readable tables |
-| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description | Read one table's schema and layout |
+| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description: `user_fields`, `correlation_fields`, `envelope_fields` (the seven managed columns), layout | Read one table's schema and layout |
 | `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?, profile?}` → `{columns, rows, terminal}` | Run one bounded `SELECT`; `profile: true` adds this run's executed profile as `terminal.profile` |
 | `bifrost.validate_predicate` | scoped `bifrost_query:read` | `{namespace, name, expression}` → `{expression}` | Check one `WHERE` filter over a table's columns, up to 8 KiB, and return it normalized |
 | `bifrost.query_profile` | the query's creator or `audit:read`, plus every source permission the query used | `{request_id}` → `{recorded_at, profile}` | Reopen a profiled query's executed profile without running it again |

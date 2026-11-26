@@ -1348,9 +1348,9 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
 /**
  * Load the Observe Overview as the context's principal: one batch of five
  * independent Bifrost reads (the roots for every chart and the totals, the
- * Services, the logs, the metrics and the failures), then one Service Card
- * page filtered to the Service names those reads list, for each row's
- * description. Each signal's choices come from its own per-Service read, never
+ * Services, the logs, the metrics and the failures), then the Service Cards
+ * of exactly the versions those reads list, by `name_version`, one page per
+ * 200 versions in one batch, for each row's description. Each signal's choices come from its own per-Service read, never
  * a read of their own. A refused or failed read stops only its own sections;
  * without Cards a row has no description.
  */
@@ -1402,13 +1402,13 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
     ? section(flagged({ ...services.value, rows: services.value.rows.slice(0, OVERVIEW_SERVICES) }, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.')
     : failed(services.problem);
   const listed = [serviceRows, logRead.rows, metricRead.rows].flatMap((read) => (read.state === 'populated' ? read.data.rows : []));
-  const names = [...new Set(listed.map((row) => String(row[0])))];
+  // Each listed exact version, `name@version`, looked up by itself: never its family's history.
+  const identities = [...new Set(listed.filter((row) => row[1] !== null).map((row) => `${row[0]}@${row[1]}`))];
   const descriptions: Record<string, string> = {};
-  if (names.length) {
-    // ponytail: one page of the listed names' Service Cards, oldest first; a name past OVERVIEW_SERVICES registered versions loses its later descriptions.
-    const filter = `name in [${names.map((name) => JSON.stringify(name)).join(', ')}]`;
-    const [cards] = await context.executor.run([{ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: OVERVIEW_SERVICES, cursor: null, filter }], context.signal);
-    if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
+  if (identities.length) {
+    const pages = Array.from({ length: Math.ceil(identities.length / OVERVIEW_SERVICES) }, (_, at) => identities.slice(at * OVERVIEW_SERVICES, (at + 1) * OVERVIEW_SERVICES));
+    const lists = pages.map((page) => ({ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: page.length, cursor: null, filter: `name_version in [${page.map((each) => JSON.stringify(each)).join(', ')}]` }) as const);
+    for (const cards of await context.executor.run(lists, context.signal)) if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
   }
   // The Services read returns one row past the cap and each grouped read one key past it, plus its whole row.
   const over = (read: typeof roots, count: number) => read.ok && read.value.rows.length > count;

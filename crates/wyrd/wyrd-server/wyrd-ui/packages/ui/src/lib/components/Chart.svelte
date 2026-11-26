@@ -99,20 +99,21 @@
   );
   /** A trend value as the host spells it, else as a plotted number with its unit. */
   const spell = (value: number) => (format ? format(value) : `${fmtNumber(value)}${unitLabel}`);
-  const MARKERS = ['square', 'circle', 'triangle', 'diamond'] as const;
+  const MARKERS = ['square', 'circle', 'triangle', 'diamond', 'cross'] as const;
   const DASHES = ['', '6 3', '2 3', '8 2 2 2', '1 4'] as const;
-  /** A trend's dash and marker per series, in the overview trends' own order: circle, then square under a `6 4` dash. */
+  /** A trend's dash and marker per series, in the overview trends' own order: circle, then square under a `6 4` dash, through cross under `1 3`. */
   const TREND = [
     { dash: '', marker: 'circle' },
     { dash: '6 4', marker: 'square' },
     { dash: '2 3', marker: 'triangle' },
-    { dash: '9 3 2 3', marker: 'diamond' }
+    { dash: '9 3 2 3', marker: 'diamond' },
+    { dash: '1 3', marker: 'cross' }
   ] as const;
   /**
    * The style of series `index`. Colour and dash cycle by five and marker by
    * four, so every one of the twenty series pairs a dash with a marker no other
    * series has, and series stay distinct without colour. A trend cycles its
-   * own four pairs.
+   * own five pairs.
    */
   const style = (index: number, label?: string) => ({
     stroke: (label !== undefined && colors[label]) || SERIES_COLORS[index % SERIES_COLORS.length],
@@ -295,6 +296,8 @@
         return `M${x},${y - 4}l4,7h-8z`;
       case 'diamond':
         return `M${x},${y - 4}l4,4l-4,4l-4,-4z`;
+      case 'cross':
+        return `M${x - 3},${y - 3}l6,6M${x + 3},${y - 3}l-6,6`;
     }
   }
 
@@ -453,7 +456,7 @@
                 <polyline points={run.map((point) => `${sx(point.x)},${sy(point.y)}`).join(' ')} stroke={look.stroke} stroke-dasharray={look.dash} />
               {/each}
               {#each line.points.length <= 60 ? line.points : [] as point, occurrence (occurrence)}
-                <path class="marker" d={marker(look.marker, sx(point.x), sy(point.y))} fill={look.stroke} />
+                <path class="marker" d={marker(look.marker, sx(point.x), sy(point.y))} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
               {/each}
               {/if}
             {/each}
@@ -487,7 +490,7 @@
               <li data-series={line.label} data-latest={last}>
                 <svg viewBox="0 0 24 8" width="24" height="8" aria-hidden="true">
                   <line x1="0" x2="24" y1="4" y2="4" stroke={look.stroke} stroke-dasharray={look.dash} />
-                  <path d={marker(look.marker, 12, 4)} fill={look.stroke} />
+                  <path d={marker(look.marker, 12, 4)} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
                 </svg>
                 <span>{line.label}</span><span class="v">{spell(last)}</span>
               </li>
@@ -591,7 +594,7 @@
                     <span class="who">
                       <svg viewBox="0 0 24 8" width="24" height="8" aria-hidden="true">
                         <line x1="0" x2="24" y1="4" y2="4" stroke={look.stroke} stroke-dasharray={look.dash} />
-                        <path d={marker(look.marker, 12, 4)} fill={look.stroke} />
+                        <path d={marker(look.marker, 12, 4)} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
                       </svg>
                       {#if identity}
                         <!-- A bounded caption; opening it lists every recorded identity cell. -->

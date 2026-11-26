@@ -8,7 +8,9 @@ use crate::query::{FieldColumn, FieldResolver};
 
 /// Reserved columns the card query surface accepts. `card_uid` compares as
 /// the canonical lowercase UUID text, so `card_uid in [...]` names a bounded
-/// set of exact versions in one listing.
+/// set of exact versions in one listing. `name_version` is `name@version`, so
+/// `name_version in [...]` does the same for a caller that knows a version's
+/// name and version but not its UID.
 const CARD_RESERVED_FIELDS: &[&str] = &[
     "created_at",
     "updated_at",
@@ -16,6 +18,7 @@ const CARD_RESERVED_FIELDS: &[&str] = &[
     "name",
     "kind",
     "card_uid",
+    "name_version",
 ];
 
 /// Resolves reserved card columns for metadata-query compilation.
@@ -55,6 +58,10 @@ impl FieldResolver for CardFieldResolver {
                 }),
                 "card_uid" => Ok(FieldColumn::Typed {
                     column: "card_uid::text",
+                    ty: ValueType::Str,
+                }),
+                "name_version" => Ok(FieldColumn::Typed {
+                    column: "(name || '@' || version)",
                     ty: ValueType::Str,
                 }),
                 other => Err(WyrdError::query_invalid_field_detail(
@@ -106,5 +113,23 @@ mod tests {
         let mut qb = QueryBuilder::<Postgres>::new("");
         compile_query(&query, &CardFieldResolver, &mut qb).expect("the filter compiles");
         assert_eq!(qb.build().sql().as_str(), "card_uid::text = ANY($1)");
+    }
+
+    /// A set of exact `name@version` identities compiles to one bound array
+    /// comparison, so a listing selects those versions and no others of their
+    /// names.
+    ///
+    /// # Panics
+    /// Panics when the filter does not parse or compiles differently.
+    #[test]
+    fn name_version_in_compiles_to_one_bound_array() {
+        let query = MetadataQuery::parse(r#"name_version in ["checkout@1.0.0", "checkout@2.1.0"]"#)
+            .expect("the filter parses");
+        let mut qb = QueryBuilder::<Postgres>::new("");
+        compile_query(&query, &CardFieldResolver, &mut qb).expect("the filter compiles");
+        assert_eq!(
+            qb.build().sql().as_str(),
+            "(name || '@' || version) = ANY($1)"
+        );
     }
 }

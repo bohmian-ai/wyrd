@@ -777,16 +777,18 @@ test('Overview latency is exact, a late selection survives many unrelated groups
     resourceMetrics: [...unrelated.map((name) => ({ resource: resource(name, '1.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T02:00:00Z') }] })), { resource: resource('zz-late', '2.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T04:00:00Z', '2026-10-20T05:00:00Z') }] }]
   });
   server.flushBifrost();
-  // 201 older Service Cards that send nothing, then the described fast 1.0.0: the first unfiltered page of 200 holds none of the observed Services.
+  // 201 older versions of fast that send nothing, then the described fast 1.0.0 and slow 1.0.0 that send the roots: the first 200
+  // versions of the listed names are all fast history.
   const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }) });
   const history = mkdtempSync(join(tmpdir(), 'wyrd-ui-services-'));
-  const service = async (name: string, description: string) => {
-    const path = join(history, `${name}.yaml`);
-    writeFileSync(path, `apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: ${name}\n  version: 1.0.0\nspec:\n  description: ${description}\n`);
+  const service = async (name: string, version: string, description: string) => {
+    const path = join(history, `${name}-${version}.yaml`);
+    writeFileSync(path, `apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: ${name}\n  version: ${version}\nspec:\n  description: ${description}\n`);
     await cards.declareFromPath(path);
   };
-  for (let n = 0; n <= OVERVIEW_SERVICES; n++) await service(`old-${String(n).padStart(3, '0')}`, 'Retired');
-  await service('fast', 'Fast path');
+  for (let n = 0; n <= OVERVIEW_SERVICES; n++) await service('fast', `0.0.${n}`, 'Retired');
+  await service('fast', '1.0.0', 'Fast path');
+  await service('slow', '1.0.0', 'Slow path');
 
   const batches: number[] = [];
   const client = nodeExecutor(WyrdClient.connect({ credential: key }));
@@ -826,9 +828,10 @@ test('Overview latency is exact, a late selection survives many unrelated groups
   expect(rerun.ok && rerun.value.rows).toEqual(all.latency.result.state === 'populated' && all.latency.result.data.rows);
   const saved = JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition);
   expect(saved).toContain(JSON.stringify(all.latency.executed!.sql));
-  // The fast Service's description is found among the 201 older Cards by one Card read of the listed names.
-  expect(all.descriptions).toEqual({ 'fast@1.0.0': 'Fast path' });
-  expect(batches).toEqual([5, 1]);
+  // Each listed exact version's description is read by itself, past fast's 201 older versions: the 202 listed versions
+  // (fast, slow and the first 200 log and metric Services) are two Card pages in one batch.
+  expect(all.descriptions).toEqual({ 'fast@1.0.0': 'Fast path', 'slow@1.0.0': 'Slow path' });
+  expect(batches).toEqual([5, 2]);
   // More versions were observed than a section lists, and the Overview says so.
   expect(all.truncated).toBe(true);
 

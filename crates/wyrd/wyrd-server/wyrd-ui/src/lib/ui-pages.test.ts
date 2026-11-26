@@ -1707,7 +1707,7 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
 });
 
 import { overviewExecutor } from '$lib/ui-fixtures';
-import type { QueryResult } from 'wyrd-ai-ui';
+import { Chart, type QueryResult } from 'wyrd-ai-ui';
 import { fromOverview, readOverview, toOverview, writeOverview } from '$lib/observe-host';
 import { load as loadOverview } from '../routes/t/[tenantKey]/observe/overview/+page.server';
 import OverviewPage from '../routes/t/[tenantKey]/observe/overview/+page@[tenantKey].svelte';
@@ -1794,6 +1794,29 @@ test('the Overview trends, freshness and delays follow the approved mock', async
   stopped.unmount();
 });
 
+test('a trend keys five series by the approved marker and dash, the fifth a cross under a 1 3 dash', () => {
+  const environments = ['a', 'b', 'c', 'd', 'e'];
+  const rows = environments.map((environment, at) => ['2026-10-20T01:00:00Z', environment, at + 1]);
+  const trend = render(Chart, {
+    input: { type: 'timeseries', title: 'Requests', sql: 'SELECT 1', x: 'at', y: ['requests'], series: 'environment', range: { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' } },
+    result: { state: 'populated', data: { columns: [{ name: 'at', data_type: 'Utf8' }, { name: 'environment', data_type: 'Utf8' }, { name: 'requests', data_type: 'Int64' }], rows, terminal: { outcome: 'success', row_count: 5, warnings: [] } } },
+    trend: true
+  } as never);
+  const styles = [['', 'a3,3'], ['6 4', 'h6v6'], ['2 3', 'l4,7'], ['9 3 2 3', 'l4,4'], ['1 3', 'l6,6M']];
+  // Each legend key and each plotted line and marker carry their series' pair.
+  const keys = [...trend.container.querySelectorAll('ul.latest li')];
+  expect(keys.map((key) => [key.querySelector('line')?.getAttribute('stroke-dasharray'), key.querySelector('path')?.getAttribute('d')])).toEqual(
+    styles.map(([dash, shape]) => [dash, expect.stringContaining(shape)])
+  );
+  expect([...trend.container.querySelectorAll('svg.plot polyline')].map((line) => line.getAttribute('stroke-dasharray'))).toEqual(styles.map(([dash]) => dash));
+  const markers = [...trend.container.querySelectorAll('svg.plot path.marker')];
+  expect(markers.map((each) => each.getAttribute('d'))).toEqual(styles.map(([, shape]) => expect.stringContaining(shape)));
+  // The cross is stroked, in the plot and in the key, so its two strokes show.
+  expect(markers[4].getAttribute('stroke')).toBe(markers[4].getAttribute('fill'));
+  expect(keys[4].querySelector('path')?.getAttribute('stroke-width')).toBe('1.6');
+  trend.unmount();
+});
+
 test('the Overview spells counts compactly, durations in ms or s, ages to the minute and week-long dates by day', async () => {
   vi.useFakeTimers({ now: Date.parse('2026-10-20T01:05:00Z'), toFake: ['Date'] });
   const base = overviewExecutor();
@@ -1839,7 +1862,10 @@ test('each Overview section reads on its own, and missing or refused telemetry i
   expect(bifrost).toHaveLength(5);
   // Every Bifrost read carries the resolved range, so Bifrost prunes to its partitions.
   expect(bifrost.every((request) => request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
-  expect(batches[1]).toEqual([expect.objectContaining({ op: 'cards.list', kind: 'Service', limit: 200, cursor: null, filter: 'name in ["checkout", "inventory", "ledger", "meter"]' })]);
+  // The Card read names the listed exact versions, never their families' histories.
+  expect(batches[1]).toEqual([
+    expect.objectContaining({ op: 'cards.list', kind: 'Service', limit: 4, cursor: null, filter: 'name_version in ["checkout@v1.0.0", "inventory@v3.2.0", "ledger@v0.4.0", "meter@v2.0.0"]' })
+  ]);
   // A registered Service names what it is beside its version; one without a description shows the version alone.
   expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
   expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);

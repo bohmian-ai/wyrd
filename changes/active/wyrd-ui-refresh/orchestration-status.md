@@ -22,6 +22,13 @@ below.
   2. A Claude implementer in its own worktree implements it.
   3. A Codex `$wyrd-task-review`; FIX_REQUIRED goes back to the implementer;
      merge `--no-ff` on PASS.
+- State: candidate 6acec0c9e reviewed r1 FIX_REQUIRED (4 findings: superseded
+  cold fills, incomplete Flights protocol, cancelled spend publication, missing
+  whole-request zero-SQL and eviction proof). Remediation
+  `review/TASK-010-r1/TASK-010-R1-cache-fill-and-spend-publication.md` sent back
+  to the implementer. The 6 broad `wyrd-testing --test gateway` failures are
+  pre-existing; owners: TASK-005 capture proof (answered vs refused rows, peer
+  timing fixture) and the managed Vault lifecycle.
 - Constraint: all Gateway metadata caching reuses or extends `GatewaySnapshots`.
 
 ## Tasks

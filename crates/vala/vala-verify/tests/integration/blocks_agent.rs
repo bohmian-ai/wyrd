@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use skald_prompt::{OpenAiChatOptions, Prompt, ResponseFormat, openai_chat};
+use skald_prompt::{
+    AnthropicOptions, GeminiOptions, OpenAiChatOptions, OpenAiResponsesOptions, Prompt,
+    ResponseFormat, anthropic, gemini, openai_chat, openai_responses,
+};
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{MockProvider, Provider, ProviderRegistry};
 use skald_spec::wire::openai_chat::{
@@ -509,6 +512,180 @@ async fn step_agent_records_declared_tool_calls() {
         Some(Sha256Hex::digest(returned.as_bytes()))
     );
     assert_eq!(record.returned_bytes, returned.len() as u64);
+}
+
+/// Every name a request's `tools` declares, at any depth, in order.
+fn declared_tools(request: &ProviderRequest) -> Vec<String> {
+    fn walk(value: &Value, names: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(name)) = map.get("name") {
+                    names.push(name.clone());
+                }
+                for (key, child) in map {
+                    if key != "parameters" && key != "input_schema" {
+                        walk(child, names);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, names)),
+            _ => {}
+        }
+    }
+    let body = serde_json::to_value(request).expect("request serializes");
+    let mut names = Vec::new();
+    walk(&body["body"]["tools"], &mut names);
+    names
+}
+
+/// Every tool-capable provider adapter carries the three discovery controls
+/// and their typed results, not only OpenAI chat.
+///
+/// For Anthropic Messages, OpenAI Responses and Gemini, an Agent step that
+/// selected `fs.read` asks `wyrd_describe_tool` and `wyrd_tool` in one
+/// turn, then answers. Each request offers exactly the three controls in
+/// that provider's own tool form and never the selected tool; the follow-up
+/// request returns the described definition and the read text; only the
+/// invocation is recorded, as `fs.read` sent to the model.
+///
+/// # Panics
+/// Panics when a prompt does not build, a scripted response does not
+/// decode, the step fails, or an assertion above does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tool_capable_provider_carries_the_controls() {
+    let read = json!({"tool": "fs.read", "arguments": {"path": "/inputs/report.txt"}});
+    let describe = json!({"tool": "fs.read"});
+    let decode = |value: Value| -> ProviderResponse {
+        serde_json::from_value(value).expect("scripted response decodes")
+    };
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let cases = [
+        (
+            "anthropic",
+            ProviderName::Anthropic,
+            anthropic(
+                "claude-test",
+                AnthropicOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..AnthropicOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "id": "m1", "type": "message", "role": "assistant", "model": "claude-test",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_d", "name": "wyrd_describe_tool", "input": describe},
+                        {"type": "tool_use", "id": "toolu_r", "name": "wyrd_tool", "input": read},
+                    ],
+                    "stop_reason": "tool_use", "stop_sequence": null, "usage": usage,
+                }),
+                json!({
+                    "id": "m2", "type": "message", "role": "assistant", "model": "claude-test",
+                    "content": [{"type": "text", "text": "revenue is 42"}],
+                    "stop_reason": "end_turn", "stop_sequence": null, "usage": usage,
+                }),
+            ],
+        ),
+        (
+            "responses",
+            ProviderName::OpenAi,
+            openai_responses(
+                "gpt-test",
+                OpenAiResponsesOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..OpenAiResponsesOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "id": "r1", "object": "response", "model": "gpt-test", "status": "completed",
+                    "created_at": 0,
+                    "output": [
+                        {"type": "function_call", "call_id": "call_d", "name": "wyrd_describe_tool",
+                         "arguments": describe.to_string()},
+                        {"type": "function_call", "call_id": "call_r", "name": "wyrd_tool",
+                         "arguments": read.to_string()},
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }),
+                json!({
+                    "id": "r2", "object": "response", "model": "gpt-test", "status": "completed",
+                    "created_at": 0,
+                    "output": [{"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "revenue is 42"}]}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }),
+            ],
+        ),
+        (
+            "gemini",
+            ProviderName::Google,
+            gemini(
+                "gemini-test",
+                GeminiOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..GeminiOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "candidates": [{"index": 0, "finish_reason": "STOP", "safety_ratings": [],
+                        "content": {"role": "model", "parts": [
+                            {"function_call": {"name": "wyrd_describe_tool", "args": describe}},
+                            {"function_call": {"name": "wyrd_tool", "args": read}},
+                        ]}}],
+                    "usage_metadata": {"prompt_token_count": 1, "candidates_token_count": 1,
+                                       "total_token_count": 2},
+                }),
+                json!({
+                    "candidates": [{"index": 0, "finish_reason": "STOP", "safety_ratings": [],
+                        "content": {"role": "model", "parts": [{"text": "revenue is 42"}]}}],
+                    "usage_metadata": {"prompt_token_count": 1, "candidates_token_count": 1,
+                                       "total_token_count": 2},
+                }),
+            ],
+        ),
+    ];
+
+    for (label, name, prompt, script) in cases {
+        let prompt = prompt.expect("prompt builds");
+        let (executor, provider) = recording_as(name, script.into_iter().map(decode).collect());
+        let executor = executor.with_toolset(Arc::new(FixedToolset));
+        let calls = ToolCallsOwner::default();
+        let output = step_recording(
+            &executor,
+            &agent(prompt, &["fs.read"]),
+            input("document", json!("report")),
+            &calls,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: the step runs: {error}"));
+        assert_eq!(output.output, json!("revenue is 42"), "{label}");
+
+        let requests = provider.requests.lock().expect("unpoisoned").clone();
+        assert_eq!(requests.len(), 2, "{label}");
+        for request in &requests {
+            assert_eq!(
+                declared_tools(request),
+                ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"],
+                "{label}: only the controls are offered"
+            );
+        }
+        let follow_up = serde_json::to_string(&requests[1]).expect("request serializes");
+        assert!(
+            follow_up.contains("read a workspace file") && follow_up.contains("revenue is 42"),
+            "{label}: both typed results reach the model: {follow_up}"
+        );
+        let records = calls.settled();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.tool.clone(), record.recipient))
+                .collect::<Vec<_>>(),
+            [(BuiltinTool::FsRead.into(), ToolRecipient::Model)],
+            "{label}: only the invocation is recorded, under its own identity"
+        );
+    }
 }
 
 /// A toolset whose `fs.read` returns an image beside its text, and which
@@ -1234,10 +1411,19 @@ impl Provider for Recording {
     }
 }
 
-/// An executor over a [`Recording`] provider answering `responses`.
+/// An executor over a [`Recording`] OpenAI provider answering `responses`.
 fn recording(responses: Vec<ProviderResponse>) -> (AgentExecutor, Recording) {
+    recording_as(ProviderName::OpenAi, responses)
+}
+
+/// An executor over a [`Recording`] provider named `name` answering
+/// `responses`.
+fn recording_as(
+    name: ProviderName,
+    responses: Vec<ProviderResponse>,
+) -> (AgentExecutor, Recording) {
     let provider = Recording {
-        mock: MockProvider::new(ProviderName::OpenAi),
+        mock: MockProvider::new(name),
         requests: Arc::default(),
     };
     for response in responses {

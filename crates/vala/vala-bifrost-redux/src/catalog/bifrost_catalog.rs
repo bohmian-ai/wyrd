@@ -2071,8 +2071,9 @@ fn describe_metadata(
     Ok(BifrostTableDescription {
         entry: entry_from_row(row)?,
         table_version: definition.table_version,
-        user_fields: described.user_fields,
-        correlation_fields: described.correlation_fields,
+        user_fields: described.user,
+        correlation_fields: described.correlation,
+        envelope_fields: described.envelope,
         canonical_physical_fingerprint: builtin
             .and_then(|definition| (definition.canonical_physical_fingerprint)())
             .map(crate::tables::CanonicalPhysicalFingerprint::to_hex),

@@ -42,6 +42,7 @@ def described_field_types_are_recursive_without_any() -> None:
         "table_version": 1,
         "user_fields": [attributes],
         "correlation_fields": [],
+        "envelope_fields": [],
         "canonical_physical_fingerprint": "canonical-fp",
         "compaction_target_file_size_bytes": 1_073_741_824,
         "compaction_type": "small-files",

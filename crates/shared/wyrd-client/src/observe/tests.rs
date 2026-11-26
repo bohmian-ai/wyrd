@@ -192,6 +192,20 @@ fn description(fqn: &str, fields: Vec<Field>) -> BifrostTableDescription {
                 metadata: [(PARQUET_FIELD_ID_KEY.to_owned(), "1000".to_owned())].into(),
             },
         ],
+        envelope_fields: vec![
+            FieldSpec {
+                name: "subject_card_uid".to_owned(),
+                data_type: wyrd_spec::vala::api::DataTypeSpec::Utf8,
+                nullable: true,
+                metadata: [(PARQUET_FIELD_ID_KEY.to_owned(), "1001".to_owned())].into(),
+            },
+            FieldSpec {
+                name: "run_id".to_owned(),
+                data_type: wyrd_spec::vala::api::DataTypeSpec::Utf8,
+                nullable: true,
+                metadata: [(PARQUET_FIELD_ID_KEY.to_owned(), "1000".to_owned())].into(),
+            },
+        ],
         canonical_physical_fingerprint: None,
         physical_layout: wyrd_spec::vala::api::PhysicalLayoutWire {
             partition_by: vec![wyrd_spec::vala::api::PartitionFieldWire::new(

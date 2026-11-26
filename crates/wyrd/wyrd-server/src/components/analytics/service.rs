@@ -1410,6 +1410,7 @@ impl<'a> Analytics<'a> {
             max_rows: MAX_RESULT_ROWS,
             max_bytes: DEFAULT_MAX_BYTES,
             population: read.population,
+            profile: false,
         };
         let caller = Caller {
             request_id: RequestId::now_v7(),

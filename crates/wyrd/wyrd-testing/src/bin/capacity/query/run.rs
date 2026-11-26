@@ -696,6 +696,7 @@ impl Bench {
                     sql: format!("SELECT event_id FROM {}", workload::TABLE),
                     deadline_ms: None,
                     params: Vec::new(),
+                    profile: false,
                 };
                 if let Ok(mut stream) = queries.query(&request).await {
                     let _ = stream.next_batch().await;
@@ -786,6 +787,7 @@ pub async fn ask(
         sql,
         deadline_ms: None,
         params: Vec::new(),
+        profile: false,
     };
     let mut stream = queries
         .query(&request)

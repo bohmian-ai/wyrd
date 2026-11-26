@@ -489,5 +489,21 @@ apply them (see Implementer invocation), and each Codex task review checks them
     holds within the existing receipt window, as is conventional; the out-of-window replay is a
     documented limit, with no new column or migration. FIND-1b's DISTINCT inside the existing
     grouped sum stays (no new machinery).
+  - TASK-006 r1 FIND-TASK-006-5 (connected proof evaluating real emitted measurements):
+    rejected. Conventional practice for a metrics UI is adapter tests over the rendered queries
+    plus fixture-backed transport/UI journeys, which exist; a real PromQL evaluation harness is
+    beyond the standard. FIND-1..4 and 6..9 stand, each fixed at its existing owner with the
+    smallest change (FIND-3: the range peak comes from one max_over_time read in the existing
+    batch).
+  - TASK-003 r1 (SPEC_REVISION_REQUIRED on Service population): no spec revision. REQ-010 and
+    the finalized design already settle it: a row belongs when `workload_card_uid` is the
+    selected release OR `subject_card_uid` is one of its directly declared exact components.
+    The candidate's workload-first precedence and its new bifrost-design.md sentence are
+    reverted to that union, one predicate per scan.
+  - TASK-003 r1 findings: FIND-1..9, 11, 12, 14 and 16 stand at their existing owners.
+    FIND-10 (cost total outside SQL) is rejected: summing the buckets the chart already
+    fetched is exact and conventional, and needs no extra SQL. FIND-13 is narrowed to the
+    query-count assertions; the in-flight supersession proof is rejected. FIND-15 is narrowed
+    to precise stubs for the shapes this task added, with no fixture framework.
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.

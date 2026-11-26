@@ -531,6 +531,7 @@ async fn query_terminal_either_surface(
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
         })
         .await;
     let mut stream = match opened {
@@ -1008,6 +1009,7 @@ async fn query_ids(client: &WyrdClient, sql: String) -> Result<Vec<i64>, Journey
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
         })
         .await?;
     let mut ids = Vec::new();
@@ -1883,6 +1885,7 @@ async fn grouped_counts(
             params: Vec::new(),
             sql,
             deadline_ms: Some(30_000),
+            profile: false,
         })
         .await?;
     let mut rows = Vec::new();
@@ -2350,6 +2353,7 @@ pub(crate) async fn open_paused_live_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(LIVE_DEADLINE_MS),
+            profile: false,
         })
         .await?;
     tokio::time::timeout(LIVE_SETTLE_TIMEOUT, pause.wait_entered())
@@ -2628,6 +2632,7 @@ async fn observe_query_within(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms,
+            profile: false,
         })
         .await;
     let mut stream = match opened {
@@ -3392,6 +3397,7 @@ async fn rendered_reads(
                 params: Vec::new(),
                 sql: sql.clone(),
                 deadline_ms: None,
+                profile: false,
             })
             .await?;
         let mut rows = Vec::new();
@@ -6235,6 +6241,7 @@ async fn settle_query(
                 sql: sql.to_owned(),
                 deadline_ms: None,
                 params: Vec::new(),
+                profile: false,
             },
         )
         .await?;
@@ -6467,6 +6474,7 @@ pub(crate) async fn held_query_ids(
                 sql,
                 deadline_ms: None,
                 params: Vec::new(),
+                profile: false,
             },
         )
         .await?;

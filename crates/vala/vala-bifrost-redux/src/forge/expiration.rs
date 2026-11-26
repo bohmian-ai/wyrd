@@ -41,7 +41,9 @@ use super::scribe_promotion::PROMOTION_BRANCH;
 use super::{Forge, ForgeWorker};
 use crate::catalog::layout::TimePartition;
 use crate::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
-use crate::tables::{expirable_builtins, table_expiration};
+use crate::tables::{
+    ExpirationDeclaration, QueryProfilesTable, expirable_builtins, table_expiration,
+};
 
 /// The `kind` parameter of a partition-expiry task plan.
 pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
@@ -50,6 +52,21 @@ pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
 pub(super) const PARTITION_EXPIRY_CUTOFF_PARAMETER: &str = "cutoff_ms";
 
 impl Forge {
+    /// The expiration declaration Forge enforces for `table`.
+    ///
+    /// Every table answers its own declaration, except query history, whose
+    /// deployment-owned horizon is the configured
+    /// [`super::ForgeConfig::query_profile_horizon`].
+    fn declaration(&self, table: &TableRef) -> ExpirationDeclaration {
+        if QueryProfilesTable::is(table) {
+            ExpirationDeclaration::Deployment {
+                horizon: self.core.config.query_profile_horizon,
+            }
+        } else {
+            table_expiration(table.namespace, &table.name)
+        }
+    }
+
     /// Runs one partition-expiry pass over every table with an effective horizon.
     ///
     /// Discovery is durable: tables come from `vala.bifrost_tables` and
@@ -116,7 +133,8 @@ impl Forge {
             TableRef::parse_fqn(&candidate.fqn).ok_or_else(|| ForgeError::Invariant {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
-        let horizons = table_expiration(table_ref.namespace, &table_ref.name)
+        let horizons = self
+            .declaration(&table_ref)
             .bounding_horizons(candidate.stored);
         let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &horizons)
             .await
@@ -195,7 +213,8 @@ impl Forge {
             let stored = table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
                 .await
                 .map_err(ForgeError::Sql)?;
-            let horizons = table_expiration(binding.table_ref.namespace, &binding.table_ref.name)
+            let horizons = self
+                .declaration(&binding.table_ref)
                 .bounding_horizons(stored);
             table_expiration::earliest_cutoff(&mut conn, &horizons)
                 .await

@@ -1610,6 +1610,29 @@ impl WyrdTestServer {
             .set_next(QueryStreamFault::EofAfterBatch);
     }
 
+    /// Lose the next executed profile's query-history recording while the
+    /// query and its terminal profile complete unchanged.
+    ///
+    /// # Errors
+    /// Returns an error when this server composes no Oracle.
+    pub fn lose_next_query_profile_recording(&self) -> Result<(), WyrdTestServerError> {
+        self.inner
+            .state
+            .bifrost_query()
+            .ok_or_else(|| WyrdTestServerError::Io("server composes no Oracle".to_owned()))?
+            .engine()
+            .lose_next_profile_recording_for_test();
+        Ok(())
+    }
+
+    /// Bound this server's query-history visibility to `retention` instead
+    /// of the configured whole days, so a journey can observe expiry.
+    pub fn set_query_profile_retention_for_test(&self, retention: Duration) {
+        self.inner
+            .query_stream_fault
+            .set_profile_retention(retention);
+    }
+
     /// Stall the next query after its schema frame using test-tier notifications.
     pub fn stall_next_query_after_schema(&self) {
         let stall = self.inner.query_stream_fault.stall_next_after_schema();
@@ -2199,6 +2222,7 @@ impl WyrdTestServer {
                     params: Vec::new(),
                     sql,
                     deadline_ms: Some(60_000),
+                    profile: false,
                 },
             )
             .await;
@@ -2273,6 +2297,7 @@ impl WyrdTestServer {
                  AND sub_principal_id <> '{AUDIT_INSPECTION_PRINCIPAL}'"
                     ),
                     deadline_ms: Some(60_000),
+                    profile: false,
                 })
                 .await;
         match outcome {

@@ -65,6 +65,9 @@ pub struct NativeQueryRequest {
     pub deadline_ms: Option<f64>,
     /// Ordered bind values for the `$1..$n` placeholders in `sql`.
     pub params: Option<Vec<NativeQueryParam>>,
+    /// Whether the terminal carries the executed profile and the profile is
+    /// recorded in query history; omitted means no profile.
+    pub profile: Option<bool>,
 }
 
 /// One JavaScript bind value, tagged by its JavaScript runtime type.
@@ -1074,6 +1077,7 @@ impl NativeBifrost {
                     Ok(deadline_ms) => deadline_ms,
                     Err(error) => return NativeQueryStart::failure(&error),
                 },
+                profile: request.profile.unwrap_or(false),
             };
             match client.query(&request).await {
                 Ok(stream) => NativeQueryStart::success(stream),
@@ -1131,6 +1135,35 @@ impl NativeBifrost {
             };
             match client.status(&request_id).await {
                 Ok(summary) => NativeLifecycleResult::success(&summary),
+                Err(error) => Ok(NativeLifecycleResult::failure(&error)),
+            }
+        })
+    }
+
+    /// Reopens one profiled query's executed profile from query history.
+    ///
+    /// Reopening never reruns the query. Cancelling the JavaScript promise
+    /// abandons the pending HTTP request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the native result cannot be projected;
+    /// validation, not-found, and denial failures are returned in
+    /// [`NativeLifecycleResult`].
+    #[napi]
+    pub fn profile<'env>(
+        &self,
+        env: &'env Env,
+        request_id: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let client = self.client.clone();
+        crate::trace::spawn(env, async move {
+            let request_id = match parse_request_id(&request_id) {
+                Ok(request_id) => request_id,
+                Err(error) => return Ok(NativeLifecycleResult::failure(&error)),
+            };
+            match client.profile(&request_id).await {
+                Ok(entry) => NativeLifecycleResult::success(&entry),
                 Err(error) => Ok(NativeLifecycleResult::failure(&error)),
             }
         })

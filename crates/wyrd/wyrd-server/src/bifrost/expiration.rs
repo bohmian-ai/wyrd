@@ -14,13 +14,14 @@ use chrono::Utc;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::tables::table_expiration;
+use vala_bifrost_redux::tables::{QueryProfilesTable, table_expiration};
 use vala_sql::queries::table_expiration as policies;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::expiration::{
-    PutTableExpirationRequest, TableExpirationList, TableExpirationView,
+    ExpirationDeclaration, ExpirationHorizon, PutTableExpirationRequest, TableExpirationList,
+    TableExpirationView,
 };
 
 use crate::AppState;
@@ -46,6 +47,20 @@ fn store_unavailable(operation: &'static str, error: &vala_sql::SqlError) -> Wyr
         detail: "the table expiration policy store is unavailable".to_owned(),
     }
     .into()
+}
+
+/// The declaration a view reports for `table`: its own, except query
+/// history, whose deployment-owned horizon is this deployment's configured
+/// history window, the one Forge expires it by.
+fn declaration(state: &AppState, table: &TableRef) -> ExpirationDeclaration {
+    if QueryProfilesTable::is(table) {
+        let days = state.settings.query_profile_retention.as_secs() / 86_400;
+        ExpirationDeclaration::Deployment {
+            horizon: ExpirationHorizon::days(u32::try_from(days).unwrap_or(u32::MAX)),
+        }
+    } else {
+        table_expiration(table.namespace, &table.name)
+    }
 }
 
 /// Resolves a path's namespace and name to one table reference and its
@@ -116,7 +131,7 @@ pub(crate) async fn list(
             TableExpirationView::project(
                 table.namespace.as_str(),
                 &table.name,
-                table_expiration(table.namespace, &table.name),
+                declaration(&state, &table),
                 row.policy,
                 now,
             )
@@ -193,7 +208,7 @@ pub(crate) async fn get(
             .map_err(|error| store_unavailable("get", &error))?
     }
     .ok_or_else(|| WyrdError::from(BifrostError::TableNotFound { table: fqn.clone() }))?;
-    view(&table, &fqn, registered.policy).map(Json)
+    view(&state, &table, &fqn, registered.policy).map(Json)
 }
 
 #[utoipa::path(
@@ -284,7 +299,7 @@ pub(crate) async fn put(
     conn.commit()
         .await
         .map_err(|error| store_unavailable("put", &error))?;
-    view(&table, &fqn, Some(policy)).map(Json)
+    view(&state, &table, &fqn, Some(policy)).map(Json)
 }
 
 #[utoipa::path(
@@ -365,7 +380,7 @@ pub(crate) async fn clear(
     conn.commit()
         .await
         .map_err(|error| store_unavailable("clear", &error))?;
-    view(&table, &fqn, None).map(Json)
+    view(&state, &table, &fqn, None).map(Json)
 }
 
 /// Projects one registered table's view, refusing a retained table.
@@ -374,6 +389,7 @@ pub(crate) async fn clear(
 ///
 /// Returns `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` for a retained table.
 fn view(
+    state: &AppState,
     table: &TableRef,
     fqn: &str,
     policy: Option<wyrd_spec::vala::expiration::TableExpirationPolicy>,
@@ -381,7 +397,7 @@ fn view(
     TableExpirationView::project(
         table.namespace.as_str(),
         &table.name,
-        table_expiration(table.namespace, &table.name),
+        declaration(state, table),
         policy,
         Utc::now(),
     )

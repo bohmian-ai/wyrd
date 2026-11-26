@@ -168,6 +168,8 @@ pub fn shell_owners(
             deployment_profile: DeploymentProfile::Development,
             role: ServerTarget::Combined,
             limits: LimitsConfig::default(),
+            query_profile_retention: crate::config::OracleRuntimeConfig::default()
+                .query_profile_retention(),
         },
         postgres,
         storage,

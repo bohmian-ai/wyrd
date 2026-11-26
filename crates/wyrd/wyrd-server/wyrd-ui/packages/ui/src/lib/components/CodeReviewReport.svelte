@@ -80,7 +80,7 @@
     const from = Math.max(source.first_line, anchor.start_line - 2);
     const to = Math.min(last, anchor.end_line + 2);
     const lines = all.slice(from - source.first_line, to - source.first_line + 1).map((text, offset) => ({ no: from + offset, text, hit: from + offset >= anchor.start_line && from + offset <= anchor.end_line }));
-    return { ref: `steps.${source.step}.output${source.pointer}`, lines };
+    return { ref: `steps.${source.step}.output${source.pointer}`, lines, changed: source.changed };
   }
   const joined = (lines: readonly { text: string }[]) => lines.map((each) => each.text).join('\n');
   const gutter = (lines: readonly { no: number; hit: boolean }[]): GutterLine[] => lines.map((each) => ({ no: each.no, mark: each.hit ? 'hit' : undefined }));
@@ -101,7 +101,7 @@
   <div class="anchor" data-anchor="{role}:{anchor.path}:{anchor.start_line}">
     <div class="anchor-head">
       <span class="mono">{anchor.path}:{range(anchor)}</span><span class="small muted mono">@ {short(anchor.commit)}</span>
-      {#if cut.lines}<span class="tag" data-language-label>{LANGUAGES[languageOfPath(anchor.path)]}</span><span class="small muted mono push" title="Retained text this excerpt is cut from">{cut.ref}</span>{/if}
+      {#if cut.lines}<span class="tag" data-anchor-placement={cut.changed ? 'changed' : 'context'}>{cut.changed ? 'changed line' : 'context'}</span><span class="tag" data-language-label>{LANGUAGES[languageOfPath(anchor.path)]}</span><span class="small muted mono push" title="Retained text this excerpt is cut from">{cut.ref}</span>{/if}
     </div>
     {#if cut.lines}
       <Code text={joined(cut.lines)} language={languageOfPath(anchor.path)} gutter={gutter(cut.lines)} label="Retained source of {anchor.path}" />
@@ -202,7 +202,7 @@
               </p>
             </div>
             {#if each.id === finding && review.state === 'selected'}
-              <FindingFeedback execution_id={details.execution_id} target={{ step: review.source.step, ...(review.source.item == null ? {} : { item: review.source.item }), finding: each.id }} page={feedback} {actions} {onaction} />
+              <div class="field"><FindingFeedback execution_id={details.execution_id} target={{ step: review.source.step, ...(review.source.item == null ? {} : { item: review.source.item }), finding: each.id }} page={feedback} {actions} {onaction} /></div>
             {/if}
           </details>
         {/each}
@@ -251,13 +251,29 @@
   .metrics {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 18px;
-    font-size: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg);
   }
   .metric {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 6px 14px;
+    border-right: 1px solid var(--border-soft);
+    font: 11px var(--font-mono);
+    color: var(--muted);
+  }
+  .metric:last-child {
+    border-right: 0;
+  }
+  .metric b {
+    font: 18px var(--font-mono);
+    color: var(--text);
+    font-weight: 400;
+  }
+  .metric .badge {
+    align-self: flex-start;
   }
   .label {
     color: var(--muted);

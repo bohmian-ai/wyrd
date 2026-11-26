@@ -650,6 +650,10 @@ pub enum AnchorSource {
         /// The file line the text starts at: 1 for a whole file side, a
         /// context span's own start otherwise.
         first_line: u32,
+        /// Whether the anchor's lines lie inside one head-side diff hunk,
+        /// where GitHub can hold an inline comment; `false` for context
+        /// outside the change.
+        changed: bool,
     },
     /// The retained source does not hold the anchor.
     Refused {

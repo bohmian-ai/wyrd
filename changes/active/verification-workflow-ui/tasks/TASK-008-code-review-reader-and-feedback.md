@@ -263,7 +263,7 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    List any remaining mock differences for maintainer disposition. Tier: brand/
    component checks plus real browser screenshots and visual inspection. A screenshot
    of a mock, gallery or inert fixture does not establish production completion.
-   **Evidence:** PARTIAL, pending maintainer rulings. Production captures at
+   **Evidence:** PASS after maintainer rulings. Production captures at
    1440/390 in light and dark from the PR journey (`execution-report-pull-request`)
    and the feedback journey (`execution-report-feedback-saved`, `-viewer`), beside
    the mock's `report-findings` captures from `selfcheck.mjs --shots`. Matching:
@@ -284,6 +284,22 @@ TASK-006A's TDD waiver does not transfer. No runtime evidence is claimed here.
    and producer step, as this task's ownership table assigns;
    (f) anchors carry no "changed line"/"context" role chip;
    (g) at 390px the graph's edge label runs past the graph panel's right edge.
+   Rulings and outcome: (a) fixed, the counts are the mock's boxed grid (`.metrics`
+   and `.metric` match the mock's CSS); (b) fixed, the feedback block sits in a
+   finding field with the other fields' indent (a child component's root is outside
+   the report's scoped `.finding > :not(summary)` margin); (c) fixed, a settled step
+   with no recorded invocation reads `not recorded`, not `not run`, because the
+   compact status cannot tell a direct run's step that ran from one that never did
+   (`ui-library.test.ts` updated); (d) and (e) accepted as differences; (f) fixed,
+   `AnchorSource::Retained` carries `changed`, whether the anchor lies in a
+   head-side diff hunk, from the same placement delivery uses, and each excerpt shows
+   `changed line` or `context` (`presentation::tests` asserts true for the inline
+   location and suggestion and false for context and base-side anchors; the unit and
+   browser report tests assert both chips); (g) not reproduced: the graph clips its
+   content (`overflow: clip`), and the dev:full review execution at 390px paints
+   nothing outside the graph panel with no horizontal page scroll, so nothing was
+   changed. Captured again on the dev:full execution at 1440px: boxed counts and the
+   indented feedback block.
 
 8. **Canonical stages demonstrate the delivered UI.** Basis: REQ-028/AC-021 and REQ-017/AC-011;
    design Canonical authored example. Extend the shipped and canonical review with

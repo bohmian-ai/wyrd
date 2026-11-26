@@ -606,9 +606,9 @@ export const reviewedDetails = {
         id: 'refund-window',
         comment: { placement: 'inline', suggestion: true },
         anchors: [
-          { index: 0, role: 'location', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } },
-          { index: 0, role: 'evidence', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } },
-          { index: 0, role: 'suggested_edit', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1 } }
+          { index: 0, role: 'location', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: true } },
+          { index: 0, role: 'evidence', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: false } },
+          { index: 0, role: 'suggested_edit', source: { state: 'retained', step: 'read', pointer: '/files/src~1refund.py', first_line: 1, changed: true } }
         ]
       },
       { id: 'docstring', comment: { placement: 'refused', reason: 'anchor_out_of_range' }, anchors: [{ index: 0, role: 'location', source: { state: 'refused', reason: 'anchor_out_of_range' } }] }

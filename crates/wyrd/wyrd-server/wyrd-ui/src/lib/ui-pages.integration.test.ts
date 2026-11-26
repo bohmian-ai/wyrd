@@ -2922,6 +2922,8 @@ reviewing('a person follows a pull request into its code review report, reads ea
     // The producer step opens the authored review step, and Back to finding returns to F-1 open.
     await report.getByRole('button', { name: 'Producer step · review' }).click();
     await expect.poll(() => page.locator('[data-node="step:review"]').getAttribute('aria-pressed')).toBe('true');
+    expect(await located.locator('[data-anchor-placement]').textContent()).toBe('changed line');
+    expect(await first.locator('[data-anchor="evidence:src/user.ts:2"] [data-anchor-placement]').textContent()).toBe('context');
     await page.getByRole('button', { name: 'Back to finding F-1' }).click();
     await page.waitForURL(`${memberPage}?node=report&finding=F-1`);
     await expect.poll(() => page.locator('[data-finding="F-1"]').getAttribute('open')).not.toBeNull();

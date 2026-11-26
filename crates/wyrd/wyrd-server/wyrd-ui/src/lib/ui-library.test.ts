@@ -3014,11 +3014,11 @@ test('execution states mark the declared graph with recorded progress', () => {
     'req:policy-followed': { value: 'not judged', dim: false },
     'req:has-answer': { value: 'not judged', dim: false }
   });
-  // Settled: the compact result judges requirements; a step that never ran says so, and a started step is not running.
+  // Settled: the compact result judges requirements; a step with no recorded invocation says so, since a direct run records none, and a started step is not running.
   const settled = executionStates(graph, executionStatus.exec_settled, [invocation('read-photo', { state: 'action', status: 'skipped' }), invocation('classify', { state: 'started' })]);
   expect(settled).toMatchObject({
     'step:read-photo': { value: 'skipped' },
-    'step:score': { value: 'not run', dim: true },
+    'step:score': { value: 'not recorded', dim: true },
     'step:classify': { value: 'not finished', dim: true },
     'req:classified': { value: 'passed' },
     'req:policy-followed': { value: 'failed' }
@@ -3073,6 +3073,9 @@ test('a code review report reads as findings with retained excerpts and GitHub p
   expect(location).toHaveTextContent('window = 31');
   expect(location).toHaveTextContent('steps.read.output/files/src~1refund.py');
   expect(location.querySelector('[data-language-label]')).toHaveTextContent('Python');
+  // The server says whether each anchor is on a changed line or context outside the change.
+  expect(location.querySelector('[data-anchor-placement]')).toHaveTextContent('changed line');
+  expect(found.querySelector('[data-anchor^="evidence:"] [data-anchor-placement]')).toHaveTextContent('context');
   expect(location.querySelector('pre')).toHaveAttribute('data-language', 'python');
   // The unapplied suggestion shows the current lines beside the replacement, and never claims it was applied.
   const suggestion = found.querySelector('[data-suggestion]') as HTMLElement;
@@ -3292,7 +3295,7 @@ test('execution inspector shows recorded state, judgments and outputs as separat
   expect([positions(), viewport()]).toEqual(before);
   // A newer status on refresh changes the marks only.
   await shown.rerender({ ...(await load(picked, fixtureRecording((request) => (request.op === 'verification.list_invocations' ? { ok: true, value: { execution_id: 'exec_settled', history: { acknowledged: 0, pending: 2, failed: 0 }, status: 'completed', items: [], next_cursor: 'next/1' } as never } : undefined)).executor)), onaction });
-  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('not run');
+  expect(node('step:score').querySelector('[data-status]')).toHaveTextContent('not recorded');
   expect([positions(), viewport()]).toEqual(before);
   expect(shown.container.querySelector('[data-part="history"]')).toHaveTextContent('2 history events are not yet retained');
   await fireEvent.click(within(shown.container).getByRole('button', { name: 'Next page of recorded progress' }));
@@ -3564,7 +3567,7 @@ test('TASK-006: a waiting execution shows each reached approval occurrence and d
   ]);
   // A settled execution waits for nothing, whatever a stale snapshot says.
   const cancelled = executionStates(parked, { ...reported, status: 'cancelled' }, []);
-  expect([cancelled['input:eval_report'], cancelled['step:compare'], cancelled['req:reported']]).toEqual([undefined, { value: 'not run', dim: true }, { value: 'not judged', dim: true }]);
+  expect([cancelled['input:eval_report'], cancelled['step:compare'], cancelled['req:reported']]).toEqual([undefined, { value: 'not recorded', dim: true }, { value: 'not judged', dim: true }]);
   // Once review's only occurrence is decided, the step reads that decision until its invocation is recorded.
   const decidedOnly = { ...executionStatus.exec_approval, approvals: executionStatus.exec_approval.approvals?.filter((each) => each.approval_id === 'apo_review_0') };
   expect(executionStates(parked, decidedOnly, [])['step:review']).toEqual({ value: 'rejected' });

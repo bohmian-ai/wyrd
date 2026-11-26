@@ -737,6 +737,8 @@ class AnchorSource(TypedDict):
     """``retained`` only: JSON Pointer into ``step``'s output to the source text."""
     first_line: NotRequired[int]
     """``retained`` only: the line number of the text's first line."""
+    changed: NotRequired[bool]
+    """``retained`` only: whether the anchor lies inside a head-side diff hunk."""
     reason: NotRequired[str]
 
 class AnchorInspection(TypedDict):

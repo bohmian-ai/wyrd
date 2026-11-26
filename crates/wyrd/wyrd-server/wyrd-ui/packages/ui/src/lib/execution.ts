@@ -320,14 +320,16 @@ export function missingInputs(status: VerificationExecutionState): string[] {
  * In an unfinished execution, a missing input is not provided yet, and a step
  * with a pending approval occurrence waits for approval. A step with no
  * recorded invocation reads its latest decided occurrence, else waits for
- * input when the status reports it waiting for one. Otherwise a
+ * input when the status reports it waiting for one, else, once settled, is
+ * `not recorded`: a direct run records no invocations, so the compact status
+ * cannot tell a step that ran from one that never did. Otherwise a
  * step reads the last attempt of each of its items and iterations; a requirement
  * reads the compact result, else its recorded requirement attempts. Nothing
  * here positions or sizes a node.
  */
 export function executionStates(graph: DefinitionGraph, status: VerificationExecutionState, items: readonly Invocation[]): Record<string, NodeState> {
   const done = settled(status.status);
-  const idle: NodeState = { value: done ? 'not run' : 'not started', dim: done };
+  const idle: NodeState = { value: done ? 'not recorded' : 'not started', dim: done };
   const states: Record<string, NodeState> = {};
   const waits = inputWaits(status);
   for (const slot of missingInputs(status)) states[`input:${slot}`] = { value: 'not provided', wait: true };

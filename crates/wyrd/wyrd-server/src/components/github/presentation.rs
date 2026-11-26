@@ -152,7 +152,7 @@ pub(crate) struct Completed<'a> {
 }
 
 /// Where a valid anchor lands.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     /// Inside one diff hunk of the head side: an inline comment.
     Inline,
@@ -439,10 +439,11 @@ pub(crate) fn inspect(
                     role,
                     index,
                     source: match (place(anchor, source), extraction) {
-                        (Ok((_, held)), Some((step, _))) => AnchorSource::Retained {
+                        (Ok((placement, held)), Some((step, _))) => AnchorSource::Retained {
                             step: step.clone(),
                             pointer: held.pointer.clone(),
                             first_line: held.lines.map_or(1, |(first, _)| first),
+                            changed: placement == Placement::Inline,
                         },
                         (Err(reason), _) => AnchorSource::Refused { reason },
                         (Ok(_), None) => AnchorSource::Refused {
@@ -836,10 +837,11 @@ mod tests {
         let step = TaskId::new("extract").expect("step id");
         let extraction = extraction();
         let inspected = inspect(&report, Some((&step, &extraction)));
-        let retained = |pointer: &str, first_line| AnchorSource::Retained {
+        let retained = |pointer: &str, first_line, changed| AnchorSource::Retained {
             step: step.clone(),
             pointer: pointer.to_owned(),
             first_line,
+            changed,
         };
         assert_eq!(
             inspected[0].comment,
@@ -855,24 +857,24 @@ mod tests {
                 (
                     AnchorRole::Location,
                     0,
-                    retained("/review/full_pr/files/0/after/text", 1)
+                    retained("/review/full_pr/files/0/after/text", 1, true)
                 ),
                 (
                     AnchorRole::SuggestedEdit,
                     0,
-                    retained("/review/full_pr/files/0/after/text", 1)
+                    retained("/review/full_pr/files/0/after/text", 1, true)
                 ),
             ]
         );
         assert_eq!(inspected[1].comment, CommentPlacement::Summary);
         assert_eq!(
             inspected[1].anchors[0].source,
-            retained("/context/spans/0/text", 10)
+            retained("/context/spans/0/text", 10, false)
         );
         assert_eq!(inspected[2].comment, CommentPlacement::Summary);
         assert_eq!(
             inspected[2].anchors[0].source,
-            retained("/review/full_pr/files/2/before/text", 1)
+            retained("/review/full_pr/files/2/before/text", 1, false)
         );
         let past = AnchorProblemReason::AnchorOutOfRange;
         assert_eq!(

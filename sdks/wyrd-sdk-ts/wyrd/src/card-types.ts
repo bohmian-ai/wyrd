@@ -326,6 +326,12 @@ export interface AnchorSourceRefused {
  */
 export interface AnchorSourceRetained {
   /**
+   * Whether the anchor's lines lie inside one head-side diff hunk,
+   * where GitHub can hold an inline comment; `false` for context
+   * outside the change.
+   */
+  readonly changed: boolean;
+  /**
    * The file line the text starts at: 1 for a whole file side, a
    * context span's own start otherwise.
    */

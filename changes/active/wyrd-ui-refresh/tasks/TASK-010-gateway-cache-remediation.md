@@ -3,7 +3,7 @@ id: TASK-010
 kind: remediation
 status: proposed
 spec: SPEC-wyrd-ui-refresh
-spec_revision: 4
+spec_revision: 5
 obligations: [REQ-017, REQ-018, REQ-019, REQ-030]
 start_after: []
 review_after: []

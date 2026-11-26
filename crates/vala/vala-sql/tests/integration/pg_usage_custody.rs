@@ -119,7 +119,10 @@ mod pg_tests {
 
         contribute(&fixture, tenant, 4, &[(12, "metrics", 2)]).await;
         contribute(&fixture, tenant, 5, &[(13, "logs", 1), (14, "logs", 1)]).await;
-        let bounded = claim(2).await.expect("claim runs").expect("a delivery is due");
+        let bounded = claim(2)
+            .await
+            .expect("claim runs")
+            .expect("a delivery is due");
         assert_eq!(
             sums(&bounded.rows),
             [(12, "metrics", 2, 1)],
@@ -129,7 +132,10 @@ mod pg_tests {
             .complete(tenant, bounded.delivery_id)
             .await
             .expect("resolves");
-        let waited = claim(2).await.expect("claim runs").expect("the rest is due");
+        let waited = claim(2)
+            .await
+            .expect("claim runs")
+            .expect("the rest is due");
         assert_eq!(sums(&waited.rows), [(13, "logs", 1, 1), (14, "logs", 1, 1)]);
         custody
             .complete(tenant, waited.delivery_id)

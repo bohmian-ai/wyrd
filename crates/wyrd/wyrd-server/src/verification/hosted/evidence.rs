@@ -163,6 +163,7 @@ impl TenantEvidence {
             size: file.size_bytes,
             sha256: file.sha256,
             format: None,
+            listed: None,
         })
     }
 
@@ -304,6 +305,7 @@ impl TenantEvidence {
                 size: *size_bytes,
                 sha256: *sha256,
                 format: Some(*format),
+                listed: Some(*format),
             }),
             InputDeclaration::Artifact { artifact, path } => {
                 self.artifact_file(artifact, path.as_deref()).await
@@ -529,6 +531,7 @@ impl TenantEvidence {
                 .content_type
                 .as_deref()
                 .and_then(|mime| mime.parse().ok()),
+            listed: stored_format(entry),
         })
     }
 
@@ -714,6 +717,9 @@ pub(super) struct StoredFile {
     /// The declared format, or the media format an Artifact file's stored
     /// content type names, if supported.
     pub(super) format: Option<MediaFormat>,
+    /// The format the file is listed, admitted, and opened as: [`Self::format`],
+    /// or else the one an Artifact file's path extension names.
+    pub(super) listed: Option<MediaFormat>,
 }
 
 #[async_trait]
@@ -790,7 +796,7 @@ impl EvidenceReader for TenantEvidence {
                         formats, max_bytes, ..
                     }) = slots.get(name)
                     {
-                        if !file.format.is_some_and(|format| formats.contains(&format)) {
+                        if !file.listed.is_some_and(|format| formats.contains(&format)) {
                             return Err(EngineError::InputInvalid(format!(
                                 "input {name}: the slot does not accept the Artifact file's format"
                             )));

@@ -1,16 +1,18 @@
 //! Bounded selections of one file: an image's pixels and a table's cells.
 //!
 //! `artifacts.open` reads a selection, never a whole document: [`Image`]
-//! decodes a PNG or JPEG under a pixel ceiling, crops it, and shrinks it to
-//! fit a media budget, and [`TableSlice`] streams CSV records, keeping only
-//! the projected cells of a bounded run of rows. Both are pure and
-//! synchronous; the caller owns the bytes, their identity, and the budgets.
+//! decodes a PNG, JPEG, or one GIF frame under a pixel ceiling, crops it,
+//! and shrinks it to fit a media budget, and [`TableSlice`] streams CSV
+//! records or one XLSX sheet's cells, keeping only the projected cells of a
+//! bounded run of rows. Both are pure and synchronous; the caller owns the
+//! bytes, their identity, and the budgets.
 
 use std::io::Cursor;
 
+use calamine::{Data, Reader as _, Xlsx};
 use wyrd_spec::MediaFormat;
 
-use crate::ExtractError;
+use crate::{ExtractError, ExtractLimits, zip_guard};
 
 /// Decoded 8-bit pixels: RGB, or RGBA when the source has alpha.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +32,16 @@ impl Image {
     /// header alone.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a format that is not PNG or JPEG, or
-    /// bytes whose header does not parse as it.
+    /// Returns [`ExtractError`] for a format that is not PNG, JPEG, or GIF,
+    /// or bytes whose header does not parse as it.
     pub fn dimensions(bytes: &[u8], format: MediaFormat) -> Result<(u32, u32), ExtractError> {
         match format {
+            MediaFormat::Gif => {
+                let decoder = gif::DecodeOptions::new()
+                    .read_info(bytes)
+                    .map_err(|error| unreadable(format, &error))?;
+                Ok((u32::from(decoder.width()), u32::from(decoder.height())))
+            }
             MediaFormat::Png => {
                 let reader = png::Decoder::new(Cursor::new(bytes))
                     .read_info()
@@ -55,15 +63,19 @@ impl Image {
         }
     }
 
-    /// Decode `bytes` of `format`, refusing before any pixel is decoded an
-    /// image of more than `max_pixels` pixels.
+    /// Decode one-based page `page` of `bytes` of `format`, refusing before
+    /// any pixel is decoded an image of more than `max_pixels` pixels.
+    ///
+    /// A PNG or JPEG has the one page; a GIF's pages are its frames, each
+    /// shown as it appears once the frames before it are drawn.
     ///
     /// # Errors
     /// Returns [`ExtractError`] for a non-image format, an image over the
-    /// ceiling, or bytes that do not decode.
+    /// ceiling, a page the image lacks, or bytes that do not decode.
     pub fn decode(
         bytes: &[u8],
         format: MediaFormat,
+        page: u32,
         max_pixels: u64,
     ) -> Result<Self, ExtractError> {
         let (width, height) = Self::dimensions(bytes, format)?;
@@ -71,6 +83,12 @@ impl Image {
             return Err(ExtractError(format!(
                 "the image is {width} x {height}, more than the {max_pixels}-pixel decode limit"
             )));
+        }
+        if format == MediaFormat::Gif {
+            return Self::gif_frame(bytes, width, height, page);
+        }
+        if page != 1 {
+            return Err(ExtractError(format!("a {format} image has only page 1")));
         }
         let (channels, raw) = if format == MediaFormat::Png {
             let mut decoder = png::Decoder::new(Cursor::new(bytes));
@@ -120,6 +138,64 @@ impl Image {
             width,
             height,
             channels: if matches!(channels, 2 | 4) { 4 } else { 3 },
+            pixels,
+        })
+    }
+
+    /// GIF frame `page` of a `width` x `height` canvas: every frame up to it
+    /// drawn in order, transparent pixels leaving what lies beneath, and RGB
+    /// when the result is opaque throughout.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for a page past the last frame or bytes that
+    /// do not decode.
+    // ponytail: frames are drawn over one another and disposal methods are
+    // ignored; honour disposal when GIFs that restore the background matter.
+    fn gif_frame(bytes: &[u8], width: u32, height: u32, page: u32) -> Result<Self, ExtractError> {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options
+            .read_info(bytes)
+            .map_err(|error| unreadable(MediaFormat::Gif, &error))?;
+        let (columns, rows) = (width as usize, height as usize);
+        let mut canvas = vec![0_u8; columns * rows * 4];
+        for drawn in 1..=page {
+            let frame = decoder
+                .read_next_frame()
+                .map_err(|error| unreadable(MediaFormat::Gif, &error))?
+                .ok_or_else(|| {
+                    ExtractError(format!("the GIF has {} frames, not {page}", drawn - 1))
+                })?;
+            let (left, top) = (usize::from(frame.left), usize::from(frame.top));
+            let frame_width = usize::from(frame.width);
+            for (index, pixel) in frame.buffer.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (left + index % frame_width, top + index / frame_width);
+                if pixel[3] != 0 && x < columns && y < rows {
+                    let at = (y * columns + x) * 4;
+                    canvas[at..at + 4].copy_from_slice(pixel);
+                }
+            }
+        }
+        let opaque = canvas
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == u8::MAX);
+        let (channels, pixels) = if opaque {
+            let rgb = canvas
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[red, green, blue, _]| [red, green, blue])
+                .collect();
+            (3, rgb)
+        } else {
+            (4, canvas)
+        };
+        Ok(Self {
+            width,
+            height,
+            channels,
             pixels,
         })
     }
@@ -255,26 +331,8 @@ impl TableSlice {
             .next()
             .ok_or_else(|| ExtractError("the table has no header row".to_owned()))?
             .map_err(|error| unreadable(MediaFormat::Csv, &error))?;
-        let (columns, positions) = match columns {
-            None => (
-                header.iter().map(str::to_owned).collect(),
-                (0..header.len()).collect(),
-            ),
-            Some(names) => {
-                let positions = names
-                    .iter()
-                    .map(|name| {
-                        header
-                            .iter()
-                            .position(|column| column == name)
-                            .ok_or_else(|| {
-                                ExtractError(format!("the table has no column named {name}"))
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                (names.to_vec(), positions)
-            }
-        };
+        let header: Vec<String> = header.iter().map(str::to_owned).collect();
+        let (columns, positions) = project(&header, columns)?;
         let mut rows = Vec::new();
         let mut next_row = None;
         for (row, record) in (2_u64..).zip(records) {
@@ -298,6 +356,130 @@ impl TableSlice {
             next_row,
         })
     }
+}
+
+impl TableSlice {
+    /// Up to `limit` data rows of sheet `sheet` of XLSX `bytes`, or its
+    /// first sheet, starting at sheet row `first`, projected onto `columns`,
+    /// or every column when `None`.
+    ///
+    /// The sheet's first used row is its header; an empty header cell is
+    /// named by its column letter. Cells read as their cached values: an
+    /// integral number without a fraction, a boolean as `true` or `false`,
+    /// an error as its code such as `#DIV/0!`, and an empty cell as empty
+    /// text. The container must pass [`zip_guard`] under `limits`, which
+    /// bounds the one sheet calamine holds in memory.
+    ///
+    /// # Errors
+    /// Returns [`ExtractError`] for a container over the limits, bytes that
+    /// do not read as XLSX, a missing or empty sheet, or a column the header
+    /// lacks.
+    pub fn xlsx(
+        bytes: &[u8],
+        limits: &ExtractLimits,
+        sheet: Option<&str>,
+        columns: Option<&[String]>,
+        first: u64,
+        limit: usize,
+    ) -> Result<Self, ExtractError> {
+        zip_guard(Cursor::new(bytes), limits)?;
+        let mut workbook =
+            Xlsx::new(Cursor::new(bytes)).map_err(|error| unreadable(MediaFormat::Xlsx, &error))?;
+        let name = match sheet {
+            Some(name) => name.to_owned(),
+            None => workbook
+                .sheet_names()
+                .into_iter()
+                .next()
+                .ok_or_else(|| ExtractError("the workbook has no sheets".to_owned()))?,
+        };
+        let range = workbook
+            .worksheet_range(&name)
+            .map_err(|error| ExtractError(format!("the workbook has no sheet {name}: {error}")))?;
+        let (top, left) = range
+            .start()
+            .ok_or_else(|| ExtractError(format!("sheet {name} is empty")))?;
+        let mut grid = range.rows();
+        let header: Vec<String> = grid
+            .next()
+            .ok_or_else(|| ExtractError(format!("sheet {name} is empty")))?
+            .iter()
+            .zip(left..)
+            .map(|(cell, column)| match text(cell) {
+                empty if empty.is_empty() => letter(column),
+                named => named,
+            })
+            .collect();
+        let (columns, positions) = project(&header, columns)?;
+        let mut rows = Vec::new();
+        let mut next_row = None;
+        for (row, record) in (u64::from(top) + 2..).zip(grid) {
+            if row < first {
+                continue;
+            }
+            if rows.len() == limit {
+                next_row = Some(row);
+                break;
+            }
+            let cells = positions
+                .iter()
+                .map(|&at| record.get(at).map(text).unwrap_or_default())
+                .collect();
+            rows.push((row, cells));
+        }
+        Ok(Self {
+            columns,
+            rows,
+            next_row,
+        })
+    }
+}
+
+/// `columns`, or every `header` name when `None`, beside each one's header
+/// position.
+///
+/// # Errors
+/// Returns [`ExtractError`] for a column the header lacks.
+fn project(
+    header: &[String],
+    columns: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<usize>), ExtractError> {
+    let Some(names) = columns else {
+        return Ok((header.to_vec(), (0..header.len()).collect()));
+    };
+    let positions = names
+        .iter()
+        .map(|name| {
+            header
+                .iter()
+                .position(|column| column == name)
+                .ok_or_else(|| ExtractError(format!("the table has no column named {name}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((names.to_vec(), positions))
+}
+
+/// One XLSX cell's cached value as table text.
+fn text(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::Error(error) => error.to_string(),
+        Data::DateTime(value) => value.as_f64().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The column letters of zero-based column `column`.
+fn letter(column: u32) -> String {
+    let mut letters = Vec::new();
+    let mut rest = column + 1;
+    while rest > 0 {
+        letters.push(char::from(
+            b'A' + u8::try_from((rest - 1) % 26).unwrap_or(0),
+        ));
+        rest = (rest - 1) / 26;
+    }
+    letters.iter().rev().collect()
 }
 
 /// The refusal of bytes that do not read as `format`.
@@ -336,10 +518,10 @@ mod tests {
         let encoded = region.png().expect("encodes");
         assert_eq!(Image::dimensions(&encoded, MediaFormat::Png), Ok((2, 2)));
         assert_eq!(
-            Image::decode(&encoded, MediaFormat::Png, 4).expect("decodes"),
+            Image::decode(&encoded, MediaFormat::Png, 1, 4).expect("decodes"),
             region
         );
-        assert!(Image::decode(&encoded, MediaFormat::Png, 3).is_err());
+        assert!(Image::decode(&encoded, MediaFormat::Png, 1, 3).is_err());
     }
 
     /// Shrinking averages whole boxes and the partial edge box.
@@ -381,5 +563,75 @@ mod tests {
         assert_eq!(rest.next_row, None);
         assert!(TableSlice::csv(table, Some(&["missing".to_owned()]), 2, 1).is_err());
         assert!(TableSlice::csv(b"", None, 2, 1).is_err());
+    }
+
+    /// A GIF's pages are its frames, each decoded over the ones before it;
+    /// a page past the last frame, or past page 1 of a PNG, is refused.
+    ///
+    /// # Panics
+    /// Panics when a frame's pixels or a refusal differ.
+    #[test]
+    fn gif_pages_are_frames() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut gif, 2, 2, &[]).expect("header");
+            for colour in [[255, 0, 0], [0, 0, 255]] {
+                let mut frame = gif::Frame {
+                    width: 2,
+                    height: 2,
+                    buffer: std::borrow::Cow::Owned(vec![0; 4]),
+                    palette: Some(colour.to_vec()),
+                    ..gif::Frame::default()
+                };
+                frame.delay = 1;
+                encoder.write_frame(&frame).expect("frame");
+            }
+        }
+        assert_eq!(Image::dimensions(&gif, MediaFormat::Gif), Ok((2, 2)));
+        let second = Image::decode(&gif, MediaFormat::Gif, 2, 4).expect("frame 2");
+        assert_eq!((second.channels, second.pixels), (3, [0, 0, 255].repeat(4)));
+        let first = Image::decode(&gif, MediaFormat::Gif, 1, 4).expect("frame 1");
+        assert_eq!(first.pixels, [255, 0, 0].repeat(4));
+        assert!(Image::decode(&gif, MediaFormat::Gif, 3, 4).is_err());
+        let png = sample().png().expect("encodes");
+        assert!(Image::decode(&png, MediaFormat::Png, 2, 8).is_err());
+    }
+
+    /// A sheet reads as a table: its first row names the columns, an empty
+    /// header by its letter, and cells read as their cached values.
+    ///
+    /// # Panics
+    /// Panics when the fixture is missing or a slice differs.
+    #[test]
+    fn xlsx_sheets_read_as_tables() {
+        let book = std::fs::read(format!(
+            "{}/../../../fixtures/cards/verifier_building_blocks/samples/sample.xlsx",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture");
+        let limits = ExtractLimits::default();
+        let sheet = TableSlice::xlsx(&book, &limits, Some("Refunds"), None, 2, 2).expect("reads");
+        assert_eq!(sheet.columns, ["Days", "B", "C", "D"]);
+        assert_eq!(
+            sheet.rows,
+            vec![
+                (
+                    2,
+                    vec![String::new(), "30".to_owned(), String::new(), String::new()]
+                ),
+                (
+                    3,
+                    vec![
+                        String::new(),
+                        String::new(),
+                        "#DIV/0!".to_owned(),
+                        String::new()
+                    ]
+                ),
+            ]
+        );
+        assert_eq!(sheet.next_row, Some(4));
+        assert!(TableSlice::xlsx(&book, &limits, Some("Missing"), None, 2, 2).is_err());
+        assert!(TableSlice::xlsx(b"not a zip", &limits, None, None, 2, 2).is_err());
     }
 }

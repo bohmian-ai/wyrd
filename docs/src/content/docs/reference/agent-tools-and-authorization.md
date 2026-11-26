@@ -30,7 +30,7 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names` or sel
 | `experiments.list_artifacts` | Pages the exact Artifact Cards a Run recorded as outputs, by logical `path` | `cards:read` |
 | `artifacts.list_files` | Pages an exact Artifact's stored files in path order, each with `path`, `size_bytes`, `sha256`, `format`, and the `read_kinds` `artifacts.open` can select, without reading a byte | `cards:read` on the Artifact |
 | `artifacts.download` | Copies one Artifact file to a new `/work` `destination` as its verified original and returns `path`, the exact `card`, `artifact_path`, `size_bytes`, and `sha256` | `cards:read` on the Artifact; counts against `/work` |
-| `artifacts.open` | Opens a bounded `image` (optional `crop`) or CSV `table` (optional `columns`, `limit`, or a `cursor`) selection of an Artifact file or a workspace file; image pixels reach the model as an image, and the result names the source's `sha256`, its exact Artifact `original` while the bytes are one, `next_cursor`, and `limitations` | `cards:read` on an Artifact source or original |
+| `artifacts.open` | Opens a bounded selection of an Artifact file or a workspace file: `image` (PNG, JPEG, or GIF; optional `crop`, and `page` for a GIF frame), `table` (CSV or XLSX; optional `sheet` for XLSX, `columns`, `limit`, or a `cursor`), `text` (lines of text, Markdown, HTML, or CSV, or the extracted units of PDF, DOCX, XLSX, or PPTX; optional `page` for PDF or PPTX, `start`, `limit`, or a `cursor`), or `auto`, the file's first `read_kinds` value; image pixels reach the model as an image, and the result names the source's `sha256`, its exact Artifact `original` while the bytes are one, `next_cursor`, and `limitations` | `cards:read` on an Artifact source or original |
 
 Arguments are capped by `WYRD_VERIFICATION_TOOL_ARGUMENT_MAX_KIB`, results by `WYRD_VERIFICATION_TOOL_RESULT_MAX_KIB`, and one Agent step or check, across its retries, makes at most `WYRD_VERIFICATION_AGENT_TOOL_MAX_CALLS` calls, direct and from Python together ([limits](/reference/verification-runtime-limits/)).
 
@@ -69,6 +69,7 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 
 - `fs.write`, `code.run`, `publish`, `artifacts.download`, and `artifacts.open` get private `/work` scratch without a `workspace`. `fs.list`, `fs.read`, `fs.search`, and `fs.extract` need a `workspace` or one of `fs.write` and `code.run` beside them. A `workspace` needs a tool that uses it.
 - `artifacts.download` stages the bytes outside every mount and checks them against the stored size and digest before renaming them into place, so a failed transfer leaves nothing at `destination`. An existing `destination` is refused, never replaced. `artifacts.open` on the returned path reports the Artifact `original` only while the file still holds those bytes; once `fs.write` or `code.run` changes it, `original` is `null`.
+- An image an external MCP tool returns is bounded like an `artifacts.open` image: each PNG, JPEG, or GIF that cannot fit its share of the tool result limit reaches the model downscaled, and the result's text says so.
 - Cursors from `artifacts.list_files` and `artifacts.open` continue only the exact Artifact, prefix, or file digest that issued them; an `experiments.search_runs` cursor continues its own query, so a Run finishing later never enters it. Search again to see that Run.
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
 - Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
@@ -106,7 +107,7 @@ A failed call does not end the step. The model, or the program for a call from P
 | `workspace_missing` | No file or directory exists at the path |
 | `regular_file` | A file argument names a directory or a non-regular file |
 | `utf8_text` | `fs.read` names a file that is not UTF-8 text |
-| `result_limit` | The `fs.read` path is too long for any line to fit within the tool result limit |
+| `result_limit` | The `fs.read` path is too long for any line to fit within the tool result limit, or the first `artifacts.open` text unit does not fit it |
 | `search_query` | `fs.search` has an empty `query` |
 | `search_pattern` | A `regex` query is not valid Rust regex syntax |
 | `search_glob` | `glob` is not a relative glob without `..` segments |
@@ -121,9 +122,12 @@ A failed call does not end the step. The model, or the program for a call from P
 | `selection_kind` | The `selection` kind cannot read the file's format; use a `read_kinds` value `artifacts.list_files` reports |
 | `source_format` | The file's bytes do not read as its format |
 | `image_crop` | The `crop` lies outside the image |
+| `image_page` | The image has no such `page`, or `page` was given for a format without frames |
 | `image_budget` | The image cannot fit the tool result limit even downscaled; select a smaller `crop` |
-| `table_selection` | A projected column is not in the table's header |
-| `table_cursor` | A table `cursor` came with `columns` or `limit`, or continues another file or version |
+| `table_selection` | A projected column is not in the table's header, a `sheet` is not in the workbook, or a `sheet` was given for CSV |
+| `table_cursor` | A table `cursor` came with `sheet`, `columns`, or `limit`, or continues another file or version |
+| `text_selection` | A `text` `page` came with `start` or `limit`, was given for a format without pages, or names no page in the file |
+| `text_cursor` | A text `cursor` came with `page`, `start`, or `limit`, or continues another file or version |
 | `cursor` | The `cursor` was not issued by this tool, or continues another Artifact or prefix |
 | `publication_path` | `publish` names a `path` outside `/work` |
 | `publication_source` | `publish` has both or neither of `path` and `value` |

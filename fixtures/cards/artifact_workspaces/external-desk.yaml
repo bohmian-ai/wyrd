@@ -1,0 +1,9 @@
+# A desk verified by a reviewer of externally tracked Runs.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: external-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./external-desk-check.yaml

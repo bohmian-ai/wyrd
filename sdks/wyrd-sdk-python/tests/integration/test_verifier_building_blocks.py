@@ -43,7 +43,7 @@ import sys
 import time
 import tracemalloc
 import zlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -66,7 +66,17 @@ from wyrd.testing import WyrdTestServer, cli
 
 from ..benchmark_driver import BENCHMARK, capture_heap, materialize, readout, timed
 from ..upstream import Receiver
-from .conftest import LINE_ONE, LINE_TWO, MLFLOW_RUN, OVER
+from .conftest import (
+    LINE_ONE,
+    LINE_TWO,
+    MLFLOW_PAGES,
+    MLFLOW_PLOT,
+    MLFLOW_RUN,
+    MLFLOW_RUNS,
+    MLFLOW_SCORES,
+    MLFLOW_THUMB,
+    OVER,
+)
 from .support import (
     FIXTURES,
     client_of,
@@ -80,6 +90,7 @@ from .support import (
 from .test_local_development import configure_gateway
 
 if TYPE_CHECKING:
+    from wyrd.experiment import RunQuery
     from wyrd.verify import RequirementResult, StepResult, ToolCallRecord, ToolId
 
 pytestmark = pytest.mark.integration
@@ -228,9 +239,11 @@ def requirement(result: verify.VerificationResult[DataT], id: str) -> Requiremen
     return found
 
 
-def step(result: verify.VerificationResult, id: str) -> StepResult:
-    """The step ``id`` that ``result``'s execution ran, read from its details."""
-    steps = details(result.execution_id)["outcome"]["steps"]
+def step(
+    result: verify.VerificationResult, id: str, client: WyrdClient | None = None
+) -> StepResult:
+    """The step ``id`` that ``result``'s execution ran, read from its details as ``client``."""
+    steps = details(result.execution_id, client)["outcome"]["steps"]
     [found] = [each for each in steps if each["id"] == id]
     return found
 
@@ -1700,11 +1713,14 @@ class Probe:
         configure_gateway(WyrdClient())
         declare(cards, f"cards/artifact_workspaces/{service}.yaml")
         bundle = pull(cards, service, home)
-        key = server.scoped_api_key(service.replace("-", "_"), grants(granted))
+        self.role = service.replace("-", "_")
+        key = server.scoped_api_key(self.role, grants(granted))
         self.verifier = f"{service}-check"
         self.state = WyrdState.from_path(bundle, WyrdClient(credential=key))
+        self.bundle = bundle
+        self.fresh = lambda: WyrdState.from_path(bundle, WyrdClient(credential=key))
 
-    def play(self, *script: tuple[str, dict[str, object]]) -> tuple[list[Any], StepResult]:
+    def play(self, *script: tuple[str, Mapping[str, object]]) -> tuple[list[Any], StepResult]:
         """Run ``script`` and return each call's tool result beside the step record."""
         calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
         result = self.state.run().observe.verify(self.verifier, script=calls)
@@ -2508,7 +2524,7 @@ def test_artifacts_open_delivers_mounted_plot_pixels_and_table_cells(
     assert rest["next_cursor"] is None
 
 
-def visible_runs(query: dict[str, object], count: int) -> None:
+def visible_runs(query: RunQuery, count: int) -> None:
     """Wait until ``query`` finds ``count`` recording-complete Runs, as a reviewer's search would."""
     deadline = time.monotonic() + 60
     while len(search_runs(query).items) < count:
@@ -2521,7 +2537,7 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
 ) -> None:
     experiment = f"churn-review-{secrets.token_hex(4)}"
     plot = png(4, 2, PLOT_PIXELS)
-    finished: dict[str, object] = {
+    finished: RunQuery = {
         "experiment": experiment,
         "statuses": ["finished"],
         "include_pending": False,
@@ -2607,3 +2623,247 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
     assert changed["original"] is None, "a modified copy is no longer the original"
     assert changed["sha256"] != digest
     assert changed["content"]["table"]["rows"] == [{"row": 2, "cells": ["9", "stay", "0.5"]}]
+
+
+def gif(frames: Sequence[tuple[int, int, int]]) -> bytes:
+    """An animated 2 × 2 GIF whose frames are each one solid colour, in order."""
+    from PIL import Image
+
+    images = [Image.new("RGB", (2, 2), colour) for colour in frames]
+    buffer = io.BytesIO()
+    images[0].save(buffer, format="GIF", save_all=True, append_images=images[1:])
+    return buffer.getvalue()
+
+
+def test_artifacts_open_reads_bounded_pages_frames_sheets_and_text_ranges(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    samples = FIXTURES / "cards/verifier_building_blocks/samples"
+    many = {f"many/f{index:03}.txt": "x" for index in range(205)}
+    source = tree(
+        tmp_path / "mixed",
+        {
+            **many,
+            "frames.gif": gif([(255, 0, 0), (0, 0, 255)]),
+            "report.pdf": THREE_PAGES.read_bytes(),
+            "book.xlsx": (samples / "sample.xlsx").read_bytes(),
+            "page.html": "<h1>Scores</h1>\n<p>auc 0.91</p>\n",
+            "notes.md": "line1\nline2\nline3\n",
+            "wide.txt": "w" * 80_000,
+            "large.csv": "id,score\n" + "".join(f"{row},0.{row % 10}\n" for row in range(20_000)),
+        },
+    )
+    cards.upload_artifact(source, pinned_upload("mixed-outputs"))
+    card = {"kind": "Artifact", "name": "mixed-outputs", "version": "1.0.0"}
+
+    def at(path: str) -> dict[str, object]:
+        return {"artifact": {"card": card, "path": path}}
+
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "inspect-desk")
+    asked = len(receiver.to("/v1/chat/completions"))
+    results, record = probe.play(
+        ("artifacts.list_files", {"card": card, "prefix": "many/"}),
+        ("artifacts.list_files", {"card": card, "prefix": "many/", "limit": 200}),
+        ("artifacts.open", {"source": at("frames.gif"), "selection": {"image": {"page": 2}}}),
+        ("artifacts.open", {"source": at("frames.gif"), "selection": "auto"}),
+        ("artifacts.open", {"source": at("report.pdf"), "selection": {"text": {"page": 3}}}),
+        (
+            "artifacts.open",
+            {"source": at("book.xlsx"), "selection": {"table": {"sheet": "Refunds"}}},
+        ),
+        ("artifacts.open", {"source": at("page.html"), "selection": {"text": {}}}),
+        (
+            "artifacts.open",
+            {"source": at("notes.md"), "selection": {"text": {"start": 2, "limit": 1}}},
+        ),
+        ("artifacts.open", {"source": at("large.csv"), "selection": {"table": {"limit": 2}}}),
+        ("artifacts.open", {"source": at("report.pdf"), "selection": {"image": {}}}),
+        ("artifacts.open", {"source": at("wide.txt"), "selection": {"text": {}}}),
+    )
+    [first, widest, frame, auto, page, sheet, html, ranged, rows, pdf_image, wide] = results
+    bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
+
+    # Listing pages at 50 by default and at most 200, continuing in path order.
+    assert [each["path"] for each in first["files"]] == sorted(many)[:50]
+    assert [each["path"] for each in widest["files"]] == sorted(many)[:200]
+    assert first["next_cursor"] and widest["next_cursor"]
+
+    # A GIF frame is decoded and sent as its own pixels; auto picks the file's first read kind.
+    assert frame["content"] == {"image": {"width": 2, "height": 2, "mime_type": "image/png"}}
+    assert frame["selection"] == {"image": {"crop": None, "page": 2}}
+    [second_frame] = sent_images(bodies[:4])
+    assert png_pixels(second_frame) == (2, 2, [(0, 0, 255)] * 4)
+    assert auto["selection"] == {"image": {"crop": None}}
+    assert auto["content"]["image"]["width"] == 2
+
+    # Documents read as located text; a sheet reads as a table; HTML as its text, never rendered.
+    [unit] = page["content"]["text"]["units"]
+    assert unit["locator"] == {"page": 3} and "14 days" in unit["text"]
+    assert sheet["content"]["table"]["columns"] == ["Days", "B", "C", "D"]
+    assert sheet["content"]["table"]["rows"] == [
+        {"row": 2, "cells": ["", "30", "", ""]},
+        {"row": 3, "cells": ["", "", "#DIV/0!", ""]},
+        {"row": 4, "cells": ["", "", "", "true"]},
+    ]
+    assert [each["text"] for each in html["content"]["text"]["units"]] == [
+        "<h1>Scores</h1>",
+        "<p>auc 0.91</p>",
+    ]
+    assert ranged["content"]["text"]["units"] == [
+        {"locator": {"lines": {"start": 2, "end": 2}}, "text": "line2"}
+    ]
+    assert rows["content"]["table"]["rows"] == [
+        {"row": 2, "cells": ["0", "0.0"]},
+        {"row": 3, "cells": ["1", "0.1"]},
+    ]
+
+    # Unsupported readers and oversized results are explicit refusals, never truncated or faked.
+    assert tool_refusal(pdf_image) == (VALIDATION, "selection_kind")
+    assert tool_refusal(wide) == (VALIDATION, "result_limit")
+    assert recorded_codes(record) == [VALIDATION, VALIDATION]
+
+    # Continuations resume exactly, and a cursor never continues another listing or file.
+    rest, more, after, stale_list, stale_table = probe.play(
+        (
+            "artifacts.list_files",
+            {"card": card, "prefix": "many/", "cursor": widest["next_cursor"]},
+        ),
+        (
+            "artifacts.open",
+            {"source": at("notes.md"), "selection": {"text": {"cursor": ranged["next_cursor"]}}},
+        ),
+        (
+            "artifacts.open",
+            {"source": at("large.csv"), "selection": {"table": {"cursor": rows["next_cursor"]}}},
+        ),
+        (
+            "artifacts.list_files",
+            {"card": card, "prefix": "other/", "cursor": first["next_cursor"]},
+        ),
+        (
+            "artifacts.open",
+            {"source": at("notes.md"), "selection": {"table": {"cursor": rows["next_cursor"]}}},
+        ),
+    )[0]
+    assert [each["path"] for each in rest["files"]] == sorted(many)[200:]
+    assert rest["next_cursor"] is None
+    assert more["content"]["text"]["units"] == [
+        {"locator": {"lines": {"start": 3, "end": 3}}, "text": "line3"}
+    ]
+    assert after["content"]["table"]["rows"] == [
+        {"row": 4, "cells": ["2", "0.2"]},
+        {"row": 5, "cells": ["3", "0.3"]},
+    ]
+    assert tool_refusal(stale_list) == (VALIDATION, "cursor")
+    assert tool_refusal(stale_table)[0] == VALIDATION
+
+
+def test_a_revoked_reviewer_cannot_reread_a_retained_output(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    plot = png(4, 2, PLOT_PIXELS)
+    cards.upload_artifact(
+        tree(tmp_path / "kept", {"plots/roc.png": plot}), pinned_upload("kept-outputs")
+    )
+    card = {"kind": "Artifact", "name": "kept-outputs", "version": "1.0.0"}
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "kept-desk")
+    script = (
+        (
+            "artifacts.download",
+            {"card": card, "path": "plots/roc.png", "destination": "/work/roc.png"},
+        ),
+        (
+            "artifacts.open",
+            {"source": {"workspace": {"path": "/work/roc.png"}}, "selection": {"image": {}}},
+        ),
+    )
+    [downloaded, opened] = probe.play(*script)[0]
+    assert downloaded["sha256"] == opened["sha256"] == hashlib.sha256(plot).hexdigest()
+    asked = len(receiver.to("/v1/chat/completions"))
+
+    wyrd_server.revoke_scoped_role(probe.role)
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
+    with pytest.raises(WyrdError) as revoked:
+        probe.fresh().run().observe.verify(probe.verifier, script=calls)
+    assert revoked.value.code == "WYRD_PERMISSION_403_DENIED_RBAC"
+    assert len(receiver.to("/v1/chat/completions")) == asked, (
+        "no model saw the retained bytes again"
+    )
+
+
+def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
+    cards: Cards, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    registered = cards.declare(
+        verify.Mcp("mlflow", "1.0.0", transport="http", url=f"{receiver.url}/mcp")
+    ).root
+    uid = str(registered.uid)
+    probe = Probe(cards, wyrd_server, tmp_path / "probe", "external-desk")
+    run = {"run_id": MLFLOW_RUN}
+    asked = len(receiver.to("/v1/chat/completions"))
+    served = len(receiver.to("/mcp"))
+
+    results, record = probe.play(
+        ("mlflow.search_runs", {"experiment": "churn"}),
+        ("mlflow.list_artifacts", run),
+        ("mlflow.list_artifacts", {**run, "page_token": "page-2"}),
+        ("mlflow.get_artifact", {**run, "path": "thumb.png"}),
+        ("mlflow.get_artifact", {**run, "path": "roc.png"}),
+        ("mlflow.get_artifact", {**run, "path": "scores.csv"}),
+        ("mlflow.get_artifact", {**run, "path": "missing.png"}),
+    )
+    [found, first, rest, _, plot, scores, missing] = results
+    bodies = [each.body for each in receiver.to("/v1/chat/completions")[asked:]]
+
+    assert found == MLFLOW_RUNS
+    assert (first, rest) == (MLFLOW_PAGES[None], MLFLOW_PAGES["page-2"]), (
+        "upstream pages pass unchanged"
+    )
+    assert scores == MLFLOW_SCORES
+    assert "0.12" in json.dumps(bodies[-1]["messages"]), "the model was sent the external cells"
+    [thumb, shrunk] = sent_images(bodies)
+    assert thumb == MLFLOW_THUMB, "an image within the result limit passes unchanged"
+    width, height, _ = png_pixels(shrunk)
+    assert (width, height) < (256, 256), "a plot past the result limit is shrunk, not refused"
+    assert shrunk != MLFLOW_PLOT
+    assert "downscaled" in plot
+    assert "artifact not found" in json.dumps(missing)
+    records = record.get("tool_calls", [])
+    names = ["search_runs", "list_artifacts", "list_artifacts", *["get_artifact"] * 4]
+    assert [each["tool"] for each in records] == [
+        {"mcp_card_uid": uid, "tool": name} for name in names
+    ]
+    assert {json.dumps(each["mcp_card"], sort_keys=True) for each in records} == {
+        json.dumps(
+            {"kind": "Mcp", "name": "mlflow", "version": "1.0.0", "uid": uid}, sort_keys=True
+        )
+    }
+    assert records[3]["output_sha256"] != records[4]["output_sha256"]
+    assert ["error" in each for each in records] == [False] * 6 + [True]
+    reached = [
+        each for each in receiver.to("/mcp")[served:] if each.body.get("method") == "tools/call"
+    ]
+    assert [each.body["params"]["name"] for each in reached] == names
+    assert MLFLOW_RUN not in [item.run_id for item in search_runs({"experiment": "churn"}).items], (
+        "an external Run is never imported as a native Run"
+    )
+
+    narrow = wyrd_server.scoped_api_key(
+        "external_narrow", grants({"tool": {"mcp_card_uid": uid, "tool": "search_runs"}})
+    )
+    asked = len(receiver.to("/v1/chat/completions"))
+    served = len(receiver.to("/mcp"))
+    result = (
+        WyrdState.from_path(probe.bundle, WyrdClient(credential=narrow))
+        .run()
+        .observe.verify(
+            probe.verifier,
+            script=[{"tool": "mlflow.get_artifact", "arguments": {**run, "path": "roc.png"}}],
+        )
+    )
+    [denied] = step(result, "probe").get("tool_calls", [])
+    assert DENIED in denied.get("error", ""), denied
+    assert [
+        each for each in receiver.to("/mcp")[served:] if each.body.get("method") == "tools/call"
+    ] == []
+    assert sent_images([each.body for each in receiver.to("/v1/chat/completions")[asked:]]) == []

@@ -14,6 +14,7 @@ use skald_spec::MediaFormat;
 
 use crate::auth::Sha256Hex;
 use crate::reference::CardRef;
+use crate::verification::execution::Locator;
 
 /// Entries an inventory page or table selection returns when the caller
 /// names no limit.
@@ -91,11 +92,17 @@ impl ReadKind {
     #[must_use]
     pub fn of(format: Option<MediaFormat>) -> Vec<Self> {
         match format {
-            Some(MediaFormat::Png | MediaFormat::Jpeg) => vec![Self::Image],
-            Some(MediaFormat::Csv) => vec![Self::Table, Self::Text],
-            Some(MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Json) => {
-                vec![Self::Text]
-            }
+            Some(MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif) => vec![Self::Image],
+            Some(MediaFormat::Csv | MediaFormat::Xlsx) => vec![Self::Table, Self::Text],
+            Some(
+                MediaFormat::Text
+                | MediaFormat::Markdown
+                | MediaFormat::Json
+                | MediaFormat::Html
+                | MediaFormat::Pdf
+                | MediaFormat::Docx
+                | MediaFormat::Pptx,
+            ) => vec![Self::Text],
             _ => Vec::new(),
         }
     }
@@ -182,9 +189,14 @@ pub enum ArtifactSelection {
     Image(ImageSelection),
     /// Ordered cells of a table.
     Table(TableSelection),
+    /// Located units of text.
+    Text(TextSelection),
+    /// The default selection of the file's first [`ReadKind`]; a result
+    /// echoes the selection it resolved to.
+    Auto,
 }
 
-/// An image selection; an empty one is the whole image.
+/// An image selection; an empty one is the whole first page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -192,6 +204,10 @@ pub struct ImageSelection {
     /// Pixel region of the source image; `null` is the whole image.
     #[serde(default)]
     pub crop: Option<Crop>,
+    /// One-based page: a GIF's frame; page 1 when absent, the only page of
+    /// a PNG or JPEG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
 }
 
 /// A pixel rectangle, origin top-left.
@@ -214,6 +230,9 @@ pub struct Crop {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TableSelection {
+    /// The XLSX sheet to read; the first sheet when absent. A CSV has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
     /// Header names to project, in the order returned; every column when
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +244,32 @@ pub struct TableSelection {
     /// Most data rows; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+/// A text selection: one page or slide of a document, or a run of its
+/// located units; an empty one is the first [`DEFAULT_PAGE`] units.
+///
+/// Units are what citations locate: PDF pages and PPTX slides, DOCX and
+/// XLSX text fields by JSON pointer, and the lines of every other text
+/// format, HTML included as its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TextSelection {
+    /// The one PDF page or PPTX slide to read; it cannot combine with
+    /// `start`, `limit`, or `cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// One-based first unit; 1 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
+    /// Most units; [`DEFAULT_PAGE`] when absent, at most [`MAX_PAGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// `next_cursor` of a previous text open of this same source; it
+    /// carries the position and limit, so neither is repeated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// What `artifacts.open` read and returned.
@@ -265,6 +310,28 @@ pub enum OpenedContent {
     Image(OpenedImage),
     /// Ordered cells.
     Table(OpenedTable),
+    /// Located text.
+    Text(OpenedText),
+}
+
+/// Located units of text, each whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenedText {
+    /// The units read, in source order.
+    pub units: Vec<TextUnit>,
+}
+
+/// One located unit of text, as a citation names it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TextUnit {
+    /// Where the unit is in the source.
+    pub locator: Locator,
+    /// The unit's text.
+    pub text: String,
 }
 
 /// The image delivered to the model.
@@ -327,7 +394,8 @@ mod tests {
                     y: 0,
                     width: 2,
                     height: 2
-                })
+                }),
+                page: None,
             })
         );
         assert!(
@@ -341,6 +409,19 @@ mod tests {
             serde_json::to_value(ArtifactSelection::Image(ImageSelection::default()))
                 .expect("serializes"),
             json!({"image": {"crop": null}})
+        );
+        assert_eq!(
+            serde_json::from_value::<ArtifactSelection>(json!("auto")).expect("auto parses"),
+            ArtifactSelection::Auto
+        );
+        assert_eq!(
+            serde_json::from_value::<ArtifactSelection>(json!({"text": {"start": 2, "limit": 1}}))
+                .expect("a text range parses"),
+            ArtifactSelection::Text(TextSelection {
+                start: Some(2),
+                limit: Some(1),
+                ..TextSelection::default()
+            })
         );
     }
 }

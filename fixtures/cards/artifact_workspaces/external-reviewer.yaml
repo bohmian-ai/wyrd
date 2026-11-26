@@ -1,0 +1,26 @@
+# Reviews a Run another tracking server holds, through its registered MCP server only.
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: external-reviewer
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_sources:
+    - kind: mcp
+      name: mlflow
+      version: 1.0.0
+      only: [search_runs, list_artifacts, get_artifact]
+  run_config: {max_iterations: 24}
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: "FS PROBE: {{script}}"
+    response_format:
+      type: object
+      properties:
+        done: {type: boolean}
+        results: {type: array}
+      required: [done, results]

@@ -3198,3 +3198,168 @@ fn stand_in_verifier() -> CardPermissionScope {
         CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid"),
     )
 }
+
+/// A hosted Agent's `code.run` program that asks `artifacts.download` for
+/// `card`'s `notes.txt` at `/work/notes.txt` and then `../notes.txt`, and
+/// prints each refusal's repair rule, or `ok`, beside whether a file was
+/// placed and the bytes it holds.
+fn download_program(card: &CardRef) -> String {
+    let card = serde_json::to_string(card).expect("card serializes");
+    format!(
+        r"import json
+from pathlib import Path
+CARD = json.loads('{card}')
+async def rule(path, destination):
+    try:
+        await call_tool('artifacts.download', {{'card': CARD, 'path': path, 'destination': destination}})
+        return 'ok'
+    except RuntimeError as error:
+        problem = json.loads(str(error))
+        return (problem.get('details') or {{}}).get('rule') or problem['code']
+placed = Path('/work/notes.txt')
+report = {{'rule': await rule('notes.txt', '/work/notes.txt'), 'placed': placed.exists()}}
+report['bytes'] = placed.read_text() if report['placed'] else None
+report['traversal'] = await rule('../notes.txt', '/work/up.txt')
+report['up'] = Path('/work/up.txt').exists()
+print(json.dumps(report))
+"
+    )
+}
+
+/// Run [`download_program`] as a user of `tenant` holding `permissions`,
+/// with no declared workspace, returning what the program printed and
+/// every tool result the model was shown.
+///
+/// # Panics
+/// Panics when the pool does not start or the step fails.
+async fn download_as(
+    registered: &Registered,
+    tenant: DataTenantId,
+    permissions: &[Permission],
+) -> (Value, Vec<Value>) {
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let evidence = Arc::new(registered.evidence(tenant, permissions.iter().cloned(), limits));
+    let model = Scripted::new([
+        code_run(&download_program(&registered.card)),
+        answer(Some("{}"), &[]),
+    ]);
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(model.clone()));
+    let executor = AgentExecutor::new(
+        Arc::new(providers),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(HostedTools::new(
+        registered.server.state().clone(),
+        user(tenant, permissions.iter().cloned()),
+        Arc::clone(&evidence),
+        Arc::new(workspaces(limits)),
+        Arc::new(
+            Sandbox::start(worker(), limits, &roomy())
+                .await
+                .expect("pool starts"),
+        ),
+        limits,
+    )))
+    .with_evidence(evidence as Arc<dyn EvidenceReader>);
+    let id = TaskId::new("download").expect("task id");
+    let action = Action::Agent(reviewer(&["code.run", "artifacts.download"]));
+    let calls = ToolCallsOwner::default();
+    let output = ActionExecutor::execute(
+        &executor,
+        BlockCall {
+            id: &id,
+            position: Position::Step,
+            block: &action,
+            inputs: document(json!("the notes")),
+            workspace: BTreeMap::new(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            item_index: None,
+            iteration_index: None,
+            tool_calls: calls.handle(),
+        },
+    )
+    .await;
+    calls.settle().await;
+    output.expect("the step runs");
+    let shown = model.tool_results();
+    (printed(&shown[0]), shown)
+}
+
+/// `artifacts.download` places only bytes that match the stored Artifact
+/// file, for a caller whose audited `card:read` holds now, at a new `/work`
+/// path. Real storage faults (a changed byte, appended bytes, a truncated
+/// object) are refused while staging, and no file is left at the
+/// destination; a caller without `card:read`, or one of another tenant
+/// naming the same UID, is refused before a byte is read; and an Artifact
+/// path outside the inventory is never resolved. No refused result carries
+/// the file's bytes.
+///
+/// # Panics
+/// Panics when a refused download places a file or leaks bytes, or an
+/// honest one is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_place_only_verified_bytes_the_caller_may_read() {
+    let registered = Registered::start().await;
+    let tenant = registered.server.data_tenant_id();
+    let readers = [Permission::card_read(), Permission::tool_invoke_any()];
+    let refused = |report: &Value, shown: &[Value], why: &str| {
+        assert_eq!(
+            report,
+            &json!({"rule": "artifact_read", "placed": false, "bytes": null, "traversal": "artifact_read", "up": false}),
+            "{why}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|result| result.to_string().contains("beta")),
+            "{why}: no refused result carries the bytes"
+        );
+    };
+
+    let (report, _) = download_as(&registered, tenant, &readers).await;
+    assert_eq!(
+        report,
+        json!({"rule": "ok", "placed": true, "bytes": "alpha\nbeta\n", "traversal": "artifact_read", "up": false}),
+        "an honest download places the verified original"
+    );
+
+    let (report, shown) = download_as(&registered, tenant, &[Permission::tool_invoke_any()]).await;
+    refused(&report, &shown, "no card:read");
+    let other = registered
+        .server
+        .seed_tenant("hosted-download-other")
+        .await
+        .expect("the other tenant seeds");
+    let (report, shown) = download_as(&registered, other, &readers).await;
+    refused(&report, &shown, "another tenant");
+
+    let uid = registered
+        .card
+        .uid
+        .as_ref()
+        .expect("the receipt names the UID");
+    let object = wyrd_storage::tenant_path::validate(
+        &wyrd_storage::tenant_path::build(tenant, uid.as_str(), "notes.txt"),
+        tenant,
+    )
+    .expect("valid path");
+    let storage = &registered.server.state().storage;
+    for (fault, tampered) in [
+        ("a changed byte", &b"alpha\nbetA\n"[..]),
+        ("appended bytes", b"alpha\nbeta\ngamma\n"),
+        ("a truncated object", b"alpha\nbe"),
+    ] {
+        storage
+            .put_object(&object, tampered.to_vec())
+            .await
+            .expect("tamper");
+        let (report, shown) = download_as(&registered, tenant, &readers).await;
+        refused(&report, &shown, fault);
+    }
+}

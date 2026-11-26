@@ -7,6 +7,9 @@ calls in a test resolve them without arguments.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import os
 import re
@@ -751,11 +754,70 @@ MLFLOW_RUNS = {"cells": [[MLFLOW_RUN, 0.91]]}
 """What the session's ``mlflow`` MCP server returns from ``search_runs``."""
 
 
+def mlflow_png(size: int) -> bytes:
+    """A ``size`` × ``size`` RGB PNG of poorly compressible pixels, the same on every call."""
+    from PIL import Image
+
+    raw = hashlib.shake_256(b"mlflow-plot").digest(size * size * 3)
+    buffer = io.BytesIO()
+    Image.frombytes("RGB", (size, size), raw).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+MLFLOW_PLOT = mlflow_png(256)
+"""The external Run's ``roc.png``: larger than one tool result may carry."""
+
+MLFLOW_THUMB = mlflow_png(4)
+"""The external Run's ``thumb.png``: small enough to pass unchanged."""
+
+MLFLOW_SCORES = {"columns": ["id", "score"], "rows": [["1", "0.91"], ["2", "0.12"]]}
+"""The external Run's ``scores.csv`` as the server's own structured table."""
+
+MLFLOW_PAGES = {
+    None: {"files": [{"path": "roc.png"}, {"path": "thumb.png"}], "next_page_token": "page-2"},
+    "page-2": {"files": [{"path": "scores.csv"}], "next_page_token": None},
+}
+"""``list_artifacts`` pages of the external Run, keyed by the upstream page token."""
+
+
+def mlflow_call(params: dict) -> dict:
+    """The ``mlflow`` server's ``tools/call`` result for ``params``.
+
+    ``search_runs`` answers ``MLFLOW_RUNS``; ``list_artifacts`` pages the
+    Run's files by its own ``page_token``; ``get_artifact`` returns a plot as
+    image content and the score table as structured content, and reports a
+    path it does not hold as a tool error.
+    """
+    arguments = params.get("arguments") or {}
+
+    def structured(value: dict) -> dict:
+        return {
+            "content": [{"type": "text", "text": json.dumps(value)}],
+            "structuredContent": value,
+        }
+
+    def image(data: bytes) -> dict:
+        encoded = base64.b64encode(data).decode()
+        return {"content": [{"type": "image", "data": encoded, "mimeType": "image/png"}]}
+
+    if params.get("name") == "list_artifacts":
+        return structured(MLFLOW_PAGES[arguments.get("page_token")])
+    if params.get("name") == "get_artifact":
+        files = {"roc.png": image(MLFLOW_PLOT), "thumb.png": image(MLFLOW_THUMB)}
+        if arguments.get("path") == "scores.csv":
+            return structured(MLFLOW_SCORES)
+        return files.get(
+            arguments.get("path"),
+            {"content": [{"type": "text", "text": "artifact not found"}], "isError": True},
+        )
+    return structured(MLFLOW_RUNS)
+
+
 def mcp_reply(body: dict) -> tuple[int, dict]:
     """The session's ``mlflow`` MCP server's JSON-RPC status and answer to ``body``.
 
-    It offers one tool, ``search_runs``, and answers every call of it with
-    ``MLFLOW_RUNS``; a notification is accepted with no answer. It speaks the
+    It offers ``search_runs``, ``list_artifacts`` and ``get_artifact``,
+    answered by ``mlflow_call``; a notification is accepted with no answer. It speaks the
     ``initialize`` handshake only and refuses any other method as unknown, which
     is how a client recognizes a server that predates ``server/discover``.
     """
@@ -777,13 +839,31 @@ def mcp_reply(body: dict) -> tuple[int, dict]:
                         "properties": {"experiment": {"type": "string"}},
                         "required": ["experiment"],
                     },
-                }
+                },
+                {
+                    "name": "list_artifacts",
+                    "description": "List one page of a run's artifact files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "run_id": {"type": "string"},
+                            "page_token": {"type": "string"},
+                        },
+                        "required": ["run_id"],
+                    },
+                },
+                {
+                    "name": "get_artifact",
+                    "description": "Fetch one of a run's artifact files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"run_id": {"type": "string"}, "path": {"type": "string"}},
+                        "required": ["run_id", "path"],
+                    },
+                },
             ]
         },
-        "tools/call": {
-            "content": [{"type": "text", "text": json.dumps(MLFLOW_RUNS)}],
-            "structuredContent": MLFLOW_RUNS,
-        },
+        "tools/call": mlflow_call(body.get("params", {})),
     }
     answer = (
         {"result": results[body["method"]]}

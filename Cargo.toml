@@ -122,6 +122,7 @@ serde_path_to_error = "0.1"
 serde_urlencoded = "0.7"
 serde_yaml = "0.9"
 strum = { version = "0.27", features = ["derive"] }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 jsonschema = { version = "0.46.4", default-features = false }
 schemars = { version = "1.2", features = ["chrono04", "uuid1"] }

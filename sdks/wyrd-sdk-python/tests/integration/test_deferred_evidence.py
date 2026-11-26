@@ -8,19 +8,24 @@ also wait for a person: another principal approves the pending signoff with
 the shared Verifier is refused until it may also read the owning Repository.
 """
 
+import hashlib
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from wyrd import WyrdError, verify
 from wyrd.auth import Principals
-from wyrd.cards import Cards
+from wyrd.cards import CardKind, CardRef, Cards
 from wyrd.client import WyrdClient
 from wyrd.github import GithubConnection
 from wyrd.testing import GithubAppMock, GithubBrowser, WyrdTestServer
 
+from ..upstream import Receiver
 from .support import FIXTURES, binding_ids, binding_status
+from .test_local_development import configure_gateway
+from .test_verifier_building_blocks import PLOT_PIXELS, png, step, tree
 
 pytestmark = pytest.mark.integration
 
@@ -39,9 +44,11 @@ def mock() -> GithubAppMock:
 
 
 @pytest.fixture
-def server(mock: GithubAppMock) -> Iterator[WyrdTestServer]:
-    """A deployment that runs Verifiers, with its GitHub App against ``mock``."""
-    with WyrdTestServer(mutate_env=False, github=mock, verification_runtime=True) as server:
+def server(mock: GithubAppMock, receiver: Receiver) -> Iterator[WyrdTestServer]:
+    """A deployment that runs Verifiers, with its GitHub App against ``mock`` and models on ``receiver``."""
+    with WyrdTestServer(
+        mutate_env=False, github=mock, verification_runtime=True, provider_base_url=receiver.url
+    ) as server:
         yield server
 
 
@@ -192,3 +199,75 @@ def test_a_person_approves_the_pending_signoff(
     [approved] = execution.status()["approvals"]
     assert approved["status"] == "approved"
     assert approved["actor_id"] == decided["actor_id"]
+
+
+def test_a_published_ci_plot_reaches_the_waiting_reviewer(
+    admin: WyrdClient, mock: GithubAppMock, server: WyrdTestServer, tmp_path: Path
+) -> None:
+    configure_gateway(admin)
+    cards = Cards(admin)
+    plot = png(4, 2, PLOT_PIXELS)
+    cards.upload_artifact(
+        tree(
+            tmp_path / "ci",
+            {
+                "plots/roc.png": plot,
+                "plots/pr.png": png(1, 1, PLOT_PIXELS[:1]),
+                "tables/scores.csv": "id\n1\n",
+            },
+        ),
+        {"name": "ci-outputs", "version": "1.0.0"},
+    )
+    outputs = CardRef(CardKind.Artifact, "ci-outputs", "1.0.0")
+    receipt = cards.declare_from_path(FIXTURES / "cards/deferred_artifacts/repository.yaml")
+    [binding] = binding_ids(cards, receipt.root)
+    mock.set_pull_request(2, 7, "b1" * 20, HEAD)
+    assert (
+        mock.deliver(server.base_url, "pull_request", mock.pull_request_event(101, 2, 7, "opened"))
+        == 202
+    )
+    execution = verify.Execution(binding_status(server, binding)["last_execution_id"], admin)
+    assert until(execution, "waiting")["waiting"] == ["ci_plot"]
+
+    # Evidence for another input, another commit, or of the wrong format cannot satisfy the wait.
+    evidence = verify.Evidence(admin)
+    plot_ref = verify.ArtifactRef(outputs, "plots/roc.png")
+    for name, value, code in (
+        ("ci", plot_ref, "WYRD_VERIFICATION_409_EVIDENCE_UNMATCHED"),
+        (
+            "ci_plot",
+            verify.ArtifactRef(outputs, "tables/scores.csv"),
+            "WYRD_VERIFICATION_400_INPUT_INVALID",
+        ),
+    ):
+        with pytest.raises(WyrdError) as refused:
+            evidence.publish(name, value, repository="acme/web", commit=HEAD)
+        assert refused.value.code == code, (name, str(refused.value))
+    other = evidence.publish("ci_plot", plot_ref, repository="acme/web", commit="c1" * 20)
+    assert other["tags"] == {"commit": "c1" * 20}
+    time.sleep(1)
+    assert execution.status()["waiting"] == ["ci_plot"], (
+        "another commit's plot does not resume this review"
+    )
+
+    accepted = evidence.publish("ci_plot", plot_ref, repository="acme/web", commit=HEAD)
+    assert accepted["matched_subscriptions"] == 1
+    result = execution.wait(60)
+    assert result.verdict == "passed", result.requirements
+    output = cast("dict[str, Any]", step(result, "probe", admin).get("output"))
+    [opened] = output["results"]
+    assert opened["sha256"] == hashlib.sha256(plot).hexdigest()
+    assert opened["original"]["path"] == "plots/roc.png"
+    assert opened["original"]["card"]["name"] == "ci-outputs"
+    assert opened["content"] == {"image": {"width": 4, "height": 2, "mime_type": "image/png"}}
+
+    with pytest.raises(WyrdError) as conflict:
+        evidence.publish(
+            "ci_plot",
+            verify.ArtifactRef(outputs, "plots/pr.png"),
+            repository="acme/web",
+            commit=HEAD,
+        )
+    assert conflict.value.code == "WYRD_VERIFICATION_409_EVIDENCE_CONFLICT", (
+        "accepted evidence is never replaced"
+    )

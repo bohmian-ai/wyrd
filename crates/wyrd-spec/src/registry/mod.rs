@@ -17,7 +17,8 @@ pub use inspection::{
     ArtifactFile, ArtifactFileRef, ArtifactSelection, ArtifactSource, Crop, DEFAULT_PAGE,
     DownloadArtifactRequest, DownloadedArtifact, ImageSelection, ListArtifactFilesRequest,
     ListArtifactFilesResponse, MAX_PAGE, OpenArtifactRequest, OpenArtifactResult, OpenedContent,
-    OpenedImage, OpenedTable, ReadKind, TableRow, TableSelection,
+    OpenedImage, OpenedTable, OpenedText, ReadKind, TableRow, TableSelection, TextSelection,
+    TextUnit,
 };
 pub use reads::{
     ArtifactInventoryResponse, CardLocator, CardSummary, DeleteCardResponse, GetCardResponse,

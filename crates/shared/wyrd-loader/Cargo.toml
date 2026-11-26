@@ -15,6 +15,7 @@ path = "src/lib.rs"
 base64 = { workspace = true }
 calamine = { workspace = true }
 csv = { workspace = true }
+gif = { workspace = true }
 jpeg-decoder = { workspace = true }
 lopdf = { workspace = true }
 png = { workspace = true }

@@ -59,8 +59,8 @@ use wyrd_spec::verification::execution::Producer;
 use wyrd_spec::verification::{PublicationName, TaskId};
 
 use super::HostedLimits;
-use super::evidence::{StoredFile, TenantEvidence, extension_format, stored_digest, stored_format};
-use super::inspection::{Selection, decode_cursor, encode_cursor, page, refused};
+use super::evidence::{StoredFile, TenantEvidence, stored_digest, stored_format};
+use super::inspection::{Selection, bound_images, decode_cursor, encode_cursor, page, refused};
 use super::publications::{Publications, PublishCall};
 use super::sandbox::Sandbox;
 use super::workspace::{Search, View, Workspace, Workspaces};
@@ -657,7 +657,7 @@ impl Invocation {
             ArtifactSource::Artifact(file) => {
                 let (original, stored) = self.original(&file.card, &file.path).await?;
                 let loaded = self.evidence.load(&stored).await.map_err(blocked)?;
-                let format = stored.format.or_else(|| extension_format(&file.path));
+                let format = stored.listed;
                 (loaded.bytes, stored.sha256, Some(original), format)
             }
             ArtifactSource::Workspace { path } => {
@@ -695,7 +695,8 @@ impl Invocation {
             }
         };
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let result_max_bytes = self.limits.tool_result_max_bytes;
+        let (result_max_bytes, extract_limits) =
+            (self.limits.tool_result_max_bytes, self.limits.extract());
         let selection = request.selection;
         let selected = self
             .blocking(None, move || {
@@ -704,6 +705,7 @@ impl Invocation {
                     sha256,
                     format,
                     result_max_bytes,
+                    limits: extract_limits,
                 }
                 .read(selection)
             })
@@ -801,7 +803,11 @@ impl Invocation {
             )
             .await
             .map_err(|error| tool_error(&error))?;
-        remote_output(result)
+        let (result_max_bytes, limits) = (self.limits.tool_result_max_bytes, self.limits.extract());
+        self.blocking(None, move || {
+            remote_output(result, result_max_bytes, limits)
+        })
+        .await?
     }
 
     /// Retain `args`' source under its name for this step attempt, keyed by
@@ -1467,17 +1473,24 @@ pub(super) fn host_stop(error: BlockError) -> ToolError {
 }
 
 /// The shared tool output of one remote MCP `result`: its text, its
-/// structured content and its images, all kept.
+/// structured content and its images, all kept, each image bounded as
+/// `artifacts.open` bounds one within a `result_max_bytes` result.
 ///
 /// Structured content alone is the value, as is text alone. A result with
 /// both is `{"text", "structured"}`, unless a text block is only the
 /// serialized copy of the structured content the protocol recommends for
-/// older clients, which adds nothing and is not repeated.
+/// older clients, which adds nothing and is not repeated. What bounding an
+/// image could not show, such as a downscale, joins the text.
 ///
 /// # Errors
-/// Returns the server's own text when it reports a tool failure, and a
-/// refusal of content that is neither text nor an image.
-fn remote_output(result: rmcp::model::CallToolResult) -> Result<ToolOutput, ToolError> {
+/// Returns the server's own text when it reports a tool failure, a refusal
+/// of content that is neither text nor an image, and the image refusals of
+/// [`bound_images`].
+fn remote_output(
+    result: rmcp::model::CallToolResult,
+    result_max_bytes: usize,
+    limits: wyrd_loader::ExtractLimits,
+) -> Result<ToolOutput, ToolError> {
     let mut text = String::new();
     let mut media = Vec::new();
     for block in result.content {
@@ -1510,6 +1523,13 @@ fn remote_output(result: rmcp::model::CallToolResult) -> Result<ToolOutput, Tool
     }
     if result.is_error == Some(true) {
         return Err(invocation(text));
+    }
+    let (media, limitations) = bound_images(media, result_max_bytes, limits)?;
+    for limitation in limitations {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&limitation);
     }
     let value = match result.structured_content {
         Some(structured) if text.is_empty() => structured,
@@ -1568,15 +1588,23 @@ mod tests {
     fn remote_results_keep_text_beside_structured_content_and_images() {
         use rmcp::model::{CallToolResult, ContentBlock};
 
+        /// A complete one-pixel PNG, inside every result limit.
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let convert = |result| {
+            remote_output(
+                result,
+                HostedLimits::default().tool_result_max_bytes,
+                HostedLimits::default().extract(),
+            )
+        };
+
         let cells = json!({"cells": [[1, 2]]});
         let mut mixed = CallToolResult::structured(cells.clone());
         mixed
             .content
             .push(ContentBlock::text("run 7 is provisional"));
-        mixed
-            .content
-            .push(ContentBlock::image("iVBORw0KGgo=", "image/png"));
-        let output = remote_output(mixed).expect("a mixed result converts");
+        mixed.content.push(ContentBlock::image(PIXEL, "image/png"));
+        let output = convert(mixed).expect("a mixed result converts");
         assert_eq!(
             output.value,
             json!({"text": "run 7 is provisional", "structured": cells})
@@ -1587,17 +1615,24 @@ mod tests {
                 kind: MediaKind::Image,
                 source: MediaSource::Base64 {
                     mime_type: "image/png".to_owned(),
-                    data: "iVBORw0KGgo=".to_owned(),
+                    data: PIXEL.to_owned(),
                 },
-            }]
+            }],
+            "an image within the limit passes unchanged"
+        );
+        let truncated =
+            CallToolResult::success(vec![ContentBlock::image("iVBORw0KGgo=", "image/png")]);
+        assert!(
+            convert(truncated).is_err(),
+            "image bytes that do not read as their type are refused"
         );
 
-        let plain = remote_output(CallToolResult::structured(cells.clone())).expect("converts");
+        let plain = convert(CallToolResult::structured(cells.clone())).expect("converts");
         assert_eq!(plain.value, cells, "the serialized copy adds nothing");
-        let text = remote_output(CallToolResult::success(vec![ContentBlock::text("42")]))
-            .expect("converts");
+        let text =
+            convert(CallToolResult::success(vec![ContentBlock::text("42")])).expect("converts");
         assert_eq!(text.value, json!("42"), "text alone stays a string");
-        let failed = remote_output(CallToolResult::error(vec![ContentBlock::text(
+        let failed = convert(CallToolResult::error(vec![ContentBlock::text(
             "no such run",
         )]));
         assert!(

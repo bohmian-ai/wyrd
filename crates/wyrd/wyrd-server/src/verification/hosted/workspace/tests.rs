@@ -2011,3 +2011,126 @@ fn issued_references_are_charged_until_the_attempt_ends() {
     assert!(busy_stop(&refused, "memory"), "{refused:?}");
     assert_eq!(full.used(), one, "the refused read issued nothing");
 }
+
+/// A download lands only as a new `/work` file within the `/work` budget:
+/// its bytes stage outside every mount and appear by a no-clobber rename,
+/// so a staging that is refused, cancelled, or dropped unverified leaves no
+/// file at the destination and nothing under the workspace root. A placed
+/// copy names its original only while its bytes keep the placed digest.
+///
+/// # Panics
+/// Panics when a refused destination is accepted, a dropped staging leaves
+/// a file, a placement overwrites, or a changed copy keeps its original.
+#[test]
+fn downloads_stage_outside_mounts_and_place_only_new_work_files() {
+    let limits = HostedLimits {
+        work_write_max_bytes: 16,
+        ..HostedLimits::default()
+    };
+    let workspace = Workspace::materialize(
+        vec![staged(
+            "/inputs/a.txt",
+            b"input".to_vec(),
+            MediaFormat::Text,
+        )],
+        limits,
+        None,
+    )
+    .expect("workspace");
+    let begin = |path: &str, size: u64| workspace.begin_download(path, size).map(|_| Value::Null);
+    for path in [
+        "/inputs/a.txt",
+        "/inputs/new.txt",
+        "/work/../inputs/a.txt",
+        "/work/../../escape.txt",
+        "/work/./x",
+        "/etc/x",
+        "/work",
+    ] {
+        assert_eq!(refusal(begin(path, 1)), invalid("output_path"), "{path}");
+    }
+    assert_eq!(
+        refusal(begin("/work/deep/big.bin", 17)),
+        invalid("work_budget")
+    );
+    assert!(
+        !workspace.work_dir().join("deep").exists(),
+        "a refused download creates no parent"
+    );
+    let outside = tempfile::tempdir().expect("outside");
+    std::os::unix::fs::symlink(outside.path(), workspace.work_dir().join("escape")).expect("link");
+    assert_eq!(
+        refusal(begin("/work/escape/x.bin", 1)),
+        invalid("output_path")
+    );
+
+    let root_entries = || {
+        std::fs::read_dir(workspace.inputs_dir().parent().expect("root"))
+            .expect("root")
+            .count()
+    };
+    let before = root_entries();
+    let (target, staged_copy) = workspace
+        .begin_download("/work/cancelled.bin", 5)
+        .expect("admitted");
+    assert!(!staged_copy.starts_with(workspace.work_dir()));
+    assert!(!staged_copy.starts_with(workspace.inputs_dir()));
+    std::fs::write(&staged_copy, b"parti").expect("partial bytes");
+    drop(staged_copy);
+    assert!(!target.exists(), "a dropped staging is never placed");
+    assert_eq!(root_entries(), before, "a dropped staging leaves nothing");
+
+    let original: ArtifactFileRef = serde_json::from_value(json!({
+        "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+        "path": "notes.txt",
+    }))
+    .expect("original");
+    let digest = Sha256Hex::digest(b"alpha");
+    let (target, staged_copy) = workspace
+        .begin_download("/work/copy/notes.txt", 5)
+        .expect("admitted");
+    std::fs::write(&staged_copy, b"alpha").expect("verified bytes");
+    let (raced, raced_copy) = workspace
+        .begin_download("/work/copy/notes.txt", 5)
+        .expect("not yet placed");
+    std::fs::write(&raced_copy, b"alpha").expect("raced bytes");
+    workspace
+        .place_download(
+            staged_copy,
+            &target,
+            "/work/copy/notes.txt",
+            digest,
+            original.clone(),
+        )
+        .expect("placed");
+    assert_eq!(
+        refusal(
+            workspace
+                .place_download(
+                    raced_copy,
+                    &raced,
+                    "/work/copy/notes.txt",
+                    digest,
+                    original.clone()
+                )
+                .map(|()| Value::Null)
+        ),
+        invalid("output_exists"),
+        "a placement never replaces a file"
+    );
+    assert_eq!(std::fs::read(&target).expect("placed"), b"alpha");
+    assert_eq!(root_entries(), before, "the refused placement left nothing");
+    assert_eq!(
+        workspace.downloaded("/work/copy/notes.txt", &digest),
+        Some(original)
+    );
+    assert_eq!(
+        workspace.downloaded("/work/copy/notes.txt", &Sha256Hex::digest(b"alphA")),
+        None,
+        "changed bytes are no longer the original"
+    );
+    assert_eq!(
+        refusal(begin("/work/copy/notes.txt", 1)),
+        invalid("output_exists")
+    );
+}

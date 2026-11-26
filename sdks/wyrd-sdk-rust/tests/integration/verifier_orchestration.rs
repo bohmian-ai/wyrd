@@ -449,7 +449,7 @@ impl Desk {
     /// # Panics
     /// Panics when a setup step fails.
     async fn start_with(upstream: MockServer, builder: WyrdTestServerBuilder) -> Self {
-        let deployment = Deployment::start_with(builder).await;
+        let deployment = Box::pin(Deployment::start_with(builder)).await;
         let key = deployment
             .granted_key("every_tool", &grants(json!("all")))
             .await;

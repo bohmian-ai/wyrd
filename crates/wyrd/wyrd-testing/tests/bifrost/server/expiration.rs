@@ -342,19 +342,23 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
     }
     let (status, list) = call(&server, &outsider, "GET", "/v1/bifrost/expiration", None).await?;
     assert_eq!(status, StatusCode::OK, "{list}");
-    // Another tenant lists only its own expirable tables, never this one's.
-    assert_eq!(
-        list["tables"]
-            .as_array()
-            .ok_or("a table list")?
-            .iter()
-            .map(|table| format!(
+    // Another tenant lists only its own built-ins, never this one's dataset.
+    let listed: Vec<String> = list["tables"]
+        .as_array()
+        .ok_or("a table list")?
+        .iter()
+        .map(|table| {
+            format!(
                 "{}.{}",
                 table["namespace"].as_str().unwrap_or(""),
                 table["name"].as_str().unwrap_or("")
-            ))
-            .collect::<Vec<_>>(),
-        ["bifrost.system.usage_hourly"],
+            )
+        })
+        .collect();
+    let builtins = vala_bifrost_redux::tables::builtin_fqns();
+    assert!(listed.iter().all(|fqn| builtins.contains(fqn)), "{list}");
+    assert!(
+        !listed.contains(&format!("bifrost.datasets.{name}")),
         "{list}"
     );
 

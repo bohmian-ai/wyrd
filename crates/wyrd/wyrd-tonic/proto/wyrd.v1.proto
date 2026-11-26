@@ -29,6 +29,9 @@ message QueryParam {
 }
 message BifrostQueryRequest {
   string sql = 1; optional uint64 deadline_ms = 4; repeated QueryParam params = 5;
+  // Snapshot this execution's operator graph into the terminal and retain it
+  // as query history.
+  bool profile = 6;
   reserved 2, 3;
   reserved "visibility", "freshness";
 }
@@ -51,6 +54,9 @@ message QueryTerminalFrame {
   // bytes an HTTP error response and the gRPC `wyrd-error-bin` status
   // metadata carry. Required on failure, and empty on success/degraded.
   bytes error_problem_json = 9;
+  // The executed QueryExecutionProfile JSON document, present only when the
+  // request set `profile`; empty otherwise.
+  bytes profile_json = 10;
 }
 message QueryStreamFrame {
   oneof frame { QuerySchemaFrame schema = 1; QueryBatchFrame batch = 2; QueryTerminalFrame terminal = 3; }

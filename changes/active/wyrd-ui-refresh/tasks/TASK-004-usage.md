@@ -391,6 +391,28 @@ r1 remediation, on the merged tree (change/wyrd-ui-refresh at ec991935a, TASK-00
 - `PG:all -p vala-sql -p vala-bifrost-redux -p wyrd-mcp -p wyrd-ai --lib --test integration --test mcp '/usage|expiration|compaction_publishes_replacements_without_deleting_inputs/'`: 32 passed.
 - `gateway::pg_invocation_tests`: 41 passed. Run once before the merge, alongside the Card inventory tests.
 
+r1 final merge (change/wyrd-ui-refresh at dac45a831: TASK-005 Gateway, TASK-007 query workbench, TASK-003 review records). Resolutions and the gates each one turned red:
+- `gateway/invocation.rs`: TASK-005's per-step deadline capture was kept. `persist` still returns the retained objects' facts, which are staged through `ObjectInventory::stage` before the record. `ObjectInventory::stage` ignores the outbox's new queued flag because the outbox counts a shed row itself.
+- `mcp/gateway.rs`: `gated()` listed `get_status` before `get_capture_policy`, against its documented `TOOLS` order and the discovery journey. The entries were swapped at the owner. The discovery catalog is now 66 tools, with `bifrost.query_profile` and `usage.read`.
+- `tables/{mod,audit/mod}.rs`, `scribe_outbox.rs`: both new tables registered (16 built-ins, 12 Scribe destinations). `UsageReports::rows` sets the new `profile: false`.
+- `tables::tests::every_builtin_partitions_and_sorts_on_its_time_column` (read-only diagnosis first):
+  - Symptom: it panicked on `usage_hourly` with no pinned time column.
+  - Evidence: its match had no `usage_hourly` row on either side. `usage_hourly` declares no shared dimensions because the projector's rows have none.
+  - Cause: the ledger test was not extended when the table was added.
+  - Fix site: an exact usage row (daily `hour_start`, sort hour then source, Bloom `delivery_id`) and an assertion that the table declares no shared dimension. Every other table's checks are unchanged, and the `SHARED_DIMENSIONS` rustdoc names the exception.
+- `server::expiration::expiration_refusals_leave_the_policy_unchanged` (same diagnosis):
+  - Symptom: another tenant's list also held the deployment-owned `query_profiles`.
+  - Evidence: every built-in is created for every tenant, and the list shows every non-retained table.
+  - Cause: the test pinned the exact built-in list.
+  - Fix site: the test asserts every listed table is a built-in and that this tenant's dataset is absent, which keeps its intent. The 404 refusals still prove it cannot be changed.
+- `wyrd-ai` `verifier_orchestration.rs`: the combined server state made `Desk::start_with`'s future exceed Clippy's `large_futures` limit. The helper boxes its inner start once, rather than boxing at its 4 callers.
+- `test_gateway_inference.py`: `ty` inferred the policy target as a dict. It is annotated `GatewayPolicyTarget`.
+- Results on the merged tree. All of the following passed:
+  - `fmt`; `lints`; `codegen:check`; `check:tenant-isolation`; `ui:check`; `py:lints` and `py:typecheck`; `ts:lints` and `ts:typecheck`; `git diff --check`.
+  - Focused PG batch, gateway `pg_invocation_tests`, MCP discovery/usage/query_profile, scribe `usage::`, forge `partition_expiry::` (3, with TASK-007's query history), server expiration, wyrd-server usage and outbox, vala-bifrost-redux `tables::`/`usage::`, `wyrd-ai` `usage::`: 175 passed. The 2 failures above were fixed, and the rerun of them with all `tables::`/`usage::` units passed 76.
+  - `test:identity:ui`: 3 passed.
+  - Python `test_usage.py`: 4 passed. TS `usage.test.ts`: 4 passed.
+
 Not run: `mise run gate` (forbidden for this task) and benchmarks (not requested). There is no CLI usage surface: the spec names none.
 
 ### Bifrost query audit: Settings → Workspace → Usage
@@ -450,6 +472,7 @@ r1 remediation added:
 - `mise.toml` (`test:identity:ui:suite`).
 - Rust SDK `lib.rs` and `tests/integration/usage.rs`; Python `.pyi`, `wyrd.testing` and `tests/integration/test_usage.py`; TS `@wyrd/testing` and `tests/integration/usage.test.ts`.
 - Merge resolutions with TASK-009: vala-sql `queries/mod.rs` and `tests/integration/main.rs`, wyrd-spec `examples/gen_schemas.rs`, wyrd-ui `icons.ts` and `settings/(admin)/+layout.svelte`. TS `card-types.ts` was regenerated, not edited.
+- Final merge: wyrd-server `mcp/gateway.rs`, `scribe_outbox.rs`; vala-bifrost-redux `tables/audit/mod.rs`; wyrd-mcp `tests/bifrost/mcp/discovery.rs`; Rust SDK `tests/integration/verifier_orchestration.rs`; Python `tests/integration/test_gateway_inference.py`.
 
 ### Limits
 

@@ -484,6 +484,19 @@ export declare class NativeBifrost {
    */
   status(requestId: string): Promise<NativeLifecycleResult>
   /**
+   * Reopens one profiled query's executed profile from query history.
+   *
+   * Reopening never reruns the query. Cancelling the JavaScript promise
+   * abandons the pending HTTP request.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the native result cannot be projected;
+   * validation, not-found, and denial failures are returned in
+   * [`NativeLifecycleResult`].
+   */
+  profile(requestId: string): Promise<NativeLifecycleResult>
+  /**
    * Requests server-side cancellation without closing a local stream.
    *
    * Once the server accepts cancellation, abandoning the JavaScript promise
@@ -2053,6 +2066,11 @@ export interface NativeQueryRequest {
   deadlineMs?: number
   /** Ordered bind values for the `$1..$n` placeholders in `sql`. */
   params?: Array<NativeQueryParam>
+  /**
+   * Whether the terminal carries the executed profile and the profile is
+   * recorded in query history; omitted means no profile.
+   */
+  profile?: boolean
 }
 
 /** One raw native iterator step consumed by the TypeScript Arrow facade. */

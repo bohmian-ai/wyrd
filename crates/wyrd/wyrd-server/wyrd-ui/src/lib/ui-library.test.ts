@@ -2012,15 +2012,16 @@ test('TASK-004: Canonical signal interactions', async () => {
 test('TASK-004: Authored query aliases do not declare telemetry semantics', async () => {
   // An authored query names its own columns; matching a telemetry name gives it no telemetry meaning.
   const sql = render(RecordTable, { input: { sql: AUTHORED_SQL }, result: { state: 'populated', data: { rows: authored } } });
-  expect(sql.getAllByRole('columnheader').map((heading) => heading.textContent)).toEqual(['name', 'status_code', 'duration_nano']);
+  // Each heading is the authored name and its returned type; a row number leads, as in a SQL client.
+  expect(sql.getAllByRole('columnheader').map((heading) => heading.textContent?.trim())).toEqual(['Row', 'nameUtf8↕', 'status_codeInt64↕', 'duration_nanoInt64↕']);
   expect(sql.container.querySelector('.pill, .bar, time, .chip, tr.error')).toBeNull();
-  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^refund policy cited21500000000$/);
-  expect(sql.getAllByRole('row')[2]).toHaveTextContent(/^answer grounded03$/);
+  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^1refund policy cited21,500,000,000$/);
+  expect(sql.getAllByRole('row')[2]).toHaveTextContent(/^2answer grounded03$/);
   // Authored rows are complete, so a heading sorts them in the page: numbers largest first, then the other way.
-  await fireEvent.click(sql.getByRole('button', { name: 'duration_nano' }));
-  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^refund policy cited21500000000$/);
   await fireEvent.click(sql.getByRole('button', { name: /duration_nano/ }));
-  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^answer grounded03$/);
+  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^1refund policy cited21,500,000,000$/);
+  await fireEvent.click(sql.getByRole('button', { name: /duration_nano/ }));
+  expect(sql.getAllByRole('row')[1]).toHaveTextContent(/^2answer grounded03$/);
   sql.unmount();
   // The same values under a signal list are canonical columns and read as telemetry.
   const signal = render(RecordTable, { input: { signal: 'spans' }, result: { state: 'populated', data: { rows: spans } } });
@@ -2035,7 +2036,7 @@ test('TASK-004: Authored query aliases do not declare telemetry semantics', asyn
   });
   await waitFor(() => expect(view.container.querySelector('[data-panel="q"]')).toHaveTextContent('refund policy cited'));
   const panel = view.container.querySelector('[data-panel="q"]')!;
-  expect([...panel.querySelectorAll('th')].map((heading) => heading.textContent)).toEqual(['name', 'status_code', 'duration_nano']);
+  expect([...panel.querySelectorAll('th')].map((heading) => heading.textContent?.trim())).toEqual(['Row', 'nameUtf8↕', 'status_codeInt64↕', 'duration_nanoInt64↕']);
   expect(panel.querySelector('.pill, .bar, time, tr.error')).toBeNull();
   view.unmount();
 });

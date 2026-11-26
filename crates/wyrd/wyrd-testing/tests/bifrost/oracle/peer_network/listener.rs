@@ -794,6 +794,7 @@ async fn coordinate_public_query(
             params: Vec::new(),
             sql: format!("SELECT id FROM bifrost.bifrost.{table} ORDER BY id"),
             deadline_ms: None,
+            profile: false,
         })
         .await?;
     while stream.next_batch().await?.is_some() {}

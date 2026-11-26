@@ -39,7 +39,9 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::{AuditLogTable, UsageHourlyTable};
+pub use audit::{
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, UsageHourlyTable,
+};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
@@ -164,7 +166,8 @@ pub fn hourly_layout(
 }
 
 /// The six nullable Utf8 Service and subject dimensions every system table
-/// declares once, in ledger order.
+/// but `bifrost.system.usage_hourly` declares once, in ledger order; the
+/// usage projector's rows have no Service or subject.
 ///
 /// They are domain columns, not managed ones: a dynamic table never carries
 /// them, and the canonical signals already declare the three Service
@@ -1285,8 +1288,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fifteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
+/// The single canonical list of sixteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 16] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1299,6 +1302,7 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
     definition::<UsageHourlyTable>(),
@@ -1306,7 +1310,7 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 16] {
     &BUILTIN_TABLES
 }
 
@@ -1366,7 +1370,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the fifteen built-in logical FQNs in canonical order.
+/// Return the sixteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1540,8 +1544,9 @@ mod tests {
     /// non-null zoned timestamp, partitioned alone at the ledger granularity;
     /// attributable tables sort environment, Service name, and Service version
     /// nulls first, then time newest first, while audit sorts on time alone;
-    /// each Bloom default is exactly the ledger's; and every table declares
-    /// the six shared dimensions once.
+    /// each Bloom default is exactly the ledger's; and every table but usage
+    /// declares the six shared dimensions once. Usage sorts hour then source,
+    /// blooms its delivery id, and declares none of them.
     ///
     /// # Panics
     ///
@@ -1633,9 +1638,18 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
+                    ("system", "query_profiles") => (
+                        "recorded_at",
+                        PartitionTransformWire::Day,
+                        &["wyrd_request_id"],
+                    ),
+                    ("system", "usage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
+                    }
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
-            let audit = definition.name == "audit_log";
+            let usage = definition.name == "usage_hourly";
+            let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
             assert_eq!(
@@ -1643,7 +1657,9 @@ mod tests {
                 vec![PartitionFieldWire::new(column, transform)],
                 "{fqn} partitions only on its time column"
             );
-            let sort = if audit {
+            let sort = if usage {
+                vec![sort_asc(column), sort_asc("source")]
+            } else if audit {
                 vec![sort_desc(column)]
             } else {
                 vec![
@@ -1654,7 +1670,9 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if audit {
+            let blooms: Vec<&str> = if usage || definition.name == "query_profiles" {
+                lookup.to_vec()
+            } else if audit {
                 vec![
                     "sub_principal_id",
                     "act_principal_id",
@@ -1672,6 +1690,10 @@ mod tests {
                     .iter()
                     .filter(|field| field.name() == dimension)
                     .collect();
+                if usage {
+                    assert!(declared.is_empty(), "{fqn} declares no {dimension}");
+                    continue;
+                }
                 assert_eq!(declared.len(), 1, "{fqn} declares {dimension} once");
                 assert_eq!(
                     declared[0].data_type(),

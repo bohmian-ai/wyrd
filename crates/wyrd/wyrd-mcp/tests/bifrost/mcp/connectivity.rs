@@ -272,6 +272,7 @@ mod pg_tests {
                 "bifrost.describe_table",
                 "bifrost.query",
                 "bifrost.validate_predicate",
+                "bifrost.query_profile",
                 "principals.list_credentials",
                 "principals.me",
                 "principals.access",

@@ -148,6 +148,13 @@ pub struct ForgeConfig {
     /// successor run resumes from the durable frontier. Operator-tunable via
     /// `forge.orphan_gc_run_budget_secs`; defaults to the compiled value.
     pub orphan_gc_run_budget: Duration,
+    /// Horizon after which `bifrost.system.query_profiles` partitions expire.
+    ///
+    /// Query history is deployment-owned: the server passes its configured
+    /// `bifrost.oracle.query_profile_retention_days`, the same window history
+    /// reads are bounded by, so physical expiry never removes a profile a
+    /// reader may still reopen. Defaults to seven days.
+    pub query_profile_horizon: wyrd_spec::vala::expiration::ExpirationHorizon,
 }
 
 impl Default for ForgeConfig {
@@ -173,6 +180,7 @@ impl Default for ForgeConfig {
             max_retained_snapshots_per_table: DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE,
             orphan_gc_max_list_pages: DEFAULT_ORPHAN_GC_MAX_LIST_PAGES,
             orphan_gc_run_budget: DEFAULT_ORPHAN_GC_RUN_BUDGET,
+            query_profile_horizon: crate::tables::QUERY_PROFILE_DEFAULT_HORIZON,
         }
     }
 }

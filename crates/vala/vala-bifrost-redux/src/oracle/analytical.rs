@@ -7221,6 +7221,22 @@ pub(super) struct AnalyticalGraphMetricFold {
     /// The graph, not the admission guard, owns an Analytical root, so the
     /// root is gone before the graph waits for the envelope's children.
     profile: Arc<super::profile::QueryProfile>,
+    /// The executed coordinator plan, taken by a settled fold.
+    ///
+    /// A fold dropped unsettled — a failed, cancelled, or expired graph —
+    /// snapshots the leader's own operator values from it into a requested
+    /// profile, reporting the remote stages as missing, before the plan and
+    /// its reservations are released with the fold.
+    unfolded: Option<Arc<dyn ExecutionPlan>>,
+}
+
+impl Drop for AnalyticalGraphMetricFold {
+    /// Snapshots the unsettled coordinator plan into a requested profile.
+    fn drop(&mut self) {
+        if let Some(plan) = self.unfolded.take() {
+            self.profile.snapshot_unfolded(plan.as_ref());
+        }
+    }
 }
 
 impl fmt::Debug for AnalyticalGraphMetricFold {
@@ -7241,8 +7257,12 @@ impl AnalyticalGraphMetricFold {
         profile: Arc<super::profile::QueryProfile>,
     ) -> Self {
         Self {
-            fold: Box::pin(super::exec::record_distributed_scan_metrics(plan, sink)),
+            fold: Box::pin(super::exec::record_distributed_scan_metrics(
+                Arc::clone(&plan),
+                sink,
+            )),
             profile,
+            unfolded: Some(plan),
         }
     }
 
@@ -7256,7 +7276,8 @@ impl AnalyticalGraphMetricFold {
     ) -> Self {
         Self {
             fold,
-            profile: Arc::new(super::profile::QueryProfile::new()),
+            profile: Arc::new(super::profile::QueryProfile::requested(None)),
+            unfolded: None,
         }
     }
 
@@ -7272,9 +7293,12 @@ impl AnalyticalGraphMetricFold {
     /// all: the plan this process built was never the coordinator's metric
     /// carrier, so there is no second plan to read instead.
     pub(super) async fn settle(
-        self,
+        mut self,
     ) -> datafusion::error::Result<Option<AnalyticalPhysicalEvidence>> {
-        let executed = self.fold.await?;
+        let executed = (&mut self.fold).await?;
+        // The rewritten plan replaces the coordinator's own; only it is
+        // snapshotted, so the unsettled plan is released here.
+        drop(self.unfolded.take());
         // The rewritten plan is the only place the executed stages exist as one
         // tree, and the evidence read below is a projection of it. Rendering it
         // here is what makes a missing sort, aggregate, or join diagnosable

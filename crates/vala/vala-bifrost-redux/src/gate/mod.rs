@@ -2513,6 +2513,7 @@ mod tests {
                     source_completion: Vec::new(),
                     error: None,
                     arrow_ipc_eos: vec![0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+                    profile: None,
                 },
             ))]);
             Ok(crate::oracle::OracleQueryStream::test_new(
@@ -2545,6 +2546,7 @@ mod tests {
             sql: "SELECT 1".to_owned(),
             params: Vec::new(),
             deadline_ms: None,
+            profile: false,
         }
     }
 

@@ -17,7 +17,7 @@ import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-s
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
 import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
-import { loadExecution } from 'wyrd-ai-ui/loaders';
+import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
@@ -321,11 +321,11 @@ test('authenticated traces and spans', async ({ ui }) => {
   const observed = page.url();
   await list.getByRole('button', { name: 'Open in Query' }).click();
   await page.waitForURL(/\/query\?/);
-  expect(await page.locator('pre').textContent()).toContain('(status_code = 2)');
-  expect(await page.locator('.binds').textContent()).toContain(JSON.stringify(RANGE.from));
-  await page.getByRole('button', { name: 'Run again' }).click();
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('(status_code = 2)');
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(RANGE.from);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
   await expect.poll(() => page.getByRole('status').textContent()).toMatch(/success · 1 rows/);
-  await page.getByRole('link', { name: '← Back to Observe' }).click();
+  await page.getByRole('link', { name: '← Back' }).click();
   await page.waitForURL(observed);
 
   // Zoom halves the applied range around its centre for every panel; Back and reload restore the committed range.
@@ -4720,6 +4720,251 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+test('the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const opened = `${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`;
+  const runs: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/run') && runs.push(request.url()));
+
+  // The schema lists every visible namespace; the table the example reads is open and marked, its own fields apart from the envelope.
+  await page.goto(opened);
+  const tree = page.getByRole('tree', { name: 'bifrost tables' });
+  await expect.poll(() => tree.getByRole('treeitem', { name: /spans/ }).getAttribute('aria-selected')).toBe('true');
+  await expect.poll(() => tree.textContent()).toMatch(/Fields · \d+/);
+  // The envelope is the server's grouping: all seven managed columns, never among the table's own fields.
+  const envelope = await tree.textContent();
+  expect(envelope).toMatch(/Wyrd envelope · 7\s*workload_card_uidUtf8subject_card_uidUtf8run_idUtf8sub_principal_idUtf8act_principal_idUtf8wyrd_request_idUtf8wyrd_ingested_atTimestamp/);
+  expect(envelope!.split('Wyrd envelope')[0]).not.toMatch(/wyrd_request_id|sub_principal_id/);
+  expect(await tree.textContent()).toContain('logs');
+  // The filter narrows tables and described columns; opening another table describes it once.
+  await page.getByLabel('Filter tables and columns').fill('duration_nano');
+  await expect.poll(() => tree.getByRole('treeitem', { name: 'duration_nano' }).count()).toBe(1);
+  expect(await tree.textContent()).not.toContain('logs');
+  await page.getByLabel('Filter tables and columns').fill('');
+  await tree.getByRole('treeitem', { name: 'logs' }).click();
+  await tree.getByRole('treeitem', { name: /records/ }).click();
+  await expect.poll(() => tree.textContent()).toMatch(/records\s*\d+\s*Fields · \d+/);
+
+  // The example binds the range; Run sends it once, bounded by Limit, and Results show this tenant's rows only.
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(RANGE.from);
+  expect(await page.getByLabel('Bind $2', { exact: true }).inputValue()).toBe(RANGE.to);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows · \w+ · max_rows 1,000/);
+  expect(runs).toHaveLength(1);
+  const grid = page.getByRole('region', { name: 'Query rows' });
+  expect(await grid.textContent()).toContain('ui-agent');
+  expect(await grid.textContent()).not.toContain('foreign-agent');
+  expect(await grid.getByRole('columnheader').allTextContents()).toEqual(['Row', expect.stringMatching(/^service_nameUtf8/), expect.stringMatching(/^spansInt64/), expect.stringMatching(/^errorsInt64/), expect.stringMatching(/^p95_msFloat64/)]);
+  expect(decodeURIComponent((await page.getByRole('link', { name: '↧ CSV' }).getAttribute('href')) ?? '')).toContain('service_name,spans,errors,p95_ms\r\nui-agent,3,');
+  const request = new URL(page.url()).searchParams.get('request');
+  expect(request).toMatch(/^[0-9a-f-]{36}$/);
+
+  // Chart, Details and Profile read nothing more: they present the same run.
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Chart' }).click();
+  expect(await page.getByRole('form', { name: 'Chart settings' }).count()).toBe(1);
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Details' }).click();
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toMatch(/max_rows\s*1,000/);
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toContain('wyrd query --file query.sql --format jsonl');
+  await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Profile' }).click();
+  const summary = page.getByRole('region', { name: 'Profile summary' });
+  expect(await summary.textContent()).toContain(request);
+  expect(await summary.textContent()).toMatch(/outcome\s*success/);
+  expect(runs).toHaveLength(1);
+
+  // An operator is selectable from the graph; Zoom, Fit and dragging move only the view.
+  const graph = page.getByRole('region', { name: 'Operator graph' });
+  const nodes = graph.locator('[data-node]');
+  expect(await nodes.count()).toBeGreaterThan(1);
+  const second = nodes.nth(1);
+  await second.click();
+  expect(await second.getAttribute('aria-pressed')).toBe('true');
+  expect(await page.getByRole('region', { name: 'Selected operator' }).textContent()).toContain((await second.getAttribute('aria-label'))!.split(',')[0]);
+  const placed = graph.locator('svg > g');
+  const fitted = await placed.getAttribute('transform');
+  await graph.getByRole('button', { name: 'Zoom in' }).click();
+  expect(await placed.getAttribute('transform')).not.toBe(fitted);
+  await graph.getByRole('button', { name: 'Fit' }).click();
+  expect(await placed.getAttribute('transform')).toBe(fitted);
+  const canvas = graph.getByRole('application');
+  const box = (await canvas.boundingBox())!;
+  await page.mouse.move(box.x + 8, box.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 68, box.y + 38);
+  await page.mouse.up();
+  expect(await placed.getAttribute('transform')).not.toBe(fitted);
+  await canvas.press('0');
+  expect(await placed.getAttribute('transform')).toBe(fitted);
+
+  // Reload reopens the recorded profile by its request id, without running the query again.
+  await page.reload();
+  await expect.poll(() => page.getByRole('region', { name: 'Profile summary' }).textContent()).toMatch(/recorded \d{4}-\d{2}-\d{2}/);
+  expect(runs).toHaveLength(1);
+  // A request with no recording says so on its own.
+  await page.goto(`${opened}&view=profile&request=0194c5a2-7e1f-7c3a-9b2d-4f6e8a1b2c3d`);
+  await expect.poll(() => page.getByRole('region', { name: 'Results' }).textContent()).toContain('No profile is retained for this request');
+
+  // Limit and another example change only local state and the URL until Run.
+  await page.goto(opened);
+  await page.getByLabel('Row limit (max_rows)').selectOption('100');
+  await expect.poll(() => new URL(page.url()).searchParams.get('limit')).toBe('100');
+  await page.getByRole('navigation', { name: 'Example queries' }).getByRole('link', { name: /p95 latency over time/ }).click();
+  await expect.poll(() => page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('date_bin');
+  expect(await page.getByLabel('Bind $3', { exact: true }).inputValue()).toBe(bucketFor(RANGE));
+  expect(runs).toHaveLength(1);
+  // An edited query runs as typed.
+  await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1 AND start_time_unix_nano < $2');
+  await page.getByRole('textbox', { name: 'SQL' }).press('Control+Enter');
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows · \w+ · max_rows 100/);
+  expect(await page.getByRole('region', { name: 'Query rows' }).textContent()).toMatch(/^RowspansInt64↕\s*13$/);
+  expect(await page.getByRole('region', { name: 'Results' }).textContent()).toContain('1 row · 1 column');
+
+  // Cancel stops a run in flight and keeps no result.
+  await page.route(/\/query\?\/run/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.continue().catch(() => {});
+  });
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toContain('Running · max_rows 100');
+  await page.getByRole('button', { name: '■ Cancel' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+  expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // At phone width the schema folds behind a keyboard disclosure, the editor resizes from the keyboard, and nothing overflows.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(opened);
+  const fold = page.getByRole('button', { name: /Schema and examples/ });
+  expect(await fold.getAttribute('aria-expanded')).toBe('false');
+  await fold.focus();
+  await page.keyboard.press('Enter');
+  expect(await fold.getAttribute('aria-expanded')).toBe('true');
+  expect(await page.getByRole('tree', { name: 'bifrost tables' }).isVisible()).toBe(true);
+  const grip = page.getByRole('separator', { name: 'Resize the SQL editor' });
+  const tall = Number(await grip.getAttribute('aria-valuenow'));
+  await grip.focus();
+  await page.keyboard.press('ArrowDown');
+  expect(Number(await grip.getAttribute('aria-valuenow'))).toBe(tall + 24);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // A principal holding no role sees the schema and the run denied with their stable code.
+  const viewer = await signIn(ui.browser, ui.base, TENANT, ui.readerKey);
+  await viewer.goto(opened);
+  await expect.poll(() => viewer.getByRole('tree', { name: 'bifrost tables' }).textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+  await viewer.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => viewer.getByRole('status').textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+  expect(await viewer.getByRole('region', { name: 'Results' }).textContent()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+});
+
+test('the Query workbench keeps authored SQL, typed binds and chart settings across reload and views, reading nothing for them', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const runs: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/run') && runs.push(request.url()));
+  await page.goto(`${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`);
+
+  // Authoring only: a new query with four placeholders, each given its own type through the editor.
+  const sql = 'SELECT $1 AS n, $2 AS b, $3 AS z, $4 AS s FROM bifrost.traces.spans LIMIT 1';
+  await page.getByRole('textbox', { name: 'SQL' }).fill(sql);
+  await page.getByLabel('Bind $1 type').selectOption('number');
+  await page.getByLabel('Bind $1', { exact: true }).fill('42');
+  await page.getByLabel('Bind $2 type').selectOption('boolean');
+  await page.getByLabel('Bind $2', { exact: true }).selectOption('true');
+  expect(await page.getByLabel('Bind $3 type').inputValue()).toBe('null');
+  await page.getByLabel('Bind $4 type').selectOption('string');
+  await page.getByLabel('Bind $4', { exact: true }).fill('42');
+  // The address already holds the edits, typed; nothing ran.
+  await expect.poll(() => new URL(page.url()).searchParams.get('sql')).toBe(sql);
+  await expect.poll(() => JSON.parse(new URL(page.url()).searchParams.get('params') ?? 'null')).toEqual([42, true, null, '42']);
+  expect(runs).toHaveLength(0);
+
+  // Reload restores exactly what was authored, still without running it.
+  await page.reload();
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toBe(sql);
+  expect([await page.getByLabel('Bind $1 type').inputValue(), await page.getByLabel('Bind $1', { exact: true }).inputValue()]).toEqual(['number', '42']);
+  expect([await page.getByLabel('Bind $2 type').inputValue(), await page.getByLabel('Bind $2', { exact: true }).inputValue()]).toEqual(['boolean', 'true']);
+  expect(await page.getByLabel('Bind $3 type').inputValue()).toBe('null');
+  expect([await page.getByLabel('Bind $4 type').inputValue(), await page.getByLabel('Bind $4', { exact: true }).inputValue()]).toEqual(['string', '42']);
+  expect(runs).toHaveLength(0);
+
+  // The server receives and answers the typed values: a number, a boolean, a null, and a string that looks numeric.
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows/);
+  expect(runs).toHaveLength(1);
+  const grid = page.getByRole('region', { name: 'Query rows' });
+  expect(await grid.getByRole('columnheader').allTextContents()).toEqual(['Row', expect.stringMatching(/^nInt64/), expect.stringMatching(/^bBoolean/), expect.stringMatching(/^zNull/), expect.stringMatching(/^sUtf8/)]);
+  expect(await grid.getByRole('row').nth(1).textContent()).toMatch(/^1\s*42\s*true\s*NULL\s*42$/);
+
+  // Chart settings chosen for this result survive Results and Details.
+  const views = page.getByRole('navigation', { name: 'Result views' });
+  await views.getByRole('link', { name: 'Chart' }).click();
+  const settings = page.getByRole('form', { name: 'Chart settings' });
+  await settings.getByRole('button', { name: 'Stat' }).click();
+  await settings.getByLabel('Unit').fill('spans');
+  await settings.getByLabel('Title').fill('Typed binds');
+  await views.getByRole('link', { name: 'Results' }).click();
+  await views.getByRole('link', { name: 'Details' }).click();
+  expect(await page.getByRole('region', { name: 'Request' }).textContent()).toMatch(/\$142\$2true\$3null\$4"42"/);
+  await views.getByRole('link', { name: 'Chart' }).click();
+  expect(await settings.getByRole('button', { name: 'Stat' }).getAttribute('aria-pressed')).toBe('true');
+  expect(await settings.getByLabel('Unit').inputValue()).toBe('spans');
+  expect(await settings.getByLabel('Title').inputValue()).toBe('Typed binds');
+  expect(runs).toHaveLength(1);
+});
+
+test('the Query workbench cancels an executing query: the server settles it, no late result lands, and the next Run answers', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const bifrost = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: ui.adminKey }) });
+  await page.goto(`${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`);
+  // A nine-way self cross join counts every span to the ninth power: it executes far longer than this test runs.
+  const slow = `SELECT count(*) AS combinations FROM ${Array.from({ length: 9 }, (_, at) => `bifrost.traces.spans s${at}`).join(', ')}`;
+  await page.getByRole('textbox', { name: 'SQL' }).fill(slow);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+
+  // The server admitted it and is executing it for this tenant.
+  let executing: string | undefined;
+  await expect
+    .poll(async () => {
+      executing = (await bifrost.running()).find((query) => query.state === 'admitted' || query.state === 'running')?.requestId;
+      return executing;
+    }, { timeout: 30_000 })
+    .toBeDefined();
+  expect(await page.getByRole('status').first().textContent()).toContain('Running · max_rows 1,000');
+
+  // Cancel closes the stream through the BFF and SDK; the server stops the query and records its unfinished profile.
+  await page.getByRole('button', { name: '■ Cancel' }).click();
+  await expect.poll(() => page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+  await expect.poll(async () => (await bifrost.running()).some((query) => query.requestId === executing), { timeout: 30_000 }).toBe(false);
+  // Nothing from the cancelled run lands afterwards.
+  expect(await page.getByRole('region', { name: 'Query rows' }).count()).toBe(0);
+  expect(await page.getByRole('status').first().textContent()).toBe('Cancelled; no result was kept.');
+
+  // The workbench stays usable: the next Run answers.
+  await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT count(*) AS spans FROM bifrost.traces.spans');
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows/);
+});
+
+test('Query matches the approved board at every width in light and dark', async ({ ui }) => {
+  const page = await signIn(ui.browser, ui.base, TENANT, ui.adminKey);
+  const opened = `${ui.base}/t/${TENANT}/query?from=${RANGE.from}&to=${RANGE.to}`;
+  for (const mode of ['light', 'dark'] as const) {
+    await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: ui.base }]);
+    for (const width of [320, 390, 768, 1000, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(opened);
+      expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
+      await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+      await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `query-${mode}-${width}.png`), fullPage: true });
+      await page.getByRole('navigation', { name: 'Result views' }).getByRole('link', { name: 'Profile' }).click();
+      await expect.poll(() => page.getByRole('region', { name: 'Profile summary' }).count()).toBe(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `query-profile-${mode}-${width}.png`), fullPage: true });
+    }
   }
 });
 

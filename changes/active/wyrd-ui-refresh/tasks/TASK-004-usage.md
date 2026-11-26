@@ -299,3 +299,74 @@ updates evidence and returns for focused re-review. Do not self-review, merge, p
 spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
+
+## Implementation record
+
+### Commands
+
+`PG <args>` above means `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner >/dev/null && CARGO_BUILD_JOBS=8 cargo nextest run --locked <args> -P journey --run-ignored=all -E <filter>'`; `PG:all` uses `db:migrate:all:inner`.
+
+Final scoped checks at the candidate:
+- `mise run fmt`: clean.
+- `mise run lints`: exit 0.
+- `mise run codegen:check`: exit 0.
+- `mise run check:tenant-isolation`: passed.
+- `mise run ui:check`: 125 passed.
+- `mise run py:format && py:lints && py:typecheck`: clean.
+- `ts:lints`, `ts:typecheck`, `ts:napi:check`, `ts:test:unit`, `ts:format:check`: clean.
+- `git diff --check`: clean.
+- Focused journeys and tests named in each scenario: PASS.
+- Python integration: `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m "integration and not identity and not local_dev" tests/integration/test_usage.py'` (after `py:setup` and `build:server`): 3 passed.
+- TypeScript integration: `... && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/usage.test.ts` (after `ts:build` and `ts:build:testing`): 3 passed.
+
+Not run: `mise run gate` (forbidden for this task) and benchmarks (not requested). There is no CLI usage surface: the spec names none.
+
+### Bifrost query audit: Settings → Workspace → Usage
+
+The page is new; before this change there were no queries.
+
+| Trigger | Requests / queries | Purpose | Tables | Predicates and bounds |
+|---|---|---|---|---|
+| Page load | 1 BFF `GET /v1/usage` (`granularity=day`) | the month's report | — | one read per load (`ui-pages.test.ts`) |
+| ↳ server | 1 Oracle grouped query | sums per day and source | `bifrost.system.usage_hourly` (tenant's own binding) | `meter_version = 1 AND hour_start >= $1 AND hour_start < $2`, bound; `from` clamped to `retained_from`; `GROUP BY` in SQL; ≤ 31 × 8 rows (daily ≤ 400 days) |
+| ↳ server | 1 Oracle aggregate | stored object bytes now | `bifrost.storage.objects` (tenant's own binding) | completed and not deleted, distinct path, `SUM` in SQL, 1 row; no time predicate by definition ("all periods, now") |
+| ↳ server | 1 Postgres | accounting start | `vala.usage_accounting` | 1 row |
+| ↳ server | 1 Postgres (RLS tenant conn) | freshness | `vala.usage_contributions`, `vala.usage_projection_state` | `data_tenant_id = $1`, count/min in SQL, 1 row |
+| ↳ server | 1 catalog list + per-table manifest reads | live data file bytes | Iceberg metadata of the tenant's tables | ≤ 8 tables at once; current snapshot's alive entries only; `ponytail:` note names the per-read ceiling |
+| Chart ↔ Table | 0 | client view | — | measured in the live app: 0 data loads |
+| Month change | 1 load (same set) | another month | — | measured: 1 data load |
+| Export CSV | 0 | `data:` URL from the loaded report | — | measured: 0 data loads |
+
+All four server inputs are independent and run concurrently (`tokio::try_join!` in `UsageReports::read`); there is no N+1. Regression test: `usage::a_read_issues_two_queries_whatever_its_range_or_sources` asserts that `oracle_query_profiles_total` grows by exactly 2 for a 1-hour hourly read, a 30-day hourly read and a 366-day daily read (`PG -p wyrd-testing --test scribe 'test(/^usage::a_read/)'`: PASS).
+
+### Usage layout (S05d) and mock differences
+
+Production ran against `mise run dev:backend`'s script with an isolated config dir, the UI dev server, and real OTLP logs, traces and metrics. The mock ran via `selfcheck.mjs --shots`, comparing its `usage-self-hosted-*` and `usage-table-*` shots. Screenshots (light and dark, 1440 and 390 px):
+- production: `/tmp/claude-1000/-home-thorrester-Documents-GitHub-wyrd-worktrees-wyrd-ui-refresh/962c14f9-149f-4ef2-a27f-dd4a8e50721f/scratchpad/shots/prod-usage-{light,dark}-{1440,390}.png`
+- mock: `/tmp/claude-1000/-home-thorrester-Documents-GitHub-wyrd-worktrees-wyrd-ui-refresh/962c14f9-149f-4ef2-a27f-dd4a8e50721f/scratchpad/wyrd-ui-refresh-mock-D6jwio/usage-self-hosted-{light,dark}-{1440,390}.png`
+
+The side-by-side comparison found that at 390 px the card header did not wrap and source names broke mid-word, overflowing the page to 405 px. This was fixed page-locally with the mock's `.card > header` wrap and `.nowrap`; the page now measures 390 px.
+
+| # | Difference | Basis | Ruling |
+|---|---|---|---|
+| 1 | Eight server sources in chart, legend (wraps to two lines), table and CSV, instead of the mock's four groups | spec closed source set; the UI never regroups | RULED (coordinator) |
+| 2 | Retained storage: `Stored, compressed` from the server measure; `Accepted data it holds` and `Compression` show `Not measured` | no server-owned measure; no inference | RULED (coordinator) |
+| 3 | Y-axis unit adapts (bytes, kB, MB, GB) instead of fixed GB | small tenants otherwise show a flat chart | awaiting ruling |
+| 4 | `◐ May still grow` provisional pill, pending-summaries line, `Counted from …` | REQ-016 provisional status, backlog, accounting start | spec-required |
+| 5 | 403 and 503 problem states instead of zero | REQ-016 "missing accounting is unavailable" | spec-required |
+| 6 | No `Sample data` / `Sample plan` tags | mock-only demo tags | not a deviation |
+| 7 | No SaaS plan card, cap, or overage states | commercial billing stays out of OSS (REQ-030) | out of scope |
+
+Shell differences (the Changes nav, LLM Gateway settings entry, rail collapse control) belong to other tasks.
+
+### Shared files touched
+
+`Cargo.lock`; architecture `bifrost-design.md`, `wyrd-design.md`, `wyrd-security-posture.md`; `wyrd-client/src/lib.rs`; vala-bifrost-redux `catalog/bifrost_catalog.rs`, `lib.rs`, `scribe/{claim_publication,file_list_writer,hot_stage,member_stager,persistence,staging}.rs`, `tables/{mod,audit/mod,storage/mod,storage/objects}.rs`, `tests/integration/forge/managed_rewrite.rs`; vala-sql `Cargo.toml`, `queries/{mod,scribe_batch_commits}.rs`, `tests/integration/{main,pg_scribe_batch_commits}.rs`; wyrd-spec `examples/gen_schemas.rs`, `auth/permission.rs`, `lib.rs`; wyrd-mcp `tests/bifrost/mcp/{connectivity,discovery,main}.rs`; wyrd-server `app/server.rs`, `components/{mod,cards/service,storage/inventory,storage/routes}.rs`, `http/router.rs`, `mcp/mod.rs`, `scribe_outbox.rs`, `tests/integration/{pg_card_declaration_route,pg_verification_routes}.rs`; wyrd-ui `brand/components.json`, `packages/ui/src/lib/index.ts`, `src/lib/{console.css,icons.ts,ui-fixtures.ts,ui-library.test.ts,ui-pages.test.ts}`, `routes/_gallery/+page.svelte`, `settings/(admin)/+layout.svelte`; wyrd-sql `queries/storage/multipart_uploads.rs`; wyrd-storage `service.rs`; wyrd-testing `tests/bifrost/scribe/{main,recovery}.rs`; `scripts/{check_tenant_isolation,gen_ts_types}.py`; Python SDK `src/lib.rs`, `tests/unit/test_sdk_client_instantiation.py`; TS SDK `native/src/lib.rs`, `index.d.{ts,cts}`, `src/{card-types,index}.ts`, `tests/unit/sdk-client-instantiation.test.ts`.
+
+### Limits
+
+- Physical expiry of `usage_hourly` waits on TASK-009 (S05b).
+- No journey runs real compaction and then reads usage; source audit plus the compaction stored-bytes test stand in (S03b).
+- Cross-hour splitting is proven in the owner, not the journey (S02a).
+- The stored-bytes measure reads every table's manifests per read (`ponytail:` ceiling: cache by snapshot id).
+- The task file still says spec_revision 2. Revisions 3 and 4 do not touch TASK-004.

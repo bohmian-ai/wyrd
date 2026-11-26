@@ -1,0 +1,391 @@
+//! A tenant administrator's table horizon reaches Forge without touching
+//! ingest, query or a neighbouring tenant.
+//!
+//! Two tenants register the same day-partitioned dataset over HTTP and append
+//! rows into an old and a recent day. Tenant A's administrator stores a
+//! horizon; the leader's production maintenance pass then removes A's old
+//! partition from the live snapshot while an admitted append into the same
+//! table is held at the Scribe seam and a query runs. Tenant B, with no
+//! policy, keeps every row.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow::array::{Int64Array, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::record_batch::RecordBatch;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use iceberg::spec::{Literal, PrimitiveLiteral};
+use serde_json::{Value, json};
+use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::api::{
+    DataTypeSpec, FieldSpec, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
+    RegisterTableRequest,
+};
+use wyrd_testing::WyrdTestServer;
+use wyrd_testing::bifrost::WyrdTestCluster;
+
+use crate::public_support::{
+    JourneyTable, ManagedRow, append_batch, canonical_order, read_managed_rows, tenant_client,
+    unique_table,
+};
+
+/// Sends one authenticated JSON request and returns its status and body.
+///
+/// # Panics
+/// Panics when the request cannot be built, routed or decoded.
+async fn call(
+    server: &WyrdTestServer,
+    jwt: &str,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("the router answers");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("response body");
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("JSON response")
+    };
+    (status, body)
+}
+
+/// A fresh access token for a user of `tenant` holding `roles`.
+///
+/// # Panics
+/// Panics when the user cannot be bootstrapped.
+async fn user(server: &WyrdTestServer, tenant: DataTenantId, name: &str, roles: &[&str]) -> String {
+    server
+        .bootstrap_user_in_tenant(tenant, name, roles)
+        .await
+        .expect("user bootstraps")
+        .jwt()
+        .expect("a user carries a token")
+        .to_owned()
+}
+
+/// Registers `bifrost.datasets.<name>`, partitioned by UTC day of
+/// `event_time`, through the public HTTP route.
+///
+/// # Panics
+/// Panics when the registration is refused or the table does not resolve.
+async fn register(
+    server: &WyrdTestServer,
+    jwt: &str,
+    tenant: DataTenantId,
+    name: &str,
+) -> JourneyTable {
+    let request = RegisterTableRequest {
+        namespace: "bifrost.datasets".to_owned(),
+        name: name.to_owned(),
+        fields: vec![
+            FieldSpec {
+                name: "event_time".to_owned(),
+                data_type: DataTypeSpec::Timestamp {
+                    unit: wyrd_spec::vala::api::TimeUnit::Microsecond,
+                    tz: Some("UTC".to_owned()),
+                },
+                nullable: false,
+                metadata: std::collections::BTreeMap::new(),
+            },
+            FieldSpec {
+                name: "value".to_owned(),
+                data_type: DataTypeSpec::Int64,
+                nullable: false,
+                metadata: std::collections::BTreeMap::new(),
+            },
+        ],
+        physical_layout: Some(PhysicalLayoutWire {
+            time_column: Some("event_time".to_owned()),
+            partition_by: vec![PartitionFieldWire::new(
+                "event_time",
+                PartitionTransformWire::Day,
+            )],
+            sort_keys: Vec::new(),
+            bloom_columns: Vec::new(),
+        }),
+        compaction_target_file_size_bytes: None,
+        compaction_type: None,
+    };
+    let (status, body) = call(
+        server,
+        jwt,
+        "POST",
+        "/v1/bifrost/tables",
+        Some(serde_json::to_value(request).expect("request encodes")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register {name}: {body}");
+    JourneyTable {
+        qualified: format!("bifrost.datasets.{name}"),
+        name: name.to_owned(),
+        binding: TenantTableBinding::resolve((
+            tenant,
+            TableRef::new(BifrostNamespace::Datasets, name),
+        ))
+        .expect("the registered table resolves"),
+    }
+}
+
+/// One batch whose rows carry `values`, every one at `at`.
+fn batch(at: DateTime<Utc>, values: &[i64]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("value", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![at.timestamp_micros(); values.len()])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(Int64Array::from(values.to_vec())),
+        ],
+    )
+    .expect("journey batch")
+}
+
+/// The UTC day `days` before today.
+fn day(days: i64) -> NaiveDate {
+    Utc::now().date_naive() - TimeDelta::days(days)
+}
+
+/// Noon of the UTC day `days` before today.
+fn noon(days: i64) -> DateTime<Utc> {
+    day(days).and_hms_opt(12, 0, 0).expect("noon").and_utc()
+}
+
+/// The day-partition value (days since the epoch) of the UTC day `days`
+/// before today.
+fn day_value(days: i64) -> i64 {
+    day(days)
+        .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"))
+        .num_days()
+}
+
+/// The day partitions of `table`'s live data files in its current snapshot.
+///
+/// # Panics
+/// Panics when the table, a manifest or a partition value cannot be read.
+async fn live_days(server: &WyrdTestServer, table: &JourneyTable) -> BTreeSet<i64> {
+    let loaded = server
+        .bifrost_catalog()
+        .iceberg_catalog()
+        .load_table(&table.binding.table_ident())
+        .await
+        .expect("the journey table loads");
+    let Some(snapshot) = loaded.metadata().current_snapshot().cloned() else {
+        return BTreeSet::new();
+    };
+    crate::live_rewrite::snapshot_files(&loaded, &snapshot, &table.binding)
+        .await
+        .data
+        .values()
+        .map(|file| match file.partition.fields().first() {
+            Some(Some(Literal::Primitive(PrimitiveLiteral::Int(day)))) => i64::from(*day),
+            other => panic!("a day partition value, not {other:?}"),
+        })
+        .collect()
+}
+
+/// Appends `batch` into `table` through public ingest and publishes it.
+///
+/// # Panics
+/// Panics when the append is refused or the flush fails.
+async fn append(
+    server: &WyrdTestServer,
+    client: &wyrd_client::WyrdClient,
+    table: &JourneyTable,
+    batch: &RecordBatch,
+) -> Vec<ManagedRow> {
+    let rows = append_batch(client, &table.qualified, uuid::Uuid::now_v7(), batch).await;
+    server.flush_bifrost().await.expect("the batch publishes");
+    rows
+}
+
+/// A tenant admin's horizon removes only that tenant's old partitions in
+/// background maintenance, while an admitted append is held and a query runs
+/// (REQ-031, S03a).
+///
+/// Both tenants hold rows three days and one day old in identical tables;
+/// tenant A stores a two-day horizon over HTTP. With an append into A's table
+/// held at the Scribe seam, the leader's maintenance pass completes, a query
+/// is admitted and answers, and only A's three-day-old partition leaves the
+/// live snapshot. The held append then acknowledges and is read back, tenant B
+/// is unchanged, and a principal without tenant-admin authority is refused,
+/// audited and leaves the policy as stored.
+///
+/// # Panics
+/// Panics when the pod cannot start, a public call fails or is not refused as
+/// expected, a live partition set or public read differs, or the denial is
+/// not retained in the audit log.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue() {
+    let cluster = WyrdTestCluster::start_with_embedded_forge_observer()
+        .await
+        .expect("one bound embedded Bifrost pod starts");
+    cluster.lead_forge_for_test().await;
+    let observer = cluster
+        .forge_completion_observer()
+        .expect("the journey pod carries a Forge completion observer");
+    let server = cluster.server(0).expect("the embedded pod is running");
+    let tenant_a = cluster.data_tenant_id();
+    let tenant_b = server
+        .seed_tenant(&unique_table("expiry_tenant_b"))
+        .await
+        .expect("the second tenant seeds");
+    let admin_a = user(server, tenant_a, "expiry-admin-a", &["admin"]).await;
+    let admin_b = user(server, tenant_b, "expiry-admin-b", &["admin"]).await;
+    let name = unique_table("expiring_events");
+    let table_a = register(server, &admin_a, tenant_a, &name).await;
+    let table_b = register(server, &admin_b, tenant_b, &name).await;
+    let client_a = tenant_client(server, tenant_a).await;
+    let client_b = tenant_client(server, tenant_b).await;
+
+    let old_a = append(server, &client_a, &table_a, &batch(noon(3), &[1, 2, 3])).await;
+    let recent_a = append(server, &client_a, &table_a, &batch(noon(1), &[10, 11])).await;
+    let mut rows_b = append(server, &client_b, &table_b, &batch(noon(3), &[1, 2, 3])).await;
+    rows_b.extend(append(server, &client_b, &table_b, &batch(noon(1), &[10, 11])).await);
+    let rows_b = canonical_order(rows_b);
+    crate::live_rewrite::drain_forge_backlog(&cluster, &observer, &[tenant_a, tenant_b]).await;
+    let both_days = BTreeSet::from([day_value(3), day_value(1)]);
+    assert_eq!(live_days(server, &table_a).await, both_days, "A promoted");
+    assert_eq!(live_days(server, &table_b).await, both_days, "B promoted");
+    let mut all_a = old_a.clone();
+    all_a.extend(recent_a.iter().copied());
+    assert_eq!(
+        read_managed_rows(&client_a, &table_a.qualified).await,
+        canonical_order(all_a)
+    );
+
+    let policy_uri = format!("/v1/bifrost/tables/bifrost.datasets/{name}/expiration");
+    let horizon = json!({ "amount": 2, "unit": "days" });
+    let (status, stored) = call(
+        server,
+        &admin_a,
+        "PUT",
+        &policy_uri,
+        Some(json!({ "horizon": horizon })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["effective"], horizon);
+
+    // Hold an admitted append into A's table at the Scribe seam for the whole
+    // maintenance pass and query.
+    let stall = server
+        .stall_next_bifrost_write_into(&table_a.qualified)
+        .expect("the pod owns Scribe");
+    let held = tokio::spawn({
+        let client = tenant_client(server, tenant_a).await;
+        let qualified = table_a.qualified.clone();
+        async move {
+            append_batch(
+                &client,
+                &qualified,
+                uuid::Uuid::now_v7(),
+                &batch(Utc::now(), &[100, 101]),
+            )
+            .await
+        }
+    });
+    stall.wait_entered().await;
+
+    let passes = server.completed_forge_scheduler_passes_for_test();
+    server.request_forge_maintenance_pass_for_test();
+    server
+        .wait_for_forge_scheduler_passes_for_test(passes + 1)
+        .await;
+    assert!(
+        !held.is_finished(),
+        "the maintenance pass completed while the append was still held"
+    );
+    assert_eq!(
+        read_managed_rows(&client_a, &table_a.qualified).await,
+        canonical_order(recent_a.clone()),
+        "a query admitted during the held append reads only A's unexpired rows"
+    );
+    assert_eq!(
+        live_days(server, &table_a).await,
+        BTreeSet::from([day_value(1)]),
+        "only A's partition older than the horizon left the live snapshot"
+    );
+    assert_eq!(
+        live_days(server, &table_b).await,
+        both_days,
+        "B has no policy"
+    );
+    assert_eq!(
+        read_managed_rows(&client_b, &table_b.qualified).await,
+        rows_b,
+        "B keeps every row"
+    );
+
+    stall.release();
+    let appended = held.await.expect("the held append joins");
+    server.flush_bifrost().await.expect("the append publishes");
+    let mut expected_a = recent_a;
+    expected_a.extend(appended);
+    assert_eq!(
+        read_managed_rows(&client_a, &table_a.qualified).await,
+        canonical_order(expected_a),
+        "the held append acknowledged and survives"
+    );
+
+    let viewer = user(server, tenant_a, "expiry-viewer-a", &[]).await;
+    let (status, refused) = call(
+        server,
+        &viewer,
+        "PUT",
+        &policy_uri,
+        Some(json!({ "horizon": { "amount": 1, "unit": "days" } })),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            Some("WYRD_PERMISSION_403_DENIED_RBAC")
+        ),
+        "{refused}"
+    );
+    let (status, after) = call(server, &admin_a, "GET", &policy_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(
+        after["policy"], stored["policy"],
+        "the refusal changed nothing"
+    );
+    server
+        .await_retained_audit_count(
+            tenant_a,
+            &format!(
+                "operation = 'bifrost.expiration.put' AND resource = '{}' AND outcome = 'denied'",
+                table_a.qualified
+            ),
+            1,
+        )
+        .await
+        .expect("the denial is retained in A's audit log");
+}

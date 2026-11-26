@@ -465,5 +465,16 @@ apply them (see Implementer invocation), and each Codex task review checks them
   status that REQ-016 names. The read does not inspect unpublished Scribe staging: late
   deltas update their original hour, as REQ-016 allows, and settlement happens at period
   close, not at read time.
+- 2026-11-25, maintainer, TASK-003 Service Charts tab:
+  - Built-in, custom-metrics and ServiceSpec.charts panels run through one new
+    POST /analytics/dashboards/execute (inline, unsaved definition; one auth, one audit),
+    on HTTP, Rust, Python, TypeScript, MCP and CLI, with journeys.
+  - Visualization::Timeseries gains an optional `mark: line|bar` (bars stack by series),
+    rendered by the shared Chart. The drift threshold line is omitted (not surfaced).
+  - The tokens legend shows the cost total from the same grouped read when all rows share
+    one currency, and omits it otherwise.
+  - Accepted: population note uses the real dimensions; the "Saved to <family>" section
+    (REQ-010); no sql_file chip; edit Shape checks from structural validation plus one
+    preview; Save registers the next version through Card declaration.
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.

@@ -30,7 +30,8 @@
       'Workspace',
       [
         ['integrations', 'Integrations', ICONS.integrations, null],
-        ['gateway', 'LLM Gateway', ICONS.gateway, null]
+        ['gateway', 'LLM Gateway', ICONS.gateway, null],
+        ['expiration', 'Data expiration', ICONS.expiration, null]
       ]
     ]
   ] as const);

@@ -1660,6 +1660,25 @@ impl TimePartition {
         Self::from_iceberg_transform_value(granularity, *value).ok()
     }
 
+    /// Reads the earliest time partition one manifest's partition summary
+    /// admits under the spec the manifest was written with.
+    ///
+    /// The spec supplies the time field's position and transform; the summary
+    /// at that position supplies the lower bound in Iceberg's single-value
+    /// binary form, a little-endian `int` for both `hour` and `day`. Returns
+    /// `None` when the spec has no time field or the summary holds no lower
+    /// bound, so a caller pruning on it must open such a manifest.
+    #[must_use]
+    pub fn lower_bound_of_manifest(
+        spec: &iceberg::spec::PartitionSpec,
+        summaries: &[iceberg::spec::FieldSummary],
+    ) -> Option<Self> {
+        let (index, _, granularity) = time_partition_field(spec)?;
+        let bound: &[u8] = summaries.get(index)?.lower_bound.as_ref()?;
+        let bytes: [u8; 4] = bound.try_into().ok()?;
+        Self::from_iceberg_transform_value(granularity, i32::from_le_bytes(bytes)).ok()
+    }
+
     /// Renders the canonical object-path segment pair.
     #[must_use]
     pub fn as_path_components(&self) -> String {

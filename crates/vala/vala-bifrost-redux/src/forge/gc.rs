@@ -146,7 +146,8 @@ fn positive_property(
 impl Forge {
     /// Runs one leader maintenance pass over the held term's maintenance sets.
     ///
-    /// Manifest rewrite runs for every rewrite member first, so expiry in the
+    /// Partition expiry runs first, over durably discovered tables, so a
+    /// table it changed joins this pass's expiry set. Manifest rewrite runs for every rewrite member first, so expiry in the
     /// same pass can retire the manifests it replaced. Each expiry member then
     /// drains any unconsumed cleanup handoff, expires, and cleans what that
     /// expiry committed. Orphan cleanup runs last for members that owe no
@@ -167,6 +168,10 @@ impl Forge {
         };
         let stop = term.revocation();
         let schedule = term.schedule();
+        if let Err(error) = self.expire_partitions(schedule, executor, stop).await {
+            let error = term.attribute(error, shutdown);
+            tracing::error!(error = %error, "Forge partition expiry pass failed");
+        }
         let (rewrite, expire) = schedule.maintenance_tables();
         tracing::info!(
             manifest_rewrite_tables = rewrite.len(),
@@ -212,7 +217,7 @@ impl Forge {
     /// # Errors
     ///
     /// Returns identity, catalog and table-property errors.
-    async fn load_member(
+    pub(super) async fn load_member(
         &self,
         key: &ForgeTableKey,
     ) -> Result<(TenantTableBinding, Table, ForgeTableSettings), ForgeError> {

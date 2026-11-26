@@ -1,4 +1,5 @@
-//! Deterministic snapshot-expiration boundaries used only by Forge tests.
+//! Deterministic snapshot- and partition-expiration boundaries used only by
+//! Forge tests.
 //!
 //! The gates exist so an integration test can hold one production expiration
 //! future at an exact catalog boundary and observe durable state there. They
@@ -10,7 +11,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-/// Deterministic one-shot catalog boundaries for Forge snapshot-expiration tests.
+/// Deterministic one-shot catalog boundaries for Forge expiration tests.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
 pub struct ExpiryTestControls {
@@ -18,6 +19,11 @@ pub struct ExpiryTestControls {
     expiry_submit: Arc<ExpiryTestGate>,
     /// Expiry accepted-response boundary.
     expiry_accepted: Arc<ExpiryTestGate>,
+    /// Partition-expiry boundary after its transaction is built and before
+    /// its fence check and submission.
+    partition_expiry_submit: Arc<ExpiryTestGate>,
+    /// Partition-expiry accepted-response boundary.
+    partition_expiry_accepted: Arc<ExpiryTestGate>,
 }
 
 /// One armed boundary with lossless arrival and release notifications.
@@ -127,5 +133,40 @@ impl ExpiryTestControls {
     /// Releases the accepted expiry response boundary.
     pub fn release_expiry_accepted(&self) {
         self.expiry_accepted.release();
+    }
+
+    /// Pauses a prepared partition expiry before its fence check when armed.
+    pub(super) async fn pause_partition_expiry_submission(&self, stop: &CancellationToken) -> bool {
+        self.partition_expiry_submit.pause(stop).await
+    }
+
+    /// Pauses after an accepted partition-expiry commit when armed.
+    pub(super) async fn pause_partition_expiry_accepted(&self, stop: &CancellationToken) -> bool {
+        self.partition_expiry_accepted.pause(stop).await
+    }
+
+    /// Arms the next prepared partition expiry before its fence check.
+    pub fn arm_partition_expiry_submission(&self) {
+        self.partition_expiry_submit.arm();
+    }
+    /// Waits for the armed prepared partition expiry.
+    pub async fn wait_partition_expiry_submission(&self) {
+        self.partition_expiry_submit.wait().await;
+    }
+    /// Releases the armed prepared partition expiry.
+    pub fn release_partition_expiry_submission(&self) {
+        self.partition_expiry_submit.release();
+    }
+    /// Arms the boundary after the catalog accepts a partition-expiry commit.
+    pub fn arm_partition_expiry_accepted(&self) {
+        self.partition_expiry_accepted.arm();
+    }
+    /// Waits for the accepted partition-expiry response.
+    pub async fn wait_partition_expiry_accepted(&self) {
+        self.partition_expiry_accepted.wait().await;
+    }
+    /// Releases the accepted partition-expiry response boundary.
+    pub fn release_partition_expiry_accepted(&self) {
+        self.partition_expiry_accepted.release();
     }
 }

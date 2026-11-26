@@ -360,7 +360,7 @@ async fn daily_expiry_removes_only_complete_partitions_before_the_cutoff() {
 
 /// Hourly partitions with an identity dimension.
 ///
-/// The cutoff falls half way through an hour: the hours that ended before it
+/// The cutoff falls inside an hour: the hours that ended before it
 /// leave, the hour it falls inside stays even though its rows are older than
 /// the cutoff, and newer hours stay.
 ///
@@ -370,15 +370,21 @@ async fn daily_expiry_removes_only_complete_partitions_before_the_cutoff() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres, Iceberg, and object storage"]
 async fn hourly_expiry_keeps_the_straddling_hour() {
-    let now = Utc::now()
+    // The cutoff is database time, so the straddling hour is the one the
+    // cutoff falls in while the pass runs; start clear of the next hour.
+    let hour = Utc::now()
         .duration_trunc(TimeDelta::hours(1))
-        .expect("hour")
-        - TimeDelta::minutes(30);
+        .expect("hour");
+    let until_next = hour + TimeDelta::hours(1) - Utc::now();
+    if until_next < TimeDelta::minutes(2) {
+        tokio::time::sleep(until_next.to_std().unwrap_or_default() + Duration::from_secs(1)).await;
+    }
+    let now = Utc::now();
     let cutoff = now - TimeDelta::days(1);
-    let expired_a = cutoff - TimeDelta::minutes(150);
-    let expired_b = cutoff - TimeDelta::minutes(80);
-    let straddling = cutoff - TimeDelta::minutes(20);
-    let newer = cutoff + TimeDelta::minutes(40);
+    let straddling = cutoff.duration_trunc(TimeDelta::hours(1)).expect("hour");
+    let expired_a = straddling - TimeDelta::minutes(150);
+    let expired_b = straddling - TimeDelta::minutes(30);
+    let newer = straddling + TimeDelta::minutes(90);
     let layout = dataset(
         PartitionTransformWire::Hour,
         vec![PartitionFieldWire::new(
@@ -440,6 +446,81 @@ async fn head_watermark(
         .expect("table load");
     let head = table.metadata().current_snapshot().expect("head");
     (head.snapshot_id(), head.timestamp_ms())
+}
+
+/// Builds the partition-expiry attempt the leader would record for `inputs`
+/// of the fixture table at its current head with the planned `cutoff`.
+///
+/// # Panics
+///
+/// Panics when the table has no head or the plan cannot be encoded.
+async fn expiry_task(
+    fixture: &PromotionIntegrationFixture,
+    inputs: &[String],
+    cutoff: DateTime<Utc>,
+) -> NewForgeTask {
+    let plan = ForgeTaskPlan {
+        version: FORGE_TASK_PAYLOAD_VERSION,
+        inputs: inputs.to_vec(),
+        parameters: serde_json::json!({
+            "kind": "partition_expiry",
+            "cutoff_ms": cutoff.timestamp_millis(),
+        }),
+    };
+    let mut canonical = serde_json::json!({
+        "inputs": plan.inputs,
+        "parameters": plan.parameters,
+        "version": plan.version,
+    });
+    canonical.sort_all_objects();
+    NewForgeTask {
+        data_tenant_id: fixture.tenant,
+        table_ref: ForgeTaskTableIdentity::new(
+            "wyrd-redux",
+            fixture.binding.table_ref.namespace.as_str(),
+            fixture.binding.table_ref.name.as_str(),
+        )
+        .expect("table identity"),
+        strategy: ForgeTaskStrategy::PartitionExpiry,
+        base_snapshot_id: head_watermark(fixture, &fixture.binding).await.0,
+        plan_hash: Sha256::digest(serde_json::to_vec(&canonical).expect("plan bytes")).into(),
+        plan,
+        estimates: ForgeTaskEstimates {
+            files: u32::try_from(inputs.len()).expect("input count"),
+            bytes: 1,
+        },
+        ready_at: None,
+    }
+}
+
+/// Ages `task`'s claim past its expiry, as when its owner stops renewing.
+///
+/// # Panics
+///
+/// Panics when the update fails.
+async fn lapse_claim(fixture: &PromotionIntegrationFixture, task: Uuid) {
+    sqlx::query(
+        "UPDATE vala.forge_tasks SET claim_expires_at = now() - interval '1 hour' WHERE task_id = $1",
+    )
+    .bind(task)
+    .execute(fixture.operator_pool.pool())
+    .await
+    .expect("the claim ages out");
+}
+
+/// Reads the state of the partition-expiry attempt `task`.
+///
+/// # Panics
+///
+/// Panics when the attempt is not recorded.
+async fn task_state(fixture: &PromotionIntegrationFixture, task: Uuid) -> String {
+    fixture
+        .forge_tasks()
+        .await
+        .into_iter()
+        .find(|row| row.task_id == task)
+        .expect("recorded attempt")
+        .state
 }
 
 /// Custody roots hold, then the existing owners reclaim.
@@ -575,44 +656,14 @@ async fn expiry_revalidates_the_policy_before_its_commit() {
     .expect("worker");
     let before = live_files(&fixture, &fixture.binding).await;
     assert_eq!(before.len(), 2);
-    let base = head_watermark(&fixture, &fixture.binding).await.0;
-    let task = |cutoff: DateTime<Utc>| {
-        let plan = ForgeTaskPlan {
-            version: FORGE_TASK_PAYLOAD_VERSION,
-            inputs: before.keys().cloned().collect(),
-            parameters: serde_json::json!({
-                "kind": "partition_expiry",
-                "cutoff_ms": cutoff.timestamp_millis(),
-            }),
-        };
-        let mut canonical = serde_json::json!({
-            "inputs": plan.inputs,
-            "parameters": plan.parameters,
-            "version": plan.version,
-        });
-        canonical.sort_all_objects();
-        NewForgeTask {
-            data_tenant_id: fixture.tenant,
-            table_ref: ForgeTaskTableIdentity::new(
-                "wyrd-redux",
-                fixture.binding.table_ref.namespace.as_str(),
-                fixture.binding.table_ref.name.as_str(),
-            )
-            .expect("table identity"),
-            strategy: ForgeTaskStrategy::PartitionExpiry,
-            base_snapshot_id: base,
-            plan_hash: Sha256::digest(serde_json::to_vec(&canonical).expect("plan bytes")).into(),
-            plan,
-            estimates: ForgeTaskEstimates { files: 2, bytes: 1 },
-            ready_at: None,
-        }
-    };
+    let inputs = before.keys().cloned().collect::<Vec<_>>();
+    let task = async |cutoff: DateTime<Utc>| expiry_task(&fixture, &inputs, cutoff).await;
     let now = Utc::now();
     let stop = CancellationToken::new();
 
     assert!(
         worker
-            .execute_accepted(Uuid::now_v7(), &task(now), &stop)
+            .execute_accepted(Uuid::now_v7(), &task(now).await, &stop)
             .await
             .expect("attempt")
     );
@@ -629,7 +680,7 @@ async fn expiry_revalidates_the_policy_before_its_commit() {
         ExpirationHorizon::days(3),
     )
     .await;
-    let wider = task(now + TimeDelta::milliseconds(1));
+    let wider = task(now + TimeDelta::milliseconds(1)).await;
     assert!(
         worker
             .execute_accepted(Uuid::now_v7(), &wider, &stop)
@@ -727,4 +778,331 @@ async fn expiry_discovers_quiet_tables_after_leader_turnover_and_late_promotion(
         vec![day_value(1)],
         "the next pass removes the late-promoted expired file"
     );
+}
+
+/// An attempt that loses its claim while prepared submits nothing.
+///
+/// The attempt selects the expired day-5 file and builds its removal, then
+/// holds before submission while its claim lapses. Released, it submits no
+/// overwrite and the head is unchanged. The tenant then lengthens its
+/// horizon, and a successor that takes the attempt over revalidates against
+/// the horizon now in force, so the newly retained file stays live. A second
+/// attempt whose commit is accepted but whose worker is cancelled before
+/// settlement reports unknown acceptance, and the successor that takes it
+/// over finds the removal already applied and submits nothing more.
+///
+/// # Panics
+///
+/// Panics when a fixture step fails or a fenced-out attempt commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres, Iceberg, and object storage"]
+async fn expiry_submits_nothing_after_losing_its_claim() {
+    let fixture = PromotionIntegrationFixture::start_with_layout(
+        dataset(PartitionTransformWire::Day, Vec::new()),
+        "fenced",
+        value_fields(),
+        &[batch(5, &[noon_days_ago(5)]), batch(1, &[noon_days_ago(1)])],
+    )
+    .await;
+    let (clock, _control) = ForgeClock::manual(Utc::now());
+    let supervised = supervise(&fixture, clock).await;
+    let forge = supervised.forge();
+    let controls = forge.expiry_controls_for_test();
+    store_policy(
+        &fixture,
+        fixture.tenant,
+        &fixture.binding,
+        ExpirationHorizon::days(3),
+    )
+    .await;
+    let before = live_files(&fixture, &fixture.binding).await;
+    let expired = before
+        .iter()
+        .filter(|(_, (_, day, _))| *day == day_value(5))
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(expired.len(), 1);
+    let head_before = head_watermark(&fixture, &fixture.binding).await;
+
+    let stale = ForgeWorker::new(
+        Arc::clone(&forge),
+        ForgeWorkerConfig::default(),
+        Uuid::now_v7(),
+    )
+    .expect("worker");
+    let task_id = Uuid::now_v7();
+    let task = expiry_task(&fixture, &expired, Utc::now() - TimeDelta::days(3)).await;
+    controls.arm_partition_expiry_submission();
+    let held = tokio::spawn(async move {
+        stale
+            .execute_accepted(task_id, &task, &CancellationToken::new())
+            .await
+    });
+    controls.wait_partition_expiry_submission().await;
+    lapse_claim(&fixture, task_id).await;
+    controls.release_partition_expiry_submission();
+    let outcome = held.await.expect("stale attempt joins");
+    assert_eq!(
+        head_watermark(&fixture, &fixture.binding).await,
+        head_before,
+        "the fenced-out attempt submits no overwrite: {outcome:?}"
+    );
+    assert_eq!(live_files(&fixture, &fixture.binding).await, before);
+
+    store_policy(
+        &fixture,
+        fixture.tenant,
+        &fixture.binding,
+        ExpirationHorizon::days(30),
+    )
+    .await;
+    lapse_claim(&fixture, task_id).await;
+    fixture.clear_task_backoff().await;
+    let successor = ForgeWorker::new(
+        Arc::clone(&forge),
+        ForgeWorkerConfig::default(),
+        Uuid::now_v7(),
+    )
+    .expect("successor");
+    let stop = CancellationToken::new();
+    assert!(
+        successor
+            .execute_one_for_test(&stop)
+            .await
+            .expect("the successor settles the attempt"),
+        "the successor takes the attempt over"
+    );
+    assert_eq!(task_state(&fixture, task_id).await, "succeeded");
+    assert_eq!(
+        live_files(&fixture, &fixture.binding).await,
+        before,
+        "the lengthened horizon retains the planned input"
+    );
+    assert_eq!(
+        head_watermark(&fixture, &fixture.binding).await,
+        head_before
+    );
+
+    store_policy(
+        &fixture,
+        fixture.tenant,
+        &fixture.binding,
+        ExpirationHorizon::days(3),
+    )
+    .await;
+    let accepted = ForgeWorker::new(
+        Arc::clone(&forge),
+        ForgeWorkerConfig::default(),
+        Uuid::now_v7(),
+    )
+    .expect("worker");
+    let task_id = Uuid::now_v7();
+    let task = expiry_task(&fixture, &expired, Utc::now() - TimeDelta::days(3)).await;
+    let cancelled = CancellationToken::new();
+    controls.arm_partition_expiry_accepted();
+    let held = tokio::spawn({
+        let cancelled = cancelled.clone();
+        async move { accepted.execute_accepted(task_id, &task, &cancelled).await }
+    });
+    controls.wait_partition_expiry_accepted().await;
+    cancelled.cancel();
+    let outcome = held.await.expect("accepted attempt joins");
+    let removed_head = head_watermark(&fixture, &fixture.binding).await;
+    assert_ne!(
+        removed_head, head_before,
+        "the accepted commit landed: {outcome:?}"
+    );
+    assert_ne!(
+        task_state(&fixture, task_id).await,
+        "succeeded",
+        "unknown acceptance is not settled as success by the cancelled worker"
+    );
+    lapse_claim(&fixture, task_id).await;
+    fixture.clear_task_backoff().await;
+    assert!(
+        successor
+            .execute_one_for_test(&stop)
+            .await
+            .expect("the successor settles the attempt"),
+        "the successor takes the accepted attempt over"
+    );
+    assert_eq!(task_state(&fixture, task_id).await, "succeeded");
+    assert_eq!(
+        head_watermark(&fixture, &fixture.binding).await,
+        removed_head,
+        "the successor submits nothing more"
+    );
+    assert_eq!(
+        live_files(&fixture, &fixture.binding)
+            .await
+            .into_values()
+            .map(|(_, day, _)| day)
+            .collect::<Vec<_>>(),
+        vec![day_value(1)]
+    );
+    supervised.shutdown().await;
+}
+
+/// The cutoff follows database time, not the Forge process clock.
+///
+/// With a three-day horizon, the day-3 partition ends after the cutoff and
+/// the day-5 partition before it. The Forge clock alone moves two days
+/// ahead, far enough that a cutoff taken from it would expire day 3. The
+/// pass still removes only day 5.
+///
+/// # Panics
+///
+/// Panics when a fixture step fails or the process clock moves the cutoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres, Iceberg, and object storage"]
+async fn expiry_cutoff_follows_database_time_not_the_forge_clock() {
+    let fixture = PromotionIntegrationFixture::start_with_layout(
+        dataset(PartitionTransformWire::Day, Vec::new()),
+        "skewed",
+        value_fields(),
+        &[batch(5, &[noon_days_ago(5)]), batch(3, &[noon_days_ago(3)])],
+    )
+    .await;
+    let (clock, control) = ForgeClock::manual(Utc::now());
+    let supervised = supervise(&fixture, clock).await;
+    store_policy(
+        &fixture,
+        fixture.tenant,
+        &fixture.binding,
+        ExpirationHorizon::days(3),
+    )
+    .await;
+    control
+        .advance(TimeDelta::hours(48))
+        .expect("the process clock moves ahead");
+    supervised.maintain_only().await;
+    assert_eq!(
+        live_files(&fixture, &fixture.binding)
+            .await
+            .into_values()
+            .map(|(_, day, _)| day)
+            .collect::<Vec<_>>(),
+        vec![day_value(3)],
+        "database time expires day 5 and retains day 3"
+    );
+    supervised.shutdown().await;
+}
+
+/// A quiet table emptied by expiry is reclaimed after a leader change.
+///
+/// Every live file of the table is expired by one leader while a reader
+/// window protects the replaced snapshot, and the leader resigns. No write
+/// reaches the table again. The successor, finding nothing left to remove,
+/// still keeps the table in maintenance: inside the window every object
+/// stays; past it the replaced snapshots are expired, the removed objects
+/// deleted and their `vala.file_list` rows settled, while an unpromoted hot
+/// file and another tenant's objects remain.
+///
+/// # Panics
+///
+/// Panics when a fixture step fails or reclamation is skipped or too wide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres, Iceberg, and object storage"]
+async fn emptied_quiet_table_is_reclaimed_after_leader_change() {
+    let layout = dataset(PartitionTransformWire::Day, Vec::new());
+    let mut fixture = PromotionIntegrationFixture::start_with_layout(
+        layout.clone(),
+        "emptied",
+        value_fields(),
+        &[batch(5, &[noon_days_ago(5)]), batch(6, &[noon_days_ago(6)])],
+    )
+    .await;
+    fixture.config.snapshot_retention = Duration::from_hours(6);
+    let (clock, _control) = ForgeClock::manual(Utc::now());
+    let mut first = supervise(&fixture, clock.clone()).await;
+    let other = fixture.seed_tenant("emptied-other-tenant").await;
+    let other_binding = fixture
+        .register_and_seal_layout_for(other, &layout, "emptied", &[batch(9, &[noon_days_ago(6)])])
+        .await;
+    first.restart_worker();
+    first.run_one_success().await;
+    let other_paths = live_files(&fixture, &other_binding)
+        .await
+        .into_keys()
+        .collect::<Vec<_>>();
+    assert_eq!(other_paths.len(), 1);
+    let removed = fixture.live_data_paths().await;
+    assert_eq!(removed.len(), 2);
+    store_policy(
+        &fixture,
+        fixture.tenant,
+        &fixture.binding,
+        ExpirationHorizon::days(3),
+    )
+    .await;
+    first.maintain_only().await;
+    assert!(
+        fixture.live_data_paths().await.is_empty(),
+        "every file is expired"
+    );
+    first.shutdown().await;
+
+    let store = CountingObjectStore::new(&fixture.storage);
+    let successor = SupervisedPromotion::start(
+        &fixture,
+        fixture.catalog.iceberg_catalog(),
+        store as Arc<dyn ForgeObjectStore>,
+        clock,
+    );
+    successor.schedule_only().await;
+    fixture.seal(&[batch(7, &[noon_days_ago(7)])]).await;
+    let hot = fixture
+        .file_rows()
+        .await
+        .into_iter()
+        .find(|row| !row.compacted)
+        .expect("an unpromoted hot row");
+    successor.maintain_only().await;
+    for path in &removed {
+        assert!(
+            fixture.object_exists(path).await,
+            "the reader window protects the replaced snapshot"
+        );
+    }
+
+    fixture.age_supersessions(Duration::from_hours(7)).await;
+    successor.maintain_only().await;
+    let table = fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&fixture.binding.table_ident())
+        .await
+        .expect("table load");
+    assert_eq!(
+        table.metadata().snapshots().count(),
+        1,
+        "only the emptied head remains"
+    );
+    for path in &removed {
+        assert!(
+            !fixture.object_exists(path).await,
+            "the removed object is reclaimed"
+        );
+    }
+    let rows = fixture.file_rows().await;
+    assert!(
+        rows.iter().all(|row| !removed.contains(&row.file_path)),
+        "the reclaimed files' rows settle"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.id == hot.id && !row.compacted && row.committed_snapshot_id.is_none()),
+        "the unpromoted hot row keeps its custody"
+    );
+    assert!(
+        fixture.object_exists(&hot.file_path).await,
+        "the hot object stays"
+    );
+    for path in &other_paths {
+        assert!(
+            fixture.object_exists(path).await,
+            "the other tenant's object stays"
+        );
+    }
+    successor.shutdown().await;
 }

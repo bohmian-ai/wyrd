@@ -284,6 +284,34 @@ Evidence:
   `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=forge::expiration::tests::manifest_prune_opens_only_manifests_that_may_hold_expired_days)'`.
   Written with the prune function, not before it.
   Mutation check: forcing the prune to open every manifest fails the test.
+- FIND-TASK-009-2 closure (review r1): cutoffs are coordination time and are
+  now derived by `PostgreSQL`. `ExpirationDeclaration::bounding_horizons`
+  (`wyrd-spec`) names the horizons whose earliest cutoff is the effective one
+  (policy or default, plus the minimum), proven equal to
+  `effective(..).cutoff(..)` by
+  `vala::expiration::tests::bounding_horizons_enforce_the_effective_cutoff`.
+  The SQL owner `vala-sql::queries::table_expiration::earliest_cutoff` binds
+  only those horizons and computes `min(statement_timestamp() - interval)`
+  (days exact, months calendar in UTC); the leader plans through
+  `forge_catalog_operator::expiration_cutoff_for_operator` and the claimed
+  commit revalidates through `earliest_cutoff` on the same tenant connection
+  that read the policy. The Forge process clock no longer enters planning or
+  revalidation. Tests:
+  `partition_expiry.rs::expiry_cutoff_follows_database_time_not_the_forge_clock`
+  (three-day horizon, day-3 and day-5 partitions; only the Forge clock moves
+  48 hours ahead; day 5 is removed and day 3 retained) and
+  `crates/vala/vala-sql/tests/integration/pg_table_expiration.rs::cutoffs_are_derived_from_database_time`
+  (30-day and two-month cutoffs bracketed by `statement_timestamp()` read
+  before and after, on the operator and tenant paths; the earlier one wins;
+  no horizon is no cutoff). `hourly_expiry_keeps_the_straddling_hour` now
+  places the straddling hour on database time (it had set the Forge clock 30
+  minutes behind, which only the old process-clock cutoff honoured).
+  Mutation check: deriving both cutoffs from the Forge clock fails the
+  database-time test at "database time expires day 5 and retains day 3"
+  (left `[]`). Commands: S02a command (8 passed);
+  `CARGO_BUILD_JOBS=8 scripts/postgres/with-test-postgres.sh -- mise exec -- cargo nextest run --locked -p vala-sql --test integration --run-ignored=all -E 'test(/pg_table_expiration::/)'`
+  (2 passed); `CARGO_BUILD_JOBS=8 mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(/vala::expiration::tests::/)'`
+  (5 passed).
 
 ### S02b — Protected roots and reclamation
 
@@ -326,6 +354,27 @@ Evidence:
   `expiry_revalidates_the_policy_before_its_commit` at "no policy in force:
   nothing is removed".
 - GREEN: passed under the S02a command.
+- FIND-TASK-009-1 closure (review r1): `Forge::commit_partition_expiry` now
+  takes the attempt's `ForgeLease` and stop token and follows the Forge
+  fenced-commit pattern of snapshot expiry: renew with a full commit window
+  before building the transaction, `require_fence` plus the commit-window
+  check and a stop check immediately before the single `commit_once`
+  submission, and the submission raced against
+  `iceberg_total_retry_timeout` and stop, either of which reports
+  `ForgeError::Reconciliation` (unknown acceptance, transient: the attempt is
+  retried, never settled as success by the cancelled worker). The commit had
+  used a retried `commit` under `catalog_request_timeout` with no fence after
+  preparation. Test-support gates `partition_expiry_submit` and
+  `partition_expiry_accepted` (`forge/expiry_gates.rs`) hold the attempt.
+  Test `partition_expiry.rs::expiry_submits_nothing_after_losing_its_claim`:
+  the prepared attempt is held, its claim lapses, and released it submits no
+  overwrite (head and live files unchanged, attempt `retryable`); the tenant
+  lengthens the horizon to 30 days and a successor that takes the attempt
+  over revalidates and settles `succeeded` with the newly retained input
+  live; a second attempt held after its commit is accepted and then
+  cancelled is not `succeeded`, and the successor that takes it over settles
+  it with no further snapshot. Mutation check: removing the pre-submission
+  fence fails the test (the stale attempt's overwrite lands).
 
 ### S03a — Tenant admin expiration journey with concurrent ingest
 
@@ -380,6 +429,11 @@ Evidence:
   journey proves what Forge does with that row.
 - Pre-implementation failure: not observed; the Forge strategy and routes
   preceded this journey.
+- Review r1 rerun: after the FIND-TASK-009-1/2/3 fixes the journey passed
+  again under the command above (with `WYRD_FORGE_PRODUCTION_GEOMETRY=1`).
+  Hot-path audit unchanged: the fixes add one cutoff statement per candidate
+  table per leader maintenance pass and one per claimed commit, both on the
+  maintenance timer; no ingest, Scribe, query or Oracle path is touched.
 
 ### S03b — Background discovery and consumer configuration
 
@@ -420,6 +474,22 @@ Evidence:
   `vala-bifrost-redux::tables::tests::table_expiration_resolves_declarations`
   (built-in const, dataset default, retained otherwise). Consumer table
   bindings are those tasks' proof.
+- FIND-TASK-009-3 closure (review r1): `expire_table_partitions` refreshes the
+  table's maintenance membership for every discovered table with a cutoff,
+  right after loading it and before the empty-selection returns, so a
+  successor leader keeps reclaiming what an earlier term's removal replaced.
+  Test `partition_expiry.rs::emptied_quiet_table_is_reclaimed_after_leader_change`:
+  every live file of a quiet table is expired by one leader under a six-hour
+  reader window, the leader resigns, and the successor (no fresh write,
+  nothing left to remove) keeps both objects inside the window; past it, the
+  table keeps only its emptied head snapshot, both removed objects are
+  deleted and their `vala.file_list` rows settled, while an unpromoted hot
+  file in an expired day and another tenant's same-named table's object
+  remain. The case with newer live files remaining takes the same path (an
+  empty selection on the successor) and is already covered within one term by
+  `expiry_respects_custody_roots_then_hands_off_to_reclamation`. Mutation
+  check: refreshing membership only after a removal fails the test (the
+  removed objects are never reclaimed).
 
 ## Verification and handoff
 

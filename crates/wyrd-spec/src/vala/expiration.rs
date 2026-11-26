@@ -235,6 +235,26 @@ impl ExpirationDeclaration {
             }
         }
     }
+
+    /// The horizons whose earliest cutoff Forge enforces, given the tenant's
+    /// stored `policy`; empty when every partition is retained.
+    ///
+    /// The earliest cutoff of these horizons is the cutoff of
+    /// [`Self::effective`] at any instant, so an owner that derives cutoffs
+    /// from its own clock (`PostgreSQL` for Forge) needs no `now` here. A
+    /// tenant table yields its policy or else its default, plus its minimum.
+    #[must_use]
+    pub fn bounding_horizons(self, policy: Option<ExpirationHorizon>) -> Vec<ExpirationHorizon> {
+        match self {
+            Self::Retained => Vec::new(),
+            Self::Deployment { horizon } => vec![horizon],
+            Self::Tenant { minimum, default } => policy
+                .or(default)
+                .into_iter()
+                .chain(policy.or(default).and(minimum))
+                .collect(),
+        }
+    }
 }
 
 /// Whether `horizon` reaches a later cutoff than `bound` from `now`, that is,
@@ -445,6 +465,52 @@ mod tests {
             }
             .effective(Some(ExpirationHorizon::days(365)), now()),
             Some(ExpirationHorizon::days(7))
+        );
+    }
+
+    /// The earliest cutoff of the bounding horizons is the effective cutoff.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a declaration's bounding horizons enforce another cutoff.
+    #[test]
+    fn bounding_horizons_enforce_the_effective_cutoff() {
+        let earliest = |horizons: Vec<ExpirationHorizon>| {
+            horizons
+                .into_iter()
+                .filter_map(|horizon| horizon.cutoff(now()))
+                .min()
+        };
+        let deployment = ExpirationDeclaration::Deployment {
+            horizon: ExpirationHorizon::days(7),
+        };
+        for (declaration, policy) in [
+            (
+                ExpirationDeclaration::Retained,
+                Some(ExpirationHorizon::days(1)),
+            ),
+            (ExpirationDeclaration::TENANT, None),
+            (
+                ExpirationDeclaration::TENANT,
+                Some(ExpirationHorizon::days(3)),
+            ),
+            (USAGE, None),
+            (USAGE, Some(ExpirationHorizon::months(36))),
+            (USAGE, Some(ExpirationHorizon::days(30))),
+            (deployment, Some(ExpirationHorizon::days(365))),
+        ] {
+            assert_eq!(
+                earliest(declaration.bounding_horizons(policy)),
+                declaration
+                    .effective(policy, now())
+                    .and_then(|horizon| horizon.cutoff(now())),
+                "{declaration:?} with {policy:?}"
+            );
+        }
+        assert!(
+            ExpirationDeclaration::TENANT
+                .bounding_horizons(None)
+                .is_empty()
         );
     }
 

@@ -2,8 +2,9 @@
 //!
 //! Each maintenance pass reads, in one operator statement, every active table
 //! with a stored tenant policy or a declared horizon that applies without one.
-//! For each, the table's declaration resolves the effective horizon, and the
-//! live snapshot's manifest list is pruned by its partition summaries before
+//! For each, the table's declaration resolves the horizons that bound it and
+//! `PostgreSQL` derives the cutoff from `statement_timestamp()`, so a skewed
+//! process clock never moves it. The live snapshot's manifest list is pruned by its partition summaries before
 //! any manifest is opened: a manifest whose earliest time partition ends after
 //! the cutoff cannot hold an expired file. The surviving manifests name the
 //! whole UTC time partitions that ended at or before the cutoff, and one
@@ -24,7 +25,7 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_sql::queries::forge_catalog_operator::{
-    ExpirationCandidate, list_expiration_candidates_for_operator,
+    ExpirationCandidate, expiration_cutoff_for_operator, list_expiration_candidates_for_operator,
 };
 use vala_sql::queries::table_expiration;
 use vala_sql::row_types::forge_tasks::{
@@ -34,6 +35,7 @@ use vala_sql::row_types::forge_tasks::{
 
 use super::error::ForgeError;
 use super::leader::{ForgeSchedule, ForgeTableKey};
+use super::lease::ForgeLease;
 use super::planner::plan_hash;
 use super::scribe_promotion::PROMOTION_BRANCH;
 use super::{Forge, ForgeWorker};
@@ -53,23 +55,23 @@ impl Forge {
     /// Discovery is durable: tables come from `vala.bifrost_tables` and
     /// `vala.table_expiration_policies`, not from the leader's volatile
     /// maintenance sets, so a new leader or a table that has been quiet since
-    /// the last commit is still revisited. A table that has expired files
-    /// rejoins the maintenance sets, so the same pass expires the replaced
-    /// snapshot and cleans its objects. Per-table failures are logged and the
-    /// pass continues; the next pass retries them.
+    /// the last commit is still revisited. Every discovered table with a
+    /// horizon joins this term's maintenance sets, whether or not it has
+    /// expired files now, so snapshot expiry and cleanup keep reclaiming what
+    /// an earlier term's removal replaced after a leader change. Per-table
+    /// failures are logged and the pass continues; the next pass retries them.
     ///
     /// # Errors
     ///
-    /// Returns the clock and discovery-read failures that stop the whole pass.
+    /// Returns the discovery-read failures that stop the whole pass.
     pub(super) async fn expire_partitions(
         &self,
         schedule: &ForgeSchedule,
         executor: &ForgeWorker,
         stop: &CancellationToken,
     ) -> Result<(), ForgeError> {
-        let now = self.core.clock.now()?;
         let declared = expirable_builtins()
-            .filter(|(_, _, declaration)| declaration.effective(None, now).is_some())
+            .filter(|(_, _, declaration)| !declaration.bounding_horizons(None).is_empty())
             .map(|(namespace, name, _)| format!("{}.{name}", namespace.as_str()))
             .collect::<Vec<_>>();
         let candidates =
@@ -85,7 +87,7 @@ impl Forge {
                 return Ok(());
             }
             if let Err(error) = self
-                .expire_table_partitions(schedule, executor, candidate, now, stop)
+                .expire_table_partitions(schedule, executor, candidate, stop)
                 .await
             {
                 tracing::error!(error = %error, table = %candidate.fqn, "Forge partition expiry failed");
@@ -96,22 +98,30 @@ impl Forge {
 
     /// Plans one table's expired files and removes them as a recorded attempt.
     ///
+    /// The table joins this term's maintenance sets before any selection, so
+    /// a quiet table whose files an earlier term removed is still reclaimed.
+    ///
     /// # Errors
     ///
-    /// Returns identity, catalog, manifest, plan and attempt errors.
+    /// Returns identity, cutoff-read, catalog, manifest, plan and attempt
+    /// errors.
     async fn expire_table_partitions(
         &self,
         schedule: &ForgeSchedule,
         executor: &ForgeWorker,
         candidate: &ExpirationCandidate,
-        now: DateTime<Utc>,
         stop: &CancellationToken,
     ) -> Result<(), ForgeError> {
         let table_ref =
             TableRef::parse_fqn(&candidate.fqn).ok_or_else(|| ForgeError::Invariant {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
-        let Some(cutoff) = effective_cutoff(&table_ref, candidate.stored, now) else {
+        let horizons = table_expiration(table_ref.namespace, &table_ref.name)
+            .bounding_horizons(candidate.stored);
+        let Some(cutoff) = expiration_cutoff_for_operator(&self.core.operator_pool, &horizons)
+            .await
+            .map_err(ForgeError::Sql)?
+        else {
             return Ok(());
         };
         let key = ForgeTableKey {
@@ -124,6 +134,7 @@ impl Forge {
             .map_err(ForgeError::Sql)?,
         };
         let (_, table, settings) = self.load_member(&key).await?;
+        schedule.refresh_membership(&key, &settings);
         let Some((base_snapshot_id, files)) = expired_files(&table, cutoff, None).await? else {
             return Ok(());
         };
@@ -134,7 +145,6 @@ impl Forge {
         executor
             .execute_accepted(Uuid::now_v7(), &task, stop)
             .await?;
-        schedule.refresh_membership(&key, &settings);
         Ok(())
     }
 
@@ -143,35 +153,55 @@ impl Forge {
     /// The table is reloaded under the attempt's claim, and the tenant's
     /// current policy and the table's declaration are read again, so a policy
     /// cleared or lengthened after planning narrows or cancels the removal:
-    /// the cutoff applied is the earlier of the planned one and the one in
-    /// force now, and a table with no horizon now commits nothing. Only plan
-    /// inputs still live in the head and still wholly before that cutoff are
-    /// removed, in one `overwrite` commit that adds no file. Returns the number
-    /// of files removed.
+    /// the cutoff applied is the earlier of the planned one and the one
+    /// `PostgreSQL` derives now, and a table with no horizon now commits
+    /// nothing. Only plan inputs still live in the head and still wholly
+    /// before that cutoff are removed, in one `overwrite` commit that adds no
+    /// file. Returns the number of files removed.
+    ///
+    /// The commit is fenced like every Forge catalog write: `lease` is renewed
+    /// before the transaction is built and confirmed again with a full commit
+    /// window immediately before the single submission, so an attempt that
+    /// lost its claim while preparing submits nothing. A retry is safe because
+    /// it selects again only the inputs still live.
     ///
     /// # Errors
     ///
-    /// Returns policy-read, catalog load, manifest, action and commit errors,
-    /// or a timeout.
+    /// Returns policy and cutoff reads, catalog load, manifest and action
+    /// errors; [`ForgeError::FenceLost`] when the claim is not confirmed
+    /// before submission; [`ForgeError::Shutdown`] when `stop` is cancelled
+    /// first; and [`ForgeError::Reconciliation`] when the submission times
+    /// out or is cancelled with unknown acceptance.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancellation is raced against the in-flight catalog commit and is
+    /// never treated as proof that the commit was rejected.
     pub(super) async fn commit_partition_expiry(
         &self,
         binding: &TenantTableBinding,
         inputs: &[String],
         planned_cutoff: DateTime<Utc>,
+        lease: &mut ForgeLease,
+        stop: &CancellationToken,
     ) -> Result<usize, ForgeError> {
-        let now = self.core.clock.now()?;
-        let stored = {
+        let current_cutoff = {
             let mut conn = self
                 .core
                 .vala
                 .tenant_conn(binding.tenant)
                 .await
                 .map_err(ForgeError::Sql)?;
-            table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
+            let stored = table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
+                .await
+                .map_err(ForgeError::Sql)?;
+            let horizons = table_expiration(binding.table_ref.namespace, &binding.table_ref.name)
+                .bounding_horizons(stored);
+            table_expiration::earliest_cutoff(&mut conn, &horizons)
                 .await
                 .map_err(ForgeError::Sql)?
         };
-        let Some(current_cutoff) = effective_cutoff(&binding.table_ref, stored, now) else {
+        let Some(current_cutoff) = current_cutoff else {
             return Ok(0);
         };
         let cutoff = planned_cutoff.min(current_cutoff);
@@ -184,6 +214,9 @@ impl Forge {
             return Ok(0);
         }
         let removed = files.len();
+        if !lease.renew().await? || !lease.commit_window_fits(self.core.config.commit_window()) {
+            return Err(lease.fence_lost());
+        }
         let transaction = Transaction::new(&table);
         let transaction = transaction
             .overwrite_files()
@@ -193,29 +226,52 @@ impl Forge {
             .set_enable_delete_filter_manager(false)
             .apply(transaction)
             .map_err(ForgeError::Catalog)?;
-        tokio::time::timeout(
-            self.core.config.catalog_request_timeout,
-            transaction.commit(self.core.catalog.as_ref()),
-        )
-        .await
-        .map_err(|_| ForgeError::Timeout {
-            operation: "partition expiry commit",
-        })?
-        .map_err(ForgeError::Catalog)?;
+        #[cfg(feature = "test-support")]
+        if self
+            .core
+            .expiry_controls
+            .pause_partition_expiry_submission(stop)
+            .await
+        {
+            return Err(ForgeError::Shutdown);
+        }
+        lease.require_fence().await?;
+        if !lease.commit_window_fits(self.core.config.commit_window()) {
+            return Err(lease.fence_lost());
+        }
+        if stop.is_cancelled() {
+            return Err(ForgeError::Shutdown);
+        }
+        let commit = transaction.commit_once(self.core.catalog.as_ref());
+        tokio::pin!(commit);
+        tokio::select! {
+            response = tokio::time::timeout(
+                self.core.config.iceberg_total_retry_timeout,
+                &mut commit,
+            ) => match response {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(ForgeError::Catalog(error)),
+                Err(_) => return Err(ForgeError::Reconciliation {
+                    detail: "partition expiry commit timed out with unknown acceptance".to_owned(),
+                }),
+            },
+            () = stop.cancelled() => return Err(ForgeError::Reconciliation {
+                detail: "partition expiry commit was cancelled with unknown acceptance".to_owned(),
+            }),
+        }
+        #[cfg(feature = "test-support")]
+        if self
+            .core
+            .expiry_controls
+            .pause_partition_expiry_accepted(stop)
+            .await
+        {
+            return Err(ForgeError::Reconciliation {
+                detail: "partition expiry commit was accepted before cancellation".to_owned(),
+            });
+        }
         Ok(removed)
     }
-}
-
-/// The cutoff `table`'s declaration enforces at `now` given the tenant's
-/// `stored` horizon, or `None` when every partition is retained.
-fn effective_cutoff(
-    table: &TableRef,
-    stored: Option<wyrd_spec::vala::expiration::ExpirationHorizon>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    table_expiration(table.namespace, &table.name)
-        .effective(stored, now)?
-        .cutoff(now)
 }
 
 /// Reads the live data files of `table`'s promotion head whose whole time

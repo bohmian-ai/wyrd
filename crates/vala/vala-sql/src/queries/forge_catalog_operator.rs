@@ -46,6 +46,22 @@ pub struct ExpirationCandidate {
     pub stored: Option<wyrd_spec::vala::expiration::ExpirationHorizon>,
 }
 
+/// The earliest cutoff `horizons` reach back to from `PostgreSQL`'s
+/// `statement_timestamp()`, read by the Forge leader when it plans a
+/// partition expiry; `None` when `horizons` is empty.
+///
+/// The statement reads no table, so it carries no tenant scope.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] when the statement fails or an amount exceeds `i32`.
+pub async fn expiration_cutoff_for_operator(
+    op: &OperatorPool,
+    horizons: &[wyrd_spec::vala::expiration::ExpirationHorizon],
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, SqlError> {
+    crate::queries::table_expiration::earliest_cutoff_on(op.pool(), horizons).await
+}
+
 /// Lists, in one statement, every active table that has a stored expiration
 /// policy or whose name is in `declared_fqns` (tables whose declared default or
 /// deployment horizon applies without a policy row).

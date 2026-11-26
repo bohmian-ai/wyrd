@@ -7824,18 +7824,19 @@ impl ForgeWorker {
     /// The plan's inputs are the data files the leader selected and its
     /// parameters the planned cutoff. The commit revalidates both against the
     /// reloaded table and the policy in force now, so it removes only files
-    /// still live and still expired, possibly none. The claim is fenced
-    /// immediately before the catalog commit. Removal adds no file and leaves
-    /// no output to reconcile, so a commit whose settlement is lost needs no
-    /// recovery: the next pass plans from the changed head and finds nothing
-    /// left to remove.
+    /// still live and still expired, possibly none. `lease` fences the single
+    /// catalog submission, so an attempt that lost its claim while preparing
+    /// submits nothing. Removal adds no file and leaves no output to
+    /// reconcile, so a commit whose acceptance or settlement is unknown needs
+    /// no recovery: a retry or the next pass selects from the changed head and
+    /// finds nothing left to remove.
     ///
     /// # Errors
     ///
     /// Returns [`ForgeError::Shutdown`] when `stop` is cancelled before the
     /// commit, [`ForgeError::FenceLost`] when the claim lapsed, an invariant
     /// error for a plan without a cutoff, and the policy-read, catalog and
-    /// timeout failures of the commit.
+    /// reconciliation failures of the commit.
     async fn dispatch_partition_expiry(
         &self,
         claim: &ForgeTaskClaim,
@@ -7854,10 +7855,9 @@ impl ForgeWorker {
             .ok_or_else(|| ForgeError::Invariant {
                 detail: "partition expiry plan carries no cutoff".to_owned(),
             })?;
-        lease.require_fence().await?;
         let removed = self
             .forge
-            .commit_partition_expiry(binding, &claim.plan.inputs, cutoff)
+            .commit_partition_expiry(binding, &claim.plan.inputs, cutoff, lease, stop)
             .await?;
         tracing::info!(task_id = %claim.task_id, removed, "Forge partition expiry committed");
         Ok(ForgeDispatchResult::Terminal(

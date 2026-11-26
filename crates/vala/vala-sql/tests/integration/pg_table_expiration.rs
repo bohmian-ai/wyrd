@@ -1,9 +1,14 @@
 mod pg_tests {
     //! PostgreSQL coverage for tenant table-expiration policies.
 
-    use vala_sql::queries::forge_catalog_operator::list_expiration_candidates_for_operator;
+    use chrono::{DateTime, Months, TimeDelta, Utc};
+    use vala_sql::queries::forge_catalog_operator::{
+        expiration_cutoff_for_operator, list_expiration_candidates_for_operator,
+    };
     use vala_sql::queries::olap_catalog::upsert_table;
-    use vala_sql::queries::table_expiration::{clear, get_registered, list_registered, put};
+    use vala_sql::queries::table_expiration::{
+        clear, earliest_cutoff, get_registered, list_registered, put,
+    };
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::Attribution;
@@ -162,6 +167,90 @@ mod pg_tests {
                 .await
                 .expect("operator candidates after clear")
                 .is_empty()
+        );
+    }
+
+    /// Reads `PostgreSQL`'s `statement_timestamp()`.
+    async fn database_now(fixture: &PgFixture) -> DateTime<Utc> {
+        sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(fixture.operator_pool().pool())
+            .await
+            .expect("database time")
+    }
+
+    /// The cutoff is the earliest one the horizons reach back to from
+    /// database time, through both the operator and the tenant path: days
+    /// are exact days, months are calendar months, and no horizon is no
+    /// cutoff.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a cutoff is not derived from `statement_timestamp()` or is
+    /// not the earliest of the horizons.
+    #[tokio::test]
+    async fn cutoffs_are_derived_from_database_time() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = DataTenantId::new_v7();
+        fixture
+            .seed_additional_tenant_with_uuid(tenant, &format!("t-{}", tenant.as_uuid().simple()))
+            .await
+            .expect("seed tenant");
+        let operator = fixture.operator_pool();
+        let horizons = [ExpirationHorizon::days(30), ExpirationHorizon::months(2)];
+
+        let before = database_now(&fixture).await;
+        let days = expiration_cutoff_for_operator(operator, &horizons[..1])
+            .await
+            .expect("days cutoff")
+            .expect("one horizon");
+        let months = expiration_cutoff_for_operator(operator, &horizons[1..])
+            .await
+            .expect("months cutoff")
+            .expect("one horizon");
+        let earliest = expiration_cutoff_for_operator(operator, &horizons)
+            .await
+            .expect("earliest cutoff")
+            .expect("two horizons");
+        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+            .await
+            .expect("tenant connection");
+        let tenant_days = earliest_cutoff(&mut conn, &horizons[..1])
+            .await
+            .expect("tenant cutoff")
+            .expect("one horizon");
+        let tenant_none = earliest_cutoff(&mut conn, &[])
+            .await
+            .expect("tenant empty cutoff");
+        drop(conn);
+        let after = database_now(&fixture).await;
+
+        let within = |cutoff: DateTime<Utc>, back: &dyn Fn(DateTime<Utc>) -> DateTime<Utc>| {
+            back(before) <= cutoff && cutoff <= back(after)
+        };
+        let thirty_days = |at: DateTime<Utc>| at - TimeDelta::days(30);
+        let two_months = |at: DateTime<Utc>| at.checked_sub_months(Months::new(2)).expect("month");
+        assert!(
+            within(days, &thirty_days),
+            "{days} is 30 days before database time"
+        );
+        assert!(
+            within(tenant_days, &thirty_days),
+            "{tenant_days} on the tenant path"
+        );
+        assert!(
+            within(months, &two_months),
+            "{months} is two calendar months back"
+        );
+        assert!(
+            within(earliest, &two_months),
+            "{earliest} is the earlier, two-month cutoff"
+        );
+        assert_eq!(tenant_none, None);
+        assert_eq!(
+            expiration_cutoff_for_operator(operator, &[])
+                .await
+                .expect("empty cutoff"),
+            None
         );
     }
 }

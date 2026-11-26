@@ -162,6 +162,63 @@ pub async fn stored_horizon(
         .transpose()
 }
 
+/// The earliest cutoff `horizons` reach back to from `PostgreSQL`'s
+/// `statement_timestamp()`, or `None` when `horizons` is empty.
+///
+/// Retention cutoffs are coordination time, so the caller binds only the
+/// horizons and the statement derives the instant: days are exact 24-hour
+/// days and months are calendar months counted in UTC, clamping to the end of
+/// a shorter month. Forge runs it under the tenant's task claim to revalidate
+/// a planned removal.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] when the statement fails or an amount exceeds `i32`.
+pub async fn earliest_cutoff(
+    conn: &mut TenantConn<'_>,
+    horizons: &[ExpirationHorizon],
+) -> Result<Option<DateTime<Utc>>, SqlError> {
+    earliest_cutoff_on(&mut **conn.transaction(), horizons).await
+}
+
+/// [`earliest_cutoff`] on any executor; the statement reads no table.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] when the statement fails or an amount exceeds `i32`.
+pub(crate) async fn earliest_cutoff_on<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    horizons: &[ExpirationHorizon],
+) -> Result<Option<DateTime<Utc>>, SqlError> {
+    let amounts = horizons
+        .iter()
+        .map(|horizon| {
+            i32::try_from(horizon.amount).map_err(|_| SqlError::InvariantViolation {
+                detail: "expiration horizon amount exceeds i32".to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let units = horizons
+        .iter()
+        .map(|horizon| unit_token(horizon.unit))
+        .collect::<Vec<_>>();
+    let (cutoff,): (Option<DateTime<Utc>>,) = sqlx::query_as(
+        r"
+        SELECT min((statement_timestamp() AT TIME ZONE 'UTC'
+                    - CASE h.unit WHEN 'days' THEN make_interval(days => h.amount)
+                                  ELSE make_interval(months => h.amount) END)
+                   AT TIME ZONE 'UTC')
+          FROM unnest($1::int4[], $2::text[]) AS h(amount, unit)
+        ",
+    )
+    .bind(amounts)
+    .bind(units)
+    .fetch_one(executor)
+    .await
+    .map_err(SqlError::from)?;
+    Ok(cutoff)
+}
+
 /// Stable SQL token of one horizon unit.
 #[must_use]
 pub const fn unit_token(unit: ExpirationUnit) -> &'static str {

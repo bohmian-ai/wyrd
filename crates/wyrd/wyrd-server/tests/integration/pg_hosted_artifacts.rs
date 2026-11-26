@@ -2352,7 +2352,21 @@ struct Scripted {
     mock: MockProvider,
     /// Every received request as JSON, in order.
     seen: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Signals the first request, then waits to answer it; see
+    /// [`Scripted::pause_first`].
+    paused: Pause,
 }
+
+/// The first-request pause of a [`Scripted`] model: whom to tell it was
+/// asked, and what to wait for before answering.
+type Pause = Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
 
 impl Scripted {
     /// A model answering `responses` in order.
@@ -2364,7 +2378,26 @@ impl Scripted {
         Self {
             mock,
             seen: Arc::default(),
+            paused: Arc::default(),
         }
+    }
+
+    /// Pause before answering the next request: the first receiver fires
+    /// once it arrives, and the answer waits until the sender is used or
+    /// dropped.
+    ///
+    /// # Panics
+    /// Panics when the lock is poisoned.
+    fn pause_first(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (asked, on_asked) = tokio::sync::oneshot::channel();
+        let (resume, on_resume) = tokio::sync::oneshot::channel();
+        *self.paused.lock().expect("pause") = Some((asked, on_resume));
+        (on_asked, resume)
     }
 
     /// The requests received so far.
@@ -2412,6 +2445,11 @@ impl skald_runtime::provider::Provider for Scripted {
             .lock()
             .expect("requests")
             .push(serde_json::to_value(request).expect("request serializes"));
+        let paused = self.paused.lock().expect("pause").take();
+        if let Some((asked, resume)) = paused {
+            asked.send(()).ok();
+            resume.await.ok();
+        }
         self.mock.send(request).await
     }
 
@@ -2527,6 +2565,25 @@ impl CodeAgent {
         call: AgentCall,
         calls: &ToolCallsOwner,
     ) -> Result<Value, BlockError> {
+        self.call_over(notes_workspace(registered), id, call, calls)
+            .await
+    }
+
+    /// Run `call` as Agent step `id` over `workspace`, recording into
+    /// `calls` and returning once its host work has settled.
+    ///
+    /// # Errors
+    /// Returns the step's [`BlockError`].
+    ///
+    /// # Panics
+    /// Panics when `id` is not a valid task id.
+    async fn call_over(
+        &self,
+        workspace: BTreeMap<String, CallInput>,
+        id: &str,
+        call: AgentCall,
+        calls: &ToolCallsOwner,
+    ) -> Result<Value, BlockError> {
         let id = TaskId::new(id).expect("task id");
         let action = Action::Agent(call);
         let output = ActionExecutor::execute(
@@ -2536,7 +2593,7 @@ impl CodeAgent {
                 position: Position::Step,
                 block: &action,
                 inputs: document(json!("the notes")),
-                workspace: notes_workspace(registered),
+                workspace,
                 deadline: Instant::now() + Duration::from_secs(30),
                 attempt: 1,
                 item_index: None,
@@ -2957,6 +3014,179 @@ print(json.dumps({
             "cap {cap} keeps start order"
         );
     }
+}
+
+/// Open the FIFO at `path` for writing once a reader has opened it, which
+/// is how the test knows a tool call is reading it.
+///
+/// # Panics
+/// Panics when no reader opens it within 20 seconds or it cannot open.
+async fn reader_opened(path: &std::path::Path) -> std::fs::File {
+    let path = path.to_owned();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("the FIFO opens for writing")
+        }),
+    )
+    .await
+    .expect("a tool call reads the FIFO")
+    .expect("the opener runs")
+}
+
+/// Blocking work keeps its call's concurrency admission after the call is
+/// dropped, through the hosted built-in's own task.
+///
+/// Every workspace file is a FIFO, so each `fs.read` stays in the blocking
+/// pool until the test writes it. With a shared cap of two, a `code.run`
+/// program starts reading `a.txt`, awaits a read of `b.txt`, and completes,
+/// dropping the unfinished `a.txt` call while its read continues. The next
+/// model turn reads `c.txt` and lists `/inputs`: once `c.txt` is being read,
+/// the listing is recorded but stays waiting for admission, because the
+/// dropped read still holds the other permit. Ending that read admits the
+/// listing, which finishes before `c.txt` is released; the step then
+/// completes and its host work settles, the dropped call recorded as
+/// cancelled.
+///
+/// # Panics
+/// Panics when the listing finishes while both reads are held, does not
+/// finish once the dropped read ends, or the step or records differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_blocking_work_keeps_its_admission_after_its_call_drops() {
+    use std::io::Write as _;
+
+    let held = format!("held-{}", uuid::Uuid::now_v7().simple());
+    let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| format!("/inputs/{held}/{name}"));
+    let program = format!(
+        "held = call_tool('fs.read', {{'path': '{a}'}})\n\
+         await call_tool('fs.read', {{'path': '{b}'}})\n\
+         print('{{}}')\n"
+    );
+    let registered = Registered::start().await;
+    let agent = CodeAgent::start(
+        &registered,
+        &[Permission::card_read(), Permission::tool_invoke_any()],
+        HostedLimits {
+            monty_min_workers: 0,
+            ..HostedLimits::default()
+        },
+        [
+            code_run(&program),
+            answer(
+                None,
+                &[
+                    ("fs.read", json!({"path": c})),
+                    ("fs.list", json!({"path": "/inputs"})),
+                ],
+            ),
+            answer(Some("{}"), &[]),
+        ],
+    )
+    .await;
+    let workspace = [&a, &b, &c]
+        .into_iter()
+        .map(|path| {
+            (
+                path.clone(),
+                CallInput {
+                    value: CallValue::Evidence(registered.file("notes.txt")),
+                    sources: BTreeSet::from([notes()]),
+                },
+            )
+        })
+        .collect();
+    let calls = ToolCallsOwner::default();
+    let (asked, resume) = agent.model.pause_first();
+    let step = agent.call_over(
+        workspace,
+        "held",
+        capped(&["code.run", "fs.read", "fs.list"], 2),
+        &calls,
+    );
+    let listed = || {
+        calls
+            .settled()
+            .into_iter()
+            .find(|record| record.tool == BuiltinTool::FsList)
+    };
+    let driver = async {
+        asked.await.expect("the model is asked");
+        let dir = std::fs::read_dir(std::env::temp_dir())
+            .expect("the scratch root lists")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("inputs").join(&held))
+            .find(|dir| dir.is_dir())
+            .expect("the workspace is materialized");
+        let fifos = ["a.txt", "b.txt", "c.txt"].map(|name| dir.join(name));
+        for fifo in &fifos {
+            std::fs::remove_file(fifo).expect("the input is replaced");
+            let made = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo runs");
+            assert!(made.success(), "the FIFO is made");
+        }
+        resume.send(()).expect("the model waits");
+        let mut dropped = reader_opened(&fifos[0]).await;
+        let mut awaited = reader_opened(&fifos[1]).await;
+        awaited.write_all(b"beta\n").expect("b.txt is written");
+        drop(awaited);
+        let mut read = reader_opened(&fifos[2]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waiting = listed().expect("the listing is requested");
+        assert!(
+            waiting.output_sha256.is_none(),
+            "the listing waits while the dropped read holds a permit: {waiting:?}"
+        );
+        dropped.write_all(b"alpha\n").expect("a.txt is written");
+        drop(dropped);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while listed().and_then(|record| record.output_sha256).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listing runs once the dropped read ends");
+        read.write_all(b"gamma\n").expect("c.txt is written");
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(step, driver)
+    })
+    .await
+    .expect("the step completes");
+    output.expect("the step succeeds");
+    let results = agent.model.tool_results();
+    assert_eq!(printed(&results[0]), json!({}), "{}", results[0]);
+    assert_eq!(
+        results[1]["units"][0]["text"],
+        json!("gamma"),
+        "{}",
+        results[1]
+    );
+    let records: Vec<_> = calls
+        .settled()
+        .into_iter()
+        .map(|record| {
+            (
+                record.tool,
+                record.arguments["path"].clone(),
+                record.error.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (BuiltinTool::CodeRun.into(), Value::Null, false),
+            (BuiltinTool::FsRead.into(), json!(a), true),
+            (BuiltinTool::FsRead.into(), json!(b), false),
+            (BuiltinTool::FsRead.into(), json!(c), false),
+            (BuiltinTool::FsList.into(), json!("/inputs"), false),
+        ]
+    );
 }
 
 /// One request allowance spans direct calls, `code.run`, its nested calls,

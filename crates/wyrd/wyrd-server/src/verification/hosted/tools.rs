@@ -42,7 +42,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::Instrument as _;
 use vala_verify::blocks::{
     AgentToolset, BlockError, CallInput, CodeTool, EvidenceReferences, ExternalBinding, ToolBridge,
-    ToolLimits, ToolSession, hold_permit, tool_error,
+    ToolLimits, ToolSession, carry_permit, hold_permit, tool_error,
 };
 use wyrd_runtime::Permission;
 use wyrd_runtime::resources::ByteCharge;
@@ -419,7 +419,9 @@ impl Invocation {
     /// each tool on a fresh stack however deep its caller is. The task is
     /// tracked, so the session waits for it before releasing the workspace,
     /// and aborted when the call is dropped, so a deadline, cancellation, or
-    /// stopped session still cancels the work as an inline call would.
+    /// stopped session still cancels the work as an inline call would. The
+    /// call's concurrency permit moves into the task, so blocking work it
+    /// starts keeps admission after the call is dropped.
     ///
     /// # Errors
     /// Returns [`Self::content`] failures, and [`ToolError::Invocation`]
@@ -433,8 +435,10 @@ impl Invocation {
         let call_id = call_id.map(str::to_owned);
         let running = Arc::clone(self);
         let task = self.work.spawn(
-            async move { running.content(tool, call_id.as_deref(), args, None).await }
-                .in_current_span(),
+            carry_permit(
+                async move { running.content(tool, call_id.as_deref(), args, None).await },
+            )
+            .in_current_span(),
         );
         AbortOnDropHandle::new(task)
             .await

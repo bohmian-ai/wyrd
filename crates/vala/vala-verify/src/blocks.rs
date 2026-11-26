@@ -24,7 +24,7 @@ pub use agent::{
 };
 pub use tools::{
     AgentToolset, CodeTool, Delivery, EvidenceReferences, ExternalBinding, HostWork, ToolBridge,
-    ToolCalls, ToolCallsOwner, ToolLimits, ToolSession, hold_permit, tool_error,
+    ToolCalls, ToolCallsOwner, ToolLimits, ToolSession, carry_permit, hold_permit, tool_error,
 };
 pub use transform::VerdictTransformer;
 

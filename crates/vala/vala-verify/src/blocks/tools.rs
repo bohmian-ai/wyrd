@@ -1106,6 +1106,17 @@ pub fn hold_permit() -> Option<OwnedSemaphorePermit> {
         .flatten()
 }
 
+/// `future` holding the concurrency permit of the call now invoking this
+/// tool, for a tool that runs its work on another task: the permit moves
+/// with the work, so [`hold_permit`] inside `future` takes it as it would in
+/// the call itself, and dropping `future` releases it unless blocking work
+/// took it first.
+///
+/// Outside a permit-holding call, `future` holds none.
+pub fn carry_permit<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    ACTIVE.scope(Mutex::new(hold_permit()), future)
+}
+
 /// The refusal of a result past the session's `max`-byte result limit.
 fn over_result_limit(max: usize) -> ToolError {
     ToolError::Invocation {

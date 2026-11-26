@@ -177,7 +177,13 @@ A losing CAS rolls back the reference and refreshes no cache. A committed
 edit notifies every node on the existing `bifrost_cut` channel in the same
 tenant transaction as its control-row projection; each node drops its cached
 current definition, and an admission naming a newer version than its cache
-reloads once. Describe always reads the current native metadata. A data-only
+reloads once. Describe always reads the current native metadata.
+Listing reads only the Postgres control rows: with no selection every visible
+table, and with any of `prefix`, `after` or `limit` (`ListTablesQuery`, HTTP
+query string, MCP arguments) one page of at most `limit` (default and maximum
+`MAX_TABLE_PAGE = 500`) in byte order of `namespace.name`, one range scan of
+`bifrost_tables_fqn_bytes_idx`. A reader asks for one more than it shows to
+learn whether another page exists. A data-only
 head move may retry after all assumptions and the unchanged expected version
 are revalidated; a definition conflict cannot silently rebase. Uncertain
 COMMIT reconciles exact pointer/reference evidence before reporting success.
@@ -1305,6 +1311,12 @@ refuses the whole read with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`
 rather than returning unscoped rows. The filter only narrows what table
 authority and verification row visibility already admit; caller SQL cannot
 widen it, and a read without a population is unchanged.
+
+A query request may set `row_limit`, `1..=u32::MAX`. After the restrict passes
+and before optimization Oracle places it as the plan's outermost limit, so the
+optimizer folds it into a sort's TopK and a smaller authored `LIMIT` still
+wins; the read produces at most that many rows and never fails as too large
+for it. `max_rows` still bounds what a collecting client accepts.
 
 ### Variant SQL
 

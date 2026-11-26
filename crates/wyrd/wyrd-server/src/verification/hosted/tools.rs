@@ -307,9 +307,13 @@ impl Invocation {
             }
             BuiltinTool::BifrostListTables => {
                 let Empty {} = parse(args)?;
-                let tables = service::list_tables(&self.state, self.caller.clone())
-                    .await
-                    .map_err(|error| tool_error(&error))?;
+                let tables = service::list_tables(
+                    &self.state,
+                    self.caller.clone(),
+                    &wyrd_spec::vala::api::ListTablesQuery::default(),
+                )
+                .await
+                .map_err(|error| tool_error(&error))?;
                 Ok(json!({"tables": tables.iter().map(compact_entry).collect::<Vec<_>>()}))
             }
             BuiltinTool::BifrostDescribeTable => {

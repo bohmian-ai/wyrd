@@ -33,6 +33,7 @@ fn request(sql: &str) -> BifrostQueryRequest {
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
         profile: false,
+        row_limit: None,
     }
 }
 

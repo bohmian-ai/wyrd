@@ -34,7 +34,7 @@ use iceberg::io::StorageFactory;
 use crate::catalog::iceberg_storage::{BifrostIcebergStorage, BifrostIcebergStorageFactory};
 use crate::catalog::storage::{iceberg_catalog_properties, warehouse_uri};
 use crate::catalog::wire::{
-    described_fields_from_stored_schema, entry_from_row, layout_wire_from_row,
+    described_fields_from_stored_schema, entry_from_listing, entry_from_row, layout_wire_from_row,
     reject_reserved_field_names,
 };
 use crate::catalog::{TableAlteration, TableRef, TenantTableBinding};
@@ -1871,6 +1871,38 @@ impl BifrostCatalog {
         rows.iter()
             .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
             .map(entry_from_row)
+            .collect()
+    }
+
+    /// List one bounded page of registrations under the exact tenant RLS
+    /// bind, in byte order of their FQN: those starting with `prefix` and
+    /// sorting after `after`, at most `limit`, in one statement.
+    ///
+    /// A registration whose namespace is no longer a [`BifrostNamespace`] is
+    /// left out, as [`Self::list_tables`] leaves it out, so a page may hold
+    /// fewer than `limit` entries.
+    ///
+    /// # Errors
+    /// Returns a catalog error when SQL or row projection fails.
+    pub async fn list_table_page(
+        &self,
+        tenant: DataTenantId,
+        prefix: &str,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<BifrostTableEntry>, BifrostCatalogError> {
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let rows = vala_sql::queries::olap_catalog::list_table_page(
+            &mut conn,
+            prefix,
+            after,
+            i64::from(limit),
+        )
+        .await?;
+        conn.commit().await?;
+        rows.iter()
+            .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
+            .map(entry_from_listing)
             .collect()
     }
 

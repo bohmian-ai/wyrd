@@ -697,6 +697,7 @@ impl Bench {
                     deadline_ms: None,
                     params: Vec::new(),
                     profile: false,
+                    row_limit: None,
                 };
                 if let Ok(mut stream) = queries.query(&request).await {
                     let _ = stream.next_batch().await;
@@ -788,6 +789,7 @@ pub async fn ask(
         deadline_ms: None,
         params: Vec::new(),
         profile: false,
+        row_limit: None,
     };
     let mut stream = queries
         .query(&request)

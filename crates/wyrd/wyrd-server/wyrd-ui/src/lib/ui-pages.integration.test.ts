@@ -5077,6 +5077,18 @@ test('the Query workbench browses the schema, runs one profiled query per Run, a
   await expect.poll(() => tree.getByRole('treeitem', { name: 'duration_nano' }).count()).toBe(1);
   expect(await tree.textContent()).not.toContain('logs');
   await page.getByLabel('Filter tables and columns').fill('');
+  // Submitting the filter reads one page of the tables under that name from the server; an empty submit reads the first page again.
+  const listings: string[] = [];
+  page.on('request', (request) => request.method() === 'POST' && request.url().includes('/query?/tables') && listings.push(request.url()));
+  await page.getByLabel('Filter tables and columns').fill('traces.');
+  await page.getByLabel('Filter tables and columns').press('Enter');
+  await expect.poll(() => listings.length).toBe(1);
+  await expect.poll(() => tree.textContent()).not.toContain('logs');
+  expect(await tree.getByRole('treeitem', { name: /spans/ }).count()).toBe(1);
+  await page.getByLabel('Filter tables and columns').fill('');
+  await page.getByLabel('Filter tables and columns').press('Enter');
+  await expect.poll(() => tree.textContent()).toContain('logs');
+  expect(listings).toHaveLength(2);
   await tree.getByRole('treeitem', { name: 'logs' }).click();
   await tree.getByRole('treeitem', { name: /records/ }).click();
   await expect.poll(() => tree.textContent()).toMatch(/records\s*\d+\s*Fields · \d+/);
@@ -5153,6 +5165,11 @@ test('the Query workbench browses the schema, runs one profiled query per Run, a
   await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 1 rows · \w+ · max_rows 100/);
   expect(await page.getByRole('region', { name: 'Query rows' }).textContent()).toMatch(/^RowspansInt64↕\s*13$/);
   expect(await page.getByRole('region', { name: 'Results' }).textContent()).toContain('1 row · 1 column');
+  // The server itself stops at Limit: each span repeated 200 times answers its first 100 rows in one run, not a too-large failure.
+  await page.getByRole('textbox', { name: 'SQL' }).fill('SELECT span_id, unnest(range(200)) AS k FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1 AND start_time_unix_nano < $2');
+  await page.getByRole('textbox', { name: 'SQL' }).press('Control+Enter');
+  await expect.poll(() => page.getByRole('status').textContent(), { timeout: 30_000 }).toMatch(/✓ success · 100 rows · \w+ · max_rows 100/);
+  expect(runs).toHaveLength(3);
 
   // Cancel stops a run in flight and keeps no result.
   await page.route(/\/query\?\/run/, async (route) => {

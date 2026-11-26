@@ -948,3 +948,130 @@ async fn unsaved_definitions_run_in_one_request() {
     .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
 }
+
+/// Reopening a query or chart returns the asset with the query it runs in
+/// one request: a query's own definition, an inline chart's query, and a
+/// pinned chart's exact old query revision after the query moved on. A
+/// reader who may read the chart but no longer the query it pins, an
+/// unknown or unreadable asset, and a dashboard are refused.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
+    let server = start().await;
+    let (_, alice) = user(&server, "rq-alice", &["editor"]).await;
+    let (bob, bob_jwt) = user(&server, "rq-bob", &["viewer"]).await;
+    let q = created(&server, &alice, "q", query(SPANS)).await;
+    let pinned = created(
+        &server,
+        &alice,
+        "pinned",
+        chart(json!({"saved": {"id": q, "revision": 1}}), "n"),
+    )
+    .await;
+    let inline = created(
+        &server,
+        &alice,
+        "inline",
+        chart(json!({"inline": query(SPANS)["spec"]}), "n"),
+    )
+    .await;
+    let d = created(&server, &alice, "d", dashboard(&[(&pinned, 1)])).await;
+    let (status, moved) = send(
+        &server,
+        &alice,
+        Method::PUT,
+        &format!("/v1/analytics/assets/{q}"),
+        Some(json!({"base_revision": 1, "title": "q2", "definition": query(&format!("{SPANS} + 1"))})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let open = |jwt: String, id: String| {
+        let server = &server;
+        async move {
+            send(
+                server,
+                &jwt,
+                Method::GET,
+                &format!("/v1/analytics/assets/{id}/query"),
+                None,
+            )
+            .await
+        }
+    };
+
+    let (status, own) = open(alice.clone(), q.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["asset"]["revision"], 2);
+    assert_eq!(own["query"]["sql"], format!("{SPANS} + 1"));
+    let (status, carried) = open(alice.clone(), inline.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{carried}");
+    assert_eq!(carried["query"]["sql"], SPANS);
+    let (status, resolved) = open(alice.clone(), pinned.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["asset"]["summary"]["id"], pinned);
+    assert_eq!(resolved["asset"]["definition"]["kind"], "chart");
+    assert_eq!(
+        resolved["query"]["sql"], SPANS,
+        "the chart runs the exact revision it pins"
+    );
+    assert_eq!(resolved["query"]["parameters"][0]["name"], "n");
+
+    let (status, dash) = open(alice.clone(), d.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{dash}");
+    assert_eq!(dash["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
+    let (status, unknown) = open(alice.clone(), Uuid::now_v7().to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
+    let (status, _) = open(bob_jwt.clone(), pinned.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "an unreadable chart");
+
+    let grant = json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": true});
+    let (status, shared) = send(
+        &server,
+        &alice,
+        Method::POST,
+        &format!("/v1/analytics/assets/{pinned}/access"),
+        Some(grant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let (status, read) = open(bob_jwt.clone(), pinned.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["query"]["sql"], SPANS);
+
+    let (status, grants) = send(
+        &server,
+        &alice,
+        Method::GET,
+        &format!("/v1/analytics/assets/{q}/access"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grants}");
+    let binding = grants["grants"]
+        .as_array()
+        .expect("grants")
+        .iter()
+        .find(|each| each["subject"]["principal"]["id"] == json!(bob))
+        .and_then(|each| each["binding_id"].as_str())
+        .expect("bob's grant on the query")
+        .to_owned();
+    let (status, _) = send(
+        &server,
+        &alice,
+        Method::DELETE,
+        &format!("/v1/analytics/assets/{q}/access/{binding}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = open(bob_jwt, pinned).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the pinned query is authorized on its own: {refused}"
+    );
+    assert_eq!(refused["details"]["id"], q, "{refused}");
+}

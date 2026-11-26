@@ -1692,6 +1692,7 @@ async fn drive_sql(
                 sql,
                 deadline_ms: Some(STATEMENT_DEADLINE_MS),
                 profile: false,
+                row_limit: None,
             },
         )
         .await?;

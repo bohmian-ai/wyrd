@@ -403,6 +403,7 @@ impl TraceReads {
                 params,
                 deadline_ms: i64::try_from(TRACE_READ_DEADLINE.as_millis()).ok(),
                 profile: false,
+                row_limit: None,
             };
             match query
                 .run_with(request, |batch| {

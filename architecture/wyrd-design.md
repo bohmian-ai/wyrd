@@ -2888,6 +2888,10 @@ projections.
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
   `POST /v1/analytics/dashboards/execute`, so one page load is one request.
+- **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
+  with the query it runs, a saved reference resolved to its pinned revision in
+  the same read; the pinned target is authorized and audited like a direct
+  get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
 
 Access rules live in
 [the security posture](./wyrd-security-posture.md#saved-analytics-access).

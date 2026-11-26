@@ -412,3 +412,74 @@ pub async fn analytics_asset_exists(conn: &mut TenantConn<'_>, id: Uuid) -> Resu
         .fetch_one(&mut **conn.transaction())
         .await?)
 }
+
+/// One asset at its current revision, then each saved query revision that
+/// current revision of a chart pins, each with its own current revision's
+/// text. Both branches are primary-key lookups.
+const ASSET_QUERY_SQL: &str = concat!(
+    "SELECT ",
+    asset_columns!(),
+    ", r.revision, r.title AS revision_title, r.description AS revision_description, \
+       r.definition, r.created_by AS revision_created_by, r.created_at AS revision_created_at, \
+       TRUE AS opened",
+    asset_from!(),
+    " WHERE a.id = $1
+    UNION ALL
+    SELECT ",
+    asset_columns!(),
+    ", p.revision, p.title, p.description, p.definition, p.created_by, p.created_at, FALSE",
+    " FROM wyrd.analytics_assets o
+      JOIN wyrd.analytics_asset_references x
+        ON x.data_tenant_id = o.data_tenant_id AND x.asset_id = o.id
+       AND x.revision = o.current_revision
+      JOIN wyrd.analytics_assets a
+        ON a.data_tenant_id = x.data_tenant_id AND a.id = x.target_id
+      JOIN wyrd.analytics_asset_revisions r
+        ON r.data_tenant_id = a.data_tenant_id AND r.asset_id = a.id
+       AND r.revision = a.current_revision
+      JOIN wyrd.analytics_asset_revisions p
+        ON p.data_tenant_id = x.data_tenant_id AND p.asset_id = x.target_id
+       AND p.revision = x.target_revision
+     WHERE o.id = $1 AND o.kind = 'chart' AND a.kind = 'query'"
+);
+
+/// One asset with one of its revisions in full.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AnalyticsAssetRevisionRow {
+    /// The asset, with its current revision's text.
+    #[sqlx(flatten)]
+    pub asset: AnalyticsAssetRow,
+    /// The revision read: the current one, or the pinned one.
+    pub revision: i32,
+    /// That revision's title.
+    pub revision_title: String,
+    /// That revision's description.
+    pub revision_description: Option<String>,
+    /// That revision's serialized definition.
+    pub definition: Value,
+    /// The account that saved that revision.
+    pub revision_created_by: Uuid,
+    /// When that revision was saved.
+    pub revision_created_at: DateTime<Utc>,
+    /// True for the asset that was opened, false for a query it pins.
+    pub opened: bool,
+}
+
+/// Read one asset at its current revision and, when that revision is a
+/// chart pinning saved query revisions, each pinned query revision, in one
+/// statement.
+///
+/// The opened asset comes first; a missing asset returns no rows. The
+/// caller decides access to every returned asset itself.
+///
+/// # Errors
+/// Returns [`SqlError`] when Postgres rejects the read.
+pub async fn analytics_asset_query(
+    conn: &mut TenantConn<'_>,
+    id: Uuid,
+) -> Result<Vec<AnalyticsAssetRevisionRow>, SqlError> {
+    Ok(sqlx::query_as(ASSET_QUERY_SQL)
+        .bind(id)
+        .fetch_all(&mut **conn.transaction())
+        .await?)
+}

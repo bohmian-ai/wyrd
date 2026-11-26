@@ -2549,6 +2549,7 @@ mod tests {
             params: Vec::new(),
             deadline_ms: None,
             profile: false,
+            row_limit: None,
         }
     }
 

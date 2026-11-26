@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use wyrd_ai::auth::{Operation, Principals, PutRoleRequest};
 
+use wiremock::MockServer;
 use wyrd_ai::Gateway;
 use wyrd_ai::bifrost::BifrostOptions;
 use wyrd_ai::gateway_admin::{
@@ -26,11 +27,11 @@ use wyrd_ai::gateway_admin::{
     GatewayLimit, GatewayLimitSubject, GatewayPolicyTarget, GatewayQuotaMeasure, GatewayQuotaScope,
     UnknownCostPolicy,
 };
-use wyrd_testing::Bootstrap;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::server::WyrdTestServer;
+use wyrd_testing::{Bootstrap, StatementCapture};
 
-use super::{CallAttribution, Inference, declared, stable_account, uid};
+use super::{CallAttribution, Inference, declared, pricing, stable_account_with, uid};
 use crate::support::Deployment;
 
 /// One recorded call's non-content facts.
@@ -256,7 +257,15 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
 /// # Panics
 /// Panics when the Gateway does not answer.
 async fn ask_at(deployment: &Deployment, bearer: &str) -> u16 {
-    reqwest::Client::new()
+    ask_with(deployment, bearer, &[]).await
+}
+
+/// [`ask_at`] with extra request `headers`.
+///
+/// # Panics
+/// Panics when the Gateway does not answer.
+async fn ask_with(deployment: &Deployment, bearer: &str, headers: &[(&str, &str)]) -> u16 {
+    let mut request = reqwest::Client::new()
         .post(format!(
             "{}/v1/chat/completions",
             deployment
@@ -264,7 +273,11 @@ async fn ask_at(deployment: &Deployment, bearer: &str) -> u16 {
                 .base_url()
                 .expect("bound server has a URL")
         ))
-        .bearer_auth(bearer)
+        .bearer_auth(bearer);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
         .json(&json!({
             "model": "openai/gpt-4o",
             "max_completion_tokens": 16,
@@ -542,16 +555,45 @@ async fn gateway_cache_current_authority() {
 
 /// A Service account run as its root attributes cold and warm calls to the
 /// root's Agent alike, and refuses a Card outside the root's graph each time.
+/// Once its key, root, authority, configuration, shared budget usage, Card
+/// attribution and pinned price catalog are warm, a call presenting the key
+/// itself to Gateway ingress under that root issues no SQL statement
+/// anywhere in its request.
 ///
 /// # Panics
-/// Panics when an answer, refusal, or retained attribution differs.
+/// Panics when an answer, refusal, retained attribution, or the warmed
+/// request's statement count differs.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn gateway_cache_root_and_attribution() {
-    let (inference, root, outside, id, key) = stable_account().await;
+    let capture = StatementCapture::installed(&["request"]);
+    let catalog = MockServer::start().await;
+    pricing::serve(&catalog, &pricing::catalog(5, 15)).await;
+    let (inference, root, outside, id, key) = stable_account_with(
+        WyrdTestServer::builder().with_gateway_price_catalog_for_test(
+            format!("{}/prices.json", catalog.uri())
+                .parse()
+                .expect("catalog URL parses"),
+        ),
+    )
+    .await;
+    let gateway = Gateway::connect_with(&inference.deployment.admin())
+        .await
+        .expect("handle connects");
+    let in_force = within_propagation(&true, || async {
+        let status = gateway.status().await.expect("status reads");
+        status.catalog.revision.is_some()
+    })
+    .await;
+    assert!(in_force, "a catalog revision is in force");
+    let stored = gateway
+        .put_governance_policy(&budgeted())
+        .await
+        .expect("governance puts");
+    assert!(stored.catalog_revision.is_some(), "the budget pins it");
+
     let caller = inference.deployment.rooted(&key, &root);
     let (agent, outside) = (uid(&declared(&inference.ask, "ask-agent")), uid(&outside));
-
     for _ in 0..2 {
         let (status, reply) = inference
             .ask_openai_with(&caller, &[("wyrd-card-uid", agent.as_str())])
@@ -562,6 +604,19 @@ async fn gateway_cache_root_and_attribution() {
             .await;
         assert_eq!(refused["error"]["code"], "WYRD_VALA_403_BIFROST_CARD_SCOPE");
     }
+    let root_uid = uid(&root);
+    let ingress = [
+        ("x-wyrd-workload-uid", root_uid.as_str()),
+        ("wyrd-card-uid", agent.as_str()),
+    ];
+    assert_eq!(ask_with(&inference.deployment, &key, &ingress).await, 200);
+    assert!(
+        !capture.take().is_empty(),
+        "the cold exchange's SQL is captured, so an empty capture is meaningful"
+    );
+    assert_eq!(ask_with(&inference.deployment, &key, &ingress).await, 200);
+    assert_eq!(capture.take(), Vec::new(), "a warmed request issues no SQL");
+
     let call = |subject_card_uid: Option<&str>| CallAttribution {
         sub_principal_id: id.clone(),
         act_principal_id: id.clone(),
@@ -571,6 +626,8 @@ async fn gateway_cache_root_and_attribution() {
     let mut expected = vec![
         call(None),
         call(None),
+        call(Some(&agent)),
+        call(Some(&agent)),
         call(Some(&agent)),
         call(Some(&agent)),
     ];

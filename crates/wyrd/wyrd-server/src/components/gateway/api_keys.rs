@@ -64,8 +64,7 @@ struct CachedToken {
     rooted: bool,
 }
 
-/// One completed exchange, shared by every identical miss waiting on it.
-#[derive(Clone)]
+/// One completed exchange, as its initializer publishes it.
 struct Exchanged {
     /// The minted Wyrd access token.
     token: SecretString,
@@ -120,8 +119,9 @@ pub(crate) struct GatewayApiKeys {
     /// Tokens and eviction fences, behind one short synchronous lock; no
     /// await happens under it.
     tokens: Mutex<Tokens>,
-    /// The exchange in flight for each entry.
-    flights: Flights<[u8; 32], Result<Exchanged, WyrdError>>,
+    /// The exchange in flight for each entry, shared as the token it
+    /// published, or `None` when it may not serve.
+    flights: Flights<[u8; 32], Result<Option<SecretString>, WyrdError>>,
 }
 
 impl Default for GatewayApiKeys {
@@ -228,10 +228,14 @@ impl GatewayApiKeys {
     /// it but is never reusable. `exchange` yields the minted token and its
     /// lifetime; `verify` yields the caller's bearer and the token's tenant.
     ///
-    /// An exchange that began before an eviction applying to its tenant is
-    /// not served: its callers exchange again under the current epoch, as
-    /// they do for a shared token that expired before they verified it. The
-    /// caller's deadline bounds those repeats.
+    /// The exchange's initializer first rechecks memory, so a call that
+    /// missed just as another exchange was cached reuses that token, and
+    /// caches its own token before the flight ends, so no later miss can
+    /// start a second exchange for a token already minted. An exchange that
+    /// began before an eviction applying to its tenant, or whose token
+    /// expired before it completed, is not served: its callers exchange
+    /// again under the current epoch. The caller's deadline bounds those
+    /// repeats.
     ///
     /// # Errors
     /// Returns the error of `exchange`, or of `verify` for the minted token.
@@ -254,24 +258,33 @@ impl GatewayApiKeys {
             }
             // Boxed: only a miss allocates, and the exchange is too large a
             // future to hold inline in every ingress request.
-            let exchanged = Box::pin(self.flights.share(entry, async {
+            let shared = Box::pin(self.flights.share(entry, async {
+                if let Some(token) = self.get(entry, clock())
+                    && verify(token.clone()).is_ok()
+                {
+                    return Ok(Some(token));
+                }
                 let epoch = self.tokens().epoch;
                 let origin = clock();
                 let (token, lifetime) = exchange().await?;
-                Ok(Exchanged {
+                let exchanged = Exchanged {
                     token,
                     deadline: origin + TOKEN_REUSE.min(lifetime),
                     expires: origin + lifetime,
                     epoch,
-                })
+                };
+                let now = clock();
+                if now >= exchanged.expires {
+                    return Ok(None);
+                }
+                let (_, tenant) = verify(exchanged.token.clone())?;
+                Ok(self
+                    .insert(entry, &exchanged, tenant, rooted, now)
+                    .then_some(exchanged.token))
             }))
             .await?;
-            if clock() >= exchanged.expires {
-                continue;
-            }
-            let (principal, tenant) = verify(exchanged.token.clone())?;
-            if self.insert(entry, &exchanged, tenant, rooted, clock()) {
-                return Ok(principal);
+            if let Some(token) = shared {
+                return verify(token).map(|(principal, _)| principal);
             }
         }
     }
@@ -574,14 +587,13 @@ mod tests {
 
     /// Runs one authentication of `key` under `root` through `cache`, whose
     /// exchange counts itself in `exchanges` and completes once `release`
-    /// is notified, minting `token`.
+    /// is notified, minting `jwt-<n>` as the `n`th exchange.
     fn authenticate(
         cache: &Arc<GatewayApiKeys>,
         key: &'static str,
         root: Option<&CardUid>,
         exchanges: &Arc<AtomicUsize>,
         release: &Arc<Notify>,
-        token: &'static str,
     ) -> tokio::task::JoinHandle<Result<String, WyrdError>> {
         let (cache, exchanges, release) = (
             Arc::clone(cache),
@@ -594,9 +606,9 @@ mod tests {
             let exchange = || {
                 let (exchanges, release) = (Arc::clone(&exchanges), Arc::clone(&release));
                 async move {
-                    exchanges.fetch_add(1, Ordering::SeqCst);
+                    let n = exchanges.fetch_add(1, Ordering::SeqCst) + 1;
                     release.notified().await;
-                    Ok((secret(token), Duration::from_secs(3600)))
+                    Ok((secret(&format!("jwt-{n}")), Duration::from_secs(3600)))
                 }
             };
             let verify = |token: SecretString| Ok((token.expose_secret().to_owned(), tenant()));
@@ -608,7 +620,8 @@ mod tests {
 
     /// Concurrent misses of one key share one exchange, a different key or
     /// root exchanges on its own, and the next call is a hit that exchanges
-    /// nothing.
+    /// nothing; a call whose lookup missed just before another exchange
+    /// cached its token reuses that token instead of exchanging again.
     ///
     /// # Panics
     /// Panics when identical misses exchange more than once, distinct
@@ -619,57 +632,103 @@ mod tests {
         let exchanges = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
         let root = CardUid::new("01890a5d-ac96-774b-bcce-b302099a8057").expect("static uid");
-        let run = |key, root| authenticate(&cache, key, root, &exchanges, &release, "jwt");
+        let run = |key, root| authenticate(&cache, key, root, &exchanges, &release);
+        let served = |call: tokio::task::JoinHandle<Result<String, WyrdError>>| async {
+            call.await.expect("joined").expect("served")
+        };
 
         let same: Vec<_> = (0..4).map(|_| run("wyrd_sk_same", None)).collect();
         let (other, rooted) = (run("wyrd_sk_else", None), run("wyrd_sk_same", Some(&root)));
         until(|| exchanges.load(Ordering::SeqCst) == 3).await;
         release.notify_waiters();
-        for call in same.into_iter().chain([other, rooted]) {
-            assert_eq!(call.await.expect("joined").expect("served"), "jwt");
+        let mut tokens = Vec::new();
+        for call in same {
+            tokens.push(served(call).await);
         }
+        tokens.dedup();
+        assert_eq!(tokens.len(), 1, "identical misses share one token");
+        let (other, rooted) = (served(other).await, served(rooted).await);
+        assert!(other != tokens[0] && rooted != tokens[0] && other != rooted);
         assert_eq!(
             exchanges.load(Ordering::SeqCst),
             3,
             "one exchange per key and root"
         );
 
-        let hit = run("wyrd_sk_same", None)
-            .await
-            .expect("joined")
-            .expect("hit");
-        assert_eq!(hit, "jwt");
+        let hit = served(run("wyrd_sk_same", None)).await;
+        assert_eq!(hit, tokens[0]);
         assert_eq!(
             exchanges.load(Ordering::SeqCst),
             3,
             "a hit exchanges nothing"
         );
+
+        let (late, now, reads) = (entry("wyrd_sk_late"), Instant::now(), Cell::new(0));
+        let clock = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                put(&cache, late, "jwt-filled", Duration::from_secs(3600), now);
+            }
+            now
+        };
+        let exchanged = Cell::new(false);
+        let exchange = {
+            let exchanged = &exchanged;
+            move || async move {
+                exchanged.set(true);
+                Ok((secret("jwt-exchanged"), Duration::from_secs(3600)))
+            }
+        };
+        let verify = |token: SecretString| Ok((token.expose_secret().to_owned(), tenant()));
+        let joined = cache
+            .reuse_or_exchange(late, false, clock, verify, exchange)
+            .await
+            .expect("served");
+        assert_eq!(
+            joined, "jwt-filled",
+            "a call that missed just before a fill reuses it"
+        );
+        assert!(!exchanged.get(), "and exchanges nothing");
     }
 
     /// A committed credential or scope change of the tenant, delivered as
     /// its authorization notification, evicts its exchanged tokens, so the
-    /// next call exchanges again and later calls hit that fresh token.
+    /// next call exchanges again. An eviction delivered while that exchange
+    /// is still pending makes its token obsolete: it is neither served nor
+    /// cached, and its waiters together with a caller arriving after the
+    /// eviction share one successor exchange whose token later calls hit.
     ///
     /// # Panics
-    /// Panics when an evicted token serves or the fresh one is not cached.
+    /// Panics when an evicted or obsolete token serves, or the successor is
+    /// not shared or cached.
     #[tokio::test]
     async fn gateway_cache_exchange_generation() {
         let cache = Arc::new(GatewayApiKeys::default());
         let exchanges = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
-        let run = |token| authenticate(&cache, "wyrd_sk_key", None, &exchanges, &release, token);
-        let first = run("jwt-before");
+        let run = || authenticate(&cache, "wyrd_sk_key", None, &exchanges, &release);
+        let first = run();
         until(|| exchanges.load(Ordering::SeqCst) == 1).await;
         release.notify_one();
-        assert_eq!(first.await.expect("joined").expect("served"), "jwt-before");
+        assert_eq!(first.await.expect("joined").expect("served"), "jwt-1");
 
         cache.evict_tenant(tenant(), false);
-        let fresh = run("jwt-after");
+        let waiting = [run(), run()];
         until(|| exchanges.load(Ordering::SeqCst) == 2).await;
+        cache.evict_tenant(tenant(), false);
+        let current = run();
         release.notify_one();
-        assert_eq!(fresh.await.expect("joined").expect("served"), "jwt-after");
-        let hit = run("jwt-unused").await.expect("joined").expect("hit");
-        assert_eq!(hit, "jwt-after", "later calls hit the fresh token");
-        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+        until(|| exchanges.load(Ordering::SeqCst) == 3).await;
+        release.notify_one();
+        for call in waiting.into_iter().chain([current]) {
+            assert_eq!(
+                call.await.expect("joined").expect("served"),
+                "jwt-3",
+                "the obsolete jwt-2 never serves"
+            );
+        }
+        let hit = run().await.expect("joined").expect("hit");
+        assert_eq!(hit, "jwt-3", "later calls hit the successor");
+        assert_eq!(exchanges.load(Ordering::SeqCst), 3);
     }
 }

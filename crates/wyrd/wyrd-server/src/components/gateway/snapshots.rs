@@ -45,7 +45,8 @@ use secrecy::SecretString;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 use wyrd_gateway::{
-    CredentialError, GatewayTenantSnapshot, ManagedSecretBinding, ManagedSecretPreparation,
+    CredentialError, GatewayCredentialSource, GatewayTenantSnapshot, ManagedSecretBinding,
+    ManagedSecretPreparation,
 };
 use wyrd_kms::{KmsError, WyrdKms};
 use wyrd_runtime::Flights;
@@ -314,6 +315,14 @@ impl Entries {
     }
 }
 
+/// One tenant configuration load as its waiters share it: the snapshot and
+/// whether it was cached.
+type TenantFill = Result<(Arc<GatewayTenantSnapshot>, bool), WyrdError>;
+
+/// The metadata read in flight for each tenant, key and fence, shared with
+/// whether its answer is current: kept, or read while not listening.
+type SlotLoads<K, T> = Flights<(DataTenantId, K, u64), Result<(T, bool), WyrdError>>;
+
 /// Tenant-keyed cache of gateway snapshots; see the module docs for when it
 /// serves and how much it retains.
 // ponytail: bounded by tenant count, not bytes; charge each snapshot's size
@@ -327,8 +336,10 @@ pub struct GatewaySnapshots {
     prepare: Notify,
     /// Whether the listener is live, for waiters.
     live: watch::Sender<bool>,
-    /// The miss load in flight for each tenant; see [`Flights`].
-    loads: Flights<DataTenantId, Result<Arc<GatewayTenantSnapshot>, WyrdError>>,
+    /// The configuration load in flight for each tenant and the generation
+    /// it began under, shared by cold calls and reloads with whether it was
+    /// cached; see [`Self::share`].
+    loads: Flights<(DataTenantId, Option<u64>), TenantFill>,
     /// Facade that opens managed secrets; `None` without `[kms]`, which
     /// completes each one as unavailable.
     kms: Option<Arc<WyrdKms>>,
@@ -341,13 +352,13 @@ pub struct GatewaySnapshots {
     /// Price catalog revisions a load resolves a pinned revision from.
     catalogs: Arc<GatewayPriceCatalogs>,
     /// The Card-kind read in flight for each tenant, UID and fence.
-    kind_loads: Flights<(DataTenantId, uuid::Uuid, u64), Result<Option<CardKind>, WyrdError>>,
+    kind_loads: SlotLoads<uuid::Uuid, Option<CardKind>>,
     /// The batch input file read in flight for each tenant, file and fence.
-    file_loads: Flights<(DataTenantId, Uuid, u64), Result<Option<GatewayBatchFileRow>, WyrdError>>,
+    file_loads: SlotLoads<Uuid, Option<GatewayBatchFileRow>>,
     /// The batch read in flight for each tenant, batch and fence.
-    batch_loads: Flights<(DataTenantId, Uuid, u64), Result<Option<GatewayBatchRow>, WyrdError>>,
+    batch_loads: SlotLoads<Uuid, Option<GatewayBatchRow>>,
     /// The batch list read in flight for each tenant, page and fence.
-    page_loads: Flights<(DataTenantId, BatchPage, u64), Result<Vec<GatewayBatchRow>, WyrdError>>,
+    page_loads: SlotLoads<BatchPage, Vec<GatewayBatchRow>>,
 }
 
 impl Default for GatewaySnapshots {
@@ -404,8 +415,9 @@ impl GatewaySnapshots {
     /// Calls missing the same tenant at once share one load and its result,
     /// so a cold cache reads each tenant once rather than once per call. A
     /// failed load is shared by the calls waiting on it and not kept, so the
-    /// next miss loads again. A load that raced an invalidation is returned
-    /// but not cached, as [`Self::insert`] decides.
+    /// next miss loads again. A load that raced an invalidation is never
+    /// returned: its callers join the load of the current generation, which
+    /// the caller's deadline bounds; see [`Self::share`].
     ///
     /// The caller waits on this load, so it opens managed secrets itself
     /// only with a local facade, which waits on no external service. With a
@@ -425,31 +437,57 @@ impl GatewaySnapshots {
         if let Some(snapshot) = self.cached(tenant) {
             return Ok(snapshot);
         }
-        let local = self
-            .kms
-            .as_deref()
-            .is_none_or(|kms| kms.backend().is_local());
         // Boxed: only a miss allocates, and the load is too large a future
         // to hold inline in every caller.
-        Box::pin(self.share(tenant, async {
-            let (snapshot, preparations) =
-                load_snapshot(postgres, config, tenant, &self.catalogs).await?;
-            if local {
-                for preparation in &preparations {
-                    self.open(preparation).await;
-                }
-            } else if !preparations.is_empty() {
-                self.entries().preparations.extend(preparations);
-                self.prepare.notify_one();
-            }
-            Ok(snapshot)
-        }))
-        .await
+        Box::pin(self.share(tenant, false, move || self.load(postgres, config, tenant)))
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
-    /// Runs `load` as `tenant`'s one miss load unless a load for it is
-    /// already in flight, whose result this call then shares, and caches a
-    /// loaded snapshot as [`Self::insert`] decides.
+    /// Loads `tenant`'s committed configuration from `postgres` with
+    /// `config`'s bindings and starts its managed secrets' preparation:
+    /// opened here with a local facade, queued for background preparation
+    /// with a remote one.
+    ///
+    /// # Errors
+    /// Returns the load's error, such as `ServiceUnavailable` when storage
+    /// fails.
+    async fn load(
+        &self,
+        postgres: &wyrd_sql::WyrdPostgres,
+        config: &GatewayConfig,
+        tenant: DataTenantId,
+    ) -> Result<GatewayTenantSnapshot, WyrdError> {
+        let (snapshot, preparations) =
+            load_snapshot(postgres, config, tenant, &self.catalogs).await?;
+        if self
+            .kms
+            .as_deref()
+            .is_none_or(|kms| kms.backend().is_local())
+        {
+            for preparation in &preparations {
+                self.open(preparation).await;
+            }
+        } else if !preparations.is_empty() {
+            self.entries().preparations.extend(preparations);
+            self.prepare.notify_one();
+        }
+        Ok(snapshot)
+    }
+
+    /// Runs `load` as `tenant`'s one load of the current generation unless
+    /// one is already in flight, whose result this call then shares, and
+    /// returns its snapshot with whether [`Self::insert`] cached it.
+    ///
+    /// The load caches its snapshot before its flight ends, so a call that
+    /// joins late shares a snapshot that already serves. A call that is not
+    /// `fresh` first rechecks memory inside the flight, so a miss racing a
+    /// completed fill shares that fill rather than loading again; a reload is
+    /// `fresh`, because it is owed changed configuration the cached
+    /// snapshot predates, and makes one attempt. Any other call whose load
+    /// raced an invalidation joins the next generation's load instead of
+    /// returning the obsolete snapshot. Loads are keyed by generation, so a
+    /// call never joins a load begun before an invalidation it observed.
     ///
     /// The in-flight entry lives only while a call participates in it: it
     /// is removed once its load ends, and when its last participant stops
@@ -459,20 +497,25 @@ impl GatewaySnapshots {
     ///
     /// # Errors
     /// Returns the shared load's error.
-    async fn share(
-        &self,
-        tenant: DataTenantId,
-        load: impl Future<Output = Result<GatewayTenantSnapshot, WyrdError>>,
-    ) -> Result<Arc<GatewayTenantSnapshot>, WyrdError> {
-        self.loads
-            .share(tenant, async {
-                if let Some(snapshot) = self.cached(tenant) {
-                    return Ok(snapshot);
-                }
-                let generation = self.fill_generation();
-                Ok(self.insert(tenant, generation, load.await?).0)
-            })
-            .await
+    async fn share<F>(&self, tenant: DataTenantId, fresh: bool, load: impl Fn() -> F) -> TenantFill
+    where
+        F: Future<Output = Result<GatewayTenantSnapshot, WyrdError>>,
+    {
+        loop {
+            let generation = self.fill_generation();
+            let (snapshot, cached) = self
+                .loads
+                .share((tenant, generation), async {
+                    if !fresh && let Some(snapshot) = self.cached(tenant) {
+                        return Ok((snapshot, true));
+                    }
+                    Ok(self.insert(tenant, generation, load().await?))
+                })
+                .await?;
+            if cached || fresh || generation.is_none() {
+                return Ok((snapshot, cached));
+            }
+        }
     }
 
     /// Opens `preparation`'s envelope, sharing the key-service request with
@@ -586,11 +629,13 @@ impl GatewaySnapshots {
             && entries.preparing == 0
     }
 
-    /// Loads `tenant`'s snapshot from `postgres` with `config`'s bindings,
-    /// opening its managed secrets, and installs it; see [`Self::install`]
-    /// for what a load that does not install leaves behind.
+    /// Loads `tenant`'s snapshot from `postgres` with `config`'s bindings
+    /// and installs it, sharing the load of the same generation with cold
+    /// calls of the tenant; see [`Self::install`] for what a load that does
+    /// not install leaves behind.
     ///
-    /// This background owner is where a remote facade's waits belong. A
+    /// This background owner is where a remote facade's waits belong: it
+    /// waits until the installed snapshot's managed secrets are prepared. A
     /// managed secret that fails to open retryably is installed completed
     /// with [`CredentialError::Pending`], so every other credential serves,
     /// and the tenant stays queued until a load prepares it.
@@ -606,19 +651,30 @@ impl GatewaySnapshots {
         config: &GatewayConfig,
         tenant: DataTenantId,
     ) -> Result<bool, WyrdError> {
-        let Some(generation) = self.fill_generation() else {
+        if self.fill_generation().is_none() {
             return Ok(false);
-        };
-        let loaded = load_snapshot(postgres, config, tenant, &self.catalogs).await;
-        let mut retry = false;
-        if let Ok((_, preparations)) = &loaded {
-            let opens = preparations
-                .iter()
-                .map(|preparation| self.open(preparation));
-            retry = futures_util::future::join_all(opens).await.contains(&true);
         }
-        let cached = self.install(tenant, generation, loaded.map(|(snapshot, _)| snapshot))?;
-        if retry {
+        let loaded =
+            Box::pin(self.share(tenant, true, move || self.load(postgres, config, tenant))).await;
+        let installed = loaded
+            .as_ref()
+            .ok()
+            .map(|(snapshot, _)| Arc::clone(snapshot));
+        let cached = self.install(tenant, loaded.map(|(_, cached)| cached))?;
+        let waits = installed.iter().flat_map(|snapshot| {
+            snapshot
+                .credentials
+                .iter()
+                .filter_map(|credential| match &credential.source {
+                    GatewayCredentialSource::ManagedSecret { secret } => Some(secret.wait()),
+                    _ => None,
+                })
+        });
+        let prepared = futures_util::future::join_all(waits).await;
+        if prepared
+            .iter()
+            .any(|result| matches!(result, Err(CredentialError::Pending)))
+        {
             self.requeue(tenant);
             return Err(WyrdError::ServiceUnavailable {
                 message: "gateway managed secret preparation is unavailable".to_owned(),
@@ -628,7 +684,7 @@ impl GatewaySnapshots {
         Ok(cached)
     }
 
-    /// Installs one reload of `tenant` that started under `generation`,
+    /// Records one reload of `tenant` whose load was `cached` or failed,
     /// keeping the reload owed until a current load installs.
     ///
     /// A load raced by any invalidation is not cached and queues `tenant`
@@ -643,12 +699,10 @@ impl GatewaySnapshots {
     fn install(
         &self,
         tenant: DataTenantId,
-        generation: u64,
-        loaded: Result<GatewayTenantSnapshot, WyrdError>,
+        cached: Result<bool, WyrdError>,
     ) -> Result<bool, WyrdError> {
-        match loaded {
-            Ok(snapshot) => {
-                let cached = self.insert(tenant, Some(generation), snapshot).1;
+        match cached {
+            Ok(cached) => {
                 if !cached {
                     self.requeue(tenant);
                 }
@@ -770,7 +824,7 @@ impl GatewaySnapshots {
     /// Only existence and kind are kept, never a permission verdict. An
     /// insert, update or delete of the Card, or any Card notification for the
     /// tenant, drops the tenant's answers, and a read that began before such
-    /// a drop is returned to its waiters but not kept.
+    /// a drop is neither kept nor returned: its waiters read again.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when storage is unavailable and the
@@ -789,7 +843,7 @@ impl GatewaySnapshots {
             &self.kind_loads,
             key,
             |slots| &mut slots.kinds,
-            async {
+            move || async move {
                 let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
                 let kind = match get_card_by_uid(&mut conn, uid).await {
                     Ok(row) => Some(row.kind),
@@ -815,7 +869,7 @@ impl GatewaySnapshots {
         tenant: DataTenantId,
         file_id: Uuid,
     ) -> Result<Option<GatewayBatchFileRow>, WyrdError> {
-        let read = async {
+        let read = move || async move {
             let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
             let row = gateway_batch_file(&mut conn, file_id)
                 .await
@@ -847,7 +901,7 @@ impl GatewaySnapshots {
         tenant: DataTenantId,
         batch_id: Uuid,
     ) -> Result<Option<GatewayBatchRow>, WyrdError> {
-        let read = async {
+        let read = move || async move {
             let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
             let row = gateway_batch(&mut conn, batch_id)
                 .await
@@ -879,7 +933,7 @@ impl GatewaySnapshots {
         tenant: DataTenantId,
         page: &BatchPage,
     ) -> Result<Vec<GatewayBatchRow>, WyrdError> {
-        let read = async {
+        let read = move || async move {
             let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
             let rows = gateway_batches(
                 &mut conn,
@@ -914,45 +968,68 @@ impl GatewaySnapshots {
     }
 
     /// The answer `tenant`'s `domain` slot that `slot` selects holds under
-    /// `key`: memory while `domain`'s listener is live, otherwise `read`,
-    /// which concurrent misses of the same key and fence share and which
-    /// fills the slot unless an invalidation began after the miss.
+    /// `key`: memory while `domain`'s listener is live, otherwise one `read`
+    /// that concurrent misses of the same key and fence share.
+    ///
+    /// The read rechecks memory inside its flight and keeps its answer
+    /// before the flight ends, so a miss that joins late shares an answer
+    /// that already serves. A read that an invalidation fenced is neither
+    /// kept nor returned: its callers miss again under the new fence and
+    /// join that read, which the caller's deadline bounds.
     ///
     /// # Errors
     /// Returns the error of `read`, shared only with the calls waiting on it.
-    async fn slot<K, T>(
+    async fn slot<K, T, F>(
         &self,
         tenant: DataTenantId,
         domain: Domain,
-        loads: &Flights<(DataTenantId, K, u64), Result<T, WyrdError>>,
+        loads: &SlotLoads<K, T>,
         key: K,
         slot: fn(&mut TenantSlots) -> &mut LruCache<K, T>,
-        read: impl Future<Output = Result<T, WyrdError>>,
+        read: impl Fn() -> F,
     ) -> Result<T, WyrdError>
     where
         K: Eq + std::hash::Hash + Clone,
         T: Clone,
+        F: Future<Output = Result<T, WyrdError>>,
     {
-        let (hit, fence) = {
-            let mut entries = self.entries();
-            let hit = self.slot_get(&mut entries, tenant, domain, |slots| {
+        let hit = |entries: &mut Entries| {
+            self.slot_get(entries, tenant, domain, |slots| {
                 slot(slots).get(&key).cloned()
-            });
-            (hit, entries.slot_fence(tenant, domain))
-        };
-        if let Some(hit) = hit {
-            return Ok(hit);
-        }
-        loads
-            .share((tenant, key.clone(), fence), async {
-                let value = read.await?;
-                let mut entries = self.entries();
-                if self.slot_current(&mut entries, tenant, domain, fence) {
-                    bounded_put(slot(entries.tenant_slots(tenant)), key, value.clone());
-                }
-                Ok(value)
             })
-            .await
+        };
+        loop {
+            let fence = {
+                let mut entries = self.entries();
+                if let Some(hit) = hit(&mut entries) {
+                    return Ok(hit);
+                }
+                entries.slot_fence(tenant, domain)
+            };
+            // Boxed: only a miss allocates, and the read is too large a
+            // future to hold inline in every caller.
+            let (value, current) = Box::pin(loads.share((tenant, key.clone(), fence), async {
+                if let Some(hit) = hit(&mut self.entries()) {
+                    return Ok((hit, true));
+                }
+                let value = read().await?;
+                let mut entries = self.entries();
+                let live = entries.slot_live(domain);
+                let current = entries.slot_fence(tenant, domain) == fence;
+                if live && current {
+                    bounded_put(
+                        slot(entries.tenant_slots(tenant)),
+                        key.clone(),
+                        value.clone(),
+                    );
+                }
+                Ok((value, current || !live))
+            }))
+            .await?;
+            if current {
+                return Ok(value);
+            }
+        }
     }
 
     /// The answer `read` finds in `tenant`'s slots, served only while
@@ -968,18 +1045,6 @@ impl GatewaySnapshots {
             return None;
         }
         entries.slots.get_mut(&tenant).and_then(read)
-    }
-
-    /// Whether a `domain` fill for `tenant` that began under `fence` may
-    /// still be kept: its listener is live and nothing invalidated it since.
-    fn slot_current(
-        &self,
-        entries: &mut Entries,
-        tenant: DataTenantId,
-        domain: Domain,
-        fence: u64,
-    ) -> bool {
-        entries.slot_live(domain) && entries.slot_fence(tenant, domain) == fence
     }
 
     /// Applies a Card notification `<tenant>|<card uid>`, or `<tenant>`, by
@@ -1089,6 +1154,18 @@ mod tests {
         assert_eq!(cache.reloads().await.len(), 2, "forgotten tenants reload");
     }
 
+    /// Records one reload of `tenant` that loaded `loaded` under
+    /// `generation`, as [`GatewaySnapshots::reload`] does after its load.
+    fn installed(
+        cache: &GatewaySnapshots,
+        tenant: DataTenantId,
+        generation: u64,
+        loaded: Result<GatewayTenantSnapshot, WyrdError>,
+    ) -> Result<bool, WyrdError> {
+        let cached = loaded.map(|snapshot| cache.insert(tenant, Some(generation), snapshot).1);
+        cache.install(tenant, cached)
+    }
+
     /// A reload fenced by another tenant's invalidation stays queued and
     /// installs on its next attempt without another edit, and a failed load
     /// forgets only that tenant's snapshot and stays queued until a load
@@ -1111,7 +1188,7 @@ mod tests {
         let started = cache.fill_generation().expect("listening");
         cache.invalidate(&b.as_uuid().to_string());
         assert_eq!(
-            cache.install(a, started, Ok(snapshot())).ok(),
+            installed(&cache, a, started, Ok(snapshot())).ok(),
             Some(false),
             "a fenced load is not cached"
         );
@@ -1121,7 +1198,7 @@ mod tests {
         both.sort();
         assert_eq!(owed, both, "the fenced reload stays queued beside b");
         let retry = cache.fill_generation().expect("listening");
-        assert_eq!(cache.install(a, retry, Ok(snapshot())).ok(), Some(true));
+        assert_eq!(installed(&cache, a, retry, Ok(snapshot())).ok(), Some(true));
         assert!(
             !Arc::ptr_eq(&cache.cached(a).expect("a serves"), &obsolete),
             "the retry replaces the obsolete snapshot"
@@ -1132,12 +1209,15 @@ mod tests {
             message: "storage is down".to_owned(),
             details: serde_json::json!({}),
         };
-        assert!(cache.install(a, failing, Err(failure)).is_err());
+        assert!(installed(&cache, a, failing, Err(failure)).is_err());
         assert!(cache.cached(a).is_none(), "a failed reload stops serving");
         assert!(cache.cached(b).is_some(), "other tenants keep serving");
         assert_eq!(cache.reloads().await, vec![a], "the failed reload is owed");
         let recovered = cache.fill_generation().expect("listening");
-        assert_eq!(cache.install(a, recovered, Ok(snapshot())).ok(), Some(true));
+        assert_eq!(
+            installed(&cache, a, recovered, Ok(snapshot())).ok(),
+            Some(true)
+        );
         assert!(cache.cached(a).is_some(), "recovery serves again");
     }
 
@@ -1169,7 +1249,10 @@ mod tests {
             cache.invalidate(&DataTenantId::new_v7().as_uuid().to_string());
         }
 
-        assert_eq!(cache.install(a, started, Ok(snapshot())).ok(), Some(false));
+        assert_eq!(
+            installed(&cache, a, started, Ok(snapshot())).ok(),
+            Some(false)
+        );
         assert!(cache.cached(a).is_none(), "a fenced reload is not lost");
         cache.invalidate(&b.as_uuid().to_string());
         assert!(cache.cached(b).is_none(), "an invalidation is not lost");
@@ -1177,7 +1260,7 @@ mod tests {
         assert_eq!(cache.reloads().await.len(), CACHE_TENANTS.get());
 
         let retry = cache.fill_generation().expect("listening");
-        assert_eq!(cache.install(a, retry, Ok(snapshot())).ok(), Some(true));
+        assert_eq!(installed(&cache, a, retry, Ok(snapshot())).ok(), Some(true));
         assert!(cache.cached(a).is_some(), "a recovers to current policy");
     }
 
@@ -1198,13 +1281,16 @@ mod tests {
                 let (cache, loads, release) =
                     (Arc::clone(&cache), Arc::clone(&loads), Arc::clone(&release));
                 tokio::spawn(async move {
+                    let (loads, release) = (&loads, &release);
+                    let load = move || async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
+                        Ok(snapshot())
+                    };
                     cache
-                        .share(tenant, async {
-                            loads.fetch_add(1, Ordering::SeqCst);
-                            release.notified().await;
-                            Ok(snapshot())
-                        })
+                        .share(tenant, false, load)
                         .await
+                        .map(|(snapshot, _)| snapshot)
                 })
             })
             .collect();
@@ -1229,6 +1315,59 @@ mod tests {
                 .is_some_and(|hit| Arc::ptr_eq(&hit, &shared[0])),
             "it serves warm"
         );
+    }
+
+    /// A cold load overtaken by its tenant's invalidation is never
+    /// returned: the waiting call joins the next generation's load and gets
+    /// that current snapshot, which is cached. A call that missed memory but
+    /// joins only after a fill completed shares the cached fill and loads
+    /// nothing.
+    ///
+    /// # Panics
+    /// Panics when the obsolete load is returned or cached, the successor is
+    /// not cached, or the late call loads again.
+    #[tokio::test]
+    async fn gateway_cache_snapshot_supersession() {
+        let cache = GatewaySnapshots::default();
+        cache.reset(true);
+        let tenant = DataTenantId::new_v7();
+        let (loads, started, release) = (AtomicUsize::new(0), Notify::new(), Notify::new());
+        let (loads, started, release) = (&loads, &started, &release);
+        let load = move || async move {
+            let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                started.notify_one();
+                release.notified().await;
+            }
+            let mut loaded = snapshot();
+            loaded.capture.version = NonZeroU64::new(n as u64).expect("non-zero");
+            Ok(loaded)
+        };
+        let change = async {
+            started.notified().await;
+            cache.invalidate(&tenant.as_uuid().to_string());
+            release.notify_one();
+        };
+        let (filled, ()) = tokio::join!(cache.share(tenant, false, load), change);
+        let (current, cached) = filled.expect("loads");
+        assert_eq!(
+            current.capture.version.get(),
+            2,
+            "the successor, not the obsolete load"
+        );
+        assert!(cached);
+        assert!(
+            cache
+                .cached(tenant)
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &current))
+        );
+
+        let (late, _) = cache.share(tenant, false, load).await.expect("shares");
+        assert!(
+            Arc::ptr_eq(&late, &current),
+            "the late call shares the fill"
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "and loads nothing");
     }
 
     /// Managed secrets a miss load queued complete through background
@@ -1312,6 +1451,8 @@ mod tests {
 
 #[cfg(test)]
 mod pg_tests {
+    use std::sync::Arc;
+
     use serde_json::json;
     use tracing::Instrument as _;
     use wyrd_dev_fixtures::pg::PgFixture;
@@ -1320,6 +1461,62 @@ mod pg_tests {
     use wyrd_testing::StatementCapture;
 
     use super::{GatewaySnapshots, SNAPSHOT_CHANNEL};
+
+    /// A queued reload and a cold call of the same tenant share one
+    /// configuration read, and a reload owed by an invalidation reads the
+    /// committed configuration even though an older snapshot still serves.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, the reload and the cold call read
+    /// more than once, or the owed reload is served from memory.
+    #[tokio::test]
+    async fn gateway_cache_snapshot_reload() {
+        let capture = StatementCapture::installed(&["gateway_cache"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let postgres = fixture.wyrd_postgres().clone();
+        let tenant = fixture.data_tenant_id();
+        let config = crate::config::GatewayConfig::default();
+        let cache = GatewaySnapshots::default();
+        cache.reset(true);
+        capture.take();
+
+        let (cold, reloaded) = async {
+            tokio::join!(
+                cache.load_through(&postgres, &config, tenant),
+                cache.reload(&postgres, &config, tenant),
+            )
+        }
+        .instrument(tracing::info_span!("gateway_cache_snapshot"))
+        .await;
+        let reads = capture.take_touching(&["gateway_provider_deployments"]);
+        assert_eq!(reads.len(), 1, "one read serves both: {reads:?}");
+        assert!(reloaded.expect("reloads"));
+        let served = cold.expect("loads");
+        assert!(
+            cache
+                .cached(tenant)
+                .is_some_and(|hit| Arc::ptr_eq(&hit, &served))
+        );
+
+        cache.invalidate(&tenant.as_uuid().to_string());
+        assert!(
+            cache.cached(tenant).is_some(),
+            "the old snapshot still serves"
+        );
+        let reloaded = cache
+            .reload(&postgres, &config, tenant)
+            .instrument(tracing::info_span!("gateway_cache_snapshot"))
+            .await;
+        assert!(reloaded.expect("reloads"));
+        let reads = capture.take_touching(&["gateway_provider_deployments"]);
+        assert_eq!(reads.len(), 1, "the owed reload reads: {reads:?}");
+        assert!(
+            cache
+                .cached(tenant)
+                .is_some_and(|hit| !Arc::ptr_eq(&hit, &served)),
+            "the reload replaced the older snapshot"
+        );
+    }
 
     /// Concurrent misses of one batch read its row once, a warm read issues
     /// no SQL, and a batch change committed on another connection reaches

@@ -26,7 +26,7 @@ use super::Inference;
 
 /// A genai-prices document pricing OpenAI `gpt-4o` per million input and
 /// output tokens.
-fn catalog(input_mtok: u32, output_mtok: u32) -> String {
+pub(super) fn catalog(input_mtok: u32, output_mtok: u32) -> String {
     json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
         {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
          "prices": {"input_mtok": input_mtok, "output_mtok": output_mtok}}
@@ -35,7 +35,7 @@ fn catalog(input_mtok: u32, output_mtok: u32) -> String {
 }
 
 /// Serve only `document` from `catalog` from now on.
-async fn serve(catalog: &MockServer, document: &str) {
+pub(super) async fn serve(catalog: &MockServer, document: &str) {
     catalog.reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(document.to_owned()))

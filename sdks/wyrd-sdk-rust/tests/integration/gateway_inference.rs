@@ -1236,7 +1236,17 @@ async fn native_ingress_preserves_named_deployments() {
 /// # Panics
 /// Panics when a setup step fails.
 async fn stable_account() -> (Inference, CardRef, CardRef, String, String) {
-    let inference = Inference::start().await;
+    stable_account_with(WyrdTestServer::builder()).await
+}
+
+/// [`stable_account`] on a server `builder` configures further.
+///
+/// # Panics
+/// Panics when a setup step fails.
+async fn stable_account_with(
+    builder: wyrd_testing::server::WyrdTestServerBuilder,
+) -> (Inference, CardRef, CardRef, String, String) {
+    let inference = Inference::start_with(builder).await;
     let cards = inference.deployment.cards().await;
     let service = declare(&cards, "cards/gateway_inference/ask-service.yaml").await;
     let outside = declare(&cards, "cards/observe_a_run/observed-model.yaml").await;

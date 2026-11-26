@@ -1205,6 +1205,10 @@ export interface ObserveOverviewProps {
 
 /** Rows a per-Service section reads: 200 shown, the 201st only reports that more exist. */
 export const OVERVIEW_SERVICES = 200;
+/** The server's query parser rejects input past 4096 bytes (`MAX_QUERY_INPUT_LEN` in wyrd-spec's query parser). */
+const MAX_FILTER_BYTES = 4096;
+/** The fixed text of a `name_version in [...]` filter around its quoted identities. */
+const FILTER_FRAME = 'name_version in []';
 /** Failed roots the Overview lists. */
 export const OVERVIEW_FAILURES = 6;
 /** Chart points the Overview keeps a range at or under, so its trends read at a glance. */
@@ -1349,8 +1353,8 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
  * Load the Observe Overview as the context's principal: one batch of five
  * independent Bifrost reads (the roots for every chart and the totals, the
  * Services, the logs, the metrics and the failures), then the Service Cards
- * of exactly the versions those reads list, by `name_version`, one page per
- * 200 versions in one batch, for each row's description. Each signal's choices come from its own per-Service read, never
+ * of exactly the versions those reads list, by `name_version`, in one batch of
+ * pages that each stay within 200 versions and 4096 filter bytes, for each row's description. Each signal's choices come from its own per-Service read, never
  * a read of their own. A refused or failed read stops only its own sections;
  * without Cards a row has no description.
  */
@@ -1406,8 +1410,19 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
   const identities = [...new Set(listed.filter((row) => row[1] !== null).map((row) => `${row[0]}@${row[1]}`))];
   const descriptions: Record<string, string> = {};
   if (identities.length) {
-    const pages = Array.from({ length: Math.ceil(identities.length / OVERVIEW_SERVICES) }, (_, at) => identities.slice(at * OVERVIEW_SERVICES, (at + 1) * OVERVIEW_SERVICES));
-    const lists = pages.map((page) => ({ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: page.length, cursor: null, filter: `name_version in [${page.map((each) => JSON.stringify(each)).join(', ')}]` }) as const);
+    // Greedy pages, each within the server's query input limit and the 200-Card list limit.
+    const quote = new TextEncoder();
+    const pages: { identities: string[]; bytes: number }[] = [];
+    for (const identity of identities) {
+      const quoted = JSON.stringify(identity);
+      const size = quote.encode(quoted).length;
+      const page = pages.at(-1);
+      if (page && page.identities.length < OVERVIEW_SERVICES && page.bytes + 2 + size <= MAX_FILTER_BYTES) {
+        page.identities.push(quoted);
+        page.bytes += 2 + size;
+      } else pages.push({ identities: [quoted], bytes: FILTER_FRAME.length + size });
+    }
+    const lists = pages.map((page) => ({ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: page.identities.length, cursor: null, filter: `name_version in [${page.identities.join(', ')}]` }) as const);
     for (const cards of await context.executor.run(lists, context.signal)) if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
   }
   // The Services read returns one row past the cap and each grouped read one key past it, plus its whole row.

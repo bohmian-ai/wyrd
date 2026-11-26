@@ -765,8 +765,9 @@ test('Overview latency is exact, a late selection survives many unrelated groups
       { resource: resource('slow', '1.0.0'), scopeSpans: [{ scope, spans: durations.slow.map((ms, n) => root(10 + n, `2026-10-20T03:00:0${n}Z`, ms)) }] }
     ]
   });
-  // 202 unrelated Services send a log record and a metric point each; zz-late, which sorts after all of them, sends two of each, the newest at 05:00.
-  const unrelated = Array.from({ length: OVERVIEW_SERVICES + 2 }, (_, n) => `svc-${String(n).padStart(3, '0')}`);
+  // 202 unrelated Services, named like real workers, send a log record and a metric point each; zz-late, which sorts after
+  // all of them, sends two of each, the newest at 05:00.
+  const unrelated = Array.from({ length: OVERVIEW_SERVICES + 2 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(3, '0')}`);
   const record = (severityNumber: number, at: string) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber, body: { stringValue: 'line' } });
   const late = [record(17, '2026-10-20T04:00:00Z'), record(9, '2026-10-20T05:00:00Z')];
   await exportOtlp(server, key, '/v1/logs', {
@@ -828,10 +829,11 @@ test('Overview latency is exact, a late selection survives many unrelated groups
   expect(rerun.ok && rerun.value.rows).toEqual(all.latency.result.state === 'populated' && all.latency.result.data.rows);
   const saved = JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition);
   expect(saved).toContain(JSON.stringify(all.latency.executed!.sql));
-  // Each listed exact version's description is read by itself, past fast's 201 older versions: the 202 listed versions
-  // (fast, slow and the first 200 log and metric Services) are two Card pages in one batch.
+  // Each listed exact version's description is read by itself, past fast's 201 older versions. The 202 listed versions
+  // (fast, slow and the first 200 log and metric Services) quote to about 9 KB, so they split into three Card reads in one
+  // batch, each within the server's 4096-byte query input.
   expect(all.descriptions).toEqual({ 'fast@1.0.0': 'Fast path', 'slow@1.0.0': 'Slow path' });
-  expect(batches).toEqual([5, 2]);
+  expect(batches).toEqual([5, 3]);
   // More versions were observed than a section lists, and the Overview says so.
   expect(all.truncated).toBe(true);
 

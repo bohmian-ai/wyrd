@@ -1870,6 +1870,32 @@ test('each Overview section reads on its own, and missing or refused telemetry i
   expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
   expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);
   described.unmount();
+  // Two hundred listed Services with realistic names overflow the parser's 4096-byte query input, so the Card reads
+  // split greedily into requests that each stay within 4096 bytes and 200 versions, and together name every version.
+  const crowded: (readonly WireRequest[])[] = [];
+  const many = Array.from({ length: 200 }, (_, at) => [1, `payments-reconciliation-worker-${String(at).padStart(3, '0')}`, 'v12.4.1', 'production', 1, 0, 10, RANGE.to]);
+  const crowd = await open({
+    run: async (batch, signal) => {
+      crowded.push(batch);
+      return (await counted.run(batch, signal)).map((each, at) => {
+        const request = batch[at];
+        return request.op === 'bifrost.query' && request.sql.includes('LEFT JOIN') && each.ok ? { ...each, value: { ...(each.value as QueryResult), rows: many } } : each;
+      }) as never;
+    }
+  });
+  const cardReads = crowded[1] as Extract<WireRequest, { op: 'cards.list' }>[];
+  expect(crowded.map((batch) => batch.length)).toEqual([5, 3]);
+  for (const read of cardReads) {
+    expect(new TextEncoder().encode(read.filter ?? '').length).toBeLessThanOrEqual(4096);
+    expect(JSON.parse((read.filter ?? '').replace('name_version in ', ''))).toHaveLength(read.limit ?? 0);
+    expect(read.limit).toBeLessThanOrEqual(200);
+  }
+  expect(cardReads.flatMap((read) => JSON.parse((read.filter ?? '').replace('name_version in ', '')))).toEqual([
+    ...many.map((row) => `${row[1]}@${row[2]}`),
+    'ledger@v0.4.0',
+    'meter@v2.0.0'
+  ]);
+  crowd.page.unmount();
   // Logs refused and metrics failing leave every trace section working, each with its own state.
   const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
   const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;

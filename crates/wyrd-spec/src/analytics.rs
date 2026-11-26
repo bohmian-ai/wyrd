@@ -209,12 +209,24 @@ pub struct QueryDefinition {
     pub parameters: Vec<ParameterBinding>,
 }
 
+/// How a timeseries draws each bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TimeseriesMark {
+    /// One line per numeric column or series.
+    Line,
+    /// One bar per bucket, stacked by series.
+    Bar,
+}
+
 /// How a chart draws its result columns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Visualization {
-    /// Lines over a temporal `x`, optionally split by a string `series`.
+    /// Lines, or stacked bars, over a temporal `x`, optionally split by a
+    /// string `series`.
     Timeseries {
         /// Temporal column.
         x: String,
@@ -223,6 +235,9 @@ pub enum Visualization {
         /// Optional string series column.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         series: Option<String>,
+        /// How each bucket is drawn; absent draws lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<TimeseriesMark>,
     },
     /// Bars over a string `x`.
     Bar {
@@ -246,7 +261,7 @@ impl Visualization {
     #[must_use]
     pub fn columns(&self) -> Vec<&str> {
         match self {
-            Self::Timeseries { x, y, series } => std::iter::once(x.as_str())
+            Self::Timeseries { x, y, series, .. } => std::iter::once(x.as_str())
                 .chain(y.iter().map(String::as_str))
                 .chain(series.as_deref())
                 .collect(),
@@ -1039,6 +1054,13 @@ pub struct ListAnalyticsAssetsQuery {
     /// Only assets associated with this Service family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_family: Option<CardName>,
+    /// Only assets associated with this exact Service version's family, read
+    /// as viewed in that version: a reader of the version alone sees them.
+    ///
+    /// Requires Card read on the version; with `service_family`, both must
+    /// name the same family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_uid: Option<CardUid>,
     /// Include archived assets.
     #[serde(default)]
     pub include_archived: bool,
@@ -1269,6 +1291,21 @@ pub struct ExecuteDashboardRequest {
     pub selections: ExecutionSelections,
 }
 
+/// Execute one unsaved dashboard definition's panels.
+///
+/// The definition is validated and run, never stored, as a page runs its
+/// built-in or Card-declared charts in one request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteDashboardDefinitionRequest {
+    /// The dashboard run; its saved panel pins are read-checked for the caller.
+    pub definition: DashboardDefinition,
+    /// Common selections.
+    #[serde(default)]
+    pub selections: ExecutionSelections,
+}
+
 /// The exact population a scoped execution read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -1367,8 +1404,9 @@ pub struct PanelExecution {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DashboardExecution {
-    /// Exact dashboard revision executed.
-    pub dashboard: AssetRevisionRef,
+    /// Exact dashboard revision executed; absent for an unsaved definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<AssetRevisionRef>,
     /// Range resolved once for every panel.
     pub range: ResolvedRange,
     /// Bucket bound for the range.

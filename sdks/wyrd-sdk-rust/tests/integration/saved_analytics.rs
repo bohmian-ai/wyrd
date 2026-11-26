@@ -7,10 +7,11 @@ use wyrd_ai::WyrdError;
 use wyrd_ai::analytics::{
     AccessLevel, Analytics, AnalyticsDefinition, AssetRevisionRef, BindingSubject, ChartDefinition,
     ChartQuery, CreateAnalyticsAssetRequest, DashboardDefinition, DashboardPanel,
-    ExecuteAnalyticsRequest, ExecuteDashboardRequest, ExecutionOutcome, ExecutionSelections,
-    ExecutionTarget, GrantAssetAccessRequest, ListAnalyticsAssetsQuery, PanelChart, PanelLayout,
-    ParameterBinding, PrincipalKindTag, QueryDefinition, QueryParam, RangeSpec, ScalarType,
-    UpdateAnalyticsAssetRequest, VariableName, Visualization,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    ExecutionOutcome, ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest,
+    ListAnalyticsAssetsQuery, PanelChart, PanelLayout, ParameterBinding, PrincipalKindTag,
+    QueryDefinition, QueryParam, RangeSpec, ScalarType, UpdateAnalyticsAssetRequest, VariableName,
+    Visualization,
 };
 
 use crate::support::Deployment;
@@ -90,6 +91,7 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
                     x: "t".to_owned(),
                     y: vec!["n".to_owned()],
                     series: None,
+                    mark: None,
                 },
                 unit: Some("requests".to_owned()),
                 query: ChartQuery::Saved(pinned),
@@ -224,6 +226,28 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
         matches!(ran.panels[0].outcome, ExecutionOutcome::Populated { .. }),
         "{:?}",
         ran.panels[0].outcome
+    );
+    let AnalyticsDefinition::Dashboard(definition) = opened.definition else {
+        panic!("a dashboard reopens as a dashboard");
+    };
+    let unsaved = teammate
+        .execute_dashboard_definition(&ExecuteDashboardDefinitionRequest {
+            definition,
+            selections: ExecutionSelections::default(),
+        })
+        .await
+        .expect("teammate runs the unsaved definition");
+    assert_eq!(
+        unsaved.dashboard, None,
+        "an unsaved definition names no asset"
+    );
+    let rows = |outcome: &ExecutionOutcome| match outcome {
+        ExecutionOutcome::Populated { result } => result["rows"].clone(),
+        other => panic!("not populated: {other:?}"),
+    };
+    assert_eq!(
+        rows(&unsaved.panels[0].outcome),
+        rows(&ran.panels[0].outcome)
     );
 
     author

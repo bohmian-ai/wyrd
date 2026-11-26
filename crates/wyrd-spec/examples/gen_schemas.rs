@@ -15,8 +15,9 @@ use serde_json::{Map, Value, json, to_string_pretty};
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
     AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardRequest, GrantAssetAccessRequest,
-    ListAnalyticsAssetsQuery, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
@@ -368,6 +369,7 @@ fn contracts() -> Value {
         CreateAnalyticsAssetRequest,
         DashboardExecution,
         ExecuteAnalyticsRequest,
+        ExecuteDashboardDefinitionRequest,
         ExecuteDashboardRequest,
         GrantAssetAccessRequest,
         ListAnalyticsAssetsQuery,

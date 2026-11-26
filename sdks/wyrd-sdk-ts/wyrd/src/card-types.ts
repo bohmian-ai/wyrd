@@ -2197,9 +2197,9 @@ export interface DashboardExecution {
    */
   readonly bucket: string;
   /**
-   * Exact dashboard revision executed.
+   * Exact dashboard revision executed; absent for an unsaved definition.
    */
-  readonly dashboard: AssetRevisionRef;
+  readonly dashboard?: AssetRevisionRef | null;
   /**
    * Executed panels, in dashboard order.
    */
@@ -3127,6 +3127,23 @@ export interface ExecuteAnalyticsRequest {
    * What runs.
    */
   readonly target: ExecutionTarget;
+}
+
+/**
+ * Execute one unsaved dashboard definition's panels.
+ *
+ * The definition is validated and run, never stored, as a page runs its
+ * built-in or Card-declared charts in one request.
+ */
+export interface ExecuteDashboardDefinitionRequest {
+  /**
+   * The dashboard run; its saved panel pins are read-checked for the caller.
+   */
+  readonly definition: DashboardDefinition;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
 }
 
 /**
@@ -4874,6 +4891,14 @@ export interface ListAnalyticsAssetsQuery {
    * Only assets associated with this Service family.
    */
   readonly service_family?: CardName | null;
+  /**
+   * Only assets associated with this exact Service version's family, read
+   * as viewed in that version: a reader of the version alone sees them.
+   *
+   * Requires Card read on the version; with `service_family`, both must
+   * name the same family.
+   */
+  readonly service_uid?: CardUid | null;
 }
 
 /**
@@ -9394,6 +9419,11 @@ export type TfSaveFormat = "Keras" | "SavedModel";
 export type TimeUnit = "Second" | "Millisecond" | "Microsecond" | "Nanosecond";
 
 /**
+ * How a timeseries draws each bucket.
+ */
+export type TimeseriesMark = "line" | "bar";
+
+/**
  * Audience (`aud`) of a Wyrd tenant access token.
  *
  * Every directly issued token is [`Self::Wyrd`] and is accepted on every
@@ -10155,9 +10185,14 @@ export interface VisualizationTable {
 }
 
 /**
- * Lines over a temporal `x`, optionally split by a string `series`.
+ * Lines, or stacked bars, over a temporal `x`, optionally split by a
+ * string `series`.
  */
 export interface VisualizationTimeseries {
+  /**
+   * How each bucket is drawn; absent draws lines.
+   */
+  readonly mark?: TimeseriesMark | null;
   /**
    * Optional string series column.
    */

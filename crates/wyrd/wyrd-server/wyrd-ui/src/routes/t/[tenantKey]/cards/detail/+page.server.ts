@@ -9,6 +9,7 @@ import {
   type Problem,
   type PromptMessagesProps,
   type PromptVariablesProps,
+  type RegisteredCard,
   type RelationshipListProps,
   type RunsOnProps,
   type UsedByProps,
@@ -18,9 +19,19 @@ import {
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { reject } from '$lib/server/auth/session';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS } from '$lib/cards-host';
-import { loadServiceSections, serviceSelection } from '$lib/service-host';
+import { loadServiceSections, serviceSelection, type ServiceSelection } from '$lib/service-host';
+import { act, call, id, settle } from '$lib/server/admin';
+import type { BrowserSession } from '$lib/server/auth/browser-sessions';
+import { safeProblem, upstreamProblem } from '$lib/server/problem';
+import { RANGES, addPanel, type Dashboard } from '$lib/dashboards-host';
+import { CHARTS_RANGE, chartsDefinition, editedChart, nextMinor, scopedSelections } from '$lib/service-charts';
+import { Cards, type AnalyticsAsset, type AnalyticsAssetList, type CardTypes, type DashboardExecution } from 'wyrd-ai';
+import { fail, redirect } from '@sveltejs/kit';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { loadSubjectSections } from '$lib/subject-host';
-import type { PageServerLoad } from './$types';
+import type { Actions, PageServerLoad } from './$types';
 
 /**
  * One exact Card version as this tenant's browser session. The URL must name
@@ -51,6 +62,9 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const header = (await panel('CardHeader', { cardRef, tabs, tab })) as CardHeaderProps;
   if (header.result.state !== 'populated') return { cardRef, tab, compare, header };
   const one = { cardRef };
+  const selection = serviceSelection(header.result.data.card, cardRef.version);
+  if (tab === 'charts' && selection)
+    return { cardRef, tab, compare, header, charts: await loadCharts(session, header.result.data.card, selection, url.searchParams.get('last'), request.signal) };
   if (tab === 'files') return { cardRef, tab, compare, header, files: (await panel('ArtifactTable', one)) as ArtifactTableProps };
   if (tab === 'yaml') return { cardRef, tab, compare, header, yaml: (await panel('CardFacts', { cardRef, yaml: true })) as CardFactsProps };
   // Only a Prompt compares versions field by field; every other kind's Versions tab lists the header's versions.
@@ -68,7 +82,6 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     const prompts = (await Promise.all(refs.map((each) => panel('PromptMessages', { cardRef: each.ref })))) as PromptMessagesProps[];
     return { cardRef, tab, compare, header, facts, relationships, prompts };
   }
-  const selection = serviceSelection(header.result.data.card, cardRef.version);
   if (selection)
     return { cardRef, tab, compare, header, facts, relationships, service: { selection, sections: await loadServiceSections(context, header.result.data.card, selection) } };
   if (cardRef.kind === 'Model' || cardRef.kind === 'Data') {
@@ -83,4 +96,116 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     panel('VersionDiff', one)
   ])) as [PromptMessagesProps, PromptVariablesProps, UsedByProps, VersionDiffProps];
   return { cardRef, tab, compare, header, facts, relationships, prompt: { messages, variables, usedBy, diff } };
+};
+
+/** One `/v1` POST answered as JSON, or its refusal as the safe problem. */
+const post = <T>(session: BrowserSession, path: string, body: unknown, signal: AbortSignal) =>
+  settle(
+    session.api('POST', path, body, signal).then(async (response) => {
+      if (!response.ok) reject(await upstreamProblem(response));
+      return (await response.json()) as T;
+    })
+  );
+
+/**
+ * The Charts tab of one exact Service: one execution of the built-in and
+ * declared charts as an unsaved definition, concurrent with one list of the
+ * family's saved dashboards as viewed in this version, then one execution of
+ * the family dashboard. Both executions are scoped to this exact Service, so
+ * the server keeps only its population at every scan, as this viewer. The
+ * range is `last` when the toolbar offers it, else the last 24 hours.
+ */
+async function loadCharts(session: BrowserSession, card: RegisteredCard, selection: ServiceSelection, last: string | null, signal: AbortSignal) {
+  const range = last && (RANGES as readonly string[]).includes(last) ? last : CHARTS_RANGE;
+  const selections = scopedSelections(range, selection.service.uid);
+  const spec = card.spec as CardTypes.ServiceSpec;
+  const listed = settle(
+    session.api('GET', `/analytics/assets?${new URLSearchParams({ kind: 'dashboard', service_uid: selection.service.uid })}`, undefined, signal).then(async (response) => {
+      if (!response.ok) reject(await upstreamProblem(response));
+      return (await response.json()) as AnalyticsAssetList;
+    })
+  );
+  const [defined, list] = await Promise.all([post<DashboardExecution>(session, '/analytics/dashboards/execute', { definition: chartsDefinition(spec), selections }, signal), listed]);
+  const family = 'problem' in list ? undefined : list.assets.find((asset) => !asset.archived_at);
+  const saved = family ? await post<DashboardExecution>(session, `/analytics/dashboards/${id(family.id)}/execute`, { selections }, signal) : undefined;
+  return { range, selection, spec, defined, family: family ? { summary: family, execution: saved } : undefined, listProblem: 'problem' in list ? list.problem : undefined };
+}
+
+/**
+ * A stored spec as a declaration: the server resolves every Card reference to
+ * its uid, which a declaration must omit, so each reference drops it.
+ */
+function declarable(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(declarable);
+  if (!value || typeof value !== 'object') return value;
+  const entries = Object.entries(value).filter(([key]) => !(key === 'uid' && 'kind' in value && 'name' in value));
+  return Object.fromEntries(entries.map(([key, each]) => [key, declarable(each)]));
+}
+
+/** One form field, trimmed. */
+const field = (form: FormData, name: string) => String(form.get(name) ?? '').trim();
+
+/** The chart the editor's fields describe. */
+const chartOf = (form: FormData) =>
+  editedChart({ sql: String(form.get('sql') ?? ''), type: field(form, 'type'), x: field(form, 'x'), y: field(form, 'y'), series: field(form, 'series'), mark: field(form, 'mark'), unit: field(form, 'unit') });
+
+export const actions: Actions = {
+  /**
+   * Save one new chart to this Service's family and place it on the family
+   * dashboard, creating that dashboard on its first chart. Both are
+   * associated with the family, so the server requires family Card write;
+   * a version-only principal is refused and nothing is saved.
+   */
+  chart: (event) =>
+    act(event, async (form, session) => {
+      const family = { service_family: { name: field(form, 'service') } };
+      const created = (await (await call(session, 'POST', '/analytics/assets', { title: field(form, 'title'), definition: { kind: 'chart', spec: chartOf(form) }, association: family })).json()) as AnalyticsAsset;
+      const pinned = { id: created.summary.id, revision: created.revision };
+      const dashboardId = field(form, 'dashboard');
+      if (dashboardId) {
+        const current = (await (await call(session, 'GET', `/analytics/assets/${id(dashboardId)}`)).json()) as AnalyticsAsset;
+        const spec = current.definition.spec as Dashboard;
+        await call(session, 'PUT', `/analytics/assets/${id(dashboardId)}`, {
+          base_revision: current.revision,
+          title: current.title,
+          definition: { kind: 'dashboard', spec: { ...spec, panels: addPanel(spec.panels, pinned) } }
+        });
+      } else {
+        await call(session, 'POST', '/analytics/assets', {
+          title: `${field(form, 'service')} charts`,
+          definition: { kind: 'dashboard', spec: { default_range: { last: CHARTS_RANGE }, panels: addPanel([], pinned) } },
+          association: family
+        });
+      }
+      return { done: `Saved “${created.title}” to the ${field(form, 'service')} family.` };
+    }),
+  /**
+   * Edit one chart this Service version declares by registering the next
+   * minor version with it changed; the edited version is never mutated. The
+   * reader lands on the new version's Charts tab.
+   */
+  declare: (event) =>
+    act(event, async (form, session) => {
+      const ref = { kind: 'Service' as const, name: field(form, 'name'), version: field(form, 'version') };
+      const next = nextMinor(ref.version);
+      if (!next) return fail(400, { problem: safeProblem({ code: 'WYRD_SPEC_400_VALIDATION' }) });
+      const index = Number(field(form, 'index'));
+      const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-charts-'));
+      try {
+        const cards = await Cards.connect({ client: session.client() });
+        const card = await cards.get(ref);
+        const spec = card.spec as CardTypes.ServiceSpec;
+        const charts = (spec.charts ?? []).map((each, at) => (at === index ? { ...each, title: field(form, 'title') || each.title, chart: chartOf(form) } : each));
+        const file = join(dir, 'service.yaml');
+        // JSON is YAML: the declaration is the stored Card at the next version with this chart changed.
+        writeFileSync(file, JSON.stringify({ apiVersion: 'wyrd/v1', kind: 'Service', metadata: { name: ref.name, version: next, ...(card.metadata.labels ? { labels: card.metadata.labels } : {}) }, spec: declarable({ ...spec, charts }) }));
+        await cards.declareFromPath(file);
+      } catch (cause) {
+        const problem = safeProblem(cause);
+        return fail(problem.status, { problem });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+      redirect(303, `${event.url.pathname}?${new URLSearchParams({ kind: 'Service', name: ref.name, version: next, tab: 'charts' })}`);
+    })
 };

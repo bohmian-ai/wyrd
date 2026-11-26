@@ -675,3 +675,87 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 }
+
+/// An unsaved dashboard definition runs in one request with the same
+/// per-panel outcomes and read merging as a saved one, and names no asset.
+/// A Service-family asset over a population-scoped table saves; the
+/// population check plans without running and blocks only an unrestrictable
+/// scan, which no admitted source produces.
+///
+/// # Panics
+/// Panics when a route answers unexpectedly.
+#[tokio::test(flavor = "current_thread")]
+async fn unsaved_definitions_run_in_one_request() {
+    let server = start().await;
+    let (_, alice) = user(&server, "ud-alice", &["editor"]).await;
+    let inline = |id: &str, y: &str| {
+        json!({
+            "id": id,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4},
+            "chart": {"inline": chart(json!({"inline": query(SPANS)["spec"]}), y)["spec"]}
+        })
+    };
+    let reads_before = server
+        .bifrost_read_decision_count()
+        .await
+        .expect("reads count");
+    let (status, run) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/dashboards/execute",
+        Some(json!({
+            "definition": {"default_range": {"last": "6h"}, "panels": [inline("a", "n"), inline("b", "n"), inline("c", "p95")]},
+            "selections": {"range": {"last": "1h"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert!(run.get("dashboard").is_none(), "{run}");
+    let states: Vec<&str> = run["panels"]
+        .as_array()
+        .expect("panels")
+        .iter()
+        .map(|panel| panel["outcome"]["state"].as_str().expect("state"))
+        .collect();
+    assert_eq!(states, ["populated", "populated", "schema_mismatch"]);
+    let reads = server
+        .bifrost_read_decision_count()
+        .await
+        .expect("reads count")
+        - reads_before;
+    assert_eq!(reads, 1, "identical panel reads run once");
+    let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    assert_eq!(listed["assets"], json!([]), "nothing is stored");
+
+    let family = |sql: &str| {
+        json!({
+            "title": "family",
+            "definition": query(sql),
+            "association": {"service_family": {"name": "checkout"}}
+        })
+    };
+    // Only `bifrost.*` tables are admitted and each carries the population
+    // columns, so no admitted source reaches the population refusal; a table
+    // function is refused at admission and saves structurally.
+    let (status, structural) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(family(
+            "SELECT value AS t, CAST($1 AS BIGINT) AS n FROM generate_series(1, 3)",
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{structural}");
+    let (status, accepted) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/v1/analytics/assets",
+        Some(family(SPANS)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+}

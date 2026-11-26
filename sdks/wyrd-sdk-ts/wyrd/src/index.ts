@@ -35,6 +35,7 @@ import type {
   CreateAnalyticsAssetRequest,
   DashboardExecution,
   ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
   ExecuteDashboardRequest,
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
@@ -248,6 +249,7 @@ export type {
   CreateAnalyticsAssetRequest,
   DashboardExecution,
   ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
   ExecuteDashboardRequest,
   GrantAssetAccessRequest,
   ListAnalyticsAssetsQuery,
@@ -2424,6 +2426,18 @@ export class Analytics {
    */
   async executeDashboard(id: string, request: ExecuteDashboardRequest = {}): Promise<DashboardExecution> {
     return lifecycleValue<DashboardExecution>(await this.#native.executeDashboard(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Run one unsaved dashboard definition's panels as the caller; nothing is
+   * stored, and every saved chart a panel pins is read-checked.
+   *
+   * @param request - The definition and selections.
+   * @returns Every panel's execution, each with its own outcome; `dashboard` is absent.
+   * @throws {@link WyrdError} when the definition is invalid or a scoped Service is not readable.
+   */
+  async executeDashboardDefinition(request: ExecuteDashboardDefinitionRequest): Promise<DashboardExecution> {
+    return lifecycleValue<DashboardExecution>(await this.#native.executeDashboardDefinition(JSON.stringify(request)));
   }
 }
 

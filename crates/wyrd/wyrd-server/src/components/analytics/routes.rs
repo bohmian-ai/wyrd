@@ -11,8 +11,9 @@ use utoipa_axum::routes;
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
     AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardRequest, GrantAssetAccessRequest,
-    ListAnalyticsAssetsQuery, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::ids::{AnalyticsAssetId, RoleBindingId};
@@ -37,6 +38,7 @@ pub fn analytics_router() -> OpenApiRouter<AppState> {
         .routes(routes!(set_maintainer))
         .routes(routes!(execute))
         .routes(routes!(execute_dashboard))
+        .routes(routes!(execute_dashboard_definition))
 }
 
 /// List the saved queries, charts and dashboards the caller may read.
@@ -497,6 +499,38 @@ pub(crate) async fn execute_dashboard(
     Ok(Json(
         Analytics::new(&state, &caller)
             .execute_dashboard(id.as_uuid(), request)
+            .await?,
+    ))
+}
+
+/// Run one unsaved dashboard definition's panels as the caller, each panel
+/// isolated, storing nothing.
+///
+/// # Errors
+/// An invalid definition, the Service read refusal of a scoped run, an
+/// undeclared or mistyped variable, and an internal error.
+#[utoipa::path(
+    post,
+    path = "/analytics/dashboards/execute",
+    request_body = ExecuteDashboardDefinitionRequest,
+    responses(
+        (status = 200, description = "Each panel's executed query and outcome", body = DashboardExecution),
+        (status = 400, description = "Invalid request or definition (WYRD_SPEC_400_VALIDATION, WYRD_ANALYTICS_400_INVALID_DEFINITION)", body = WyrdProblem),
+        (status = 404, description = "The Service is missing or unreadable (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 500, description = "A tenant store operation failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
+    ),
+    tag = "Analytics"
+)]
+#[tracing::instrument(level = "info", skip(state, caller, request))]
+pub(crate) async fn execute_dashboard_definition(
+    State(state): State<AppState>,
+    caller: Caller,
+    request: Result<Json<ExecuteDashboardDefinitionRequest>, JsonRejection>,
+) -> Result<Json<DashboardExecution>, WyrdErrorResponse> {
+    let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
+    Ok(Json(
+        Analytics::new(&state, &caller)
+            .execute_dashboard_definition(request)
             .await?,
     ))
 }

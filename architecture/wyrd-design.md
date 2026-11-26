@@ -2753,6 +2753,11 @@ projections.
 - **Association.** An asset is private to its maintainer unless associated
   with a Service family, whose Card authority then governs it. A Service's
   own `spec.charts` are versioned with the Service and carry inline queries.
+  Saving or revising an associated asset whose query cannot be restricted to
+  a Service population (a table without population columns) is
+  `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
+  runs nothing. Listing with `service_uid` reads a family's assets as viewed
+  in that exact version, so a reader of the version alone sees them.
 - **Execution.** Every run reads through the ordinary Bifrost query service
   as the viewer, never the author. A Service-scoped run restricts every scan
   to the selected exact version's population
@@ -2762,7 +2767,9 @@ projections.
   `MAX_CONCURRENT_PANEL_READS = 4` reads at once, deduplicating only reads
   identical in SQL, bindings and population within one request; nothing is
   cached across requests or viewers. Each panel carries its own outcome, so a
-  refusal or failure never hides another panel.
+  refusal or failure never hides another panel. An unsaved definition
+  (built-in or declared charts) runs the same way through
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request.
 
 Access rules live in
 [the security posture](./wyrd-security-posture.md#saved-analytics-access).

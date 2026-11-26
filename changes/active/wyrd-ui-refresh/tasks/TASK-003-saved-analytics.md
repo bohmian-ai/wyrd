@@ -230,7 +230,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: browser journey `ui-pages.integration.test.ts` › `a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit`. An administrator uses + New chart on `chart-desk` 1.0.0, which saves a chart associated with `service_family: chart-desk` and places it on the family dashboard (created on the first chart). Release 2.0.0 shows the same chart. A principal with Card read and write scoped only to release 1.0.0, plus `bifrost_query:read`, reads that family chart through `GET /v1/analytics/assets?kind=dashboard&service_uid=<1.0.0 uid>`, but saving gets 403 (`data-state="unauthorized"`) and the chart list still holds only the administrator's chart. Server: `analytics.list` resolves `service_uid` and judges family read as Card read on the viewed exact version (`access(..., Some(&CardPermissionScope::exact(..)))`). Command: `mise run ts:build ::: ts:build:testing ::: build:server`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service Charts tab'`. No RED recorded: the consumer did not exist before this change.
 
 ### S03b — Declared and recorded charts
 
@@ -243,7 +243,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: same journey. Releases 1.0.0 and 2.0.0 each declare one `ServiceSpec.charts` stat (`span-count`, a CTE over `bifrost.traces.spans`). The built-in charts (verification by verdict, model usage, signals), one chart per custom metric (release 1.0.0 exports gauge `queue.depth`; 2.0.0 shows the OTEL hint and no metric chart) and the declared charts are all drawn by the shared Chart from one unsaved definition through `POST /v1/analytics/dashboards/execute`. Editing the declared chart on 2.0.0 registers 2.1.0 with the new title, and the reader lands on 2.1.0's Charts tab. `cards.get` shows 2.0.0 still `Spans recorded` and 2.1.0 `Spans in this release`. Unit: `src/lib/service-charts.test.ts` (binds, panel ids, metrics split, single-currency cost total, next minor version). Command: `mise run ts:build ::: ts:build:testing ::: build:server`, then `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a Service Charts tab'`; `mise run ui:check`.
 
 ### S03c — Scoped scans
 
@@ -256,7 +256,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: same journey. Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4), each under its own workload, both with the same agent component. The declared CTE stat reads `2` on 1.0.0, `4` on 2.0.0 and `0` on the new 2.1.0: the execution's `selections.scope.service_uid` restricts every scan to the exact release. Joins, subqueries and CTEs: Oracle unit `service_scoped_reads_see_only_the_selected_population` (`cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/service_scoped_reads_see_only_the_selected_population/)'`). Attachment refusal: create or update with a family association plans the query once (EXPLAIN with a stand-in population, nothing executed) and refuses a source without population columns with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`. Limit: every admitted `bifrost.*` source carries the managed population columns, and table functions are refused at admission, so no real source reaches that refusal. `pg_analytics::unsaved_definitions_run_in_one_request` pins that a family-associated `generate_series` query and a spans query both save. The refusal is proven at the Oracle unit plus its wiring.
 
 ### S03d — Query handoff
 
@@ -269,7 +269,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: the Query page reads `service_uid`, shows the population rule, and runs the SQL as a draft saved query through `POST /v1/analytics/execute` with its binds as typed `variable` defaults and `selections.scope.service_uid`. The server applies the Service-scoped population at every scan on top of the viewer's authority; the result shows the resolved Service and component count. The unscoped path is unchanged. Browser proof from a Service chart waits for TASK-001's Service Charts host (the link source); server-side scope enforcement is S03c (TASK-001-dependent). No RED recorded: written before its consumer exists.
+Evidence: the Query page reads `service_uid`, shows the population rule, and runs the SQL as a draft saved query through `POST /v1/analytics/execute` with its binds as typed `variable` defaults and `selections.scope.service_uid`. The server applies the Service-scoped population at every scan on top of the viewer's authority; the result shows the resolved Service and component count. The unscoped path is unchanged. Browser proof: browser journey `ui-pages.integration.test.ts` › `a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit` opens Query from the Signals built-in chart on release 2.0.0 and asserts `service_uid` is that release's uid, the SQL is the chart's own, and the three page binds are carried. Server scope enforcement is S03c. No RED recorded: written before its consumer exists.
 
 ### S04a — Dashboard layout
 
@@ -334,7 +334,32 @@ Proof owner/tier: Production browser journeys, client projections and matched mo
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the same journey drives the shipped TS SDK path through the BFF. The Rust SDK (`saved_analytics`), Python (`test_saved_analytics.py`), TypeScript (`saved-analytics.test.ts`), MCP (`analytics.execute_dashboard_definition`) and CLI (`wyrd analytics run-dashboard-definition`) journeys each run an opened board's definition unsaved and compare rows with the saved execution. Visual: `checkLayout` passes with no sideways scroll at 320/390/768/1000/1440 in light and dark (`WYRD_UI_CAPTURE_DIR=<dir>` writes `core-service-charts-<mode>-<width>.png`). These were compared with the mock's `service-charts-*-1440` and `service-charts-editor-*` shots (`mise exec -C changes/active/wyrd-ui-refresh/design/mock -- node build.mjs && … node selfcheck.mjs --shots`). Differences are listed under Service Charts below. No RUM or dashboard visual design is claimed. Commands (inside `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && …"`): `cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^pg_analytics::/)'` (5/5); `cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(/^analytics::/) | test(/^discovery::/)'` (3/3); `cargo nextest run --locked -p wyrd-cli --test cli -P journey --run-ignored=all -E 'test(/^analytics_journey::/)'`; `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^saved_analytics::/)'`; `(cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-analytics.test.ts)`; `(cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m integration tests/integration/test_saved_analytics.py)` after `mise run py:setup`.
+
+### Service Charts: page → queries and mock differences
+
+Measured by the journey's request tap (BFF → server, `/v1/analytics*` and `/v1/query`).
+
+| Interaction | Server requests | Bifrost reads |
+|---|---|---|
+| Open the Charts tab, no family dashboard | `GET /analytics/assets?kind=dashboard&service_uid=…` and `POST /analytics/dashboards/execute`, concurrent | one execution: built-ins, metrics and declared charts, scoped to the exact release |
+| Open the Charts tab, with a family dashboard | as above, then `POST /analytics/dashboards/{id}/execute` | two executions, both scoped |
+| Change range | one reload, as above | as above |
+| + New chart, Edit (editor open) | none | 0 |
+| Save to family | `POST /analytics/assets` (chart), `GET` + `PUT` (or `POST` on first chart) of the family dashboard, then one reload | one EXPLAIN per associated create/update, then the reload |
+| Save a declared edit | `GET /cards/…`, `POST /cards` (next minor), then the new version's load | as a load |
+| Open in Query | none until Query runs | 0 |
+
+Mock differences (coordinator rulings recorded in implementation-plan.md):
+1. The editor is structured fields with a read-only YAML preview, not an editable YAML block (diff 1, accepted).
+2. The "shape · checked against the result schema · nothing executed" list is omitted; the server reports schema mismatch per panel on execution (diff 2, accepted).
+3. Open in Query is the shared Chart's action (diff 3, accepted).
+4. Verification and usage use the timeseries `mark: bar`, stacked by series. Drift PSI and its threshold line are not surfaced (diff 4, ruling).
+5. The usage caption shows the cost total only when every costed row shares one currency (diff 5, ruling).
+6. A "Saved to the {family} family" section shows the family dashboard's charts (diff 6, accepted).
+7. The population note names `workload_card_uid`, or `subject_card_uid` among the components, as the server applies it (diff 7, accepted).
+8. There is no NEEDS ATTENTION pill on the header (TASK-001 ruling).
+9. The mock places the declared charts two per row with the edited one outlined; production uses the shared grid, and the Edit button sits under each declared chart.
 
 ### Dashboards UI: page → queries and mock differences
 

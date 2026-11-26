@@ -81,6 +81,12 @@ test("engineer saves, shares and runs a dashboard", async ({ server }) => {
   expect((await teammate.get(boardId)).summary.access).toEqual({ read: true, edit: false, manage: false });
   const ran = await teammate.executeDashboard(boardId, { selections: { variables: {} } });
   expect(ran.panels[0]?.outcome.state).toBe("populated");
+  const opened = (await teammate.get(boardId)).definition;
+  if (opened.kind !== "dashboard") throw new Error("a dashboard reopens as a dashboard");
+  const unsaved = await teammate.executeDashboardDefinition({ definition: opened.spec });
+  expect(unsaved.dashboard).toBeUndefined();
+  expect(unsaved.panels[0]?.outcome).toMatchObject({ state: "populated" });
+  expect(unsaved.panels[0]?.executed).toEqual(ran.panels[0]?.executed);
   const one = await author.execute({ target: { asset: { id: chart.summary.id, revision: 1 } } });
   expect(one.outcome.state).toBe("populated");
 

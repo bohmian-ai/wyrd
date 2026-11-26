@@ -15,7 +15,7 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { test as base, expect, vi } from 'vitest';
 import { AGREES, assistantTest, judgeReply } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/assistant';
 import { declared, fixture, groupExecution, runtimeAccount, scheduledResult, serverTest } from '../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server';
-import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify } from 'wyrd-ai';
+import { Analytics, Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, verify, type CardTypes } from 'wyrd-ai';
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -5015,6 +5015,142 @@ judged('a Service page binds one exact release and its own components, and each 
   } finally {
     await browser.close();
     bff.stop();
+  }
+});
+
+judged('a Service Charts tab reads only its exact release, saves new charts to the family and registers a new version for a declared edit', async ({ server, assistant }) => {
+  const cards = await Cards.connect();
+  const agentUid = (await cards.get(assistant.agent)).metadata.uid as string;
+  const dir = mkdtempSync(join(tmpdir(), 'wyrd-service-charts-'));
+  // Two releases of one Service declaring the same agent and one stat chart counting its spans.
+  const release = async (version: string) => {
+    const file = join(dir, `chart-desk-${version}.yaml`);
+    writeFileSync(
+      file,
+      [
+        'apiVersion: wyrd/v1',
+        'kind: Service',
+        `metadata: {name: chart-desk, version: ${version}}`,
+        'spec:',
+        '  service_type: agent',
+        '  components:',
+        '    - alias: agent',
+        `      ref: {kind: Agent, name: ${assistant.agent.name}, version: ${assistant.agent.version}}`,
+        '  charts:',
+        '    - name: span-count',
+        '      title: Spans recorded',
+        '      chart:',
+        '        visualization: {type: stat, y: spans}',
+        '        query: {inline: {sql: "WITH s AS (SELECT span_id FROM bifrost.traces.spans) SELECT count(*) AS spans FROM s"}}',
+        ''
+      ].join('\n')
+    );
+    return declared(await cards.declareFromPath(file)).uid;
+  };
+  const first = await release('1.0.0');
+  const second = await release('2.0.0');
+  // Release 1.0.0 exports one trace (2 spans) and 2.0.0 two traces (4 spans), each under its own workload.
+  const { key } = await runtimeAccount({ kind: 'Service', name: 'chart-desk' });
+  await exportServiceTrace(server, key, first, agentUid);
+  for (let trace = 0; trace < 2; trace += 1) await exportServiceTrace(server, key, second, agentUid);
+  // Release 1.0.0 also records one custom gauge.
+  const token = await WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }).forWorkload(first).accessToken();
+  const gauge = { name: 'queue.depth', unit: '1', gauge: { dataPoints: [{ asDouble: 3, timeUnixNano: String(BigInt(Date.now() - 60_000) * 1_000_000n) }] } };
+  const metrics = await fetch(new URL('/v1/metrics', server.baseUrl), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
+    body: JSON.stringify({ resourceMetrics: [{ resource: { attributes: [] }, scopeMetrics: [{ scope: { name: 'wyrd-ui-journey' }, metrics: [gauge] }] }] })
+  });
+  expect(metrics.status).toBe(200);
+  server.flushBifrost();
+
+  const tenant = 'test-tenant-1';
+  buildUi();
+  const tap = await analyticsTap(server.baseUrl);
+  const bff = await startBff(tap.url);
+  const browser = await chromium.launch();
+  try {
+    const page = await signIn(browser, bff.url, tenant, server.apiKey);
+    const charts = (version: string) => `${bff.url}/t/${tenant}/cards/detail?${new URLSearchParams({ kind: 'Service', name: 'chart-desk', version, tab: 'charts' })}`;
+    const declaredStat = (on: Page) => on.getByRole('region', { name: 'Declared charts' }).locator('[data-chart="span-count"] .stat');
+    const familyCharts = (on: Page) => on.getByRole('region', { name: 'Family charts' }).locator('section.chart');
+
+    // S03a: each release's built-in and declared charts read only its own population, in one execution per load.
+    tap.take();
+    await page.goto(charts('1.0.0'));
+    await expect.poll(() => declaredStat(page).textContent()).toBe('2');
+    expect(await page.getByLabel('Population').textContent()).toContain('workload_card_uid = chart-desk@1.0.0');
+    expect(await page.getByRole('region', { name: 'Built-in charts' }).locator('section.chart').count()).toBe(3);
+    expect(tap.take().map((request) => request.split('?')[0])).toEqual(['GET /v1/analytics/assets', 'POST /v1/analytics/dashboards/execute']);
+    expect(await page.getByRole('region', { name: 'Custom metrics' }).locator('section.chart').getAttribute('aria-label')).toBe('queue.depth');
+    await page.goto(charts('2.0.0'));
+    await expect.poll(() => declaredStat(page).textContent()).toBe('4');
+    expect(await page.getByRole('region', { name: 'queue.depth' }).count()).toBe(0);
+    expect(await page.locator('main').textContent()).toContain('No metric points carry this Service');
+    tap.take();
+
+    // S03b: + New chart saves to the family; every release shows it, still one list and two executions per load.
+    await page.goto(charts('1.0.0'));
+    await page.getByRole('button', { name: '+ New chart' }).click();
+    const editor = page.getByRole('complementary', { name: 'Edit chart' });
+    await editor.getByLabel('Title').fill('Family spans');
+    expect(await editor.getByLabel('Chart definition').textContent()).toContain('range_start');
+    await editor.getByRole('button', { name: 'Save to the chart-desk family' }).click();
+    await expect.poll(() => page.getByRole('status').filter({ hasText: 'Saved “Family spans” to the chart-desk family.' }).count()).toBe(1);
+    await expect.poll(() => familyCharts(page).count()).toBe(1);
+    tap.take();
+    await page.goto(charts('2.0.0'));
+    await expect.poll(() => familyCharts(page).count()).toBe(1);
+    expect(await familyCharts(page).first().getAttribute('aria-label')).toBe('Family spans');
+    const load = tap.take().map((request) => request.split('?')[0]);
+    expect(load.filter((request) => request.startsWith('GET /v1/analytics/assets'))).toHaveLength(1);
+    expect(load.filter((request) => request.endsWith('/execute'))).toHaveLength(2);
+    expect(load).toHaveLength(3);
+
+    // S03d: Open in Query carries the chart's exact SQL, its binds and this release's scope.
+    await page.getByRole('region', { name: 'Signals · records per bucket' }).getByRole('button', { name: /Open in Query/ }).click();
+    await page.waitForURL((url) => url.pathname.endsWith('/query'));
+    const opened = new URL(page.url()).searchParams;
+    expect(opened.get('service_uid')).toBe(second);
+    expect(opened.get('sql')).toContain('bifrost.traces.spans');
+    expect(JSON.parse(opened.get('params') ?? '[]')).toHaveLength(3);
+
+    // S03c: a principal who may edit only release 1.0.0 reads the family chart but cannot save one.
+    const version = { card: { version: { kind: 'Service', name: 'chart-desk', uid: first } } };
+    const narrow = server.scopedApiKey('ui_charts_version_editor', [
+      { resource: 'cards', action: 'read', scope: version },
+      { resource: 'cards', action: 'write', scope: version },
+      'bifrost_query:read'
+    ]);
+    const editorOnly = await signIn(browser, bff.url, tenant, narrow);
+    await editorOnly.goto(charts('1.0.0'));
+    await expect.poll(() => familyCharts(editorOnly).count()).toBe(1);
+    await expect.poll(() => declaredStat(editorOnly).textContent()).toBe('2');
+    await editorOnly.getByRole('button', { name: '+ New chart' }).click();
+    await editorOnly.getByRole('complementary', { name: 'Edit chart' }).getByLabel('Title').fill('Not allowed');
+    await editorOnly.getByRole('button', { name: 'Save to the chart-desk family' }).click();
+    await expect.poll(() => editorOnly.getByRole('alert').getAttribute('data-state')).toBe('unauthorized');
+    await editorOnly.close();
+    const listed = await (await Analytics.connect()).list({ kind: 'chart' });
+    expect(listed.assets.map((asset) => asset.title)).toEqual(['Family spans']);
+
+    // S05a: editing a declared chart registers the next minor version with it changed; the edited release is untouched.
+    await page.goto(charts('2.0.0'));
+    await page.getByRole('button', { name: 'Edit Spans recorded' }).click();
+    await editor.getByLabel('Title').fill('Spans in this release');
+    await editor.getByRole('button', { name: 'Save chart → registers chart-desk v2.1.0' }).click();
+    await page.waitForURL((url) => url.searchParams.get('version') === '2.1.0' && url.searchParams.get('tab') === 'charts');
+    await expect.poll(() => page.getByRole('region', { name: 'Declared charts' }).getByRole('button', { name: 'Edit Spans in this release' }).count()).toBe(1);
+    // The new release has exported nothing yet, so its own population has no spans.
+    await expect.poll(() => declaredStat(page).textContent()).toBe('0');
+    const charted = async (v: string) => ((await cards.get({ kind: 'Service', name: 'chart-desk', version: v })).spec as CardTypes.ServiceSpec).charts?.map((chart) => chart.title);
+    expect([await charted('2.0.0'), await charted('2.1.0')]).toEqual([['Spans recorded'], ['Spans in this release']]);
+
+    await checkLayout(page, charts('1.0.0'), 'service-charts');
+  } finally {
+    await browser.close();
+    bff.stop();
+    tap.stop();
   }
 });
 

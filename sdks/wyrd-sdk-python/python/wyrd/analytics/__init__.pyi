@@ -292,4 +292,17 @@ class Analytics:
         """
         ...
 
+    def execute_dashboard_definition(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Run one unsaved dashboard definition's panels as the caller; nothing is stored.
+
+        Args:
+            request: the request body, as the wire contract defines it.
+
+        Raises:
+            WyrdError: ``WYRD_ANALYTICS_400_INVALID_DEFINITION`` for an invalid
+                definition; the server's stable code otherwise.
+
+        """
+        ...
+
 __all__ = ["Analytics"]

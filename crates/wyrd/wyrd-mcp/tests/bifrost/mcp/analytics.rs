@@ -175,6 +175,20 @@ mod pg_tests {
             board_ran["panels"][0]["outcome"]["state"], "populated",
             "{board_ran}"
         );
+        let unsaved = structured(
+            agent
+                .call_tool(call(
+                    "analytics.execute_dashboard_definition",
+                    json!({ "request": { "definition": board["definition"]["spec"] } }),
+                )?)
+                .await?,
+        )?;
+        assert!(unsaved.get("dashboard").is_none(), "{unsaved}");
+        assert_eq!(
+            unsaved["panels"][0]["outcome"]["result"]["rows"],
+            board_ran["panels"][0]["outcome"]["result"]["rows"],
+            "{unsaved}"
+        );
         agent.cancel().await?;
 
         let denied = server.bootstrap_service("mcp-sa-denied", &[]).await?;

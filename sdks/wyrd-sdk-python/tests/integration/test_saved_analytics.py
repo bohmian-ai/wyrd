@@ -96,6 +96,12 @@ def test_engineer_saves_shares_and_runs_a_dashboard(wyrd_server: WyrdTestServer)
     ran = teammate.execute_dashboard(board_id, {"selections": {"variables": {}}})
     assert ran["panels"][0]["outcome"]["state"] == "populated", ran
     assert ran["panels"][0]["executed"]["params"] == [7]
+    unsaved = teammate.execute_dashboard_definition({"definition": opened["definition"]["spec"]})
+    assert "dashboard" not in unsaved
+    assert (
+        unsaved["panels"][0]["outcome"]["result"]["rows"]
+        == ran["panels"][0]["outcome"]["result"]["rows"]
+    )
     one = author.execute({"target": {"asset": {"id": chart["summary"]["id"], "revision": 1}}})
     assert one["outcome"]["state"] == "populated", one
 

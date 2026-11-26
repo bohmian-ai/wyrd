@@ -10,9 +10,9 @@ use pyo3::types::PyModule;
 use serde_json::Value;
 use wyrd_client::analytics::{
     Analytics as NativeAnalytics, AnalyticsAssetId, CopyAnalyticsAssetRequest,
-    CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, RoleBindingId, SetMaintainerRequest,
-    UpdateAnalyticsAssetRequest,
+    CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery, RoleBindingId,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_utils::py::{WyrdPyResult, pyobject_to_json};
 
@@ -77,6 +77,7 @@ impl Analytics {
             self.handle(py)?.list(&ListAnalyticsAssetsQuery {
                 kind: None,
                 service_family: None,
+                service_uid: None,
                 include_archived,
             }),
         )?;
@@ -279,6 +280,25 @@ impl Analytics {
         let id = asset(id)?;
         let request: ExecuteDashboardRequest = decode("request", pyobject_to_json(request)?)?;
         let value = crate::trace::block_on(py, self.handle(py)?.execute_dashboard(&id, &request))?;
+        to_python(py, &value)
+    }
+
+    /// Run one unsaved dashboard definition's panels as the caller, each with
+    /// its own outcome; nothing is stored.
+    ///
+    /// # Errors
+    /// Raises `WyrdError` with the server's stable error when an argument does
+    /// not match the wire contract, the definition is invalid, or the request
+    /// fails.
+    fn execute_dashboard_definition(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let request: ExecuteDashboardDefinitionRequest =
+            decode("request", pyobject_to_json(request)?)?;
+        let value =
+            crate::trace::block_on(py, self.handle(py)?.execute_dashboard_definition(&request))?;
         to_python(py, &value)
     }
 }

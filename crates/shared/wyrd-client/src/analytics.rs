@@ -288,4 +288,23 @@ impl Analytics {
             )
             .await
     }
+
+    /// Run one unsaved dashboard definition's panels as the caller, each
+    /// panel with its own outcome; nothing is stored.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the definition is invalid, a scoped Service is unreadable, a variable is undeclared or mistyped, or the request fails.
+    pub async fn execute_dashboard_definition(
+        &self,
+        request: &ExecuteDashboardDefinitionRequest,
+    ) -> Result<DashboardExecution, WyrdError> {
+        self.client
+            .http
+            .request_json(
+                Method::POST,
+                "/v1/analytics/dashboards/execute",
+                Some(request),
+            )
+            .await
+    }
 }

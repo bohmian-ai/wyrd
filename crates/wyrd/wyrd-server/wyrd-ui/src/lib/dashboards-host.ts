@@ -56,7 +56,7 @@ export function panelInput(run: Pick<PanelRun, 'id' | 'title' | 'chart' | 'execu
   const shown = run.chart?.visualization ?? { type: 'table' as const };
   switch (shown.type) {
     case 'timeseries':
-      return { type: 'timeseries', title, sql, unit, x: shown.x, y: [...shown.y], ...(shown.series ? { series: shown.series } : {}) };
+      return { type: 'timeseries', title, sql, unit, x: shown.x, y: [...shown.y], ...(shown.series ? { series: shown.series } : {}), ...(shown.mark ? { mark: shown.mark } : {}) };
     case 'bar':
       return { type: 'bar', title, sql, unit, x: shown.x, y: [...shown.y] };
     case 'stat':

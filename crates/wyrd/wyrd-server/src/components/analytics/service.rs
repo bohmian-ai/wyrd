@@ -25,12 +25,12 @@ use wyrd_spec::analytics::{
     AnalyticsAssociation, AnalyticsDefinition, AnalyticsExecution, AssetAccess, AssetAccessGrant,
     AssetAccessList, AssetProvenance, AssetReference, AssetReferenceList, AssetRevisionList,
     AssetRevisionRef, AssetRevisionSummary, BindingContext, ChartDefinition, ChartQuery,
-    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
-    ExecuteAnalyticsRequest, ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome,
-    ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
-    MAX_CONCURRENT_PANEL_READS, MAX_RESULT_ROWS, PanelChart, PanelExecution, QueryDefinition,
-    RangeSpec, ResolvedPopulation, ResolvedRange, SetMaintainerRequest,
-    UpdateAnalyticsAssetRequest, validate_text,
+    CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardDefinition,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS, MAX_RESULT_ROWS,
+    PanelChart, PanelExecution, QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest, validate_text,
 };
 use wyrd_spec::auth::{BindingSubject, PrincipalId, RoleSource};
 use wyrd_spec::envelope::CardKind;
@@ -412,6 +412,95 @@ impl<'a> Analytics<'a> {
         Ok(pins.into_iter().collect())
     }
 
+    /// Refuse a Service-associated definition whose query reads a source the
+    /// Service population cannot restrict.
+    ///
+    /// Each inline query, and a chart's pinned saved query, is planned as an
+    /// `EXPLAIN` under a Service population, as the caller and without
+    /// reading any row. Only the population refusal blocks the save: a query
+    /// the caller cannot plan for another reason (unbound variable, missing
+    /// table authority) is still saved structurally, and its Service-scoped
+    /// execution refuses an unrestrictable scan in the same planner.
+    ///
+    /// # Errors
+    /// `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` for a scan with no
+    /// population column; a pinned query's read refusal; an internal error.
+    async fn check_population_support(
+        &self,
+        conn: &mut TenantConn<'_>,
+        definition: &AnalyticsDefinition,
+        association: Option<&AnalyticsAssociation>,
+    ) -> Result<(), WyrdErrorResponse> {
+        let Some(AnalyticsAssociation::ServiceFamily { name }) = association else {
+            return Ok(());
+        };
+        let queries = match definition {
+            AnalyticsDefinition::Query(query) => vec![query.clone()],
+            AnalyticsDefinition::Chart(chart) => vec![self.chart_query(conn, chart, None).await?],
+            // Saved panels pin charts of the same family, each checked when saved.
+            AnalyticsDefinition::Dashboard(dashboard) => dashboard
+                .panels
+                .iter()
+                .filter_map(|panel| match &panel.chart {
+                    PanelChart::Inline(ChartDefinition {
+                        query: ChartQuery::Inline(query),
+                        ..
+                    }) => Some(query.clone()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        // The planner only tests each scan for a population column, so any
+        // exact UID stands in for the family's versions.
+        let population = ResolvedPopulation {
+            service: CardRef {
+                kind: CardKind::Service,
+                name: name.clone(),
+                version: wyrd_semver::VersionBlock::parse("0.0.0").map_err(internal)?,
+                uid: None,
+            },
+            service_uid: CardUid::from_uuid(Uuid::now_v7()).map_err(internal)?,
+            component_uids: Vec::new(),
+        };
+        let range = RangeSpec::Relative {
+            last: DEFAULT_RANGE.to_owned(),
+        }
+        .resolve(chrono::Utc::now())
+        .map_err(WyrdError::from)?;
+        let variables = BTreeMap::new();
+        let context = BindingContext {
+            range,
+            environment: None,
+            service: Some(name.as_str()),
+            variables: &variables,
+            defaults: BTreeMap::new(),
+        };
+        for query in queries {
+            let Ok(params) = query.bind(&context) else {
+                continue;
+            };
+            let outcome = Self::run(
+                self.state.clone(),
+                self.caller.clone(),
+                ExecutedQuery {
+                    sql: format!("EXPLAIN {}", query.sql),
+                    params,
+                    population: Some(population.clone()),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+            if let ExecutionOutcome::Failed { problem } = &outcome
+                && problem.code == "WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED"
+            {
+                return Err(WyrdErrorResponse::from(WyrdError::from(
+                    wyrd_spec::vala::error::BifrostError::QueryPopulationUnsupported,
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// List assets the caller may read.
     ///
     /// # Errors
@@ -421,10 +510,32 @@ impl<'a> Analytics<'a> {
         query: &ListAnalyticsAssetsQuery,
     ) -> Result<AnalyticsAssetList, WyrdErrorResponse> {
         let mut conn = tenant_conn(self.state, self.caller).await?;
+        let viewed = match &query.service_uid {
+            Some(uid) => {
+                let (_, service) = self.service(&mut conn, uid, "analytics.asset.list").await?;
+                if query
+                    .service_family
+                    .as_ref()
+                    .is_some_and(|family| *family != service.name)
+                {
+                    return Err(WyrdErrorResponse::from(WyrdError::Validation {
+                        message: "service_uid names another Service family than service_family"
+                            .to_owned(),
+                        details: json!({ "field": "service_uid" }),
+                    }));
+                }
+                Some(CardPermissionScope::exact(&service, uid.clone()))
+            }
+            None => None,
+        };
+        let family = viewed
+            .as_ref()
+            .map(CardPermissionScope::name)
+            .or(query.service_family.as_ref());
         let rows = list_analytics_assets(
             &mut conn,
             query.kind.map(AnalyticsAssetKind::as_str),
-            query.service_family.as_ref().map(CardName::as_str),
+            family.map(CardName::as_str),
             query.include_archived,
         )
         .await
@@ -437,7 +548,7 @@ impl<'a> Analytics<'a> {
                 .as_deref()
                 .and_then(|name| CardName::new(name).ok())
                 .map(|name| AnalyticsAssociation::ServiceFamily { name });
-            let access = self.access(&row, association.as_ref(), None)?;
+            let access = self.access(&row, association.as_ref(), viewed.as_ref())?;
             if access.read {
                 assets.push(self.summary(&Loaded {
                     row,
@@ -493,6 +604,8 @@ impl<'a> Analytics<'a> {
                 request.association.as_ref(),
                 &BTreeSet::new(),
             )
+            .await?;
+        self.check_population_support(&mut conn, &request.definition, request.association.as_ref())
             .await?;
         let id = Uuid::now_v7();
         self.insert(&mut conn, id, &request, &references).await?;
@@ -683,6 +796,8 @@ impl<'a> Analytics<'a> {
                 &kept,
             )
             .await?;
+        self.check_population_support(&mut conn, &request.definition, loaded.association.as_ref())
+            .await?;
         let definition = serde_json::to_value(&request.definition).map_err(internal)?;
         let saved = append_revision(
             &mut conn,
@@ -766,6 +881,8 @@ impl<'a> Analytics<'a> {
                 created.association.as_ref(),
                 &BTreeSet::new(),
             )
+            .await?;
+        self.check_population_support(&mut conn, &created.definition, created.association.as_ref())
             .await?;
         let copy = Uuid::now_v7();
         let created = CreateAnalyticsAssetRequest {
@@ -1340,7 +1457,81 @@ impl<'a> Analytics<'a> {
                 },
             ));
         };
-        for (name, value) in &request.selections.variables {
+        let (range, panels) = self
+            .run_panels(
+                conn,
+                &dashboard,
+                request.panels.as_deref(),
+                &request.selections,
+                population,
+            )
+            .await?;
+        Ok(DashboardExecution {
+            dashboard: Some(AssetRevisionRef {
+                id: AnalyticsAssetId::new(id).map_err(internal)?,
+                revision: dashboard_revision,
+            }),
+            range,
+            bucket: range.bucket().to_owned(),
+            panels,
+        })
+    }
+
+    /// Execute one unsaved dashboard definition's panels, as a page runs
+    /// its built-in or Card-declared charts together.
+    ///
+    /// The definition is validated structurally and never stored; its
+    /// panels run exactly as a saved dashboard's do, as the caller, with
+    /// every saved chart they pin read-checked for the caller.
+    ///
+    /// # Errors
+    /// `WYRD_ANALYTICS_400_INVALID_DEFINITION` for an invalid definition, the
+    /// Service read refusal of a scoped run, an undeclared or mistyped
+    /// variable, and an internal error.
+    pub(crate) async fn execute_dashboard_definition(
+        &self,
+        request: ExecuteDashboardDefinitionRequest,
+    ) -> Result<DashboardExecution, WyrdErrorResponse> {
+        request.definition.validate().map_err(WyrdError::from)?;
+        let mut conn = tenant_conn(self.state, self.caller).await?;
+        let population = self.population(&mut conn, &request.selections).await?;
+        let (range, panels) = self
+            .run_panels(
+                conn,
+                &request.definition,
+                None,
+                &request.selections,
+                population,
+            )
+            .await?;
+        Ok(DashboardExecution {
+            dashboard: None,
+            range,
+            bucket: range.bucket().to_owned(),
+            panels,
+        })
+    }
+
+    /// Run `dashboard`'s panels (only `visible` ones when given) and commit
+    /// `conn` before any read starts.
+    ///
+    /// Pinned references and the range resolve once; at most
+    /// [`MAX_CONCURRENT_PANEL_READS`] reads run at once; identical reads run
+    /// once; each panel's refusal or failure is its own outcome. Dropping
+    /// the future cancels every read still running.
+    ///
+    /// # Errors
+    /// An undeclared or mistyped variable, and an internal error.
+    async fn run_panels(
+        &self,
+        mut conn: TenantConn<'_>,
+        dashboard: &DashboardDefinition,
+        visible: Option<&[String]>,
+        selections: &ExecutionSelections,
+        population: Option<(ResolvedPopulation, CardPermissionScope)>,
+    ) -> Result<(ResolvedRange, Vec<PanelExecution>), WyrdErrorResponse> {
+        let version = population.as_ref().map(|(_, version)| version);
+        for (name, value) in &selections.variables {
             let declared = dashboard
                 .variables
                 .iter()
@@ -1358,12 +1549,12 @@ impl<'a> Analytics<'a> {
                 }));
             }
         }
-        let range = Self::range(&request.selections, &dashboard.default_range)?;
+        let range = Self::range(selections, &dashboard.default_range)?;
         let context = BindingContext {
             range,
-            environment: request.selections.environment.as_deref(),
-            service: request.selections.service.as_deref(),
-            variables: &request.selections.variables,
+            environment: selections.environment.as_deref(),
+            service: selections.service.as_deref(),
+            variables: &selections.variables,
             defaults: dashboard
                 .variables
                 .iter()
@@ -1371,10 +1562,7 @@ impl<'a> Analytics<'a> {
                 .collect(),
         };
         let resolved_population = population.as_ref().map(|(population, _)| population);
-        let visible = request
-            .panels
-            .as_ref()
-            .map(|ids| ids.iter().collect::<BTreeSet<_>>());
+        let visible = visible.map(|ids| ids.iter().collect::<BTreeSet<_>>());
         let mut panels = Vec::new();
         for panel in &dashboard.panels {
             if visible.as_ref().is_some_and(|ids| !ids.contains(&panel.id)) {
@@ -1471,15 +1659,7 @@ impl<'a> Analytics<'a> {
                 })
             })
             .collect::<Result<_, WyrdErrorResponse>>()?;
-        Ok(DashboardExecution {
-            dashboard: AssetRevisionRef {
-                id: AnalyticsAssetId::new(id).map_err(internal)?,
-                revision: dashboard_revision,
-            },
-            range,
-            bucket: range.bucket().to_owned(),
-            panels,
-        })
+        Ok((range, panels))
     }
 }
 
@@ -1567,6 +1747,7 @@ mod tests {
                 x: "t".into(),
                 y: vec![y.into()],
                 series: None,
+                mark: None,
             },
             unit: None,
             query: ChartQuery::Inline(QueryDefinition {

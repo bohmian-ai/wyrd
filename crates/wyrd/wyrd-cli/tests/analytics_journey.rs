@@ -203,6 +203,31 @@ mod pg_tests {
             .await,
         );
         assert_eq!(ran["outcome"]["state"], "populated", "{ran}");
+        let board = body(
+            dir.path(),
+            "board.json",
+            &json!({ "definition": { "default_range": { "last": "6h" }, "panels": [{
+                "id": "requests", "layout": { "x": 0, "y": 0, "w": 6, "h": 4 },
+                "chart": { "saved": { "id": chart["summary"]["id"], "revision": 1 } } }] } }),
+        );
+        let board_ran = json(
+            "run-dashboard-definition",
+            &analytics(
+                &[
+                    "run-dashboard-definition",
+                    "--body-file",
+                    board.to_str().expect("UTF-8"),
+                ],
+                &base,
+                &editor,
+            )
+            .await,
+        );
+        assert!(board_ran.get("dashboard").is_none(), "{board_ran}");
+        assert_eq!(
+            board_ran["panels"][0]["outcome"]["result"]["rows"], ran["outcome"]["result"]["rows"],
+            "{board_ran}"
+        );
 
         let archived = json(
             "archive",

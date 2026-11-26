@@ -13,8 +13,9 @@ use napi_derive::napi;
 use serde::Serialize;
 use wyrd_client::analytics::{
     Analytics, AnalyticsAssetId, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    ExecuteAnalyticsRequest, ExecuteDashboardRequest, GrantAssetAccessRequest,
-    ListAnalyticsAssetsQuery, RoleBindingId, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, RoleBindingId, SetMaintainerRequest,
+    UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -348,6 +349,24 @@ impl NativeAnalytics {
         run(env, async move {
             let request = decode::<ExecuteDashboardRequest>("request", &request_json)?;
             analytics.execute_dashboard(&asset(&id)?, &request).await
+        })
+    }
+
+    /// Runs one unsaved dashboard definition from a serialized
+    /// `ExecuteDashboardDefinitionRequest`; nothing is stored.
+    ///
+    /// # Errors
+    /// See the impl note.
+    #[napi]
+    pub fn execute_dashboard_definition<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let analytics = self.analytics.clone();
+        run(env, async move {
+            let request = decode::<ExecuteDashboardDefinitionRequest>("request", &request_json)?;
+            analytics.execute_dashboard_definition(&request).await
         })
     }
 }

@@ -14,8 +14,9 @@ use wyrd_runtime::Permission;
 use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
     AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
-    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardRequest, GrantAssetAccessRequest,
-    ListAnalyticsAssetsQuery, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{AnalyticsAssetId, RoleBindingId};
@@ -39,6 +40,8 @@ const ACCESS: &str = "analytics.access";
 const EXECUTE: &str = "analytics.execute";
 /// Wire name of one dashboard execution.
 const EXECUTE_DASHBOARD: &str = "analytics.execute_dashboard";
+/// Wire name of one unsaved dashboard definition's execution.
+const EXECUTE_DASHBOARD_DEFINITION: &str = "analytics.execute_dashboard_definition";
 /// Wire name of asset creation.
 const CREATE: &str = "analytics.create";
 /// Wire name of a new revision.
@@ -55,7 +58,7 @@ const REVOKE: &str = "analytics.revoke";
 const SET_MAINTAINER: &str = "analytics.set_maintainer";
 
 /// Every analytics tool name, read and write, for dispatch.
-pub(super) const TOOLS: [&str; 14] = [
+pub(super) const TOOLS: [&str; 15] = [
     LIST,
     GET,
     REVISIONS,
@@ -63,6 +66,7 @@ pub(super) const TOOLS: [&str; 14] = [
     ACCESS,
     EXECUTE,
     EXECUTE_DASHBOARD,
+    EXECUTE_DASHBOARD_DEFINITION,
     CREATE,
     UPDATE,
     COPY,
@@ -171,6 +175,13 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
             "Run a dashboard",
             "Run one dashboard's visible panels with the caller's own data authority; each panel \
              carries its own outcome, so one refusal or failure never hides another panel.",
+            true,
+        ),
+        tool::<BodyArgs<ExecuteDashboardDefinitionRequest>, DashboardExecution>(
+            EXECUTE_DASHBOARD_DEFINITION,
+            "Run a dashboard definition",
+            "Run an unsaved dashboard definition's panels with the caller's own data authority, \
+             storing nothing; each panel carries its own outcome.",
             true,
         ),
     ]
@@ -289,6 +300,10 @@ impl WyrdMcpHandler {
             EXECUTE_DASHBOARD => {
                 let AssetBodyArgs { id, request } = args(arguments, name)?;
                 structured(&analytics.execute_dashboard(id.as_uuid(), request).await?)
+            }
+            EXECUTE_DASHBOARD_DEFINITION => {
+                let BodyArgs { request } = args(arguments, name)?;
+                structured(&analytics.execute_dashboard_definition(request).await?)
             }
             CREATE => {
                 let BodyArgs { request } = args(arguments, name)?;

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use wyrd_client::analytics::{
-    Analytics, AnalyticsAssetId, AnalyticsAssetKind, CardName, ExecuteDashboardRequest,
+    Analytics, AnalyticsAssetId, AnalyticsAssetKind, CardName, CardUid, ExecuteDashboardRequest,
     ExecutionSelections, ListAnalyticsAssetsQuery, RoleBindingId,
 };
 
@@ -53,6 +53,9 @@ pub enum AnalyticsCommand {
     Run(BodyArgs),
     /// Run one dashboard, optionally from an `ExecuteDashboardRequest` body.
     RunDashboard(RunDashboardArgs),
+    /// Run an unsaved dashboard from an `ExecuteDashboardDefinitionRequest`
+    /// body; nothing is stored.
+    RunDashboardDefinition(BodyArgs),
 }
 
 /// List filters.
@@ -64,6 +67,9 @@ pub struct ListArgs {
     /// Only assets associated with this Service family.
     #[arg(long, value_name = "NAME")]
     pub service_family: Option<CardName>,
+    /// Only assets of this exact Service version's family, as viewed in it.
+    #[arg(long, value_name = "UID")]
+    pub service_uid: Option<CardUid>,
     /// Include archived assets.
     #[arg(long)]
     pub include_archived: bool,
@@ -169,6 +175,7 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
             let query = ListAnalyticsAssetsQuery {
                 kind: args.kind,
                 service_family: args.service_family,
+                service_uid: args.service_uid,
                 include_archived: args.include_archived,
             };
             print_json(&connect(&args.endpoint).await?.list(&query).await?)
@@ -235,6 +242,11 @@ pub async fn dispatch(command: AnalyticsCommand) -> Result<ExitCode, WyrdCliErro
             };
             let analytics = connect(&asset.endpoint).await?;
             print_json(&analytics.execute_dashboard(&asset.id, &request).await?)
+        }
+        AnalyticsCommand::RunDashboardDefinition(args) => {
+            let request = read_body(&args.body_file, ANALYTICS_BODY)?;
+            let analytics = connect(&args.endpoint).await?;
+            print_json(&analytics.execute_dashboard_definition(&request).await?)
         }
     }
     .map(|()| ExitCode::SUCCESS)

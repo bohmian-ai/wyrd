@@ -1,20 +1,10 @@
-import { fail, isHttpError, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { AnalyticsAsset, AnalyticsAssetList, AssetAccessList, DashboardExecution } from 'wyrd-ai';
-import { act, call, id, read, signedIn } from '$lib/server/admin';
+import { act, call, id, read, settle, signedIn } from '$lib/server/admin';
 import { reject } from '$lib/server/auth/session';
-import { safeProblem, upstreamProblem, type WyrdProblem } from '$lib/server/problem';
+import { safeProblem, upstreamProblem } from '$lib/server/problem';
 import { dashboardOf, executeBody, ranWith, readSelections, urlRange, type Selections } from '$lib/dashboards-host';
 import type { Actions, PageServerLoad } from './$types';
-
-/** A refused read as its safe problem; anything else is rethrown. */
-async function settle<T>(read: Promise<T>): Promise<T | { problem: WyrdProblem }> {
-  try {
-    return await read;
-  } catch (cause) {
-    if (!isHttpError(cause)) throw cause;
-    return { problem: safeProblem(cause) };
-  }
-}
 
 /**
  * One dashboard as this session: its current revision, one execution of every

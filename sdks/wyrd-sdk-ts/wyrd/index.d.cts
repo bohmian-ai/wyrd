@@ -122,6 +122,14 @@ export declare class NativeAnalytics {
    * See the impl note.
    */
   executeDashboard(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one unsaved dashboard definition from a serialized
+   * `ExecuteDashboardDefinitionRequest`; nothing is stored.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  executeDashboardDefinition(requestJson: string): Promise<NativeLifecycleResult>
 }
 
 /** One shared Rust authoring value, edited in place by its YAML field names. */

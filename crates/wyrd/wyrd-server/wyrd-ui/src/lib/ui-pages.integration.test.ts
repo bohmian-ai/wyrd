@@ -19,6 +19,7 @@ import { Bifrost, Cards, GithubConnection, Principals, WyrdClient, WyrdState, ve
 import { z } from 'zod';
 import { loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { fmtSeconds } from '$lib/gateway';
 import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 
@@ -4627,6 +4628,15 @@ routed('an administrator reads Gateway calls, prices a model, saves limits and b
     expect(await stats.textContent()).toContain('$0.75Known cost, USD');
     expect(await page.getByTestId('unpriced').textContent()).toContain('2Unpriced calls');
     expect(await usage.getByTestId('cost').textContent()).toContain('+ unknown');
+    // p95 is the exact interpolated percentile of the three calls' recorded latencies.
+    const Latency = z.object({ latency_s: z.coerce.number() });
+    const rows = await Bifrost.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
+    const latencies = (await rows.sql("SELECT date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s FROM bifrost.gateway.calls", [], Latency)).map((row) => row.latency_s).sort((a, b) => a - b);
+    expect(latencies).toHaveLength(3);
+    const rank = 0.95 * (latencies.length - 1);
+    const below = Math.floor(rank);
+    const p95 = latencies[below] + (latencies[Math.ceil(rank)] - latencies[below]) * (rank - below);
+    expect(await usage.getByTestId('p95').textContent()).toBe(fmtSeconds(p95));
     await captureGateway(page, `${gateway}?range=24h`, 'overview');
 
     // Limits and budgets each save on their own and keep the other sections as stored.

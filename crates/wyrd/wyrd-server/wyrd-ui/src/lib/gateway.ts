@@ -5,7 +5,7 @@
  *
  * Every read is bounded to one `started_at` range, which prunes the table's
  * hourly partitions, and is tenant-scoped by Bifrost itself. Counts, costs and
- * percentiles are aggregated in SQL over call rows, never over buckets or
+ * exact percentiles (`percentile_cont`) are aggregated in SQL over call rows, never over buckets or
  * groups, so a range total is never a sum of averages. Costs stay per
  * currency and unpriced calls are counted, never valued at zero.
  */
@@ -68,7 +68,7 @@ export function overviewReads(range: RangeKey, window: Window, deployment: strin
     ` count(*) AS requests, count(*) FILTER (WHERE ${FAILED}) AS failed, count(*) FILTER (WHERE refused) AS refused,`,
     ` count(*) FILTER (WHERE ${UNPRICED}) AS unpriced,`,
     ` CAST(sum(CAST(cost AS DECIMAL(38, 12))) AS VARCHAR) AS cost,`,
-    ` approx_percentile_cont(latency_s, 0.5) AS p50, approx_percentile_cont(latency_s, 0.95) AS p95`,
+    ` percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_s) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_s) AS p95`,
     ` FROM (SELECT date_bin(${bucket}, started_at) AS at, requested_model['deployment'] AS deployment, requested_model['model'] AS model,`,
     ` outcome, refused, cost, currency, usage, date_part('epoch', terminal_at) - date_part('epoch', started_at) AS latency_s`,
     ` FROM bifrost.gateway.calls WHERE ${scope}) AS scoped`,

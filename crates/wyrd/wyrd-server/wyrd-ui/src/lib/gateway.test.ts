@@ -78,6 +78,11 @@ test('each Gateway tab issues its Bifrost reads in one batch, every one bound to
     expect(read.max_rows).toBeLessThanOrEqual(5_000);
   }
   expect(overview.reads[0].op === 'bifrost.query' && overview.reads[0].sql).toContain('GROUP BY GROUPING SETS ((at), (deployment, model), (deployment, model, currency), (currency), ())');
+  // Latency percentiles are exact over the scoped call rows, never estimated.
+  const grouped = overview.reads[0].op === 'bifrost.query' ? overview.reads[0].sql : '';
+  expect(grouped).toContain('percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_s) AS p50');
+  expect(grouped).toContain('percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_s) AS p95');
+  expect(grouped).not.toMatch(/approx_/);
   expect(overview.calls).toEqual(['GET /admin/gateway/provider-deployments']);
 
   // Controls: one bounded count of this month's unpriced calls.

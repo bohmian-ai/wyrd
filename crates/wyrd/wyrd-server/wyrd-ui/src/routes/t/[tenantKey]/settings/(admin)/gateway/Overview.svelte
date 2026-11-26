@@ -112,7 +112,7 @@
                 <td class="num">{fmtInt(u.requests)}</td>
                 <td class="num">{fmtInt(u.failed)}</td>
                 <td class="num">{fmtInt(u.refused)}</td>
-                <td class="num">{fmtSeconds(u.p95)}</td>
+                <td class="num" data-testid="p95">{fmtSeconds(u.p95)}</td>
                 <td class="num">{fmtCompact(u.tokens.input_tokens)}</td>
                 <td class="num">{fmtCompact(u.tokens.output_tokens)}</td>
                 <td class="num">{fmtCompact(u.tokens.cache_read_input_tokens)}</td>

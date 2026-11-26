@@ -8810,7 +8810,8 @@ export interface StepResult {
    */
   readonly id: TaskId;
   /**
-   * The action output, when capture permits it.
+   * The action output, when capture permits it. A captured `null` is
+   * present as `null`; an absent field means no output was captured.
    */
   readonly output?: JsonValue;
   /**

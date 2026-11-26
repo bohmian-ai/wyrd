@@ -877,8 +877,13 @@ pub struct StepResult {
     pub id: TaskId,
     /// Final status, as `steps.<id>.status` reads it.
     pub status: StepStatus,
-    /// The action output, when capture permits it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The action output, when capture permits it. A captured `null` is
+    /// present as `null`; an absent field means no output was captured.
+    #[serde(
+        default,
+        deserialize_with = "crate::vala::api::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output: Option<Value>,
     /// Attempts made, retries included; zero when skipped.
     pub attempts: u32,
@@ -1878,6 +1883,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A step that captured `null` keeps it: only an omitted output means
+    /// nothing was captured, and each form reads back as itself.
+    ///
+    /// # Panics
+    /// Panics when a captured `null` reads as no output or either form does
+    /// not round-trip.
+    #[test]
+    fn a_captured_null_output_is_not_a_missing_output() {
+        let step = |output: Option<Value>| StepResult {
+            id: TaskId::new("none").expect("step id"),
+            status: StepStatus::Succeeded,
+            output,
+            attempts: 1,
+            duration_ms: 0,
+            reason: None,
+            provenance: None,
+            tool_calls: Vec::new(),
+        };
+        for (output, wire) in [
+            (
+                Some(Value::Null),
+                json!({"id": "none", "status": "succeeded", "output": null, "attempts": 1, "duration_ms": 0}),
+            ),
+            (
+                None,
+                json!({"id": "none", "status": "succeeded", "attempts": 1, "duration_ms": 0}),
+            ),
+        ] {
+            let written = serde_json::to_value(step(output.clone())).expect("a step serializes");
+            assert_eq!(written, wire);
+            let read: StepResult = serde_json::from_value(wire).expect("a step decodes");
+            assert_eq!(read.output, output);
+        }
+    }
 
     /// Exactly one verdict predicate holds for each verdict.
     ///

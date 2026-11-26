@@ -2758,6 +2758,61 @@ test('a reader of the subject but not the Verifier previews and downloads a reco
   expect([file.status, await file.text()]).toEqual([200, 'beta']);
 });
 
+/** A deployment hosting Python Verifiers, each test on its own server. */
+const capturing = serverTest({ perTest: true, verificationRuntime: true });
+
+capturing('a completed execution shows each step\'s captured value apart from publications, through every host', async ({ server }) => {
+  // Setup: `captures-values` ran for two items; its steps captured 0, false, null, a list and one value per item, and published nothing.
+  const cards = await Cards.connect();
+  const receipt = await cards.declareFromPath(fixture('cards/captured_values/value-desk.yaml'));
+  const bundle = mkdtempSync(join(tmpdir(), 'wyrd-ui-value-desk-'));
+  await cards.pull(receipt.root, bundle);
+  const root = declared(receipt);
+  const { key } = await runtimeAccount({ kind: 'Service', name: root.name });
+  const desk = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential: key, workloadUid: root.uid }) });
+  await desk.startBifrost();
+  const submitted = await desk.run('agent').observe.submit('captures-values', { items: [1, 2] });
+  if (submitted.kind !== 'queued') throw new Error('captures-values queues an execution');
+  await submitted.execution.wait({ timeoutMs: 60_000 });
+  await desk.shutdown();
+  const executionId = submitted.execution.id;
+
+  const client = WyrdClient.connect();
+  const mcp = await mcpOver(server.baseUrl, client);
+  try {
+    for (const [host, executor] of [['node', nodeExecutor(client)], ['mcp', mcp.executor]] as const) {
+      // The completed details hold every captured value as recorded, falsy and empty ones included.
+      const first = await loadExecution({ executionId, node: 'step:none', details: true }, { executor });
+      const opened = data(first, host);
+      if (opened.details?.state !== 'populated') throw new Error(`${host}: ${JSON.stringify(opened.details)}`);
+      expect(opened.details.data.outcome.verdict, host).toBe('passed');
+      expect(Object.fromEntries(opened.details.data.outcome.steps.map((step) => [step.id, step.output])), host).toEqual({ zero: 0, off: false, none: null, listed: [2, 'two', null], doubled: [2, 4] });
+
+      // Each step's inspector shows its own value as the final step output, never as missing.
+      const shown = render(VerificationExecution, { ...first, onaction: vi.fn() });
+      for (const [id, text] of [['zero', '0'], ['off', 'false'], ['none', 'null'], ['listed', '[\n  2,\n  "two",\n  null\n]']] as const) {
+        await shown.rerender({ ...(await loadExecution({ executionId, node: `step:${id}`, details: true }, { executor })), onaction: vi.fn() });
+        const step = within(shown.container).getByRole('region', { name: `Step ${id}` });
+        const final = [...step.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output');
+        expect(final?.querySelector('pre')?.textContent, `${host} ${id}`).toBe(text);
+        expect(step, `${host} ${id}`).not.toHaveTextContent('contains no captured step output');
+      }
+
+      // A fanout item's invocation keeps its own producer; the final output stays the whole aggregate and no publication appears.
+      const item = { item_index: 1, iteration_index: null, attempt: 1 };
+      await shown.rerender({ ...(await loadExecution({ executionId, node: 'step:doubled', producer: item, details: true }, { executor })), onaction: vi.fn() });
+      const doubled = within(shown.container).getByRole('region', { name: 'Step doubled' });
+      expect(doubled.querySelector('[data-producer]'), host).toHaveAttribute('data-producer', 'item 1 · attempt 1');
+      const aggregate = [...doubled.querySelectorAll('.field')].find((field) => field.querySelector('.label')?.textContent === 'Final step output');
+      expect(aggregate?.querySelector('pre')?.textContent, host).toBe('[\n  2,\n  4\n]');
+      expect(doubled.querySelector('[data-preview]'), host).toBeNull();
+      shown.unmount();
+    }
+  } finally {
+    await mcp.close();
+  }
+});
+
 deferred('TASK-005: a Repository grant reads that Repository\'s review sets and nothing of another Repository', async ({ server }) => {
   // Setup: Repositories `api` and `web` both run the `ci-gate` Verifier. `api` is reviewed under two policy versions, `web` once.
   const github = server.githubApp;

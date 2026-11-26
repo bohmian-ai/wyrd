@@ -522,3 +522,13 @@ apply them (see Implementer invocation), and each Codex task review checks them
   configuration guidance plus FIND-3's missing-artifact proof closes it, and no
   real-storage lifecycle seam is required. FIND-7 is narrowed to precise authored
   TypedDicts checked by `py:typecheck`, matching TASK-003 FIND-15.
+
+- Maintainer ruling (UI performance): Wyrd and its UI are a high-throughput system.
+  No implementation in this change is approved until the UI is optimized. Every page
+  load reaches its data in the fewest round trips and SQL statements, each bounded
+  and index-backed. Per-row requests are defects, including bounded fan-outs. The
+  Repositories join, about 106 calls per load, is rejected. Listing Repository Cards
+  is one query, so the page must be one or two calls. An independent audit of all
+  new UI SQL, request fan-out and routing is recorded under
+  `review/ui-performance-audit/`. Its findings become remediation tasks, and each one
+  is pinned by a request-count or statement-count test.

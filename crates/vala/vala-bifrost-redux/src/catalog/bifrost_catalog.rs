@@ -1880,76 +1880,63 @@ impl BifrostCatalog {
     /// Read from the snapshot's manifests, never from `vala.file_list`,
     /// which names no compaction output. Files a replaced snapshot still
     /// pins until cleanup, and rows not yet published, are not counted. A
-    /// table with no snapshot holds nothing. The registrations are one
-    /// statement and every table's cut one more, through the node's cut
-    /// cache; each cut's metadata document and manifests come from the
-    /// node-wide metadata and manifest caches, so an unchanged snapshot is
-    /// read from object storage once. Up to eight tables are pinned at once.
+    /// table with no snapshot holds nothing. The registered tables and their
+    /// current pointers are one statement whatever the table count, with no
+    /// query cut, hot candidate, or publication revision read; each
+    /// pointer's metadata document and manifests come from the node-wide
+    /// metadata and manifest caches, so an unchanged snapshot is read from
+    /// object storage once. Up to eight tables are pinned at once.
     ///
     /// # Errors
-    /// Returns a catalog error when the registrations, a cut, a table's
-    /// metadata, or one of its manifests cannot be read, or a manifest names
-    /// a file outside the tenant's table.
+    /// Returns a catalog error when the listing fails, a registered table has
+    /// no catalog pointer, a table's metadata or one of its manifests cannot
+    /// be read, or a manifest names a file outside the tenant's table.
     pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, BifrostCatalogError> {
         use futures_util::{StreamExt as _, TryStreamExt as _};
-        let tables = self
-            .list_tables(tenant)
-            .await?
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let tables =
+            vala_sql::queries::olap_catalog::list_table_metadata_locations(&mut conn).await?;
+        conn.commit().await?;
+        let pinned = tables
             .into_iter()
-            .filter_map(|entry| {
-                BifrostNamespace::from_wire(&entry.namespace)
-                    .map(|namespace| TableRef::new(namespace, &entry.name))
+            .filter_map(|row| {
+                let namespace = BifrostNamespace::from_wire(&row.namespace_name)?;
+                Some((
+                    TableRef::new(namespace, &row.table_name),
+                    row.metadata_location,
+                ))
             })
-            .collect::<Vec<_>>();
-        if tables.is_empty() {
-            return Ok(0);
-        }
-        let bindings = tables
-            .iter()
-            .map(|table| {
-                TenantTableBinding::resolve((tenant, table.clone()))
-                    .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))
+            .map(|(table, location)| {
+                let location =
+                    location.ok_or_else(|| BifrostCatalogError::TableNotFound(table.fqn()))?;
+                let binding = TenantTableBinding::resolve((tenant, table))
+                    .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
+                Ok((binding, location))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let cuts = self.read_cut_cached(tenant, &tables, None).await?;
-        futures_util::stream::iter(cuts)
-            .map(|cut| {
-                let binding = bindings.iter().find(|binding| {
-                    binding.logical_namespace == cut.identity.namespace_name
-                        && binding.table_name == cut.identity.table_name
-                });
-                self.live_file_bytes(binding, cut)
-            })
+            .collect::<Result<Vec<_>, BifrostCatalogError>>()?;
+        futures_util::stream::iter(pinned)
+            .map(|(binding, location)| self.live_file_bytes(binding, location))
             .buffer_unordered(8)
             .try_fold(0_u64, |total, bytes| async move { Ok(total + bytes) })
             .await
     }
 
-    /// Stored bytes of every live file in the current snapshot `cut` names,
-    /// read under `binding`, the requested table the cut resolved.
+    /// Stored bytes of every live file in the current snapshot of the
+    /// metadata document at `location`, read under `binding`, the table that
+    /// pointer belongs to.
     ///
     /// # Errors
-    /// Returns a catalog error when no requested table matches the cut, its
-    /// metadata or a manifest cannot be read, or a manifest names a file
-    /// outside the binding.
+    /// Returns a catalog error when its metadata or a manifest cannot be
+    /// read, or a manifest names a file outside the binding.
     async fn live_file_bytes(
         &self,
-        binding: Option<&TenantTableBinding>,
-        cut: TableCut,
+        binding: TenantTableBinding,
+        location: String,
     ) -> Result<u64, BifrostCatalogError> {
-        let binding = binding.ok_or_else(|| {
-            BifrostCatalogError::MetadataMismatch(
-                "a cut names a table the read did not request".to_owned(),
-            )
-        })?;
-        let metadata = self.cut_metadata(&cut.metadata_location).await?;
-        let table = self.cached_table(
-            &binding.table_ident(),
-            metadata,
-            Some(cut.metadata_location),
-        )?;
+        let metadata = self.cut_metadata(&location).await?;
+        let table = self.cached_table(&binding.table_ident(), metadata, Some(location))?;
         Ok(self
-            .pin_iceberg_snapshot(&table, binding)
+            .pin_iceberg_snapshot(&table, &binding)
             .await?
             .estimated_bytes)
     }

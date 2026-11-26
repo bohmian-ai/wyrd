@@ -414,24 +414,7 @@ impl<'s> ObjectInventory<'s> {
     /// malformed.
     #[tracing::instrument(skip_all, fields(%tenant))]
     pub async fn stored_bytes(&self, tenant: DataTenantId) -> Result<u64, WyrdError> {
-        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
-        let batches = self
-            .query(
-                tenant,
-                format!(
-                    "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
-                     SELECT storage_path, MAX(size_bytes) AS size_bytes FROM {OBJECTS} \
-                     WHERE state = {completed} \
-                     AND storage_path NOT IN \
-                     (SELECT storage_path FROM {OBJECTS} WHERE state = {deleted}) \
-                     AND (subject_card_uid IS NULL OR subject_card_uid NOT IN \
-                     (SELECT subject_card_uid FROM {OBJECTS} \
-                     WHERE state = {deleted} AND subject_card_uid IS NOT NULL)) \
-                     GROUP BY storage_path)",
-                    completed = ObservationWindow::text(ObjectState::Completed.as_str()),
-                ),
-            )
-            .await?;
+        let batches = self.query(tenant, Self::stored_bytes_sql()).await?;
         let malformed = || {
             tracing::warn!("the object inventory sum is malformed");
             WyrdError::from(BifrostError::QueryVisibilityUnavailable)
@@ -447,6 +430,30 @@ impl<'s> ObjectInventory<'s> {
             }
         }
         Ok(bytes)
+    }
+
+    /// The [`Self::stored_bytes`] aggregate, reading the inventory once.
+    ///
+    /// A window over each row's Card flags every row of a Card some deletion
+    /// names; grouping by path then keeps the largest completed size of a
+    /// row whose Card is not deleted and drops every path a deletion names.
+    /// Each eligible path is summed once, so a replayed completion counts
+    /// once and a deletion dominates every completion.
+    fn stored_bytes_sql() -> String {
+        let deleted = ObservationWindow::text(ObjectState::Deleted.as_str());
+        let completed = ObservationWindow::text(ObjectState::Completed.as_str());
+        format!(
+            "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) AS bytes FROM ( \
+             SELECT MAX(CASE WHEN state = {completed} AND NOT card_deleted \
+             THEN size_bytes END) AS size_bytes, \
+             MAX(CASE WHEN state = {deleted} THEN 1 ELSE 0 END) AS path_deleted \
+             FROM (SELECT storage_path, size_bytes, state, \
+             subject_card_uid IS NOT NULL AND MAX(CASE WHEN state = {deleted} \
+             THEN 1 ELSE 0 END) OVER (PARTITION BY subject_card_uid) = 1 AS card_deleted \
+             FROM {OBJECTS}) AS facts \
+             GROUP BY storage_path) AS paths \
+             WHERE path_deleted = 0"
+        )
     }
 
     /// Read every inventory row of `tenant` matching SQL `predicate`.
@@ -646,5 +653,23 @@ impl<'s> ObjectInventory<'s> {
             objects.envelope = None;
         }
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stored-bytes aggregate reads the inventory table once, not once
+    /// per completion, path deletion, and Card deletion.
+    ///
+    /// # Panics
+    /// Panics when the aggregate references the table more than once.
+    #[test]
+    fn stored_bytes_reads_the_inventory_once() {
+        assert_eq!(
+            ObjectInventory::stored_bytes_sql().matches(OBJECTS).count(),
+            1
+        );
     }
 }

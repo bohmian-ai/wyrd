@@ -23,6 +23,7 @@ use wyrd_server::components::usage::projector::UsageProjector;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
+use wyrd_testing::logs::LogCapture;
 
 use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
 
@@ -255,6 +256,74 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
         .await
         .expect_err("an over-long hourly range is refused");
     assert_eq!(invalid.code(), "WYRD_SPEC_400_VALIDATION");
+
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// One usage read resolves its SYSTEM principal once, reads its tenant state
+/// in one statement, and lists its tables' pointers in one statement without
+/// a query cut, whatever its range or the tenant's table count.
+///
+/// # Panics
+/// Panics when the process already has a global subscriber, the pod cannot
+/// start, or a read issues another number of those statements or cuts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn a_read_resolves_its_principal_state_and_pointers_once() {
+    let logs = LogCapture::install_global().expect("the journey owns the process subscriber");
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    for index in 0..3 {
+        let table = register(&server, tenant).await;
+        append_batch(&client, &table, Uuid::now_v7(), &rows())
+            .await
+            .expect("the rows are accepted");
+        if index == 0 {
+            project_until(&server, &usage, BYTES).await;
+        }
+    }
+    server.flush_bifrost().await.expect("accepted rows publish");
+    read(&usage).await;
+
+    let now = Utc::now();
+    for (from, granularity) in [
+        (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
+        (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
+    ] {
+        let start = logs.text().len();
+        usage
+            .read(&UsageQuery {
+                from,
+                to: now,
+                granularity,
+            })
+            .await
+            .expect("the tenant reads its usage");
+        let text = logs.text();
+        let window = &text[start..];
+        let count = |needle: &str| window.matches(needle).count();
+        assert_eq!(
+            count("principal_kind = 'system'"),
+            1,
+            "a {granularity:?} read resolves its SYSTEM principal once"
+        );
+        assert_eq!(
+            count("summary=\"WITH chosen AS ("),
+            1,
+            "one statement reads the backlog and retention"
+        );
+        assert_eq!(
+            count("summary=\"SELECT namespace_name, table_name, metadata_location"),
+            1,
+            "one statement lists every table's pointer"
+        );
+        assert!(
+            count("summary=\"SELECT * FROM vala.oracle_read_table_cut(") <= 2,
+            "only the two queries may read a cut; storage reads none"
+        );
+    }
 
     server.shutdown().await.expect("the pod stops");
 }
@@ -597,9 +666,10 @@ async fn late_summaries_update_their_original_hours_and_days() {
 /// One usage read issues exactly two Oracle queries, whatever its range,
 /// granularity, or number of sources: the grouped sum over the usage table
 /// and the one aggregate over the object inventory. Its storage measure
-/// over several written tables reads one batched cut, so a read takes at
-/// most three cuts however many tables the tenant holds, and a repeated read
-/// of unchanged snapshots reads no metadata document again.
+/// over several written tables reads their pointers without a cut, so a read
+/// takes at most the two queries' cuts however many tables the tenant holds,
+/// and a repeated read of unchanged snapshots reads no metadata document
+/// again.
 ///
 /// # Panics
 /// Panics when the cluster cannot start, telemetry cannot be read, or a read
@@ -655,7 +725,7 @@ async fn a_read_issues_two_queries_whatever_its_range_or_sources() {
             "a {granularity:?} read from {from} issues two queries, not {queries}"
         );
         let cuts = reset_cut_reads_for_test();
-        assert!(cuts <= 3, "a read takes at most three cuts, not {cuts}");
+        assert!(cuts <= 2, "a read takes at most two cuts, not {cuts}");
         assert_eq!(
             reset_metadata_reads_for_test(),
             0,

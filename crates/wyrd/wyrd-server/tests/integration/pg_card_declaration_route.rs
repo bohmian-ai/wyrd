@@ -6322,7 +6322,8 @@ async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
 /// the object is gone, and an old completion fact that lands after the
 /// deletion still cannot resurrect the file. Accepted ingress counts the
 /// file once at its content length; stored object bytes count the file and
-/// envelope once each, and nothing once the Card is deleted.
+/// envelope once each, and nothing once the Card is deleted. An object
+/// bound to no Card counts once until a deletion names its path.
 ///
 /// # Panics
 /// Panics when setup, a replay, the delete, or an inventory read fails, or
@@ -6406,6 +6407,55 @@ async fn deleted_objects_survive_completion_replay() {
             .expect("stored bytes read"),
         0,
         "a deleted Card's objects are no longer stored, even after a late completion"
+    );
+    let unowned = |state| ObjectFact {
+        storage_path: format!("{}/unowned.bin", server.data_tenant_id()),
+        upload_id: None,
+        backend: server.state().storage.backend().to_string(),
+        sha256: None,
+        size_bytes: 11,
+        content_type: None,
+        sse_marker: None,
+        origin: ObjectOrigin::FileUpload,
+        card_uid: None,
+        relative_path: None,
+        state,
+        intake: None,
+    };
+    inventory
+        .record(
+            server.data_tenant_id(),
+            Attribution::unresolved(),
+            &[
+                unowned(ObjectState::Completed),
+                unowned(ObjectState::Completed),
+            ],
+        )
+        .await
+        .expect("an unowned object records twice");
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        11,
+        "an object bound to no Card counts once, whatever its replays"
+    );
+    inventory
+        .record(
+            server.data_tenant_id(),
+            Attribution::unresolved(),
+            &[unowned(ObjectState::Deleted)],
+        )
+        .await
+        .expect("the path deletion records");
+    assert_eq!(
+        inventory
+            .stored_bytes(server.data_tenant_id())
+            .await
+            .expect("stored bytes read"),
+        0,
+        "a deletion naming the path removes it"
     );
 
     prompt

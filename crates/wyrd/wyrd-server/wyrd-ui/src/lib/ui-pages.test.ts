@@ -1884,6 +1884,7 @@ test('a Data Schema shows every check that judged a column, each with its own la
 import examples from '../../../../../wyrd-spec/schemas/ui_problem_examples.json';
 import { panelReads, spanRows, type MetricsResponse, type PanelWire, type Section, type ServerTraceDetail } from '$lib/performance';
 import type { WyrdProblem } from '$lib/server/problem';
+import { load as loadPerformanceLayout } from '../routes/platform/ui/performance/+layout.server';
 import { load as loadPerformance } from '../routes/platform/ui/performance/+page.server';
 import PerformancePage from '../routes/platform/ui/performance/+page.svelte';
 import { load as loadTrace } from '../routes/platform/ui/traces/[traceId]/+page.server';
@@ -1934,13 +1935,17 @@ const batchOf = (body: Record<string, unknown> | undefined, answer: (read: Panel
 });
 const telemetryAnswer = (method: string, path: string, body: Record<string, unknown> | undefined) =>
   path === '/telemetry/status' ? json(STATUS_AVAILABLE) : path === '/telemetry/traces/search' ? json({ traces: [] }) : json(batchOf(body, (read) => served(read.panel, [])));
+/** Performance's loads as SvelteKit runs them on opening `search`: the layout's status and traces, then the page's metrics under it. */
 const openPerformance = async (search: string, session: { api: unknown }) => {
   const url = new URL(`http://ui.test/platform/ui/performance${search}`);
-  return loadPerformance({ locals: { platformSession: session }, url, request: new Request(url), depends: () => {} } as never);
+  const event = { locals: { platformSession: session }, url, request: new Request(url), depends: () => {} };
+  const layout = (await loadPerformanceLayout(event as never)) as Record<string, unknown>;
+  const page = (await loadPerformance({ ...event, parent: async () => layout } as never)) as Record<string, unknown>;
+  return { ...layout, ...page };
 };
 
 test('each Performance section reads the status, then one metrics read of each panel once over one window beside at most one trace search', async () => {
-  const expected: Record<Section, [number, number]> = { overview: [8, 10], memory: [7, 7], verification: [5, 5], bifrost: [6, 6], gateway: [4, 4] };
+  const expected: Record<Section, [number, number]> = { overview: [8, 10], memory: [8, 8], verification: [5, 5], bifrost: [6, 6], gateway: [4, 4] };
   for (const [section, counts] of Object.entries(expected) as [Section, [number, number]][]) {
     for (const [replica, count] of [[null, counts[0]], ['wyrd-a', counts[1]]] as const) {
       const fake = telemetrySession(telemetryAnswer);
@@ -1959,10 +1964,10 @@ test('each Performance section reads the status, then one metrics read of each p
       expect([...panels].sort()).toEqual(panelReads(section, replica).map(({ panel, scoped }) => `${panel}:${scoped ? replica : ''}`).sort());
       expect(Date.parse(String(window.to)) - Date.parse(String(window.from))).toBe(3_600_000);
       expect(window.step_seconds).toBe(120);
-      for (const body of searches) expect({ from: body.from, to: body.to }, `${where}: one window`).toEqual({ from: window.from, to: window.to });
+      for (const body of searches) expect(Date.parse(String(body.to)) - Date.parse(String(body.from)), `${where}: the range`).toBe(3_600_000);
       expect(searches, where).toEqual(section === 'overview' ? [] : [expect.objectContaining({ order: 'slowest', limit: 5 })]);
       expect(searches[0]?.subsystem).toBe(section === 'overview' || section === 'memory' ? undefined : section);
-      expect(fake.peak(), `${where}: the metrics read and the search in flight at most`).toBeLessThanOrEqual(2);
+      expect(fake.peak(), `${where}: one read in flight at a time`).toBe(1);
     }
   }
 });
@@ -2044,6 +2049,50 @@ test('Performance draws served series per replica, flags stale samples, and rere
     vi.useRealTimers();
     vi.restoreAllMocks();
   }
+});
+
+test('the Performance refresh rereads metrics only, and an explicit action reads traces once', async () => {
+  const fake = telemetrySession(telemetryAnswer);
+  const url = new URL('http://ui.test/platform/ui/performance?section=bifrost');
+  const keys = { layout: [] as string[], page: [] as string[] };
+  const event = (into: string[]) => ({ locals: { platformSession: fake.session }, url, request: new Request(url), depends: (key: string) => into.push(key) });
+  const layout = (await loadPerformanceLayout(event(keys.layout) as never)) as Record<string, unknown>;
+  const page = () => loadPerformance({ ...event(keys.page), parent: async () => layout } as never);
+  await page();
+  const count = (path: string) => fake.calls.filter((call) => call.path === path).length;
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')]).toEqual([1, 1]);
+  // The timer's invalidate('platform:performance') reruns only the loads that depend on it: the page's.
+  expect(keys.page).toEqual(['platform:performance']);
+  expect(keys.layout, 'the trace search is not on the refresh key').toEqual([]);
+  await page();
+  await page();
+  expect([count('/telemetry/metrics/query'), count('/telemetry/traces/search')], 'two refresh periods').toEqual([3, 1]);
+  // An explicit action (another section, range or a reload) reruns the layout: one search.
+  await loadPerformanceLayout(event([]) as never);
+  expect(count('/telemetry/traces/search')).toBe(2);
+});
+
+test('Memory shows each pool at its latest sample and its served range peak', async () => {
+  const pool = (name: string, values: number[]) => ({ labels: { pool: name }, points: values.map((v, i) => ({ t: T0 / 1000 + i * 600, v })) });
+  const GIB = 2 ** 30;
+  const session = telemetrySession((method, path, body) =>
+    path === '/telemetry/metrics/query'
+      ? json(
+          batchOf(body, (read) =>
+            read.panel === 'memory_pools'
+              ? served('memory_pools', [pool('memtable', [1 * GIB, 2 * GIB, 1 * GIB])])
+              : read.panel === 'memory_pool_peaks'
+                ? served('memory_pool_peaks', [pool('memtable', [7 * GIB])])
+                : served(read.panel, [])
+          )
+        )
+      : telemetryAnswer(method, path, body)
+  );
+  const page = render(PerformancePage, { data: await openPerformance('?section=memory', session.session) } as never);
+  const row = within(page.container.querySelector<HTMLElement>('[role="region"][aria-label="Memory by pool"]')!).getAllByRole('row')[1];
+  expect([...row.querySelectorAll('td')].map((cell) => cell.textContent)).toEqual(['Active memtable', '1 GiB', '7 GiB', 'bifrost_scribe_active_memtable_bytes']);
+  expect(page.container.textContent).not.toContain('largest sample shown');
+  page.unmount();
 });
 
 test('a platform trace reads one bounded page, draws its spans and links the next page', async () => {

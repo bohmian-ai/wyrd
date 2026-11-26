@@ -1207,10 +1207,15 @@ impl wyrd_telemetry::TenantSpanSink for ServerSpanSink {
     }
 
     /// Stages one safe diagnostic through the attached writer, or drops it
-    /// when this server does not self-collect or has not attached it yet.
+    /// and counts it `unattached` when no writer is attached yet.
     fn stage_diagnostic(&self, span: ResourceSpans) {
-        if let Some(writer) = self.diagnostics.get() {
-            writer.stage(&self.outbox, span);
+        match self.diagnostics.get() {
+            Some(writer) => writer.stage(&self.outbox, span),
+            None => metrics::counter!(
+                crate::components::platform::telemetry::PLATFORM_DIAGNOSTICS_DROPPED_TOTAL,
+                "reason" => "unattached"
+            )
+            .increment(1),
         }
     }
 }
@@ -4057,8 +4062,10 @@ mod tests {
     /// Proves platform diagnostics have their own bounded pool: through a
     /// sustained Scribe outage diagnostics past it, and any record over the
     /// safe-record ceiling, are dropped and counted at once while tenant
-    /// copies still stage; once Scribe answers, a diagnostic lands under the
-    /// system owner in the span table with the writer's identity.
+    /// copies still stage; a diagnostic ending before the writer is attached
+    /// is dropped and counted `unattached`; once Scribe answers, a diagnostic
+    /// lands under the system owner in the span table with the writer's
+    /// identity.
     ///
     /// # Panics
     ///
@@ -4101,7 +4108,14 @@ mod tests {
         let scribe = Arc::new(RecordingScribe::default());
         let outbox = ScribeSink::local_outbox(Arc::clone(&scribe) as _, None);
         let spans = ServerSpanSink::new(Arc::clone(&outbox));
-        spans.stage_diagnostic(diagnostic(1));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || spans.stage_diagnostic(diagnostic(1)));
+        let text = handle.render();
+        assert!(
+            text.contains(r#"wyrd_platform_diagnostics_dropped_total{reason="unattached"} 1"#),
+            "an unattached sink counts its drop: {text}"
+        );
         settle(&outbox).await;
         assert!(
             scribe.received().is_empty(),

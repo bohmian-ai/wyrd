@@ -170,6 +170,18 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         !injected.status().is_success(),
         "the injected card does not exist"
     );
+    // One distributed client trace makes two separate Wyrd requests.
+    let distributed = TraceId::from_hex("5c0a3f6e8d214b7c9e1f2a3b4c5d6e7f")?;
+    for parent in ["1111111111111111", "2222222222222222"] {
+        http.get(format!("{base}/v1/cards"))
+            .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+            .header(
+                "traceparent",
+                format!("00-{}-{parent}-01", distributed.to_hex()),
+            )
+            .send()
+            .await?;
+    }
 
     let platform = platform_admin(&server).await?;
     let status = platform.telemetry_status().await?;
@@ -211,6 +223,56 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         },
     )
     .await?;
+
+    await_trace(
+        &server,
+        &platform,
+        &TraceSearchRequest::default(),
+        |trace| {
+            trace.trace_id == distributed
+                && trace
+                    .spans
+                    .iter()
+                    .filter(|span| span.operation == "request")
+                    .count()
+                    == 2
+        },
+    )
+    .await?;
+
+    // A subsystem finds a trace by any of its spans: the SQL request's root
+    // is its HTTP edge, and its Bifrost work sits under it. Another
+    // subsystem's search leaves it out.
+    let by_subsystem = |subsystem| {
+        let platform = &platform;
+        async move {
+            Ok::<_, ServerJourneyError>(
+                platform
+                    .search_traces(&TraceSearchRequest {
+                        subsystem: Some(subsystem),
+                        limit: Some(200),
+                        ..TraceSearchRequest::default()
+                    })
+                    .await?
+                    .traces
+                    .into_iter()
+                    .map(|trace| trace.trace_id)
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    let bifrost_traces = by_subsystem(Subsystem::Bifrost).await?;
+    assert!(
+        bifrost_traces.contains(&gate_query.trace_id),
+        "the SQL request is Bifrost work: {bifrost_traces:?}"
+    );
+    let gateway_traces = by_subsystem(Subsystem::Gateway).await?;
+    assert!(
+        !gateway_traces.contains(&gate_query.trace_id) && !gateway_traces.contains(&caller_trace),
+        "no Gateway work was done: {gateway_traces:?}"
+    );
+    let opened = platform.server_trace(&bifrost_traces[0], None).await?;
+    assert!(!opened.spans.is_empty(), "a found trace opens");
 
     let search = platform
         .search_traces(&TraceSearchRequest {
@@ -286,17 +348,45 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         matches!(refused, Err(WyrdError::Validation { .. })),
         "a slowest-first search takes no cursor: {refused:?}"
     );
-    let mut trace_ids: Vec<_> = recent
-        .traces
-        .iter()
-        .map(|trace| trace.trace_id.to_hex())
-        .collect();
-    trace_ids.sort_unstable();
+    // One-trace pages over the fixed window visit every trace exactly once,
+    // the two-request distributed trace included.
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = platform
+            .search_traces(&TraceSearchRequest {
+                limit: Some(1),
+                cursor: cursor.take(),
+                ..window.clone()
+            })
+            .await?;
+        paged.extend(page.traces.iter().map(|trace| trace.trace_id));
+        match page.next_cursor {
+            Some(next) if paged.len() < 500 => cursor = Some(next),
+            _ => break,
+        }
+    }
+    let mut trace_ids = paged.clone();
+    trace_ids.sort_unstable_by_key(TraceId::to_hex);
     trace_ids.dedup();
     assert_eq!(
         trace_ids.len(),
-        recent.traces.len(),
-        "each trace is listed once"
+        paged.len(),
+        "each trace is listed once: {paged:?}"
+    );
+    assert!(
+        paged.contains(&distributed) && paged.contains(&caller_trace),
+        "every trace stays reachable: {paged:?}"
+    );
+    assert_eq!(
+        recent.traces,
+        recent
+            .traces
+            .iter()
+            .filter(|trace| paged.contains(&trace.trace_id))
+            .cloned()
+            .collect::<Vec<_>>(),
+        "one-trace pages agree with the full page"
     );
     for detail in [&caller, &gate_query] {
         let mut span_ids: Vec<_> = detail
@@ -336,15 +426,10 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         );
     }
 
-    // Reading diagnostics adds only the reads' own request edges: none of
-    // the Oracle or Scribe work behind them is projected.
-    let behind_requests = |rows: &[Vec<String>]| {
-        rows.iter()
-            .filter(|row| row.iter().any(|cell| cell.starts_with("bifrost.")))
-            .count()
-    };
+    // Reading diagnostics stores nothing of the reads, their HTTP request
+    // edges included, while unrelated tenant work is still collected.
     server.settle_bifrost_outbox().await?;
-    let before = behind_requests(&stored_system_rows(&server, "spans")?);
+    let before = stored_system_rows(&server, "spans")?.len();
     for _ in 0..3 {
         platform
             .search_traces(&TraceSearchRequest::default())
@@ -353,9 +438,15 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     }
     server.settle_bifrost_outbox().await?;
     assert_eq!(
-        behind_requests(&stored_system_rows(&server, "spans")?),
+        stored_system_rows(&server, "spans")?.len(),
         before,
-        "reading diagnostics projects none of the read's own work"
+        "reading diagnostics projects none of the reads"
+    );
+    bifrost.list_tables().await?;
+    server.settle_bifrost_outbox().await?;
+    assert!(
+        stored_system_rows(&server, "spans")?.len() > before,
+        "tenant work after the reads is still collected"
     );
     server.await_audit_retained().await?;
     let decisions = stored_system_rows(&server, "audit_log")?

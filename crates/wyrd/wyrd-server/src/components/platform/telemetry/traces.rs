@@ -32,12 +32,12 @@ use wyrd_client::bifrost::rows::{attribute_column, bytes, instant, int32, text};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
-    ATTR_ERROR_CODE, ATTR_HTTP_METHOD, ATTR_HTTP_STATUS, DiagnosticPolicy, OPERATIONS,
-    RECORD_BYTES, RESOURCE_ROLE, RESPONSE_MAX_BYTES, RETENTION_DAYS, SERVER_ROLES,
-    SERVER_SERVICE_NAME, ServerSpan, ServerTraceDetail, ServerTraceSummary, SpanOutcome,
-    TRACE_DETAIL_MAX_SPANS, TRACE_SEARCH_DEFAULT_LIMIT, TRACE_SEARCH_DEFAULT_MINUTES,
-    TRACE_SEARCH_MAX_HOURS, TRACE_SEARCH_MAX_LIMIT, TraceCoverage, TraceOrder, TraceSearchRequest,
-    TraceSearchResponse,
+    ATTR_ERROR_CODE, ATTR_HTTP_METHOD, ATTR_HTTP_STATUS, ATTR_PROJECTION_VERSION, DIAGNOSTIC_SCOPE,
+    DiagnosticPolicy, OPERATIONS, PROJECTION_VERSION, RECORD_BYTES, RESOURCE_ROLE,
+    RESPONSE_MAX_BYTES, RETENTION_DAYS, SERVER_ROLES, SERVER_SERVICE_NAME, ServerSpan,
+    ServerTraceDetail, ServerTraceSummary, SpanOutcome, TRACE_DETAIL_MAX_SPANS,
+    TRACE_SEARCH_DEFAULT_LIMIT, TRACE_SEARCH_DEFAULT_MINUTES, TRACE_SEARCH_MAX_HOURS,
+    TRACE_SEARCH_MAX_LIMIT, TraceCoverage, TraceOrder, TraceSearchRequest, TraceSearchResponse,
 };
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
 use wyrd_spec::vala::ids::{SpanId, TraceId};
@@ -122,8 +122,10 @@ impl Cursor {
 }
 
 impl TraceReads {
-    /// Search entry spans of retained server traces, newest first by default
-    /// or slowest first in one page.
+    /// Search retained server traces, newest first by default or slowest
+    /// first in one page. Each trace answers once, summarized by its newest
+    /// (or slowest) matching entry span; a subsystem matches any span of the
+    /// trace in the window.
     ///
     /// # Errors
     /// Returns a validation error for a bad window, cursor, limit or replica,
@@ -156,8 +158,21 @@ impl TraceReads {
             return Err(invalid("limit must be between 1 and 200", "limit"));
         }
         let from = from.max(retained_since(now));
+        let slowest = request.order == Some(TraceOrder::Slowest);
+        if slowest && request.cursor.is_some() {
+            return Err(invalid("a slowest-first search has no cursor", "cursor"));
+        }
+        let order = if slowest {
+            "duration_nano DESC, trace_id DESC"
+        } else {
+            "start_time_unix_nano DESC, trace_id DESC"
+        };
+        // Each trace has one position, its first matching entry in `order`,
+        // chosen before the cursor and the limit so no page repeats a trace.
         let mut sql = format!(
-            "SELECT {COLUMNS} FROM bifrost.traces.spans \
+            "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, \
+             row_number() OVER (PARTITION BY trace_id ORDER BY {order}, span_id DESC) AS position \
+             FROM bifrost.traces.spans \
              WHERE start_time_unix_nano >= $1::timestamptz \
              AND start_time_unix_nano < $2::timestamptz \
              AND (parent_span_id IS NULL OR (flags & {REMOTE_PARENT_FLAGS}) = {REMOTE_PARENT_FLAGS})"
@@ -185,14 +200,20 @@ impl TraceReads {
         }
         if let Some(subsystem) = request.subsystem {
             // Catalog names are static server constants, never caller text.
+            // Any span of the trace in the window may be the subsystem's work:
+            // a request's local Bifrost or Gateway spans sit under its HTTP root.
             let names: Vec<String> = OPERATIONS
                 .iter()
                 .filter(|operation| operation.subsystem == subsystem)
                 .map(|operation| format!("'{}'", operation.name))
                 .collect();
-            {
-                let _ = write!(sql, " AND name IN ({})", names.join(", "));
-            };
+            let _ = write!(
+                sql,
+                " AND trace_id IN (SELECT trace_id FROM bifrost.traces.spans \
+                 WHERE start_time_unix_nano >= $1::timestamptz \
+                 AND start_time_unix_nano < $2::timestamptz AND name IN ({}))",
+                names.join(", ")
+            );
         }
         if let Some(replica) = &request.replica {
             if !DiagnosticPolicy::bounded_label(replica) {
@@ -220,10 +241,7 @@ impl TraceReads {
             let nanos = i64::try_from(min).unwrap_or(i64::MAX / 1_000_000) * 1_000_000;
             bind(&mut sql, " AND duration_nano >= ?", QueryParam::Int(nanos));
         }
-        let slowest = request.order == Some(TraceOrder::Slowest);
-        if slowest && request.cursor.is_some() {
-            return Err(invalid("a slowest-first search has no cursor", "cursor"));
-        }
+        sql.push_str(") WHERE position = 1");
         if let Some(cursor) = &request.cursor {
             let cursor = Cursor::parse(cursor, 32)?;
             let start = cursor.start_param();
@@ -238,26 +256,17 @@ impl TraceReads {
                 );
             };
         }
-        {
-            let order = if slowest {
-                "duration_nano DESC, trace_id DESC"
-            } else {
-                "start_time_unix_nano DESC, trace_id DESC"
-            };
-            // A newest-first page reads one row past the limit to know more follow.
-            let _ = write!(
-                sql,
-                " ORDER BY {order} LIMIT {}",
-                limit + u32::from(!slowest)
-            );
-        };
+        // A newest-first page reads one row past the limit to know more follow.
+        let _ = write!(
+            sql,
+            " ORDER BY {order} LIMIT {}",
+            limit + u32::from(!slowest)
+        );
         let rows = self.read(state, caller, sql, params).await?;
         let more = !slowest && rows.len() > limit as usize;
-        let mut seen = HashSet::new();
         let traces: Vec<ServerTraceSummary> = rows
             .into_iter()
             .take(limit as usize)
-            .filter(|span| seen.insert(span.trace_id))
             .map(|span| ServerTraceSummary {
                 trace_id: span.trace_id,
                 operation: span.operation,
@@ -420,8 +429,10 @@ impl TraceReads {
 }
 
 /// Whether every row of a peer-submitted diagnostic frame `ipc` is inside the
-/// closed projection: each decodes through [`DiagnosticPolicy`] and carries
-/// no trace state, status description, event or link.
+/// closed projection: each decodes through [`DiagnosticPolicy`], carries the
+/// current [`PROJECTION_VERSION`] marker and the bare [`DIAGNOSTIC_SCOPE`],
+/// holds no trace state, status description, event, link, scope or resource
+/// metadata, and fits [`RECORD_BYTES`].
 ///
 /// The private peer ingress checks this before writing a frame under the
 /// system owner, so a pod without Scribe cannot widen what diagnostics hold.
@@ -440,13 +451,44 @@ pub(crate) fn admits_diagnostic_frame(ipc: &[u8]) -> bool {
                             .is_some_and(|list| list.is_null(row) || list.value_length(row) == 0)
                     })
                 };
+                let blank = |name: &str| {
+                    text(&batch, name, row).is_ok_and(|v| v.unwrap_or_default().is_empty())
+                };
+                let marked = attribute_column(&batch, "attributes", row).is_ok_and(|attributes| {
+                    attributes
+                        .get(ATTR_PROJECTION_VERSION)
+                        .and_then(Value::as_i64)
+                        == Some(PROJECTION_VERSION)
+                });
+                let size: usize = batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        column
+                            .slice(row, 1)
+                            .to_data()
+                            .get_slice_memory_size()
+                            .unwrap_or(usize::MAX)
+                    })
+                    .fold(0, usize::saturating_add);
                 decode(&batch, row).is_some()
-                    && text(&batch, "trace_state", row)
-                        .is_ok_and(|v| v.unwrap_or_default().is_empty())
-                    && text(&batch, "status_message", row)
-                        .is_ok_and(|v| v.unwrap_or_default().is_empty())
-                    && empty("events")
-                    && empty("links")
+                    && marked
+                    && size <= RECORD_BYTES
+                    && text(&batch, "scope_name", row)
+                        .is_ok_and(|v| v.as_deref() == Some(DIAGNOSTIC_SCOPE))
+                    && attribute_column(&batch, "scope_attributes", row).is_ok_and(|v| v.is_empty())
+                    && [
+                        "trace_state",
+                        "status_message",
+                        "scope_version",
+                        "scope_schema_url",
+                        "resource_schema_url",
+                    ]
+                    .into_iter()
+                    .all(blank)
+                    && ["events", "links", "resource_entity_refs"]
+                        .into_iter()
+                        .all(empty)
             })
         })
     })

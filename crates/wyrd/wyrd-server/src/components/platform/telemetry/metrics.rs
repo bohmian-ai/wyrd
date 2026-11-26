@@ -54,8 +54,8 @@ struct PanelQuery {
     promql: &'static str,
     /// Label keys kept from each series besides `replica` and `role`.
     labels: &'static [&'static str],
-    /// Whether the panel answers one total over the whole window, at its
-    /// end, rather than a series across it.
+    /// Whether the panel answers one value over the whole window (a total
+    /// or a peak), at its end, rather than a series across it.
     total: bool,
 }
 
@@ -73,6 +73,20 @@ macro_rules! quantiles {
             $m,
             "_bucket{__M__}[__W__s]))), \"quantile\", \"0.99\", \"\", \"\")"
         )
+    };
+}
+
+/// Bytes held per pool, summed over the selected replicas.
+macro_rules! pools {
+    () => {
+        "label_replace(sum(bifrost_scribe_active_memtable_bytes{__M__}), \
+         \"pool\", \"memtable\", \"\", \"\") or \
+         label_replace(sum(bifrost_scribe_immutable_memtable_bytes{__M__}), \
+         \"pool\", \"immutable_memtable\", \"\", \"\") or \
+         label_replace(sum(bifrost_scribe_staging_live_bytes{__M__}), \
+         \"pool\", \"staging\", \"\", \"\") or \
+         label_replace(sum(bifrost_resource_current_bytes{resource=\"memory\",__M__}), \
+         \"pool\", \"resources\", \"\", \"\")"
     };
 }
 
@@ -112,16 +126,12 @@ impl PanelQuery {
                 "sum by (result) (rate(bifrost_resource_acquisitions_total{result=\"refused\",__M__}[__W__s]))",
                 &["result"],
             ),
-            P::MemoryPools => (
+            P::MemoryPools => (U::Bytes, pools!(), &["pool"]),
+            // Evaluated once over the whole window at the scrape interval, so
+            // a spike between display steps is still the peak.
+            P::MemoryPoolPeaks => (
                 U::Bytes,
-                "label_replace(sum(bifrost_scribe_active_memtable_bytes{__M__}), \
-                 \"pool\", \"memtable\", \"\", \"\") or \
-                 label_replace(sum(bifrost_scribe_immutable_memtable_bytes{__M__}), \
-                 \"pool\", \"immutable_memtable\", \"\", \"\") or \
-                 label_replace(sum(bifrost_scribe_staging_live_bytes{__M__}), \
-                 \"pool\", \"staging\", \"\", \"\") or \
-                 label_replace(sum(bifrost_resource_current_bytes{resource=\"memory\",__M__}), \
-                 \"pool\", \"resources\", \"\", \"\")",
+                concat!("max_over_time((", pools!(), ")[__W__s:15s])"),
                 &["pool"],
             ),
             P::ProcessMemory => (
@@ -210,7 +220,7 @@ impl PanelQuery {
         };
         let total = matches!(
             panel,
-            P::VerificationFailures | P::BifrostRefusals | P::GatewayFailures
+            P::VerificationFailures | P::BifrostRefusals | P::GatewayFailures | P::MemoryPoolPeaks
         );
         Self {
             unit,
@@ -250,6 +260,10 @@ struct Window {
     to: DateTime<Utc>,
     /// Resolution in seconds.
     step: u32,
+    /// Whether the requested end, before alignment, was within
+    /// [`METRICS_STALE_SECONDS`] of now: a current view, whose freshness
+    /// counts, rather than a historical one.
+    current: bool,
 }
 
 impl Window {
@@ -303,6 +317,7 @@ impl Window {
             let seconds = at.timestamp();
             DateTime::from_timestamp(seconds - seconds.rem_euclid(i64::from(step)), 0).unwrap_or(at)
         };
+        let current = now - to <= TimeDelta::seconds(METRICS_STALE_SECONDS);
         let (from, to) = (align(from), align(to));
         Ok(request
             .panels
@@ -313,6 +328,7 @@ impl Window {
                 from,
                 to,
                 step,
+                current,
             })
             .collect())
     }
@@ -400,9 +416,7 @@ impl MetricsSource {
         let windows = Window::of(request, now)?;
         let deadline = tokio::time::Instant::now() + METRICS_DEADLINE;
         let outcomes = futures_util::future::join_all(
-            windows
-                .iter()
-                .map(|window| self.panel(window, now, deadline)),
+            windows.iter().map(|window| self.panel(window, deadline)),
         )
         .await;
         let (from, to, step_seconds) = windows
@@ -440,7 +454,6 @@ impl MetricsSource {
     async fn panel(
         &self,
         window: &Window,
-        now: DateTime<Utc>,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<PanelSeries>, WyrdError> {
         if let Some(cached) = self.cached(window) {
@@ -467,7 +480,7 @@ impl MetricsSource {
         let answer = tokio::time::timeout_at(deadline, self.fetch(&query, start, window))
             .await
             .map_err(|_| unavailable("deadline"))??;
-        let response = Arc::new(closed(&panel, window, answer, now)?);
+        let response = Arc::new(closed(&panel, window, answer)?);
         self.remember(window.clone(), Arc::clone(&response));
         Ok(response)
     }
@@ -545,12 +558,7 @@ impl MetricsSource {
 /// # Errors
 /// Returns the unavailable error when a series has more points than the
 /// window can hold, which only a misbehaving backend sends.
-fn closed(
-    panel: &PanelQuery,
-    window: &Window,
-    matrix: Matrix,
-    now: DateTime<Utc>,
-) -> Result<PanelSeries, WyrdError> {
+fn closed(panel: &PanelQuery, window: &Window, matrix: Matrix) -> Result<PanelSeries, WyrdError> {
     let points_cap = usize::try_from(METRICS_MAX_POINTS).unwrap_or(usize::MAX);
     let mut series = Vec::new();
     let mut truncated = false;
@@ -589,10 +597,13 @@ fn closed(
         series.push(MetricSeries { labels, points });
     }
     let latest_sample = latest.and_then(|t| DateTime::from_timestamp(t, 0));
-    let recent = now - window.to <= TimeDelta::seconds(METRICS_STALE_SECONDS);
+    // The newest point a current view can carry is at its aligned end, so a
+    // point over a minute before that end is stale at any step.
     let freshness = match latest_sample {
         None => Freshness::NoData,
-        Some(at) if recent && now - at > TimeDelta::seconds(METRICS_STALE_SECONDS) => {
+        Some(at)
+            if window.current && window.to - at > TimeDelta::seconds(METRICS_STALE_SECONDS) =>
+        {
             Freshness::Stale
         }
         Some(_) => Freshness::Live,
@@ -920,6 +931,7 @@ mod tests {
             P::ManagedMemoryCapacity,
             P::MemoryPressure,
             P::MemoryPools,
+            P::MemoryPoolPeaks,
             P::ProcessMemory,
             P::ProcessCpu,
             P::VerificationWork,
@@ -994,6 +1006,92 @@ mod tests {
             form["query"].contains(&format!("[{span}s]")),
             "the whole window: {}",
             form["query"]
+        );
+    }
+
+    /// A pool's peak is one evaluation at the window's end of the most each
+    /// pool held over the whole window at the scrape interval, whatever the
+    /// display step, so a spike between display points is still the peak;
+    /// the served value is the answer, per pool.
+    #[tokio::test]
+    async fn a_pool_peak_reads_every_scrape_of_the_window_once() {
+        let server = MockServer::start().await;
+        let now = Utc::now();
+        Mock::given(method("POST"))
+            .respond_with(matrix(json!([
+                {"metric": {"pool": "memtable"}, "values": [[now.timestamp(), "7516192768"]]}
+            ])))
+            .mount(&server)
+            .await;
+        for step in [120, 600, 14_400] {
+            let answer = source(&server)
+                .query(&MetricsQueryRequest {
+                    from: Some(now - TimeDelta::seconds(i64::from(step) * 36)),
+                    to: Some(now),
+                    step_seconds: Some(step),
+                    panels: vec![PanelRead {
+                        panel: MetricPanel::MemoryPoolPeaks,
+                        replica: Some("wyrd-0".to_owned()),
+                    }],
+                })
+                .await
+                .expect("answers");
+            let peak = &series(&answer, 0).series[0];
+            assert_eq!(peak.labels["pool"], "memtable");
+            assert_eq!(
+                peak.points.last().map(|point| point.v),
+                Some(7_516_192_768.0)
+            );
+            let span = (answer.to - answer.from).num_seconds();
+            let received = server.received_requests().await.expect("recorded");
+            let form: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&received.last().expect("a call").body)
+                    .into_owned()
+                    .collect();
+            assert_eq!(form["start"], form["end"], "one evaluation at the end");
+            assert!(
+                form["query"].starts_with("max_over_time((")
+                    && form["query"].ends_with(&format!(")[{span}s:15s])")),
+                "every scrape of the window: {}",
+                form["query"]
+            );
+        }
+    }
+
+    /// Freshness follows the requested end, not the aligned one: a current
+    /// view at a coarse step is stale when its newest point is over a minute
+    /// before the served end and live when it is at that end, and a
+    /// historical view is never stale.
+    #[tokio::test]
+    async fn coarse_current_views_keep_their_freshness() {
+        let now = Utc::now();
+        let step = 600;
+        let end = now.timestamp() - now.timestamp().rem_euclid(step);
+        let freshness = async |to: chrono::DateTime<Utc>, newest: i64| {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(matrix(
+                    json!([{"metric": {"replica": "wyrd-0"}, "values": [[newest, "1"]]}]),
+                ))
+                .mount(&server)
+                .await;
+            let answer = source(&server)
+                .query(&MetricsQueryRequest {
+                    from: Some(to - TimeDelta::hours(6)),
+                    to: Some(to),
+                    step_seconds: Some(u32::try_from(step).expect("small")),
+                    ..request(&[MetricPanel::FleetReplicas])
+                })
+                .await
+                .expect("answers");
+            series(&answer, 0).freshness
+        };
+        assert_eq!(freshness(now, end - step).await, Freshness::Stale);
+        assert_eq!(freshness(now, end).await, Freshness::Live);
+        let earlier = now - TimeDelta::days(1);
+        assert_eq!(
+            freshness(earlier, earlier.timestamp() - 3 * step).await,
+            Freshness::Live
         );
     }
 

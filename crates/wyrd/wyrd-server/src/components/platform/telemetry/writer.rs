@@ -34,7 +34,8 @@ use crate::scribe_outbox::{ScribeOutbox, ScribeWrite};
 pub(crate) const DIAGNOSTIC_PERMITS: usize = 2_048;
 
 /// Counter of diagnostics dropped before staging, by `reason`: `shed` when
-/// every permit is held, `oversize` above [`RECORD_BYTES`].
+/// every permit is held, `oversize` above [`RECORD_BYTES`], `unattached` when
+/// one ends before boot has attached the writer.
 pub const PLATFORM_DIAGNOSTICS_DROPPED_TOTAL: &str = "wyrd_platform_diagnostics_dropped_total";
 
 /// Stages this replica's safe diagnostics under the system owner.

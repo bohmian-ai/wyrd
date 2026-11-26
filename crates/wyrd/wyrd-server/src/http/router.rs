@@ -203,7 +203,8 @@ fn traced(router: Router, tenant_spans: Option<Arc<dyn wyrd_telemetry::TenantSpa
 /// as the matched route template (never the raw path), and
 /// `http.response.status_code`, which [`record_response`] fills in. A
 /// continued trace stages its tenant span copies on this server's
-/// `tenant_spans` sink. A benchmark server attaches its declared benchmark
+/// `tenant_spans` sink, except a platform trace read, which is diagnostic
+/// work from its root and carries no sink. A benchmark server attaches its declared benchmark
 /// headers to the span as it opens
 /// ([`wyrd_benchmark::label_request`]); they select a timing
 /// series only and carry no authority.
@@ -211,21 +212,27 @@ pub(crate) fn request_span(
     request: &Request,
     tenant_spans: Option<&Arc<dyn wyrd_telemetry::TenantSpanSink>>,
 ) -> Span {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str);
     let span = tracing::info_span!(
         "request",
         otel.kind = "server",
         path = request.uri().path(),
         http.request.method = %request.method(),
-        http.route = request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .map(axum::extract::MatchedPath::as_str),
+        http.route = route,
         http.response.status_code = tracing::field::Empty,
     );
+    // A platform trace read is diagnostic work from its root: without the
+    // sink, neither it nor anything it opens is projected, so reading
+    // diagnostics records none of itself. It has no tenant to copy for.
+    let diagnostic_read =
+        route.is_some_and(|route| route.starts_with("/platform/telemetry/traces"));
     wyrd_telemetry::serve_request(
         &span,
         wyrd_telemetry::inbound_context(request.headers()).as_ref(),
-        tenant_spans,
+        tenant_spans.filter(|_| !diagnostic_read),
     );
     wyrd_benchmark::label_request(&span, request.headers());
     span

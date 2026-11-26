@@ -34,6 +34,7 @@ export type Panel =
   | 'managed_memory_capacity'
   | 'memory_pressure'
   | 'memory_pools'
+  | 'memory_pool_peaks'
   | 'process_memory'
   | 'process_cpu'
   | 'verification_work'
@@ -153,6 +154,7 @@ export function panelReads(section: Section, replica: string | null): PanelRead[
       chosen('managed_memory'),
       chosen('memory_pressure'),
       chosen('memory_pools'),
+      chosen('memory_pool_peaks'),
       chosen('process_memory'),
       chosen('process_cpu')
     ],

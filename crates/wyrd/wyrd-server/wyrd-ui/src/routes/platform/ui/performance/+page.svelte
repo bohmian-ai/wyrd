@@ -2,8 +2,9 @@
   Platform console → Performance: how the Wyrd servers are running, from the metrics and traces they already
   emit. Sections, range and replica live in the URL and apply to every chart. Gauges and percentiles draw one
   line per replica; counters are summed by the server. Every figure is a served value: the latest point of a
-  served series, or the server's own in-range total. Traces open in the platform console, never a workspace's
-  Observe. A visible page rereads every 15 seconds and a hidden one waits.
+  served series, or the server's own in-range total or peak. Traces open in the platform console, never a
+  workspace's Observe. A visible page rereads its metrics every 15 seconds and a hidden one waits; traces reread
+  only on an explicit action.
 -->
 <script lang="ts">
   import { goto, invalidate } from '$app/navigation';
@@ -14,7 +15,7 @@
   import type { PageProps } from './$types';
   let { data }: PageProps = $props();
 
-  /** A visible page rereads every 15 seconds; a hidden one waits and rereads as soon as it is shown again. */
+  /** A visible page rereads its metrics every 15 seconds; a hidden one waits and rereads as soon as it is shown again. */
   const REFRESH_MS = 15_000;
   $effect(() => {
     const refresh = () => {
@@ -243,6 +244,7 @@
           {@render chart('m-cpu', 'Process CPU', `cores in use, ${perReplica}`, read('process_cpu'), (r) => replicaLines(r), fmt.cores, 'cores', 'process_cpu_seconds_total', { absent: 'Process metrics not collected' })}
         </div>
         {@const pools = read('memory_pools')}
+        {@const peaks = read('memory_pool_peaks')}
         <section class="card" aria-labelledby="m-pools">
           <header><h2 id="m-pools">Where memory is held</h2><span class="muted small">{summed}</span></header>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -254,10 +256,11 @@
                 {:else if pools}
                   {#each pools.data.series as s (s.labels.pool)}
                     {@const now = latestValue(s)}
+                    {@const peak = peaks?.ok ? latestValue(peaks.data.series.find((p) => p.labels.pool === s.labels.pool)) : null}
                     <tr>
                       <td>{POOLS[s.labels.pool]?.[0] ?? s.labels.pool}</td>
                       <td class="num">{now === null ? unknown : fmt.gib(now)}</td>
-                      <td class="num">{s.points.length ? fmt.gib(Math.max(...s.points.map((p) => p.v))) : unknown}</td>
+                      <td class="num">{peak === null ? unknown : fmt.gib(peak)}</td>
                       <td class="mono muted">{POOLS[s.labels.pool]?.[1] ?? ''}</td>
                     </tr>
                   {:else}
@@ -267,7 +270,6 @@
               </tbody>
             </table>
           </div>
-          <div class="cardfoot"><span>Peak in range is the largest sample shown at this range's resolution.</span></div>
         </section>
         {@render traces('memory')}
       {:else if section === 'verification'}

@@ -487,6 +487,8 @@ pub enum MetricPanel {
     MemoryPressure,
     /// Bytes held per pool: memtables, staging and governed resources.
     MemoryPools,
+    /// The most bytes each pool held at any retained scrape in range.
+    MemoryPoolPeaks,
     /// Process resident memory per replica, from deployment process metrics.
     ProcessMemory,
     /// Process CPU per replica, from deployment process metrics.

@@ -230,9 +230,11 @@ mod tests {
         }
     }
 
-    /// One canonical span frame of a single `request` span whose span
-    /// attributes are the closed diagnostic fields plus `extra`.
-    fn diagnostic_frame(extra: Option<(&str, &str)>) -> Bytes {
+    /// One canonical span frame of a single safe `request` span, as the
+    /// diagnostic projection writes it, after `change`.
+    fn diagnostic_frame(
+        change: impl FnOnce(&mut wyrd_tonic::otlp::trace::v1::ResourceSpans),
+    ) -> Bytes {
         use wyrd_tonic::otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
         use wyrd_tonic::otlp::resource::v1::Resource;
         use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
@@ -242,7 +244,7 @@ mod tests {
                 value: Some(any_value::Value::StringValue(value.to_owned())),
             }),
         };
-        let mut attributes = vec![
+        let attributes = vec![
             KeyValue {
                 key: "wyrd.diagnostic.projection_version".to_owned(),
                 value: Some(AnyValue {
@@ -252,8 +254,7 @@ mod tests {
             text("wyrd.diagnostic.subsystem", "http"),
             text("wyrd.diagnostic.outcome", "ok"),
         ];
-        attributes.extend(extra.map(|(key, value)| text(key, value)));
-        let spans = ResourceSpans {
+        let mut spans = ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![
                     text("service.name", "wyrd-server"),
@@ -285,39 +286,157 @@ mod tests {
             }],
             schema_url: String::new(),
         };
-        let batch = crate::scribe_outbox::project_spans(&spans).expect("the span projects");
+        change(&mut spans);
+        ipc(&crate::scribe_outbox::project_spans(&spans).expect("the span projects"))
+    }
+
+    /// `batch` as one Arrow IPC stream.
+    fn ipc(batch: &arrow::record_batch::RecordBatch) -> Bytes {
         let mut writer = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())
             .expect("the stream opens");
-        writer.write(&batch).expect("the batch writes");
+        writer.write(batch).expect("the batch writes");
         Bytes::from(writer.into_inner().expect("the stream closes"))
     }
 
+    /// The safe frame with a promoted column past the per-record ceiling,
+    /// which only a hand-built peer frame can carry.
+    fn oversized() -> Bytes {
+        let mut frame = arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(diagnostic_frame(|_| {})),
+            None,
+        )
+        .expect("the stream opens");
+        let batch = frame.next().expect("one batch").expect("the batch reads");
+        let (index, _) = batch
+            .schema()
+            .column_with_name("exception_stacktrace")
+            .expect("the canonical column");
+        let mut columns = batch.columns().to_vec();
+        columns[index] = std::sync::Arc::new(arrow::array::StringArray::from(vec![
+            "x".repeat(wyrd_spec::platform_telemetry::RECORD_BYTES),
+        ]));
+        ipc(
+            &arrow::record_batch::RecordBatch::try_new(batch.schema(), columns)
+                .expect("the batch builds"),
+        )
+    }
+
     /// Proves the system owner's span frames are admitted only when every
-    /// row is inside the closed diagnostic projection.
+    /// row is inside the closed diagnostic projection: customer content in
+    /// span, scope or resource metadata, a missing projection marker and a
+    /// record over the per-record ceiling are each refused before Scribe.
     ///
     /// # Panics
     ///
     /// Panics when a safe frame is refused or an unsafe or empty one admitted.
     #[test]
     fn system_owner_spans_are_admitted_only_inside_the_projection() {
+        use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue, any_value};
+        use wyrd_tonic::otlp::trace::v1::{ResourceSpans, Span};
         let owner = DataTenantId::SYSTEM_OWNER;
         let safe = IngestCaptureRequest {
-            arrow_ipc: diagnostic_frame(None),
+            arrow_ipc: diagnostic_frame(|_| {}),
             ..request(owner, "bifrost.traces.spans")
         };
         let batch = ScribeCapturePeerGrpc::batch(safe).expect("a projected diagnostic is admitted");
         assert_eq!(batch.tenant, owner);
-        for frame in [
-            diagnostic_frame(Some(("db.statement", "SELECT secret FROM tenant"))),
-            diagnostic_frame(Some(("error.type", "sk-live-secret"))),
-            Bytes::new(),
-        ] {
+        let secret = || KeyValue {
+            key: "customer.secret".to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(
+                    "SELECT secret FROM tenant".to_owned(),
+                )),
+            }),
+        };
+        fn span(spans: &mut ResourceSpans) -> &mut Span {
+            &mut spans.scope_spans[0].spans[0]
+        }
+        let changes: Vec<(&str, Box<dyn FnOnce(&mut ResourceSpans)>)> = vec![
+            (
+                "span attribute",
+                Box::new(|spans| span(spans).attributes.push(secret())),
+            ),
+            (
+                "error code",
+                Box::new(|spans| {
+                    span(spans).attributes.push(KeyValue {
+                        key: "error.type".to_owned(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("sk-live-secret".to_owned())),
+                        }),
+                    });
+                }),
+            ),
+            (
+                "scope attribute",
+                Box::new(|spans| {
+                    let scope = spans.scope_spans[0].scope.as_mut().expect("a scope");
+                    scope.attributes.push(secret());
+                }),
+            ),
+            (
+                "scope name",
+                Box::new(|spans| {
+                    spans.scope_spans[0].scope.as_mut().expect("a scope").name =
+                        "acme.prompts".to_owned();
+                }),
+            ),
+            (
+                "scope version",
+                Box::new(|spans| {
+                    spans.scope_spans[0]
+                        .scope
+                        .as_mut()
+                        .expect("a scope")
+                        .version = "customer text".to_owned();
+                }),
+            ),
+            (
+                "scope schema url",
+                Box::new(|spans| {
+                    spans.scope_spans[0].schema_url = "https://acme.example/secret".to_owned()
+                }),
+            ),
+            (
+                "resource schema url",
+                Box::new(|spans| spans.schema_url = "https://acme.example/secret".to_owned()),
+            ),
+            (
+                "resource entity",
+                Box::new(|spans| {
+                    spans
+                        .resource
+                        .as_mut()
+                        .expect("a resource")
+                        .entity_refs
+                        .push(EntityRef {
+                            r#type: "acme.customer".to_owned(),
+                            ..EntityRef::default()
+                        });
+                }),
+            ),
+            (
+                "projection marker",
+                Box::new(|spans| {
+                    span(spans)
+                        .attributes
+                        .retain(|kv| kv.key != "wyrd.diagnostic.projection_version");
+                }),
+            ),
+        ];
+        let mut frames: Vec<(&str, Bytes)> = changes
+            .into_iter()
+            .map(|(what, change)| (what, diagnostic_frame(change)))
+            .collect();
+        frames.push(("record size", oversized()));
+        frames.push(("empty frame", Bytes::new()));
+        for (what, frame) in frames {
             let status = ScribeCapturePeerGrpc::batch(IngestCaptureRequest {
                 arrow_ipc: frame,
                 ..request(owner, "bifrost.traces.spans")
             })
-            .expect_err("refused");
-            assert_eq!(status.code(), Code::PermissionDenied, "{status}");
+            .expect_err(what);
+            assert_eq!(status.code(), Code::PermissionDenied, "{what}: {status}");
         }
     }
 

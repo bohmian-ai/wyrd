@@ -3817,6 +3817,20 @@ impl WyrdServerConfig {
                     .to_owned(),
             });
         }
+        // Oracle reads and Forge expires query history by the same window, so
+        // every target checks it before either starts.
+        if !wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            self.bifrost.oracle.query_profile_retention_days,
+        )
+        .is_valid()
+        {
+            return Err(ConfigError::Invalid {
+                message: format!(
+                    "bifrost.oracle.query_profile_retention_days must be between 1 and {}",
+                    wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS
+                ),
+            });
+        }
         if serves_api {
             if self.bifrost.oracle.max_workers_per_query > 63 {
                 return Err(ConfigError::Invalid {
@@ -3838,10 +3852,6 @@ impl WyrdServerConfig {
                 || self.bifrost.oracle.default_query_deadline_ms
                     > self.bifrost.oracle.max_query_deadline_ms
                 || self.bifrost.oracle.max_frame_bytes == 0
-                || !wyrd_spec::vala::expiration::ExpirationHorizon::days(
-                    self.bifrost.oracle.query_profile_retention_days,
-                )
-                .is_valid()
             {
                 return Err(ConfigError::Invalid {
                     message: "bifrost.oracle bounds must be positive and finite".to_owned(),
@@ -4432,7 +4442,8 @@ mod tests {
     }
 
     /// Proves the Forge maintenance target ignores malformed settings for
-    /// services it does not own while retaining its local concurrency guard.
+    /// services it does not own while retaining its local concurrency guard,
+    /// and still bounds the query-history window Forge expires by.
     #[test]
     fn maintenance_validation_ignores_api_only_settings() {
         let mut config = WyrdServerConfig {
@@ -4460,6 +4471,26 @@ mod tests {
         config
             .validate()
             .expect("bifrost-maintenance validates only owned Forge, peer, and metrics settings");
+
+        // Forge expires query history by this window, so maintenance checks it.
+        let max = wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS;
+        for days in [0, max + 1] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            let error = config
+                .validate()
+                .expect_err("maintenance refuses a retention outside the horizon range");
+            assert!(
+                matches!(&error, ConfigError::Invalid { message }
+                    if message.contains("bifrost.oracle.query_profile_retention_days")),
+                "{days} days: {error}"
+            );
+        }
+        for days in [1, 2, 7, max] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("maintenance accepts {days} days: {error}"));
+        }
     }
 
     /// Proves API-owning roles reject the same malformed service settings.

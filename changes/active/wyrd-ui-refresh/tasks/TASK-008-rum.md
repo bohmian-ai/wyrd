@@ -73,9 +73,17 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence: Rust SDK `wyrd_ai::Rum` → WyrdTestServer + Postgres + Bifrost.
-`rum::a_batch_lands_once_with_server_context` reads `bifrost.rum.events` directly. It shows `application_id`, `subject_card_uid` (the exact Service version) and `release` stamped by the server, plus timeline, sessions and error groups. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+`rum::a_batch_lands_once_with_server_context` reads `bifrost.rum.events` directly. It shows `application_id`, `subject_card_uid` (the exact Service version) and `release` stamped by the server, plus timeline, sessions and error groups. `mise run test:rum:journey` runs both of these on repository Postgres:
+- `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'`: 5 passed;
+- `cargo nextest run --locked -p wyrd-cli --test cli -P journey --run-ignored=all -E 'test(/^rum_journey::/)'`: 1 passed.
 RED observed: the first run failed at `rum.rs:182` (`retry ingests: WriterUnavailable { table: "bifrost.rum.events" }`). Scribe rejected the retry terminally because it restaged its fenced batch id with a fresh `ingested_at`. Fixed in 557fe3919: rows now carry the receipt's durable `accepted_at`. Then GREEN.
-Not yet covered: the Python and TypeScript (N-API) surfaces.
+The same flow on the other SDK surfaces, against a real WyrdTestServer:
+- Python `tests/integration/test_rum.py::test_batches_land_once_and_stacks_resolve_for_source_readers` and `::test_foreign_relays_and_invalid_input_are_refused`, run by `mise run py:test:rum:journey`: 2 passed;
+- TypeScript `tests/integration/rum.test.ts` ("batches land once and stacks resolve only for source readers", "relays outside the Service and invalid input are refused"), run by `mise run ts:test:rum:journey`: 2 passed.
+
+`rum::ingest_is_scoped_to_the_application_service` pins Service-rooted relay credentials:
+- another Card's root gets `WYRD_VALA_403_BIFROST_CARD_SCOPE`;
+- no root gets `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED`.
 
 ### S01b — Scope and duplicate input
 
@@ -101,7 +109,7 @@ The same test asserts three more outcomes:
 - another tenant gets `WYRD_RUM_404_NOT_FOUND` and lists no applications;
 - nothing is stored.
 
-`mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed. TDD: these tests were written after the implementation and passed on their first run, so no RED was observed.
+`mise run test:rum:journey` (S01a). TDD: these tests were written after the implementation and passed on their first run, so no RED was observed.
 
 ### S02a — Browser collection
 
@@ -114,7 +122,21 @@ Proof owner/tier: Real browser SDK → relay → server journey plus browser uni
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: real Chromium loads a loopback shop page that imports `wyrd-ai/browser` from the built `dist`. The only other module is `web-vitals`, through an importmap. The page posts to the shop's same-origin `/rum` relay, which ingests through the Node SDK `Rum.ingest` into a real WyrdTestServer and repository Postgres. Journey: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-rum.integration.test.ts`, "a shop collects through its relay and the explorer reads sessions, errors, traces and performance" (line 291). The page loaded only `/assets/app.js`, `/sdk/browser.js` and `/vendor/web-vitals.js`, all from the shop's own origin. Relayed batches carry:
+- the `initial` view and an SPA `route_change` view;
+- `fetch` and XHR resources with method, path and status;
+- the uncaught `TypeError` and an unhandled rejection;
+- the named `checkout` action;
+- LCP in `ms`.
+
+The token query, cookie, form value, request body and XHR query never appear. Diagnostics read `started`, sampled, nothing queued and no failure.
+
+Unit cases cover the rest:
+- "the browser entry imports no native addon, Node API or Wyrd client";
+- "collects views, resources, errors and actions into one batch at the relay".
+
+Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && WYRD_UI_INTEGRATION=1 pnpm exec vitest run src/lib/ui-rum.integration.test.ts"`: 4 passed. Unit: `mise run ts:test:unit` (`sdks/wyrd-sdk-ts/wyrd/tests/unit/browser-rum.test.ts`: 13 browser cases): 13 passed.
+TDD: written after the implementation, so no RED was observed for collection.
 
 ### S02b — Host controls
 
@@ -127,7 +149,18 @@ Proof owner/tier: Real browser SDK → relay → server journey plus browser uni
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: journey "host controls start, stop, clear, sample, filter and redact collection" (line 456). It shows that:
+- `initialState: 'stopped'` records nothing until `start()`;
+- `stop()` keeps two queued events, and `clear()` drops them (`dropped.cleared = 2`);
+- `signals: ['view', 'action']` leaves out `addError`;
+- `normalizeRoute` names views;
+- `beforeSend` drops one action (`dropped.filtered = 1`) and redacts `user_id`, so the `setUser` value never leaves the page;
+- `sessionSampleRate: 0` relays nothing and reports `sampled=false`.
+
+The S02a journey shows the default collector never sends DOM text, form values, bodies, cookies or queries.
+
+Unit cases cover the same controls: "a stopped collector records nothing until started, and clear drops queued events" and "sampling, filters and redaction apply before events are queued". No consent wiring is required. Commands: as in S02a.
+RED observed: the first journey run expected a `route_change` view for `/orders/43`. The configured normalizer names it like the current view, so no new view is the documented behavior, and the journey now navigates to `/cart`.
 
 ### S02c — Vitals and endpoint failure
 
@@ -140,7 +173,23 @@ Proof owner/tier: Real browser SDK → relay → server journey plus browser uni
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: journey "unsupported vitals stay unknown and an endpoint outage never blocks the page" (line 513). It shows that:
+- a browser without `PerformanceObserver` reports `vital_support` false for LCP, INP and CLS and sends no vital;
+- server performance keeps units `ms`, `ms` and `unitless`, with `supported_views < total_views`, so the view is unknown, not zero;
+- while the relay hangs, the page's own `fetch` settles;
+- with the relay down, `last_failure` is `status 503`;
+- once the relay is up, delivery recovers with no exhausted retries;
+- retried copies reuse their batch id, and the stored session holds each event once;
+- a batch that never gets through counts `retries_exhausted`.
+
+Unit cases cover the rest:
+- "only the latest queued sample of a view's vital is sent, with its unit";
+- "retries keep batch and event identity, and failures never block application requests";
+- "rejected and exhausted batches are dropped and counted";
+- "the queue and batch sizes are bounded".
+
+Commands: as in S02a.
+RED observed: the outage journey stalled at delivered 0 / in_flight 1 because a retry's backoff timer was ignored while a longer flush timer was armed. Regression unit test "a retry is not held back by an event queued while its batch was in flight" went RED (delivered 0, in_flight 1, queued 1), then GREEN after efc160e4a.
 
 ### S03a — Allowed trace propagation
 
@@ -153,7 +202,13 @@ Proof owner/tier: Browser → real application relay/server trace/Bifrost → RU
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the S02a journey configures `traceTargets` for the shop's own `/api` path only. It shows that:
+- each `/api/cart` request carries a W3C `traceparent` equal to the stored resource's `trace_id`/`span_id`;
+- the third-party pixel origin receives no `traceparent` and its stored resource has `trace_id = null`;
+- the shop backend exports an OTLP span continuing that trace;
+- the session drawer's Trace link opens Observe, which shows `GET /api/cart` to the same reader.
+
+The same journey uploads the shop's private map. The real browser `TypeError` then shows `Resolved` with original frames in `webpack://src/math.ts`, and the page never contains `sourcesContent`. An event-only analyst sees `Resolved` with `rum-source-hidden` and no Original frames region (S04c through the UI). Unit case: "only configured trace targets receive W3C trace context". Commands: as in S02a.
 
 ### S03b — RUM analysis
 
@@ -166,7 +221,8 @@ Proof owner/tier: Browser → real application relay/server trace/Bifrost → RU
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence (sessions, errors and performance views and the read refusals only): the S02a and S05b journeys cover the session, error and performance views over real data. A `cards:read`-only viewer is refused (`WYRD_PERMISSION_403_DENIED_RBAC`) and sees no RUM rows. Commands: as in S02a.
+AWAITING_DEPENDENCY: shared RUM charts need TASK-003's saved chart rendering and execution. Platform-diagnostics exclusion is asserted once TASK-003 integrates.
 
 ### S04a — Matching map upload
 
@@ -180,10 +236,8 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence: `rum::source_maps_resolve_privately_and_late`. A `rum_source:write`-only CI principal uploads a map through `Rum::upload_source`. The error then resolves to `webpack://src/math.ts:1:1` `add`. The minified frame and the original stack are preserved, and `sourcesContent` never appears in the response. Bounded parsing is covered by `components::rum::source_map::tests` (3).
-RED observed for the `sourceRoot` join: `resolves_minified_locations` failed, then GREEN after the fix. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
-Limits:
-- debug-id artifacts are validated on upload but not used for resolution;
-- the CLI `wyrd rum sourcemaps` and a real-browser error are not yet built.
+RED observed for the `sourceRoot` join: `resolves_minified_locations` failed, then GREEN after the fix. `mise run test:rum:journey` (S01a).
+Debug-id resolution: `rum::debug_id_maps_resolve_by_build_identity`. The CLI `wyrd rum sourcemaps inject` and `upload` are covered by `rum_journey::injected_maps_upload_and_resolve_by_debug_id`, which builds bundles, injects ids idempotently, uploads with a scoped token, and resolves an error by debug id. A real-browser error that resolves through an uploaded map is covered in S03a.
 
 ### S04b — Late and mismatched maps
 
@@ -196,7 +250,7 @@ Proof owner/tier: Actual CI-tool/client → storage/inventory/index → resolver
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: the same journey uploads two mismatched maps, one for another release and one for another path, and the error stays `unmatched`. A late, correct map then resolves the already-stored error at read time. Resolution reads only uploaded private objects, keyed by release and URL path, and never fetches frame URLs. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+Evidence: the same journey uploads two mismatched maps, one for another release and one for another path, and the error stays `unmatched`. A late, correct map then resolves the already-stored error at read time. Resolution reads only uploaded private objects, keyed by release and URL path, and never fetches frame URLs. `mise run test:rum:journey` (S01a).
 TDD: written after the implementation; no RED observed.
 
 ### S04c — Private source access
@@ -215,7 +269,7 @@ Evidence: the same journey checks three principals:
 - The CI uploader is refused both error reads and map listing with 403.
 - The administrator sees the frames.
 
-`mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed. TDD: written after the implementation; no RED observed.
+`mise run test:rum:journey` (S01a). TDD: written after the implementation; no RED observed.
 
 ### S05a — Configured expiry
 
@@ -228,7 +282,7 @@ Proof owner/tier: Real retention/storage/API/browser journey and full integrated
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (artifact half only): `rum::source_maps_resolve_privately_and_late` deletes the matching map with `Rum::delete_source`. The error's mapping becomes `unavailable`, the live list shrinks, and a repeat delete returns `WYRD_RUM_404_NOT_FOUND`. The object is deleted from storage and recorded as a `Deleted` `ObjectFact` (origin `rum_source`) in the tenant object inventory. `mise run test:rum:journey` (runs `cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^rum::/)'` on repository Postgres): 3 passed.
+Evidence (artifact half only): `rum::source_maps_resolve_privately_and_late` deletes the matching map with `Rum::delete_source`. The error's mapping becomes `unavailable`, the live list shrinks, and a repeat delete returns `WYRD_RUM_404_NOT_FOUND`. The object is deleted from storage and recorded as a `Deleted` `ObjectFact` (origin `rum_source`) in the tenant object inventory. `mise run test:rum:journey` (S01a).
 AWAITING_DEPENDENCY: the event half needs TASK-009's tenant-expirable declaration (REQ-031). Usage-meter wiring needs TASK-004 (`UsageSource::OtherManaged`, `ObjectFact.intake_id`).
 
 ### S05b — Setup and presentation
@@ -242,7 +296,13 @@ Proof owner/tier: Real retention/storage/API/browser journey and full integrated
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: journey "the explorer names an empty tenant, a missing application and a refused reader" (line 432) asserts:
+- the empty state "No browser applications yet" after exactly one read (the applications list);
+- "No application named X", listing the real applications;
+- a reader with `cards:read` but no `bifrost_query:read` sees `WYRD_PERMISSION_403_DENIED_RBAC`, "Not authorized".
+
+The S02a journey asserts the populated sessions, errors and performance states and the `rum-setup` line (Service, environments). Collector diagnostics (`diagnostics()`) are asserted in S02b and S02c. The setup reference is `docs/src/content/docs/reference/browser-rum.md`. Screenshots of sessions, session, error, error-source-hidden, performance, empty and denied, in light and dark at 1280 and 390, are written by setting `WYRD_UI_CAPTURE_DIR` on the S02a command (28 PNGs reviewed). Commands: as in S02a, plus `mise run ui:check`.
+Mock: no approved RUM mock exists (`design/observe-rum-dashboards.md`). The page reuses mock idioms: crumbs, pagehead, tabs, `.seg` range, tables, Drawer, EmptyState. A Browser tab was added to the Observe tabs. A RUM 404 shows the generic notFound problem because RUM codes are not in `ui_problem_examples.json`. These were sent to the orchestrator at the midpoint; no ruling has been received.
 
 ### S05c — Shared accounting before review
 
@@ -255,7 +315,7 @@ Proof owner/tier: Real retention/storage/API/browser journey and full integrated
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+AWAITING_DEPENDENCY: needs TASK-003 and TASK-004 integrated (`BifrostNamespace::Rum => UsageSource::OtherManaged`, `ObjectFact.intake_id`). Already shown in S01b and S02b: retried events store once, and sampled-away sessions store nothing.
 
 ## Verification and handoff
 
@@ -267,6 +327,62 @@ changed storage/SQL/dependency boundaries from the runbook. Full integrated jour
 lanes belong to closeout; do not rerun broad aggregates as a checklist per scenario.
 For every new test record its exact supported runner/selector before RED, with
 repository-managed services. Do not add benchmarks or weaken gates.
+
+### UI Bifrost query audit
+
+The BFF forwards one server read per section. Every server read is tenant-scoped through the caller's connection. Every Bifrost statement filters `application_id` and an `ingested_at` range, is bounded, and aggregates in SQL. `components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` pins this, and the explorer journey pins the HTTP reads per load.
+
+| Page load or interaction | Server reads (concurrent unless noted) | Bifrost statements |
+| --- | --- | --- |
+| `/rum` with no `?app` | applications list, then the tab read | 0, then the tab's |
+| `/rum?app=…` (sessions) | applications list + sessions | 1 |
+| `?tab=errors` | list + error groups | 1 |
+| `?tab=performance` | list + performance | 3, concurrent |
+| open a session | list + sessions + timeline | 1 + 1 (LIMIT 10000) |
+| open an error | list + error groups + error detail | 1 + 1 (+2 Postgres, ≤1 object read per map) |
+
+Commands:
+- `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0 mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::rum::sql::tests::every_read_is_few_pruned_bounded_statements)'`: 1 passed;
+- the S02a journey (lines 375, 381, 399, 404, 418, 441): no read is repeated, and nothing else is read.
+
+### REQ-030
+
+Architecture and docs were updated in a78dedb26:
+- `architecture/wyrd-design.md` § Browser RUM;
+- `architecture/bifrost-design.md` (`bifrost.rum.events`);
+- `architecture/wyrd-security-posture.md` (RUM authority);
+- `docs/src/content/docs/reference/browser-rum.md`;
+- regenerated `docs/public/llms*.txt` and `api/errors.md`.
+
+Generated projections: TS error codes and resources, wire types from `wyrd-spec`, and the Python `.pyi`. Commands: `mise run docs:check` (0), `mise run codegen:check`.
+
+### Final verification (candidate a78dedb26 plus the evidence commit)
+
+Every command was run with `CARGO_BUILD_JOBS=8 CARGO_INCREMENTAL=0`; each exited 0.
+
+Formatting and static checks:
+- `mise run fmt`, `mise run py:format` and `mise run ts:format`, then `git diff --exit-code` (no change);
+- `git diff --check change/wyrd-ui-refresh...HEAD`;
+- `mise run lints`;
+- `mise run py:lints`;
+- `mise run codegen:check`;
+- `mise run check:tenant-isolation`;
+- `mise run ts:typecheck`;
+- `mise run ui:check`;
+- `mise run docs:check`.
+
+Tests and journeys:
+- `mise run ts:test:unit`;
+- `mise run test:rum:journey`: 5 and 1 passed;
+- `mise run py:test:rum:journey`: 2 passed;
+- `mise run ts:test:rum:journey`: 2 passed;
+- the S02a UI command: 4 passed;
+- `mise run test:storage:e2e`;
+- `mise run test:bifrost:journey:server`.
+
+`ts:test:rum:journey` and `test:storage:e2e` failed once in the batched run, then passed alone. The first failure was a migration test's `PoolTimedOut` connecting to the test Postgres. The second was an Azurite HEAD 403 during a Card upload. No RUM code was involved.
+
+`test:bifrost:journey:server` had one failure: `verification_runtime::pending_cancellation_records_cancelled_status` expected `value IS NULL`. Since 70f4d5b6d, a cancel status row keeps its error in `value` (`ScribeWrite::status` rustdoc). The test now expects the error. Command: `scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:inner && mise exec -- cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E 'test(=verification_runtime::pending_cancellation_records_cancelled_status)'"`: 1 passed. The other 65 tests in the lane passed.
 
 Update owning architecture/contracts and consumed generated/client projections
 within this task's scope (REQ-030). UI changes use `$wyrd-ui` and compare actual

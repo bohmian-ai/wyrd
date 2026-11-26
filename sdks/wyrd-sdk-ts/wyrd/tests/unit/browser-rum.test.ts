@@ -286,6 +286,17 @@ test("retries keep batch and event identity, and failures never block applicatio
   expect(retried.diagnostics()).toMatchObject({ delivered: 2, failed_attempts: 2, in_flight: 0 });
 });
 
+test("a retry is not held back by an event queued while its batch was in flight", async () => {
+  relayAnswers = [503, 202, 202];
+  const rum = initBrowserRum({ ...base, batch: { flushIntervalMs: 60_000, retryDelayMs: 100 } });
+  const first = rum.flush();
+  rum.addAction("queued_during_flight");
+  await first;
+  expect(rum.diagnostics()).toMatchObject({ failed_attempts: 1, in_flight: 1, queued: 1 });
+  await vi.advanceTimersByTimeAsync(200);
+  expect(rum.diagnostics()).toMatchObject({ delivered: 2, in_flight: 0, queued: 0 });
+});
+
 test("rejected and exhausted batches are dropped and counted", async () => {
   relayAnswers = [400];
   const rejected = initBrowserRum({ ...base, batch: { maxRetries: 1, retryDelayMs: 10 } });

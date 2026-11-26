@@ -347,6 +347,8 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
   let queue: { event: RumEvent; bytes: number }[] = [];
   let inFlight: InFlight | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  /** When the armed `timer` fires, in epoch milliseconds; a sooner delivery re-arms it. */
+  let timerDue = 0;
   let sending: Promise<void> | null = null;
   let installed = false;
   let delivered = 0;
@@ -467,12 +469,14 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
     if (state !== "started") {
       return;
     }
+    const due = Date.now() + delay;
     if (timer !== null) {
-      if (delay > 0) {
+      if (due >= timerDue) {
         return;
       }
       clearTimeout(timer);
     }
+    timerDue = due;
     timer = setTimeout(() => {
       timer = null;
       void deliver(false);

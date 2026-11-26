@@ -1018,13 +1018,7 @@ impl Dispatch {
             match encoded {
                 Ok(()) => {}
                 Err(error) if error.is_io() => {
-                    return Err(ToolError::Invocation {
-                        detail: format!(
-                            "the result exceeds the {}-byte tool result limit",
-                            self.limits.max_result_bytes
-                        ),
-                        cause: None,
-                    });
+                    return Err(over_result_limit(self.limits.max_result_bytes));
                 }
                 Err(error) => return Err(ToolError::OutputSerialization(error.to_string())),
             }
@@ -1110,6 +1104,14 @@ pub fn hold_permit() -> Option<OwnedSemaphorePermit> {
         .try_with(|permit| permit.lock().unwrap_or_else(PoisonError::into_inner).take())
         .ok()
         .flatten()
+}
+
+/// The refusal of a result past the session's `max`-byte result limit.
+fn over_result_limit(max: usize) -> ToolError {
+    ToolError::Invocation {
+        detail: format!("the result exceeds the {max}-byte tool result limit"),
+        cause: None,
+    }
 }
 
 /// The refusal of a request once the session stopped.
@@ -1375,8 +1377,9 @@ enum Answer {
 /// Every request spends one unit of the invocation's allowance, first,
 /// whatever it asks and however it fails, and its whole argument object is
 /// held to the session's argument limit. Search and describe answer from the
-/// attempt's selected catalog and run nothing. `wyrd.tool` resolves one
-/// selected ID, validates its nested arguments against that tool's own
+/// attempt's selected catalog and run nothing; their answers are held to the
+/// session's result limit, refused whole when past it. `wyrd.tool` resolves
+/// one selected ID, validates its nested arguments against that tool's own
 /// schema, and runs it through [`Dispatch::call`] without spending again: the
 /// record names the underlying tool with recipient `model` and this
 /// provider call's ID, so `publish` keeps its replay anchor. The controls are
@@ -1394,8 +1397,10 @@ impl ControlTool {
     /// # Errors
     /// Returns the spend refusal, [`ToolError::InvalidInput`] for an
     /// oversized or malformed request, an invalid search, or arguments the
-    /// selected schema refuses, `WYRD_AGENT_404_TOOL_NOT_IN_AGENT` for an ID
-    /// outside the selection, and otherwise the [`Dispatch::call`] failures.
+    /// selected schema refuses, [`ToolError::Invocation`] for a search page
+    /// or description past the result limit,
+    /// `WYRD_AGENT_404_TOOL_NOT_IN_AGENT` for an ID outside the selection,
+    /// and otherwise the [`Dispatch::call`] failures.
     async fn answer(&self, call_id: Option<&str>, args: Value) -> Result<Answer, ToolError> {
         let dispatch = &self.selected.dispatch;
         dispatch.spend()?;
@@ -1430,19 +1435,22 @@ impl ControlTool {
                         |_| true,
                     )
                     .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
-                found(&SearchToolsResponse {
-                    tools: page
-                        .items
-                        .into_iter()
-                        .map(|(entry, _)| ToolSummary {
-                            tool: entry.id.clone(),
-                            summary: entry.summary.clone(),
-                            source: entry.group.clone(),
-                            effect: entry.effect,
-                        })
-                        .collect(),
-                    next_cursor: page.next_cursor,
-                })
+                found(
+                    dispatch.limits.max_result_bytes,
+                    &SearchToolsResponse {
+                        tools: page
+                            .items
+                            .into_iter()
+                            .map(|(entry, _)| ToolSummary {
+                                tool: entry.id.clone(),
+                                summary: entry.summary.clone(),
+                                source: entry.group.clone(),
+                                effect: entry.effect,
+                            })
+                            .collect(),
+                        next_cursor: page.next_cursor,
+                    },
+                )
             }
             Control::Describe => {
                 let request: DescribeToolRequest =
@@ -1450,15 +1458,18 @@ impl ControlTool {
                 let (entry, &at) = selected(catalog, &request.tool)?;
                 let inner = &dispatch.declared[at].inner;
                 let output_schema = inner.output_schema();
-                found(&ToolDefinition {
-                    tool: entry.id.clone(),
-                    description: inner.description().to_owned(),
-                    input_schema: entry.input_schema.clone(),
-                    output_schema: (!output_schema.is_null()).then_some(output_schema),
-                    source: entry.group.clone(),
-                    effect: entry.effect,
-                    authorization: Authorization::EvaluatedOnCall,
-                })
+                found(
+                    dispatch.limits.max_result_bytes,
+                    &ToolDefinition {
+                        tool: entry.id.clone(),
+                        description: inner.description().to_owned(),
+                        input_schema: entry.input_schema.clone(),
+                        output_schema: (!output_schema.is_null()).then_some(output_schema),
+                        source: entry.group.clone(),
+                        effect: entry.effect,
+                        authorization: Authorization::EvaluatedOnCall,
+                    },
+                )
             }
             Control::Invoke => {
                 let request: InvokeToolRequest =
@@ -1477,14 +1488,22 @@ impl ControlTool {
     }
 }
 
-/// `value` as a discovery answer.
+/// `value` as a discovery answer within the session's `max`-byte result
+/// limit, the same limit an invoked tool's result is held to. An oversized
+/// answer is refused whole, never truncated, so a described schema is
+/// always exact.
 ///
 /// # Errors
-/// Returns [`ToolError::OutputSerialization`] when `value` does not encode.
-fn found(value: &impl serde::Serialize) -> Result<Answer, ToolError> {
-    serde_json::to_value(value)
-        .map(Answer::Found)
-        .map_err(|error| ToolError::OutputSerialization(error.to_string()))
+/// Returns [`ToolError::Invocation`] when `value` encodes past `max`, and
+/// [`ToolError::OutputSerialization`] when it does not encode.
+fn found(max: usize, value: &impl serde::Serialize) -> Result<Answer, ToolError> {
+    let value = serde_json::to_value(value)
+        .map_err(|error| ToolError::OutputSerialization(error.to_string()))?;
+    match serde_json::to_writer(&mut Capped::new(max), &value) {
+        Ok(()) => Ok(Answer::Found(value)),
+        Err(error) if error.is_io() => Err(over_result_limit(max)),
+        Err(error) => Err(ToolError::OutputSerialization(error.to_string())),
+    }
 }
 
 /// The selected tool `id` names.
@@ -1829,15 +1848,68 @@ mod tests {
         }
     }
 
+    /// An external tool whose description is past the 1024-byte result
+    /// limit, after a short first sentence that search summarizes.
+    struct Verbose(String);
+
+    #[async_trait::async_trait]
+    impl skald_tool::AgentTool for Verbose {
+        /// An upstream tool name.
+        fn name(&self) -> &'static str {
+            "verbose"
+        }
+
+        /// A short first sentence, then 2,000 more bytes.
+        fn description(&self) -> &str {
+            &self.0
+        }
+
+        /// Any object.
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        /// Any object.
+        fn output_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        /// Return nothing.
+        ///
+        /// # Errors
+        /// Never fails.
+        async fn invoke(
+            &self,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, skald_tool::ToolError> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
     /// The controls of a session selecting `tools` and `external` bound
-    /// sentinel tools of one `Mcp` Card, recording into `calls`.
+    /// [`StrictRead`] sentinel tools of one `Mcp` Card, recording into
+    /// `calls`.
+    fn controls(
+        tools: &[wyrd_spec::card::agent::BuiltinTool],
+        external: usize,
+        calls: &ToolCallsOwner,
+    ) -> Vec<Arc<dyn skald_tool::AgentTool>> {
+        let external = (0..external)
+            .map(|_| Arc::new(StrictRead) as Arc<dyn skald_tool::AgentTool>)
+            .collect();
+        controls_over(tools, external, calls)
+    }
+
+    /// The controls of a session selecting `tools` and the `external` tools
+    /// bound in order as `sentinel_<index>` of one `Mcp` Card, recording
+    /// into `calls`, with a 1024-byte result limit.
     ///
     /// # Panics
     /// Panics when the double does not register or the selection does not
     /// resolve.
-    fn controls(
+    fn controls_over(
         tools: &[wyrd_spec::card::agent::BuiltinTool],
-        external: usize,
+        external: Vec<Arc<dyn skald_tool::AgentTool>>,
         calls: &ToolCallsOwner,
     ) -> Vec<Arc<dyn skald_tool::AgentTool>> {
         let registry = skald_tool::ToolRegistry::new();
@@ -1849,14 +1921,15 @@ mod tests {
             "uid": "01900000-0000-7000-8000-000000000001",
         }))
         .expect("a fixed Card reference");
-        let external = (0..external)
-            .map(|at| super::ExternalBinding {
+        let external = (0..)
+            .zip(external)
+            .map(|(at, inner)| super::ExternalBinding {
                 tool: wyrd_spec::card::agent::ExternalTool {
                     mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
                     tool: format!("sentinel_{at}"),
                 },
                 card: card.clone(),
-                inner: Arc::new(StrictRead),
+                inner,
             })
             .collect();
         let limits = super::ToolLimits {
@@ -2025,5 +2098,72 @@ mod tests {
         assert_eq!(records[0].tool, BuiltinTool::FsRead);
         assert_eq!(records[0].arguments, json!({"path": "/inputs/a.txt"}));
         assert_eq!(records[0].recipient, ToolRecipient::Model);
+    }
+
+    /// A search page or a description past the session's result limit is
+    /// refused whole rather than truncated, spending its one request and
+    /// recording nothing, and the next in-bound answer is exact.
+    ///
+    /// # Panics
+    /// Panics when an oversized answer reaches the caller, a request spends
+    /// other than once, or an in-bound answer differs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_answers_past_the_result_limit_are_refused_whole() {
+        use serde_json::json;
+        use skald_tool::ToolError;
+        use wyrd_spec::card::agent::BuiltinTool;
+
+        let calls = ToolCallsOwner::default();
+        let mut external: Vec<Arc<dyn skald_tool::AgentTool>> = (0..20)
+            .map(|_| Arc::new(StrictRead) as Arc<dyn skald_tool::AgentTool>)
+            .collect();
+        external.push(Arc::new(Verbose(format!(
+            "Describe at length. {}",
+            "x".repeat(2000)
+        ))));
+        let tools = controls_over(&[BuiltinTool::FsRead], external, &calls);
+        let [search, describe] = [&tools[0], &tools[1]];
+
+        for (control, request) in [
+            (search, json!({"limit": 20})),
+            (describe, json!({"tool": "sentinels.sentinel_20"})),
+        ] {
+            let error = control
+                .invoke_call("call_oversized", request.clone())
+                .await
+                .expect_err("the answer is past the limit");
+            assert!(
+                matches!(&error, ToolError::Invocation { detail, .. }
+                    if detail == "the result exceeds the 1024-byte tool result limit"),
+                "{request}: {error:?}"
+            );
+        }
+        assert_eq!(calls.spent(), 2, "each refused request spends once");
+
+        let page = search
+            .invoke_call("call_page", json!({"query": "at length"}))
+            .await
+            .expect("an in-bound page answers");
+        assert_eq!(
+            page,
+            json!({"tools": [{
+                "tool": "sentinels.sentinel_20", "summary": "Describe at length.",
+                "source": "sentinels", "effect": "write",
+            }]}),
+        );
+        let definition = describe
+            .invoke_call("call_describe", json!({"tool": "sentinels.sentinel_0"}))
+            .await
+            .expect("an in-bound description answers");
+        assert_eq!(
+            definition["input_schema"],
+            skald_tool::AgentTool::input_schema(&StrictRead)
+        );
+        assert_eq!(
+            definition["description"],
+            skald_tool::AgentTool::description(&StrictRead)
+        );
+        assert_eq!(calls.spent(), 4);
+        assert!(calls.settled().is_empty(), "discovery records no call");
     }
 }

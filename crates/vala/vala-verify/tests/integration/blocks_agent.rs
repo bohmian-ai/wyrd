@@ -776,8 +776,8 @@ impl AgentToolset for SentinelToolset {
 /// selected sentinel tools; each first asks `wyrd_search_tools` for
 /// sentinels, then answers. The two first requests send identical tool
 /// definitions and messages and name no sentinel. The search over 200
-/// returns a bounded page of 20 sentinels with a cursor for the rest; over
-/// none it returns no entries.
+/// returns a bounded page of 5 sentinels, within the session result limit,
+/// with a cursor for the rest; over none it returns no entries.
 ///
 /// # Panics
 /// Panics when a step fails or an assertion above does not hold.
@@ -798,7 +798,7 @@ async fn a_grown_catalog_leaves_the_prepared_request_unchanged() {
                         kind: "function".to_owned(),
                         function: OpenAiToolFunctionCall {
                             name: "wyrd_search_tools".to_owned(),
-                            arguments: json!({"query": "sentinel", "limit": 20}).to_string(),
+                            arguments: json!({"query": "sentinel", "limit": 5}).to_string(),
                         },
                     }]),
                     ..Default::default()
@@ -863,7 +863,7 @@ async fn a_grown_catalog_leaves_the_prepared_request_unchanged() {
     assert_eq!(found(&pages[0]), Vec::<String>::new(), "{}", pages[0]);
     assert!(pages[0]["next_cursor"].is_null(), "{}", pages[0]);
     let page = found(&pages[1]);
-    assert_eq!(page.len(), 20, "{}", pages[1]);
+    assert_eq!(page.len(), 5, "{}", pages[1]);
     assert!(
         page.iter()
             .all(|tool| tool.starts_with("sentinels.sentinel_")),

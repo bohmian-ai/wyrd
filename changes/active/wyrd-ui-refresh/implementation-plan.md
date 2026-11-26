@@ -476,5 +476,8 @@ apply them (see Implementer invocation), and each Codex task review checks them
   - Accepted: population note uses the real dimensions; the "Saved to <family>" section
     (REQ-010); no sql_file chip; edit Shape checks from structural validation plus one
     preview; Save registers the next version through Card declaration.
+- 2026-11-25, orchestrator (pending maintainer review), TASK-007 S02b: query_profiles physical
+  expiry uses the configured `bifrost.oracle.query_profile_retention_days` horizon (default 7),
+  threaded into Forge as one config value, so physical expiry never undercuts the read window.
 - 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
   TASK-002 are released against it.

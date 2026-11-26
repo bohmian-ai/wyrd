@@ -206,8 +206,15 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   const drifted = type === 'req' && state.result?.outcome.requirements.some((each) => each.id === node && each.detail?.drift);
 
   const absent = (read: WireResult) => !read.ok && read.problem.code === NOT_QUEUED;
+  const finding = type === 'report' ? input.finding : undefined;
   const defined = readDefinition(state, one);
-  const [definition, invocations, publications, details, selected, members, inputs, drift, repository] = await Promise.all([
+  const detailed =
+    !input.details && type !== 'report'
+      ? undefined
+      : !state.result
+        ? Promise.resolve({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
+        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
+  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, repository] = await Promise.all([
     defined,
     // Step states come from recorded progress, and so do requirement states until a result is recorded. Without a readable definition, recorded progress is the only list of steps to select.
     defined.then(async (definition) => {
@@ -220,11 +227,9 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
           (read): Part<CardTypes.PublicationPage> => (absent(read) ? { state: 'empty', reason: 'This execution ran directly and retains no outputs.' } : part<CardTypes.PublicationPage>(read))
         )
       : undefined,
-    !input.details && type !== 'report'
-      ? undefined
-      : !state.result
-        ? ({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
-        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read)),
+    detailed,
+    // The open finding's feedback waits only on the details that say whether the report holds it.
+    finding ? detailed?.then((details) => readFeedback(id, details, finding, input.feedback, one)) : undefined,
     type === 'step' && input.producer && input.output ? readPublication({ execution_id: id, step_id: node, name: input.output, ...input.producer }, one) : undefined,
     slot
       ? context.executor
@@ -245,7 +250,6 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     // A pull request's status names its provider repository; the Card name its review sets are read by is on the retained input.
     state.pull_request ? one({ op: 'bifrost.query', sql: REPOSITORY, params: [id], max_rows: 1 }).then((read) => (read.ok ? text((read.value as QueryResult).rows[0]?.[0]) : null)) : undefined
   ]);
-  const feedback = type === 'report' && input.finding ? await readFeedback(id, details, input.finding, input.feedback, one) : undefined;
   return {
     input,
     result: {

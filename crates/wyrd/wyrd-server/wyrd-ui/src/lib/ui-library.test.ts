@@ -3111,6 +3111,37 @@ test('an unknown finding in the link opens nothing in its place and reads no fee
   expect([...view.container.querySelectorAll('details[data-finding]')].filter((each) => (each as HTMLDetailsElement).open)).toHaveLength(0);
 });
 
+test('an open finding reads its feedback as soon as its report details arrive, not after unrelated reads', async () => {
+  // Setup: every read after the status waits until the test answers it, so which reads have started is observable.
+  const held: { op: string; answer: () => void }[] = [];
+  let holding = true;
+  const reads = recording(async (request) => {
+    if (holding && request.op !== 'verification.get_execution') await new Promise<void>((answer) => held.push({ op: request.op, answer }));
+    return (await fixtureExecutor.run([request]))[0];
+  });
+  const input = { executionId: EXECUTIONS.reviewed, node: 'report', finding: 'refund-window' } as const;
+  const loading = loadExecution(input, { executor: reads.executor });
+  const waiting = (op: string) => held.find((read) => read.op === op);
+  await vi.waitFor(() => expect(waiting('verification.get_execution_details') && waiting('cards.get_by_ref')).toBeTruthy());
+
+  // Only the details are answered; the Verifier definition stays unanswered.
+  waiting('verification.get_execution_details')?.answer();
+  await vi.waitFor(() => expect(ops(reads.calls)).toContain('verification.get_finding_feedback'));
+  expect(ops(reads.calls)).not.toContain('verification.list_invocations');
+
+  holding = false;
+  for (const read of held) read.answer();
+  const loaded = await loading;
+  expect(loaded.result).toMatchObject({ state: 'populated', data: { feedback: { state: 'populated' } } });
+  // The same reads as an unheld load: one feedback read of the exact finding, nothing added.
+  const unheld = fixtureRecording();
+  await loadExecution(input, { executor: unheld.executor });
+  expect(ops(reads.calls).toSorted()).toEqual(ops(unheld.calls).toSorted());
+  expect(reads.calls.map((call) => call.request).filter((request) => request.op === 'verification.get_finding_feedback')).toEqual([
+    { op: 'verification.get_finding_feedback', execution_id: 'exec_reviewed', step: 'review', finding: 'refund-window' }
+  ]);
+});
+
 test('each review inspection state the server returns reads as itself, never as a report', async () => {
   const states: [CardTypes.ReviewInspection | null, string][] = [
     [null, 'none'],

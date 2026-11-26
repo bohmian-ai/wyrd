@@ -83,6 +83,7 @@ mod participant_cut;
 pub mod peer;
 pub mod planner;
 mod profile;
+pub use profile::QueryProfileRecorder;
 mod query_stream;
 mod running;
 pub(crate) mod spill;
@@ -782,18 +783,7 @@ fn query_audit_event(
         operation.to_owned(),
         "bifrost.query".to_owned(),
         None,
-        context.served_subject.map_or_else(
-            || {
-                let verified = wyrd_runtime::delegated_attribution(
-                    &context.principal,
-                    &context.delegation_chain,
-                );
-                context
-                    .executed_by
-                    .map_or(verified, |actor| verified.executed_by(actor))
-            },
-            |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
-        ),
+        query_attribution(context),
         context
             .served_subject
             .map_or_else(|| context.principal.kind.tag(), |served| served.kind),
@@ -802,6 +792,22 @@ fn query_audit_event(
     )
     .with_credential_id(context.principal.credential_id)
     .with_detail(detail)
+}
+
+/// The subject and actor one query ran as: a served subject on behalf of
+/// the authenticated principal, otherwise the verified delegation chain,
+/// with the SYSTEM executor as actor when Wyrd performs the work.
+fn query_attribution(context: &AuthorizedQueryContext) -> wyrd_spec::auth::Attribution {
+    context.served_subject.map_or_else(
+        || {
+            let verified =
+                wyrd_runtime::delegated_attribution(&context.principal, &context.delegation_chain);
+            context
+                .executed_by
+                .map_or(verified, |actor| verified.executed_by(actor))
+        },
+        |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
+    )
 }
 
 /// Locked T1 projection of one immutable local Oracle read decision.
@@ -899,6 +905,8 @@ pub struct OracleBuildConfig {
     pub memory: OracleMemoryResources,
     /// Read/security audit collaborator.
     pub audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder for every requested execution profile.
+    pub profiles: QueryProfileRecorder,
     /// Reservation owner this node's Analytical graphs charge against.
     ///
     /// One registry per node, shared with the peer worker that holds each
@@ -1186,6 +1194,12 @@ pub struct Oracle {
     fail_next_analytical_plan: std::sync::atomic::AtomicBool,
     /// Mandatory immutable read/security audit collaborator.
     audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder every requested profile finishes through.
+    profiles: QueryProfileRecorder,
+    /// One-shot loss of the next profile recording, as an outbox loss
+    /// would lose it.
+    #[cfg(feature = "test-support")]
+    lose_next_profile_recording: Arc<std::sync::atomic::AtomicBool>,
     /// Optional distributed fragment owner assembled from server capabilities.
     fragment_dispatcher: Option<Arc<dispatcher::FragmentDispatcher>>,
     /// Distributed Analytical execution owners.
@@ -1459,6 +1473,14 @@ impl Oracle {
         }
     }
 
+    /// Loses the next requested profile's history recording while the query
+    /// and its terminal profile complete unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn lose_next_profile_recording_for_test(&self) {
+        self.lose_next_profile_recording
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Arms one refusal of the pinned distributed physical build.
     ///
     /// The refusal is checked immediately before the second
@@ -1487,6 +1509,8 @@ impl Oracle {
     /// Returns [`BifrostError::Internal`] when the configured SQL floor is zero.
     pub fn new(config: OracleBuildConfig) -> Result<Self, BifrostError> {
         validate_oracle_config(config.config)?;
+        #[cfg(feature = "test-support")]
+        let lose_next_profile_recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let planner = OraclePlanner::new(config.config);
         OracleTelemetry::register();
         telemetry::install_query_span_propagation();
@@ -1539,6 +1563,20 @@ impl Oracle {
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
+            #[cfg(feature = "test-support")]
+            profiles: {
+                let recorder = config.profiles;
+                let lose = Arc::clone(&lose_next_profile_recording);
+                Arc::new(move |tenant, attribution, profile| {
+                    if !lose.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        recorder(tenant, attribution, profile);
+                    }
+                })
+            },
+            #[cfg(not(feature = "test-support"))]
+            profiles: config.profiles,
+            #[cfg(feature = "test-support")]
+            lose_next_profile_recording,
             fragment_dispatcher,
             analytical,
             shutdown,
@@ -1666,7 +1704,7 @@ impl Oracle {
         absolute_deadline_ms: i64,
     ) -> Result<OracleQueryStream, BifrostError> {
         let (roster, planned) = self
-            .prepare_query_attempt(&context, parsed, absolute_deadline_ms)
+            .prepare_query_attempt(&context, parsed, absolute_deadline_ms, request.profile)
             .await?;
         self.run_sql_query(context, request, roster, planned).await
     }
@@ -1738,7 +1776,7 @@ impl Oracle {
         let deadline_ms = self.capture_query_deadline(&request)?;
         let (request, parsed) = self.parse_query(&context, request, deadline_ms).await?;
         let (roster, prepared) = self
-            .prepare_query_attempt(&context, parsed, deadline_ms)
+            .prepare_query_attempt(&context, parsed, deadline_ms, request.profile)
             .await?;
         let deadline = instant_deadline(roster.deadline())?;
         let ClassifiedAttempt {
@@ -1815,6 +1853,9 @@ impl Oracle {
     /// class exists yet: the roster is finalized into a signed participant cut
     /// only once the physical root has been built.
     ///
+    /// The attempt's profile keeps a per-node snapshot of its executed root
+    /// only when `profiled`, the request's explicit opt-in.
+    ///
     /// # Errors
     ///
     /// Returns the same stable validation, readiness, catalog, membership, and
@@ -1824,6 +1865,7 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         ParsedQuery { statement, tables }: ParsedQuery,
         absolute_deadline_ms: i64,
+        profiled: bool,
     ) -> Result<(OracleQueryAttemptRoster, PlannedSqlCut), BifrostError> {
         if !self.is_ready() {
             return Err(BifrostError::OracleRoleUnavailable);
@@ -1852,7 +1894,14 @@ impl Oracle {
                 (statement, &tables),
                 deadline,
                 &self.catalog,
-                Arc::new(profile::QueryProfile::new()),
+                Arc::new(
+                    profile::QueryProfile::requested(profiled.then(|| context.request_id.clone()))
+                        .recorded_by(
+                            Arc::clone(&self.profiles),
+                            context.data_tenant_id,
+                            query_attribution(context),
+                        ),
+                ),
             )
             .await?;
         #[cfg(feature = "test-support")]
@@ -1994,17 +2043,25 @@ impl Oracle {
         }
         let deadline = instant_deadline(roster.deadline())?;
         let mut query_telemetry = None;
-        self.run_sql_attempt(
-            SqlAttemptInput {
-                context: &context,
-                request: &request,
-                deadline,
-                roster,
-                prepared,
-            },
-            &mut query_telemetry,
-        )
-        .await
+        let profile = Arc::clone(&prepared.profile);
+        let started = self
+            .run_sql_attempt(
+                SqlAttemptInput {
+                    context: &context,
+                    request: &request,
+                    deadline,
+                    roster,
+                    prepared,
+                },
+                &mut query_telemetry,
+            )
+            .await;
+        // A run that ends before its stream opens has no terminal; its
+        // profile records whatever the attempt gathered.
+        if started.is_err() {
+            profile.finish_unopened();
+        }
+        started
     }
 
     /// Derives one candidate's immutable Analytical identity from the attempt.
@@ -2146,6 +2203,7 @@ impl Oracle {
                 .await?;
         };
         let query_class = exec::query_class_for_root(retained.root.as_ref());
+        planned.profile.classified(query_class);
         tracing::Span::current().record("query_class", query_class_label(query_class));
         let participant_cut = roster
             .finalize(query_class)
@@ -2963,6 +3021,9 @@ impl Oracle {
         .await?
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
+        if reaches_payload_columns(&logical)? {
+            planned.profile.record_payload_read();
+        }
         let scans = sizing::OracleScans::collect(&logical);
         let listing = planned.profile.scribe_listing.timer();
         let live = self
@@ -3510,6 +3571,7 @@ fn failed_terminal_on_path(
         // A failed stream never finished its Arrow IPC stream, so there is no
         // end-of-stream delta to report.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 
@@ -3896,6 +3958,11 @@ pub(super) fn resolved_table_scope(
 /// whose trusted parent that read reaches, so a table grant without it reads
 /// no row and execution read alone reads no other table.
 ///
+/// `bifrost.system.query_profiles` is read only by the tenant's SYSTEM
+/// principal: history reopens through the server's profile read, which checks
+/// creator or history authority and the caller's current source permissions.
+/// Any other principal's query over it is refused, whatever its grants.
+///
 /// # Errors
 ///
 /// Returns [`BifrostError::QueryForbidden`] for the first resolved table the
@@ -3909,6 +3976,16 @@ pub(super) fn authorize_resolved_tables(
         &wyrd_runtime::Action::Read,
     );
     for (binding, table_uid) in resolved {
+        if context.principal.kind != wyrd_runtime::PrincipalKind::System
+            && crate::tables::QueryProfilesTable::is(&binding.table_ref)
+        {
+            tracing::warn!(
+                request_id = %context.request_id,
+                table = %binding.table_ref,
+                "Oracle refused a direct query over executed query profiles"
+            );
+            return Err(BifrostError::QueryForbidden);
+        }
         if parent_reader
             && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
         {
@@ -3929,6 +4006,29 @@ pub(super) fn authorize_resolved_tables(
         }
     }
     Ok(())
+}
+
+/// `exprs` joined by OR as a balanced tree, or `None` when there are none.
+///
+/// A reader's visible parents are one disjunct per Card grant. A left-deep
+/// chain nests one level per grant, and planning recurses through every
+/// level, so a principal with many grants could exhaust a worker's stack;
+/// pairing halves the depth each round, keeping it logarithmic.
+fn any_of(
+    mut exprs: Vec<datafusion::logical_expr::Expr>,
+) -> Option<datafusion::logical_expr::Expr> {
+    while exprs.len() > 1 {
+        let mut paired = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut items = exprs.into_iter();
+        while let Some(left) = items.next() {
+            paired.push(match items.next() {
+                Some(right) => left.or(right),
+                None => left,
+            });
+        }
+        exprs = paired;
+    }
+    exprs.pop()
 }
 
 /// Limits every scan of a managed `bifrost.verification` table to the rows
@@ -3991,21 +4091,23 @@ pub(super) fn restrict_verification_rows(
                 .build()
                 .map(Transformed::yes);
         };
-        let visible = objects
-            .iter()
-            .map(|scope| {
-                let family = column(SUBJECT_KIND)
-                    .eq(lit(scope.kind().wire_name()))
-                    .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
-                match scope {
-                    wyrd_runtime::CardPermissionScope::Family { .. } => family,
-                    wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
-                        family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+        let visible = any_of(
+            objects
+                .iter()
+                .map(|scope| {
+                    let family = column(SUBJECT_KIND)
+                        .eq(lit(scope.kind().wire_name()))
+                        .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
+                    match scope {
+                        wyrd_runtime::CardPermissionScope::Family { .. } => family,
+                        wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
+                            family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+                        }
                     }
-                }
-            })
-            .reduce(Expr::or)
-            .map_or_else(|| lit(false), |visible| known.and(visible));
+                })
+                .collect(),
+        )
+        .map_or_else(|| lit(false), |visible| known.and(visible));
         let masked = scan
             .projected_schema
             .fields()
@@ -4058,10 +4160,6 @@ pub(super) fn authorize_payload_columns(
     context: &AuthorizedQueryContext,
     plan: &datafusion::logical_expr::LogicalPlan,
 ) -> Result<(), BifrostError> {
-    use crate::tables::{CallsTable, DomainTable};
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::logical_expr::LogicalPlan;
-
     if context
         .principal
         .effective_permissions
@@ -4069,6 +4167,30 @@ pub(super) fn authorize_payload_columns(
     {
         return Ok(());
     }
+    if reaches_payload_columns(plan)? {
+        tracing::warn!(
+            request_id = %context.request_id,
+            "Oracle refused a query reaching gateway payload columns without payload-read authority"
+        );
+        return Err(BifrostError::QueryForbidden);
+    }
+    Ok(())
+}
+
+/// Whether an optimized logical plan, subqueries included, reaches
+/// `bifrost.gateway.calls` payload content: a scan whose pushed-down
+/// projection or any pushed-down filter names a payload column.
+///
+/// # Errors
+///
+/// Returns the mapped planning error when the plan cannot be traversed.
+pub(super) fn reaches_payload_columns(
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> Result<bool, BifrostError> {
+    use crate::tables::{CallsTable, DomainTable};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::logical_expr::LogicalPlan;
+
     let calls = format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME);
     let payload = CallsTable::SENSITIVE_PAYLOAD_COLUMNS;
     let mut reached = false;
@@ -4095,14 +4217,7 @@ pub(super) fn authorize_payload_columns(
         })
     })
     .map_err(|error| map_datafusion_error(&error))?;
-    if reached {
-        tracing::warn!(
-            request_id = %context.request_id,
-            "Oracle refused a query reaching gateway payload columns without payload-read authority"
-        );
-        return Err(BifrostError::QueryForbidden);
-    }
-    Ok(())
+    Ok(reached)
 }
 
 /// Digests the coordinator's scoped decision and the exact tables it approved.
@@ -5246,6 +5361,37 @@ mod tests {
         ));
     }
 
+    /// Proves only the tenant SYSTEM principal reaches executed query
+    /// profiles: a tenant admin holding tenant-wide query read is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a non-SYSTEM principal is admitted or SYSTEM is refused.
+    #[test]
+    fn executed_query_profiles_admit_only_the_system_principal() {
+        use crate::namespaces::BifrostNamespace;
+        use wyrd_runtime::PrincipalKind;
+
+        let tenant = DataTenantId::new_v7();
+        let binding = TenantTableBinding::resolve((
+            tenant,
+            TableRef::new(BifrostNamespace::Audit, "query_profiles"),
+        ))
+        .expect("tenant table binding");
+        let profiles = vec![(binding, TableUid::from_bytes([7; 16]))];
+        let mut context = payload_context(&[Permission::bifrost_query_read()]);
+        context.principal.tenant_id = tenant;
+        context.data_tenant_id = tenant;
+        context.principal.kind = PrincipalKind::TenantAdmin;
+
+        assert!(matches!(
+            authorize_resolved_tables(&context, &profiles),
+            Err(BifrostError::QueryForbidden)
+        ));
+        context.principal.kind = PrincipalKind::System;
+        authorize_resolved_tables(&context, &profiles).expect("SYSTEM reads executed profiles");
+    }
+
     /// A session whose `bifrost.verification.results` and `.evidence` hold
     /// one row under each of two Repository families, `payments` and
     /// `other`, plus one row with no trusted parent. Each row's `detail` is a
@@ -6008,6 +6154,7 @@ mod tests {
                 sql: sql.to_owned(),
                 params: Vec::new(),
                 deadline_ms: None,
+                profile: false,
             };
             assert!(
                 planner

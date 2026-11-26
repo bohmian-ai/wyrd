@@ -502,6 +502,24 @@ async fn bifrost_lists_tables_and_describes_on_demand() {
         .map(|field| field.name.as_str())
         .collect();
     assert_eq!(fields, ["id", "value"]);
+    let envelope: Vec<&str> = described
+        .envelope_fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    assert_eq!(
+        envelope,
+        [
+            "workload_card_uid",
+            "subject_card_uid",
+            "run_id",
+            "sub_principal_id",
+            "act_principal_id",
+            "wyrd_request_id",
+            "wyrd_ingested_at"
+        ],
+        "describe groups the managed envelope apart from the declared fields"
+    );
 
     deployment.shutdown().await;
 }

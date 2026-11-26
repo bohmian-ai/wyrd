@@ -19,6 +19,7 @@ use wyrd_spec::vala::api::{
     RunningQuerySummary, ValidatePredicateRequest, ValidatePredicateResponse,
 };
 use wyrd_spec::vala::error::BifrostError;
+use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
 use wyrd_tonic::frame_codec::FrameDecoder;
 use wyrd_tonic::query_conversion::QueryStreamConverter;
 // Aliased: the wire message shares its name with the domain frame it converts to.
@@ -271,6 +272,35 @@ impl QueryClient {
             .request_json::<(), _>(
                 reqwest::Method::GET,
                 &format!("/v1/query/{request_id}"),
+                None,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Reopens one profiled query's executed profile from query history.
+    ///
+    /// Sends `GET /v1/query/profiles/{request_id}`. The server never runs the
+    /// query again.
+    ///
+    /// # Arguments
+    /// * `request_id` - The id of the profiled query.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` when no profile is
+    /// retained, `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` when the caller may
+    /// not reopen it, and stable authentication, availability, or protocol
+    /// errors.
+    pub async fn profile(
+        &self,
+        request_id: &RequestId,
+    ) -> Result<QueryProfileHistoryEntry, BifrostClientError> {
+        self.client
+            .http
+            .request_json::<(), _>(
+                reqwest::Method::GET,
+                &format!("/v1/query/profiles/{request_id}"),
                 None,
             )
             .await
@@ -1999,6 +2029,12 @@ mod tests {
                 { "name": "run_id", "data_type": "Utf8", "nullable": true,
                   "metadata": { "PARQUET:field_id": "1000" } }
             ],
+            "envelope_fields": [
+                { "name": "subject_card_uid", "data_type": "Utf8", "nullable": true,
+                  "metadata": { "PARQUET:field_id": "1001" } },
+                { "name": "run_id", "data_type": "Utf8", "nullable": true,
+                  "metadata": { "PARQUET:field_id": "1000" } }
+            ],
             "canonical_physical_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "physical_layout": { "partition_by": [{ "column": "start_time", "transform": "hour" }] }
         }"#;
@@ -2398,6 +2434,7 @@ mod tests {
             source_completion: sources(),
             error: None,
             arrow_ipc_eos,
+            profile: None,
         }
     }
 
@@ -2424,6 +2461,7 @@ mod tests {
             ],
             error: None,
             arrow_ipc_eos,
+            profile: None,
         }
     }
 
@@ -2443,6 +2481,7 @@ mod tests {
             error: Some(Box::new(WyrdError::from(error).problem())),
             // A failed stream never calls `finish`, so it has no end-of-stream.
             arrow_ipc_eos: Vec::new(),
+            profile: None,
         }
     }
 

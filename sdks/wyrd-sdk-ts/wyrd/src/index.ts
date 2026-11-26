@@ -104,7 +104,9 @@ import type {
   ProviderCredentialView,
   ProviderDeployment,
   QueryClass,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminalFrame as QueryTerminal,
   RegisteredAgentCard,
   RegisteredCard,
@@ -304,7 +306,9 @@ export type {
   ProviderCredentialSourceView,
   ProviderCredentialView,
   ProviderDeployment,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminal,
   DeclarationReceipt,
   AccessGrant,
@@ -1498,9 +1502,11 @@ export class Bifrost {
    * @param query - One SELECT statement.
    * @param params - Values bound to `$1..$n`, in order.
    * @param options - `deadlineMs`, the query deadline from 1 to 4294967295
-   * milliseconds; omitted, the server's default deadline applies. `signal`
-   * stops a query still starting by closing its request. Once the stream is
-   * returned, close it with `return()`.
+   * milliseconds; omitted, the server's default deadline applies. `profile`
+   * requests the executed profile on the terminal and records it in query
+   * history for {@link Bifrost.profile}. `signal` stops a query still
+   * starting by closing its request. Once the stream is returned, close it
+   * with `return()`.
    * @returns The running stream.
    * @throws {@link WyrdError} for an invalid request, a refused or
    * unauthorized query, or a transport failure when the query starts; later
@@ -1510,13 +1516,14 @@ export class Bifrost {
   async stream(
     query: string,
     params?: readonly QueryParam[],
-    options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
+    options: { readonly deadlineMs?: number; readonly profile?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<BifrostQueryStream> {
     const start = await abortable(options.signal, (abort) =>
       this.#native.query(
         {
           sql: query,
           deadlineMs: options.deadlineMs,
+          profile: options.profile,
           params: params?.map((value) => {
             switch (typeof value) {
               case "boolean":
@@ -1573,6 +1580,22 @@ export class Bifrost {
    */
   async status(requestId: string): Promise<RunningQuery> {
     return runningQuery(lifecycleValue<RunningQuerySummary>(await this.#native.status(requestId)));
+  }
+
+  /**
+   * Reopen one profiled query's executed profile from query history.
+   *
+   * Reopening never reruns the query. Only the query's creator or a holder
+   * of `audit:read` may reopen it, and only while still holding read access
+   * to everything the query read.
+   *
+   * @param requestId - The profiled query's {@link BifrostQueryStream.requestId}.
+   * @returns The recorded profile and when it was recorded.
+   * @throws {@link WyrdError} for a malformed ID, a profile that was never
+   * recorded or has expired, a refused reader, or a transport failure.
+   */
+  async profile(requestId: string): Promise<QueryProfileHistoryEntry> {
+    return lifecycleValue<QueryProfileHistoryEntry>(await this.#native.profile(requestId));
   }
 
   /**

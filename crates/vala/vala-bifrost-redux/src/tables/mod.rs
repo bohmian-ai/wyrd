@@ -39,7 +39,7 @@ pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::AuditLogTable;
+pub use audit::{AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use gateway::CallsTable;
@@ -1285,8 +1285,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of fourteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
+/// The single canonical list of fifteen server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 15] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1299,13 +1299,14 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 14] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 15] {
     &BUILTIN_TABLES
 }
 
@@ -1350,32 +1351,16 @@ pub fn table_expiration(
 pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
     (crate::namespaces::BifrostNamespace::Traces, "spans");
 
-/// Resolve the declared expiration eligibility of `tenant`'s binding of one
-/// logical table.
-///
-/// The system owner's [`PLATFORM_DIAGNOSTICS`] binding answers a
-/// deployment-owned horizon of the fixed platform trace visibility window,
+/// The deployment-owned expiration of the [`PLATFORM_DIAGNOSTICS`] binding:
+/// the fixed platform trace visibility window,
 /// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
-/// write or clear; every other binding answers its
-/// table's [`table_expiration`]. Forge resolves through this, so the
-/// diagnostics horizon never reaches a tenant's same-named table.
-#[must_use]
-pub fn binding_expiration(
-    tenant: wyrd_spec::DataTenantId,
-    namespace: crate::namespaces::BifrostNamespace,
-    name: &str,
-) -> ExpirationDeclaration {
-    if tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER && (namespace, name) == PLATFORM_DIAGNOSTICS
-    {
-        ExpirationDeclaration::Deployment {
-            horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
-                wyrd_spec::platform_telemetry::RETENTION_DAYS,
-            ),
-        }
-    } else {
-        table_expiration(namespace, name)
-    }
-}
+/// write or clear.
+pub const PLATFORM_DIAGNOSTICS_EXPIRATION: ExpirationDeclaration =
+    ExpirationDeclaration::Deployment {
+        horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            wyrd_spec::platform_telemetry::RETENTION_DAYS,
+        ),
+    };
 
 /// Every built-in table that declares expiration, as `(namespace, name,
 /// declaration)`.
@@ -1400,7 +1385,7 @@ pub fn expirable_builtins() -> impl Iterator<
     })
 }
 
-/// Return the fourteen built-in logical FQNs in canonical order.
+/// Return the fifteen built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1461,38 +1446,6 @@ mod tests {
                 .iter()
                 .filter(|definition| definition.expiration != ExpirationDeclaration::Retained)
                 .count()
-        );
-    }
-
-    /// Only the system owner's diagnostics binding carries the deployment
-    /// horizon; a tenant's spans and every other system-owned table keep
-    /// their table's declaration.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a binding resolves another declaration.
-    #[test]
-    fn only_the_platform_diagnostics_binding_expires() {
-        use crate::namespaces::BifrostNamespace;
-        use wyrd_spec::DataTenantId;
-        let (namespace, name) = PLATFORM_DIAGNOSTICS;
-        assert_eq!(
-            binding_expiration(DataTenantId::SYSTEM_OWNER, namespace, name),
-            ExpirationDeclaration::Deployment {
-                horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(7)
-            }
-        );
-        assert_eq!(
-            binding_expiration(DataTenantId::new_v7(), namespace, name),
-            ExpirationDeclaration::Retained
-        );
-        assert_eq!(
-            binding_expiration(
-                DataTenantId::SYSTEM_OWNER,
-                BifrostNamespace::Audit,
-                "audit_log"
-            ),
-            table_expiration(BifrostNamespace::Audit, "audit_log")
         );
     }
 
@@ -1690,9 +1643,14 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
+                    ("system", "query_profiles") => (
+                        "recorded_at",
+                        PartitionTransformWire::Day,
+                        &["wyrd_request_id"],
+                    ),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
-            let audit = definition.name == "audit_log";
+            let audit = matches!(definition.name, "audit_log" | "query_profiles");
             let declared = (definition.physical_layout)();
             assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
             assert_eq!(
@@ -1711,7 +1669,9 @@ mod tests {
                 ]
             };
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-            let blooms: Vec<&str> = if audit {
+            let blooms: Vec<&str> = if definition.name == "query_profiles" {
+                lookup.to_vec()
+            } else if audit {
                 vec![
                     "sub_principal_id",
                     "act_principal_id",

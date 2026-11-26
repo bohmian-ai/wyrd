@@ -42,7 +42,10 @@ use super::scribe_promotion::PROMOTION_BRANCH;
 use super::{Forge, ForgeWorker};
 use crate::catalog::layout::TimePartition;
 use crate::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
-use crate::tables::{PLATFORM_DIAGNOSTICS, binding_expiration, expirable_builtins};
+use crate::tables::{
+    ExpirationDeclaration, PLATFORM_DIAGNOSTICS, PLATFORM_DIAGNOSTICS_EXPIRATION,
+    QueryProfilesTable, expirable_builtins, table_expiration,
+};
 
 /// The `kind` parameter of a partition-expiry task plan.
 pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
@@ -51,6 +54,33 @@ pub(super) const PARTITION_EXPIRY_PARAMETER_KIND: &str = "partition_expiry";
 pub(super) const PARTITION_EXPIRY_CUTOFF_PARAMETER: &str = "cutoff_ms";
 
 impl Forge {
+    /// The expiration declaration Forge enforces for `tenant`'s binding of
+    /// `table`.
+    ///
+    /// Every table answers its own declaration, except query history, whose
+    /// deployment-owned horizon is the configured
+    /// [`super::ForgeConfig::query_profile_horizon`], and the system owner's
+    /// [`PLATFORM_DIAGNOSTICS`] binding, which answers
+    /// [`PLATFORM_DIAGNOSTICS_EXPIRATION`] while every tenant's own spans keep
+    /// their table's declaration.
+    fn declaration(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+        table: &TableRef,
+    ) -> ExpirationDeclaration {
+        if QueryProfilesTable::is(table) {
+            ExpirationDeclaration::Deployment {
+                horizon: self.core.config.query_profile_horizon,
+            }
+        } else if tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
+            && (table.namespace, table.name.as_str()) == PLATFORM_DIAGNOSTICS
+        {
+            PLATFORM_DIAGNOSTICS_EXPIRATION
+        } else {
+            table_expiration(table.namespace, &table.name)
+        }
+    }
+
     /// Runs one partition-expiry pass over every table with an effective horizon.
     ///
     /// Discovery is durable: tables come from `vala.bifrost_tables` and
@@ -122,12 +152,9 @@ impl Forge {
             TableRef::parse_fqn(&candidate.fqn).ok_or_else(|| ForgeError::Invariant {
                 detail: "registered table name is not a Bifrost table reference".to_owned(),
             })?;
-        let horizons = binding_expiration(
-            candidate.data_tenant_id,
-            table_ref.namespace,
-            &table_ref.name,
-        )
-        .bounding_horizons(candidate.stored);
+        let horizons = self
+            .declaration(candidate.data_tenant_id, &table_ref)
+            .bounding_horizons(candidate.stored);
         if horizons.is_empty() {
             return Ok(());
         }
@@ -208,12 +235,9 @@ impl Forge {
             let stored = table_expiration::stored_horizon(&mut conn, &binding.table_ref.fqn())
                 .await
                 .map_err(ForgeError::Sql)?;
-            let horizons = binding_expiration(
-                binding.tenant,
-                binding.table_ref.namespace,
-                &binding.table_ref.name,
-            )
-            .bounding_horizons(stored);
+            let horizons = self
+                .declaration(binding.tenant, &binding.table_ref)
+                .bounding_horizons(stored);
             table_expiration::earliest_cutoff(&mut conn, &horizons)
                 .await
                 .map_err(ForgeError::Sql)?

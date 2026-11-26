@@ -371,6 +371,7 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
                         sql,
                         deadline_ms: Some(PLANNING_STALL_DEADLINE_MS),
                         params: Vec::new(),
+                        profile: false,
                     })
                     .await?;
                 while stream.next_batch().await?.is_some() {}
@@ -418,6 +419,7 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
                     sql,
                     deadline_ms: Some(30_000),
                     params: Vec::new(),
+                    profile: false,
                 })
                 .await?;
             let mut plans = 0_usize;
@@ -534,6 +536,7 @@ async fn prove_query_stream_telemetry(
             params: Vec::new(),
             sql: format!("SELECT id FROM {fqn} ORDER BY id"),
             deadline_ms: None,
+            profile: false,
         })
         .await?;
     tokio::time::timeout(Duration::from_secs(30), park.wait_entered())
@@ -858,6 +861,7 @@ async fn collect_ids(client: &WyrdClient, sql: String) -> Result<Vec<i64>, Journ
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
         })
         .await?;
     let mut ids = Vec::new();
@@ -1424,6 +1428,7 @@ async fn run_bound(
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
             params: params.to_vec(),
+            profile: false,
         })
         .await?;
     let mut rows = Vec::new();

@@ -386,6 +386,7 @@ fn public_query(sql: String) -> BifrostQueryRequest {
         sql,
         deadline_ms: Some(120_000),
         params: Vec::new(),
+        profile: false,
     }
 }
 

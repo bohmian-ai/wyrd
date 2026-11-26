@@ -89,6 +89,7 @@ async fn published_values(
             params: Vec::new(),
             sql: format!("SELECT value FROM bifrost.bifrost.{table} ORDER BY value"),
             deadline_ms: Some(30_000),
+            profile: false,
         },
         |batch| {
             batches.push(batch);

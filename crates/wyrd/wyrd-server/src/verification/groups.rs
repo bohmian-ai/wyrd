@@ -327,6 +327,7 @@ impl Reader {
                     params: Vec::new(),
                     sql: sql.to_owned(),
                     deadline_ms: Some(self.deadline_ms),
+                    profile: false,
                 },
                 |batch| {
                     batches.push(batch);

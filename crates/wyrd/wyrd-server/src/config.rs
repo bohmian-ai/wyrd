@@ -634,6 +634,14 @@ pub struct OracleRuntimeConfig {
     /// capped by the workers the query holds. Unset keeps its own default.
     #[serde(default)]
     pub file_scan_bytes_per_task: Option<usize>,
+    /// Days an executed query profile stays reopenable from history.
+    ///
+    /// A read-time visibility bound: a profile recorded earlier is not
+    /// returned. Forge expires `bifrost.system.query_profiles` partitions
+    /// after the same window. `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS`
+    /// overrides it. Default 7; must be within `1..=36500`.
+    #[serde(default = "default_oracle_query_profile_retention_days")]
+    pub query_profile_retention_days: u32,
 }
 
 /// Default waiting places per Oracle node across both query classes.
@@ -651,6 +659,10 @@ fn default_oracle_default_query_deadline_ms() -> u64 {
 /// Default maximum Oracle query deadline in milliseconds: six hours.
 fn default_oracle_max_query_deadline_ms() -> u64 {
     21_600_000
+}
+/// Default executed query profile retention in days: one week.
+fn default_oracle_query_profile_retention_days() -> u32 {
+    7
 }
 fn default_oracle_max_workers_per_query() -> usize {
     2
@@ -678,6 +690,12 @@ impl OracleRuntimeConfig {
     pub const fn max_query_deadline(&self) -> Duration {
         Duration::from_millis(self.max_query_deadline_ms)
     }
+
+    /// Returns how long an executed query profile stays reopenable.
+    #[must_use]
+    pub const fn query_profile_retention(&self) -> Duration {
+        Duration::from_secs(self.query_profile_retention_days as u64 * 86_400)
+    }
 }
 
 impl Default for OracleRuntimeConfig {
@@ -692,6 +710,7 @@ impl Default for OracleRuntimeConfig {
             calibration_profile: PathBuf::new(),
             allow_unapproved_profile: false,
             file_scan_bytes_per_task: None,
+            query_profile_retention_days: default_oracle_query_profile_retention_days(),
         }
     }
 }
@@ -3612,6 +3631,11 @@ impl WyrdServerConfig {
             Some(self.bifrost.oracle.max_query_deadline_ms),
         )?
         .unwrap_or(self.bifrost.oracle.max_query_deadline_ms);
+        self.bifrost.oracle.query_profile_retention_days = parse_optional_env(
+            "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+            Some(self.bifrost.oracle.query_profile_retention_days),
+        )?
+        .unwrap_or(self.bifrost.oracle.query_profile_retention_days);
         let scribe = &mut self.bifrost.scribe;
         scribe.shard_count =
             parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", Some(scribe.shard_count))?
@@ -3937,6 +3961,20 @@ impl WyrdServerConfig {
                 message: "forge.snapshot_retention_secs must be at least \
                           bifrost.oracle.max_query_deadline_ms"
                     .to_owned(),
+            });
+        }
+        // Oracle reads and Forge expires query history by the same window, so
+        // every target checks it before either starts.
+        if !wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            self.bifrost.oracle.query_profile_retention_days,
+        )
+        .is_valid()
+        {
+            return Err(ConfigError::Invalid {
+                message: format!(
+                    "bifrost.oracle.query_profile_retention_days must be between 1 and {}",
+                    wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS
+                ),
             });
         }
         if serves_api {
@@ -4552,7 +4590,8 @@ mod tests {
     }
 
     /// Proves the Forge maintenance target ignores malformed settings for
-    /// services it does not own while retaining its local concurrency guard.
+    /// services it does not own while retaining its local concurrency guard,
+    /// and still bounds the query-history window Forge expires by.
     #[test]
     fn maintenance_validation_ignores_api_only_settings() {
         let mut config = WyrdServerConfig {
@@ -4580,6 +4619,26 @@ mod tests {
         config
             .validate()
             .expect("bifrost-maintenance validates only owned Forge, peer, and metrics settings");
+
+        // Forge expires query history by this window, so maintenance checks it.
+        let max = wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS;
+        for days in [0, max + 1] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            let error = config
+                .validate()
+                .expect_err("maintenance refuses a retention outside the horizon range");
+            assert!(
+                matches!(&error, ConfigError::Invalid { message }
+                    if message.contains("bifrost.oracle.query_profile_retention_days")),
+                "{days} days: {error}"
+            );
+        }
+        for days in [1, 2, 7, max] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("maintenance accepts {days} days: {error}"));
+        }
     }
 
     /// Proves API-owning roles reject the same malformed service settings.
@@ -5316,6 +5375,45 @@ maintenance_interval_secs = 45
                 "queue {queue_ms} ms and total {total_ms} ms must be refused"
             );
         }
+    }
+
+    /// Proves executed query profiles stay reopenable for seven days by
+    /// default, that the window has an environment override, and that a zero
+    /// window is refused.
+    #[test]
+    fn query_profile_retention_defaults_overrides_and_validates() {
+        let defaults = OracleRuntimeConfig::default();
+        assert_eq!(
+            defaults.query_profile_retention(),
+            Duration::from_hours(7 * 24)
+        );
+
+        let _guard = ENV_LOCK.lock().expect("environment test lock");
+        temp_env::with_vars(
+            [(
+                "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+                Some("2"),
+            )],
+            || {
+                let mut config = WyrdServerConfig::default();
+                config.apply_env_overrides().expect("valid override");
+                assert_eq!(
+                    config.bifrost.oracle.query_profile_retention(),
+                    Duration::from_hours(2 * 24)
+                );
+            },
+        );
+
+        let mut config = WyrdServerConfig::default();
+        config.bifrost.oracle.allow_unapproved_profile = true;
+        config.bifrost.oracle.query_profile_retention_days = 0;
+        assert!(config.validate().is_err(), "a zero retention is refused");
+        config.bifrost.oracle.query_profile_retention_days =
+            wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS + 1;
+        assert!(
+            config.validate().is_err(),
+            "a retention Forge cannot expire by is refused"
+        );
     }
 
     /// Proves the maximum query deadline defaults to six hours, has an

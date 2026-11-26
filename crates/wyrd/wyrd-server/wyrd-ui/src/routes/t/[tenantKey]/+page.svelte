@@ -30,6 +30,8 @@
   const total = $derived(home?.inventory.state === 'populated' ? home.inventory.data.counts.reduce((sum, each) => sum + each.count, 0) : undefined);
   const counts = $derived(home?.inventory.state === 'populated' ? home.inventory.data.counts : []);
   const services = $derived(home?.services.state === 'populated' ? home.services.data : undefined);
+  // A truncated listing counts only the families it saw, so the count is a lower bound.
+  const serviceCount = $derived(services ? `${services.families}${services.truncated ? '+' : ''}` : '');
   const failing = $derived(home?.attention.state === 'populated' ? home.attention.data.length : undefined);
 
   /** Whether the Cards inventory lists `kind`; a server-owned kind is counted but has no list. */
@@ -89,7 +91,7 @@
   <div class="greeting">
     <h1>{`${greeting}, ${data.me?.name ?? data.session.subject.name}`}</h1>
     <p>
-      {data.tenant.key}{#if services}{` · ${services.families} ${services.families === 1 ? 'Service' : 'Services'}`}{/if}{#if failing}{' · '}<span class="danger"
+      {data.tenant.key}{#if services}{` · ${serviceCount} ${serviceCount === '1' ? 'Service' : 'Services'}`}{/if}{#if failing}{' · '}<span class="danger"
           >{failing} need attention</span
         >{/if}{#if home}{` · last checked ${fmtAgo(parseInstant(home.checked))}`}{/if}
     </p>
@@ -130,7 +132,7 @@
       <Panel title="Services" note="root spans by workload_card_uid · last 6h">
         {#snippet tools()}
           <a href={queryHref(base, home.queries.services, back)}>Open in Query ↗</a>
-          {#if services}<a href="{base}/cards{writeInventory({ kind: 'Service' })}">All {services.families} ↗</a>{/if}
+          {#if services}<a href="{base}/cards{writeInventory({ kind: 'Service' })}">All {serviceCount} ↗</a>{/if}
         {/snippet}
         {#if home.services.state === 'populated'}
           {#if home.signals}<EmptyState state={home.signals.state} title="Activity and verification are unavailable" problem={home.signals.problem} />{/if}

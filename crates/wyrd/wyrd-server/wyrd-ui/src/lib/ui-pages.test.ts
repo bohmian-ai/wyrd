@@ -2547,6 +2547,31 @@ test('Home draws the inventory in the order the server lists it, whatever the to
   expect(order(page).map((text) => text?.split(' ')[0])).toEqual(server);
 });
 
+test('Home counts Services as a lower bound when the Service listing is cut off', () => {
+  const home = (truncated: boolean) => ({
+    tenant: { key: 'acme', name: 'Acme' },
+    session: { subject: { id: 'user', name: 'Jordan Reyes' } },
+    me: null,
+    home: {
+      window: RANGE,
+      checked: RANGE.to,
+      inventory: { state: 'populated', data: { counts: [], recent: [] } },
+      services: { state: 'populated', data: { rows: [], families: 200, truncated } },
+      signals: undefined,
+      attention: { state: 'empty', data: [], reason: 'none' },
+      observe: { ...failedRead(forbidden), query: noQuery },
+      queries: { attention: noQuery, services: noQuery }
+    }
+  });
+  const cut = render(HomePage, { data: home(true) } as never);
+  expect(cut.container.textContent).toContain('acme · 200+ Services');
+  expect(cut.container.textContent).toContain('All 200+ ↗');
+  cut.unmount();
+  const whole = render(HomePage, { data: home(false) } as never);
+  expect(whole.container.textContent).toContain('acme · 200 Services');
+  expect(whole.container.textContent).not.toContain('200+');
+});
+
 test('a Service keeps its read spans and Gateway use beside a refused log read, and rates each binding occurrence apart', async () => {
   const { readServiceTelemetry } = await import('$lib/overview');
   const table = (columns: string[], rows: unknown[][]) => ({ columns: columns.map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } });

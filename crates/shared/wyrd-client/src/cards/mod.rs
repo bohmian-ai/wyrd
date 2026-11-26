@@ -24,8 +24,8 @@ pub use wyrd_spec::card::artifact::ArtifactSpec;
 pub use wyrd_spec::envelope::{CardKind, Metadata};
 pub use wyrd_spec::reference::CardRef;
 pub use wyrd_spec::registry::{
-    ArtifactInventoryResponse, CardSummary, DeclarationReceipt, ListCardsRequest,
-    ListCardsResponse, StoredArtifactEntry,
+    ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardSummary,
+    DeclarationReceipt, ListCardsRequest, ListCardsResponse, StoredArtifactEntry,
 };
 
 /// Public surface shape of the `cards` module.

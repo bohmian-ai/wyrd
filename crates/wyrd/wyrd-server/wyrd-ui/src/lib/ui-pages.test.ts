@@ -1620,6 +1620,267 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
 });
 
+import { notFound, summary } from '$lib/ui-fixtures';
+
+test('Home, Service, Model and Data overviews read Bifrost a fixed number of times, each read pruned by its time column', async () => {
+  const { load: loadHome } = await import('../routes/t/[tenantKey]/+page.server');
+  const { loadServiceSections, serviceSelection } = await import('$lib/service-host');
+  const { loadSubjectSections } = await import('$lib/subject-host');
+  const column = (name: string, data_type = 'Utf8') => ({ name, data_type, nullable: true });
+  // Three failed groups of three distinct Verifiers: naming them must stay one listing, never one read each.
+  const failedGroups = {
+    columns: ['detail', 'g_workload', 'g_subject', 'g_verifier', 'verifier_card_uid', 'verifier_version', 'subject_kind', 'subject_name', 'subject_version', 'subject_card_uid', 'workload_card_uid', 'passed', 'failed', 'inconclusive', 'results', 'latest', 'latest_failed'].map((name) => column(name)),
+    rows: ['V1', 'V2', 'V3'].map((uid) => [0, 0, 0, 0, uid, '1.0.0', 'Agent', 'a', '1.0.0', 'A1', 'card_Service_support-api_1.0.0', 0, 1, 0, 1, RANGE.to, RANGE.to]),
+    terminal: { outcome: 'success', row_count: 3, warnings: [] }
+  };
+  // Drift reports recorded under seven distinct owner Services, more than any per-owner cap: S1–S6 by D1, which the Model's relationships name, and S7 by tail, which they do not.
+  const tail = 'card_Verifier_tail_1.0.0';
+  const drift = JSON.stringify({ requirements: [{ id: 'latency', detail: { drift: { verdict: 'Pass', features: { latency: { score: 0.1, threshold: 0.2, verdict: 'Pass' } } } } }] });
+  const driftRows = {
+    columns: ['verifier_card_uid', 'workload_card_uid', 'binding_id', 'ended_at', 'window_start', 'window_end', 'output'].map((name) => column(name)),
+    rows: [1, 2, 3, 4, 5, 6, 7].map((n) => [n < 7 ? 'D1' : tail, `S${n}`, `binding-${n}`, RANGE.to, RANGE.from, RANGE.to, drift]),
+    terminal: { outcome: 'success', row_count: 7, warnings: [] }
+  };
+  // Data's drift read names its baseline Verifier, so only D1's reports can answer it.
+  const baselineOnly = (request: WireRequest) =>
+    request.op === 'bifrost.query' && request.sql.includes('verifier_card_uid IN') ? { ...driftRows, rows: driftRows.rows.filter((row) => row[0] === 'D1') } : driftRows;
+  const isVerification = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('grouping(verifier_version)');
+  const isActivity = (request: WireRequest) => request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((workload_card_uid, at)');
+  // Home's inventory and Observe reads answer only once its verification and activity reads were issued: neither may wait on them.
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const requests: WireRequest[] = [];
+  const answer = (request: WireRequest) => {
+    if (request.op === 'bifrost.query') return { ok: true, value: isVerification(request) ? failedGroups : request.sql.includes('execution_outputs') ? baselineOnly(request) : EMPTY };
+    if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
+    if (request.op === 'cards.list') {
+      const items = request.kind === 'Service' ? [summary('1.0.0', 'active', 'Service', 'support-api')] : request.filter?.includes(tail) ? [summary('1.0.0', 'active', 'Verifier', 'tail')] : [];
+      return { ok: true, value: { items, next_cursor: null } };
+    }
+    return { ok: false, problem: notFound };
+  };
+  const executor: Executor = {
+    run: (batch) =>
+      Promise.all(
+        batch.map(async (request) => {
+          requests.push(request);
+          if (requests.some(isVerification) && requests.some(isActivity)) release();
+          const held = request.op === 'cards.inventory' || (request.op === 'bifrost.query' && request.sql.includes('GROUPING SETS ((at), ())'));
+          if (held) await released;
+          return answer(request);
+        })
+      ) as never
+  };
+  host.executor = executor;
+  /** The reads one page load issued: Bifrost queries, and Card reads by op. */
+  const issued = async (load: () => unknown) => {
+    requests.length = 0;
+    await load();
+    const queries = requests.flatMap((request) => (request.op === 'bifrost.query' ? [request] : []));
+    for (const query of queries) expect(query.sql, query.sql).toMatch(/(ended_at|started_at|start_time_unix_nano|time_unix_nano) >= \$1::timestamptz AND \S+ < \$2::timestamptz/);
+    return { queries: queries.length, cards: requests.filter((request) => request.op !== 'bifrost.query').map((request) => request.op).sort() };
+  };
+  const listing = () => requests.find((request) => request.op === 'cards.list' && request.kind === 'Verifier');
+
+  const url = new URL('http://ui.test/t/acme');
+  expect(await issued(() => loadHome({ locals: { browserSession: { client: () => ({}) } }, request: new Request(url) } as never))).toEqual({
+    // Observe 1h spans, then one verification read for actions and Service verdicts, and one Service activity read.
+    queries: 3,
+    cards: ['cards.inventory', 'cards.list', 'cards.list']
+  });
+  // The three failed groups' Verifiers are named by one listing filtered to exactly their UIDs.
+  expect(listing()).toMatchObject({ filter: 'card_uid in ["V1", "V2", "V3"]', limit: 3 });
+
+  const context = { executor };
+  const service = {
+    apiVersion: 'wyrd/v1',
+    kind: 'Service',
+    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
+    spec: { components: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }] },
+    relationships: { outbound_refs: [{ alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } }, { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }], inbound_refs: [] }
+  } as never;
+  expect(await issued(() => loadServiceSections(context, service, serviceSelection(service, '1.0.0')!))).toEqual({
+    // Verification once; spans, error logs, and Gateway calls with cost and tokens once each.
+    queries: 4,
+    // V1 is named by its binding; V2 and V3 by one listing.
+    cards: ['cards.list']
+  });
+  expect(listing()).toMatchObject({ filter: 'card_uid in ["V2", "V3"]', limit: 2 });
+  // The one verification read is this Service's results only, counted per subject and per binding occurrence.
+  const verification = requests.find(isVerification);
+  expect(verification?.op === 'bifrost.query' && verification.sql).toContain('AND workload_card_uid = $3 AND subject_card_uid IN ($4, $5)');
+  expect(verification?.op === 'bifrost.query' && verification.sql).toContain('(verifier_card_uid = $8 AND subject_card_uid = $9)');
+  expect(verification?.op === 'bifrost.query' && verification.params).toEqual([expect.anything(), expect.anything(), 'S1', 'S1', 'A1', 'S1', 'A1', 'V1', 'A1']);
+
+  const subject = (kind: 'Model' | 'Data') =>
+    ({
+      apiVersion: 'wyrd/v1',
+      kind,
+      metadata: { name: 'm', version: '1.0.0', uid: 'M1' },
+      spec: {},
+      relationships: { outbound_refs: [], inbound_refs: [{ ref: { kind: 'Verifier', name: 'drift', version: '1.0.0', uid: 'D1' } }] }
+    }) as never;
+  // Drift once, and spans, logs and metric points in one read. Seven owners read no owner Card: the only Card read names the one Verifier the relationships do not.
+  let sections: Awaited<ReturnType<typeof loadSubjectSections>>;
+  expect(await issued(async () => (sections = await loadSubjectSections(context, subject('Model'))))).toEqual({ queries: 2, cards: ['cards.list'] });
+  expect(requests.find((request) => request.op === 'cards.list')).toMatchObject({ kind: 'Verifier', filter: `card_uid in ["${tail}"]`, limit: 1 });
+  expect(sections!.drift.state === 'populated' && sections!.drift.data.map((window) => window.workload_card_uid)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
+  expect(Object.fromEntries(Object.entries(sections!.verifiers).map(([uid, ref]) => [uid, ref.name]))).toEqual({ D1: 'drift', [tail]: 'tail' });
+  expect(await issued(() => loadSubjectSections(context, subject('Data')))).toEqual({ queries: 1, cards: [] });
+});
+
+test('naming Verifiers is one filtered listing: a truncated or refused listing leaves the rest unnamed and reads nothing more', async () => {
+  const { nameVerifiers } = await import('$lib/overview');
+  const requests: WireRequest[] = [];
+  const answering = (value: unknown): Executor => ({ run: (batch) => Promise.resolve(batch.map((request) => (requests.push(request), value))) as never });
+  const truncated = answering({ ok: true, value: { items: [summary('1.0.0', 'active', 'Verifier', 'check')], next_cursor: 'more' } });
+  const named = await nameVerifiers({ executor: truncated }, ['card_Verifier_check_1.0.0', 'V2', 'V2']);
+  expect([...named.keys()]).toEqual(['card_Verifier_check_1.0.0']);
+  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
+  requests.length = 0;
+  expect((await nameVerifiers({ executor: answering({ ok: false, problem: notFound }) }, ['V1', 'V2'])).size).toBe(0);
+  expect(requests.map((request) => request.op)).toEqual(['cards.list']);
+});
+
+import HomePage from '../routes/t/[tenantKey]/+page.svelte';
+import ServiceOverview from '../routes/t/[tenantKey]/cards/detail/ServiceOverview.svelte';
+import SubjectOverview from '../routes/t/[tenantKey]/cards/detail/SubjectOverview.svelte';
+import { failed as failedRead } from 'wyrd-ai-ui/loaders';
+import { serviceBindings, serviceSelection } from '$lib/service-host';
+
+const forbidden = { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Forbidden', status: 403 };
+const noQuery = { sql: 'SELECT 1', params: [RANGE.from, RANGE.to] };
+
+test('Home draws the inventory in the order the server lists it, whatever the totals', async () => {
+  const home = (counts: readonly { kind: string; count: number }[]) => ({
+    tenant: { key: 'acme', name: 'Acme' },
+    session: { subject: { id: 'user', name: 'Jordan Reyes' } },
+    me: null,
+    home: {
+      window: RANGE,
+      checked: RANGE.to,
+      inventory: { state: 'populated', data: { counts, recent: [] } },
+      services: { state: 'empty', data: { rows: [], families: 0, truncated: false }, reason: 'none' },
+      signals: undefined,
+      attention: { state: 'empty', data: [], reason: 'none' },
+      observe: { ...failedRead(forbidden), query: noQuery },
+      queries: { attention: noQuery, services: noQuery }
+    }
+  });
+  const order = (page: { container: HTMLElement }) => [...page.container.querySelectorAll('ul[aria-label="Registered versions by kind"] > li')].map((item) => item.textContent?.replace(/\s+/g, ' ').trim());
+  const server = ['Verifier', 'Service', 'Agent', 'Prompt', 'Model', 'Data'];
+  const page = render(HomePage, { data: home(server.map((kind) => ({ kind, count: 2 }))) } as never);
+  expect(order(page)).toEqual(server.map((kind) => `${kind} 2`));
+  // Unequal totals, then changed totals: the server's order stands.
+  await page.rerender({ data: home(server.map((kind, index) => ({ kind, count: index + 1 }))) } as never);
+  expect(order(page)).toEqual(server.map((kind, index) => `${kind} ${index + 1}`));
+  await page.rerender({ data: home(server.map((kind, index) => ({ kind, count: 10 - index * 3 > 0 ? 10 - index * 3 : 1 + index }))) } as never);
+  expect(order(page).map((text) => text?.split(' ')[0])).toEqual(server);
+});
+
+test('a Service keeps its read spans and Gateway use beside a refused log read, and rates each binding occurrence apart', async () => {
+  const { readServiceTelemetry } = await import('$lib/overview');
+  const table = (columns: string[], rows: unknown[][]) => ({ columns: columns.map((name) => ({ name, data_type: 'Utf8', nullable: true })), rows, terminal: { outcome: 'success', row_count: rows.length, warnings: [] } });
+  const spanRows = table(['whole', 'subject_card_uid', 'spans', 'errors', 'p95', 'requests', 'root_p95'], [[1, null, 8, 1, 2_000_000, 4, 3_000_000], [0, 'A1', 6, 1, 2_000_000, 3, 3_000_000]]);
+  const callRows = table(['g_subject', 'g_currency', 'subject_card_uid', 'currency', 'calls', 'tokens', 'amount'], [[1, 1, null, null, 2, '24', null], [1, 0, null, 'EUR', 2, '24', '0.000017000000']]);
+  // Only the log read is refused.
+  const executor: Executor = {
+    run: (batch) =>
+      Promise.resolve(
+        batch.map((request) =>
+          request.op !== 'bifrost.query' ? { ok: false, problem: notFound } : request.sql.includes('logs.records') ? { ok: false, problem: forbidden } : { ok: true, value: request.sql.includes('gateway.calls') ? callRows : spanRows }
+        )
+      ) as never
+  };
+  const telemetry = await readServiceTelemetry({ executor }, RANGE, 'S1');
+  expect(telemetry.logs).toMatchObject({ state: 'denied', problem: { code: forbidden.code } });
+  expect(telemetry.spans).toMatchObject({ state: 'populated', data: { service: { requests: 4, spans: 8 } } });
+  expect(telemetry.gateway).toMatchObject({ state: 'populated', data: { service: { calls: 2, tokens: '24', cost: [{ currency: 'EUR' }] } } });
+  const card = {
+    apiVersion: 'wyrd/v1',
+    kind: 'Service',
+    metadata: { name: 'support-api', version: '1.0.0', uid: 'S1' },
+    spec: {
+      components: [
+        { alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] },
+        { alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0' }, verified_by: [{ verifier: { kind: 'Verifier', name: 'check', version: '1.0.0' } }] }
+      ]
+    },
+    relationships: {
+      outbound_refs: [
+        { alias: 'agent', ref: { kind: 'Agent', name: 'a', version: '1.0.0', uid: 'A1' } },
+        { alias: 'model', ref: { kind: 'Model', name: 'm', version: '1.0.0', uid: 'M1' } },
+        { ref: { kind: 'Verifier', name: 'check', version: '1.0.0', uid: 'V1' } }
+      ],
+      inbound_refs: []
+    }
+  } as never;
+  const selection = serviceSelection(card, '1.0.0')!;
+  const verdicts = (passed: number, failed: number) => ({ passed, failed, inconclusive: 0, results: passed + failed, latest: RANGE.to });
+  const sections = {
+    window: RANGE,
+    attention: { state: 'empty', data: [], reason: 'none' },
+    subjects: { state: 'populated', data: new Map() },
+    occurrences: { state: 'populated', data: new Map([['V1:A1', verdicts(1, 0)], ['V1:M1', verdicts(0, 1)]]) },
+    verification: noQuery,
+    telemetry,
+    bindings: serviceBindings(card, selection)
+  };
+  const page = render(ServiceOverview, { base: '/t/acme', back: '/t/acme', spec: (card as { spec: never }).spec, selection, sections } as never);
+  const signals = page.container.querySelector('dl[aria-label="Signals"]')!;
+  expect(signals).toHaveTextContent('Requests 4 root spans · traces.spans');
+  expect(signals).toHaveTextContent(`Error logs — ${forbidden.code}`);
+  expect(signals).toHaveTextContent('Model usage 24 tok 0.000017 EUR · gateway.calls');
+  const agent = page.container.querySelector('tr[data-component="agent"]')!;
+  expect(agent).toHaveTextContent(/Agent a\s*6\s+16\.7%\s+2ms/);
+  expect(agent).not.toHaveTextContent(forbidden.code);
+  // One Verifier bound on two components: each occurrence has its own rate and its own Verify filter.
+  const rate = (alias: string) => page.container.querySelector(`tr[data-alias="${alias}"] a[title]`)!;
+  expect(rate('agent')).toHaveTextContent('100%');
+  expect(rate('model')).toHaveTextContent('0%');
+  for (const [alias, subject] of [['agent', 'A1'], ['model', 'M1']]) {
+    const where = JSON.parse(new URL(rate(alias).getAttribute('href')!, 'http://ui.test').searchParams.get('where')!);
+    expect(where).toEqual([{ column: 'verifier_card_uid', value: 'V1' }, { column: 'subject_card_uid', value: subject }, { column: 'workload_card_uid', value: 'S1' }]);
+  }
+});
+
+test('a Data Schema shows every check that judged a column, each with its own latest report', () => {
+  const window = (verifier: string, requirement: string, ended_at: string, score: number, threshold: number, verdict: string) => ({
+    verifier_card_uid: verifier,
+    workload_card_uid: null,
+    binding_id: null,
+    requirement,
+    verdict,
+    ended_at,
+    window_start: null,
+    window_end: null,
+    features: { latency: { score, threshold, verdict } },
+    method: 'psi'
+  });
+  // Newest first, interleaved: D2's newest report is newer than D1's.
+  const drift = [
+    window('D2', 'tail', '2026-10-20T04:00:00Z', 0.4, 0.3, 'Fail'),
+    window('D1', 'shape', '2026-10-20T03:00:00Z', 0.1, 0.2, 'Pass'),
+    window('D2', 'tail', '2026-10-20T02:00:00Z', 0.05, 0.3, 'Pass'),
+    window('D1', 'shape', '2026-10-20T01:00:00Z', 0.3, 0.2, 'Fail')
+  ];
+  const card = { apiVersion: 'wyrd/v1', kind: 'Data', metadata: { name: 'events', version: '1.0.0', uid: 'X1' }, spec: { interface: { kind: 'parquet' }, schema: { columns: [{ name: 'latency', dtype: 'float64' }, { name: 'region', dtype: 'string' }] } } };
+  const sections = {
+    drift: { state: 'populated', data: drift, query: noQuery },
+    driftWindow: RANGE,
+    verifiers: { D1: { kind: 'Verifier', name: 'shape-drift', version: '1.0.0', uid: 'D1' }, D2: { kind: 'Verifier', name: 'tail-drift', version: '1.0.0', uid: 'D2' } },
+    telemetry: undefined,
+    telemetryWindow: RANGE
+  };
+  const page = render(SubjectOverview, { base: '/t/acme', back: '/t/acme', card, sections, artifacts: { input: {}, result: { state: 'empty', data: [], reason: 'none' } } } as never);
+  const row = page.container.querySelector('tr[data-column="latency"]')!;
+  const checks = [...row.querySelectorAll('[data-check]')].map((each) => each.textContent?.replace(/\s+/g, ' ').trim());
+  expect(checks).toEqual(['shape-drift · psi · threshold 0.200', 'tail-drift · psi · threshold 0.300']);
+  expect(row).toHaveTextContent('psi 0.100 · Pass');
+  expect(row).toHaveTextContent('psi 0.400 · Fail');
+  expect(page.container.querySelector('tr[data-column="region"]')).toHaveTextContent('no drift report names this column');
+});
+
 import examples from '../../../../../wyrd-spec/schemas/ui_problem_examples.json';
 import { panelReads, spanRows, type MetricsResponse, type PanelWire, type Section, type ServerTraceDetail } from '$lib/performance';
 import type { WyrdProblem } from '$lib/server/problem';

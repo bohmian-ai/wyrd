@@ -92,7 +92,7 @@ test('real browser-facing loads and actions contain credentials and isolate tena
   const otherTab = await fetch(`${origin}/t/acme`, { headers: { cookie } });
   expect(otherTab.status).toBe(200);
   const home = await otherTab.text();
-  expect(home).toMatch(/Signed in as <strong[^>]*>Jordan Reyes<\/strong>/);
+  expect(home).toMatch(/<h1[^>]*>Hello, Jordan Reyes<\/h1>/);
   // Switching and signing out live on Your account, which the name block opens.
   expect(home).toContain('href="/t/acme/settings/account"');
   const account = await (await fetch(`${origin}/t/acme/settings/account`, { headers: { cookie } })).text();
@@ -109,7 +109,9 @@ test('real browser-facing loads and actions contain credentials and isolate tena
   expect(icon.headers.get('content-type')).toContain('image/svg+xml');
   expect(await icon.text()).toContain('<svg');
   const research = await fetch(`${origin}/t/research`, { headers: { cookie } });
-  expect(await research.text()).toMatch(/<h1[^>]*>Research<\/h1>/);
+  const researchHome = await research.text();
+  expect(researchHome).toMatch(/<h1[^>]*>Hello, Jordan Reyes<\/h1>/);
+  expect(researchHome).toMatch(/<title>Research · Wyrd<\/title>/);
   const denied = await fetch(`${origin}/t/unknown`, { headers: { cookie } });
   expect(denied.status).toBe(403);
   const deniedHtml = await denied.text();

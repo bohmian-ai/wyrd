@@ -443,3 +443,27 @@ apply them (see Implementer invocation), and each Codex task review checks them
   test exists and that mock differences are listed with rulings, and returns gaps to
   the implementer without review; (3) no rule changes reach in-flight tasks unless the
   maintainer asks.
+- 2026-11-25, maintainer rulings on midpoint check-ins:
+  - TASK-006: the Performance page's metrics read is one batched POST
+    /telemetry/metrics/query per load (one authorization, one audit, server-side
+    fan-out); no per-panel route. Its listed differences that are server data gaps or
+    REQ-020 requirements are accepted.
+  - TASK-005: the Limits card follows the mock, with no consumed/remaining/reset
+    columns. The other listed differences are accepted. p50/p95 must be exact.
+  - TASK-007: describe_table marks all seven managed envelope columns, and the UI
+    groups them from that answer. The other listed differences are accepted. The
+    RecordTable authored-SQL treatment is accepted, and TASK-004 keeps its semantic
+    assertions.
+  - TASK-009: no stats strip and inline row controls, per the expiration page ruling.
+- 2026-11-25, TASK-001 r2 (FIND-TASK-001-17): showing the binding cadence on the Model Drift
+  section needs one Card read per owning Service. The maintainer's original ruling, the
+  "last 30d" note, is restored; the cadence is not shown.
+- 2026-11-25, maintainer, TASK-004 FIND-8: the Usage chart keeps adaptive units
+  (bytes/kB/MB/GB chosen from the data's range) in place of the mock's fixed GB axis.
+- 2026-11-25, maintainer, TASK-004 FIND-3: rejected. Usage reads sum hourly deltas from
+  `bifrost.system.usage_hourly` and report the projection time, backlog and provisional
+  status that REQ-016 names. The read does not inspect unpublished Scribe staging: late
+  deltas update their original hour, as REQ-016 allows, and settlement happens at period
+  close, not at read time.
+- 2026-11-25: TASK-001 PASS at r3 (4b9e73423), integrated as ab1e5339c. TASK-003 and
+  TASK-002 are released against it.

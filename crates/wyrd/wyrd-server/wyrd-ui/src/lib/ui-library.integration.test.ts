@@ -676,6 +676,92 @@ metered('gateway usage stats count tokens apart from calls and never add currenc
   view.unmount();
 });
 
+/** An assistant whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */
+const owned = assistantTest({
+  perTest: true,
+  judge: ({ body }) => {
+    const reply = judgeReply(AGREES);
+    if (!body.includes('gpt-4o-nano')) return reply;
+    const { usage: _, ...unmetered } = reply.body as Record<string, unknown>;
+    return { ...reply, body: unmetered };
+  }
+});
+
+owned('a Service reads its exact root-span p95, and its Gateway calls, tokens and cost per currency in one scan', async ({ server, assistant }) => {
+  const { readServiceTelemetry } = await import('$lib/overview');
+  const admin = WyrdClient.connect();
+  const agent = (await (await Cards.connect()).get(assistant.agent)).metadata.uid as string;
+  const workload = WyrdClient.connect({ serverUrl: server.baseUrl, credential: assistant.key }).forWorkload(assistant.service.uid);
+
+  // Twenty root spans naming the agent, lasting 1 to 20 ms: the exact p95 interpolates to 19.05 ms.
+  const token = await workload.accessToken();
+  const start = BigInt(Date.now() - 60_000) * 1_000_000n;
+  const trace = crypto.randomUUID().replaceAll('-', '');
+  const spans = Array.from({ length: 20 }, (_, index) => ({
+    traceId: trace,
+    spanId: (index + 1).toString(16).padStart(16, '0'),
+    name: 'invoke_agent assistant',
+    kind: 1,
+    startTimeUnixNano: String(start),
+    endTimeUnixNano: String(start + BigInt(index + 1) * 1_000_000n),
+    status: { code: 0 },
+    attributes: [{ key: 'wyrd.card_uid', value: { stringValue: agent } }]
+  }));
+  const exported = await fetch(new URL('/v1/traces', server.baseUrl), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${token}` },
+    body: JSON.stringify({ resourceSpans: [{ resource: { attributes: [] }, scopeSpans: [{ scope: { name: 'wyrd-ui-exact' }, spans }] }] })
+  });
+  expect(exported.status, await exported.clone().text()).toBe(200);
+
+  // One EUR call, then, repriced in USD, two USD calls and one unpriced call reporting no usage, all run as the Service.
+  await configureGateway(admin);
+  const gateway = await Gateway.connect({ client: admin });
+  await gateway.putCapturePolicy({ mode: 'metadata', payload_fields: [] });
+  const priced = (model: string, currency: string, input: string, output: string) => ({
+    model: { deployment: 'openai', model },
+    version: `${model}-v1`,
+    currency,
+    effective_at: '2020-01-01T00:00:00Z',
+    active: true,
+    rates: [
+      { dimension: 'input_tokens', unit: '1m_tokens', price: input },
+      { dimension: 'output_tokens', unit: '1m_tokens', price: output }
+    ]
+  });
+  const call = async (model: string) => {
+    const answered = await workload.httpAuth(`${server.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `openai/${model}`, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(answered.status, await answered.clone().text()).toBe(200);
+  };
+  const govern = (pricing: ReturnType<typeof priced>[]) => gateway.putGovernancePolicy({ limits: [], budgets: [], unknown_cost: 'allow_unpriced', pricing });
+  await govern([priced('gpt-4o-mini', 'EUR', '1', '4')]);
+  await call('gpt-4o-mini');
+  await govern([priced('gpt-4o', 'USD', '2', '8')]);
+  for (const model of ['gpt-4o', 'gpt-4o', 'gpt-4o-nano']) await call(model);
+  server.flushBifrost();
+
+  const hour = 3_600_000;
+  const now = Math.floor(Date.now() / hour) * hour;
+  const range = { from: new Date(now - hour).toISOString(), to: new Date(now + 2 * hour).toISOString() };
+  const telemetry = await readServiceTelemetry({ executor: nodeExecutor(admin) }, range, assistant.service.uid);
+  expect(telemetry.spans.state, JSON.stringify(telemetry.spans)).toBe('populated');
+  const recorded = telemetry.spans.state === 'populated' ? telemetry.spans.data.bySubject.get(agent) : undefined;
+  expect(recorded).toMatchObject({ spans: 20, requests: 20, errors: 0 });
+  expect(recorded?.rootP95).toBeCloseTo(19_050_000, 0);
+  expect(recorded?.p95).toBeCloseTo(19_050_000, 0);
+  // Independent facts: four calls, the unmetered one counted once; eight tokens for each of three metered calls,
+  // two usage entries each; 1·5 + 4·3 per million EUR once and 2·5 + 8·3 per million USD twice, never added together.
+  expect(telemetry.gateway.state, JSON.stringify(telemetry.gateway)).toBe('populated');
+  const use = telemetry.gateway.state === 'populated' ? telemetry.gateway.data.service : undefined;
+  expect(use?.calls).toBe(4);
+  expect(Number(use?.tokens)).toBe(24);
+  expect(use?.cost.map((each) => [Number(each.amount), each.currency]).sort()).toEqual([[0.000017, 'EUR'], [0.000068, 'USD']]);
+});
+
 test('TASK-004: Metric windows count every recorded value', async ({ server }) => {
   // One hour plots one-minute windows. Every series started before it, so its first point counts nothing.
   const range = { from: '2026-10-19T04:00:00Z', to: '2026-10-19T05:00:00Z' };

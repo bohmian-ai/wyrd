@@ -16,7 +16,7 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::reference::CardRef;
 #[cfg(feature = "internal")]
 use wyrd_spec::registry::GetCardResponse;
-use wyrd_spec::registry::{ListCardsRequest, ListCardsResponse};
+use wyrd_spec::registry::{CardInventoryResponse, ListCardsRequest, ListCardsResponse};
 #[cfg(feature = "internal")]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
@@ -500,6 +500,23 @@ impl Cards {
         reads::list(&self.engine.client, request)
             .await
             .map_err(Into::into)
+    }
+
+    /// Count the caller's readable Card versions per kind and return the
+    /// newest registrations.
+    ///
+    /// The counts cover exactly the versions a [`Cards::list`] returns to the
+    /// same caller, prereleases included, in the server's display order.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the caller holds no Card
+    /// read grant, and a Wyrd error when the server request fails.
+    pub async fn inventory(&self) -> Result<CardInventoryResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::GET, "/v1/cards/inventory", None::<&()>)
+            .await
     }
 
     /// Plan one authorized artifact download through the typed storage

@@ -20,14 +20,6 @@ import type { PageServerLoad } from './$types';
 /** Slowest traces per section. */
 const TRACE_LIMIT = 5;
 
-/**
- * One section of Performance at one range and replica: the telemetry status,
- * one metrics read carrying every panel the section shows (each once, over one
- * window), and the section's slowest recent traces beside it. A failed panel
- * takes its own place, a failed metrics read every panel's; neither source
- * blocks the other.
- * Visible pages rerun this every 15 seconds through `platform:performance`.
- */
 /** Panel `index` of a metrics read as the page draws it: its series on the read's window, or the problem in its place. */
 function panelRead(metrics: Read<MetricsBatch>, panel: MetricsResponse['panel'], index: number): Read<MetricsResponse> {
   if (!metrics.ok) return metrics;
@@ -36,6 +28,14 @@ function panelRead(metrics: Read<MetricsBatch>, panel: MetricsResponse['panel'],
   return 'problem' in outcome ? { ok: false, problem: outcome.problem } : { ok: true, data: { ...outcome.series, panel, from, to, step_seconds } };
 }
 
+/**
+ * One section of Performance at one range and replica: the telemetry status,
+ * one metrics read carrying every panel the section shows (each once, over one
+ * window), and the section's slowest recent traces beside it. A failed panel
+ * takes its own place, a failed metrics read every panel's; neither source
+ * blocks the other.
+ * Visible pages rerun this every 15 seconds through `platform:performance`.
+ */
 export const load: PageServerLoad = async ({ locals, url, depends, request }) => {
   depends('platform:performance');
   const session = locals.platformSession!;

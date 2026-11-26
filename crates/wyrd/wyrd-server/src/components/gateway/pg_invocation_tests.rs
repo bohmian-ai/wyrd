@@ -1439,6 +1439,10 @@ async fn warm_unhealthy_policy_refusal_is_recorded() {
         "{first}"
     );
     assert_eq!(first["attempt_count"], json!(0), "{first}");
+    assert!(
+        first["payload_object_refs"].is_null() || first["payload_object_refs"] == json!([]),
+        "a refusal carries no payload: {first}"
+    );
     assert_eq!(
         rows.iter()
             .filter(|row| row["refused"] == json!(false))

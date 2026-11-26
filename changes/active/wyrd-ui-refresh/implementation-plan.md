@@ -395,7 +395,8 @@ apply them (see Implementer invocation), and each Codex task review checks them
    per-row fan-outs are defects too. Each task enumerates the per-page-load and
    per-interaction requests and SQL statements of every route it adds or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
    runs independent reads concurrently, and proves partition-pruning predicates and
-   exact aggregates. It adds a query-count regression test and records a
+   exact aggregates. Queries follow the conventional standard and use Bifrost's built-in
+   columns where they apply. It adds a query-count regression test and records a
    page → queries table in evidence. At integration the orchestrator audits the
    remaining UI Bifrost routes that no task touched.
 - 2026-11-25, maintainer: the mock has no expiration page. TASK-009 builds one tenant

@@ -412,6 +412,108 @@ async fn a_server_that_does_not_self_collect_stores_no_diagnostics()
     Ok(())
 }
 
+/// Each replica of a cluster delivers its own diagnostics to the Scribe pod
+/// over the peer plane, and a platform administrator on either replica reads
+/// every replica's trace once, under the replica that served it.
+///
+/// Two Oracle-only replicas serve one tenant request each under a known trace
+/// id; only the third pod runs Scribe, so neither replica can write its
+/// diagnostics locally.
+///
+/// # Errors
+/// Returns the cluster, SDK or platform failure.
+///
+/// # Panics
+/// Panics when a trace is missing, repeated or attributed to another replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn every_replica_delivers_its_own_diagnostics_through_the_scribe_peer()
+-> Result<(), ServerJourneyError> {
+    let cluster = wyrd_testing::bifrost::WyrdTestCluster::start_spec(
+        wyrd_testing::bifrost::BifrostClusterSpec::role_separated()
+            .with_server_trace_self_collection_for_test(),
+    )
+    .await?;
+    let tenant = cluster.data_tenant_id();
+    let replicas = cluster.ready_query_nodes();
+    let scribe = cluster.ready_ingest_nodes();
+    assert_eq!((replicas.len(), scribe.len()), (2, 1));
+    let http = reqwest::Client::new();
+    let mut served = Vec::new();
+    for (index, node) in replicas.iter().enumerate() {
+        let server = cluster
+            .server_by_node(*node)
+            .ok_or("missing an Oracle replica")?;
+        let key = server
+            .bootstrap_service_in_tenant(tenant, &format!("replica-{index}"), &["admin"])
+            .await?
+            .api_key()
+            .ok_or("the service has an API key")?
+            .clone();
+        let token = server.exchange_api_key(&key).await?;
+        let trace = TraceId::from_hex(&format!("{:032x}", 0x5eed_0000 + index))?;
+        http.get(format!(
+            "{}/v1/cards",
+            server.base_url().ok_or("bound HTTP URL")?
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .header(
+            "traceparent",
+            format!("00-{}-00f067aa0ba902b7-01", trace.to_hex()),
+        )
+        .send()
+        .await?;
+        server.settle_bifrost_outbox().await?;
+        served.push((trace, node.as_uuid().to_string()));
+    }
+
+    let root = cluster
+        .server_by_node(replicas[0])
+        .ok_or("missing an Oracle replica")?
+        .initialize_platform_root()
+        .await?;
+    for node in &replicas {
+        let reader = cluster
+            .server_by_node(*node)
+            .ok_or("missing an Oracle replica")?;
+        let platform = Platform::connect_with(&client_for(reader, &root)?).await?;
+        for (trace, replica) in &served {
+            let detail = await_trace(reader, &platform, &TraceSearchRequest::default(), |found| {
+                found.trace_id == *trace
+            })
+            .await?;
+            assert!(
+                detail.spans.iter().all(|span| span.replica == *replica),
+                "every span names the replica that served it: {detail:?}"
+            );
+            let mut span_ids: Vec<_> = detail.spans.iter().map(|span| span.span_id).collect();
+            span_ids.sort_unstable_by_key(wyrd_spec::vala::ids::SpanId::to_hex);
+            span_ids.dedup();
+            assert_eq!(
+                span_ids.len(),
+                detail.spans.len(),
+                "each span is delivered once"
+            );
+        }
+        let listed = platform
+            .search_traces(&TraceSearchRequest::default())
+            .await?
+            .traces;
+        for (trace, _) in &served {
+            assert_eq!(
+                listed
+                    .iter()
+                    .filter(|summary| summary.trace_id == *trace)
+                    .count(),
+                1,
+                "each replica's trace is listed once"
+            );
+        }
+    }
+    cluster.shutdown().await?;
+    Ok(())
+}
+
 /// The problem code of a refused raw platform request.
 ///
 /// # Errors

@@ -149,6 +149,8 @@ pub struct BifrostClusterSpec {
     /// Local mock upstream every node's built-in gateway adapters target, when
     /// a journey drives gateway calls through the cluster.
     gateway_provider_root: Option<url::Url>,
+    /// Whether every node keeps its own sampled server diagnostics.
+    self_collect_server_traces: bool,
 }
 
 /// The exact Bifrost owners of one `bifrost-maintenance` node.
@@ -230,6 +232,18 @@ impl BifrostClusterSpec {
         self
     }
 
+    /// Boots every node keeping its own sampled server diagnostics.
+    ///
+    /// Delegates to
+    /// [`crate::server::WyrdTestServerBuilder::with_server_trace_self_collection_for_test`]
+    /// on every start and restart, so each replica stages its diagnostics on
+    /// its own outbox and delivers them to whichever pod owns Scribe.
+    #[must_use]
+    pub fn with_server_trace_self_collection_for_test(mut self) -> Self {
+        self.self_collect_server_traces = true;
+        self
+    }
+
     /// Applies one raw process observation to every Oracle node.
     ///
     /// Restarted nodes retain this observation and rerun the production policy;
@@ -271,6 +285,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -294,6 +309,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -319,6 +335,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -342,6 +359,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -385,6 +403,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -409,6 +428,7 @@ impl BifrostClusterSpec {
             storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -881,6 +901,8 @@ pub struct WyrdTestCluster {
     oracle_runtime: Option<wyrd_server::config::OracleRuntimeConfig>,
     /// Mock upstream every node start and restart roots its gateway adapters at.
     gateway_provider_root: Option<url::Url>,
+    /// Whether every node start and restart keeps its own server diagnostics.
+    self_collect_server_traces: bool,
     /// Scoped transport fault state.
     faults: OracleFaultController,
     /// Read-only process telemetry handle.
@@ -1687,6 +1709,7 @@ impl WyrdTestCluster {
         let storage_io = spec.storage_io;
         let oracle_runtime = spec.oracle_runtime.clone();
         let gateway_provider_root = spec.gateway_provider_root.clone();
+        let self_collect_server_traces = spec.self_collect_server_traces;
         let process = process_telemetry()?;
         // `explicit_root` is the storage root to reuse (a shared or a
         // caller-declared dedicated root); `None` selects a temporary root.
@@ -1810,6 +1833,7 @@ impl WyrdTestCluster {
             storage_io,
             oracle_runtime,
             gateway_provider_root,
+            self_collect_server_traces,
             faults: OracleFaultController::default(),
             telemetry: process.forge_capture.clone(),
             oracle_peer_tls,
@@ -1883,6 +1907,9 @@ impl WyrdTestCluster {
             .with_oracle_partition_scan_bytes_for_test(1);
         if let Some(root) = self.gateway_provider_root.clone() {
             builder = builder.with_gateway_provider_root_for_test(root);
+        }
+        if self.self_collect_server_traces {
+            builder = builder.with_server_trace_self_collection_for_test();
         }
         builder = builder.with_forge_process_role_for_test(resources.process_role);
         builder = builder.with_forge_interval(self.forge_interval);

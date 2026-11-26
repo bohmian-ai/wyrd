@@ -226,10 +226,12 @@ Evidence:
   time and inline set/clear. Screenshots, light and dark at the Settings
   capture widths 1280 and 390:
   `/home/thorrester/.cache/wyrd-task009/shots/expiration-expiration-{light,dark}-{1280,390}.png`.
-  Differences from the Secrets pattern, for ruling: no stats strip (the page
-  has no counts to summarize), and set/clear are inline row controls rather
-  than a separate form, as the ruling specifies. At 390 the table scrolls
-  horizontally inside its labelled region.
+  Differences from the Secrets pattern: no stats strip (the page has no
+  counts to summarize), and set/clear are inline row controls rather than a
+  separate form. At 390 the table scrolls horizontally inside its labelled
+  region. Ruling (coordinator, 2026-11-25): both differences accepted as
+  following the maintainer's layout ruling, and the expiration codes' addition
+  to the generated UI problem catalog accepted.
 
 ### S02a — Whole-partition expiry
 

@@ -30,6 +30,12 @@
   } from 'wyrd-ai-ui';
   import { validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import { writeDetail } from '$lib/cards-host';
+  import { queryHref } from '$lib/overview';
+  import ServiceDeclared from './ServiceDeclared.svelte';
+  import ServiceOverview from './ServiceOverview.svelte';
+  import SubjectOverview from './SubjectOverview.svelte';
+  import VersionList from './VersionList.svelte';
+  import type { CardTypes } from 'wyrd-ai';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -53,6 +59,49 @@
 
   /** The exact Verifier version shown, by the Card UID its executions record. */
   const verifierUid = $derived(data.verifier && data.header?.result.state === 'populated' ? data.header.result.data.card.metadata.uid : undefined);
+
+  /**
+   * The edge names a Service, Model or Data page gives its relationships:
+   * declared components, the Service a component belongs to, and the
+   * Verifiers judging it or reading a Data Card as their baseline. Every other
+   * page keeps the alias or the direction.
+   */
+  function relationshipLabel(direction: 'references' | 'used by', relationship: { readonly ref: { readonly kind: string }; readonly alias?: string | null }) {
+    const kind = data.cardRef?.kind;
+    if (kind !== 'Service' && kind !== 'Model' && kind !== 'Data') return undefined;
+    if (relationship.ref.kind === 'Verifier') return kind === 'Data' && direction === 'used by' ? 'baseline for' : 'verified by';
+    if (direction === 'references' && relationship.alias) return 'component';
+    if (direction === 'used by' && relationship.ref.kind === 'Service') return 'component of';
+    return undefined;
+  }
+
+  /** The declared facts a Model or Data page's Metadata shows before the server-managed ones. */
+  const declaredFacts = $derived.by((): (readonly [string, string | undefined, boolean?])[] => {
+    const card = data.header?.result.state === 'populated' ? data.header.result.data.card : undefined;
+    if (card?.kind === 'Model') {
+      const spec = card.spec as CardTypes.ModelSpec;
+      const version = (spec.interface.meta as { framework_version?: string }).framework_version;
+      return [['interface', `${spec.interface.kind}${version ? ` ${version}` : ''}`], ['task', spec.task_type]];
+    }
+    if (card?.kind === 'Data') {
+      const { stats, interface: declared } = card.spec as CardTypes.DataSpec;
+      const stat = (value: number | null | undefined) => (value === null || value === undefined ? undefined : `${value.toLocaleString('en-US')} · spec.stats`);
+      const compression = (declared.meta as { compression?: string } | undefined)?.compression;
+      const files = data.artifacts?.result.state === 'populated' ? data.artifacts.result.data.map((file) => file.relative_path).join(', ') : undefined;
+      return [
+        ['interface', `${declared.kind}${compression ? ` · ${compression}` : ''}`],
+        ['rows', stat(stats.row_count)],
+        ['columns', stat(stats.col_count)],
+        ['bytes', stat(stats.byte_count)],
+        ['sha256', stats.sha256 ?? undefined, true],
+        ['artifact', files]
+      ];
+    }
+    return [];
+  });
+
+  /** The server-managed Metadata rows a Model or Data page's design names; every page else shows them all. */
+  const metadataRows = $derived(data.cardRef?.kind === 'Model' ? ['spec hash', 'updated'] : data.cardRef?.kind === 'Data' ? [] : undefined);
 
   /** Navigating to another version clears this version's content until the new one loads. */
   const switching = $derived.by(() => {
@@ -106,7 +155,7 @@
   </div>
 {:else if data.header}
   <section class="hero">
-    <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : undefined} />
+    <CardHeader {...data.header} {actions} onaction={onaction('CardHeader')} primary={agent ? openAgent : verifierUid ? resultsInVerify : data.cardRef?.kind === 'Data' ? openInQuery : undefined} />
   </section>
   {#if data.files}
     <div class="content"><ArtifactTable {...data.files} /></div>
@@ -116,6 +165,8 @@
     <div class="content">
       {#if 'code' in data.diff}<EmptyState state="error" problem={data.diff} />{:else}<VersionDiff {...data.diff} {actions} onaction={onaction('VersionDiff')} />{/if}
     </div>
+  {:else if data.tab === 'versions' && data.header.result.state === 'populated'}
+    <div class="content"><VersionList {base} current={data.cardRef!} versions={data.header.result.data.versions} /></div>
   {:else if data.facts && data.relationships}
     <div class="content columns">
       <div class="main">
@@ -124,6 +175,16 @@
             <p class="note" role="note">You are viewing {data.cardRef?.version}; the newest registered version is {newer}. Viewing a version changes nothing: each binding pins the exact version it runs.</p>
           {/if}
           <VerifierDefinition {...data.verifier.definition} />
+        {:else if data.service}
+          <ServiceOverview
+            {base}
+            back="{page.url.pathname}{page.url.search}"
+            spec={data.header.result.state === 'populated' ? (data.header.result.data.card.spec as CardTypes.ServiceSpec) : {}}
+            selection={data.service.selection}
+            sections={data.service.sections}
+          />
+        {:else if data.artifacts && data.header.result.state === 'populated'}
+          <SubjectOverview {base} back="{page.url.pathname}{page.url.search}" card={data.header.result.data.card} sections={data.subject} artifacts={data.artifacts} />
         {:else if data.prompt}
           <PromptMessages {...data.prompt.messages} />
           <PromptVariables {...data.prompt.variables} />
@@ -146,8 +207,9 @@
       </div>
       <aside>
         {#if data.verifier}<RunsOn {...data.verifier.runsOn} {actions} onaction={onaction('RunsOn')} />{/if}
-        <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} />
-        {#if data.prompt || data.verifier}<CardFacts {...data.facts} />{/if}
+        {#if data.service && data.header.result.state === 'populated'}<ServiceDeclared spec={data.header.result.data.card.spec as CardTypes.ServiceSpec} selection={data.service.selection} spans={data.service.sections.telemetry.spans} />{/if}
+        <RelationshipList {...data.relationships} {actions} onaction={onaction('RelationshipList')} label={relationshipLabel} />
+        {#if data.prompt || data.verifier || data.service || data.artifacts}<CardFacts {...data.facts} extra={declaredFacts} only={metadataRows} />{/if}
       </aside>
     </div>
   {/if}
@@ -155,6 +217,12 @@
 
 {#snippet resultsInVerify()}
   <a class="results" href="{base}/verify?{new URLSearchParams({ where: JSON.stringify([{ column: 'verifier_card_uid', value: verifierUid }]) })}">Results in Verify</a>
+{/snippet}
+
+{#snippet openInQuery()}
+  <!-- Query opens on this exact Data version's drift source: the results of the Verifiers reading it as their baseline. A version no Verifier reads opens Query empty. -->
+  {@const drift = data.subject?.drift}
+  <a class="results" href={drift && drift.query.params.length > 2 ? queryHref(base, drift.query, `${page.url.pathname}${page.url.search}`) : `${base}/query`}>Open in Query ↗</a>
 {/snippet}
 
 {#snippet openAgent()}

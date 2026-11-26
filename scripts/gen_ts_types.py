@@ -54,6 +54,7 @@ WIRE_ROOTS = [
     "CardSummary",
     "ListCardsRequest",
     "ListCardsResponse",
+    "CardInventoryResponse",
     "DeclarationReceipt",
     # Bifrost.
     "AlterTableRequest",

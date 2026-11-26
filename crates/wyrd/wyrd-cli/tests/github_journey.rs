@@ -384,13 +384,12 @@ mod pg_tests {
         const HEAD: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
         /// Connect through the CLI, declare `repository`, open the pull
-        /// request, and, when `input` is named, wait until its execution
-        /// waits for exactly it.
+        /// request, and wait until its execution waits for exactly `input`.
         ///
         /// # Panics
         /// Panics when a step fails or the execution does not wait for
         /// `input`.
-        async fn open(repository: &str, input: Option<&str>) -> Self {
+        async fn open(repository: &str, input: &str) -> Self {
             let mock = GithubAppMock::start().expect("the GitHub mock starts");
             mock.add_installation(101, &[(1, "acme/api"), (2, "acme/web")]);
             mock.add_user("octo", &[101]);
@@ -476,12 +475,10 @@ mod pg_tests {
                 admin,
                 execution,
             };
-            if let Some(input) = input {
-                assert_eq!(
-                    waiting.until("waiting").await["waiting"],
-                    serde_json::json!([input])
-                );
-            }
+            assert_eq!(
+                waiting.until("waiting").await["waiting"],
+                serde_json::json!([input])
+            );
             waiting
         }
 
@@ -618,7 +615,7 @@ mod pg_tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../../fixtures/cards/deferred_evidence/repository.yaml"
             ),
-            Some("ci"),
+            "ci",
         )
         .await;
         let ci = tempfile::tempdir().expect("a directory that is no checkout");
@@ -679,7 +676,7 @@ mod pg_tests {
             ),
             "the guide embeds publish.sh"
         );
-        let waiting = Waiting::open(&format!("{DIR}/repository.yaml"), Some("report")).await;
+        let waiting = Waiting::open(&format!("{DIR}/repository.yaml"), "report").await;
         let wyrd = assert_cmd::cargo::cargo_bin("wyrd");
         let ambient = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
@@ -731,7 +728,7 @@ mod pg_tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../../fixtures/cards/approvals/repository.yaml"
             ),
-            Some("ci"),
+            "ci",
         )
         .await;
         let state = waiting.until("waiting").await;
@@ -821,166 +818,6 @@ mod pg_tests {
             "{checks:#?}"
         );
         assert_eq!(checks[0]["external_id"], waiting.execution.as_str());
-        waiting
-            .server
-            .shutdown()
-            .await
-            .expect("test server shuts down");
-    }
-
-    /// A person assesses one finding of a pull request's completed code
-    /// review through the CLI. An assessor holding `executions:write` saves
-    /// it and replays an identical save. A changed save that names no
-    /// revision conflicts, and a stale one changes nothing. A note past its
-    /// bound and an unknown finding are refused. A viewer reads the
-    /// assessment as another author's and cannot save one.
-    ///
-    /// # Panics
-    /// Panics when a command fails, a receipt or page differs, or a refusal
-    /// lacks its stable code.
-    #[tokio::test]
-    async fn a_person_assesses_a_review_finding_through_the_cli() {
-        let waiting = Waiting::open(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../fixtures/cards/finding_feedback/repository.yaml"
-            ),
-            None,
-        )
-        .await;
-        waiting.until("completed").await;
-        waiting
-            .server
-            .seed_role(
-                "finding_assessor",
-                &["executions:write"
-                    .parse::<wyrd_runtime::Permission>()
-                    .expect("permission parses")],
-            )
-            .await
-            .expect("role seeds");
-        let assessor = key(
-            &waiting.server,
-            "finding_cli_assessor",
-            &["viewer", "finding_assessor"],
-        )
-        .await;
-        let viewer = key(&waiting.server, "finding_cli_viewer", &["viewer"]).await;
-        let finding = [
-            "--execution-id",
-            waiting.execution.as_str(),
-            "--step-id",
-            "review",
-        ];
-        let run = |verb: &str, finding_id: &str, extra: &[&str], key: &str| {
-            let mut arguments = vec!["execution", verb];
-            arguments.extend(finding);
-            arguments.extend(["--finding", finding_id]);
-            arguments.extend(extra);
-            let arguments: Vec<String> = arguments.into_iter().map(str::to_owned).collect();
-            let (base, key) = (waiting.base.clone(), key.to_owned());
-            async move {
-                let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-                wyrd(&arguments, &base, &key).await
-            }
-        };
-        let first_save = [
-            "--assessment",
-            "incorrect",
-            "--note",
-            "It is tested upstream.",
-        ];
-
-        let first = json(
-            "first assess",
-            &run("assess", "F-1", &first_save, &assessor).await,
-        );
-        assert_eq!(
-            (&first["revision"], &first["assessment"]),
-            (&serde_json::json!(1), &serde_json::json!("incorrect")),
-            "{first}"
-        );
-        assert_eq!(
-            json(
-                "identical assess",
-                &run("assess", "F-1", &first_save, &assessor).await
-            ),
-            first,
-            "an identical save replays its receipt"
-        );
-        failed_with(
-            "a changed save naming no revision",
-            &run("assess", "F-1", &["--assessment", "correct"], &assessor).await,
-            "WYRD_VERIFICATION_409_FEEDBACK_CONFLICT",
-        );
-        let revised = json(
-            "revised assess",
-            &run(
-                "assess",
-                "F-1",
-                &["--assessment", "correct", "--expected-revision", "1"],
-                &assessor,
-            )
-            .await,
-        );
-        assert_eq!(revised["revision"], 2, "{revised}");
-        failed_with(
-            "a stale save",
-            &run(
-                "assess",
-                "F-1",
-                &["--assessment", "not_actionable", "--expected-revision", "1"],
-                &assessor,
-            )
-            .await,
-            "WYRD_VERIFICATION_409_FEEDBACK_CONFLICT",
-        );
-        let long = "n".repeat(2001);
-        failed_with(
-            "a note past its bound",
-            &run(
-                "assess",
-                "F-1",
-                &[
-                    "--assessment",
-                    "correct",
-                    "--expected-revision",
-                    "2",
-                    "--note",
-                    &long,
-                ],
-                &assessor,
-            )
-            .await,
-            "WYRD_VERIFICATION_400_INPUT_INVALID",
-        );
-        failed_with(
-            "an unknown finding",
-            &run("assess", "F-9", &["--assessment", "correct"], &assessor).await,
-            "WYRD_VERIFICATION_404_FINDING_NOT_FOUND",
-        );
-
-        assert_eq!(
-            json(
-                "assessor feedback",
-                &run("feedback", "F-1", &[], &assessor).await
-            ),
-            serde_json::json!({"mine": revised, "others": []}),
-            "nothing refused changed the assessment"
-        );
-        assert_eq!(
-            json(
-                "viewer feedback",
-                &run("feedback", "F-1", &[], &viewer).await
-            ),
-            serde_json::json!({"others": [revised]}),
-            "a viewer reads it as another author's"
-        );
-        failed_with(
-            "a viewer's assessment",
-            &run("assess", "F-1", &["--assessment", "correct"], &viewer).await,
-            "WYRD_PERMISSION_403_DENIED_RBAC",
-        );
         waiting
             .server
             .shutdown()

@@ -118,13 +118,9 @@ def test_agent_publishes_file_directory_and_json(
     result = verify_as(wyrd_server, publish_desk_bundle, "publish_every_tool", "all", "FULL-RUN")
 
     assert requirement(result, "consumed")["outcome"] == "passed", result
-    assert offered(requests(receiver, "DRAFT: FULL-RUN")[0]) == [
-        "code_run",
-        "fs_read",
-        "fs_write",
-        "publish",
-    ]
-    assert offered(requests(receiver, "CONSUME: FULL-RUN")[0]) == ["fs_list", "fs_read"]
+    controls = ["wyrd_describe_tool", "wyrd_search_tools", "wyrd_tool"]
+    assert offered(requests(receiver, "DRAFT: FULL-RUN")[0]) == controls
+    assert offered(requests(receiver, "CONSUME: FULL-RUN")[0]) == controls
     drafter = results(receiver, "DRAFT: FULL-RUN")
     for call, name, kind in [
         ("p-report", "report", "file"),
@@ -146,7 +142,7 @@ def test_agent_publishes_file_directory_and_json(
         ("x-write-escape", "write_path"),
     ]:
         assert refusal(drafter[call]) == (INVALID, rule), call
-    assert (drafter["x-name"]["code"], drafter["x-name"]["details"]["field"]) == (INVALID, "name")
+    assert drafter["x-name"]["code"] == "SKALD_TOOL_422_INPUT", "publish's schema refuses the name"
     assert drafter["x-forged"]["code"] == "SKALD_TOOL_422_INPUT", "the host owns the producer"
 
     consumer = results(receiver, "CONSUME: FULL-RUN")

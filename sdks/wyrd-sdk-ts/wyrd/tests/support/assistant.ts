@@ -28,10 +28,13 @@ export function judgeReply(content: string): Reply {
   };
 }
 
-/** One assistant tool call of `tool` with JSON `args`, as the model returns it: under the provider-facing name, which spells the dotted wire name with underscores. */
+/** One assistant tool call invoking selected `tool` with JSON `args`, as the model returns it: through `wyrd_tool` by its dotted ID. */
 export function toolCall(id: string, tool: string, args: unknown): unknown {
-  const name = tool.replaceAll(".", "_");
-  return { id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+  return {
+    id,
+    type: "function",
+    function: { name: "wyrd_tool", arguments: JSON.stringify({ tool, arguments: args }) },
+  };
 }
 
 /** A Chat Completions answer whose one assistant turn calls `calls`. */

@@ -90,6 +90,9 @@ const READER_FAILURES: ReadonlyArray<readonly [string, Reply]> = [
 /** The three built-ins the investigator calls, in call order. */
 const TOOLS = ["cards.get", "bifrost.query", "code.run"] as const;
 
+/** The only tools a hosted Agent with a selection offers its model, in order. */
+const CONTROLS = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
+
 /** The stable code of a permission denial, carried by every denied tool call's error. */
 const DENIED = "WYRD_PERMISSION_403_DENIED_RBAC";
 
@@ -1451,7 +1454,7 @@ test("agent calls a registered mcp server by its exact identity", async ({ serve
     const since = provider.received.slice(asked);
     const last = since.filter((request) => request.path === "/v1/chat/completions").at(-1)?.body ?? "";
     const offered = (JSON.parse(last) as { tools: { function: { name: string } }[] }).tools;
-    expect(offered.map((each) => each.function.name)).toEqual(["mlflow_search_runs"]);
+    expect(offered.map((each) => each.function.name)).toEqual(CONTROLS);
     const reached = since.filter((request) => request.path === "/mcp" && request.body.includes('"tools/call"'));
     return [record as CardTypes.ToolCallRecord, last, reached.length];
   }
@@ -1514,7 +1517,7 @@ test("uploaded artifacts are reused by service judges", async ({ server, provide
   expect(judges).toHaveLength(4);
   for (const request of judges) {
     const body = JSON.parse(request.body) as { tools: { function: { name: string } }[]; messages: unknown[] };
-    expect(body.tools.map((tool) => tool.function.name)).toEqual(["fs_read"]);
+    expect(body.tools.map((tool) => tool.function.name)).toEqual(CONTROLS);
     expect(JSON.stringify(body.messages[0])).not.toContain(marker);
     expect(request.body).not.toContain("rota");
   }

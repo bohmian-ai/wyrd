@@ -283,8 +283,9 @@ test("agent_publishes_file_directory_and_json", async ({ server, provider, bundl
   const consumed = marked("CONSUME:");
 
   expect(requirement(result, "consumed").outcome, JSON.stringify(result)).toBe("passed");
-  expect(offered(drafted[0])).toEqual(["code_run", "fs_read", "fs_write", "publish"]);
-  expect(offered(consumed[0]), "the consumer is offered no write tools").toEqual(["fs_list", "fs_read"]);
+  const controls = ["wyrd_describe_tool", "wyrd_search_tools", "wyrd_tool"];
+  expect(offered(drafted[0])).toEqual(controls);
+  expect(offered(consumed[0])).toEqual(controls);
 
   const drafter = results(drafted.at(-1));
   for (const [call, name, kind] of [
@@ -309,7 +310,7 @@ test("agent_publishes_file_directory_and_json", async ({ server, provider, bundl
   ] as const) {
     expect(refusal(drafter[call]), call).toEqual([INVALID, rule]);
   }
-  expect([drafter["x-name"]?.code, drafter["x-name"]?.details?.field]).toEqual([INVALID, "name"]);
+  expect(drafter["x-name"]?.code, "publish's schema refuses the name").toBe("SKALD_TOOL_422_INPUT");
   expect(drafter["x-forged"]?.code, "the host owns the producer identity").toBe("SKALD_TOOL_422_INPUT");
 
   const consumer = results(consumed.at(-1));

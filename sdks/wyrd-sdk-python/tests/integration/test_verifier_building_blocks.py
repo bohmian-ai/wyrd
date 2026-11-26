@@ -114,6 +114,9 @@ ANSWER_TEXT = [{"slot": "answer", "locator": {"json_pointer": "/text"}}]
 TOOLS = ("cards.get", "bifrost.query", "code.run")
 """The three built-ins the investigator calls, in call order."""
 
+CONTROLS = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"]
+"""The only tools a hosted Agent with a selection offers its model, in order."""
+
 DENIED = "WYRD_PERMISSION_403_DENIED_RBAC"
 
 QUERY_FORBIDDEN = "WYRD_VALA_403_QUERY_FORBIDDEN"
@@ -729,7 +732,7 @@ def test_agent_calls_a_registered_mcp_server_by_its_exact_identity(
         assert len(records) == 1, (checked, receiver.to("/mcp")[served:])
         [record] = records
         last = receiver.to("/v1/chat/completions")[asked:][-1].body
-        assert [each["function"]["name"] for each in last["tools"]] == ["mlflow_search_runs"]
+        assert [each["function"]["name"] for each in last["tools"]] == CONTROLS
         reached = [
             each for each in receiver.to("/mcp")[served:] if each.body.get("method") == "tools/call"
         ]
@@ -1690,7 +1693,7 @@ def test_uploaded_artifacts_are_reused_by_service_judges(
     ]
     assert len(judges) == 4, "each judge reads once and then answers"
     for body in judges:
-        assert [tool["function"]["name"] for tool in body["tools"]] == ["fs_read"]
+        assert [tool["function"]["name"] for tool in body["tools"]] == CONTROLS
         assert marker not in json.dumps(body["messages"][0]), "only fs.read shows the marker"
     assert not any("rota" in json.dumps(body) for body in judges), "unselected files stay out"
 
@@ -2488,7 +2491,8 @@ def test_artifact_workspace_refusals_preserve_authority(
     undeclared = probe.state.run().observe.verify(
         probe.verifier, script=[{"tool": "fs.list", "arguments": {"path": "/inputs"}}]
     )
-    assert "is not attached" in step(undeclared, "probe").get("reason", ""), undeclared.requirements
+    [unselected] = cast("dict[str, Any]", step(undeclared, "probe").get("output"))["results"]
+    assert unselected["code"] == "WYRD_AGENT_404_TOOL_NOT_IN_AGENT", unselected
     assert all(
         secret not in json.dumps(each.body) for each in receiver.to("/v1/chat/completions")[asked:]
     ), "no refused path hands the protected line to the model"

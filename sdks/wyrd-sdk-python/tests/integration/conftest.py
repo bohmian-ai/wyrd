@@ -151,6 +151,11 @@ def scored(text: str) -> str:
     )
 
 
+def routed(tool: str, arguments: object) -> dict:
+    """The model's ``wyrd_tool`` call invoking selected ``tool`` with ``arguments``."""
+    return {"name": "wyrd_tool", "arguments": json.dumps({"tool": tool, "arguments": arguments})}
+
+
 READ_POLICY = {
     "role": "assistant",
     "content": None,
@@ -158,14 +163,13 @@ READ_POLICY = {
         {
             "id": "call-read-policy",
             "type": "function",
-            "function": {
-                "name": "fs_extract",
-                "arguments": '{"path":"/inputs/policy.pdf","output_path":"/work/policy.json"}',
-            },
+            "function": routed(
+                "fs.extract", {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"}
+            ),
         }
     ],
 }
-"""The refund reader's first turn: extract its workspace copy of the policy as ``fs_extract``."""
+"""The refund reader's first turn: extract its workspace copy of the policy with ``fs.extract``."""
 
 
 INVESTIGATE = {
@@ -175,7 +179,7 @@ INVESTIGATE = {
         {
             "id": id,
             "type": "function",
-            "function": {"name": tool.replace(".", "_"), "arguments": json.dumps(arguments)},
+            "function": routed(tool, arguments),
         }
         for id, tool, arguments in (
             (
@@ -203,8 +207,7 @@ INVESTIGATE = {
 }
 """The investigator's first turn: call the Card, Bifrost, and code tools at once.
 
-The model names each tool by its provider-facing name, the dotted wire name
-spelled with underscores.
+The model invokes each selected tool by its dotted ID through ``wyrd_tool``.
 """
 
 NESTED = (FIXTURES / "cards/verifier_building_blocks/programs/nested-investigation.py").read_text()
@@ -256,7 +259,7 @@ def run_code(source: str) -> dict:
             {
                 "id": "call-code",
                 "type": "function",
-                "function": {"name": "code_run", "arguments": json.dumps({"source": source})},
+                "function": routed("code.run", {"source": source}),
             }
         ],
     }
@@ -270,12 +273,11 @@ REVIEWED = (
 
 
 def live_query(trace_id: str) -> dict:
-    """The coding judge's first turn: read ``trace_id``'s span names live as ``bifrost_query``."""
+    """The coding judge's first turn: read ``trace_id``'s span names live with ``bifrost.query``."""
     sql = (
         "SELECT name FROM bifrost.traces.spans "
         f"WHERE trace_id = decode('{trace_id}', 'hex') ORDER BY name"
     )
-    arguments = json.dumps({"sql": sql, "max_rows": 10})
     return {
         "role": "assistant",
         "content": None,
@@ -283,7 +285,7 @@ def live_query(trace_id: str) -> dict:
             {
                 "id": "call-spans",
                 "type": "function",
-                "function": {"name": "bifrost_query", "arguments": arguments},
+                "function": routed("bifrost.query", {"sql": sql, "max_rows": 10}),
             }
         ],
     }
@@ -312,14 +314,11 @@ READ_HANDBOOK = {
         {
             "id": "call-handbook",
             "type": "function",
-            "function": {
-                "name": "fs_read",
-                "arguments": '{"path":"/inputs/handbook.json","view":"evidence"}',
-            },
+            "function": routed("fs.read", {"path": "/inputs/handbook.json", "view": "evidence"}),
         }
     ],
 }
-"""The handbook judge's first turn: read its mounted handbook's evidence view as ``fs_read``."""
+"""The handbook judge's first turn: read its mounted handbook's evidence view with ``fs.read``."""
 
 
 def handbook_verdict(messages: list[dict]) -> str:
@@ -350,7 +349,7 @@ def handbook_verdict(messages: list[dict]) -> str:
 
 
 def read_sharing_policy(text: str) -> dict:
-    """The sharing-policy judge's first turn: ``fs_read`` the evidence view of the policy path its prompt in ``text`` names."""
+    """The sharing-policy judge's first turn: ``fs.read`` the evidence view of the policy path its prompt in ``text`` names."""
     found = re.search(r"read (/inputs/[\w./-]+) with fs\.read", text, re.IGNORECASE)
     assert found is not None, "the judge's prompt names the policy it reads"
     path = found[1]
@@ -361,10 +360,7 @@ def read_sharing_policy(text: str) -> dict:
             {
                 "id": "call-policy",
                 "type": "function",
-                "function": {
-                    "name": "fs_read",
-                    "arguments": json.dumps({"path": path, "view": "evidence"}),
-                },
+                "function": routed("fs.read", {"path": path, "view": "evidence"}),
             }
         ],
     }
@@ -469,10 +465,7 @@ def script_call(call: dict, index: int) -> dict:
             {
                 "id": f"probe-{index}",
                 "type": "function",
-                "function": {
-                    "name": call["tool"].replace(".", "_"),
-                    "arguments": json.dumps(call["arguments"]),
-                },
+                "function": routed(call["tool"], call["arguments"]),
             }
         ],
     }
@@ -549,7 +542,7 @@ def judge_turn(messages: list[dict]) -> dict:
         opened = (
             content.get("text", {}).get("units")
             or content.get("table", {}).get("rows")
-            or [content["image"]] * ("image" in content)
+            or ([content["image"]] if "image" in content else [])
         )
         items = found.get("matches", found.get("units", opened))
         citations.append({"reference": items[cite["item"]]["reference"], "quote": None})
@@ -570,7 +563,7 @@ def calls(*script: tuple[str, str, object]) -> dict:
             {
                 "id": id,
                 "type": "function",
-                "function": {"name": tool.replace(".", "_"), "arguments": json.dumps(arguments)},
+                "function": routed(tool, arguments),
             }
             for id, tool, arguments in script
         ],
@@ -977,7 +970,7 @@ def completion(body: dict) -> tuple[int, dict]:
         message = (
             {"role": "assistant", "content": UNCITED}
             if returned
-            else calls(("search-0", "mlflow_search_runs", {"experiment": "churn"}))
+            else calls(("search-0", "mlflow.search_runs", {"experiment": "churn"}))
         )
     elif "REFUND RULES" in text:
         if "PROVIDER-DOWN" in text:

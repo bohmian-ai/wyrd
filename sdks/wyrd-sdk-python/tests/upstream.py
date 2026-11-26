@@ -234,7 +234,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     Each route answers its fixed greeting or Noul by default. A chat or
     Responses request whose structured output names the ``Verdict`` schema
-    gets ``VERDICT``, unless it offers ``fs_search``: then it searches and
+    gets ``VERDICT``, unless it offers ``wyrd_tool``: then it searches and
     cites as ``_evidence_step`` describes. Jev or Gemini Decisions Choice
     questions are answered ``passed``.
     """
@@ -332,14 +332,15 @@ def _verdict(schema: dict[str, Any] | None) -> bool:
 
 
 def _evidence_step(tools: set[str], prompt: str, results: list[Any]) -> dict[str, Any] | None:
-    """An evidence judge's next step, or ``None`` when it was offered no ``fs_search`` tool.
+    """An evidence judge's next step, or ``None`` when it was offered no tools.
 
-    Like a careful model, the judge first searches every non-empty workspace
-    line in the evidence view (``{"search": arguments}``), then passes citing
+    Like a careful model, the judge first invokes ``fs.search`` through
+    ``wyrd_tool`` over every non-empty workspace line in the evidence view
+    (``{"search": arguments}``), then passes citing
     the reference of the returned passage sharing the most words with its
     ``prompt`` (``{"verdict": answer}``).
     """
-    if "fs_search" not in tools:
+    if "wyrd_tool" not in tools:
         return None
     if not results:
         return {"search": {"query": "\\S", "regex": True, "view": "evidence"}}
@@ -347,6 +348,11 @@ def _evidence_step(tools: set[str], prompt: str, results: list[Any]) -> dict[str
         results[-1]["matches"], key=lambda match: len(_words(match["text"]) & _words(prompt))
     )
     return {"verdict": {**VERDICT, "citations": [{"reference": best["reference"], "quote": None}]}}
+
+
+def _search(step: dict[str, Any]) -> str:
+    """The ``wyrd_tool`` arguments invoking ``fs.search`` with ``step``'s search."""
+    return json.dumps({"tool": "fs.search", "arguments": step["search"]})
 
 
 def _chat_evidence_turn(body: dict[str, Any]) -> dict[str, Any] | None:
@@ -361,7 +367,7 @@ def _chat_evidence_turn(body: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if "verdict" in step:
         return {"role": "assistant", "content": json.dumps(step["verdict"])}
-    call = {"name": "fs_search", "arguments": json.dumps(step["search"])}
+    call = {"name": "wyrd_tool", "arguments": _search(step)}
     return {
         "role": "assistant",
         "content": None,
@@ -386,8 +392,8 @@ def _responses_verdict_turn(body: dict[str, Any]) -> dict[str, Any]:
             "type": "function_call",
             "id": "fc_evidence",
             "call_id": "evidence-search",
-            "name": "fs_search",
-            "arguments": json.dumps(step["search"]),
+            "name": "wyrd_tool",
+            "arguments": _search(step),
             "status": "completed",
         }
     else:

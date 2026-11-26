@@ -16,7 +16,9 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 use wyrd_runtime::Permission;
 use wyrd_runtime::permission::{Action, Resource};
-use wyrd_spec::auth::PermissionScope;
+use wyrd_spec::auth::{CardPermissionScope, PermissionScope, PrincipalId};
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::ids::CardName;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::github::DeliveryFault;
 
@@ -359,6 +361,228 @@ async fn a_code_review_report_becomes_one_check_and_one_comment_review() {
     );
     assert_eq!(reviews[0]["event"], "COMMENT");
     assert_eq!(reviews[0]["comments"], json!([]), "with nothing inline");
+
+    feedback_keeps_its_boundaries(
+        &deployment,
+        execution,
+        served["execution_id"].as_str().expect("execution id"),
+    )
+    .await;
+}
+
+/// The user holding `roles`, bootstrapped as `name` in the deployment's
+/// tenant, and their JWT.
+///
+/// # Panics
+/// Panics when the user does not bootstrap.
+async fn user(deployment: &Deployment, name: &str, roles: &[&str]) -> (PrincipalId, String) {
+    let Bootstrap::User { id, jwt } = deployment
+        .server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("the user bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    (id, jwt)
+}
+
+/// Retained feedback on the agent-review `execution` keeps its access
+/// boundaries. An author's assessment survives queue cleanup and the
+/// author's revocation. A reader holding only `executions:read` on the
+/// Repository reads the review and feedback and cannot save. A reader of
+/// only the shared Verifier, a reader of another Repository family, and
+/// another tenant's administrator read and save it as an unknown
+/// execution. An invalid target is refused before any lookup. The same
+/// finding ID on `other`, whose report has no findings, is not found. Every
+/// refusal leaves the feedback unchanged.
+///
+/// # Panics
+/// Panics when a page, receipt or refusal differs.
+async fn feedback_keeps_its_boundaries(deployment: &Deployment, execution: &str, other: &str) {
+    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let read = format!("{uri}?step=review&finding=F-3");
+    let save = json!({"target": {"step": "review", "finding": "F-3"}, "assessment": "correct"});
+    let (departing_id, departing) = user(
+        deployment,
+        "departing-assessor",
+        &["editor", "finding_assessor"],
+    )
+    .await;
+    let (status, receipt) = send(deployment, &departing, Method::PUT, &uri, Some(&save)).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let page = json!({"others": [receipt.clone()]});
+
+    let id = Uuid::parse_str(execution).expect("execution id");
+    after_queue_cleanup(deployment, id, &outcome(deployment, id).await).await;
+    let (_, admin) = user(deployment, "feedback-admin", &["admin"]).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/principals/{departing_id}/revoke"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"principal_kind": "user", "reason": "The assessor left."}).to_string(),
+        ))
+        .expect("request builds");
+    let revoked = deployment
+        .server
+        .oneshot_authenticated(&admin, request)
+        .await
+        .expect("request answers");
+    assert!(revoked.status().is_success(), "{}", revoked.status());
+    assert_eq!(
+        deployment.get(&read).await,
+        page,
+        "a departed author's assessment stays readable after queue cleanup"
+    );
+
+    let family = |kind, name| CardPermissionScope::family(kind, CardName::new(name).expect("name"));
+    for (role, grant) in [
+        (
+            "feedback_repository",
+            family(CardKind::Repository, "policy"),
+        ),
+        ("feedback_elsewhere", family(CardKind::Repository, "other")),
+        (
+            "feedback_verifier",
+            family(CardKind::Verifier, "agent-review"),
+        ),
+    ] {
+        deployment
+            .server
+            .seed_role(role, &[Permission::executions_read(grant)])
+            .await
+            .expect("the role seeds");
+    }
+
+    let (_, reader) = user(
+        deployment,
+        "feedback-repository-reader",
+        &["feedback_repository"],
+    )
+    .await;
+    let (status, details) = send(
+        deployment,
+        &reader,
+        Method::GET,
+        &details_uri(execution),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &details["review"]["state"]),
+        (StatusCode::OK, &json!("selected")),
+        "the Repository grant alone reads the review: {details}"
+    );
+    assert_eq!(
+        send(deployment, &reader, Method::GET, &read, None).await,
+        (StatusCode::OK, page.clone())
+    );
+    let (status, refused) = send(deployment, &reader, Method::PUT, &uri, Some(&save)).await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (
+            StatusCode::FORBIDDEN,
+            &json!("WYRD_PERMISSION_403_DENIED_RBAC")
+        ),
+        "reading is not authority to assess: {refused}"
+    );
+
+    let foreign = deployment
+        .server
+        .seed_tenant("feedback-foreign")
+        .await
+        .expect("another tenant seeds");
+    let Bootstrap::User { jwt: foreign, .. } = deployment
+        .server
+        .bootstrap_user_in_tenant(foreign, "feedback-foreign-admin", &["admin"])
+        .await
+        .expect("the foreign admin bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let (_, verifier_only) = user(
+        deployment,
+        "feedback-verifier-reader",
+        &["feedback_verifier"],
+    )
+    .await;
+    let (_, other_family) = user(
+        deployment,
+        "feedback-elsewhere-reader",
+        &["feedback_elsewhere"],
+    )
+    .await;
+    for (who, jwt) in [
+        ("a reader of only the Verifier", &verifier_only),
+        ("a reader of another Repository", &other_family),
+        ("another tenant's administrator", &foreign),
+    ] {
+        for (method, body) in [(Method::GET, None), (Method::PUT, Some(&save))] {
+            let target = if body.is_some() { &uri } else { &read };
+            let (status, refused) = send(deployment, jwt, method, target, body).await;
+            assert_eq!(
+                (status, &refused["code"]),
+                (
+                    StatusCode::NOT_FOUND,
+                    &json!("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND")
+                ),
+                "{who} learns nothing: {refused}"
+            );
+        }
+    }
+
+    let (_, assessor) = user(
+        deployment,
+        "feedback-boundary-assessor",
+        &["editor", "finding_assessor"],
+    )
+    .await;
+    for (bad, field) in [
+        (json!({"step": "", "finding": "F-3"}), "step"),
+        (json!({"step": "review", "finding": ""}), "finding"),
+    ] {
+        let (status, refused) = send(
+            deployment,
+            &assessor,
+            Method::PUT,
+            &uri,
+            Some(&json!({"target": bad, "assessment": "correct"})),
+        )
+        .await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (
+                StatusCode::BAD_REQUEST,
+                &json!("WYRD_VERIFICATION_400_INPUT_INVALID")
+            ),
+            "an empty {field} is refused: {refused}"
+        );
+    }
+    let elsewhere_uri = format!("/v1/verification/executions/{other}/feedback");
+    for (method, target, body) in [
+        (
+            Method::GET,
+            format!("{elsewhere_uri}?step=review&finding=F-3"),
+            None,
+        ),
+        (Method::PUT, elsewhere_uri.clone(), Some(&save)),
+    ] {
+        let (status, refused) = send(deployment, &assessor, method, &target, body).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (
+                StatusCode::NOT_FOUND,
+                &json!("WYRD_VERIFICATION_404_FINDING_NOT_FOUND")
+            ),
+            "the same finding ID on another execution is its own, absent finding: {refused}"
+        );
+    }
+    assert_eq!(
+        deployment.get(&read).await,
+        page,
+        "no refusal changed the feedback"
+    );
 }
 
 /// `method uri` with optional JSON `body` as the holder of `jwt`; the

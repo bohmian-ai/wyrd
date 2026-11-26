@@ -29,10 +29,12 @@ use wyrd_spec::auth::PLATFORM_AUDIT_PRINCIPAL;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::bifrost::shared_process_telemetry_for_test;
 use wyrd_testing::gateway_capture::{GatewayCapture, PacedUpstream, Pacing};
+use wyrd_testing::kms::TransitFixture;
 use wyrd_testing::release_server::{Histogram, Metrics};
 
 use crate::harness::{
-    INVOKER_ROLE, Journey, api_key, openai_code, refusal, tokens, within_one_limit_window,
+    INVOKER_ROLE, Journey, PROVIDER_KEY, api_key, openai_code, refusal, tokens,
+    within_one_limit_window,
 };
 
 /// Address the failover call requests; its fallback is `acme-second/m`.
@@ -205,9 +207,9 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
 /// Every quota usage table is held against writes while a call limited to
 /// two requests per minute answers; once released, background work persists
 /// the request. The second call answers and the third is refused with the
-/// stable limit code before dispatch. A restarted, cold server refuses its
-/// first call with the retryable `503` before dispatch, loads the tenant in
-/// the background, and then refuses with the limit from committed usage.
+/// stable limit code before dispatch. A restarted, cold server reads the
+/// committed usage through on its first call and refuses it with the limit
+/// before dispatch.
 ///
 /// # Panics
 /// Panics when a status, refusal code, persisted count, or dispatch count
@@ -283,13 +285,6 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         journey
             .post_once("/v1/chat/completions", &bearer, &call())
             .await,
-        503,
-        "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
-        openai_code,
-    )
-    .await;
-    refusal(
-        journey.post("/v1/chat/completions", &bearer, &call()).await,
         429,
         "WYRD_GATEWAY_429_LIMIT_EXCEEDED",
         openai_code,
@@ -300,6 +295,59 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         2,
         "no refused call reaches the provider"
     );
+}
+
+/// Proves a cold server serves a tenant whose managed secret opens through a
+/// slow remote key service, sharing one preparation across concurrent calls.
+///
+/// After a restart over a Transit endpoint that answers each request late,
+/// four concurrent first calls on the managed credential all answer `200`
+/// with the submitted key, and the restarted process asks Transit to open the
+/// envelope once.
+///
+/// # Panics
+/// Panics when a call is refused, Transit opens the envelope other than
+/// once, or the upstream receives another key.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_cache_remote_preparation() {
+    let transit = TransitFixture::start_delayed(Duration::from_millis(300)).await;
+    let journey = Journey::start_on(Some(transit.config("gateway", &[]))).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
+        .mount(&journey.upstream)
+        .await;
+    journey
+        .deploy("openai", "authorization", &["chat_completions"])
+        .await;
+
+    let journey = journey.restart().await;
+    let opened = transit.requests("decrypt").await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let body = chat("openai/gpt-4o");
+    let calls = (0..4).map(|_| journey.post_once("/v1/chat/completions", &bearer, &body));
+    for answer in futures_util::future::join_all(calls).await {
+        assert_eq!(answer.status().as_u16(), 200, "a cold call is served");
+    }
+    assert_eq!(
+        transit.requests("decrypt").await - opened,
+        1,
+        "concurrent cold calls share one preparation"
+    );
+    let keys: Vec<String> = journey
+        .upstream_calls()
+        .await
+        .iter()
+        .map(|call| {
+            call.headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(keys, vec![format!("Bearer {PROVIDER_KEY}"); 4]);
 }
 
 /// Requests every server has persisted against `tenant`'s limit windows.

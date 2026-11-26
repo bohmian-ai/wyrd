@@ -170,8 +170,9 @@ impl Gateway {
     }
 
     /// The gateway's background work over `postgres` until `shutdown`: the
-    /// snapshot invalidation listener, snapshot reloads, quota usage
-    /// persistence and refresh, and price catalog refresh. Snapshots serve
+    /// snapshot invalidation listener, snapshot reloads, managed-secret
+    /// preparation for remote miss loads, quota usage persistence and
+    /// refresh, and price catalog refresh. Snapshots serve
     /// only while the listener listens.
     ///
     /// A Card listener on [`CARD_CHANNEL`] drops a named tenant's cached Card
@@ -242,6 +243,7 @@ impl Gateway {
                     () = usage.run(&postgres, shutdown.clone()) => {}
                     () = catalogs.run(&postgres, shutdown.clone()) => {}
                     () = reloads => {}
+                    () = async { loop { snapshots.prepare_queued().await } } => {}
                 }
             }),
         )

@@ -24,6 +24,13 @@
 //! snapshot for that delivery and reload latency, as a call admitted just
 //! before the write would.
 //!
+//! A managed secret is opened after its load's transaction closes. A local
+//! facade opens it inside the miss load, waiting on no external service. A
+//! remote facade's miss load serves the snapshot at once and hands its
+//! pending secrets to background preparation; a call needing one of them
+//! waits for that one preparation within its deadline, and a call on any
+//! other credential does not wait. See [`SecretPreparation`].
+//!
 //! At most [`CACHE_TENANTS`] tenants' snapshots are retained, evicting the
 //! least recently used, and at most as many tenants wait for a reload,
 //! because every Wyrd-owned buffer is bounded. A tenant whose reload the full
@@ -34,15 +41,18 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lru::LruCache;
+use secrecy::SecretString;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
-use wyrd_gateway::GatewayTenantSnapshot;
-use wyrd_kms::WyrdKms;
+use wyrd_gateway::{
+    CredentialError, GatewayTenantSnapshot, ManagedSecretBinding, ManagedSecretPreparation,
+};
+use wyrd_kms::{KmsError, WyrdKms};
 use wyrd_runtime::Flights;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::CardUid;
+use wyrd_spec::ids::{CardUid, ProviderCredentialName, ProviderId};
 use wyrd_sql::queries::cards::get_card_by_uid;
 
 use super::GatewayPriceCatalogs;
@@ -110,6 +120,21 @@ fn bounded_put<K: Eq + std::hash::Hash, V>(slot: &mut LruCache<K, V>, key: K, va
     }
 }
 
+/// One managed secret a loaded snapshot still has to open: the identity its
+/// envelope binds, the envelope, and the snapshot's preparation it completes.
+pub(crate) struct SecretPreparation {
+    /// Tenant the envelope belongs to.
+    pub(crate) tenant: DataTenantId,
+    /// Credential the envelope belongs to.
+    pub(crate) name: ProviderCredentialName,
+    /// Provider the envelope belongs to.
+    pub(crate) provider: ProviderId,
+    /// The sealed envelope as stored.
+    pub(crate) envelope: Vec<u8>,
+    /// The snapshot's preparation this open completes.
+    pub(crate) secret: Arc<ManagedSecretPreparation>,
+}
+
 /// Cache state guarded by one lock, so a fill and an invalidation are ordered
 /// by it.
 struct Entries {
@@ -125,6 +150,12 @@ struct Entries {
     /// Whether the reload worker holds tenants it took from `reloads` and
     /// has not yet finished reloading.
     draining: bool,
+    /// Managed secrets remote miss loads handed to background preparation.
+    /// A miss load queues each snapshot's secrets once, and every one is
+    /// completed, so the queue holds no more than the snapshots loaded.
+    preparations: Vec<SecretPreparation>,
+    /// Whether the worker holds preparations it took and has not completed.
+    preparing: bool,
     /// Per-tenant metadata answers that change independently of the
     /// configuration snapshot; see [`TenantSlots`].
     slots: LruCache<DataTenantId, TenantSlots>,
@@ -147,6 +178,8 @@ impl Default for Entries {
             live: false,
             reloads: HashSet::new(),
             draining: false,
+            preparations: Vec::new(),
+            preparing: false,
             slots: LruCache::new(CACHE_TENANTS),
             slot_epoch: 0,
             slot_floor: [0; DOMAINS],
@@ -231,13 +264,21 @@ pub struct GatewaySnapshots {
     entries: Mutex<Entries>,
     /// Wakes the reload worker when a tenant is queued.
     wake: Notify,
+    /// Wakes the preparation worker when a secret is queued.
+    prepare: Notify,
     /// Whether the listener is live, for waiters.
     live: watch::Sender<bool>,
     /// The miss load in flight for each tenant; see [`Flights`].
     loads: Flights<DataTenantId, Result<Arc<GatewayTenantSnapshot>, WyrdError>>,
-    /// Facade that opens managed secrets while a snapshot loads; `None`
-    /// without `[kms]`, which leaves them unprepared.
+    /// Facade that opens managed secrets; `None` without `[kms]`, which
+    /// completes each one as unavailable.
     kms: Option<Arc<WyrdKms>>,
+    /// The open in flight for each envelope, so a reload and a miss load
+    /// preparing the same envelope share one key-service request.
+    opens: Flights<
+        (DataTenantId, ProviderCredentialName, Vec<u8>),
+        Result<SecretString, CredentialError>,
+    >,
     /// Price catalog revisions a load resolves a pinned revision from.
     catalogs: Arc<GatewayPriceCatalogs>,
     /// The Card-kind read in flight for each tenant, UID and fence.
@@ -263,9 +304,11 @@ impl GatewaySnapshots {
         Self {
             entries: Mutex::default(),
             wake: Notify::new(),
+            prepare: Notify::new(),
             live: watch::Sender::new(false),
             loads: Flights::default(),
             kms,
+            opens: Flights::default(),
             catalogs,
             kind_loads: Flights::default(),
         }
@@ -296,17 +339,15 @@ impl GatewaySnapshots {
     /// next miss loads again. A load that raced an invalidation is returned
     /// but not cached, as [`Self::insert`] decides.
     ///
-    /// The caller waits on this load, so it opens managed secrets only with
-    /// a local facade, which waits on no external service. With a remote
-    /// one, a tenant holding a managed secret is not served from this load:
-    /// it queues the background reload that prepares the secret and fails
-    /// retryably until that reload installs. A tenant without one serves at
-    /// once.
+    /// The caller waits on this load, so it opens managed secrets itself
+    /// only with a local facade, which waits on no external service. With a
+    /// remote one the snapshot serves at once and its managed secrets are
+    /// queued for background preparation, which a call needing one of them
+    /// waits on; see [`Self::prepare_queued`].
     ///
     /// # Errors
     /// Returns the load's error, such as `ServiceUnavailable` when storage
-    /// fails, and `ServiceUnavailable` while a remote facade's managed
-    /// secrets await their background preparation.
+    /// fails.
     pub(crate) async fn load_through(
         &self,
         postgres: &wyrd_sql::WyrdPostgres,
@@ -316,18 +357,20 @@ impl GatewaySnapshots {
         if let Some(snapshot) = self.cached(tenant) {
             return Ok(snapshot);
         }
-        let kms = self.kms.as_deref();
-        let local = kms.filter(|kms| kms.backend().is_local());
-        let remote = kms.is_some() && local.is_none();
+        let local = self
+            .kms
+            .as_deref()
+            .is_none_or(|kms| kms.backend().is_local());
         self.share(tenant, async {
-            let (snapshot, _) =
-                load_snapshot(postgres, config, tenant, local, &self.catalogs).await?;
-            if remote && snapshot.unprepared() {
-                self.requeue(tenant);
-                return Err(WyrdError::ServiceUnavailable {
-                    message: "gateway managed secret preparation is pending".to_owned(),
-                    details: serde_json::json!({ "resource": "credential" }),
-                });
+            let (snapshot, preparations) =
+                load_snapshot(postgres, config, tenant, &self.catalogs).await?;
+            if local {
+                for preparation in &preparations {
+                    self.open(preparation).await;
+                }
+            } else if !preparations.is_empty() {
+                self.entries().preparations.extend(preparations);
+                self.prepare.notify_one();
             }
             Ok(snapshot)
         })
@@ -362,6 +405,80 @@ impl GatewaySnapshots {
             .await
     }
 
+    /// Opens `preparation`'s envelope, sharing the key-service request with
+    /// any concurrent open of the same envelope, and completes the snapshot's
+    /// preparation with the key or the mapped failure: a key-service outage
+    /// is [`CredentialError::Pending`] and any other refusal
+    /// [`CredentialError::Unavailable`], as is every secret without a facade.
+    ///
+    /// Returns whether the open failed retryably.
+    pub(super) async fn open(&self, preparation: &SecretPreparation) -> bool {
+        let SecretPreparation {
+            tenant,
+            name,
+            provider,
+            envelope,
+            secret,
+        } = preparation;
+        let result = match self.kms.as_deref() {
+            None => Err(CredentialError::Unavailable),
+            Some(kms) => {
+                let key = (*tenant, name.clone(), envelope.clone());
+                self.opens
+                    .share(key, async {
+                        let binding = ManagedSecretBinding {
+                            tenant: *tenant,
+                            name,
+                            provider,
+                        };
+                        binding.open(kms, envelope).await.map_err(|error| {
+                            tracing::warn!(
+                                tenant = %tenant.as_uuid(), credential = %name, %error,
+                                "gateway managed secret could not be prepared"
+                            );
+                            if matches!(error, KmsError::Unavailable { .. }) {
+                                CredentialError::Pending
+                            } else {
+                                CredentialError::Unavailable
+                            }
+                        })
+                    })
+                    .await
+            }
+        };
+        let retry = result.as_ref().err() == Some(&CredentialError::Pending);
+        secret.complete(result);
+        retry
+    }
+
+    /// Waits until a remote miss load queues managed secrets, then opens
+    /// every queued one at once and completes its snapshot's preparation.
+    ///
+    /// A key-service outage completes the preparation retryably and queues
+    /// the tenant's background reload, which keeps preparing it until the
+    /// key service answers.
+    pub(crate) async fn prepare_queued(&self) {
+        let queued = loop {
+            let queued = {
+                let mut entries = self.entries();
+                let queued = std::mem::take(&mut entries.preparations);
+                entries.preparing |= !queued.is_empty();
+                queued
+            };
+            if !queued.is_empty() {
+                break queued;
+            }
+            self.prepare.notified().await;
+        };
+        let opens = queued.iter().map(|preparation| async move {
+            if self.open(preparation).await {
+                self.requeue(preparation.tenant);
+            }
+        });
+        futures_util::future::join_all(opens).await;
+        self.entries().preparing = false;
+    }
+
     /// Takes every tenant waiting for a reload, waiting until one is queued,
     /// and marks the worker draining until [`Self::drained`].
     pub(crate) async fn reloads(&self) -> Vec<DataTenantId> {
@@ -384,16 +501,19 @@ impl GatewaySnapshots {
         self.entries().draining = false;
     }
 
-    /// Whether no reload is queued or running on the worker, so every
-    /// notification that arrived has been loaded and, with a remote facade,
-    /// prepared or installed unprepared. A journey waits on this instead of
+    /// Whether no reload or preparation is queued or running on the
+    /// worker, so every notification that arrived has been loaded and every
+    /// managed secret prepared or completed with its failure. A journey waits on this instead of
     /// sleeping before it counts the wrapping-service requests that warm
     /// calls make.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn settled(&self) -> bool {
         let entries = self.entries();
-        entries.reloads.is_empty() && !entries.draining
+        entries.reloads.is_empty()
+            && !entries.draining
+            && entries.preparations.is_empty()
+            && !entries.preparing
     }
 
     /// Loads `tenant`'s snapshot from `postgres` with `config`'s bindings,
@@ -401,9 +521,9 @@ impl GatewaySnapshots {
     /// for what a load that does not install leaves behind.
     ///
     /// This background owner is where a remote facade's waits belong. A
-    /// managed secret that fails to open retryably is installed unprepared,
-    /// so every other credential serves, and the tenant stays queued until a
-    /// load prepares it.
+    /// managed secret that fails to open retryably is installed completed
+    /// with [`CredentialError::Pending`], so every other credential serves,
+    /// and the tenant stays queued until a load prepares it.
     ///
     /// Returns whether the snapshot was cached.
     ///
@@ -419,15 +539,14 @@ impl GatewaySnapshots {
         let Some(generation) = self.fill_generation() else {
             return Ok(false);
         };
-        let loaded = load_snapshot(
-            postgres,
-            config,
-            tenant,
-            self.kms.as_deref(),
-            &self.catalogs,
-        )
-        .await;
-        let retry = matches!(loaded, Ok((_, true)));
+        let loaded = load_snapshot(postgres, config, tenant, &self.catalogs).await;
+        let mut retry = false;
+        if let Ok((_, preparations)) = &loaded {
+            let opens = preparations
+                .iter()
+                .map(|preparation| self.open(preparation));
+            retry = futures_util::future::join_all(opens).await.contains(&true);
+        }
         let cached = self.install(tenant, generation, loaded.map(|(snapshot, _)| snapshot))?;
         if retry {
             self.requeue(tenant);
@@ -678,13 +797,20 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use secrecy::ExposeSecret as _;
     use tokio::sync::Notify;
-    use wyrd_gateway::GatewayTenantSnapshot;
+    use wyrd_gateway::{
+        CredentialError, GatewayTenantSnapshot, ManagedSecretBinding, ManagedSecretPreparation,
+    };
+    use wyrd_kms::{KmsConfig, WyrdKms};
     use wyrd_spec::DataTenantId;
     use wyrd_spec::error::WyrdError;
     use wyrd_spec::gateway::{GatewayCaptureMode, GatewayCapturePolicy};
+    use wyrd_spec::ids::{ProviderCredentialName, ProviderId};
 
-    use super::{CACHE_TENANTS, GatewaySnapshots};
+    use super::{CACHE_TENANTS, GatewaySnapshots, SecretPreparation};
+    use crate::components::gateway::GatewayPriceCatalogs;
+    use crate::config::GatewayPriceCatalogConfig;
 
     /// An empty snapshot.
     fn snapshot() -> GatewayTenantSnapshot {
@@ -887,6 +1013,58 @@ mod tests {
                 .is_some_and(|hit| Arc::ptr_eq(&hit, &shared[0])),
             "it serves warm"
         );
+    }
+
+    /// Managed secrets a miss load queued complete through background
+    /// preparation: a call waiting on one wakes with the opened key, and an
+    /// envelope the key service refuses completes with its mapped failure
+    /// rather than staying pending or queueing an endless reload.
+    ///
+    /// # Panics
+    /// Panics when the waiting call gets no key, the refusal is not the
+    /// mapped failure, or the worker is left unsettled or owing a reload.
+    #[tokio::test]
+    async fn gateway_cache_preparation_completion() {
+        let kms = Arc::new(WyrdKms::new(&KmsConfig::memory("test"), false).expect("memory facade"));
+        let catalogs = Arc::new(GatewayPriceCatalogs::new(
+            GatewayPriceCatalogConfig::default(),
+        ));
+        let cache = GatewaySnapshots::new(Some(Arc::clone(&kms)), catalogs);
+        cache.reset(true);
+        let tenant = DataTenantId::new_v7();
+        let name = ProviderCredentialName::new("managed").expect("credential name");
+        let provider = ProviderId::new("openai").expect("provider");
+        let envelope = ManagedSecretBinding {
+            tenant,
+            name: &name,
+            provider: &provider,
+        }
+        .seal(&kms, "sk-prepared")
+        .await
+        .expect("sealed");
+        let preparation = |envelope: Vec<u8>| SecretPreparation {
+            tenant,
+            name: name.clone(),
+            provider: provider.clone(),
+            envelope,
+            secret: Arc::new(ManagedSecretPreparation::pending()),
+        };
+        let (opens, refused) = (preparation(envelope), preparation(b"not sealed".to_vec()));
+        let (waiting, failing) = (Arc::clone(&opens.secret), Arc::clone(&refused.secret));
+        let call = tokio::spawn(async move { waiting.wait().await });
+        cache.entries().preparations.extend([opens, refused]);
+        cache.prepare.notify_one();
+        assert!(!cache.settled(), "queued preparations are owed");
+
+        cache.prepare_queued().await;
+        let key = call.await.expect("joined").expect("prepared");
+        assert_eq!(key.expose_secret(), "sk-prepared");
+        assert_eq!(
+            failing.result().map(|result| result.err()),
+            Some(Some(CredentialError::Unavailable)),
+            "the refusal completes with its mapped failure"
+        );
+        assert!(cache.settled(), "nothing is owed after completion");
     }
 
     /// The cache retains at most [`CACHE_TENANTS`] tenants, evicting the

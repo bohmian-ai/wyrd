@@ -157,20 +157,6 @@ impl Journey {
         Self::connect(server, self.upstream, self.api_keys).await
     }
 
-    /// Restarts like [`Self::restart`] with `kms` as the restarted
-    /// process's `[kms]`, as a redeploy that points it at another wrapping
-    /// endpoint does.
-    ///
-    /// # Panics
-    /// Panics when shutdown, restart, or token exchange fails.
-    pub(crate) async fn restart_on(self, kms: KmsConfig) -> Self {
-        let builder = Self::builder(&self.upstream).with_kms_for_test(kms);
-        let server = Box::pin(self.server.restart_bound(builder))
-            .await
-            .expect("test server restarts");
-        Self::connect(server, self.upstream, self.api_keys).await
-    }
-
     /// Invalidation notifications the server's snapshot cache has received.
     pub(crate) fn invalidations(&self) -> u64 {
         self.server.state().gateway.snapshot_invalidations()

@@ -43,6 +43,7 @@ pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};
 pub use skald_providers::{MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
 pub use snapshot::{
-    CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot,
+    CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource,
+    GatewayTenantSnapshot, ManagedSecretPreparation,
 };
 pub use vault::VaultBackend;

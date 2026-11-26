@@ -455,3 +455,6 @@ apply them (see Implementer invocation), and each Codex task review checks them
     RecordTable authored-SQL treatment is accepted, and TASK-004 keeps its semantic
     assertions.
   - TASK-009: no stats strip and inline row controls, per the expiration page ruling.
+- 2026-11-25, TASK-001 r2 (FIND-TASK-001-17): showing the binding cadence on the Model Drift
+  section needs one Card read per owning Service. The maintainer's original ruling, the
+  "last 30d" note, is restored; the cadence is not shown.

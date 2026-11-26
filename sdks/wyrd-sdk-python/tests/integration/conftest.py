@@ -791,6 +791,18 @@ MLFLOW_RUN = "remote-mlflow-fixture"
 MLFLOW_RUNS = {"cells": [[MLFLOW_RUN, 0.91]]}
 """What the session's ``mlflow`` MCP server returns from ``search_runs``."""
 
+MLFLOW_RUNS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cells": {
+            "type": "array",
+            "items": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}]},
+        }
+    },
+    "required": ["cells"],
+}
+"""The result schema the ``mlflow`` server declares for ``search_runs``; its other tools declare none."""
+
 
 def mlflow_png(size: int) -> bytes:
     """A ``size`` × ``size`` RGB PNG of poorly compressible pixels, the same on every call."""
@@ -864,8 +876,8 @@ def mlflow_call(params: dict) -> dict:
 def mcp_reply(body: dict) -> tuple[int, dict]:
     """The session's ``mlflow`` MCP server's JSON-RPC status and answer to ``body``.
 
-    It offers ``search_runs``, ``list_artifacts`` and ``get_artifact``,
-    answered by ``mlflow_call``; a notification is accepted with no answer. It speaks the
+    It offers ``search_runs``, declaring ``MLFLOW_RUNS_SCHEMA`` as its result,
+    ``list_artifacts`` and ``get_artifact``, answered by ``mlflow_call``; a notification is accepted with no answer. It speaks the
     ``initialize`` handshake only and refuses any other method as unknown, which
     is how a client recognizes a server that predates ``server/discover``.
     """
@@ -887,6 +899,7 @@ def mcp_reply(body: dict) -> tuple[int, dict]:
                         "properties": {"experiment": {"type": "string"}},
                         "required": ["experiment"],
                     },
+                    "outputSchema": MLFLOW_RUNS_SCHEMA,
                 },
                 {
                     "name": "list_artifacts",

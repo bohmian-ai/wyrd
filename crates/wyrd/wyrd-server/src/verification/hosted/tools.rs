@@ -309,6 +309,10 @@ impl AgentToolset for HostedTools {
                             .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-'), "_"),
                         description: tool.description.as_deref().unwrap_or_default().to_owned(),
                         input_schema: Value::Object((*tool.input_schema).clone()),
+                        output_schema: tool
+                            .output_schema
+                            .as_ref()
+                            .map_or(Value::Null, |schema| Value::Object((**schema).clone())),
                         id,
                         card: source.card.clone(),
                         invocation: Arc::clone(&invocation),
@@ -1321,6 +1325,9 @@ struct Remote {
     description: String,
     /// The server's argument schema.
     input_schema: Value,
+    /// The server's result schema as bound for this attempt, `null` when
+    /// it declares none.
+    output_schema: Value,
     /// The exact Card UID and upstream tool each call is authorized as.
     id: ExternalTool,
     /// The pinned Card the call goes to.
@@ -1346,9 +1353,9 @@ impl AgentTool for Remote {
         self.input_schema.clone()
     }
 
-    /// Any JSON value.
+    /// The server's result schema as bound, `null` when it declares none.
     fn output_schema(&self) -> Value {
-        json!({})
+        self.output_schema.clone()
     }
 
     /// Authorize, then call the server, keeping only the JSON value.

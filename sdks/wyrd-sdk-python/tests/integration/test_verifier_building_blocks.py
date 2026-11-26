@@ -69,6 +69,7 @@ from .conftest import (
     MLFLOW_REPORT,
     MLFLOW_RUN,
     MLFLOW_RUNS,
+    MLFLOW_RUNS_SCHEMA,
     MLFLOW_SCORES,
     MLFLOW_THUMB,
     OVER,
@@ -2993,6 +2994,32 @@ def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
     ).root
     uid = str(registered.uid)
     probe = Probe(cards, wyrd_server, tmp_path / "probe", "external-desk")
+
+    # Describing returns the contract bound for the attempt: twice the same
+    # exact schemas from the server's single listing, the declared result
+    # schema only where the server declares one, and no upstream call.
+    served = len(receiver.to("/mcp"))
+    script = [
+        {"control": "wyrd_describe_tool", "arguments": {"tool": f"mlflow.{tool}"}}
+        for tool in ("search_runs", "list_artifacts", "search_runs")
+    ]
+    described = step(probe.state.run().observe.verify(probe.verifier, script=script), "probe")
+    assert described["status"] == "succeeded", described
+    [runs, listing, again] = cast("dict[str, Any]", described.get("output"))["results"]
+    assert runs["input_schema"] == {
+        "type": "object",
+        "properties": {"experiment": {"type": "string"}},
+        "required": ["experiment"],
+    }, runs
+    assert runs["output_schema"] == MLFLOW_RUNS_SCHEMA, runs
+    assert (runs["source"], runs["effect"]) == ("mlflow", "write"), runs
+    assert again == runs, "the attempt's bound contract does not change"
+    assert "output_schema" not in listing, listing
+    methods = [each.body.get("method") for each in receiver.to("/mcp")[served:]]
+    assert methods.count("tools/list") == 1, methods
+    assert "tools/call" not in methods, "describing runs no upstream tool"
+    assert described.get("tool_calls", []) == [], described
+
     run = {"run_id": MLFLOW_RUN}
     asked = len(receiver.to("/v1/chat/completions"))
     served = len(receiver.to("/mcp"))

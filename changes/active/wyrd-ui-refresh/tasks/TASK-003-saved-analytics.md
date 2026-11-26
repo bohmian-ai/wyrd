@@ -269,7 +269,7 @@ Proof owner/tier: Real Service SDK/Oracle/Bifrost journey and browser Service Ch
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: the Query page reads `service_uid`, shows the population rule, and runs the SQL as a draft saved query through `POST /v1/analytics/execute` with its binds as typed `variable` defaults and `selections.scope.service_uid`. The server applies the Service-scoped population at every scan on top of the viewer's authority; the result shows the resolved Service and component count. The unscoped path is unchanged. Browser proof from a Service chart waits for TASK-001's Service Charts host (the link source); server-side scope enforcement is S03c (TASK-001-dependent). No RED recorded: written before its consumer exists.
 
 ### S04a — Dashboard layout
 
@@ -282,7 +282,7 @@ Proof owner/tier: Browser → shared analytics/executor → real Oracle journey,
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: pending implementation.
+Evidence: browser journey `ui-pages.integration.test.ts` › `a dashboard reads every panel in one execution per range, edits as a draft, merges a stale save and duplicates`: lists, opens, moves a panel by keyboard, places a saved chart (placeholder until saved), is refused a stale save that names r2 and keeps the draft, saves over r2 to r3 with the exact pinned placements (asserted through the TS SDK), duplicates, and a never-shared reader gets `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`. Command: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'a dashboard reads every panel'` (after `mise run ts:build ::: ts:build:testing ::: build:server`). PASS 1/1 (20.9 s). The 24-panel and read-only limits are server-side (pg_analytics). Recorded failures while building it, all fixed in the page: an Edit navigation re-resolved a relative range and re-ran it; a redraw aborted and re-requested an in-flight execution (unit regression `a redraw while the range is still reading keeps that one request`, fails without the fix); the placeholder result lacked `terminal`.
 
 ### S04b — Typed common variables
 
@@ -321,7 +321,7 @@ Proof owner/tier: Browser → shared analytics/executor → real Oracle journey,
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence: Same journey: a failing panel is `failed` while the others stay `populated`. Cancellation uses a request-scoped `CancellationToken` drop guard, so a superseded request (dropped connection) cancels its reads. A browser range-change cancellation journey is pending (UI).
+Evidence: Same journey: a failing panel is `failed` while the others stay `populated`. Cancellation uses a request-scoped `CancellationToken` drop guard, so a superseded request (dropped connection) cancels its reads. A browser range-change cancellation journey is pending (UI). Browser: a range change aborts the running execution once no panel waits on it and reads once for the new range (`dashboards-host.test.ts`, 8 tests); the journey asserts exactly one `/run` and one server execute per range change.
 
 ### S05a — Consumer and visual closure
 
@@ -335,6 +335,23 @@ RED target: the missing behavior asserted above through this actual consumer pat
 record the exact failing assertion/command before implementing it.
 
 Evidence: pending implementation.
+
+### Dashboards UI: page → queries and mock differences
+
+Measured by the journey's request tap (BFF → server, `/v1/analytics*` and `/v1/query`) and the browser `/run` count.
+
+| Interaction | Server requests | Bifrost reads |
+|---|---|---|
+| Library load | `GET /analytics/assets?kind=dashboard` | 0 |
+| Open a dashboard | `GET /analytics/assets/{id}`, `GET /analytics/assets?kind=chart`, `POST /analytics/dashboards/{id}/execute`, concurrent (execute waits for the definition only when `var.*` selections need typing) | one execution: ≤ 4 concurrent, identical reads merged, tenant- and range-bound |
+| Change range / selections | one `/run` → one execute | as above |
+| Edit, move, resize, add a saved chart, open Duplicate / New chart | none (load reads the URL untracked) | 0 |
+| Open Share | `GET .../access` | 0 |
+| Grant / revoke | the mutation + `GET .../access` | 0 |
+| Save | `PUT`, then one reload (asset, charts, execute) | one execution |
+| Chart preview | one `POST /analytics/execute` | one read |
+
+Mock differences: there is no approved Dashboards mock. The pages are composed only from existing vocabulary (Observe crumbs/tabs, console list/table/drawer, TimePicker, WyrdView, Chart). Ruling requested at the midpoint check-in; pending. Screenshots: light and dark at 1280 and 390 for library, view and edit (captured by the journey with `WYRD_UI_CAPTURE_DIR`). The journey's Spare panel binds a timestamp as a bar's x and shows the per-panel validation error beside working panels.
 
 ## Verification and handoff
 

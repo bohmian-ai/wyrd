@@ -389,9 +389,11 @@ apply them (see Implementer invocation), and each Codex task review checks them
    against `design/mock/`. Mock elements are not dropped or simplified for convenience.
    Shared components are extended to match. A deviation needs a contradicting spec or
    security rule cited in evidence. Reviews treat an unjustified mock gap as a finding.
-2. **Every UI route that queries Bifrost is audited for correctness and speed.** Each
-   task enumerates the per-page-load and per-interaction queries of every route it adds
-   or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
+2. **Every UI route is audited for correctness and speed, whether it reads Bifrost,
+   the Card registry or any other server query.** Wyrd and its UI are a high-throughput
+   system, and no implementation is approved until the UI is optimized. Bounded
+   per-row fan-outs are defects too. Each task enumerates the per-page-load and
+   per-interaction requests and SQL statements of every route it adds or touches. It removes N+1 and duplicate queries, combines same-table/range reads,
    runs independent reads concurrently, and proves partition-pruning predicates and
    exact aggregates. It adds a query-count regression test and records a
    page → queries table in evidence. At integration the orchestrator audits the
@@ -523,12 +525,3 @@ apply them (see Implementer invocation), and each Codex task review checks them
   real-storage lifecycle seam is required. FIND-7 is narrowed to precise authored
   TypedDicts checked by `py:typecheck`, matching TASK-003 FIND-15.
 
-- Maintainer ruling (UI performance): Wyrd and its UI are a high-throughput system.
-  No implementation in this change is approved until the UI is optimized. Every page
-  load reaches its data in the fewest round trips and SQL statements, each bounded
-  and index-backed. Per-row requests are defects, including bounded fan-outs. The
-  Repositories join, about 106 calls per load, is rejected. Listing Repository Cards
-  is one query, so the page must be one or two calls. An independent audit of all
-  new UI SQL, request fan-out and routing is recorded under
-  `review/ui-performance-audit/`. Its findings become remediation tasks, and each one
-  is pinned by a request-count or statement-count test.

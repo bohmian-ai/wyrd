@@ -509,8 +509,14 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
     return { batch, body: JSON.stringify(batch), attempts: 0 };
   }
 
-  /** Send the in-flight batch, or the next one, once; reschedules retries and further batches. */
+  /**
+   * Send the in-flight batch, or the next one, once; reschedules retries and further batches.
+   * Every delivery path (timer, flush, page hide) routes here, so a stopped collector sends nothing.
+   */
   function deliver(unloading: boolean): Promise<void> {
+    if (state !== "started") {
+      return Promise.resolve();
+    }
     if (sending !== null) {
       return sending;
     }
@@ -686,7 +692,10 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
       const open = prototype.open;
       const send = prototype.send;
       const requests = new WeakMap<XMLHttpRequest, { method: string; url: URL }>();
+      /** Settles a request's instrumentation when its object is reopened before its own `loadend` ran. */
+      const listening = new WeakMap<XMLHttpRequest, () => void>();
       prototype.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
+        listening.get(this)?.();
         try {
           requests.set(this, { method, url: new URL(String(url), location.href) });
         } catch {
@@ -703,13 +712,28 @@ export function initBrowserRum(options: BrowserRumOptions): BrowserRum {
           }
           const started = performance.now();
           let aborted = false;
-          this.addEventListener("abort", () => {
+          const onAbort = () => {
             aborted = true;
-          });
-          this.addEventListener("loadend", () => {
+          };
+          const onLoadEnd = () => {
+            retire();
             const outcome = aborted ? "aborted" : this.status === 0 ? "error" : "ok";
             settle("xhr", request.method, request.url, started, outcome, this.status || undefined, trace);
+          };
+          const retire = () => {
+            this.removeEventListener("abort", onAbort);
+            this.removeEventListener("loadend", onLoadEnd);
+            listening.delete(this);
+          };
+          listening.get(this)?.();
+          // A reopen inside a `loadend` handler runs before this listener, so it settles here; a
+          // reopen mid-flight terminates the request without events, so it settles as aborted.
+          listening.set(this, () => {
+            aborted ||= this.readyState !== XMLHttpRequest.DONE;
+            onLoadEnd();
           });
+          this.addEventListener("abort", onAbort);
+          this.addEventListener("loadend", onLoadEnd);
         }
         return send.call(this, body);
       };

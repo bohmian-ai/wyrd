@@ -5,11 +5,14 @@ application's Service, and resolves an error stack against an uploaded private s
 caller who may read source.
 """
 
+from __future__ import annotations
+
 import os
 import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from wyrd import WyrdError
@@ -18,6 +21,9 @@ from wyrd.rum import Rum
 from wyrd.testing import WyrdTestServer
 
 from .support import runtime_account
+
+if TYPE_CHECKING:
+    from wyrd.rum import RumBatch, RumErrorEvent, RumEvent, RumRange
 
 pytestmark = pytest.mark.integration
 
@@ -55,7 +61,7 @@ def uuid7() -> str:
     return str(uuid.UUID(int=value | 0b10 << 62 | random & (1 << 62) - 1))
 
 
-def window() -> dict[str, str]:
+def window() -> RumRange:
     """The hour around now."""
     now = datetime.now(UTC)
     return {
@@ -64,7 +70,7 @@ def window() -> dict[str, str]:
     }
 
 
-def batch(events: list[dict[str, object]], batch_id: str | None = None) -> dict[str, object]:
+def batch(events: list[RumEvent], batch_id: str | None = None) -> RumBatch:
     """A production batch of ``events`` from the bootstrapped Service's release."""
     return {
         "batch_id": batch_id or uuid7(),
@@ -76,7 +82,7 @@ def batch(events: list[dict[str, object]], batch_id: str | None = None) -> dict[
     }
 
 
-def type_error(event_id: str | None = None) -> dict[str, object]:
+def type_error(event_id: str | None = None) -> RumErrorEvent:
     """An uncaught ``TypeError`` event ``event_id`` thrown at ``ASSET`` line 1, column 11."""
     return {
         "event_id": event_id or uuid7(),
@@ -126,14 +132,18 @@ def test_batches_land_once_and_stacks_resolve_for_source_readers(server: WyrdTes
     ]
     detail = rum.error("storefront", event_id, window())
     assert detail["mapping"]["status"] == "resolved"
-    assert detail["mapping"]["frames"][0]["original"]["file"] == "webpack://src/math.ts"
+    frames = detail["mapping"].get("frames")
+    assert frames is not None
+    original = frames[0].get("original")
+    assert original is not None
+    assert original["file"] == "webpack://src/math.ts"
     assert "secret source" not in repr(detail)
 
     reader = handle(
         server, server.scoped_api_key("rum_reader", ["cards:read", "bifrost_query:read"])
     )
     hidden = reader.error("storefront", event_id, window())["mapping"]
-    assert (hidden["status"], hidden["source_access"], hidden["frames"]) == (
+    assert (hidden["status"], hidden["source_access"], hidden.get("frames")) == (
         "resolved",
         False,
         None,
@@ -154,11 +164,11 @@ def test_foreign_relays_and_invalid_input_are_refused(server: WyrdTestServer) ->
     assert rootless.value.code == "WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED"
 
     with pytest.raises(WyrdError) as invalid:
-        rum.ingest("checkout", {**batch([type_error()]), "environment": "staging"})
+        rum.ingest("checkout", batch([type_error()]) | {"environment": "staging"})
     assert invalid.value.code == "WYRD_RUM_400_INVALID_REQUEST"
 
     with pytest.raises(WyrdError) as malformed:
-        rum.ingest("checkout", {"batch_id": "not-a-uuid"})
+        rum.ingest("checkout", cast("RumBatch", {"batch_id": "not-a-uuid"}))
     assert malformed.value.code == "WYRD_SPEC_400_VALIDATION"
     assert malformed.value.details["field"] == "batch"
 

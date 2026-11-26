@@ -225,6 +225,8 @@ const test = serverTest().extend<{
     viewerKey: string;
     emptyKey: string;
     flush: () => void;
+    /** Bifrost executions the server has run for the shop's tenant, or the empty tenant's; cumulative. */
+    reads: (tenant?: 'empty') => number;
   };
 }>({
   ui: [
@@ -233,7 +235,8 @@ const test = serverTest().extend<{
       const adminKey = server.bootstrapService(['admin'], APP);
       const analystKey = server.scopedApiKey('rum_analyst', ['cards:read', 'bifrost_query:read']);
       const viewerKey = server.scopedApiKey('rum_viewer', ['cards:read']);
-      const emptyKey = server.bootstrapServiceInTenant(server.seedTenant('rum-empty'), ['admin'], 'rum_empty_admin');
+      const emptyTenant = server.seedTenant('rum-empty');
+      const emptyKey = server.bootstrapServiceInTenant(emptyTenant, ['admin'], 'rum_empty_admin');
       const rum = await Rum.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: adminKey }) });
       await rum.putApplication(APP, { service: APP, environments: ['production'] });
       await rum.uploadSource(APP, { release: '1.0.0', minified_path: '/assets/app.js', debug_id: null }, new TextEncoder().encode(MAP));
@@ -260,7 +263,7 @@ const test = serverTest().extend<{
       const bff = await startBff(hop.url);
       const browser = await chromium.launch();
       try {
-        await use({ base: bff.url, browser, hop, shop, third, rum, adminKey, analystKey, viewerKey, emptyKey, flush: () => server.flushBifrost() });
+        await use({ base: bff.url, browser, hop, shop, third, rum, adminKey, analystKey, viewerKey, emptyKey, flush: () => server.flushBifrost(), reads: (tenant) => server.bifrostReadDecisionCount(tenant ? emptyTenant : undefined) });
       } finally {
         await browser.close();
         bff.stop();
@@ -361,11 +364,14 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(resources.find((each) => each.url.endsWith('/pixel'))?.trace_id).toBeNull();
   ui.flush();
 
-  // The explorer: one application read and one view read per load, nothing repeated.
+  // The explorer: one application read and one view read per load, nothing repeated, and each view
+  // read is the Bifrost executions its tab needs: one for sessions or errors, three for performance,
+  // one more for an open drawer.
   const page = await signIn(ui.browser, ui.base, ui.adminKey);
   const root = `${ui.base}/t/${TENANT}/rum`;
   const reads = (...paths: string[]) => paths.map((path) => `GET /v1/rum/applications${path}`);
   ui.hop.take();
+  let before = ui.reads();
   await page.goto(root);
   const sessionRow = page.getByRole('region', { name: 'Sessions' }).getByRole('row');
   await sessionRow.nth(1).waitFor();
@@ -373,13 +379,16 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(await page.getByTestId('rum-sampled').textContent()).toContain('Sampled at 100%');
   expect(await page.getByTestId('rum-setup').textContent()).toContain(`Service ${APP}`);
   expect(ui.hop.take()).toEqual(reads('', `/${APP}/sessions`));
+  expect(ui.reads() - before).toBe(1);
 
   // Opening the session reads its timeline beside the list and links the traced request to its backend trace.
+  before = ui.reads();
   await sessionRow.nth(1).getByRole('link').click();
   const timeline = page.getByRole('list', { name: 'Session timeline' });
   await timeline.getByText('route change').waitFor();
   const sessionId = new URL(page.url()).searchParams.get('session');
   expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/sessions`, `/${APP}/sessions/${sessionId}`).sort());
+  expect(ui.reads() - before).toBe(2);
   expect(await timeline.textContent()).toContain('checkout');
   const traceLink = timeline.getByRole('link', { name: /^Trace / }).first();
   const traceId = new URL((await traceLink.getAttribute('href')) ?? '', ui.base).searchParams.get('trace');
@@ -391,17 +400,31 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   await page.getByText('GET /api/cart').first().waitFor();
   ui.hop.take();
 
+  // Closing the drawer returns to the tab's one execution.
+  await page.goto(`${root}?session=${sessionId}`);
+  await timeline.waitFor();
+  ui.hop.take();
+  before = ui.reads();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => new URL(page.url()).searchParams.has('session')).toBe(false);
+  await expect.poll(() => ui.hop.take()).toEqual(reads('', `/${APP}/sessions`));
+  expect(ui.reads() - before).toBe(1);
+
   // Errors group by type and message; the stack resolves against the uploaded map for a source reader.
+  before = ui.reads();
   await page.goto(`${root}?tab=errors`);
   const groups = page.getByRole('region', { name: 'Errors' }).getByRole('row');
   await groups.nth(2).waitFor();
   expect(await groups.count()).toBe(3);
   expect(ui.hop.take()).toEqual(reads('', `/${APP}/errors`));
+  expect(ui.reads() - before).toBe(1);
+  before = ui.reads();
   await groups.filter({ hasText: 'TypeError' }).getByRole('link').click();
   await page.getByTestId('rum-mapping').waitFor();
   expect(await page.getByTestId('rum-mapping').textContent()).toBe('Resolved');
   const errorId = new URL(page.url()).searchParams.get('error');
   expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/errors`, `/${APP}/errors/${errorId}`).sort());
+  expect(ui.reads() - before).toBe(2);
   const frames = page.getByRole('region', { name: 'Original frames' });
   expect(await frames.textContent()).toContain('webpack://src/math.ts');
   expect(await page.content()).not.toContain('secret source');
@@ -409,6 +432,7 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   ui.hop.take();
 
   // Performance: vitals over each view's final sample with their coverage, and the slowest requests.
+  before = ui.reads();
   await page.goto(`${root}?tab=performance`);
   const vitals = page.getByRole('region', { name: 'Web Vitals' });
   await vitals.getByRole('row').nth(3).waitFor();
@@ -416,6 +440,19 @@ test('a shop collects through its relay and the explorer reads sessions, errors,
   expect(await vitals.getByRole('row', { name: /^LCP/ }).textContent()).toMatch(/of 2/);
   expect(await page.getByRole('region', { name: 'Slowest requests' }).textContent()).toContain('/api/fail');
   expect(ui.hop.take()).toEqual(reads('', `/${APP}/performance`));
+  expect(ui.reads() - before).toBe(3);
+
+  // An error opened over performance adds its one execution, and closing it returns to three.
+  before = ui.reads();
+  await page.goto(`${root}?tab=performance&error=${errorId}`);
+  await page.getByTestId('rum-mapping').waitFor();
+  expect(ui.hop.take().sort()).toEqual(reads('', `/${APP}/performance`, `/${APP}/errors/${errorId}`).sort());
+  expect(ui.reads() - before).toBe(4);
+  before = ui.reads();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => new URL(page.url()).searchParams.has('error')).toBe(false);
+  await expect.poll(() => ui.hop.take()).toEqual(reads('', `/${APP}/performance`));
+  expect(ui.reads() - before).toBe(3);
   await capture(page, page.url(), 'performance');
   await capture(page, root, 'sessions');
 
@@ -436,9 +473,11 @@ test('the explorer names an empty tenant, a missing application and a refused re
   await empty.getByRole('button', { name: 'Sign in with API key' }).click();
   await empty.waitForURL(`${ui.base}/t/rum-empty`);
   ui.hop.take();
+  const before = ui.reads('empty');
   await empty.goto(`${ui.base}/t/rum-empty/rum`);
   await empty.getByText('No browser applications yet').waitFor();
   expect(ui.hop.take()).toEqual(['GET /v1/rum/applications']);
+  expect(ui.reads('empty') - before).toBe(0);
   await capture(empty, empty.url(), 'empty');
 
   const admin = await signIn(ui.browser, ui.base, ui.adminKey);
@@ -568,4 +607,54 @@ test('unsupported vitals stay unknown and an endpoint outage never blocks the pa
   await page.evaluate(() => void window.rum.flush());
   await page.waitForFunction(() => window.rum.diagnostics().dropped.retries_exhausted > 0, undefined, { timeout: 30_000 });
   ui.shop.setRelay('up');
+});
+
+test('a reused XHR records each request once and a stopped page sends nothing as it hides', async ({ ui }) => {
+  const before = ui.shop.batches.length;
+  const { page } = await openShop(ui.browser, `${ui.shop.url}/reuse`);
+  const states = await page.evaluate(async () => {
+    window.rum = window.wyrd.initBrowserRum({ endpoint: '/rum', release: '1.0.0', environment: 'production', signals: ['view', 'resource', 'action'], session: { storage: 'memory' }, batch: { flushIntervalMs: 60_000 } });
+    const xhr = new XMLHttpRequest();
+    for (const [path, abort] of [['/api/one', false], ['/api/two', false], ['/api/three', true], ['/api/four', false]] as const) {
+      await new Promise((done) => {
+        xhr.onloadend = done;
+        xhr.open('GET', path);
+        xhr.send();
+        if (abort) xhr.abort();
+      });
+    }
+    // The last request's own listeners finish dispatching before the page stops collection.
+    await new Promise((done) => setTimeout(done));
+    window.rum.addAction('held-while-stopped');
+    window.rum.stop();
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    window.dispatchEvent(new Event('pagehide'));
+    await new Promise((done) => setTimeout(done, 300));
+    const stopped = window.rum.diagnostics();
+    window.rum.start();
+    await window.rum.flush();
+    window.rum.addAction('cleared');
+    window.rum.stop();
+    window.rum.clear();
+    window.dispatchEvent(new Event('pagehide'));
+    window.rum.start();
+    window.dispatchEvent(new Event('pagehide'));
+    await window.rum.flush();
+    return { stopped, final: window.rum.diagnostics() };
+  });
+
+  // Nothing reached the relay while stopped; on resume the retained events arrived once, and the cleared action never did.
+  const events = relayed(ui.shop.batches.slice(before));
+  expect(new Set(events.map((event) => event.event_id)).size).toBe(events.length);
+  const resources = events.flatMap((event) => (event.kind === 'resource' ? [[new URL(event.resource.url).pathname, event.resource.outcome]] : []));
+  expect(resources).toEqual([
+    ['/api/one', 'ok'],
+    ['/api/two', 'ok'],
+    ['/api/three', 'aborted'],
+    ['/api/four', 'ok']
+  ]);
+  expect(events.flatMap((event) => (event.kind === 'action' ? [event.action.name] : []))).toEqual(['held-while-stopped']);
+  expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 6, 0]);
+  expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 6, 1]);
 });

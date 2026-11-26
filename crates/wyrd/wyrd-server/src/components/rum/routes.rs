@@ -56,6 +56,10 @@ pub fn rum_router() -> OpenApiRouter<AppState> {
 }
 
 /// Parses an application path name.
+///
+/// # Errors
+/// Returns `WYRD_RUM_400_INVALID_REQUEST` naming `name` for an invalid
+/// application name.
 fn application(name: &str) -> RumResult<RumApplicationName> {
     RumApplicationName::new(name.to_owned()).map_err(|_| {
         invalid(&RumContractError::new(
@@ -67,6 +71,10 @@ fn application(name: &str) -> RumResult<RumApplicationName> {
 }
 
 /// Parses a JSON body into `T`, naming the body on refusal.
+///
+/// # Errors
+/// Returns `WYRD_RUM_400_INVALID_REQUEST` naming `body` for an unreadable
+/// or malformed JSON body.
 fn body<T: DeserializeOwned>(bytes: Result<Bytes, BytesRejection>) -> RumResult<T> {
     let refused = |reason: String| -> WyrdErrorResponse {
         invalid(&RumContractError::new("body", reason)).into()
@@ -76,6 +84,10 @@ fn body<T: DeserializeOwned>(bytes: Result<Bytes, BytesRejection>) -> RumResult<
 }
 
 /// Unwraps a query string, naming it on refusal.
+///
+/// # Errors
+/// Returns `WYRD_RUM_400_INVALID_REQUEST` naming `query` for a malformed
+/// query string.
 fn query<T>(query: Result<Query<T>, QueryRejection>) -> RumResult<T> {
     query
         .map(|Query(value)| value)

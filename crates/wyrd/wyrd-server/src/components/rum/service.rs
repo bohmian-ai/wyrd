@@ -59,9 +59,10 @@ use wyrd_sql::queries::cards::find_card_by_ref;
 use wyrd_sql::queries::rum::{
     self, RumApplicationRow, RumSourceArtifactRow, RumSourceArtifactWrite,
 };
+use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path;
 
-use super::source_map::{SourceMap, parse_stack, url_path};
+use super::source_map::{SourceMap, off_worker, parse_stack, url_path};
 use super::sql::{EVENTS, RumSql};
 use crate::audit;
 use crate::components::auth::Caller;
@@ -137,6 +138,10 @@ impl<'s> Rum<'s> {
     }
 
     /// A tenant transaction for `caller`.
+    ///
+    /// # Errors
+    /// Returns service unavailability when Postgres cannot open the
+    /// transaction.
     async fn conn(&self, caller: &Caller) -> Result<TenantConn<'s>, WyrdError> {
         self.state
             .postgres
@@ -160,6 +165,11 @@ impl<'s> Rum<'s> {
 
     /// Reads `name`, refusing a missing application, then authorizes
     /// `action` on its Service family.
+    ///
+    /// # Errors
+    /// Returns `WYRD_RUM_404_NOT_FOUND` for a missing application, the
+    /// mapped permission denial, service unavailability when Postgres
+    /// fails, or an internal error for an invalid stored Service name.
     async fn application(
         &self,
         caller: &Caller,
@@ -185,6 +195,10 @@ impl<'s> Rum<'s> {
     }
 
     /// The wire view of a stored application.
+    ///
+    /// # Errors
+    /// Returns an internal error when the stored name or Service name is
+    /// invalid.
     fn view(row: RumApplicationRow) -> Result<RumApplication, WyrdError> {
         let invalid = |_| WyrdError::internal("stored RUM application is invalid");
         Ok(RumApplication {
@@ -443,6 +457,10 @@ impl<'s> Rum<'s> {
 
     /// Stages `rows` as one fenced Scribe batch keyed by `key` and waits for
     /// its acknowledgement.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the outbox has no
+    /// room or does not acknowledge the batch within the write budget.
     async fn stage(
         &self,
         caller: &Caller,
@@ -486,14 +504,15 @@ impl<'s> Rum<'s> {
     /// Stores one source map for application `name` under `identity`,
     /// replacing any live artifact of the same release and path or debug id.
     ///
-    /// Requires `rum_source:write`. The bytes must decode as a Source Map v3;
-    /// a declared `debug_id` must match the map's own. The object is written
-    /// before its index row commits, and a superseded object is deleted after.
+    /// Requires `rum_source:write`. The bytes must decode as a Source Map v3,
+    /// decoded through [`off_worker`]; a declared `debug_id` must match the
+    /// map's own. The object is written before its index row commits, and a
+    /// superseded object is deleted after.
     ///
     /// # Errors
     /// Returns `WYRD_RUM_400_INVALID_REQUEST` for an invalid identity or map,
-    /// `WYRD_RUM_404_NOT_FOUND`, the mapped permission denial, or storage
-    /// unavailability.
+    /// `WYRD_RUM_404_NOT_FOUND`, the mapped permission denial, storage
+    /// unavailability, or an internal error when decoding panics.
     pub async fn upload_source(
         &self,
         caller: &Caller,
@@ -515,7 +534,12 @@ impl<'s> Rum<'s> {
                 format!("must be at most {MAX_SOURCE_MAP_BYTES} bytes"),
             )));
         }
-        let map = SourceMap::parse(&bytes).map_err(|error| invalid(&error))?;
+        let (bytes, map) = off_worker(move || {
+            let map = SourceMap::parse(&bytes);
+            (bytes, map)
+        })
+        .await?;
+        let map = map.map_err(|error| invalid(&error))?;
         if identity.debug_id.is_some() && identity.debug_id != map.debug_id {
             return Err(invalid(&RumContractError::new(
                 "debug_id",
@@ -649,6 +673,9 @@ impl<'s> Rum<'s> {
     ///
     /// A completion is one usage intake identified by its artifact id, so
     /// usage counts each uploaded map's bytes once; a deletion carries none.
+    ///
+    /// # Errors
+    /// Returns the object inventory's write error.
     async fn record(
         &self,
         caller: &Caller,
@@ -685,6 +712,10 @@ impl<'s> Rum<'s> {
 
     /// Removes one artifact's private object, an absent object being gone
     /// already, and records the deletion in the object inventory.
+    ///
+    /// # Errors
+    /// Returns service unavailability when the store cannot delete the
+    /// object, or the object inventory's write error.
     async fn delete_object(
         &self,
         caller: &Caller,
@@ -701,6 +732,9 @@ impl<'s> Rum<'s> {
     }
 
     /// The wire view of a stored artifact.
+    ///
+    /// # Errors
+    /// Returns an internal error when the stored artifact id is invalid.
     fn artifact(row: RumSourceArtifactRow) -> Result<RumSourceArtifact, WyrdError> {
         Ok(RumSourceArtifact {
             artifact_id: RumSourceArtifactId::new(row.artifact_id)
@@ -719,6 +753,11 @@ impl<'s> Rum<'s> {
     /// Requires Card read on the application's Service family and
     /// `bifrost_query:read` on `bifrost.rum.events`; `None` when the tenant
     /// has never written the table, which reads as no events.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::application`], the mapped permission
+    /// denial for the table read, or service unavailability when the
+    /// Bifrost catalog cannot answer.
     async fn readable(
         &self,
         caller: &Caller,
@@ -766,6 +805,11 @@ impl<'s> Rum<'s> {
 
     /// Runs `select` over `bifrost.rum.events` of `tenant` as its SYSTEM
     /// principal granted only that table.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when the tenant's SYSTEM
+    /// principal or read authority cannot resolve, or the query's own
+    /// error; a table not yet written reads as no batches.
     async fn query(
         &self,
         tenant: DataTenantId,
@@ -878,6 +922,10 @@ impl<'s> Rum<'s> {
     }
 
     /// The stored events `sql` selects.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`], or query visibility
+    /// unavailability for a malformed `event` column.
     async fn stored(
         &self,
         tenant: DataTenantId,
@@ -1015,9 +1063,13 @@ impl<'s> Rum<'s> {
     /// resolves through the artifact uploaded under that debug id, and any
     /// other frame through the live artifact of `release` and its URL path.
     /// Only uploaded private objects are read; a frame URL is never fetched.
+    /// An indexed object the store no longer holds, such as one a bucket
+    /// lifecycle rule expired, reads as an unavailable map. Decoding and
+    /// lookup run through [`off_worker`].
     ///
     /// # Errors
-    /// Returns storage unavailability.
+    /// Returns storage unavailability for a failing store, or an internal
+    /// error when decoding panics.
     async fn resolve(
         &self,
         caller: &Caller,
@@ -1082,46 +1134,59 @@ impl<'s> Rum<'s> {
         if !keys.iter().any(|key| current.contains_key(key)) {
             return Ok((RumMappingStatus::Unmatched, Vec::new()));
         }
-        let mut maps: HashMap<Uuid, SourceMap> = HashMap::new();
-        for key in &keys {
-            let Some(row) = current.get(key) else {
-                continue;
-            };
-            if row.deleted_at.is_some() || maps.contains_key(&row.artifact_id) {
+        let artifacts: Vec<Option<Uuid>> = keys
+            .iter()
+            .map(|key| current.get(key).map(|row| row.artifact_id))
+            .collect();
+        let mut objects: HashMap<Uuid, Vec<u8>> = HashMap::new();
+        for row in keys.iter().filter_map(|key| current.get(key)) {
+            if row.deleted_at.is_some() || objects.contains_key(&row.artifact_id) {
                 continue;
             }
             let object =
                 tenant_path::rum_source(caller.data_tenant_id, application_id, row.artifact_id);
-            let bytes = self
+            match self
                 .state
                 .storage
                 .get_object_bounded(&object, MAX_SOURCE_MAP_BYTES as u64)
                 .await
-                .map_err(unavailable)?;
-            if let Ok(map) = SourceMap::parse(&bytes) {
-                maps.insert(row.artifact_id, map);
+            {
+                Ok(bytes) => {
+                    objects.insert(row.artifact_id, bytes);
+                }
+                // Bucket lifecycle expired the object under its live index
+                // row: the map is unavailable, the error is not.
+                Err(StorageError::ObjectNotFound { .. }) => {}
+                Err(other) => return Err(unavailable(other)),
             }
         }
-        if maps.is_empty() {
-            return Ok((RumMappingStatus::Unavailable, Vec::new()));
-        }
-        let frames = stack
-            .iter()
-            .zip(&keys)
-            .map(|(frame, key)| RumResolvedFrame {
-                minified: frame.clone(),
-                original: current
-                    .get(key)
-                    .and_then(|row| maps.get(&row.artifact_id))
-                    .and_then(|map| map.lookup(frame.line, frame.column)),
-            })
-            .collect::<Vec<_>>();
-        let status = if frames.iter().any(|frame| frame.original.is_some()) {
-            RumMappingStatus::Resolved
-        } else {
-            RumMappingStatus::Unmatched
-        };
-        Ok((status, frames))
+        let stack = stack.to_vec();
+        off_worker(move || {
+            let maps: HashMap<Uuid, SourceMap> = objects
+                .into_iter()
+                .filter_map(|(id, bytes)| SourceMap::parse(&bytes).ok().map(|map| (id, map)))
+                .collect();
+            if maps.is_empty() {
+                return (RumMappingStatus::Unavailable, Vec::new());
+            }
+            let frames = stack
+                .into_iter()
+                .zip(artifacts)
+                .map(|(frame, artifact)| RumResolvedFrame {
+                    original: artifact
+                        .and_then(|id| maps.get(&id))
+                        .and_then(|map| map.lookup(frame.line, frame.column)),
+                    minified: frame,
+                })
+                .collect::<Vec<_>>();
+            let status = if frames.iter().any(|frame| frame.original.is_some()) {
+                RumMappingStatus::Resolved
+            } else {
+                RumMappingStatus::Unmatched
+            };
+            (status, frames)
+        })
+        .await
     }
 
     /// Web Vitals and resource latency of application `name` in `range`:
@@ -1234,6 +1299,10 @@ struct RowContext<'a> {
 impl RowContext<'_> {
     /// The staged `bifrost.rum.events` row of `event`, accepted at
     /// `ingested_at` microseconds.
+    ///
+    /// # Errors
+    /// Returns an internal error when `event` cannot be encoded as the
+    /// row's variant document.
     fn row(&self, event: &RumEvent, ingested_at: i64) -> Result<StagedRow, WyrdError> {
         let projection =
             |error: &dyn std::fmt::Display| WyrdError::internal(format!("RUM row: {error}"));
@@ -1354,6 +1423,10 @@ impl Columns<'_> {
     }
 
     /// Text at `row` of `column`.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when `column` is missing or
+    /// is not text.
     fn text(&self, column: &str, row: usize) -> Result<Option<String>, WyrdError> {
         let array = self
             .0
@@ -1366,6 +1439,10 @@ impl Columns<'_> {
     }
 
     /// A UUID at `row` of `column`.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when `column` is missing,
+    /// null, or not a UUID.
     fn uuid(&self, column: &str, row: usize) -> Result<Uuid, WyrdError> {
         self.text(column, row)?
             .and_then(|text| Uuid::parse_str(&text).ok())
@@ -1373,6 +1450,10 @@ impl Columns<'_> {
     }
 
     /// A non-negative count at `row` of `column`.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when `column` is missing or
+    /// not an integer.
     fn count(&self, column: &str, row: usize) -> Result<u64, WyrdError> {
         let array = self
             .0
@@ -1390,6 +1471,10 @@ impl Columns<'_> {
     }
 
     /// A float at `row` of `column`.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when `column` is missing or
+    /// not numeric.
     fn float(&self, column: &str, row: usize) -> Result<Option<f64>, WyrdError> {
         let array = self
             .0
@@ -1402,6 +1487,10 @@ impl Columns<'_> {
     }
 
     /// A UTC instant at `row` of `column`.
+    ///
+    /// # Errors
+    /// Returns query visibility unavailability when `column` is missing,
+    /// null, or not a timestamp.
     fn time(&self, column: &str, row: usize) -> Result<DateTime<Utc>, WyrdError> {
         let array = self
             .0

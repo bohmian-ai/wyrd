@@ -697,6 +697,119 @@ async fn source_maps_resolve_privately_and_late() {
     deployment.shutdown().await;
 }
 
+/// A map a bucket lifecycle rule expired under its live index row leaves the
+/// retained error readable with an unavailable mapping for source and event
+/// readers alike, while a store that cannot answer still fails the read.
+///
+/// # Panics
+/// Panics when the expired map hides the error, a reader sees frames, or a
+/// failing store reads as an unavailable map.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_map_object_leaves_the_error_readable() {
+    let (deployment, rum, release) = registered().await;
+    let error = event(Uuid::now_v7(), 1, Utc::now(), type_error());
+    let event_id = error.event_id;
+    rum.ingest(&storefront(), &batch(&release, vec![error]))
+        .await
+        .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    let artifact = rum
+        .upload_source(
+            &storefront(),
+            &RumSourceArtifactIdentity {
+                release: release.clone(),
+                minified_path: Some("/assets/app.js".to_owned()),
+                debug_id: None,
+            },
+            MAP.as_bytes().to_vec(),
+        )
+        .await
+        .expect("map uploads");
+    let read = |reader: &Rum| {
+        let reader = reader.clone();
+        async move { reader.error(&storefront(), event_id, &now_range()).await }
+    };
+    assert_eq!(
+        read(&rum).await.expect("error reads").mapping.status,
+        RumMappingStatus::Resolved
+    );
+
+    // The bucket's lifecycle rule removes the object; the index row stays.
+    let storage = deployment
+        .server()
+        .local_storage_root()
+        .expect("the deployment owns local storage");
+    let applications = storage
+        .join(deployment.server().data_tenant_id().to_string())
+        .join("rum");
+    let application = std::fs::read_dir(&applications)
+        .expect("the tenant holds RUM objects")
+        .next()
+        .expect("one application")
+        .expect("entry reads")
+        .path();
+    std::fs::remove_file(application.join(artifact.artifact_id.to_string()))
+        .expect("the object expires");
+    assert_eq!(
+        rum.sources(&storefront())
+            .await
+            .expect("maps list")
+            .artifacts
+            .iter()
+            .map(|each| each.artifact_id)
+            .collect::<Vec<_>>(),
+        vec![artifact.artifact_id],
+        "the index row is kept"
+    );
+
+    let viewer = scoped(
+        &deployment,
+        "rum_viewer",
+        &["cards:read", "bifrost_query:read"],
+    )
+    .await;
+    for (reader, source_access) in [(&rum, true), (&viewer, false)] {
+        let detail = read(reader).await.expect("the retained error reads");
+        assert_eq!(detail.mapping.status, RumMappingStatus::Unavailable);
+        assert_eq!(detail.mapping.source_access, source_access);
+        assert_eq!(detail.mapping.frames, None);
+        assert_eq!(detail.event.event.body, type_error(), "the stack is kept");
+        let body = serde_json::to_string(&detail).expect("serializes");
+        assert!(!body.contains("secret source"));
+    }
+
+    // A store that cannot answer is not an expired map.
+    rum.upload_source(
+        &storefront(),
+        &RumSourceArtifactIdentity {
+            release: release.clone(),
+            minified_path: Some("/assets/app.js".to_owned()),
+            debug_id: None,
+        },
+        MAP.as_bytes().to_vec(),
+    )
+    .await
+    .expect("a replacement map uploads");
+    let moved = application.with_extension("moved");
+    std::fs::rename(&application, &moved).expect("the maps move away");
+    std::fs::write(&application, b"not a directory").expect("map storage breaks");
+    let failed = read(&rum)
+        .await
+        .expect_err("a failing store fails the read");
+    std::fs::remove_file(&application).expect("broken storage removes");
+    std::fs::rename(&moved, &application).expect("map storage restores");
+    assert_eq!(
+        failed.code(),
+        "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
+        "{failed}"
+    );
+    deployment.shutdown().await;
+}
+
 /// A browser value only the relayed events carry; platform diagnostics must
 /// never hold it.
 const MARKER: &str = "zqrumbrowsermarker4471";

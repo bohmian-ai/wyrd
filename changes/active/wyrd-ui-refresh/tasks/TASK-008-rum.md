@@ -354,7 +354,7 @@ repository-managed services. Do not add benchmarks or weaken gates.
 
 ### UI Bifrost query audit
 
-The BFF forwards one server read per section. Every server read is tenant-scoped through the caller's connection. Every Bifrost statement filters `application_id` and an `ingested_at` range, is bounded, and aggregates in SQL. `components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` pins this, and the explorer journey pins the HTTP reads per load.
+The BFF forwards one server read per section. Every server read is tenant-scoped through the caller's connection. Every Bifrost statement filters `application_id` and an `ingested_at` range, is bounded, and aggregates in SQL. `components::rum::sql::tests::every_read_is_few_pruned_bounded_statements` pins this. The explorer journey pins the HTTP reads per load and, since r1, the actual Bifrost executions through `bifrostReadDecisionCount`, which counts the Oracle's audited read decisions.
 
 | Page load or interaction | Server reads (concurrent unless noted) | Bifrost statements |
 | --- | --- | --- |
@@ -407,6 +407,46 @@ Final checks on candidate ad331ad9a, each exit 0 (`CARGO_BUILD_JOBS=8`):
   - `py:test:rum:journey` (2);
   - the S02a UI browser command (4);
   - the expiration journeys under S05a.
+
+### r1 remediation (TASK-008-R1)
+
+The review findings are in `review/TASK-008-r1/findings-validation.md`, and the dispositions are in `implementation-plan.md` (2026-11-26). Commands ran with `CARGO_BUILD_JOBS=8`, and Postgres commands ran through `scripts/postgres/with-test-postgres.sh`.
+
+| Finding | Fix | Proof |
+| --- | --- | --- |
+| FIND-1 paused delivery | `deliver` in `browser.ts` returns without sending unless the collector is `started`. The timer, `flush`, `visibilitychange` and `pagehide` all deliver through it. | Unit: `a stopped collector sends nothing when the page hides, and delivers its queue once after restart` covers both lifecycle events, delivery once on restart, and `clear` before restart. It fails on the pre-fix source. Browser: `a reused XHR records each request once and a stopped page sends nothing as it hides` asserts nothing relayed while stopped, the six held events delivered once on resume, and the cleared action never relayed. |
+| FIND-2 XHR reuse | Each `send` adds its own `abort`/`loadend` listeners and removes them when the request settles. A reopen settles any listeners still attached: a request that finished but whose `loadend` has not reached the SDK yet (the app reopened it from its own `loadend`) records normally; an unfinished one records as `aborted`. Application listeners are never touched. | Unit: `a reused XMLHttpRequest records one resource per request` covers success, success, abort, success, a mid-flight reopen, and a reopen from the app's `loadend`. It fails on the pre-fix source and on a retire-only reopen. Browser: the same journey asserts `/api/one` ok, `/api/two` ok, `/api/three` aborted, `/api/four` ok through the real relay. |
+| FIND-3 expired object | `resolve` maps a typed `StorageError::ObjectNotFound` to an unavailable map. Any other storage error stays `WYRD_SERVER_503_SERVICE_UNAVAILABLE`. | Rust journey `rum::an_expired_map_object_leaves_the_error_readable` removes the object from storage while its index row stays listed. A source reader and an event-only reader both read the error with `unavailable`, no frames, the original stack and no source text. Replacing the map directory with a file still fails the read with 503. |
+| FIND-4 bounded offload | `source_map::off_worker` runs map work on `spawn_blocking` behind a process-wide `Semaphore` of 2 permits, following the `wyrd-auth` KDF pattern. Upload validation and all of read-time decoding and lookup go through it, with no queue or cache. | Unit `components::rum::source_map::tests::map_work_runs_off_the_worker_and_stays_bounded`: two held decodes take both permits, a third waits, every decode runs off the async worker thread, and the peak is 2. The late, mismatched, debug-id and expired-map journeys pass. |
+| FIND-5 cleanup owner | No repository cleanup owns completed RUM maps: the storage sweeper only reclaims multipart and idempotency state. The owner is the deployment's bucket lifecycle rule. `reference/browser-rum.md` § Expiring source maps gives the object path `<data_tenant_id>/rum/<application_id>/<artifact_id>` and an S3, GCS and Azure rule scoped to `<data_tenant_id>/rum/`, with a warning not to match the tenant prefix, which also holds Cards and Bifrost. It also notes that an expired map stays listed and counted until it is deleted through the route. The `wyrd-design.md` retention bullet now names this owner. | Documentation, plus the FIND-3 journey, which removes the object exactly as a lifecycle rule would. |
+| FIND-6 execution counts | The UI journey fixture exposes `reads()` over the existing `bifrostReadDecisionCount` probe. | `ui-rum.integration.test.ts` lines 382–455 and 480. Each tab load, open drawer and closed drawer issues exactly the planned Bifrost executions (table below); any extra execution fails the exact assertion. |
+| FIND-7 Python contracts | `wyrd/rum/__init__.pyi` defines a TypedDict for every RUM input and result, with `RumEvent` as a union tagged by `kind`. Required fields are required, and `#[serde(default)]` or skipped `Option` fields are `NotRequired[... \| None]`. `release` is required on `RumSourceArtifactIdentity`, and no `Any` or `Mapping[str, Any]` remains. `tests/integration/test_rum.py` now uses these types, with a `cast` for its deliberately malformed batch. | `tests/typecheck/rum_contracts.py`: valid batch, range, identity and typed reads pass `assert_type`. `ty` must reject a missing `release`, an unknown `kind`, an unknown resource `outcome`, and indexing nullable `frames`; unused ignores are errors, so each rejection is checked. |
+| FIND-8 `# Errors` | Accurate `# Errors` sections were added to every changed fallible RUM item: `wyrd-client` `read`/`send`/`encode`; `wyrd-spec` `text`/`bounded`/`measure`/`trace_hex`; the routes `application`/`body`/`query`; the service helpers `conn`, `application`, `view`, `stage`, `record`, `delete_object`, `artifact`, `readable`, `query`, `stored`, `RowContext::row` and the `Columns` readers; and `source_map` `vlq`/`shifted`. | Source scan of every changed RUM `.rs` file: no fallible non-test item lacks `# Errors`. `mise run fmt` and `mise run lints` pass. |
+
+Actual Bifrost executions in the explorer journey:
+
+| Flow | Executions |
+| --- | --- |
+| empty tenant `/rum` | 0 |
+| sessions tab | 1 |
+| open a session from sessions | 2 |
+| close that drawer | 1 |
+| errors tab | 1 |
+| open an error from errors | 2 |
+| performance tab | 3 |
+| performance with an open error | 4 |
+| close that drawer | 3 |
+
+Checks on this candidate, each exit 0:
+- `mise run fmt`, `mise run lints`, `mise run codegen:check` (no contract change), `mise run docs:check` (after `docs:generate` refreshed `llms-full.txt`), `mise run ui:check` (161 unit tests), `mise run ts:format`, `mise run ts:typecheck`, `mise run ts:test:unit`, `mise run py:format`, `mise run py:lints`, `mise run py:typecheck`, and `git diff --check`;
+- `cargo nextest run --locked -p wyrd-server --lib -E 'test(components::rum::)'`: 5 passed;
+- `mise run ts:build ::: ts:build:testing ::: build:server`, then:
+  - `mise run test:rum:journey`: 8 + 1 passed, including `rum::an_expired_map_object_leaves_the_error_readable`, `rum::source_maps_resolve_privately_and_late`, `rum::debug_id_maps_resolve_by_build_identity` and the CLI `rum_journey::injected_maps_upload_and_resolve_by_debug_id`;
+  - `mise run py:test:rum:journey`: 2 passed;
+  - `mise run ts:test:rum:journey`: 2 passed;
+  - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc "mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && WYRD_UI_INTEGRATION=1 pnpm exec vitest run src/lib/ui-rum.integration.test.ts"`: 5 passed.
+
+Earlier usage, expiration and SDK evidence still applies: r1 changed none of those owners.
 
 ### Earlier final verification (candidate a78dedb26 plus the evidence commit)
 

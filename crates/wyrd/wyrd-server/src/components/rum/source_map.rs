@@ -8,7 +8,38 @@
 //! only.
 
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::rum::{RumContractError, RumStackFrame};
+
+/// Map decodings and resolutions allowed to run at once per process.
+const DECODE_PERMITS: usize = 2;
+
+/// The process-wide decoding permits.
+static DECODES: Semaphore = Semaphore::const_new(DECODE_PERMITS);
+
+/// Runs CPU-bound map work on the blocking pool, at most [`DECODE_PERMITS`]
+/// at a time, so a 32 MiB map never decodes on an async request worker.
+///
+/// Upload validation and read-time resolution both route through here; a
+/// caller past the bound waits for a permit.
+///
+/// # Errors
+/// Returns an internal error when `work` panics.
+pub async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, WyrdError> {
+    let permit = DECODES
+        .acquire()
+        .await
+        .expect("the decode semaphore is never closed");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| WyrdError::internal("source map decoding failed"))
+}
 
 /// One decoded mapping segment: generated column and original location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +90,10 @@ fn invalid(reason: impl Into<String>) -> RumContractError {
 }
 
 /// Decodes one base64 VLQ value from `bytes` at `at`, advancing it.
+///
+/// # Errors
+/// Returns [`RumContractError`] for a truncated value, a non-base64
+/// character, or a value too large for `i64`.
 fn vlq(bytes: &[u8], at: &mut usize) -> Result<i64, RumContractError> {
     let (mut value, mut shift) = (0_i64, 0_u32);
     loop {
@@ -91,6 +126,9 @@ fn vlq(bytes: &[u8], at: &mut usize) -> Result<i64, RumContractError> {
 }
 
 /// Adds signed `delta` to `base`, refusing a value outside `u32`.
+///
+/// # Errors
+/// Returns [`RumContractError`] when the sum leaves the `u32` range.
 fn shifted(base: u32, delta: i64) -> Result<u32, RumContractError> {
     u32::try_from(i64::from(base) + delta).map_err(|_| invalid("mappings leave the valid range"))
 }
@@ -245,7 +283,56 @@ pub fn parse_stack(stack: &str) -> Vec<RumStackFrame> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
     use super::*;
+
+    /// Proves map work leaves the async worker thread and never runs more
+    /// than [`DECODE_PERMITS`] at once: the first two decodes hold their
+    /// permits until a third caller has queued, and the third runs only after.
+    ///
+    /// # Panics
+    /// Panics when work runs on the worker or past the bound.
+    #[tokio::test]
+    async fn map_work_runs_off_the_worker_and_stays_bounded() {
+        let worker = std::thread::current().id();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Barrier::new(DECODE_PERMITS + 1));
+        let decode = |hold: bool| {
+            let (running, peak, release) = (running.clone(), peak.clone(), release.clone());
+            tokio::spawn(off_worker(move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if hold {
+                    release.wait();
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+                std::thread::current().id()
+            }))
+        };
+        let held: Vec<_> = (0..DECODE_PERMITS).map(|_| decode(true)).collect();
+        while running.load(Ordering::SeqCst) < DECODE_PERMITS {
+            tokio::task::yield_now().await;
+        }
+        let queued = decode(false);
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished(), "a third decode waits for a permit");
+        assert_eq!(DECODES.available_permits(), 0);
+        tokio::task::spawn_blocking({
+            let release = release.clone();
+            move || release.wait()
+        })
+        .await
+        .expect("release joins");
+        for task in held.into_iter().chain([queued]) {
+            let thread = task.await.expect("task joins").expect("decode runs");
+            assert_ne!(thread, worker, "decoding left the async worker");
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), DECODE_PERMITS);
+        assert_eq!(DECODES.available_permits(), DECODE_PERMITS);
+    }
 
     /// A map of `function add(a,b){return a+b}` minified onto line 1, with
     /// `add` at column 10 and `a+b` at column 27.

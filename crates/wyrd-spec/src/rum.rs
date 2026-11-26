@@ -71,6 +71,10 @@ impl RumContractError {
 }
 
 /// Refuses `value` unless it is 1..=`limit` characters without control characters.
+///
+/// # Errors
+/// Returns [`RumContractError`] naming `field` when `value` is empty,
+/// too long, or holds a control character.
 fn text(field: &str, value: &str, limit: usize) -> Result<(), RumContractError> {
     if value.is_empty() || value.chars().count() > limit {
         return Err(RumContractError::new(
@@ -88,6 +92,9 @@ fn text(field: &str, value: &str, limit: usize) -> Result<(), RumContractError> 
 }
 
 /// Refuses `value` unless it is 0..=`limit` characters.
+///
+/// # Errors
+/// Returns [`RumContractError`] naming `field` when `value` is too long.
 fn bounded(field: &str, value: &str, limit: usize) -> Result<(), RumContractError> {
     if value.chars().count() > limit {
         return Err(RumContractError::new(
@@ -99,6 +106,10 @@ fn bounded(field: &str, value: &str, limit: usize) -> Result<(), RumContractErro
 }
 
 /// Refuses `value` unless it is a finite, non-negative number.
+///
+/// # Errors
+/// Returns [`RumContractError`] naming `field` for a NaN, infinite or
+/// negative value.
 fn measure(field: &str, value: f64) -> Result<(), RumContractError> {
     if value.is_finite() && value >= 0.0 {
         Ok(())
@@ -111,6 +122,10 @@ fn measure(field: &str, value: f64) -> Result<(), RumContractError> {
 }
 
 /// Refuses `value` unless it is `len` lowercase hex digits, not all zero.
+///
+/// # Errors
+/// Returns [`RumContractError`] naming `field` when `value` is not `len`
+/// lowercase hex digits or is all zero.
 fn trace_hex(field: &str, value: &str, len: usize) -> Result<(), RumContractError> {
     let hex = value.len() == len
         && value

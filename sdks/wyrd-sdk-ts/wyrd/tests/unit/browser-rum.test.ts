@@ -199,6 +199,97 @@ test("a stopped collector records nothing until started, and clear drops queued 
   expect(kinds).toEqual(["after_restart"]);
 });
 
+test("a stopped collector sends nothing when the page hides, and delivers its queue once after restart", async () => {
+  const rum = initBrowserRum(base);
+  rum.addAction("queued");
+  rum.stop();
+  vi.stubGlobal("document", { visibilityState: "hidden" });
+  page.dispatchEvent(new Event("visibilitychange"));
+  page.dispatchEvent(new Event("pagehide"));
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(batches()).toEqual([]);
+  expect(rum.diagnostics()).toMatchObject({ state: "stopped", queued: 2 });
+
+  rum.start();
+  await vi.advanceTimersByTimeAsync(0);
+  page.dispatchEvent(new Event("pagehide"));
+  await vi.advanceTimersByTimeAsync(10_000);
+  const kinds = batches().flatMap((batch) => batch.events.map((event) => event.kind));
+  expect(kinds).toEqual(["view", "action"]);
+
+  rum.addAction("cleared");
+  rum.stop();
+  rum.clear();
+  page.dispatchEvent(new Event("pagehide"));
+  rum.start();
+  page.dispatchEvent(new Event("pagehide"));
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(batches()).toHaveLength(1);
+});
+
+test("a reused XMLHttpRequest records one resource per request", async () => {
+  class FakeXhr extends EventTarget {
+    static readonly DONE = 4;
+    status = 0;
+    readyState = 0;
+    open(_method: string, _url: string | URL): void {
+      this.readyState = 1;
+    }
+    send(_body?: unknown): void {}
+    setRequestHeader(_name: string, _value: string): void {}
+    finish(status: number, aborted = false): void {
+      this.status = status;
+      this.readyState = FakeXhr.DONE;
+      if (aborted) {
+        this.dispatchEvent(new Event("abort"));
+      }
+      this.dispatchEvent(new Event("loadend"));
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const rum = initBrowserRum(base);
+  const xhr = new FakeXhr();
+  for (const [path, status, aborted] of [
+    ["/api/one", 200, false],
+    ["/api/two", 201, false],
+    ["/api/three", 0, true],
+    ["/api/four", 204, false],
+  ] as const) {
+    xhr.open("GET", path);
+    xhr.send();
+    xhr.finish(status, aborted);
+  }
+  xhr.open("GET", "/api/reopened");
+  xhr.send();
+  // The application reuses the object from its own `loadend` handler, which runs before the SDK's.
+  xhr.addEventListener(
+    "loadend",
+    () => {
+      xhr.open("GET", "/api/six");
+      xhr.send();
+    },
+    { once: true },
+  );
+  xhr.open("GET", "/api/five");
+  xhr.send();
+  xhr.finish(200);
+  xhr.finish(202);
+  await rum.flush();
+
+  const resources = batches()
+    .flatMap((batch) => batch.events)
+    .flatMap((event) => (event.kind === "resource" ? [event.resource] : []));
+  expect(resources.map((resource) => [new URL(resource.url).pathname, resource.outcome])).toEqual([
+    ["/api/one", "ok"],
+    ["/api/two", "ok"],
+    ["/api/three", "aborted"],
+    ["/api/four", "ok"],
+    ["/api/reopened", "aborted"],
+    ["/api/five", "ok"],
+    ["/api/six", "ok"],
+  ]);
+});
+
 test("sampling, filters and redaction apply before events are queued", async () => {
   const unsampled = initBrowserRum({ ...base, sessionSampleRate: 0, session: { storage: "memory" } });
   unsampled.addAction("never");

@@ -2841,7 +2841,9 @@ browser (wyrd-ai/browser) -> application's same-origin relay
   Rust, Python and TypeScript projections, the CLI source-map commands, and the
   Observe Browser view. RUM has no MCP tools.
 - **Retention.** No RUM-specific default: events follow tenant table
-  expiration, and source artifacts follow object storage cleanup.
+  expiration, and source artifacts follow the deployment's bucket lifecycle
+  rule on the tenant's `rum/` prefix; an expired object reads as an
+  `unavailable` mapping.
 
 [`wyrd-security-posture.md`](./wyrd-security-posture.md#resource-and-retained-data-visibility)
 owns the RUM permissions.

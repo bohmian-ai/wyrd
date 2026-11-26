@@ -8709,6 +8709,18 @@ The relay posts the browser's JSON body unchanged to `POST /v1/rum/applications/
 
 An error resolves against an artifact with the matching debug id, or the same release and minified path. Wyrd never fetches frame URLs. Mapping status is `resolved`, `unmatched` (a later upload resolves it), `unavailable` (the map was deleted or expired), `pending` or `not_applicable` (no stack). The reported stack is always kept.
 
+### Expiring source maps
+
+Wyrd sets no expiry on source maps. `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
+
+| Store | Rule |
+| --- | --- |
+| S3 | Expiration `Days: N` with `Filter.Prefix` set to `<data_tenant_id>/rum/` |
+| GCS | `Delete` with `age: N` and `matchesPrefix: ["<data_tenant_id>/rum/"]` |
+| Azure | Base blob `delete` after `daysAfterCreationGreaterThan: N` with `prefixMatch: ["<container>/<data_tenant_id>/rum/"]` |
+
+Once a rule removes a map, its errors read with mapping `unavailable` and keep their reported stack. The map is still listed and still counted in usage until you delete it through the route.
+
 ## HTTP routes and permissions
 
 | Route | Permission |
@@ -8721,7 +8733,7 @@ An error resolves against an artifact with the matching debug id, or the same re
 | `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
 | `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
 
-Reads take `from` and `to` (ingestion time, `to` exclusive) and `limit` (1 to 500, default 100). An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events and artifacts follow tenant retention; RUM adds no default expiry.
+Reads take `from` and `to` (ingestion time, `to` exclusive) and `limit` (1 to 500, default 100). An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
 
 ## Errors
 

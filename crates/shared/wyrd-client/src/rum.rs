@@ -231,6 +231,10 @@ impl Rum {
     }
 
     /// GETs `rest` under application `name` with `range` as the query.
+    ///
+    /// # Errors
+    /// Returns an internal error when `range` cannot be encoded, or the
+    /// transport and server errors of [`Self::send`].
     async fn read<D: DeserializeOwned>(
         &self,
         name: &RumApplicationName,
@@ -242,6 +246,10 @@ impl Rum {
     }
 
     /// Sends one JSON request through the shared transport.
+    ///
+    /// # Errors
+    /// Returns the transport error, or the server's problem as a
+    /// [`WyrdError`] for a refused request.
     async fn send<S: Serialize, D: DeserializeOwned>(
         &self,
         method: Method,
@@ -258,6 +266,9 @@ fn application_path(name: &RumApplicationName) -> String {
 }
 
 /// URL-encodes `query`.
+///
+/// # Errors
+/// Returns an internal error when `query` has no URL-encoded form.
 fn encode<Q: Serialize>(query: &Q) -> Result<String, WyrdError> {
     serde_urlencoded::to_string(query).map_err(|error| WyrdError::Internal {
         message: format!("unencodable RUM query: {error}"),

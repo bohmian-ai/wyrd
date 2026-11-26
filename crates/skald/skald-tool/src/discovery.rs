@@ -326,6 +326,8 @@ mod tests {
 
     use super::{Catalog, Entry, Search, SearchError};
 
+    /// A catalog entry for `id`, grouped by the segment before its first
+    /// dot, with a fixed object input schema and no binding payload.
     fn entry(id: &str, summary: &str, effect: Effect) -> (Entry, ()) {
         let group = id.split_once('.').map_or(id, |(group, _)| group).to_owned();
         (
@@ -345,6 +347,11 @@ mod tests {
         )
     }
 
+    /// A fixed five-entry catalog with reads and a write across three
+    /// groups, listed out of ID order so tests observe the catalog's sort.
+    ///
+    /// # Panics
+    /// Panics if the fixed entries repeat an ID, which they never do.
     fn catalog() -> Catalog<()> {
         Catalog::new([
             entry(
@@ -368,6 +375,7 @@ mod tests {
         .expect("unique IDs")
     }
 
+    /// The entry IDs of `page`, in page order.
     fn ids(page: &super::Page<'_, ()>) -> Vec<String> {
         page.items
             .iter()

@@ -185,7 +185,7 @@ record the exact failing assertion/command before implementing it.
 
 Evidence:
 - Browser journey `ui-pages.integration.test.ts` "the Query workbench browses the schema, runs one profiled query per Run, and reopens its profile". It uses a real BFF build, `WyrdTestServer`, repository Postgres and Chromium. The journey covers:
-  - The schema tree lists every visible namespace. The queried `traces.spans` table is open and marked. Its own fields are listed apart from `Wyrd envelope · 2`.
+  - The schema tree lists every visible namespace. The queried `traces.spans` table is open and marked. Its own fields are listed apart from `Wyrd envelope · 7`, which the server grouped in `envelope_fields`.
   - The filter narrows by column (`duration_nano`).
   - Opening `logs.records` describes it once, through `?/describe`.
   - The example binds `$1`/`$2` to the range.
@@ -331,16 +331,24 @@ spawn a reviewer or rewrite approved behavior. A material ambiguity returns
 SPEC_REVISION_REQUIRED with the exact missing decision; ordinary private mechanics
 remain implementation-owned.
 
-## Final verification (candidate 8910a6c69)
+## Final verification (candidate a1f2ec35a)
 
-Recorded on the merged candidate (`change/wyrd-ui-refresh` at 0fcf7c6da merged as 5a148f7d2, then 8910a6c69 for fmt/clippy only):
-- `mise run fmt` → pass. `CARGO_BUILD_JOBS=8 mise run lints` → pass. The first run on 5a148f7d2 failed on this task's own code: a missing `;` in `oracle/profile.rs`, and `Duration::from_secs(n * 86_400)` in the `config.rs` retention test, now `from_hours`. Fixed in 8910a6c69.
-- Rust tests touched by 8910a6c69: `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/oracle::profile::tests::/)'` → 4 passed; `-p wyrd-server --lib -E 'test(/query_profile_retention_defaults_overrides_and_validates/)'` → 1 passed; `-p wyrd-tonic --lib` → 38 passed.
-- `mise run codegen:check` → pass (5a148f7d2).
-- `mise run ui:check` → svelte-check 0 errors / 0 warnings (package and host); vitest 11 files, 127 tests passed (5a148f7d2; 8910a6c69 changes no UI file).
-- Browser journeys: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` → 3 passed (UI code identical to the candidate).
+Recorded on the merged candidate (`change/wyrd-ui-refresh` at 64c0668ab merged as 594c2ab6c, then a1f2ec35a for clippy only):
+- `mise run fmt` → pass. `CARGO_BUILD_JOBS=8 mise run lints` → pass. The run on 594c2ab6c failed on this task's code: `clippy::struct_field_names` on `DescribedFields` (every field ended in `_fields`). Fixed in a1f2ec35a by naming them `user`, `correlation` and `envelope`. The internal struct changed; the wire did not.
+- `cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(=catalog::wire::tests::stored_schema_projection_classifies_every_correlation_column)'` → 1 passed (a1f2ec35a).
+- `mise run codegen:check` → pass. `mise run docs:check` → pass.
+- `mise run ui:check` → svelte-check 0 errors / 0 warnings (package and host); vitest 11 files, 127 tests passed.
+- `mise run py:format`, `py:lints`, `py:typecheck`, `ts:typecheck`, `check:tenant-isolation` → pass (594c2ab6c). The `py:format` reflow of `test_register_a_table_from_a_model.py` is committed in a1f2ec35a.
+- Envelope journeys (7363f9bbc; a1f2ec35a renames only internal fields):
+  - Rust `wyrd-testing` describe;
+  - MCP `agent_discovers_only_authorized_tables_and_layout`;
+  - Rust SDK `bifrost_lists_tables_and_describes_on_demand`;
+  - Python `-k table_configuration_preserves_versions_and_values`;
+  - TS `-t 'table configuration preserves versions and values'`;
+  - all pass.
+- Browser journeys: `mise exec -- scripts/postgres/with-test-postgres.sh -- env WYRD_UI_INTEGRATION=1 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'Query|authenticated traces and spans'` → 3 passed.
 - `git diff --check change/wyrd-ui-refresh...HEAD` → clean.
-- Oracle/SDK/MCP profile journeys: recorded under S01a–S02f, unchanged since.
+- The Oracle, SDK and MCP profile journeys are recorded under S01a–S02f and have not changed since.
 
 ## Page → queries (Query route)
 
@@ -355,20 +363,34 @@ Recorded on the merged candidate (`change/wyrd-ui-refresh` at 0fcf7c6da merged a
 
 The user's query never runs on load. No describe fan-out: other tables are described on expand. Enforced by "Query reads: …" in `ui-pages.test.ts`.
 
-## Mock differences (rulings pending)
+## Mock differences and maintainer rulings
 
-1. Envelope: only the 2 correlation fields describe returns (`subject_card_uid`, `run_id`). The mock's 5 managed columns are not in the describe contract.
-2. The filter matches table names plus columns of tables already described. Describing every table to filter would be a fan-out.
-3. The Profile tab and view have no mock (REQ-026). They follow the board's panel, kv and table idiom.
-4. Run and Cancel running state: `Running…` disabled plus `■ Cancel`. The mock shows only the idle Run.
-5. SQL and binds are editable (textarea over the highlight; bind inputs are dotted-underlined). The mock is a static rendering.
-6. `← Back` shows only when a handoff passed `back=`. The mock has none.
-7. Empty, failure, cancelled and missing-recording states are not in the mock. They use the shared `EmptyState`.
-8. History is shown disabled. Its save and reopen belong to TASK-003 (S03b). Profile reopen uses `request=`.
-9. The authored-SQL `RecordTable` gains typed headers, row numbers, `NULL` and the footer, per the mock. The TASK-004 exact-text assertions were updated to the same semantics: authored names stay raw, with no pills or times.
-10. Example SQL is verbatim from the mock. Values and namespaces are real tenant data, not mock sample rows.
-11. The range picker label shows the applied absolute range (or a handed-off `$1`/`$2`) where the mock shows `Last 6 hours`.
-12. Type names are the server's (`Bool`, `Binary(16)`). The mock shows `Boolean`.
+1. Envelope. **Ruling: server owns the grouping.** `describe_table` now returns `envelope_fields`: all 7 managed columns, in stored order, with field ids (`workload_card_uid`, `subject_card_uid`, `run_id`, `sub_principal_id`, `act_principal_id`, `wyrd_request_id`, `wyrd_ingested_at`). The UI groups `Wyrd envelope · 7` from that answer and hardcodes no schema. Projected once in `catalog/wire.rs` `described_fields_from_stored_schema` from `MANAGED_COLUMNS`. Updated:
+   - `wyrd-spec` `BifrostTableDescription`;
+   - the generated TS `card-types.ts`;
+   - the Python `TableDescription`;
+   - docs (`write-and-query-custom-data-with-bifrost.md`, `mcp-tools.md`) and `architecture/bifrost-design.md`.
+
+   Journeys asserting the grouping against a real server:
+   - Rust `wyrd-testing --test scribe` `describe::described_canonical_and_dynamic_schemas_reach_exact_physical_schema`, for canonical and dynamic tables;
+   - Rust SDK `wyrd-ai --test integration` `sdk_client_instantiation::bifrost_lists_tables_and_describes_on_demand`;
+   - Python `test_register_a_table_from_a_model.py::test_table_configuration_preserves_versions_and_values`;
+   - TypeScript `register-a-table-from-a-model.test.ts` "table configuration preserves versions and values";
+   - MCP `wyrd-mcp --test mcp` `discovery::pg_tests::agent_discovers_only_authorized_tables_and_layout`;
+   - UI browser "the Query workbench…", which shows the 7 columns under the envelope and none among the fields.
+
+   All passed. Unit coverage: `stored_schema_projection_classifies_every_correlation_column` (envelope = `MANAGED_COLUMNS` order) and the `wyrd-spec` round trip.
+2. The filter matches table names plus columns of tables already described. **Accepted.**
+3. Profile tab and view with no mock (REQ-026). **Accepted.**
+4. Run and Cancel running state. **Accepted.**
+5. Editable SQL and bind inputs. **Accepted.**
+6. `← Back` only with `back=`. **Accepted.**
+7. Empty, failure, cancelled and missing-recording states. **Accepted.**
+8. History disabled until TASK-003; profile reopen uses `request=`. **Accepted.**
+9. RecordTable authored-SQL mode. **Accepted.** TASK-004's semantic assertions are intact (raw authored headings, no pill, bar, time or error row, sorting in the page, WyrdView panel). Only its exact header and row text changed, for the type line, row number and digit grouping.
+10. Example SQL verbatim, real values. **Accepted.**
+11. The range picker shows the applied or handed-off range. Data-driven under the standing rule.
+12. Server type names (`Bool`, `Binary(16)`). Server data under the standing rule.
 
 ## Shared files touched
 
@@ -377,14 +399,17 @@ Shared Oracle seams, to be checked when integrating with TASK-003:
 - `crates/vala/vala-bifrost-redux/src/oracle/query_stream.rs`: `settle_and_finish_stream` now calls `finish`.
 
 Other shared files:
-- `vala-bifrost-redux/src/tables/mod.rs` (BUILTIN_TABLES `query_profiles`)
+- `vala-bifrost-redux/src/tables/mod.rs` (BUILTIN_TABLES `query_profiles`); `catalog/wire.rs` and `catalog/bifrost_catalog.rs` (describe `envelope_fields`)
 - `wyrd-server` `scribe_outbox.rs`, `boot/mod.rs`, `state.rs`, `config.rs`, `test_support.rs`, `query/service.rs`, `query/routes.rs`, `query/collect.rs`, `mcp/mod.rs`, `mcp/bifrost.rs`
-- `wyrd-spec` `error.rs`, `vala/api.rs` (request-field guard test), the new `vala/query_profile.rs`, and `examples/gen_schemas.rs`
+- `wyrd-spec` `error.rs`, `vala/api.rs` (request-field guard test; `BifrostTableDescription.envelope_fields`), the new `vala/query_profile.rs`, and `examples/gen_schemas.rs`
 - `scripts/gen_ts_types.py` and generated TS `card-types.ts`, `error-codes.ts`, `index.d.ts`/`.d.cts`
 - TS `index.ts` and native `lib.rs`; the Python SDK client/stubs/native; the `wyrd-client` query facade
 - `wyrd-queue` `json_result.rs` and `wyrd-tonic` `query_conversion.rs`
 - `wyrd-mcp` discovery/connectivity tests and docs `mcp-tools.md`
-- `wyrd-testing` `src/server.rs` and `tests/bifrost/oracle/{main,profile,mcp}.rs`
+- `wyrd-testing` `src/server.rs`, `tests/bifrost/oracle/{main,profile,mcp}.rs` and `tests/bifrost/scribe/describe.rs`
+- `wyrd-client` `bifrost/query.rs` and `observe/tests.rs` fixtures; `wyrd-mcp` `tests/bifrost/mcp/discovery.rs`
+- SDK journeys: `sdks/wyrd-sdk-rust/tests/integration/sdk_client_instantiation.rs`, Python `tests/integration/bifrost/test_register_a_table_from_a_model.py` and `tests/typecheck/bifrost_contracts.py`, TS `tests/integration/register-a-table-from-a-model.test.ts`
+- Docs: `reference/mcp-tools.md`, `build-and-verify/observe/write-and-query-custom-data-with-bifrost.md`, and the generated `api/errors.md` and `llms-full.txt`, which now list this task's two profile error codes
 - `architecture/bifrost-design.md` (Read audit and terminal contract) and `architecture/wyrd-security-posture.md` (Resource and retained-data visibility)
 - UI package: `packages/ui/src/lib/contract.ts` (`profile` on `bifrost.query`, op `bifrost.query_profile`), `node.ts`, `mcp.ts`, `observe.ts` (`rowsCsv`), `components/RecordTable.svelte` (authored-SQL grid)
 - UI host: `src/lib/ui-pages.test.ts`, `src/lib/ui-library.test.ts` (TASK-004 sql-mode assertions), `src/lib/ui-pages.integration.test.ts` (Observe Open in Query handoff plus the Query journeys), the Query route `src/routes/t/[tenantKey]/query/+page.{svelte,server.ts}`; new `src/lib/query-host.ts`, `src/lib/query-profile.ts`, `src/lib/query/*.svelte`

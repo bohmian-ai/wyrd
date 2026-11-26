@@ -10646,6 +10646,7 @@ dependencies = [
  "uuid",
  "vala-sql",
  "workspace-hack",
+ "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
 ]

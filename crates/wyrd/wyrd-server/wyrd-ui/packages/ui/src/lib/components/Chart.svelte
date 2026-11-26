@@ -20,6 +20,11 @@
   colour per caption; a `transparent` colour draws a dashed outline, for a
   series that is counted without being one of the values. Series take the palette's series order by position
   unless the host names a colour, and every fill is drawn at full strength.
+  `trend` draws an overview trend: a 140px plot with the unit over a gutter
+  of five value gridlines, up to six time labels, a gap where a bucket has no
+  sample, the `note` beside the title, and a key naming each series with its
+  latest value in place of the table and footer; Open in Query and brushing
+  stay. `format` spells the trend's values, ticks and tooltip.
   A host `heading` replaces the chart's own header and splits it into two
   cards: the plot under that heading, then the selectable series summary
   with Show all and Open in Query in place of the SQL footer. A keyed series' caption stays one line; opening
@@ -50,6 +55,8 @@
     shown,
     onseries,
     compact = false,
+    trend = false,
+    format,
     headline,
     bars: stackBars = false,
     colors = {},
@@ -62,6 +69,8 @@
       shown?: ReadonlySet<string>;
       onseries?: (shown: ReadonlySet<string>) => void;
       compact?: boolean;
+      trend?: boolean;
+      format?: (value: number) => string;
       headline?: { value: string; detail?: string; tone?: string };
       note?: string;
       bars?: boolean;
@@ -79,24 +88,36 @@
   let boxWidth = $state(0);
   let boxHeight = $state(0);
   const W = $derived(boxWidth > 64 ? boxWidth : 560);
-  const H = $derived(Math.max(compact ? 56 : 160, boxHeight));
+  const H = $derived(Math.max(compact ? 56 : trend ? 140 : 160, boxHeight));
   /**
    * Tick labels sit above their gridline at the left; the gutter keeps the
    * first points clear of them. A compact tile draws no axis text, so its
    * plot fills the box and its baseline is the box's bottom edge.
    */
-  const PAD = $derived(compact ? { left: 0, right: 0, top: 2, bottom: 0 } : { left: 32, right: 6, top: 16, bottom: 22 });
-  const MARKERS = ['square', 'circle', 'triangle', 'diamond'] as const;
+  const PAD = $derived(
+    compact ? { left: 0, right: 0, top: 2, bottom: 0 } : trend ? { left: 56, right: 14, top: 18, bottom: 24 } : { left: 32, right: 6, top: 16, bottom: 22 }
+  );
+  /** A trend value as the host spells it, else as a plotted number with its unit. */
+  const spell = (value: number) => (format ? format(value) : `${fmtNumber(value)}${unitLabel}`);
+  const MARKERS = ['square', 'circle', 'triangle', 'diamond', 'cross'] as const;
   const DASHES = ['', '6 3', '2 3', '8 2 2 2', '1 4'] as const;
+  /** A trend's dash and marker per series, in the overview trends' own order: circle, then square under a `6 4` dash, through cross under `1 3`. */
+  const TREND = [
+    { dash: '', marker: 'circle' },
+    { dash: '6 4', marker: 'square' },
+    { dash: '2 3', marker: 'triangle' },
+    { dash: '9 3 2 3', marker: 'diamond' },
+    { dash: '1 3', marker: 'cross' }
+  ] as const;
   /**
    * The style of series `index`. Colour and dash cycle by five and marker by
    * four, so every one of the twenty series pairs a dash with a marker no other
-   * series has, and series stay distinct without colour.
+   * series has, and series stay distinct without colour. A trend cycles its
+   * own five pairs.
    */
   const style = (index: number, label?: string) => ({
     stroke: (label !== undefined && colors[label]) || SERIES_COLORS[index % SERIES_COLORS.length],
-    marker: MARKERS[index % 4],
-    dash: DASHES[index % 5]
+    ...(trend ? TREND[index % TREND.length] : { marker: MARKERS[index % 4], dash: DASHES[index % 5] })
   });
 
   const data = $derived(result.state === 'populated' || result.state === 'empty' ? result.data : undefined);
@@ -174,18 +195,24 @@
     // Zero always shows; each signed side rounds outward, and an all-zero plot still spans one unit.
     const y0 = low < 0 ? -niceCeil(-low) : 0;
     const [x0, x1] = queried ? [Math.min(queried.x0, xs[0] ?? queried.x0), Math.max(queried.x1, xs[xs.length - 1] ?? queried.x1)] : [xs[0], xs[xs.length - 1]];
-    return { x0, x1, y0, y1: high > 0 ? niceCeil(high) : y0 < 0 ? 0 : 1 };
+    return { x0, x1, y0, y1: high > 0 ? (trend ? quarterCeil(high) : niceCeil(high)) : y0 < 0 ? 0 : 1 };
   });
   const sx = (x: number) =>
     PAD.left + (bounds.x1 > bounds.x0 ? ((x - bounds.x0) / (bounds.x1 - bounds.x0)) * (W - PAD.left - PAD.right) : 0);
   const sy = (y: number) => H - PAD.bottom - ((y - bounds.y0) / (bounds.y1 - bounds.y0)) * (H - PAD.top - PAD.bottom);
-  const ticks = $derived([0, 0.5, 1].map((share) => bounds.y0 + share * (bounds.y1 - bounds.y0)));
-  /** Up to four x labels across the axis: clock time within a day and a half, else the date. */
+  const ticks = $derived((trend ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1]).map((share) => bounds.y0 + share * (bounds.y1 - bounds.y0)));
+  /**
+   * Up to four x labels across the axis, or one per 110px up to six in a
+   * trend: clock time within a day and a half, else the date, which a trend
+   * spells `24 Nov`.
+   */
   const xLabels = $derived.by(() => {
     if (xs.length === 0) return [];
     const short = bounds.x1 - bounds.x0 <= 36 * 3_600_000;
-    const label = (ms: number) => new Date(ms).toISOString().slice(short ? 11 : 5, short ? 16 : 10);
-    const picks = bounds.x1 > bounds.x0 ? [0, 1, 2, 3].map((share) => bounds.x0 + (share / 3) * (bounds.x1 - bounds.x0)) : [bounds.x0];
+    const day = (at: Date) => `${at.getUTCDate()} ${at.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })}`;
+    const label = (ms: number) => (!short && trend ? day(new Date(ms)) : new Date(ms).toISOString().slice(short ? 11 : 5, short ? 16 : 10));
+    const n = trend ? Math.max(2, Math.min(6, Math.floor(W / 110))) : 4;
+    const picks = bounds.x1 > bounds.x0 ? Array.from({ length: n }, (_, share) => bounds.x0 + (share / (n - 1)) * (bounds.x1 - bounds.x0)) : [bounds.x0];
     return picks.map((at, position) => ({
       at,
       text: label(at),
@@ -203,6 +230,27 @@
   function niceCeil(value: number): number {
     const power = 10 ** Math.floor(Math.log10(value));
     return ([1, 2, 3, 4, 5, 6, 8, 10].find((step) => step * power >= value) ?? 10) * power;
+  }
+
+  /** The smallest round step at or above a quarter of `value`, times four, so every trend gridline lands on a round number. */
+  function quarterCeil(value: number): number {
+    const step = 10 ** Math.floor(Math.log10(value / 4));
+    return 4 * ([1, 2, 2.5, 5, 10].map((each) => each * step).find((each) => each * 4 >= value) ?? step * 10);
+  }
+  /**
+   * A line's drawn runs: one run, except that a trend breaks wherever
+   * consecutive points sit more than a bucket apart, so a bucket with no
+   * sample reads as a gap rather than a slope.
+   */
+  function runs(points: readonly { x: number; y: number }[]): (typeof points)[] {
+    const step = queried?.bucket;
+    if (!trend || !step) return [points];
+    const out: { x: number; y: number }[][] = [];
+    points.forEach((point, index) => {
+      if (index === 0 || point.x - points[index - 1].x > step * 1.5) out.push([]);
+      out[out.length - 1].push(point);
+    });
+    return out;
   }
 
   /** Keyboard- and pointer-driven tooltip position over `xs`. */
@@ -248,6 +296,8 @@
         return `M${x},${y - 4}l4,7h-8z`;
       case 'diamond':
         return `M${x},${y - 4}l4,4l-4,4l-4,-4z`;
+      case 'cross':
+        return `M${x - 3},${y - 3}l6,6M${x + 3},${y - 3}l-6,6`;
     }
   }
 
@@ -306,13 +356,14 @@
   const unitLabel = $derived(input.unit ? ` ${input.unit}` : '');
 </script>
 
-<section class="chart" class:compact class:cards={heading} aria-label={input.title ?? 'Chart'}>
+<section class="chart" class:compact class:trend class:cards={heading} aria-label={input.title ?? 'Chart'}>
   <div class="frame">
   <header>
     {#if heading}
       {@render heading()}
     {:else}
-    <h3>{input.title ?? 'Chart'}{#if input.unit && !compact}{' '}<span class="unit">· {input.unit}</span>{/if}</h3>
+    <h3>{input.title ?? 'Chart'}{#if input.unit && !compact && !trend}{' '}<span class="unit">· {input.unit}</span>{/if}</h3>
+    {#if trend && note}<span class="detail">{note}</span>{/if}
     {#if headline}<span class="headline" style:color={headline.tone}>{headline.value}</span>{#if headline.detail}<span class="detail">{headline.detail}</span>{/if}{/if}
     {#if compact && Object.keys(colors).length > 1}
       <span class="key" aria-label="Key">{#each Object.entries(colors) as [label, color] (label)}<span><i class:line={!stacked} class:hollow={color === 'transparent'} style:background={color}></i>{label}</span>{/each}</span>
@@ -369,6 +420,15 @@
           >
             {#if compact}
               <line class="baseline" x1="0" x2={W} y1={H - 0.5} y2={H - 0.5} />
+            {:else if trend}
+              {#if input.unit}<text class="axis unit" x={PAD.left - 8} y="10" text-anchor="end">{input.unit}</text>{/if}
+              {#each ticks as tick (tick)}
+                <line class="grid" x1={PAD.left} x2={W - PAD.right} y1={sy(tick)} y2={sy(tick)} />
+                <text class="axis" x={PAD.left - 8} y={sy(tick) + 3.5} text-anchor="end">{(format ?? fmtNumber)(tick)}</text>
+              {/each}
+              {#each xLabels as label (label.at)}
+                <text class="axis" x={sx(label.at)} y={H - 6} text-anchor={label.anchor}>{label.text}</text>
+              {/each}
             {:else}
               {#each ticks as tick (tick)}
                 <line class="grid" x1="0" x2={W} y1={sy(tick)} y2={sy(tick)} />
@@ -392,13 +452,11 @@
             {#each stacked ? [] : lines as line, index (line.key)}
               {@const look = style(index, line.label)}
               {#if visible.has(line.key)}
-              <polyline
-                points={line.points.map((point) => `${sx(point.x)},${sy(point.y)}`).join(' ')}
-                stroke={look.stroke}
-                stroke-dasharray={look.dash}
-              />
+              {#each runs(line.points) as run, part (part)}
+                <polyline points={run.map((point) => `${sx(point.x)},${sy(point.y)}`).join(' ')} stroke={look.stroke} stroke-dasharray={look.dash} />
+              {/each}
               {#each line.points.length <= 60 ? line.points : [] as point, occurrence (occurrence)}
-                <path class="marker" d={marker(look.marker, sx(point.x), sy(point.y))} fill={look.stroke} />
+                <path class="marker" d={marker(look.marker, sx(point.x), sy(point.y))} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
               {/each}
               {/if}
             {/each}
@@ -416,7 +474,7 @@
               <time datetime={new Date(at).toISOString()}>{fmtInstant(at)}</time>
               {#each drawn as line (line.key)}
                 {@const points = line.points.filter((each) => each.x === at)}
-                <span>{line.label}: {points.length ? points.map((point) => `${point.text ?? fmtNumber(point.y)}${unitLabel}`).join(', ') : '—'}</span>
+                <span>{line.label}: {points.length ? points.map((point) => point.text ?? spell(point.y)).join(', ') : '—'}</span>
               {/each}
             </p>
           {/if}
@@ -424,7 +482,21 @@
         {#if compact}
           <p class="times" aria-hidden="true">{#each xLabels as label (label.at)}<span>{label.text}</span>{/each}</p>
         {/if}
-        {#if !compact && !heading}{@render legend()}{/if}
+        {#if trend}
+          <ul class="latest">
+            {#each drawn as line (line.key)}
+              {@const look = style(lines.indexOf(line), line.label)}
+              {@const last = line.points[line.points.length - 1].y}
+              <li data-series={line.label} data-latest={last}>
+                <svg viewBox="0 0 24 8" width="24" height="8" aria-hidden="true">
+                  <line x1="0" x2="24" y1="4" y2="4" stroke={look.stroke} stroke-dasharray={look.dash} />
+                  <path d={marker(look.marker, 12, 4)} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
+                </svg>
+                <span>{line.label}</span><span class="v">{spell(last)}</span>
+              </li>
+            {/each}
+          </ul>
+        {:else if !compact && !heading}{@render legend()}{/if}
       {:else if input.type === 'bar'}
         <div class="box" bind:clientWidth={boxWidth} bind:clientHeight={boxHeight}>
           <svg
@@ -466,10 +538,10 @@
     {:else}
       <EmptyState state={result.state} problem={result.problem} />
     {/if}
-    {#if note && result.state === 'populated'}<p class="note">{note}</p>{/if}
+    {#if note && !trend && result.state === 'populated'}<p class="note">{note}</p>{/if}
   </div>
 
-  {#if !compact && !heading}
+  {#if !compact && !heading && !trend}
   <footer>
     <span>source</span>
     <code title={input.sql}>{input.sql}</code>
@@ -522,7 +594,7 @@
                     <span class="who">
                       <svg viewBox="0 0 24 8" width="24" height="8" aria-hidden="true">
                         <line x1="0" x2="24" y1="4" y2="4" stroke={look.stroke} stroke-dasharray={look.dash} />
-                        <path d={marker(look.marker, 12, 4)} fill={look.stroke} />
+                        <path d={marker(look.marker, 12, 4)} fill={look.stroke} stroke={look.marker === 'cross' ? look.stroke : undefined} stroke-width={look.marker === 'cross' ? 1.6 : undefined} />
                       </svg>
                       {#if identity}
                         <!-- A bounded caption; opening it lists every recorded identity cell. -->
@@ -632,6 +704,50 @@
     flex: none;
     height: 56px;
     min-height: 56px;
+  }
+  .trend header {
+    gap: 8px 12px;
+    border-bottom-color: var(--border-soft);
+    padding: 14px 20px;
+  }
+  .trend h3 {
+    color: var(--text);
+    font: var(--weight-strong, 600) 16px var(--font-sans);
+    letter-spacing: normal;
+    text-transform: none;
+  }
+  .trend .detail {
+    font: 12px var(--font-sans);
+  }
+  .trend .plot {
+    overflow: visible;
+  }
+  .trend .box {
+    flex: none;
+    height: 140px;
+    min-height: 140px;
+  }
+  .trend .grid {
+    stroke-dasharray: none;
+    stroke: var(--border-soft);
+  }
+  .latest {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font: 12px var(--font-sans);
+  }
+  .latest li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .latest .v {
+    color: var(--muted);
+    font: 11px var(--font-mono);
   }
   .baseline {
     stroke: var(--border);

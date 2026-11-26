@@ -742,6 +742,63 @@ export const fixtureExecutor: Executor = {
     ) as never
 };
 
+/** The Overview signals a fixture read belongs to, by the table it scans. */
+type OverviewSignal = 'traces' | 'logs' | 'metrics';
+
+/**
+ * The Observe Overview's reads over one 24-hour range: `checkout` sends nine
+ * root spans in production, one failing; `inventory` takes part in the same
+ * traces without a root; `ledger` sends only logs and `meter` only metrics.
+ * Each signal named in `refuse` answers its reads with that problem instead,
+ * and `empty` answers every read with no rows. `late.traces` moves every
+ * trace record earlier than the logs and metrics, and `late.inventory` only
+ * inventory's newest span.
+ */
+export function overviewExecutor(
+  refuse: Partial<Record<OverviewSignal, { code: string; title: string; status: number }>> = {},
+  empty = false,
+  late: { traces?: string; inventory?: string } = {}
+): Executor {
+  const at = '2026-10-20T01:00:00.000000000+00:00';
+  const traced = late.traces ?? at;
+  const n = (name: string) => col(name, 'Int64');
+  const f = (name: string) => col(name, 'Float64');
+  const key = [col('service_name'), col('service_version'), col('deployment_environment')];
+  const answer = (sql: string): QueryResult => {
+    if (sql.includes('GROUPING SETS ((at, environment)'))
+      return result(
+        [n('whole'), n('pooled'), col('at', NS), col('environment'), n('requests'), n('errors'), f('error_rate'), f('p50'), f('p95')],
+        empty ? [[1, 1, null, null, 0, null, null, null, null]] : [[0, 0, traced, 'production', 9, 1, 11.1, 100, 110], [0, 1, traced, null, 9, 1, 11.1, 100, 110], [1, 1, null, null, 9, 1, 11.1, 100, 110]]
+      );
+    if (sql.includes('LEFT JOIN'))
+      return result([n('selected'), ...key, n('requests'), n('errors'), f('p95_ms'), col('latest', NS)], empty ? [] : [[1, 'checkout', 'v1.0.0', 'production', 9, 1, 110, traced], [1, 'inventory', 'v3.2.0', 'production', 9, 1, 110, late.inventory ?? traced]]);
+    if (sql.includes('status_message'))
+      return result(
+        [col('trace_id'), col('span_id'), col('name'), col('service_name'), col('deployment_environment'), col('start_time_unix_nano', NS), f('duration_ms'), col('status_message')],
+        empty ? [] : [['e'.repeat(30) + '08', 'a000000000000008', 'POST /checkout', 'checkout', 'production', at, 100, 'failed POST /checkout']]
+      );
+    const logs = sql.includes('bifrost.logs.records');
+    if (sql.includes('grouping(service_name)'))
+      return logs
+        ? result([n('whole'), ...key, n('error_logs'), n('records'), col('latest', NS)], empty ? [[1, null, null, null, 0, 0, null]] : [[1, null, null, null, 1, 2, at], [0, 'ledger', 'v0.4.0', 'production', 1, 2, at]])
+        : result([n('whole'), ...key, n('points'), col('latest', NS)], empty ? [[1, null, null, null, 0, null]] : [[1, null, null, null, 1, at], [0, 'meter', 'v2.0.0', 'production', 1, at]]);
+    throw new Error(`overviewExecutor has no answer for ${sql}`);
+  };
+  const signalOf = (sql: string): OverviewSignal => (sql.includes('bifrost.logs.records') ? 'logs' : sql.includes('bifrost.metrics') ? 'metrics' : 'traces');
+  return {
+    run: (requests) =>
+      Promise.resolve(
+        requests.map((request) => {
+          if (request.op === 'cards.list' && request.kind === 'Service')
+            return { ok: true, value: { items: empty ? [] : [{ name: 'checkout', version: 'v1.0.0', kind: 'Service', description: 'Checkout API' }], next_cursor: null } };
+          if (request.op !== 'bifrost.query') return { ok: false, problem: { code: 'WYRD_SPEC_400_VALIDATION', title: 'Unexpected read', status: 400 } };
+          const problem = refuse[signalOf(request.sql)];
+          return problem ? { ok: false, problem } : { ok: true, value: answer(request.sql) };
+        })
+      ) as never
+  };
+}
+
 /** Six days of accepted bytes in three series: the fifth day is partial and the sixth is not counted yet. */
 export const STACKED = {
   slots: Array.from({ length: 6 }, (_, d) => Date.UTC(2026, 10, 20 + d)),

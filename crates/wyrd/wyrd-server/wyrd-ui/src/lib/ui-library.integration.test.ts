@@ -39,6 +39,8 @@ import {
   loadChart,
   loadFacetRail,
   loadMetric,
+  loadObserveOverview,
+  OVERVIEW_SERVICES,
   loadRecordDetail,
   loadRecordTable,
   loadStatStrip,
@@ -59,7 +61,8 @@ import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { env } from '$env/dynamic/private';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { AGENT, PROMPT, agent as agentCard, card, inventory, notFound, observeAnswer, prompts, registered, series, summary, timeseries } from '$lib/ui-fixtures';
-import { declarePolicy, exportOtlp, nanos, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
+import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedPopulated, seedSignals } from '$lib/ui-signals.integration';
+import { overviewDashboard } from '$lib/observe-host';
 import { POST as loadPanel } from '../routes/t/[tenantKey]/ui/load/+server';
 import { POST as cancelExecution } from '../routes/t/[tenantKey]/verify/executions/[executionId]/cancel/+server';
 import { POST as decideApproval } from '../routes/t/[tenantKey]/verify/executions/[executionId]/approvals/[approvalId]/+server';
@@ -674,6 +677,172 @@ metered('gateway usage stats count tokens apart from calls and never add currenc
   const view = render(StatStrip, loaded);
   expect([...view.container.querySelectorAll('.value')].map((each) => each.textContent)).toEqual(['24', '4', '0.000017 EUR', '0.000068 USD']);
   view.unmount();
+});
+
+test('Overview counts each observed root once and pools its latency', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview'), ['admin'], 'ui-overview-admin');
+  await seedOverview(server, key);
+  const context = { executor: nodeExecutor(WyrdClient.connect({ credential: key })), range: OVERVIEW_RANGE };
+  const cells = (result: { state: string; data?: QueryResult }, ...names: string[]) => {
+    expect(result.state, JSON.stringify(result)).toBe('populated');
+    const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
+    return result.data!.rows.map((row) => index.map((at) => row[at]));
+  };
+  // ten observed roots, not the 29 spans their traces hold nor the retried export's duplicate row.
+  await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[10]]), { timeout: 30_000 });
+  const all = await loadObserveOverview({}, context);
+  // errors and latency come from the same roots; pooled p50 is the 100 ms most roots took, never a mean of medians.
+  expect(cells(all.totals, 'requests', 'errors', 'error_rate', 'p50_ms')).toEqual([[10, 2, 20, 100]]);
+  expect(cells(all.requests.result, 'at', 'environment', 'requests')).toEqual([
+    [expect.stringMatching(/^2026-10-20T01:00:00/), 'production', 9],
+    [expect.stringMatching(/^2026-10-20T03:00:00/), 'staging', 1]
+  ]);
+  expect(cells(all.errorRate.result, 'error_rate').map(([rate]) => Number(rate).toFixed(2))).toEqual(['11.11', '100.00']);
+  expect(cells(all.latency.result, 'p50', 'p95')).toEqual([[100, 100], [1000, 1000]]);
+  // Each chart's own SQL, which Open in Query and a saved copy rerun, reproduces exactly what it plots.
+  for (const chart of [all.requests, all.errorRate, all.latency]) {
+    const [rerun] = await context.executor.run([{ op: 'bifrost.query', sql: chart.executed!.sql, params: [...chart.executed!.params] }]);
+    expect(rerun.ok && rerun.value.rows, chart.executed!.sql).toEqual(chart.result.state === 'populated' && chart.result.data.rows);
+  }
+  // Each Service counts the roots of the traces it took part in; inventory never sends a root.
+  expect(cells(all.services, 'service_name', 'service_version', 'deployment_environment', 'requests', 'errors')).toEqual([
+    ['checkout', '1.0.0', 'production', 9, 1],
+    ['checkout', 'v1.1.0', 'staging', 1, 1],
+    ['inventory', 'v3.2.0', 'production', 9, 1]
+  ]);
+  expect(cells(all.logs, 'service_name', 'error_logs', 'records')).toEqual([['ledger', 1, 2]]);
+  expect(cells(all.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
+  expect(cells(all.metrics, 'service_name', 'deployment_environment')).toEqual([['meter', 'production']]);
+  expect(cells(all.failures, 'trace_id', 'service_name', 'status_message')).toEqual([
+    [`${'e'.repeat(30)}09`, 'checkout', 'failed POST /checkout'],
+    [`${'e'.repeat(30)}08`, 'checkout', 'failed POST /checkout']
+  ]);
+  // The choices stay the whole range's, whatever the selection.
+  const staging = await loadObserveOverview({ environment: 'staging' }, context);
+  expect(cells(staging.totals, 'requests', 'errors', 'p50_ms')).toEqual([[1, 1, 1000]]);
+  expect(cells(staging.services, 'service_name', 'deployment_environment')).toEqual([['checkout', 'staging']]);
+  expect(staging.logs.state).toBe('empty');
+  expect(cells(staging.choices.traces, 'service_name', 'deployment_environment').sort()).toEqual([
+    ['checkout', 'production'],
+    ['checkout', 'staging'],
+    ['inventory', 'production']
+  ]);
+  expect(cells(staging.choices.logs, 'service_name')).toEqual([['ledger']]);
+  expect(cells(staging.choices.metrics, 'service_name')).toEqual([['meter']]);
+  // A Service that only appears inside traces selects the roots of those traces.
+  const inventory = await loadObserveOverview({ service: 'inventory' }, context);
+  expect(cells(inventory.totals, 'requests', 'errors', 'p50_ms')).toEqual([[9, 1, 100]]);
+  // Another tenant's principal reads none of it.
+  const other = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-other'), ['admin'], 'ui-overview-other-admin');
+  const foreign = await loadObserveOverview({}, { ...context, executor: nodeExecutor(WyrdClient.connect({ credential: other })) });
+  expect([foreign.totals.state, foreign.services.state, foreign.logs.state, foreign.metrics.state, foreign.failures.state]).toEqual(['empty', 'empty', 'empty', 'empty', 'empty']);
+});
+
+test('Overview latency is exact, a late selection survives many unrelated groups, and listed Services find their descriptions', async ({ server }) => {
+  const key = server.bootstrapServiceInTenant(server.seedTenant('ui-overview-scale'), ['admin'], 'ui-overview-scale-admin');
+  const resource = (service: string, version: string) => ({
+    attributes: [
+      { key: 'service.name', value: { stringValue: service } },
+      { key: 'service.version', value: { stringValue: version } },
+      { key: 'deployment.environment', value: { stringValue: 'production' } }
+    ]
+  });
+  const scope = { name: 'wyrd-ui-overview-scale' };
+  // Unequal single-span roots: five from fast at 01:00 and three from slow at 03:00, every duration in whole milliseconds.
+  const durations = { fast: [12, 30, 47, 95, 160], slow: [210, 333, 870] };
+  const root = (n: number, at: string, ms: number) => ({
+    traceId: `f${String(n).padStart(31, '0')}`,
+    spanId: `f${String(n).padStart(15, '0')}`,
+    name: 'GET /',
+    kind: 2,
+    startTimeUnixNano: nanos(at),
+    endTimeUnixNano: String(BigInt(nanos(at)) + BigInt(ms) * 1_000_000n),
+    status: { code: 1 }
+  });
+  await exportOtlp(server, key, '/v1/traces', {
+    resourceSpans: [
+      { resource: resource('fast', '1.0.0'), scopeSpans: [{ scope, spans: durations.fast.map((ms, n) => root(n, `2026-10-20T01:00:0${n}Z`, ms)) }] },
+      { resource: resource('slow', '1.0.0'), scopeSpans: [{ scope, spans: durations.slow.map((ms, n) => root(10 + n, `2026-10-20T03:00:0${n}Z`, ms)) }] }
+    ]
+  });
+  // 202 unrelated Services, named like real workers, send a log record and a metric point each; zz-late, which sorts after
+  // all of them, sends two of each, the newest at 05:00.
+  const unrelated = Array.from({ length: OVERVIEW_SERVICES + 2 }, (_, n) => `payments-reconciliation-worker-${String(n).padStart(3, '0')}`);
+  const record = (severityNumber: number, at: string) => ({ timeUnixNano: nanos(at), observedTimeUnixNano: nanos(at), severityNumber, body: { stringValue: 'line' } });
+  const late = [record(17, '2026-10-20T04:00:00Z'), record(9, '2026-10-20T05:00:00Z')];
+  await exportOtlp(server, key, '/v1/logs', {
+    resourceLogs: [...unrelated.map((name) => ({ resource: resource(name, '1.0.0'), scopeLogs: [{ scope, logRecords: [record(9, '2026-10-20T02:00:00Z')] }] })), { resource: resource('zz-late', '2.0.0'), scopeLogs: [{ scope, logRecords: late }] }]
+  });
+  const gauge = (...at: string[]) => [{ name: 'scale.load', unit: '1', gauge: { dataPoints: at.map((each) => ({ asDouble: 1, timeUnixNano: nanos(each) })) } }];
+  await exportOtlp(server, key, '/v1/metrics', {
+    resourceMetrics: [...unrelated.map((name) => ({ resource: resource(name, '1.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T02:00:00Z') }] })), { resource: resource('zz-late', '2.0.0'), scopeMetrics: [{ scope, metrics: gauge('2026-10-20T04:00:00Z', '2026-10-20T05:00:00Z') }] }]
+  });
+  server.flushBifrost();
+  // 201 older versions of fast that send nothing, then the described fast 1.0.0 and slow 1.0.0 that send the roots: the first 200
+  // versions of the listed names are all fast history.
+  const cards = await Cards.connect({ client: WyrdClient.connect({ serverUrl: server.baseUrl, credential: key }) });
+  const history = mkdtempSync(join(tmpdir(), 'wyrd-ui-services-'));
+  const service = async (name: string, version: string, description: string) => {
+    const path = join(history, `${name}-${version}.yaml`);
+    writeFileSync(path, `apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: ${name}\n  version: ${version}\nspec:\n  description: ${description}\n`);
+    await cards.declareFromPath(path);
+  };
+  for (let n = 0; n <= OVERVIEW_SERVICES; n++) await service('fast', `0.0.${n}`, 'Retired');
+  await service('fast', '1.0.0', 'Fast path');
+  await service('slow', '1.0.0', 'Slow path');
+
+  const batches: number[] = [];
+  const client = nodeExecutor(WyrdClient.connect({ credential: key }));
+  const context = { executor: { run: ((batch, signal) => (batches.push(batch.length), client.run(batch, signal))) as typeof client.run }, range: OVERVIEW_RANGE };
+  const cells = (result: { state: string; data?: QueryResult }, ...names: string[]) => {
+    expect(result.state, JSON.stringify(result)).toBe('populated');
+    const index = names.map((name) => result.data!.columns.findIndex((column) => column.name === name));
+    return result.data!.rows.map((row) => index.map((at) => row[at]));
+  };
+  // Continuous percentiles, interpolated between the two nearest sorted durations by a weight Bifrost keeps to six decimal places.
+  const percentile = (values: readonly number[], share: number) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const at = share * (sorted.length - 1);
+    const weight = Math.trunc((at - Math.floor(at)) * 1e6) / 1e6;
+    return sorted[Math.floor(at)] + (sorted[Math.ceil(at)] - sorted[Math.floor(at)]) * weight;
+  };
+  const close = (value: unknown, expected: number) => expect(Number(value)).toBeCloseTo(expected, 6);
+  await vi.waitFor(async () => expect(cells((await loadObserveOverview({}, context)).totals, 'requests')).toEqual([[8]]), { timeout: 30_000 });
+  batches.length = 0;
+  const all = await loadObserveOverview({}, context);
+  // The whole range, each bucket and each Service read the exact percentile of their own roots.
+  const [whole] = cells(all.totals, 'p50_ms', 'p95_ms');
+  close(whole[0], percentile([...durations.fast, ...durations.slow], 0.5));
+  close(whole[1], percentile([...durations.fast, ...durations.slow], 0.95));
+  const buckets = cells(all.latency.result, 'p50', 'p95');
+  expect(buckets).toHaveLength(2);
+  buckets.forEach(([p50, p95], index) => {
+    const own = [durations.fast, durations.slow][index];
+    close(p50, percentile(own, 0.5));
+    close(p95, percentile(own, 0.95));
+  });
+  const p95s = Object.fromEntries(cells(all.services, 'service_name', 'p95_ms'));
+  close(p95s.fast, percentile(durations.fast, 0.95));
+  close(p95s.slow, percentile(durations.slow, 0.95));
+  // The saved copy's Latency panel and Open in Query rerun the same SQL, which reads the same exact values.
+  const [rerun] = await client.run([{ op: 'bifrost.query', sql: all.latency.executed!.sql, params: [...all.latency.executed!.params] }]);
+  expect(rerun.ok && rerun.value.rows).toEqual(all.latency.result.state === 'populated' && all.latency.result.data.rows);
+  const saved = JSON.stringify(overviewDashboard({ last: '24h' }, OVERVIEW_RANGE).definition);
+  expect(saved).toContain(JSON.stringify(all.latency.executed!.sql));
+  // Each listed exact version's description is read by itself, past fast's 201 older versions. The 202 listed versions
+  // (fast, slow and the first 200 log and metric Services) quote to about 9 KB, so they split into three Card reads in one
+  // batch, each within the server's 4096-byte query input.
+  expect(all.descriptions).toEqual({ 'fast@1.0.0': 'Fast path', 'slow@1.0.0': 'Slow path' });
+  expect(batches).toEqual([5, 3]);
+  // More versions were observed than a section lists, and the Overview says so.
+  expect(all.truncated).toBe(true);
+
+  // Selecting zz-late keeps its log and metric activity and its newest record, though 202 unrelated keys sort before it.
+  const chosen = await loadObserveOverview({ service: 'zz-late', environment: 'production' }, context);
+  expect(cells(chosen.logs, 'service_name', 'service_version', 'error_logs', 'records', 'latest')).toEqual([['zz-late', '2.0.0', 1, 2, expect.stringMatching(/^2026-10-20T05:00:00/)]]);
+  expect(cells(chosen.logTotals, 'error_logs', 'records')).toEqual([[1, 2]]);
+  expect(cells(chosen.metrics, 'service_name', 'points', 'latest')).toEqual([['zz-late', 2, expect.stringMatching(/^2026-10-20T05:00:00/)]]);
+  expect(chosen.totals.state).toBe('empty');
 });
 
 /** An assistant whose upstream reports five input and three output tokens, except for `gpt-4o-nano`, which reports no usage. */

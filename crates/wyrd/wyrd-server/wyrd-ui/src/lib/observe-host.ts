@@ -4,8 +4,20 @@
  * it, writes it, names the shared loader inputs the server loads run, and
  * maps each component intent to the next URL.
  */
+import type { CreateAnalyticsAssetRequest } from 'wyrd-ai';
 import type { ActionIntent, QueryParam } from 'wyrd-ai-ui';
-import { MAX_GROUP_KEYS, METRIC_AGGREGATIONS, SIGNALS, signalColumns, sortColumns, type ListSort, type MetricAggregation, type MetricInput } from 'wyrd-ai-ui/loaders';
+import {
+  MAX_GROUP_KEYS,
+  METRIC_AGGREGATIONS,
+  SIGNALS,
+  overviewQueries,
+  signalColumns,
+  sortColumns,
+  type AbsoluteRange,
+  type ListSort,
+  type MetricAggregation,
+  type MetricInput
+} from 'wyrd-ai-ui/loaders';
 
 /** The Observe signals the host offers. */
 export const OBSERVE_SIGNALS = ['traces', 'logs', 'metrics'] as const;
@@ -301,4 +313,127 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
     default:
       return { unavailable: `Observe does not offer ${intent.name} yet` };
   }
+}
+
+/** The Overview's range presets; the first page of Observe defaults to the last day. */
+export const OVERVIEW_PRESETS = ['1h', '6h', '24h', '7d'] as const;
+/** The Overview's default preset. */
+const OVERVIEW_DEFAULT = '24h';
+/** The selection columns the Overview carries into a signal's WHERE. */
+const OVERVIEW_COLUMNS = { service: 'service_name', environment: 'deployment_environment' } as const;
+
+/**
+ * The Overview's selection, as its URL holds it: a preset or an absolute
+ * range, and at most one Service and one environment.
+ */
+export interface OverviewState {
+  readonly last: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly service?: string;
+  readonly environment?: string;
+}
+
+/** The state without its absent fields, so equal selections compare equal. */
+function present(state: OverviewState): OverviewState {
+  return Object.fromEntries(Object.entries(state).filter(([, value]) => value !== undefined)) as unknown as OverviewState;
+}
+
+/**
+ * Read the Overview's selection. An unknown preset falls back to the last
+ * day; an absolute range needs both bounds; the range schema validates them.
+ */
+export function readOverview(params: Params): OverviewState {
+  const from = params.get('from') ?? undefined;
+  const to = params.get('to') ?? undefined;
+  const absolute = from !== undefined && to !== undefined;
+  return present({
+    last: OVERVIEW_PRESETS.find((each) => each === params.get('last')) ?? OVERVIEW_DEFAULT,
+    from: absolute ? from : undefined,
+    to: absolute ? to : undefined,
+    service: params.get('service') || undefined,
+    environment: params.get('environment') || undefined
+  });
+}
+
+/** Write the Overview's selection, omitting defaults so links stay short. */
+export function writeOverview(state: OverviewState): URLSearchParams {
+  const params = new URLSearchParams();
+  if (state.last !== OVERVIEW_DEFAULT) params.set('last', state.last);
+  if (state.from !== undefined && state.to !== undefined) {
+    params.set('from', state.from);
+    params.set('to', state.to);
+  }
+  if (state.service) params.set('service', state.service);
+  if (state.environment) params.set('environment', state.environment);
+  return params;
+}
+
+/**
+ * The signal page an Overview link opens: the Overview's resolved range as
+ * absolute bounds, its preset as the range Reset returns to, and its Service
+ * and environment as WHERE clauses before the link's own.
+ */
+export function fromOverview(state: OverviewState, range: { from: string; to: string }, signal: ObserveState['signal'], where: readonly HostFilter[] = []): ObserveState {
+  const selected = (Object.keys(OVERVIEW_COLUMNS) as (keyof typeof OVERVIEW_COLUMNS)[]).flatMap((key) => (state[key] ? [{ column: OVERVIEW_COLUMNS[key], value: state[key] }] : []));
+  return { ...readState(new URLSearchParams()), signal, last: state.last, from: range.from, to: range.to, where: [...selected, ...where] };
+}
+
+/**
+ * The Overview a signal page returns to: its range, and the Service and
+ * environment its WHERE selects by one equality clause each. A preset the
+ * Overview does not offer falls back to its default.
+ */
+export function toOverview(state: ObserveState): OverviewState {
+  const value = (column: string) => {
+    const chosen = state.where.filter((each) => each.column === column && !each.not && typeof each.value === 'string');
+    return chosen.length === 1 ? String(chosen[0].value) : undefined;
+  };
+  return present({
+    last: OVERVIEW_PRESETS.find((each) => each === state.last) ?? OVERVIEW_DEFAULT,
+    from: state.from,
+    to: state.to,
+    service: value(OVERVIEW_COLUMNS.service),
+    environment: value(OVERVIEW_COLUMNS.environment)
+  });
+}
+
+/** The Overview trends a saved copy places, left to right: id, title, visualization and unit. */
+const OVERVIEW_TRENDS = [
+  { id: 'requests', title: 'Requests', visualization: { type: 'timeseries', x: 'at', y: ['requests'], series: 'environment' }, unit: 'spans' },
+  { id: 'errorRate', title: 'Error rate', visualization: { type: 'timeseries', x: 'at', y: ['error_rate'] }, unit: '%' },
+  { id: 'latency', title: 'Latency', visualization: { type: 'timeseries', x: 'at', y: ['p50', 'p95'] }, unit: 'ms' }
+] as const;
+
+/**
+ * The private dashboard "Save as dashboard" creates from the Overview at
+ * `state`: its three trends side by side, each an inline chart of the
+ * trend's own portable SQL. The SQL binds the range and the bucket as the
+ * dashboard resolves them, then the selected Service and environment as
+ * `service` and `environment` variables defaulting to the selection, so the
+ * copy opens on what the reader saw and stays editable. The built-in
+ * Overview is never changed.
+ */
+export function overviewDashboard(state: OverviewState, range: AbsoluteRange): CreateAnalyticsAssetRequest {
+  const chosen = (['service', 'environment'] as const).flatMap((name) => (state[name] ? [{ name, value_type: 'string' as const, default: state[name] }] : []));
+  // The bound values do not change the SQL text: only the dashboard's own range, bucket and variables reach it.
+  const { charts } = overviewQueries({ service: state.service, environment: state.environment }, range, '1 hour');
+  const parameters = [{ binding: 'range_start' as const }, { binding: 'range_end' as const }, { binding: 'bucket' as const }, ...chosen.map((variable) => ({ binding: 'variable' as const, ...variable }))];
+  const named = [state.service, state.environment].filter(Boolean).join(' · ');
+  return {
+    title: named ? `Observe Overview · ${named}` : 'Observe Overview',
+    definition: {
+      kind: 'dashboard',
+      spec: {
+        default_range: state.from !== undefined && state.to !== undefined ? { from: state.from, to: state.to } : { last: state.last },
+        variables: chosen,
+        panels: OVERVIEW_TRENDS.map((trend, at) => ({
+          id: trend.id.toLowerCase(),
+          title: trend.title,
+          layout: { x: at * 4, y: 0, w: 4, h: 6 },
+          chart: { inline: { visualization: trend.visualization, unit: trend.unit, query: { inline: { sql: charts[trend.id].sql, parameters } } } }
+        }))
+      }
+    }
+  };
 }

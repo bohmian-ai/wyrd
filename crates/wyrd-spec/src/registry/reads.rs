@@ -52,6 +52,11 @@ pub struct CardSummary {
     /// Optional BLAKE3-hex artifact hash.
     #[serde(default)]
     pub artifact_hash: Option<String>,
+    /// A Service Card's `spec.description`, projected so a list can name
+    /// what each Service is without reading every Card; `None` for every
+    /// other kind and for a Service without one.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Lifecycle status.
     pub status: CardLifecycleStatus,
     /// Creation time.

@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { bucketFor, loadExecution } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtClock, fmtMoney, fmtSeconds, fmtWhen } from '$lib/gateway';
-import { declarePolicy, exportOtlp, nanos, seedSignals } from '$lib/ui-signals.integration';
+import { OVERVIEW_RANGE, declarePolicy, exportOtlp, nanos, seedOverview, seedSignals } from '$lib/ui-signals.integration';
 import { startFakeGoogle } from '$lib/fake-google.integration';
 import type { ChartDefinition, Dashboard } from '$lib/dashboards-host';
 
@@ -241,7 +241,9 @@ test('authenticated traces and spans', async ({ ui }) => {
   // The rail links Observe and Verify; Traces is the default signal; the undelivered Ask stays visible and disabled.
   const rail = page.getByRole('navigation', { name: 'Destinations' });
   await rail.getByRole('link', { name: 'Observe' }).click();
-  await page.waitForURL(observe);
+  await page.waitForURL(`${observe}/overview`);
+  await page.getByTestId('observe-tabs').getByRole('link', { name: 'Traces' }).click();
+  await page.waitForURL((url) => url.pathname === new URL(observe).pathname);
   await expect.poll(() => signals.getByRole('link', { name: 'Traces' }).getAttribute('aria-current')).toBe('page');
   expect(await rail.getByRole('link', { name: 'Verify' }).getAttribute('href')).toBe(`/t/${TENANT}/verify`);
   expect(await page.getByRole('button', { name: /Find or ask/ }).isDisabled()).toBe(true);
@@ -737,6 +739,187 @@ const boxes = async (locator: ReturnType<Page['locator']>) =>
 const computed = (locator: ReturnType<Page['locator']>, property: string) =>
   locator.evaluateAll((elements, name) => elements.map((element) => getComputedStyle(element).getPropertyValue(name)), property);
 
+test('Observe Overview investigates one population and opens each signal with its context', async ({ server, ui }) => {
+  const tenant = 'ui-overview';
+  const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
+  await seedOverview(server, adminKey);
+  await (await Cards.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) })).declareFromPath(fixture('cards/ui_cards/checkout-service.yaml'));
+  const page = await signIn(ui.browser, ui.base, tenant, adminKey);
+  const base = `/t/${tenant}`;
+  const range = `from=${encodeURIComponent(OVERVIEW_RANGE.from)}&to=${encodeURIComponent(OVERVIEW_RANGE.to)}`;
+  const overview = `${ui.base}${base}/observe/overview?${range}`;
+  const stat = (name: string) => page.getByTestId(`stat-${name}`).locator('.v');
+  const search = () => Object.fromEntries(new URL(page.url()).searchParams);
+
+  // the rail's Observe opens the Overview; the obsolete GenAI tab is gone.
+  const rail = page.getByRole('navigation', { name: 'Destinations' });
+  expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('href')).toBe(`${base}/observe/overview`);
+  await rail.getByRole('link', { name: 'Observe' }).click();
+  await page.waitForURL(`${ui.base}${base}/observe/overview`);
+  expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('aria-current')).toBe('page');
+  const tabs = page.getByTestId('observe-tabs');
+  expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces', 'Dashboards']);
+
+  // ten observed roots over the seeded range, pooled latency, and the population and sampling named.
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
+  expect(await stat('errors').textContent()).toBe('20%');
+  expect(await page.getByTestId('observe-population').textContent()).toMatch(/root spans.*sampled/s);
+  expect(await page.getByTestId('observe-population').textContent()).toContain('ledger and meter send no traces');
+  expect(await page.locator('tr[data-service="ledger"]').textContent()).toContain('No traces');
+
+  // A chart opens its own SQL and binds in Query, and Back returns to the Overview.
+  const requestsChart = page.getByRole('region', { name: 'Requests', exact: true });
+  // The mock's trend: a 140px plot with a unit, value and time axes, and each series' latest value.
+  expect(await requestsChart.locator('text.unit').textContent()).toBe('spans');
+  expect(Math.round((await requestsChart.locator('svg.plot').boundingBox())!.height)).toBe(140);
+  expect(await requestsChart.locator('ul.latest li').count()).toBeGreaterThan(0);
+  await requestsChart.getByRole('button', { name: /Open in Query/ }).click();
+  await page.waitForURL(/\/query\?/);
+  expect(await page.getByRole('textbox', { name: 'SQL' }).inputValue()).toContain('parent_span_id IS NULL');
+  expect(await page.getByLabel('Bind $1', { exact: true }).inputValue()).toBe(OVERVIEW_RANGE.from);
+  await page.getByRole('button', { name: '▶ Run ⌘↵' }).click();
+  await expect.poll(() => page.getByRole('status').textContent()).toMatch(/success · 2 rows/);
+  await page.getByRole('link', { name: '← Back' }).click();
+  await page.waitForURL(overview);
+  // Brushing a chart narrows every section to the brushed range, in the URL.
+  const plot = requestsChart.locator('svg.plot').first();
+  await expect.poll(() => plot.count(), { timeout: 30_000 }).toBe(1);
+  const box = (await plot.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(() => new URL(page.url()).searchParams.get('from')).not.toBe(OVERVIEW_RANGE.from);
+  expect(new URL(page.url()).pathname).toBe(`${base}/observe/overview`);
+  await page.goBack();
+  await page.waitForURL(overview);
+
+  // Environment and Service selections live in the URL; reload and Back keep each step.
+  await page.getByLabel('Environment', { exact: true }).selectOption('staging');
+  await page.waitForURL((url) => url.searchParams.get('environment') === 'staging');
+  await expect.poll(() => stat('requests').textContent()).toBe('1');
+  await page.reload();
+  await expect.poll(() => stat('requests').textContent()).toBe('1');
+  expect(await page.getByLabel('Environment', { exact: true }).inputValue()).toBe('staging');
+  await page.goBack();
+  await page.waitForURL((url) => !url.searchParams.has('environment'));
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  await page.getByLabel('Service', { exact: true }).selectOption('inventory');
+  await page.waitForURL((url) => url.searchParams.get('service') === 'inventory');
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.goBack();
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+
+  // A range preset changes every section's range and keeps the selection.
+  await page.getByLabel('Service', { exact: true }).selectOption('checkout');
+  await page.waitForURL((url) => url.searchParams.get('service') === 'checkout');
+  await page.getByRole('navigation', { name: 'Range' }).getByRole('link', { name: '7d' }).click();
+  await page.waitForURL((url) => url.searchParams.get('last') === '7d' && !url.searchParams.has('from'));
+  expect(search().service).toBe('checkout');
+  await page.goBack();
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+
+  // Each signal link opens the existing page over the same range, Service and environment.
+  const row = page.locator('tr[data-service="checkout"][data-env="production"]');
+  await row.getByTestId('open-traces').click();
+  await page.waitForURL((url) => url.pathname === `${base}/observe` && url.searchParams.has('where'));
+  expect(search()).toMatchObject({ from: OVERVIEW_RANGE.from, to: OVERVIEW_RANGE.to });
+  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'checkout' }, { column: 'deployment_environment', value: 'production' }]);
+  await expect.poll(() => page.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
+  const signals = page.getByRole('navigation', { name: 'Signal' });
+  expect(await signals.getByText('GenAI').count()).toBe(0);
+  // The signal page's Overview tab returns with the same context.
+  await signals.getByRole('link', { name: 'Overview' }).click();
+  await page.waitForURL((url) => url.pathname === `${base}/observe/overview`);
+  expect(search()).toMatchObject({ from: OVERVIEW_RANGE.from, to: OVERVIEW_RANGE.to, service: 'checkout', environment: 'production' });
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  await page.locator('tr[data-service="ledger"]').getByTestId('open-logs').click();
+  await page.waitForURL((url) => url.searchParams.get('signal') === 'logs');
+  await expect.poll(() => page.locator('[data-panel="list"]').textContent(), { timeout: 30_000 }).toContain('ERROR');
+  await page.goBack();
+  await page.locator('tr[data-service="meter"]').getByTestId('open-metrics').click();
+  await page.waitForURL((url) => url.searchParams.get('signal') === 'metrics');
+  expect(JSON.parse(search().where)).toEqual([{ column: 'service_name', value: 'meter' }, { column: 'deployment_environment', value: 'production' }]);
+  await page.goBack();
+  // A recent failure opens its exact trace; a Service opens its exact Service Card version.
+  await page.getByTestId('failure-trace').first().click();
+  await page.waitForURL((url) => url.searchParams.get('trace') === `${'e'.repeat(30)}09`);
+  await expect.poll(() => page.getByRole('dialog').textContent(), { timeout: 30_000 }).toContain('POST /checkout');
+  await page.goBack();
+  expect(await row.getByTestId('service-link').getAttribute('href')).toBe(`${base}/cards/detail?kind=Service&name=checkout&version=1.0.0`);
+  // The registered Service names what it is beside its version, from the same page of Service Cards.
+  expect(await row.getByTestId('service-what').textContent()).toBe('Checkout API · 1.0.0');
+
+  // Save as dashboard persists an editable copy through the shared analytics API; the built-in Overview is unchanged.
+  const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
+  const owned = async () => (await analytics.list({ kind: 'dashboard' })).assets.map((each) => each.id);
+  expect(await owned()).toEqual([]);
+  await page.goto(`${overview}&service=checkout&environment=production`);
+  await expect.poll(() => stat('requests').textContent()).toBe('9');
+  await page.getByTestId('save-dashboard').click();
+  await page.waitForURL((url) => url.pathname.startsWith(`${base}/observe/dashboards/`) && url.searchParams.get('edit') === '1');
+  const copyId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
+  expect(await owned()).toEqual([copyId]);
+  const copy = await analytics.get(copyId);
+  expect([copy.title, copy.revision, copy.summary.access.edit]).toEqual(['Observe Overview · checkout · production', 1, true]);
+  const spec = copy.definition.kind === 'dashboard' ? copy.definition.spec : undefined;
+  expect(spec?.panels.map((panel) => panel.title)).toEqual(['Requests', 'Error rate', 'Latency']);
+  expect(spec?.variables?.map((variable) => [variable.name, variable.default])).toEqual([['service', 'checkout'], ['environment', 'production']]);
+  expect('from' in spec!.default_range && [Date.parse(spec!.default_range.from), Date.parse(spec!.default_range.to)]).toEqual([Date.parse(OVERVIEW_RANGE.from), Date.parse(OVERVIEW_RANGE.to)]);
+  // The viewer's execution of the persisted copy counts the same population the Overview showed.
+  const executed = await analytics.executeDashboard(copyId);
+  const requestsRun = executed.panels.find((panel) => panel.id === 'requests')!;
+  expect(requestsRun.outcome.state).toBe('populated');
+  const rowsOf = (run: typeof requestsRun) => (run.outcome.state === 'populated' ? (run.outcome.result as unknown as { columns: { name: string }[]; rows: unknown[][] }) : { columns: [], rows: [] });
+  const counted = rowsOf(requestsRun);
+  const at = counted.columns.findIndex((column) => column.name === 'requests');
+  expect(counted.rows.reduce((sum, row) => sum + Number(row[at]), 0)).toBe(9);
+  expect(executed.panels.map((panel) => panel.outcome.state)).toEqual(['populated', 'populated', 'populated']);
+  // The copy opens in the browser with its three panels drawn, and an edit saves a new revision of it alone.
+  await page.getByRole('application', { name: /^Requests: / }).waitFor({ timeout: 30_000 });
+  await page.getByLabel('Name').fill('Checkout in production');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForURL((url) => !url.searchParams.has('edit'));
+  await page.getByRole('heading', { name: 'Checkout in production' }).waitFor();
+  expect([(await analytics.get(copyId)).revision, (await analytics.get(copyId)).title]).toEqual([2, 'Checkout in production']);
+  await page.goto(overview);
+  await expect.poll(() => stat('requests').textContent()).toBe('10');
+  expect(await page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
+  expect(await owned()).toEqual([copyId]);
+
+  // a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
+  const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
+  // Scoped keys live in the fixture tenant, whose own signals sit outside the seeded Overview range.
+  await seedOverview(server, server.apiKey);
+  const reader = await signIn(ui.browser, ui.base, server.tenantSlug, server.scopedApiKey('ui_overview_traces', [tracesOnly]));
+  await reader.goto(`${ui.base}/t/${server.tenantSlug}/observe/overview?${range}`);
+  await expect.poll(() => reader.getByTestId('stat-requests').locator('.v').textContent(), { timeout: 30_000 }).toBe('10');
+  expect(await reader.getByTestId('stat-logs').textContent()).toMatch(/not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/is);
+  const coverage = reader.getByTestId('observe-coverage');
+  expect(await coverage.locator('tr[data-signal="logs"]').textContent()).toContain('Not readable');
+  expect(await coverage.locator('tr[data-signal="metrics"]').textContent()).toContain('Not readable');
+  expect(await coverage.locator('tr[data-signal="traces"]').textContent()).toContain('3 of 3');
+  await reader.context().close();
+
+  // both modes at every agreed width keep the composition inside the viewport.
+  for (const mode of ['light', 'dark'] as const) {
+    await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: ui.base }]);
+    for (const width of [320, 390, 768, 1000, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(overview);
+      await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
+      expect(await page.locator('.app-root').getAttribute('data-mode')).toBe(mode);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${mode} ${width}`).toBeLessThanOrEqual(width);
+      for (const region of ['Services', 'Signal coverage']) expect(await page.getByRole('region', { name: region, exact: true }).isVisible()).toBe(true);
+      if (process.env.WYRD_UI_CAPTURE_DIR) await page.screenshot({ path: join(process.env.WYRD_UI_CAPTURE_DIR, `overview-${mode}-${width}.png`), fullPage: true });
+    }
+  }
+  await page.context().close();
+});
+
 test('observe boards match approved canvas', async ({ server, ui }) => {
   // Two recorded services on one gauge, so the Metrics board plots the first two series roles.
   await exportOtlp(server, ui.adminKey, '/v1/metrics', {
@@ -1053,11 +1236,13 @@ test('Observe reads support once per population, stops it when superseded or lef
     const ended = (answers: readonly HeldAnswer[]) => Promise.all(answers.map((answer) => answer.ended));
 
     // The first HTML carries every section, read beside the list.
+    // Sign-in lands on Home, whose own grouped reads are not Observe's.
+    const landed = gate.supporting();
     await page.goto(observe);
     await expect.poll(() => facets.textContent(), { timeout: 30_000 }).toContain('ui-worker');
     expect([await rows.count(), reads]).toEqual([50, []]);
     // Traces support is three grouped queries per population.
-    const population = gate.supporting();
+    const population = gate.supporting() - landed;
     expect(population).toBe(3);
     const counts = await facets.textContent();
 
@@ -1071,7 +1256,7 @@ test('Observe reads support once per population, stops it when superseded or lef
     await page.locator('.listbar label input:checked').last().uncheck();
     await expect.poll(query).toHaveProperty('columns');
     await expect.poll(() => rows.count()).toBe(50);
-    expect([reads, gate.supporting(), await facets.textContent(), await overview.getByRole('region').count()]).toEqual([[], population, counts, 3]);
+    expect([reads, gate.supporting(), await facets.textContent(), await overview.getByRole('region').count()]).toEqual([[], landed + population, counts, 3]);
 
     // A range change is another population: its list is shown at once and its support is read once, after the list.
     gate.hold(true);
@@ -1405,9 +1590,9 @@ test('authenticated card browsing and prompt comparison', async ({ ui }) => {
   const related = page.getByRole('region', { name: 'Relationships', exact: true });
   await related.getByRole('button', { name: `references Prompt/${prompt.name}@1.1.0#${prompt.uid}` }).click();
   await expect.poll(() => new URL(page.url()).searchParams.get('uid')).toBe(prompt.uid);
-  // A file-carrying Card lists what registration recorded.
-  await page.goto(`${ui.base}/t/${TENANT}/cards/detail?kind=Model&name=${model.name}&version=${model.version}&tab=files`);
-  await expect.poll(() => page.getByRole('region', { name: 'Files', exact: true }).textContent()).toContain('support-model.bin');
+  // A file-carrying Model's overview lists what registration recorded.
+  await page.goto(`${ui.base}/t/${TENANT}/cards/detail?kind=Model&name=${model.name}&version=${model.version}`);
+  await expect.poll(() => page.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('support-model.bin');
 
   // An invalid identity is a validation error, an absent version not found, and another tenant's Card absent; none falls back to latest.
   const detail = `${ui.base}/t/${TENANT}/cards/detail`;
@@ -2139,8 +2324,12 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     const narrowed = page.url();
     // Leaving while it is read closes its upstream queries too.
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    // The Overview it opens reads grouped queries of its own; the gate lets those through.
+    gate.hold(false);
+    for (const answer of gate.held.slice(2 * population)) answer.release();
     await page.waitForURL(/\/observe/);
     expect(await ended(gate.held.slice(population, 2 * population))).toEqual(Array(population).fill('abandoned'));
+    gate.hold(true);
     // Back to that filter: nothing settled for it, so its list is shown with its support explicitly loading, until it settles.
     await page.goBack();
     await page.waitForURL(narrowed);
@@ -2180,9 +2369,10 @@ judged('the Verify dashboard filters, groups, brushes, pages, opens an execution
     expect(kinds(gate.held.slice(2))).toEqual(['cards', 'sql']);
     await expect.poll(() => Promise.all(gate.held.slice(0, 2).map(outcome))).toEqual(['abandoned', 'abandoned']);
     await page.getByRole('navigation', { name: 'Destinations' }).getByRole('link', { name: 'Observe' }).click();
+    gate.hold(false);
+    for (const answer of gate.held.slice(4)) answer.release();
     await page.waitForURL(/\/observe/);
     await expect.poll(() => Promise.all(gate.held.slice(2, 4).map(outcome))).toEqual(['abandoned', 'abandoned']);
-    gate.hold(false);
     for (const answer of gate.held) answer.release();
 
     // Live waits for its support before its next refresh, and stops when paused or left.
@@ -2362,8 +2552,8 @@ base('development environment lifecycle', { timeout: 2_400_000 }, async () => {
     await page.waitForURL((url) => url.pathname === '/t/dev/cards/detail' && url.searchParams.get('version') === '1.1.0');
     await expect.poll(() => page.getByRole('region', { name: 'Used by', exact: true }).textContent()).toContain('reply-agent@1.0.0');
     expect(await page.getByRole('note', { name: 'Changes', exact: true }).textContent()).toContain('Changed from v1.0.0');
-    await page.goto('http://127.0.0.1:3000/t/dev/cards/detail?kind=Model&name=support-model&version=1.0.0&tab=files');
-    await expect.poll(() => page.getByRole('region', { name: 'Files', exact: true }).textContent()).toContain('support-model.bin');
+    await page.goto('http://127.0.0.1:3000/t/dev/cards/detail?kind=Model&name=support-model&version=1.0.0');
+    await expect.poll(() => page.getByRole('region', { name: /^Artifacts/ }).textContent()).toContain('support-model.bin');
 
     // The running app answers one question and queues a real `follows-policy` check; that execution opens by its exact URL with recorded state, its Verifier and its graph.
     const asked = await fetch('http://127.0.0.1:8000/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: 'When will my order ship?', order_id: 'A-1001' }) });

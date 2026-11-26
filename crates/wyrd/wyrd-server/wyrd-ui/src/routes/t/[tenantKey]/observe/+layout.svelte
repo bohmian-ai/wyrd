@@ -17,7 +17,7 @@
   import { Chart, Drawer, EmptyState, FacetRail, RecordTable, fmtDuration, fmtNumber, type ActionIntent, type ActionState, type Problem } from 'wyrd-ai-ui';
   import { MAX_GROUP_KEYS, METRIC_AGGREGATIONS, METRIC_GROUP_KEYS, METRIC_NAMES, SIGNALS, columnLabel, validateIntent, type ComponentName } from 'wyrd-ai-ui/loaders';
   import TimePicker, { type PickedRange, type Zone } from '$lib/TimePicker.svelte';
-  import { PRESETS, appliedRange, closed, groupColumns, moved, population, readState, selectedMetric, step, writeState, zoomed, type HostFilter, type ObserveState } from '$lib/observe-host';
+  import { PRESETS, appliedRange, closed, groupColumns, moved, population, readState, selectedMetric, step, toOverview, writeOverview, writeState, zoomed, type HostFilter, type ObserveState } from '$lib/observe-host';
   import { Streamed } from '$lib/streamed.svelte';
   import Updating from '$lib/Updating.svelte';
   import type { LayoutProps } from './$types';
@@ -231,13 +231,12 @@
 <header class="top">
   <p class="crumbs"><span>{data.tenant.name}</span> / <span>Observe</span> / <strong>{LABELS[current.signal]}</strong></p>
   <nav class="tabs" aria-label="Signal">
-    <span aria-disabled="true" title="Overview is not available yet">Overview</span>
+    <a href="{base}/observe/overview?{writeOverview(toOverview(current))}">Overview</a>
     {#each TABS as signal (signal)}
       <a href={href(onSignal(signal))} aria-current={current.signal === signal ? 'page' : undefined}>{LABELS[signal]}</a>
     {/each}
     <a href="{base}/rum">Browser</a>
     <a href="{base}/observe/dashboards">Dashboards</a>
-    <span aria-disabled="true" title="GenAI is not available yet">GenAI</span>
   </nav>
 </header>
 
@@ -554,8 +553,7 @@
     max-width: 100%;
     overflow-x: auto;
   }
-  .tabs a,
-  .tabs span {
+  .tabs a {
     display: flex;
     align-items: center;
     padding: 0 14px;

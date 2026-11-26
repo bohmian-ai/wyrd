@@ -1425,6 +1425,12 @@ export interface CardSummary {
    */
   readonly created_at: string;
   /**
+   * A Service Card's `spec.description`, projected so a list can name
+   * what each Service is without reading every Card; `None` for every
+   * other kind and for a Service without one.
+   */
+  readonly description: string | null;
+  /**
    * Card kind.
    */
   readonly kind: CardKind;

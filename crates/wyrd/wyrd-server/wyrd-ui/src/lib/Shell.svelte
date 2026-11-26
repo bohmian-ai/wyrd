@@ -10,6 +10,8 @@
   export interface Destination {
     readonly label: string;
     readonly href?: string;
+    /** The path prefix the destination is current under, when wider than `href`. */
+    readonly section?: string;
     readonly icon: string;
   }
   /** Who is signed in, as the name block shows them: a label, its second line and their own page. */
@@ -67,7 +69,7 @@
         {#if index > 0}<div class="rule" aria-hidden="true"></div>{/if}
         {#each destinations as destination (destination.label)}
           {#if destination.href}
-            <a class="item" href={destination.href} aria-current={current(destination.href) ? 'page' : undefined} title={destination.label}>
+            <a class="item" href={destination.href} aria-current={current(destination.section ?? destination.href) ? 'page' : undefined} title={destination.label}>
               <Icon d={destination.icon} />
               <span class="label">{destination.label}</span>
             </a>

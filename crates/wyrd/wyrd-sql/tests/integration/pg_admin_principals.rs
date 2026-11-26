@@ -778,9 +778,15 @@ mod pg_tests {
         let permissions = serde_json::json!([]);
 
         let mut conn = fixture.tenant_conn_for(tenant_b).await.expect("B opens");
-        insert_role(&mut conn, Uuid::now_v7(), "rls-probe", &permissions, false)
-            .await
-            .expect("B role inserts");
+        insert_role(
+            &mut conn,
+            Uuid::now_v7(),
+            &wyrd_runtime::RoleRef::new("rls_probe").expect("the probe name is valid"),
+            &permissions,
+            false,
+        )
+        .await
+        .expect("B role inserts");
         conn.commit().await.expect("B commits");
 
         let mut conn = fixture.tenant_conn_for(tenant_a).await.expect("A opens");
@@ -809,10 +815,16 @@ mod pg_tests {
         insert_user(&mut conn, user, Some("rls@example.test"), "oidc", None)
             .await
             .expect("A user inserts");
-        insert_role(&mut conn, role_a, "rls-probe", &permissions, false)
-            .await
-            .expect("A role inserts");
-        replace_idp_user_bindings(&mut conn, user, &["rls-probe"])
+        insert_role(
+            &mut conn,
+            role_a,
+            &wyrd_runtime::RoleRef::new("rls_probe").expect("the probe name is valid"),
+            &permissions,
+            false,
+        )
+        .await
+        .expect("A role inserts");
+        replace_idp_user_bindings(&mut conn, user, &["rls_probe"])
             .await
             .expect("A replaces roles against its own role");
         assert_eq!(
@@ -1282,7 +1294,7 @@ mod pg_tests {
         insert_role(
             &mut conn,
             role,
-            "holder-probe",
+            &wyrd_runtime::RoleRef::new("holder_probe").expect("the probe name is valid"),
             &serde_json::json!([]),
             false,
         )
@@ -1368,7 +1380,7 @@ mod pg_tests {
         insert_role(
             &mut conn,
             b_role,
-            "holder-probe",
+            &wyrd_runtime::RoleRef::new("holder_probe").expect("the probe name is valid"),
             &serde_json::json!([]),
             false,
         )
@@ -1391,7 +1403,7 @@ mod pg_tests {
 
         let mut conn = fixture.tenant_conn().await.expect("A reopens");
         let holders = PrincipalFilter {
-            role: Some("holder-probe"),
+            role: Some("holder_probe"),
             ..PrincipalFilter::default()
         };
         let mut seen = Vec::new();
@@ -1433,14 +1445,14 @@ mod pg_tests {
         assert_eq!(
             roles_of(both),
             serde_json::json!([
-                { "role": "holder-probe", "scope": "all" },
-                { "role": "holder-probe", "scope": payments },
+                { "role": "holder_probe", "scope": "all" },
+                { "role": "holder_probe", "scope": payments },
             ]),
             "a direct and a Group grant are both listed with their scopes"
         );
         assert_eq!(
             roles_of(grouped),
-            serde_json::json!([{ "role": "holder-probe", "scope": "all" }])
+            serde_json::json!([{ "role": "holder_probe", "scope": "all" }])
         );
 
         let services = count_assignable_principals(
@@ -1470,7 +1482,7 @@ mod pg_tests {
 
         let probe = |rows: Vec<wyrd_sql::queries::auth::RoleListRow>| {
             rows.into_iter()
-                .find(|row| row.name == "holder-probe")
+                .find(|row| row.name == "holder_probe")
                 .expect("probe role listed")
         };
         let listed = probe(list_roles(&mut conn).await.expect("roles list"));

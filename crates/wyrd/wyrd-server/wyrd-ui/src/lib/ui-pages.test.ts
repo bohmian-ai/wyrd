@@ -1706,6 +1706,320 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
   expect(within(region).getByRole('table')).toHaveTextContent('key_unavailable');
 });
 
+import { overviewExecutor } from '$lib/ui-fixtures';
+import { Chart, type QueryResult } from 'wyrd-ai-ui';
+import { fromOverview, readOverview, toOverview, writeOverview } from '$lib/observe-host';
+import { load as loadOverview } from '../routes/t/[tenantKey]/observe/overview/+page.server';
+import OverviewPage from '../routes/t/[tenantKey]/observe/overview/+page@[tenantKey].svelte';
+
+test('the Overview selection lives in the URL and opens each signal over the same population', () => {
+  // The default is the last 24 hours, all Services and environments; defaults stay out of the URL.
+  expect(readOverview(new URLSearchParams())).toEqual({ last: '24h' });
+  expect(writeOverview({ last: '24h' }).toString()).toBe('');
+  const chosen = readOverview(new URLSearchParams('last=1h&service=checkout&environment=staging'));
+  expect(chosen).toEqual({ last: '1h', service: 'checkout', environment: 'staging' });
+  expect(Object.fromEntries(writeOverview(chosen))).toEqual({ last: '1h', service: 'checkout', environment: 'staging' });
+  // An unknown preset falls back; an absolute range needs both bounds.
+  expect(readOverview(new URLSearchParams('last=90d&from=2026-10-20T00:00:00Z'))).toEqual({ last: '24h' });
+  expect(readOverview(new URLSearchParams(`from=${RANGE.from}&to=${RANGE.to}`))).toEqual({ last: '24h', from: RANGE.from, to: RANGE.to });
+
+  // A signal opens over the resolved range with the selection as its WHERE, plus the link's own clauses; Reset returns to the preset.
+  const traces = fromOverview(chosen, RANGE, 'traces', [{ column: 'status_code', value: 2 }]);
+  expect(traces).toMatchObject({
+    signal: 'traces',
+    last: '1h',
+    from: RANGE.from,
+    to: RANGE.to,
+    where: [{ column: 'service_name', value: 'checkout' }, { column: 'deployment_environment', value: 'staging' }, { column: 'status_code', value: 2 }]
+  });
+  expect(readState(writeState(traces))).toEqual(traces);
+  // Back to the Overview from a signal keeps its range and its Service and environment clauses.
+  expect(toOverview(traces)).toEqual({ last: '1h', from: RANGE.from, to: RANGE.to, service: 'checkout', environment: 'staging' });
+  expect(toOverview(readState(new URLSearchParams('signal=logs&last=6h')))).toEqual({ last: '6h' });
+  expect(toOverview(readState(new URLSearchParams('last=5m')))).toEqual({ last: '24h' });
+});
+
+test('the Overview trends, freshness and delays follow the approved mock', async () => {
+  const open = async (executor: Executor, search: string) => {
+    host.executor = executor;
+    const data = await loadOverview(asSession(`observe/overview?${search}`));
+    return render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  };
+  const page = await open(overviewExecutor(), `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`);
+  // Each trend is a 140px plot with a unit, five value gridlines and time labels, a key naming each series with its latest value, and Open in Query; no SQL footer.
+  for (const [title, unit, latest] of [['Requests', 'spans', '9'], ['Error rate', '% of spans', 'Error rate11%'], ['Latency', 'seconds', 'p95110 ms']]) {
+    const region = page.getByRole('region', { name: title });
+    expect(region.querySelector('svg.plot')?.getAttribute('viewBox')).toBe('0 0 560 140');
+    expect(region.querySelector('text.unit')).toHaveTextContent(unit);
+    expect(region.querySelectorAll('line.grid')).toHaveLength(5);
+    expect(region.querySelector('ul.latest')).toHaveTextContent(latest);
+    expect(region.querySelector('footer')).toBeNull();
+    await fireEvent.click(within(region).getByRole('button', { name: /Open in Query/ }));
+  }
+  // Open in Query opens the chart's own SQL and binds, returning here.
+  const opened = vi.mocked(goto).mock.calls.at(-1)?.[0] as string;
+  const query = new URL(opened, 'http://ui.test').searchParams;
+  expect(opened.startsWith('/t/acme/query?')).toBe(true);
+  expect(query.get('sql')).toContain('percentile_cont(duration_nano, 0.95)');
+  expect(query.get('sql')).not.toContain('approx_');
+  // The first two series are a solid line with circles, then a 6 4 dash with squares.
+  const keys = [...page.getByRole('region', { name: 'Latency' }).querySelectorAll('ul.latest li')];
+  expect(keys.map((key) => [key.getAttribute('data-series'), key.querySelector('line')?.getAttribute('stroke-dasharray') ?? null, key.querySelector('path')?.getAttribute('d')])).toEqual([
+    ['p50', '', expect.stringContaining('a3,3')],
+    ['p95', '6 4', expect.stringContaining('h6v6')]
+  ]);
+  expect(JSON.parse(query.get('params') ?? '[]')).toContain(RANGE.from);
+  expect(query.has('back')).toBe(true);
+  // An absolute range names both ends; nothing lags, so nothing reads Partial or Delayed.
+  expect(page.getByTestId('observe-freshness')).toHaveTextContent('2026-10-20 00:00 to 2026-10-21 00:00 UTC');
+  expect(page.queryByTestId('observe-partial')).toBeNull();
+  page.unmount();
+
+  // A live preset whose traces lag the other signals reads Partial with its note, a Delayed coverage row, and requests "through" the last trace.
+  const late = await open(overviewExecutor({}, false, { traces: '2026-10-20T00:20:00.000000000+00:00' }), 'last=24h');
+  expect(late.getByTestId('observe-freshness')).toHaveTextContent(/Partial\s*Last 24 hours to \d\d:\d\d UTC/);
+  expect(late.getByTestId('observe-partial')).toHaveTextContent('Traces after 00:20 UTC have not arrived yet');
+  expect(late.getByTestId('stat-requests')).toHaveTextContent('Requests · root spans · through 00:20 UTC');
+  expect(within(late.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).toHaveTextContent(/Delayed\s*00:20 UTC/);
+  expect(within(late.getByTestId('observe-coverage')).getByText('Logs').closest('tr')).not.toHaveTextContent('Delayed');
+  late.unmount();
+
+  // A Service whose newest record lags the rest of its signals has stopped: its Last signal is a warning and the note names it.
+  const stopped = await open(overviewExecutor({}, false, { inventory: '2026-10-20T00:10:00.000000000+00:00' }), 'last=24h');
+  const inventory = stopped.container.querySelector('tr[data-service="inventory"]') as HTMLElement;
+  expect(inventory.querySelector('.pill.warn')).toHaveTextContent(/ago/);
+  expect(stopped.container.querySelector('tr[data-service="checkout"] .pill')).toBeNull();
+  expect(stopped.getByTestId('observe-partial')).toHaveTextContent('inventory in production has sent nothing since 00:10 UTC');
+  expect(within(stopped.getByTestId('observe-coverage')).getByText('Traces').closest('tr')).not.toHaveTextContent('Delayed');
+  stopped.unmount();
+});
+
+test('a trend keys five series by the approved marker and dash, the fifth a cross under a 1 3 dash', () => {
+  const environments = ['a', 'b', 'c', 'd', 'e'];
+  const rows = environments.map((environment, at) => ['2026-10-20T01:00:00Z', environment, at + 1]);
+  const trend = render(Chart, {
+    input: { type: 'timeseries', title: 'Requests', sql: 'SELECT 1', x: 'at', y: ['requests'], series: 'environment', range: { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' } },
+    result: { state: 'populated', data: { columns: [{ name: 'at', data_type: 'Utf8' }, { name: 'environment', data_type: 'Utf8' }, { name: 'requests', data_type: 'Int64' }], rows, terminal: { outcome: 'success', row_count: 5, warnings: [] } } },
+    trend: true
+  } as never);
+  const styles = [['', 'a3,3'], ['6 4', 'h6v6'], ['2 3', 'l4,7'], ['9 3 2 3', 'l4,4'], ['1 3', 'l6,6M']];
+  // Each legend key and each plotted line and marker carry their series' pair.
+  const keys = [...trend.container.querySelectorAll('ul.latest li')];
+  expect(keys.map((key) => [key.querySelector('line')?.getAttribute('stroke-dasharray'), key.querySelector('path')?.getAttribute('d')])).toEqual(
+    styles.map(([dash, shape]) => [dash, expect.stringContaining(shape)])
+  );
+  expect([...trend.container.querySelectorAll('svg.plot polyline')].map((line) => line.getAttribute('stroke-dasharray'))).toEqual(styles.map(([dash]) => dash));
+  const markers = [...trend.container.querySelectorAll('svg.plot path.marker')];
+  expect(markers.map((each) => each.getAttribute('d'))).toEqual(styles.map(([, shape]) => expect.stringContaining(shape)));
+  // The cross is stroked, in the plot and in the key, so its two strokes show.
+  expect(markers[4].getAttribute('stroke')).toBe(markers[4].getAttribute('fill'));
+  expect(keys[4].querySelector('path')?.getAttribute('stroke-width')).toBe('1.6');
+  trend.unmount();
+});
+
+test('the Overview spells counts compactly, durations in ms or s, ages to the minute and week-long dates by day', async () => {
+  vi.useFakeTimers({ now: Date.parse('2026-10-20T01:05:00Z'), toFake: ['Date'] });
+  const base = overviewExecutor();
+  // The fixture's figures, scaled: 12,400 requests and error logs, and a 1,230 ms p95.
+  const scaled = (value: QueryResult): QueryResult => {
+    const at = (name: string) => value.columns.findIndex((column) => column.name === name);
+    const [requests, logs, p95] = [at('requests'), at('error_logs'), at('p95')];
+    return { ...value, rows: value.rows.map((row) => row.map((cell, index) => ([requests, logs].includes(index) && cell !== null ? 12_400 : index === p95 && cell !== null ? 1_230 : cell))) };
+  };
+  host.executor = { run: async (batch, signal) => (await base.run(batch, signal)).map((each) => (each.ok && 'columns' in (each.value as object) ? { ...each, value: scaled(each.value as QueryResult) } : each)) as never };
+  const week = { from: '2026-10-13T01:00:00Z', to: '2026-10-20T01:00:00Z' };
+  const data = await loadOverview(asSession(`observe/overview?from=${encodeURIComponent(week.from)}&to=${encodeURIComponent(week.to)}`));
+  const page = render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  expect(page.getByTestId('stat-requests')).toHaveTextContent(/^12\.4k/);
+  expect(page.getByTestId('stat-logs')).toHaveTextContent(/^12\.4k/);
+  expect(page.getByTestId('stat-p95')).toHaveTextContent(/^1\.2 s/);
+  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('110 ms');
+  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('5 min ago');
+  expect(page.getByTestId('observe-failures')).toHaveTextContent('5 min ago · 100 ms');
+  const labels = [...page.getByRole('region', { name: 'Requests' }).querySelectorAll('text.axis:not(.unit)')].map((label) => label.textContent);
+  expect(labels).toContain('13 Oct');
+  expect(labels).toContain('20 Oct');
+  page.unmount();
+  vi.useRealTimers();
+});
+
+test('each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
+  const open = async (executor: Executor, search = `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`) => {
+    host.executor = executor;
+    const data = await loadOverview(asSession(`observe/overview?${search}`));
+    return { data, page: render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never) };
+  };
+  const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
+  const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
+
+  // One load is one batch of five Bifrost reads (roots, Services, logs, metrics, failures; the choices ride on the
+  // per-Service reads), then one page of the listed Services' Cards for the descriptions, never a read per row.
+  const batches: (readonly WireRequest[])[] = [];
+  const counted = overviewExecutor();
+  const described = (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page;
+  expect(batches.map((batch) => batch.length)).toEqual([5, 1]);
+  const bifrost = batches[0].filter((request) => request.op === 'bifrost.query');
+  expect(bifrost).toHaveLength(5);
+  // Every Bifrost read carries the resolved range, so Bifrost prunes to its partitions.
+  expect(bifrost.every((request) => request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
+  // The Card read names the listed exact versions, never their families' histories.
+  expect(batches[1]).toEqual([
+    expect.objectContaining({ op: 'cards.list', kind: 'Service', limit: 4, cursor: null, filter: 'name_version in ["checkout@v1.0.0", "inventory@v3.2.0", "ledger@v0.4.0", "meter@v2.0.0"]' })
+  ]);
+  // A registered Service names what it is beside its version; one without a description shows the version alone.
+  expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
+  expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);
+  described.unmount();
+  // Two hundred listed Services with realistic names overflow the parser's 4096-byte query input, so the Card reads
+  // split greedily into requests that each stay within 4096 bytes and 200 versions, and together name every version.
+  const crowded: (readonly WireRequest[])[] = [];
+  const many = Array.from({ length: 200 }, (_, at) => [1, `payments-reconciliation-worker-${String(at).padStart(3, '0')}`, 'v12.4.1', 'production', 1, 0, 10, RANGE.to]);
+  const crowd = await open({
+    run: async (batch, signal) => {
+      crowded.push(batch);
+      return (await counted.run(batch, signal)).map((each, at) => {
+        const request = batch[at];
+        return request.op === 'bifrost.query' && request.sql.includes('LEFT JOIN') && each.ok ? { ...each, value: { ...(each.value as QueryResult), rows: many } } : each;
+      }) as never;
+    }
+  });
+  const cardReads = crowded[1] as Extract<WireRequest, { op: 'cards.list' }>[];
+  expect(crowded.map((batch) => batch.length)).toEqual([5, 3]);
+  for (const read of cardReads) {
+    expect(new TextEncoder().encode(read.filter ?? '').length).toBeLessThanOrEqual(4096);
+    expect(JSON.parse((read.filter ?? '').replace('name_version in ', ''))).toHaveLength(read.limit ?? 0);
+    expect(read.limit).toBeLessThanOrEqual(200);
+  }
+  expect(cardReads.flatMap((read) => JSON.parse((read.filter ?? '').replace('name_version in ', '')))).toEqual([
+    ...many.map((row) => `${row[1]}@${row[2]}`),
+    'ledger@v0.4.0',
+    'meter@v2.0.0'
+  ]);
+  crowd.page.unmount();
+  // Logs refused and metrics failing leave every trace section working, each with its own state.
+  const partial = await open(overviewExecutor({ logs: denied, metrics: down }));
+  const overview = (partial.data as { overview: Record<string, { state: string }> }).overview;
+  expect([overview.totals.state, overview.services.state, overview.failures.state, overview.logs.state, overview.logTotals.state, overview.metrics.state]).toEqual([
+    'populated', 'populated', 'populated', 'denied', 'denied', 'error'
+  ]);
+  const page = partial.page;
+  expect(page.getByTestId('stat-requests')).toHaveTextContent('9');
+  expect(page.getByTestId('stat-logs')).toHaveTextContent(/not readable/i);
+  expect(page.getByTestId('stat-logs')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
+  expect(page.getByRole('region', { name: 'Requests' })).toBeInTheDocument();
+  const checkout = page.container.querySelector('tr[data-service="checkout"]');
+  expect(checkout).toHaveTextContent('9');
+  expect(within(checkout as HTMLElement).getByText('Not readable')).toBeInTheDocument();
+  const coverage = within(page.getByTestId('observe-coverage'));
+  expect(coverage.getByText('Logs').closest('tr')).toHaveTextContent(/Not readable.*WYRD_VALA_403_QUERY_FORBIDDEN/);
+  expect(coverage.getByText('Metrics').closest('tr')).toHaveTextContent(/Unavailable.*WYRD_SERVER_503_SERVICE_UNAVAILABLE/);
+  expect(page.getByTestId('observe-failures')).toHaveTextContent('failed POST /checkout');
+  page.unmount();
+
+  // A Service that sends no traces reads "No traces", never 0; the population names it.
+  const whole = (await open(overviewExecutor())).page;
+  const ledger = whole.container.querySelector('tr[data-service="ledger"]') as HTMLElement;
+  expect(within(ledger).getByText('No traces')).toBeInTheDocument();
+  expect(within(whole.container.querySelector('tr[data-service="meter"]') as HTMLElement).getByText('No logs')).toBeInTheDocument();
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/root spans/);
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/sampled/);
+  expect(whole.getByTestId('observe-population')).toHaveTextContent(/ledger and meter send no traces/);
+  expect(whole.getByTestId('stat-services')).toHaveTextContent('4');
+  whole.unmount();
+
+  // Nothing readable at all is the unauthorized state; nothing sent is the empty state, not zeros.
+  const none = (await open(overviewExecutor({ traces: denied, logs: denied, metrics: denied }))).page;
+  expect(none.getByTestId('observe-denied')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
+  expect(none.queryByTestId('observe-stats')).toBeNull();
+  none.unmount();
+  batches.length = 0;
+  const empty = (await open({ run: (batch, signal) => (batches.push(batch), overviewExecutor({}, true).run(batch, signal)) })).page;
+  expect(empty.getByTestId('observe-empty')).toBeInTheDocument();
+  expect(empty.queryByTestId('observe-stats')).toBeNull();
+  // No Service is listed, so no Card is read.
+  expect(batches.map((batch) => batch.length)).toEqual([5]);
+  empty.unmount();
+
+  // A store that does not answer offers Try again, which reruns the load under the same URL; once the store is back, results show.
+  const investigation = 'last=1h&service=checkout&environment=production';
+  let recovered = false;
+  const flaky: Executor = { run: (batch, signal) => (recovered ? overviewExecutor() : overviewExecutor({ traces: down, logs: down, metrics: down })).run(batch, signal) };
+  const unavailable = (await open(flaky, investigation)).page;
+  expect(unavailable.getByTestId('observe-error')).toHaveTextContent('WYRD_SERVER_503_SERVICE_UNAVAILABLE');
+  expect(unavailable.queryByTestId('observe-stats')).toBeNull();
+  vi.mocked(invalidateAll).mockClear().mockImplementationOnce(async () => {
+    const again = await loadOverview(asSession(`observe/overview?${investigation}`));
+    await unavailable.rerender({ data: { ...(again as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  });
+  recovered = true;
+  await fireEvent.click(unavailable.getByRole('button', { name: 'Try again' }));
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(unavailable.getByTestId('stat-requests')).toHaveTextContent(/^9/));
+  expect(unavailable.queryByTestId('observe-error')).toBeNull();
+  expect(unavailable.getByLabelText('Service')).toHaveValue('checkout');
+  unavailable.unmount();
+
+  // A malformed range is refused with its stable problem and reads nothing.
+  const reads: WireRequest[] = [];
+  host.executor = { run: (batch) => (reads.push(...batch), Promise.resolve([]) as never) };
+  expect(await loadOverview(asSession('observe/overview?from=2026-10-20T00:00:00Z&to=yesterday'))).toMatchObject({ problem: { code: 'WYRD_SPEC_400_VALIDATION' } });
+  expect(reads).toEqual([]);
+});
+
+import { overviewDashboard } from '$lib/observe-host';
+import { overviewQueries } from 'wyrd-ai-ui/loaders';
+import { actions as overviewActions } from '../routes/t/[tenantKey]/observe/overview/+page.server';
+
+test('Save as dashboard creates one editable copy of the Overview trends and reads no telemetry', async () => {
+  const range = { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' };
+  const state = { last: '24h', ...range, service: 'checkout', environment: 'production' };
+  const copy = overviewDashboard(state, range);
+  const { charts } = overviewQueries({ service: 'checkout', environment: 'production' }, range, '1 hour');
+  expect(copy.title).toBe('Observe Overview · checkout · production');
+  if (copy.definition.kind !== 'dashboard') throw new Error('not a dashboard');
+  const spec = copy.definition.spec;
+  expect(spec.default_range).toEqual(range);
+  expect(spec.variables).toEqual([
+    { name: 'service', value_type: 'string', default: 'checkout' },
+    { name: 'environment', value_type: 'string', default: 'production' }
+  ]);
+  // Each panel is the trend's own SQL: the range and bucket the dashboard resolves, then the selection as variables, one binding per placeholder.
+  expect(spec.panels.map((panel) => [panel.id, panel.title, panel.layout])).toEqual([
+    ['requests', 'Requests', { x: 0, y: 0, w: 4, h: 6 }],
+    ['errorrate', 'Error rate', { x: 4, y: 0, w: 4, h: 6 }],
+    ['latency', 'Latency', { x: 8, y: 0, w: 4, h: 6 }]
+  ]);
+  for (const [panel, chart] of spec.panels.map((panel, at) => [panel, [charts.requests, charts.errorRate, charts.latency][at]] as const)) {
+    if (!('inline' in panel.chart) || !('inline' in panel.chart.inline.query)) throw new Error('not inline');
+    const query = panel.chart.inline.query.inline;
+    expect(query.sql).toBe(chart.sql);
+    expect(query.parameters?.map((each) => ('name' in each ? each.name : each.binding))).toEqual(['range_start', 'range_end', 'bucket', 'service', 'environment']);
+    expect(Math.max(...[...query.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])))).toBe(query.parameters?.length);
+  }
+  // A preset Overview with no selection saves its preset and no variables.
+  const plain = overviewDashboard({ last: '7d' }, range);
+  expect(plain.title).toBe('Observe Overview');
+  expect(plain.definition.kind === 'dashboard' && [plain.definition.spec.default_range, plain.definition.spec.variables]).toEqual([{ last: '7d' }, []]);
+
+  // The action posts the copy once through the shared analytics API, opens it for editing and reads no Bifrost.
+  const posted: [string, string, unknown][] = [];
+  const session = {
+    client: () => {
+      throw new Error('Save as dashboard reads no telemetry');
+    },
+    api: async (method: string, path: string, body?: unknown) => (posted.push([method, path, body]), Response.json({ summary: { id: 'asset-1' } }, { status: 201 }))
+  };
+  const url = new URL(`http://ui.test/t/acme/observe/overview?/save&${new URLSearchParams(state)}`);
+  const event = { locals: { browserSession: session }, url, request: new Request(url, { method: 'POST', body: new FormData() }), setHeaders: () => {} };
+  await expect(overviewActions.save(event as never)).rejects.toMatchObject({ status: 303, location: '/t/acme/observe/dashboards/asset-1?edit=1' });
+  expect(posted).toEqual([['POST', '/analytics/assets', copy]]);
+  // A malformed range is refused before anything is saved.
+  posted.length = 0;
+  const bad = new URL('http://ui.test/t/acme/observe/overview?/save&from=2026-10-20T00:00:00Z&to=yesterday');
+  expect(await overviewActions.save({ ...event, url: bad, request: new Request(bad, { method: 'POST', body: new FormData() }) } as never)).toMatchObject({ status: 400, data: { problem: { code: 'WYRD_SPEC_400_VALIDATION' } } });
+  expect(posted).toEqual([]);
+});
+
 import { EXAMPLES, chartDefinition, queryDefinition, rangeBinds, readQuery, reopened, workbenchReads, writeQuery } from '$lib/query-host';
 import { computeRanking, insights, layout, statistics } from '$lib/query-profile';
 import { actions as queryActions, load as loadQuery } from '../routes/t/[tenantKey]/query/+page.server';

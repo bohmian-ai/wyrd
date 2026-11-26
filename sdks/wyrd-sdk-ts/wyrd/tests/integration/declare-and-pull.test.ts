@@ -114,6 +114,13 @@ test("latest version resolves to the declared card", async ({ cards, desk }) => 
   });
 });
 
+test("a listed Service names its description and other kinds none", async ({ cards, desk: _ }) => {
+  const [service] = (await cards.list({ kind: "Service", name: "support-desk" })).items;
+  const [model] = (await cards.list({ kind: "Model", name: "support-model" })).items;
+  expect(service.description).toBe("Support agent");
+  expect(model.description).toBeNull();
+});
+
 test("flat card identity round trip", async ({ cards, desk }) => {
   const { kind, name, version, uid } = desk.root;
   expect(Object.keys(desk.root).sort()).toEqual(["kind", "name", "uid", "version"]);

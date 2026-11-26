@@ -504,7 +504,7 @@ async fn seed_code_role(tenant: DataTenantId) -> Result<()> {
     wyrd_sql::queries::auth::insert_role(
         &mut conn,
         uuid::Uuid::new_v4(),
-        CODE_ROLE,
+        &wyrd_runtime::RoleRef::new(CODE_ROLE)?,
         &json!([{ "resource": "tool", "action": "invoke" }]),
         false,
     )

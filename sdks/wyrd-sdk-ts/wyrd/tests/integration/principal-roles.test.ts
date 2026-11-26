@@ -162,6 +162,17 @@ test("a role filter pages this tenants holders with their counts", async ({ serv
   }
 });
 
+test("a role name outside the role-name rule is refused wherever a role is created", async ({ server }) => {
+  // Role names are lowercase letters, digits and underscores; a hyphen is refused with its stable code, and nothing is stored.
+  const principals = await Principals.connect();
+  await expect(principals.putRole("ledger-reader", { operations: READS })).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+  expect((await principals.list({ role: "ledger-reader" })).principals).toEqual([]);
+  // The harness seeds roles through the same rule, so it can never store one that API-key sign-in then reads as corrupt.
+  expect(() => server.scopedApiKey("ledger-reader", ["cards:read"])).toThrow(/role name must match/);
+  const key = server.scopedApiKey("ledger_reader_seeded", ["cards:read"]);
+  expect(await WyrdClient.connect({ credential: key }).accessToken()).toEqual(expect.any(String));
+});
+
 test("a role nobody holds lists no one", async () => {
   const nobody = await (await Principals.connect()).list({ role: "no_such_role" });
   expect(nobody.principals).toEqual([]);

@@ -16,7 +16,7 @@
       { label: 'Repositories', href: `${base}/repositories`, icon: ICONS.repositories }
     ],
     [
-      { label: 'Observe', href: `${base}/observe`, icon: ICONS.observe },
+      { label: 'Observe', href: `${base}/observe/overview`, section: `${base}/observe`, icon: ICONS.observe },
       { label: 'Verify', href: `${base}/verify`, icon: ICONS.verify },
       { label: 'Query', href: `${base}/query`, icon: ICONS.query }
     ]

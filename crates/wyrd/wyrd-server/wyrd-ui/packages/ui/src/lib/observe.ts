@@ -1157,6 +1157,299 @@ export async function loadTraceOverview(input: { readonly where?: readonly Filte
   return { spans: chart('spans', spans, reads.spans), errors: chart('errors', spans, reads.spans), duration: chart('duration', roots, reads.roots), totals };
 }
 
+/** The Observe Overview's selection: one range, and optionally one Service and one environment. */
+export interface ObserveOverviewInput {
+  readonly service?: string;
+  readonly environment?: string;
+}
+
+/**
+ * Props of the Observe Overview. Each section loads, fails or is refused on
+ * its own, so a signal the reader cannot read never blanks the others.
+ * `requests`, `errorRate`, `latency`, `totals`, `services` and `failures`
+ * read one population: the deduplicated root spans of the range whose trace
+ * holds a span of the selection. `totals` is `requests, errors, error_rate,
+ * p50_ms, p95_ms` over that whole population, pooled, never a mean of bucket
+ * figures; it is `empty` when no root was observed. Each chart's `executed` is its own
+ * portable SQL, which reproduces exactly what the chart plots, so Open in
+ * Query and a saved copy rerun the chart rather than the shared read. `services` is one row per
+ * `service_name, service_version, deployment_environment` whose spans the
+ * selection holds: the roots of the traces it took part in, `requests,
+ * errors, p95_ms`, and `latest`, its newest span, most errors first. `logs` and `metrics` are the
+ * same rows of the selected log records (`error_logs, records, latest`) and
+ * metric points (`points, latest`); `logTotals` is the selected log records'
+ * `error_logs, records`. `failures` are the newest failed roots. `choices`
+ * are each signal's `service_name, deployment_environment` pairs over the
+ * whole range, whatever the selection, so a selection can always change.
+ */
+export interface ObserveOverviewProps {
+  readonly input: ObserveOverviewInput;
+  readonly range: AbsoluteRange;
+  /** The interval every chart buckets by. */
+  readonly bucket: string;
+  readonly requests: ChartProps;
+  readonly errorRate: ChartProps;
+  readonly latency: ChartProps;
+  readonly totals: Loaded<QueryResult>;
+  readonly services: Loaded<QueryResult>;
+  readonly logs: Loaded<QueryResult>;
+  readonly logTotals: Loaded<QueryResult>;
+  readonly metrics: Loaded<QueryResult>;
+  readonly failures: Loaded<QueryResult>;
+  readonly choices: { readonly traces: Loaded<QueryResult>; readonly logs: Loaded<QueryResult>; readonly metrics: Loaded<QueryResult> };
+  /** Registered Service descriptions by `name@version`; a refused or failed Card read leaves it empty. */
+  readonly descriptions: Readonly<Record<string, string>>;
+  /** Whether a signal observed more Service versions than a section lists, so its rows or choices are the first `OVERVIEW_SERVICES`. */
+  readonly truncated: boolean;
+}
+
+/** Rows a per-Service section reads: 200 shown, the 201st only reports that more exist. */
+export const OVERVIEW_SERVICES = 200;
+/** The server's query parser rejects input past 4096 bytes (`MAX_QUERY_INPUT_LEN` in wyrd-spec's query parser). */
+const MAX_FILTER_BYTES = 4096;
+/** The fixed text of a `name_version in [...]` filter around its quoted identities. */
+const FILTER_FRAME = 'name_version in []';
+/** Failed roots the Overview lists. */
+export const OVERVIEW_FAILURES = 6;
+/** Chart points the Overview keeps a range at or under, so its trends read at a glance. */
+const OVERVIEW_POINTS = 30;
+/** The Overview's bucket intervals, finest first. */
+const OVERVIEW_BUCKETS: readonly [string, number][] = [
+  ['5 minutes', 300_000],
+  ['15 minutes', 900_000],
+  ['1 hour', 3_600_000],
+  ['6 hours', 21_600_000],
+  ['1 day', 86_400_000]
+];
+
+/** The Overview's bucket for `range`: the finest that keeps it at or under thirty points. */
+export function overviewBucket(range: AbsoluteRange): string {
+  const span = Date.parse(range.to) - Date.parse(range.from);
+  return (OVERVIEW_BUCKETS.find(([, width]) => span / width <= OVERVIEW_POINTS) ?? OVERVIEW_BUCKETS[OVERVIEW_BUCKETS.length - 1])[0];
+}
+
+/** The Overview selection as the shared WHERE clauses every signal table names alike. */
+function overviewWhere(input: ObserveOverviewInput): Filter[] {
+  return [
+    ...(input.service === undefined ? [] : [{ column: 'service_name', value: input.service }]),
+    ...(input.environment === undefined ? [] : [{ column: 'deployment_environment', value: input.environment }])
+  ];
+}
+
+/** The identity of a Service row on every signal table. */
+const SERVICE_KEY = 'service_name, service_version, deployment_environment';
+
+/**
+ * The selected roots, each root identity once: an export retried after a
+ * lost answer stores its span twice, and a request is one root, not one row.
+ * `where` already selects the roots of the range and selection.
+ */
+function rootsOf(where: string): string {
+  const spans = SIGNALS.spans;
+  return (
+    `SELECT trace_id, span_id, min(${spans.time}) AS ${spans.time}, max(duration_nano) AS duration_nano, ` +
+    `max(CASE WHEN status_code = ${STATUS_ERROR} THEN 1 ELSE 0 END) AS failed, min(deployment_environment) AS deployment_environment ` +
+    `FROM ${spans.table} WHERE ${where} GROUP BY trace_id, span_id`
+  );
+}
+
+/** Pooled root-duration percentiles in milliseconds, over every root of the group. */
+const ROOT_P = (share: number) => `percentile_cont(duration_nano, ${share}) / 1e6`;
+/** The environment a root's chart series names; a root with none reads `unset`. */
+const ENVIRONMENT = "coalesce(deployment_environment, 'unset')";
+
+/**
+ * The Overview reads. `charts` are the portable per-chart SQL a saved copy
+ * reruns, binding `$1`/`$2` to the range and `$3` to the bucket, then the
+ * selection. `roots` answers all three charts and the totals in one scan,
+ * grouped by `GROUPING SETS ((at, environment), (at), ())`: `whole` is 1 on
+ * the range row and `pooled` on every row not split by environment.
+ */
+export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRange, bucket: string) {
+  const spans = SIGNALS.spans;
+  const where = overviewWhere(input);
+  const bucketed = () => {
+    const binds = Binds.over(spans.time, range);
+    const bin = `date_bin(${binds.bind(bucket)}::interval, ${spans.time})`;
+    binds.where(where).roots(spans.table);
+    return { from: `(SELECT ${bin} AS at, ${ENVIRONMENT} AS environment, duration_nano, failed FROM (${rootsOf(binds.sql)}) AS roots) AS scoped`, params: binds.params };
+  };
+  const chart = (select: string, group: string) => {
+    const { from, params } = bucketed();
+    return { sql: `SELECT ${group}, ${select} FROM ${from} GROUP BY ${group} ORDER BY ${group}`, params };
+  };
+  const rate = 'CAST(sum(failed) AS DOUBLE) * 100 / count(*) AS error_rate';
+  const all = bucketed();
+  const failures = Binds.over(spans.time, range).where(where).roots(spans.table);
+  // Every signal row is keyed by Service and environment, the selection's own columns, so one read per table
+  // serves both the selection's figures and the choices: the selection becomes a predicate on the key, not a WHERE.
+  // Selected keys sort ahead of the rest, so the row cap trims only choices before it trims the selection.
+  const keyed = (time: string) => {
+    const binds = Binds.over(time, range);
+    const window = binds.clauses[0];
+    const from = binds.clauses.length;
+    binds.where(where);
+    const chosen = binds.clauses.splice(from).join(' AND ') || 'TRUE';
+    return { binds, window, chosen };
+  };
+  const services = keyed(spans.time);
+  const perService = (table: string, time: string, select: (chosen: string) => string) => {
+    const { binds, chosen } = keyed(time);
+    return {
+      sql:
+        `SELECT grouping(service_name) AS whole, max(CASE WHEN ${chosen} THEN 1 ELSE 0 END) AS selected, ${SERVICE_KEY}, ${select(chosen)}, max(${time}) FILTER (WHERE ${chosen}) AS latest ` +
+        `FROM ${table} WHERE ${binds.sql} GROUP BY GROUPING SETS ((${SERVICE_KEY}), ()) ORDER BY whole DESC, selected DESC, ${SERVICE_KEY} LIMIT ${OVERVIEW_SERVICES + 2}`,
+      params: binds.params
+    };
+  };
+  return {
+    charts: {
+      requests: chart('count(*) AS requests', 'at, environment'),
+      errorRate: chart(rate, 'at'),
+      latency: chart(`${ROOT_P(0.5)} AS p50, ${ROOT_P(0.95)} AS p95`, 'at')
+    },
+    roots: {
+      sql:
+        `SELECT grouping(at) AS whole, grouping(environment) AS pooled, at, environment, count(*) AS requests, sum(failed) AS errors, ${rate}, ` +
+        `${ROOT_P(0.5)} AS p50, ${ROOT_P(0.95)} AS p95 FROM ${all.from} GROUP BY GROUPING SETS ((at, environment), (at), ()) ORDER BY whole, pooled, at, environment`,
+      params: all.params
+    },
+    services: {
+      sql:
+        `SELECT max(p.selected) AS selected, p.service_name, p.service_version, p.deployment_environment, count(r.span_id) AS requests, sum(r.failed) AS errors, ` +
+        `percentile_cont(r.duration_nano, 0.95) / 1e6 AS p95_ms, max(p.latest) AS latest ` +
+        `FROM (SELECT trace_id, ${SERVICE_KEY}, CASE WHEN ${services.chosen} THEN 1 ELSE 0 END AS selected, max(${spans.time}) AS latest ` +
+        `FROM ${spans.table} WHERE ${services.binds.sql} GROUP BY trace_id, ${SERVICE_KEY}) AS p ` +
+        `LEFT JOIN (${rootsOf(`${services.window} AND ${ROOT}`)}) AS r ON r.trace_id = p.trace_id ` +
+        `GROUP BY p.service_name, p.service_version, p.deployment_environment ` +
+        `ORDER BY selected DESC, errors DESC NULLS LAST, p.service_name, p.service_version, p.deployment_environment LIMIT ${OVERVIEW_SERVICES + 1}`,
+      params: services.binds.params
+    },
+    logs: perService(SIGNALS.logs.table, SIGNALS.logs.time, (chosen) => `count(*) FILTER (WHERE ${chosen} AND severity_number >= 17) AS error_logs, count(*) FILTER (WHERE ${chosen}) AS records`),
+    metrics: perService(SIGNALS.metrics.table, SIGNALS.metrics.time, (chosen) => `count(*) FILTER (WHERE ${chosen}) AS points`),
+    failures: {
+      sql:
+        `SELECT DISTINCT encode(trace_id, 'hex') AS trace_id, encode(span_id, 'hex') AS span_id, name, service_name, deployment_environment, ` +
+        `${spans.time}, duration_nano / 1e6 AS duration_ms, status_message FROM ${spans.table} WHERE ${failures.sql} AND status_code = ${STATUS_ERROR} ` +
+        `ORDER BY ${spans.time} DESC LIMIT ${OVERVIEW_FAILURES}`,
+      params: failures.params
+    }
+  };
+}
+
+/** The rows of `read` whose leading flag columns equal `flags`, keeping only `names`. */
+function flagged(read: QueryResult, flags: readonly number[], names: readonly string[]): QueryResult {
+  const at = names.map((name) => read.columns.findIndex((each) => each.name === name));
+  const rows = read.rows.filter((row) => flags.every((flag, index) => Number(row[index]) === flag)).map((row) => at.map((index) => row[index]));
+  return { columns: at.map((index) => read.columns[index]), rows, terminal: { ...read.terminal, row_count: rows.length } };
+}
+
+/** `read` as a section: populated with rows, else empty with why. */
+function section(read: QueryResult, reason: string): Loaded<QueryResult> {
+  return read.rows.length ? { state: 'populated', data: read } : { state: 'empty', data: read, reason };
+}
+
+/**
+ * Load the Observe Overview as the context's principal: one batch of five
+ * independent Bifrost reads (the roots for every chart and the totals, the
+ * Services, the logs, the metrics and the failures), then the Service Cards
+ * of exactly the versions those reads list, by `name_version`, in one batch of
+ * pages that each stay within 200 versions and 4096 filter bytes, for each row's description. Each signal's choices come from its own per-Service read, never
+ * a read of their own. A refused or failed read stops only its own sections;
+ * without Cards a row has no description.
+ */
+export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
+  const { range } = context;
+  const bucket = overviewBucket(range);
+  const plans = overviewQueries(input, range, bucket);
+  const read = (plan: { readonly sql: string; readonly params: readonly QueryParam[] }) => query(plan.sql, plan.params);
+  const [roots, services, logs, metrics, failures] = await context.executor.run(
+    [read(plans.roots), read(plans.services), read(plans.logs), read(plans.metrics), read(plans.failures)],
+    context.signal
+  );
+  const charts: Record<'requests' | 'errorRate' | 'latency', Extract<ChartInput, { type: 'timeseries' }>> = {
+    requests: { type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range },
+    errorRate: { type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range },
+    latency: { type: 'timeseries', title: 'Latency', sql: plans.charts.latency.sql, x: 'at', y: ['p50', 'p95'], unit: 'ms', range }
+  };
+  const chart = (name: keyof typeof charts, flags: readonly number[], names: readonly string[]): ChartProps => ({
+    input: charts[name],
+    executed: plans.charts[name],
+    result: roots.ok ? shapeChart(charts[name], flagged(roots.value, flags, names)) : failed(roots.problem)
+  });
+  const none = 'No root span was observed for this selection in the range.';
+  const totals: Loaded<QueryResult> = !roots.ok
+    ? failed(roots.problem)
+    : (() => {
+        const whole = flagged(roots.value, [1, 1], ['requests', 'errors', 'error_rate', 'p50', 'p95']);
+        const data = { ...whole, columns: whole.columns.map((column) => ({ ...column, name: { p50: 'p50_ms', p95: 'p95_ms' }[column.name] ?? column.name })) };
+        return Number(data.rows[0]?.[0] ?? 0) ? { state: 'populated', data } : { state: 'empty', data, reason: none };
+      })();
+  const key = SERVICE_KEY.split(', ');
+  // A per-Service read's key rows are the choices; those the selection counts are its rows.
+  const grouped = (read: typeof logs, count: string, names: readonly string[], reason: string, everything: string) => {
+    if (!read.ok) return { rows: failed(read.problem), totals: failed(read.problem), choices: failed(read.problem) };
+    const keys = flagged(read.value, [0], [...key, ...names, 'latest']);
+    const counted = keys.columns.findIndex((column) => column.name === count);
+    const rows = keys.rows.slice(0, OVERVIEW_SERVICES).filter((row) => Number(row[counted]) > 0);
+    return {
+      rows: section({ ...keys, rows, terminal: { ...keys.terminal, row_count: rows.length } }, reason),
+      totals: section(flagged(read.value, [1], names), reason),
+      choices: section(flagged(read.value, [0], ['service_name', 'deployment_environment']), everything)
+    };
+  };
+  const logRead = grouped(logs, 'records', ['error_logs', 'records'], 'No log record was observed for this selection in the range.', 'No log record in this range.');
+  const metricRead = grouped(metrics, 'points', ['points'], 'No metric point was observed for this selection in the range.', 'No metric point in this range.');
+  const loaded = (read: typeof roots, reason: string) => (read.ok ? section(read.value, reason) : failed(read.problem));
+  const logTotals = logRead.totals;
+  const serviceRows = services.ok
+    ? section(flagged({ ...services.value, rows: services.value.rows.slice(0, OVERVIEW_SERVICES) }, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.')
+    : failed(services.problem);
+  const listed = [serviceRows, logRead.rows, metricRead.rows].flatMap((read) => (read.state === 'populated' ? read.data.rows : []));
+  // Each listed exact version, `name@version`, looked up by itself: never its family's history.
+  const identities = [...new Set(listed.filter((row) => row[1] !== null).map((row) => `${row[0]}@${row[1]}`))];
+  const descriptions: Record<string, string> = {};
+  if (identities.length) {
+    // Greedy pages, each within the server's query input limit and the 200-Card list limit.
+    const quote = new TextEncoder();
+    const pages: { identities: string[]; bytes: number }[] = [];
+    for (const identity of identities) {
+      const quoted = JSON.stringify(identity);
+      const size = quote.encode(quoted).length;
+      const page = pages.at(-1);
+      if (page && page.identities.length < OVERVIEW_SERVICES && page.bytes + 2 + size <= MAX_FILTER_BYTES) {
+        page.identities.push(quoted);
+        page.bytes += 2 + size;
+      } else pages.push({ identities: [quoted], bytes: FILTER_FRAME.length + size });
+    }
+    const lists = pages.map((page) => ({ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: page.identities.length, cursor: null, filter: `name_version in [${page.identities.join(', ')}]` }) as const);
+    for (const cards of await context.executor.run(lists, context.signal)) if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
+  }
+  // The Services read returns one row past the cap and each grouped read one key past it, plus its whole row.
+  const over = (read: typeof roots, count: number) => read.ok && read.value.rows.length > count;
+  return {
+    input,
+    range,
+    bucket,
+    requests: chart('requests', [0, 0], ['at', 'environment', 'requests']),
+    errorRate: chart('errorRate', [0, 1], ['at', 'error_rate']),
+    latency: chart('latency', [0, 1], ['at', 'p50', 'p95']),
+    totals,
+    services: serviceRows,
+    logs: logRead.rows,
+    logTotals: logTotals.state === 'populated' && !Number(logTotals.data.rows[0][1]) ? { state: 'empty', data: logTotals.data, reason: 'No log record was observed.' } : logTotals,
+    metrics: metricRead.rows,
+    failures: loaded(failures, 'No failed root span in this range.'),
+    choices: {
+      traces: services.ok ? section(flagged(services.value, [], ['service_name', 'deployment_environment']), 'No span in this range.') : failed(services.problem),
+      logs: logRead.choices,
+      metrics: metricRead.choices
+    },
+    descriptions,
+    truncated: over(services, OVERVIEW_SERVICES) || over(logs, OVERVIEW_SERVICES + 1) || over(metrics, OVERVIEW_SERVICES + 1)
+  };
+}
+
 /** Log levels by OTLP severity number: 17 and up error, 13 and up warn, 9 and up info, 1 and up debug (TRACE and DEBUG), else unset. */
 const LEVEL = "CASE WHEN severity_number >= 17 THEN 'error' WHEN severity_number >= 13 THEN 'warn' WHEN severity_number >= 9 THEN 'info' WHEN severity_number >= 1 THEN 'debug' ELSE 'unset' END";
 

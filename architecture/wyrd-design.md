@@ -3210,6 +3210,19 @@ retried up to 3 times with exponential backoff, then dead-lettered.
 The dead letter is reconciliation lineage on the Card row, not a canonical
 audit event: reconciliation evaluates no principal permission.
 
+### Card inventory
+
+`GET /v1/cards/inventory` returns `CardInventoryResponse`: one count per
+kind holding a readable version, and the newest registrations, newest
+first. Counts come in a fixed display order: Verifier, Service, Agent,
+Prompt, Model, Data, then any other kind by kind name; clients render that
+order rather than re-sorting. It covers exactly the versions a Card listing returns to the same
+caller under its `cards:read` grants: deleted versions are absent and
+prereleases are present. Both are read in one PostgreSQL transaction in
+the caller's tenant and are authorized and audited as
+`card.read.inventory`; a caller without Card read is refused with
+`WYRD_PERMISSION_403_DENIED_RBAC`, never given zero counts.
+
 ### Heavy artifacts
 
 A submission whose `artifacts` manifest is non-empty MUST be the sole

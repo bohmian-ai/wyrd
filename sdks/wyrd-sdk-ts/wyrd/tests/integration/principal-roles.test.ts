@@ -14,6 +14,7 @@ import type {
   AccessOperation,
   AccessSummary,
   CreateRoleBindingRequest,
+  PermissionScope,
   PrincipalKind,
   PrincipalSummary,
 } from "wyrd-ai";
@@ -334,4 +335,47 @@ test("a family bound viewer reads only that family", async ({ bundle: _ }) => {
   expect((await own.list({ kind: "Verifier" })).items.map((card) => card.name)).toEqual(["code-review"]);
   expect(await own.get(payments)).toMatchObject({ metadata: { name: "code-review" } });
   await expect(own.get(other)).rejects.toMatchObject({ code: "WYRD_REGISTRY_404_CARD_NOT_FOUND" });
+});
+
+test("the card inventory counts only readable versions", async ({ server }) => {
+  const admin = await Cards.connect();
+  const one = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review.yaml")));
+  const other = declared(await admin.declareFromPath(fixture("cards/repository_declaration/unrelated.yaml")));
+  const two = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review-2.yaml")));
+  const principals = await Principals.connect();
+  const reader = async (name: string, card: PermissionScope): Promise<Cards> => {
+    const created = await principals.createServicePrincipal({ name, assignments: [{ role: "viewer", scope: card }] });
+    return Cards.connect({ client: WyrdClient.connect({ credential: created.credential }) });
+  };
+  const uids = (cards: readonly { readonly card_uid: string }[]): string[] => cards.map((card) => card.card_uid);
+
+  const family = await (
+    await reader("inventory-family", { card: { family: { kind: "Verifier", name: "code-review" } } })
+  ).inventory();
+  expect(family.counts).toEqual([{ kind: "Verifier", count: 2 }]);
+  expect(uids(family.recent)).toEqual([two.uid, one.uid]);
+  const version = await (
+    await reader("inventory-version", { card: { version: { kind: "Verifier", name: "code-review", uid: one.uid } } })
+  ).inventory();
+  expect(version.counts).toEqual([{ kind: "Verifier", count: 1 }]);
+  expect(uids(version.recent)).toEqual([one.uid]);
+  const all = await admin.inventory();
+  const listed = await admin.list({ kind: "Verifier", include_prerelease: true, limit: 200 });
+  expect(all.counts.find((count) => count.kind === "Verifier")?.count).toBe(listed.items.length);
+  const ours = [two.uid, other.uid, one.uid];
+  expect(uids(all.recent).filter((uid) => ours.includes(uid))).toEqual(ours);
+
+  const none = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("inventory_no_cards", ["executions:read"]) }),
+  });
+  await expect(none.inventory()).rejects.toMatchObject(DENIED);
+  const outsider = await (
+    await Cards.connect({
+      client: WyrdClient.connect({
+        credential: server.bootstrapServiceInTenant(server.seedTenant("inventory-other"), ["admin"], "inventory-admin"),
+      }),
+    })
+  ).inventory();
+  expect(outsider.counts.some((count) => count.kind === "Verifier")).toBe(false);
+  expect(uids(outsider.recent).filter((uid) => ours.includes(uid))).toEqual([]);
 });

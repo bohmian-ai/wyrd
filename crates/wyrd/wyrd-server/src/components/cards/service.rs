@@ -35,10 +35,11 @@ use wyrd_spec::ids::{CardName, CardUid, RepositoryId, SlotName};
 use wyrd_spec::metadata::{Annotations, Labels};
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, scope_child_card_refs};
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
-    CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId,
-    DeclarationOutcomeKind, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
+    CardInventoryResponse, CardKindCount, CardLifecycleStatus, CardSubmission, CardSummary,
+    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
+    GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
     RelativeArtifactPath, StoredArtifactEntry, canonical_artifact_manifest_hash,
     validate_artifact_manifest,
 };
@@ -53,8 +54,8 @@ use wyrd_sql::queries::cards::{
     CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, NewCardRow,
     NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
     RECONCILE_KIND_FINALIZATION, RepositorySelection, Resolution, SubmittedCardIdentity,
-    activate_card, commit_declaration_operation, declaration_request_hash, fail_card,
-    find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
+    activate_card, card_inventory, commit_declaration_operation, declaration_request_hash,
+    fail_card, find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
     get_card_for_reconciliation as sql_get_card_for_reconciliation, get_latest_card_by_range,
     hold_pending_member, inbound_relationships, insert_artifact_manifest_rows, insert_card_row,
     insert_declaration_operation, list_versions, lock_card_reconciliation_lease,
@@ -328,6 +329,43 @@ pub async fn list_cards(
         .collect::<Result<Vec<_>, _>>()?;
     let next_cursor = page.next.as_ref().map(encode_list_cursor).transpose()?;
     Ok(ListCardsResponse { items, next_cursor })
+}
+
+/// The newest registrations a Card inventory answer carries.
+const INVENTORY_RECENT: u32 = 5;
+
+/// Count the caller's readable Card versions per kind and return the newest
+/// registrations, in one tenant transaction.
+///
+/// `visible` limits a scoped reader exactly as [`list_cards`] does, so the
+/// counts and the newest versions never include a Card the list would hide.
+///
+/// # Errors
+/// Returns registry unavailability when the connection, read, or commit
+/// fails, and the decode errors of [`summary_from_row`] or of a stored kind.
+pub async fn card_inventory_for(
+    state: &AppState,
+    caller: &Caller,
+    visible: Option<Vec<CardPermissionScope>>,
+) -> Result<CardInventoryResponse, WyrdError> {
+    let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let inventory = card_inventory(&mut conn, visible, INVENTORY_RECENT).await?;
+    conn.commit().await.map_err(registry_db_error)?;
+    let counts = inventory
+        .counts
+        .into_iter()
+        .map(|(kind, count)| {
+            CardKind::from_wire_name(&kind)
+                .map(|kind| CardKindCount { kind, count })
+                .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let recent = inventory
+        .recent
+        .iter()
+        .map(summary_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CardInventoryResponse { counts, recent })
 }
 
 /// Return the server-authoritative artifact inventory for one Card, which
@@ -3821,12 +3859,13 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use uuid::Uuid;
-    use wyrd_spec::envelope::Card;
-    use wyrd_spec::ids::CardUid;
+    use wyrd_spec::auth::CardPermissionScope;
+    use wyrd_spec::envelope::{Card, CardKind};
+    use wyrd_spec::ids::{CardName, CardUid};
     use wyrd_spec::registry::DeclarationOperationId;
     use wyrd_sql::queries::cards::{
         NewCardRow, NewDeclarationOperation, insert_card_row, insert_declaration_operation,
-        record_repository_selection,
+        record_repository_selection, soft_delete_card_with_kind,
     };
     use wyrd_sql::row_types::cards::CardStatus;
 
@@ -3922,6 +3961,148 @@ mod pg_tests {
                     "WYRD_REGISTRY_409_REPOSITORY_SELECTION_CONFLICT"
                 );
             }
+        });
+    }
+
+    /// Insert `kind` `name@version` as an Active Card in its own committed
+    /// declaration, and return its UID.
+    ///
+    /// # Panics
+    /// Panics when the fixture does not deserialize or a write fails.
+    async fn registered(
+        state: &AppState,
+        caller: &Caller,
+        kind: &str,
+        name: &str,
+        version: &str,
+    ) -> CardUid {
+        let spec = if kind == "Repository" {
+            serde_json::json!({ "provider": "github", "host": "github.com", "repository_id": "42", "verified_by": [] })
+        } else {
+            serde_json::json!({})
+        };
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "apiVersion": "wyrd/v1",
+            "kind": kind,
+            "metadata": { "name": name, "version": version },
+            "spec": spec,
+            "relationships": { "outbound": [], "inbound": [] }
+        }))
+        .expect("card fixture deserializes");
+        let key = format!("{name}@{version}");
+        let operation_id = DeclarationOperationId::new(Uuid::now_v7());
+        let mut conn = state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await
+            .expect("tenant connection opens");
+        insert_declaration_operation(
+            &mut conn,
+            NewDeclarationOperation {
+                operation_id,
+                attribution: caller.attribution(),
+                idempotency_key: &key,
+                request_hash: &key,
+            },
+        )
+        .await
+        .expect("operation inserts");
+        let card_uid = insert_card_row(
+            &mut conn,
+            NewCardRow {
+                card: &card,
+                card_uid: CardUid::from_uuid(Uuid::now_v7()).expect("UUIDv7"),
+                attribution: caller.attribution(),
+                operation_id,
+                status: CardStatus::Active,
+                spec_hash: &key,
+                artifact_hash: None,
+                reconcile_delay: std::time::Duration::ZERO,
+            },
+        )
+        .await
+        .expect("card inserts")
+        .card_uid;
+        conn.commit().await.expect("declaration commits");
+        card_uid
+    }
+
+    /// A scoped reader's inventory counts exactly the versions its grants
+    /// reach, prereleases included and deleted versions absent, and lists
+    /// the newest of them first.
+    ///
+    /// # Panics
+    /// Panics when a write fails or the inventory differs.
+    #[test]
+    fn the_card_inventory_counts_and_orders_only_readable_versions() {
+        wyrd_runtime::runtime().block_on(async {
+            let state = test_state().await;
+            let caller = test_caller([]);
+            let id = Uuid::now_v7().simple();
+            let (repo, service, exact) = (
+                format!("inv-repo-{id}"),
+                format!("inv-svc-{id}"),
+                format!("inv-exact-{id}"),
+            );
+            let repo_uids = [
+                registered(&state, &caller, "Repository", &repo, "1.0.0").await,
+                registered(&state, &caller, "Repository", &repo, "1.1.0").await,
+                registered(&state, &caller, "Repository", &repo, "2.0.0-rc.1").await,
+            ];
+            let kept = registered(&state, &caller, "Service", &service, "1.0.0").await;
+            let deleted = registered(&state, &caller, "Service", &service, "1.1.0").await;
+            registered(&state, &caller, "Service", &exact, "1.0.0").await;
+            let granted = registered(&state, &caller, "Service", &exact, "2.0.0").await;
+            let mut conn = state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await
+                .expect("tenant connection opens");
+            soft_delete_card_with_kind(&mut conn, &deleted, CardKind::Service)
+                .await
+                .expect("the version deletes");
+            conn.commit().await.expect("the delete commits");
+            let family = |kind, name: &str| CardPermissionScope::Family {
+                kind,
+                name: CardName::new(name.to_owned()).expect("valid name"),
+            };
+            let visible = vec![
+                family(CardKind::Repository, &repo),
+                family(CardKind::Service, &service),
+                CardPermissionScope::version(
+                    CardKind::Service,
+                    CardName::new(exact.clone()).expect("valid name"),
+                    granted.clone(),
+                ),
+            ];
+
+            let inventory = super::card_inventory_for(&state, &caller, Some(visible))
+                .await
+                .expect("the inventory reads");
+
+            let counts: Vec<_> = inventory
+                .counts
+                .into_iter()
+                .map(|count| (count.kind, count.count))
+                .collect();
+            assert_eq!(counts, [(CardKind::Service, 2), (CardKind::Repository, 3)]);
+            let recent: Vec<_> = inventory
+                .recent
+                .iter()
+                .map(|card| card.card_uid.clone())
+                .collect();
+            assert_eq!(
+                recent,
+                [
+                    granted,
+                    kept,
+                    repo_uids[2].clone(),
+                    repo_uids[1].clone(),
+                    repo_uids[0].clone()
+                ]
+            );
+            let none = super::card_inventory_for(&state, &caller, Some(Vec::new()))
+                .await
+                .expect("an empty grant reads");
+            assert!(none.counts.is_empty() && none.recent.is_empty());
         });
     }
 }

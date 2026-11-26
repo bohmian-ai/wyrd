@@ -25,8 +25,8 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, CardLifecycleStatus, CardSummary, DeclarationOutcomeKind,
-    DeclarationReceipt, ListCardsRequest, ListCardsResponse,
+    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardSummary,
+    DeclarationOutcomeKind, DeclarationReceipt, ListCardsRequest, ListCardsResponse,
 };
 
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -1748,6 +1748,40 @@ impl PyCardList {
     }
 }
 
+/// The caller's readable Card inventory: per-kind counts in the server's
+/// display order and the newest registrations, newest first.
+#[pyclass(module = "wyrd.cards", name = "CardInventory", frozen)]
+pub struct PyCardInventory {
+    /// The server response, projected read-only through the getters.
+    inner: CardInventoryResponse,
+}
+
+#[pymethods]
+impl PyCardInventory {
+    /// `(kind, count)` for each kind holding a readable version, in the
+    /// server's display order.
+    #[getter]
+    fn counts(&self) -> Vec<(Kind, i64)> {
+        self.inner
+            .counts
+            .iter()
+            .map(|count| (kind_from_card_kind(&count.kind), count.count))
+            .collect()
+    }
+
+    /// The newest readable registrations, newest first.
+    #[getter]
+    fn recent(&self) -> Vec<PyCardSummary> {
+        self.inner
+            .recent
+            .iter()
+            .map(|inner| PyCardSummary {
+                inner: inner.clone(),
+            })
+            .collect()
+    }
+}
+
 /// One dependency-first declaration outcome.
 #[pyclass(module = "wyrd.cards", name = "DeclarationOutcome")]
 pub struct PyDeclarationOutcome {
@@ -2204,6 +2238,20 @@ impl PyCards {
             kind,
             RegistryListQuery::from_kwargs(kwargs)?,
         )?)
+    }
+
+    /// Count the caller's readable Card versions per kind and return the
+    /// newest registrations.
+    ///
+    /// The registry call runs detached from the GIL on the shared runtime.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the caller holds no Card
+    /// read grant, and a Wyrd error when the server request fails.
+    fn inventory(&self, py: Python<'_>) -> CardPyResult<PyCardInventory> {
+        crate::trace::block_on(py, self.cards(py)?.inventory())
+            .map(|inner| PyCardInventory { inner })
+            .map_err(WyrdPyError::from)
     }
 
     /// Resolve the latest Active version of one named Card to an exact reference.
@@ -3758,6 +3806,7 @@ pub fn register_cards(module: &Bound<'_, PyModule>) -> CardPyResult<()> {
     module.add_class::<PyPromptCardRegistry>()?;
     module.add_class::<PyCardSummary>()?;
     module.add_class::<PyCardList>()?;
+    module.add_class::<PyCardInventory>()?;
     module.add_class::<PyDeclarationOutcome>()?;
     module.add_class::<PyDeclarationReceipt>()?;
     module.add_class::<PyPullSummary>()?;

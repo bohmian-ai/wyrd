@@ -1225,7 +1225,9 @@ struct RowContext<'a> {
     application: &'a RumApplicationRow,
     /// The validated batch.
     batch: &'a RumBatch,
-    /// The exact Service Card version the release names.
+    /// The exact Service Card version the release names: the workload that
+    /// ran in the browser and the rows' subject, so a Service-scoped read of
+    /// that version's population includes them.
     card_uid: &'a str,
 }
 
@@ -1333,7 +1335,7 @@ impl RowContext<'_> {
                     Cell::text(Some(self.application.service_name.as_str()))
                 }
                 "subject_kind" => Cell::text(Some(CardKind::Service.wire_name())),
-                SUBJECT_CARD_UID => Cell::text(Some(self.card_uid)),
+                WORKLOAD_CARD_UID | SUBJECT_CARD_UID => Cell::text(Some(self.card_uid)),
                 _ => Cell::text(None::<&str>),
             })
             .collect();

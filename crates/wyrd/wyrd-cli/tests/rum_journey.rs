@@ -1,6 +1,7 @@
 //! Compiled-CLI journey for browser RUM source maps: CI injects build debug
 //! ids into its output, uploads the maps, and a browser error carrying those
-//! ids resolves to original frames on a real server.
+//! ids resolves to original frames on a real server. The stored browser
+//! events retain until the tenant administrator sets their horizon.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -46,6 +47,28 @@ fn sourcemaps(args: &[&str], token: &str) -> Output {
         .expect("compiled rum command runs")
 }
 
+/// Runs `wyrd expiration <args>` against `server` with `token` as the only
+/// credential and an empty configuration home.
+///
+/// # Panics
+/// Panics when the configuration home cannot be created, the compiled
+/// `wyrd` binary is missing, or the command cannot run to completion.
+fn expiration(args: &[&str], server: &str, token: &str) -> Output {
+    let empty_config = tempfile::tempdir().expect("empty config home");
+    Command::cargo_bin("wyrd")
+        .expect("wyrd binary")
+        .arg("expiration")
+        .args(args)
+        .env("WYRD_CONFIG_HOME", empty_config.path())
+        .env("WYRD_SERVER_URL", server)
+        .env("WYRD_API_KEY", token)
+        .env_remove("WYRD_ACCESS_TOKEN")
+        .env_remove("WYRD_WORKLOAD_TOKEN")
+        .env_remove("WYRD_TENANT")
+        .output()
+        .expect("compiled expiration command runs")
+}
+
 /// The JSON stdout of a successful command.
 ///
 /// # Panics
@@ -78,7 +101,9 @@ fn build(dir: &Path) {
 /// the map under the served path and its debug id; an error from the
 /// injected bundle that names the debug id resolves even though the upload
 /// used another release label, and an upload under an unknown application
-/// is refused with the server's stable code.
+/// is refused with the server's stable code. The tenant's stored browser
+/// events are listed as expirable with no policy, so they retain, and the
+/// administrator can set and clear their horizon.
 ///
 /// # Panics
 /// Panics when a command, ingest, or read differs from that outcome.
@@ -213,6 +238,36 @@ async fn injected_maps_upload_and_resolve_by_debug_id() {
             .as_ref()
             .map(|frame| frame.file.as_str()),
         Some("webpack://src/math.ts")
+    );
+
+    let events = "bifrost.rum.events";
+    let listed = ok_json(&expiration(&["list"], &endpoint, &key));
+    let row = listed["tables"]
+        .as_array()
+        .and_then(|tables| {
+            tables
+                .iter()
+                .find(|row| row["namespace"] == "bifrost.rum" && row["name"] == "events")
+        })
+        .unwrap_or_else(|| panic!("the browser events table is expirable: {listed}"));
+    assert_eq!(
+        (row["policy"].clone(), row["effective"].clone()),
+        (Value::Null, Value::Null),
+        "no tenant policy means retain"
+    );
+    let set = ok_json(&expiration(
+        &["set", "--table", events, "--days", "30"],
+        &endpoint,
+        &key,
+    ));
+    assert_eq!(
+        set["effective"],
+        serde_json::json!({ "amount": 30, "unit": "days" })
+    );
+    let cleared = ok_json(&expiration(&["clear", "--table", events], &endpoint, &key));
+    assert_eq!(
+        (cleared["policy"].clone(), cleared["effective"].clone()),
+        (Value::Null, Value::Null)
     );
     server.shutdown().await.expect("server stops");
 }

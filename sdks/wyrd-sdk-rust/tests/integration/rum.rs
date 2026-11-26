@@ -1,20 +1,31 @@
 //! A team registers a browser application against its Service, the browser
 //! relay sends event batches that land once with server-stamped context, and
 //! CI uploads private source maps that resolve minified error stacks only for
-//! callers who may read source.
+//! callers who may read source. The events feed shared Service charts run as
+//! each viewer and usage accounting, and never platform diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
+use secrecy::ExposeSecret as _;
 use serde::Deserialize;
+use serde_json::json;
 use uuid::Uuid;
+use wyrd_ai::analytics::{
+    AnalyticsAssociation, AnalyticsDefinition, AssetRevisionRef, ChartDefinition, ChartQuery,
+    CreateAnalyticsAssetRequest, ExecuteAnalyticsRequest, ExecutionOutcome, ExecutionSelections,
+    ExecutionTarget, QueryDefinition, ServiceScope, Visualization,
+};
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
+use wyrd_ai::platform::TraceSearchRequest;
 use wyrd_ai::rum::{
     RumApplicationName, RumApplicationWrite, RumBatch, RumError, RumErrorSource, RumEvent,
     RumEventBody, RumLoadingType, RumMappingStatus, RumRange, RumSdk, RumSourceArtifactIdentity,
     RumStackFrame, RumView, RumVitalSupport,
 };
-use wyrd_ai::{Bifrost, Rum};
+use wyrd_ai::usage::{UsageGranularity, UsageQuery, UsageReport, UsageSource};
+use wyrd_ai::{Analytics, Bifrost, Platform, Rum, Usage};
+use wyrd_testing::server::{WyrdTestServer, WyrdTestServerBuilder};
 
 use crate::support::Deployment;
 
@@ -117,7 +128,15 @@ fn batch(release: &str, events: Vec<RumEvent>) -> RumBatch {
 /// # Panics
 /// Panics when the application cannot register.
 async fn registered() -> (Deployment, Rum, String) {
-    let deployment = Deployment::start().await;
+    registered_with(WyrdTestServer::builder()).await
+}
+
+/// [`registered`] on a server built from `builder`.
+///
+/// # Panics
+/// Panics when the application cannot register.
+async fn registered_with(builder: WyrdTestServerBuilder) -> (Deployment, Rum, String) {
+    let deployment = Deployment::start_with(builder).await;
     let rum = Rum::connect_with(&deployment.admin())
         .await
         .expect("handle connects");
@@ -152,6 +171,8 @@ async fn scoped(deployment: &Deployment, name: &str, permissions: &[&str]) -> Ru
 struct Stamped {
     /// The application identity.
     application_id: String,
+    /// The exact Service version that ran in the browser.
+    workload_card_uid: String,
     /// The exact Service version the release resolved to.
     subject_card_uid: String,
     /// The batch release.
@@ -208,22 +229,25 @@ async fn a_batch_lands_once_with_server_context() {
 
     let application = rum.application(&storefront()).await.expect("reads");
     let root = deployment.admin_root();
-    let stamped: Vec<Stamped> =
-        Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
-            .await
-            .expect("Bifrost connects")
-            .sql_as(
-                "SELECT application_id, subject_card_uid, release, count(*) AS n \
+    let stamped: Vec<Stamped> = Bifrost::connect_with(
+        &deployment.admin(),
+        BifrostOptions::default(),
+    )
+    .await
+    .expect("Bifrost connects")
+    .sql_as(
+        "SELECT application_id, workload_card_uid, subject_card_uid, release, count(*) AS n \
              FROM bifrost.rum.events WHERE session_id = $1 \
-             GROUP BY application_id, subject_card_uid, release",
-                &[QueryParam::String(session.to_string())],
-            )
-            .await
-            .expect("events query");
+             GROUP BY application_id, workload_card_uid, subject_card_uid, release",
+        &[QueryParam::String(session.to_string())],
+    )
+    .await
+    .expect("events query");
     assert_eq!(
         stamped,
         [Stamped {
             application_id: application.application_id.to_string(),
+            workload_card_uid: root.uid.clone().expect("root uid").to_string(),
             subject_card_uid: root.uid.clone().expect("root uid").to_string(),
             release: release.clone(),
             n: 2,
@@ -671,4 +695,303 @@ async fn source_maps_resolve_privately_and_late() {
         "WYRD_RUM_404_NOT_FOUND"
     );
     deployment.shutdown().await;
+}
+
+/// A browser value only the relayed events carry; platform diagnostics must
+/// never hold it.
+const MARKER: &str = "zqrumbrowsermarker4471";
+
+/// The `rows` of a populated chart execution.
+///
+/// # Panics
+/// Panics when the outcome is not populated.
+fn chart_rows(outcome: &ExecutionOutcome) -> serde_json::Value {
+    match outcome {
+        ExecutionOutcome::Populated { result } => result["rows"].clone(),
+        other => panic!("not populated: {other:?}"),
+    }
+}
+
+/// A chart over the application's browser events, associated with its
+/// Service family, is shared through that family's Card authority and runs
+/// as each viewer: a reader with query read sees the counts in the selected
+/// Service version, one without query read is denied the data, and one
+/// without Card read cannot see the chart. The relayed browser values never
+/// reach the platform administrator's server diagnostics.
+///
+/// # Panics
+/// Panics when an execution, a refusal, or a diagnostics read differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_browser_data() {
+    let started = Utc::now();
+    let (deployment, rum, release) =
+        registered_with(WyrdTestServer::builder().with_server_trace_self_collection_for_test())
+            .await;
+    let session = Uuid::now_v7();
+    let mut failed = event(session, 2, Utc::now(), type_error());
+    if let RumEventBody::Error { error } = &mut failed.body {
+        error.message = MARKER.to_owned();
+    }
+    rum.ingest(
+        &storefront(),
+        &batch(
+            &release,
+            vec![event(session, 1, Utc::now(), view()), failed],
+        ),
+    )
+    .await
+    .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+
+    let root = deployment.admin_root().clone();
+    let author = Analytics::connect_with(&deployment.admin())
+        .await
+        .expect("author connects");
+    let chart = author
+        .create(&CreateAnalyticsAssetRequest {
+            title: "browser events by kind".to_owned(),
+            description: None,
+            definition: AnalyticsDefinition::Chart(ChartDefinition {
+                visualization: Visualization::Bar {
+                    x: "kind".to_owned(),
+                    y: vec!["n".to_owned()],
+                },
+                unit: Some("events".to_owned()),
+                query: ChartQuery::Inline(QueryDefinition {
+                    sql: "SELECT kind, count(*) AS n FROM bifrost.rum.events \
+                          WHERE application = 'storefront' GROUP BY kind ORDER BY kind"
+                        .to_owned(),
+                    parameters: Vec::new(),
+                }),
+            }),
+            association: Some(AnalyticsAssociation::ServiceFamily {
+                name: root.name.clone(),
+            }),
+            provenance: None,
+        })
+        .await
+        .expect("the Service chart saves");
+    let run = ExecuteAnalyticsRequest {
+        target: ExecutionTarget::Asset(AssetRevisionRef {
+            id: chart.summary.id,
+            revision: chart.revision,
+        }),
+        selections: ExecutionSelections {
+            scope: Some(ServiceScope {
+                service_uid: root.uid.clone().expect("root uid"),
+            }),
+            ..ExecutionSelections::default()
+        },
+    };
+    let counts = json!([["error", 1], ["view", 1]]);
+    let authored = author.execute(&run).await.expect("the author runs it");
+    assert_eq!(chart_rows(&authored.outcome), counts);
+
+    let viewer = |name: &'static str, permissions: &'static [&'static str]| {
+        let deployment = &deployment;
+        async move {
+            Analytics::connect_with(
+                &deployment.client(&deployment.scoped_key(name, permissions).await),
+            )
+            .await
+            .expect("viewer connects")
+        }
+    };
+    let reader = viewer("rum_chart_reader", &["cards:read", "bifrost_query:read"]).await;
+    assert_eq!(
+        chart_rows(
+            &reader
+                .execute(&run)
+                .await
+                .expect("a family reader runs it")
+                .outcome
+        ),
+        counts,
+        "the shared chart runs with the reader's own data authority"
+    );
+    let no_data = viewer("rum_chart_no_query", &["cards:read"]).await;
+    let denied = no_data
+        .execute(&run)
+        .await
+        .expect("the chart is visible without query read");
+    assert!(
+        matches!(&denied.outcome, ExecutionOutcome::Denied { problem } if problem.code == "WYRD_VALA_403_QUERY_FORBIDDEN"),
+        "{:?}",
+        denied.outcome
+    );
+    let no_cards = viewer("rum_chart_no_cards", &["bifrost_query:read"]).await;
+    assert_eq!(
+        no_cards
+            .get(&chart.summary.id)
+            .await
+            .expect_err("Card read governs the Service chart")
+            .problem()
+            .code,
+        "WYRD_ANALYTICS_404_ASSET_NOT_FOUND"
+    );
+
+    let server = deployment.server();
+    let platform_root = server
+        .initialize_platform_root()
+        .await
+        .expect("platform root initializes");
+    let platform = Platform::connect_with(&deployment.client(platform_root.expose_secret()))
+        .await
+        .expect("platform connects");
+    server
+        .settle_bifrost_outbox()
+        .await
+        .expect("diagnostics settle");
+    let traces = platform
+        .search_traces(&TraceSearchRequest {
+            from: Some(started - Duration::minutes(1)),
+            limit: Some(200),
+            ..TraceSearchRequest::default()
+        })
+        .await
+        .expect("platform traces search")
+        .traces;
+    assert!(
+        !traces.is_empty(),
+        "the server collected diagnostics of this story"
+    );
+    for summary in traces {
+        let detail = platform
+            .server_trace(&summary.trace_id, None)
+            .await
+            .expect("trace reads");
+        let text = serde_json::to_string(&detail).expect("serializes");
+        for browser in [MARKER, &session.to_string()] {
+            assert!(
+                !text.contains(browser),
+                "platform diagnostics hold browser data {browser}: {text}"
+            );
+        }
+    }
+    deployment.shutdown().await;
+}
+
+/// `report`'s `(bytes, rows, objects)` under `source`.
+fn usage_of(report: &UsageReport, source: UsageSource) -> (u64, u64, u64) {
+    report
+        .totals
+        .iter()
+        .find(|total| total.source == source)
+        .map_or((0, 0, 0), |total| (total.bytes, total.rows, total.objects))
+}
+
+/// Accepted browser events and uploaded source maps are counted once: a
+/// retried batch and a replay of its events under another batch add no
+/// stored rows, each uploaded map counts its bytes once as object content,
+/// and neither another projection nor deleting the map changes that count.
+///
+/// # Panics
+/// Panics when a usage total or a stored row count differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn accepted_events_and_source_maps_count_once_in_usage() {
+    let (deployment, rum, release) = registered().await;
+    let server = deployment.server();
+    let usage = Usage::connect_with(&deployment.admin())
+        .await
+        .expect("usage connects");
+    let from = Utc::now() - Duration::hours(2);
+    let read = || async {
+        server.project_usage().await.expect("usage is recorded");
+        usage
+            .read(&UsageQuery {
+                from,
+                to: Utc::now(),
+                granularity: UsageGranularity::Hour,
+            })
+            .await
+            .expect("usage reads")
+    };
+    let before = read().await;
+
+    let session = Uuid::now_v7();
+    let first = batch(
+        &release,
+        vec![
+            event(session, 1, Utc::now(), view()),
+            event(session, 2, Utc::now(), type_error()),
+        ],
+    );
+    rum.ingest(&storefront(), &first).await.expect("ingests");
+    rum.ingest(&storefront(), &first)
+        .await
+        .expect("retry ingests");
+    let replayed = rum
+        .ingest(
+            &storefront(),
+            &RumBatch {
+                batch_id: Uuid::now_v7(),
+                ..first.clone()
+            },
+        )
+        .await
+        .expect("replay ingests");
+    assert_eq!((replayed.accepted, replayed.duplicates), (0, 2));
+    let artifact = rum
+        .upload_source(
+            &storefront(),
+            &RumSourceArtifactIdentity {
+                release: release.clone(),
+                minified_path: Some("/assets/app.js".to_owned()),
+                debug_id: None,
+            },
+            MAP.as_bytes().to_vec(),
+        )
+        .await
+        .expect("map uploads");
+    let after = read().await;
+
+    let map_bytes = u64::try_from(MAP.len()).expect("map length");
+    let (bytes, _, objects) = usage_of(&before, UsageSource::ObjectContent);
+    assert_eq!(
+        usage_of(&after, UsageSource::ObjectContent),
+        (bytes + map_bytes, 0, objects + 1),
+        "the uploaded map counts its bytes once"
+    );
+    assert!(
+        usage_of(&after, UsageSource::OtherManaged).1
+            >= usage_of(&before, UsageSource::OtherManaged).1 + 2,
+        "the accepted events count as other managed rows"
+    );
+    let stored: Vec<Stored> = Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+        .await
+        .expect("Bifrost connects")
+        .sql_as(
+            "SELECT count(*) AS n FROM bifrost.rum.events WHERE session_id = $1",
+            &[QueryParam::String(session.to_string())],
+        )
+        .await
+        .expect("events query");
+    assert_eq!(
+        stored,
+        [Stored { n: 2 }],
+        "each accepted event is stored once"
+    );
+
+    rum.delete_source(&storefront(), artifact.artifact_id)
+        .await
+        .expect("map deletes");
+    assert_eq!(
+        usage_of(&read().await, UsageSource::ObjectContent),
+        usage_of(&after, UsageSource::ObjectContent),
+        "another projection and the deletion count nothing again"
+    );
+    deployment.shutdown().await;
+}
+
+/// A stored row count.
+#[derive(Debug, PartialEq, Deserialize)]
+struct Stored {
+    /// Rows.
+    n: i64,
 }

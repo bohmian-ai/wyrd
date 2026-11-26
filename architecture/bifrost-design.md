@@ -75,9 +75,10 @@ subject_name and subject_version. Registered UIDs determine identity labels;
 accepted workload context determines environment. Existing signal columns occur
 once. Dynamic tables keep the seven universal fields without these mandatory
 dimensions; audit targets remain separate from observation subjects.
-`bifrost.rum.events` carries the same six dimensions, with `subject_card_uid`
-the exact Service version a browser batch's release names; the server's RUM
-component owns it ([Browser RUM](wyrd-design.md#browser-rum)).
+`bifrost.rum.events` carries the same six dimensions, with `workload_card_uid`
+and `subject_card_uid` the exact Service version a browser batch's release
+names, so the browser events join that version's Service population; the
+server's RUM component owns it ([Browser RUM](wyrd-design.md#browser-rum)).
 
 All eight use environment ASC NULLS FIRST, Service name ASC NULLS FIRST,
 Service version ASC NULLS FIRST and their existing time axis DESC NULLS LAST.

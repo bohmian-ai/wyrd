@@ -64,7 +64,7 @@ Proof owner/tier: Existing gateway runtime/provider/outbox tests plus real Gatew
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - Rust journey `sdks/wyrd-sdk-rust/tests/integration/gateway_inference/status.rs::disabled_capture_records_metadata_and_status_reports_quota`. Capture is disabled; one call through a local mock provider leaves one `gateway.calls` row with model, outcome, usage, attempts and timing, and no payload columns. The call is not slowed by recording.
 - Server pg test `components::gateway::pg_invocation_tests::gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call`.
 - Spec unit test `crates/wyrd-spec/src/gateway/record.rs::call_metadata_fields_are_additive_and_bounded`.
@@ -82,7 +82,7 @@ Proof owner/tier: Existing gateway runtime/provider/outbox tests plus real Gatew
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `crates/wyrd/wyrd-gateway/src/adapter/stream.rs::first_content_is_an_answer_delta_not_a_lifecycle_event`: time to first token is taken from real content, never from role-only or lifecycle events.
 - `crates/wyrd/wyrd-server/src/components/gateway/capture.rs::attempts_and_timing_reach_the_row`.
 - pg tests `capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline` and `gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call`: oversized or failed payloads still leave a metadata row, and refusals are recorded.
@@ -102,7 +102,7 @@ Proof owner/tier: Existing gateway runtime/provider/outbox tests plus real Gatew
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `crates/shared/wyrd-runtime/src/outbox.rs::large_items_shed_on_bytes_before_items`: `stage` reports a shed item.
 - `crates/wyrd/wyrd-server/src/components/gateway/recorder.rs::recording_counts_are_per_tenant`: the Gateway counts staged and dropped rows per tenant, and status reports them as `recording.staged` and `recording.dropped`.
 - Metadata-only rows are staged unreserved, so a successful call never waits for or fails on recording.
@@ -119,7 +119,7 @@ Proof owner/tier: Provider-adapter unit/seam tests and official-client/machine-s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `capture.rs::attempts_and_timing_reach_the_row`: a failed attempt followed by a fallback success is one row, with bounded attempts that each carry an outcome, timing and a stable error code. Cost is charged on the call only.
 - Fallback pg tests in `pg_invocation_tests.rs` still pass.
 - Command: the server command in S01a.
@@ -135,7 +135,7 @@ Proof owner/tier: Provider-adapter unit/seam tests and official-client/machine-s
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `crates/wyrd/wyrd-gateway/src/adapter/tests.rs::provider_usage_details_become_subset_dimensions`: cache, reasoning and audio details become subset dimensions; unsupported variants stay absent.
 - `crates/wyrd/wyrd-gateway/src/pricing.rs::subsets_are_never_double_charged_and_tiers_follow_input`.
 - No tenant fleet labels are added.
@@ -152,7 +152,7 @@ Proof owner/tier: Pricing/governance unit and real SQL/server gateway journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - Rust journey `gateway_inference/pricing.rs::catalog_refresh_moves_analytics_and_budgets_stay_pinned`, against a local mock catalog refreshed every second. A changed document activates for later calls, and earlier rows keep their revision and cost.
 - Calls never fetch prices: the catalog loads in the background (`components/gateway/catalog.rs`).
 - SQL `crates/wyrd/wyrd-sql/tests/integration/pg_gateway_prices.rs::catalog_revisions_are_deduplicated_pinned_and_operator_only`.
@@ -169,7 +169,7 @@ Proof owner/tier: Pricing/governance unit and real SQL/server gateway journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `catalog.rs::refresh_failure_keeps_the_last_good_revision`: status reports the last good revision and its age.
 - `pricing.rs::catalog_prices_supported_entries_and_tenant_prices_win`: tenant prices win over the catalog, and unsupported conditions leave the model unpriced.
 - The UI journey sets and removes a tenant override.
@@ -186,7 +186,7 @@ Proof owner/tier: Pricing/governance unit and real SQL/server gateway journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - The same journey `catalog_refresh_moves_analytics_and_budgets_stay_pinned`: a governance PUT with budgets pins the catalog revision for enforcement. Budget valuation stays on that revision across an analytics refresh, until the policy is saved again.
 - Rows record `budget_*` only when enforcement differs from analytics.
 - Command: the Rust journey in S03a.
@@ -202,7 +202,7 @@ Proof owner/tier: Pricing/governance unit and real SQL/server gateway journey;
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e):
+Evidence (candidate b7a41d7be):
 - `gateway_inference/pricing.rs::unpriced_routes_are_refused_only_under_a_budget`: an unpriced route is refused with a stable code under a monetary budget, and admitted but counted unpriced without one.
 - The UI journey shows 2 unpriced calls, "Unknown" cost and "+ unknown".
 - Command: the Rust journey in S03a.
@@ -218,7 +218,7 @@ Proof owner/tier: SDK/HTTP/MCP/CLI administration journeys as shipped and produc
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e). The UI journey is `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` › "an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back". It runs against a real server and local provider, through the production `node build` BFF:
+Evidence (candidate b7a41d7be). The UI journey is `crates/wyrd/wyrd-server/wyrd-ui/src/lib/ui-pages.integration.test.ts` › "an administrator reads Gateway calls, prices a model, saves limits and budgets, and follows its key to Secrets and back". It runs against a real server and local provider, through the production `node build` BFF:
 - It filters the Overview by range and reads real totals: 2, then 3 requests, and $0.75 known cost.
 - It sets and removes a price override, then saves a limit and a budget and asserts governance over HTTP. Each save replaces only its own section and keeps the others.
 - A reader sees the refusal page, and the reader's direct POST is refused with 4xx while governance is unchanged.
@@ -227,7 +227,7 @@ Other surfaces:
 - MCP `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/gateway.rs::pg_tests::agent_administers_redacted_gateway_configuration`.
 - CLI `crates/wyrd/wyrd-cli/tests/gateway_server_journey.rs::gateway_commands_manage_redacted_tenant_configuration`.
 
-Query budget: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts` › "each Gateway tab issues its Bifrost reads in one batch, every one bound to a started_at range" is the query-count regression test.
+Query budget: `crates/wyrd/wyrd-server/wyrd-ui/src/lib/gateway.test.ts` › "each Gateway tab issues its Bifrost reads in one batch, every one bound to a started_at range" is the query-count regression test. It also pins exact `percentile_cont` for p50 and p95 and forbids `approx_`.
 
 Commands:
 - `mise exec -- scripts/postgres/with-test-postgres.sh -- bash -c "mise run db:migrate:all:inner; env WYRD_UI_INTEGRATION=1 WYRD_UI_CAPTURE_DIR=<dir> pnpm --dir crates/wyrd/wyrd-server/wyrd-ui test src/lib/ui-pages.integration.test.ts -t 'an administrator reads Gateway calls'"` (1 passed).
@@ -245,14 +245,14 @@ Proof owner/tier: SDK/HTTP/MCP/CLI administration journeys as shipped and produc
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e). The status view comes from the enforcement owner: `GET /admin/gateway/status`, MCP `gateway.get_status`, `wyrd gateway status`, and the Rust, Python and TS SDKs. It reports the catalog state, the prices in force, quotas, cooling deployments and recording counts.
+Evidence (candidate b7a41d7be). The status view comes from the enforcement owner: `GET /admin/gateway/status`, MCP `gateway.get_status`, `wyrd gateway status`, and the Rust, Python and TS SDKs. It reports the catalog state, the prices in force, quotas, cooling deployments and recording counts.
 - Rust journey `status.rs::disabled_capture_records_metadata_and_status_reports_quota`.
 - Python `test_status_reports_the_request_quota_a_refused_call_met`: after an RPM-1 limit refuses with `WYRD_GATEWAY_429_LIMIT_EXCEEDED`, status reports limit 1, consumed 1, remaining 0, `approximate` and `resets_at`.
 - TS streaming journey.
 - MCP and CLI journeys: status matches HTTP, the catalog reads "unavailable" offline, and a reader gets 403.
 - UI: Budgets "Known cost so far" comes from the quota view, is labelled approximate with its refresh time, and shows "—" when unknown (`gateway.test.ts` › "Budgets show enforcement known cost so far…").
 - Commands: Python `cd sdks/wyrd-sdk-python && uv run --no-sync python -m pytest -q -m integration tests/integration/test_gateway_inference.py` under `with-test-postgres.sh` after `mise run py:setup` (8 passed). TS `cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/gateway-streaming.test.ts` after `mise run ts:build` and `ts:build:testing` (2 passed).
-- Limit: the Limits card has no consumption column (mock difference 14, awaiting ruling).
+- Per the maintainer ruling on mock difference 14, the Limits card follows the mock and has no consumed, remaining or reset columns. Those values are served by status on every machine surface.
 
 ### S05a — Secrets owner
 
@@ -265,7 +265,7 @@ Proof owner/tier: Real Secrets/Gateway client/browser journey and visual compari
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e): the UI journey goes from Deployments to the credential link, then Secrets `?key=openai-key`. That row is selected, and its "Gateway: openai" link returns to `?tab=deployments&d=openai`, where the detail shows.
+Evidence (candidate b7a41d7be): the UI journey goes from Deployments to the credential link, then Secrets `?key=openai-key`. That row is selected, and its "Gateway: openai" link returns to `?tab=deployments&d=openai`, where the detail shows.
 - Secrets remains the only owner of credentials. Gateway reads `provider-credentials` for state only, never stores or reads back secret material, and has no credential form.
 - Payload capture stays a separate Controls card.
 
@@ -280,13 +280,33 @@ Proof owner/tier: Real Secrets/Gateway client/browser journey and visual compari
 RED target: the missing behavior asserted above through this actual consumer path;
 record the exact failing assertion/command before implementing it.
 
-Evidence (candidate b5a96b78e): production and mock screenshots for Overview (known and unpriced), Deployments, Controls and Pricing, in light and dark at 1440 and 390. Production comes from the UI journey with `WYRD_UI_CAPTURE_DIR`; the mock from `selfcheck.mjs --shots`. The page never scrolls sideways (asserted).
+Evidence (candidate b7a41d7be): production and mock screenshots for Overview (known and unpriced), Deployments, Controls and Pricing, in light and dark at 1440 and 390. Production comes from the UI journey with `WYRD_UI_CAPTURE_DIR`; the mock from `selfcheck.mjs --shots`. The page never scrolls sideways (asserted).
 
 Fixed during comparison:
 - The Overview deployment filter was pushed right by the console `.toolbar .app-input` rule.
 - Credential links were not in the link colour.
 
-Remaining differences, reported at midpoint and awaiting ruling: items 1–15 of the midpoint check-in. In addition, Controls selects are capped at 280px because real principal names can be long.
+Mock differences and the maintainer's rulings (2026-11-25):
+
+| # | Difference | Ruling |
+|---|---|---|
+| 1 | "Sample data" and "Sample prices" chips dropped | Accepted |
+| 2 | Real saves replace the preview copy; "Saved at HH:MM UTC" | Accepted |
+| 3 | A refused save shows "Not saved: …" in that card's footer | Accepted |
+| 4 | Deployment name shown where the mock has a display name | Accepted: the server has no display name |
+| 5 | Grant holders for Granted deployments dropped; Roles link kept | Accepted: not surfaced |
+| 6 | Third status pill, "Cooling down", from status | Accepted |
+| 7 | Observe links filter to `service_name='wyrd.gateway'` only | Accepted: Observe has no deployment filter |
+| 8 | Pricing rows show "adapter · deployment" | Accepted: the server prices a deployment's model |
+| 9 | No "Partly unpriced" pill; tiered rates show a condition note | Accepted |
+| 10 | No override "Note" field; label generated as `tenant-<date>` | Accepted: nowhere to store a note |
+| 11 | "Budgets value calls at <version>" line | Accepted: REQ-019 |
+| 12 | Third catalog pill, "Unavailable: no snapshot yet" | Accepted |
+| 13 | Budget "Known cost so far" from the quota view, labelled approximate | Accepted |
+| 14 | Limits consumption columns | Follow the mock: not added |
+| 15 | Secrets `?key=` highlight and links back to Gateway | Accepted |
+
+One difference was found after the check-in and has no ruling yet: Controls selects are capped at 280px because real principal names can be long.
 
 ## Bifrost query audit
 
@@ -296,7 +316,7 @@ its reads in one concurrent batch. The page did not exist before this task.
 
 | Tab | Bifrost reads per load | Purpose | Table | Predicates and bounds | REST |
 |---|---|---|---|---|---|
-| Overview | 2 | (1) One `GROUPING SETS` scan: totals, hourly or daily buckets, per-model and per-currency counts, exact `DECIMAL` cost, p50/p95. (2) One `unnest(usage)` token sum per model and dimension. | `bifrost.gateway.calls` | `started_at` range, optional deployment; `max_rows` 5000 | 1 (deployments) |
+| Overview | 2 | (1) One `GROUPING SETS` scan: totals, hourly or daily buckets, per-model and per-currency counts, exact `DECIMAL` cost, exact `percentile_cont` p50/p95. (2) One `unnest(usage)` token sum per model and dimension. | `bifrost.gateway.calls` | `started_at` range, optional deployment; `max_rows` 5000 | 1 (deployments) |
 | Controls | 1 | This UTC month's unpriced-call count, using `count(*) FILTER` | `bifrost.gateway.calls` | `started_at` [month start, now); `max_rows` 1 | 7 |
 | Deployments | 0 | — | — | — | 4 |
 | Pricing | 0 | — | — | — | 3 |
@@ -316,6 +336,7 @@ query per row, per deployment or per model. The regression test is `gateway.test
   - Large futures from the bigger invocation state and test builder. Fixed by boxing at the route handlers and boxing the builder's catalog URL.
   - Eight arguments to `facts`. Fixed by passing the call task.
 - **Rust gateway journeys.** `stable_account_gateway_calls_keep_execution_identity` and `user_through_service_gateway_delegation_keeps_the_intersection` failed: they found extra attribution rows. Cause: REQ-017 now records authenticated refusals, and the tests expected answered calls only. Fix: update the expectations; refused rows carry no Card.
+- **Overview latency percentiles.** Overview p50 and p95 used `approx_percentile_cont`, which breaks the exact-aggregate rule (the same finding as TASK-001's FIND-7). The new `gateway.test.ts` assertion for `percentile_cont(…) WITHIN GROUP (ORDER BY latency_s)` failed against the old query: "expected 'SELECT grouping(at)…' to contain 'percentile_cont(0.5) WITHIN GROUP (OR…'", 1 failed, 3 passed. Fix: use DataFusion's exact `percentile_cont`; then 4/4 pass. The browser journey now checks the row's p95 against the interpolated percentile of the three recorded latencies read from `bifrost.gateway.calls`, and it passes.
 - Earlier implementation predates the revised workflow, so no per-scenario RED history is claimed.
 
 ## Verification and handoff

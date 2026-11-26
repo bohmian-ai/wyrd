@@ -703,3 +703,29 @@ test('a reused XHR records each request once and a stopped page sends nothing as
   expect([states.stopped.state, states.stopped.queued, states.stopped.delivered]).toEqual(['stopped', 10, 0]);
   expect([states.final.state, states.final.queued, states.final.delivered, states.final.dropped.cleared]).toEqual(['started', 0, 10, 1]);
 });
+
+test('a tenant with more applications than one selector page reaches the next page in one request', async ({ ui }) => {
+  // 101 more applications sort after the shop, so the first page is the shop and 99 of them.
+  const names = Array.from({ length: 101 }, (_, index) => `zz-${String(index).padStart(3, '0')}`);
+  for (const name of names) await ui.rum.putApplication(name, { service: APP, environments: ['production'] });
+  const page = await signIn(ui.browser, ui.base, ui.adminKey);
+  const selector = page.locator('#rum-app option');
+  ui.hop.take();
+
+  // The selected application past the first page is still shown and selected.
+  await page.goto(`${ui.base}/t/${TENANT}/rum?app=zz-100`);
+  await page.getByTestId('rum-setup').waitFor();
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/explorer?app=zz-100&tab=sessions&applications=true']);
+  expect(await selector.count()).toBe(101);
+  expect(await page.locator('#rum-app').inputValue()).toBe('zz-100');
+
+  // "More applications" reads the next page once and appends it; the last page ends the control.
+  await page.getByRole('button', { name: 'More applications' }).click();
+  await expect.poll(() => selector.count()).toBe(102);
+  expect(ui.hop.take()).toEqual(['GET /v1/rum/applications?after=zz-098']);
+  expect(await selector.allTextContents()).toEqual(['shop', ...names]);
+  expect(await page.getByRole('button', { name: 'More applications' }).count()).toBe(0);
+  expect(await page.locator('#rum-app').inputValue()).toBe('zz-100');
+
+  for (const name of names) await ui.rum.deleteApplication(name);
+});

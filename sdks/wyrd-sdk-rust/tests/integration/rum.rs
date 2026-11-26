@@ -1238,3 +1238,90 @@ async fn performance_bounds_its_rates_and_counts_them_exactly() {
     assert_eq!(summary.resources.len(), 1, "the row limit bounds resources");
     deployment.shutdown().await;
 }
+
+/// One error read over a twenty-frame stack, after its map was replaced,
+/// matches source maps in exactly one statement and resolves the SYSTEM
+/// reader once; a Performance read resolves it once too, for its one
+/// execution.
+///
+/// # Panics
+/// Panics when a read fails, the stack does not resolve, or a handler runs
+/// other than one artifact match or one SYSTEM lookup.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn an_error_read_matches_maps_once_and_resolves_the_reader_once() {
+    let statements = wyrd_testing::StatementCapture::installed(&["get_error", "get_performance"]);
+    let (deployment, rum, release) = registered().await;
+    let frames: String = (0..20)
+        .map(|_| format!("\n    at add ({ASSET}:1:11)"))
+        .collect();
+    let error = event(
+        Uuid::now_v7(),
+        1,
+        Utc::now(),
+        RumEventBody::Error {
+            error: RumError {
+                source: RumErrorSource::Error,
+                error_type: "TypeError".to_owned(),
+                message: "b is undefined".to_owned(),
+                stack: Some(format!("TypeError: b is undefined{frames}")),
+                debug_ids: BTreeMap::new(),
+            },
+        },
+    );
+    let event_id = error.event_id;
+    rum.ingest(&storefront(), &batch(&release, vec![error]))
+        .await
+        .expect("ingests");
+    deployment
+        .server()
+        .flush_bifrost()
+        .await
+        .expect("rows publish");
+    for _ in 0..2 {
+        rum.upload_source(
+            &storefront(),
+            &RumSourceArtifactIdentity {
+                release: release.clone(),
+                minified_path: Some("/assets/app.js".to_owned()),
+                debug_id: None,
+            },
+            MAP.as_bytes().to_vec(),
+        )
+        .await
+        .expect("map uploads");
+    }
+    let count = |run: &[(String, String)], table: &str| {
+        run.iter().filter(|(_, sql)| sql.contains(table)).count()
+    };
+
+    statements.take();
+    let detail = rum
+        .error(&storefront(), event_id, &now_range())
+        .await
+        .expect("error reads");
+    let run = statements.take();
+    assert_eq!(detail.mapping.status, RumMappingStatus::Resolved);
+    assert_eq!(detail.mapping.frames.map(|frames| frames.len()), Some(20));
+    assert_eq!(
+        count(&run, "wyrd.rum_source_artifacts"),
+        1,
+        "one artifact match: {run:?}"
+    );
+    assert_eq!(
+        count(&run, "wyrd.auth_service_accounts"),
+        1,
+        "one SYSTEM lookup: {run:?}"
+    );
+
+    rum.performance(&storefront(), &now_range())
+        .await
+        .expect("performance reads");
+    let run = statements.take();
+    assert_eq!(
+        count(&run, "wyrd.auth_service_accounts"),
+        1,
+        "one SYSTEM lookup for one execution: {run:?}"
+    );
+    deployment.shutdown().await;
+}

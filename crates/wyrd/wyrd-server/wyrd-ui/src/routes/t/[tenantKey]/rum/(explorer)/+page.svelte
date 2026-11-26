@@ -37,6 +37,25 @@
   /** Milliseconds from the session's first event to `at`. */
   const offset = (at: string, first: string) => `+${duration(Math.max(0, parseInstant(at) - parseInstant(first)))}`;
   /** The Observe trace a correlated resource request continued. */
+  // Selector pages the reader asked for after the first; the first page stays the server's.
+  let extra = $state.raw<CardTypes.RumApplication[]>([]);
+  let after = $state<string | null | undefined>(undefined);
+  let loadingMore = $state(false);
+  const listed = $derived(data.applications.value ? [...data.applications.value.applications, ...extra] : []);
+  const next = $derived(after === undefined ? data.applications.value?.next_after : after);
+  async function more() {
+    if (!next) return;
+    loadingMore = true;
+    try {
+      const response = await fetch(`${base}/rum/applications?${new URLSearchParams({ after: next })}`);
+      if (!response.ok) return;
+      const page: CardTypes.RumApplicationList = await response.json();
+      extra = [...extra, ...page.applications];
+      after = page.next_after ?? null;
+    } finally {
+      loadingMore = false;
+    }
+  }
   const traceHref = (trace: string) => `${base}/observe?${new URLSearchParams({ trace, from: data.window.from, to: data.window.to })}`;
   /** Whether `problem` is an authorization refusal rather than a failure. */
   const denied = (problem: { status: number }) => problem.status === 403;
@@ -65,10 +84,10 @@
     <div class="toolbar">
       <label class="sr-only" for="rum-app">Application</label>
       <select id="rum-app" class="app-input" value={data.application.name} onchange={(event) => goto(href({ app: event.currentTarget.value }))}>
-        {#each data.applications.value.applications as app (app.name)}<option value={app.name}>{app.name}</option>{/each}
-        {#if !data.applications.value.applications.some((app) => app.name === data.application?.name)}<option value={data.application.name}>{data.application.name}</option>{/if}
-        {#if data.applications.value.next_after}<option disabled>First {data.applications.value.applications.length} applications shown; open others with ?app=</option>{/if}
+        {#each listed as app (app.name)}<option value={app.name}>{app.name}</option>{/each}
+        {#if !listed.some((app) => app.name === data.application?.name)}<option value={data.application.name}>{data.application.name}</option>{/if}
       </select>
+      {#if next}<button type="button" class="more" onclick={more} disabled={loadingMore}>More applications</button>{/if}
       <nav class="seg" aria-label="Range">
         {#each Object.keys(RUM_RANGES) as key (key)}<a href={href({ range: key as RumState['range'] })} aria-current={current.range === key ? 'true' : undefined}>{key}</a>{/each}
       </nav>
@@ -305,6 +324,15 @@
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: var(--r);
+  }
+  .more {
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: none;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
   }
   .seg a {
     padding: 6px 12px;

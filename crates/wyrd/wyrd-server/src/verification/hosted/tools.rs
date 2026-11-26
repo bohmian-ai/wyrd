@@ -654,7 +654,10 @@ impl Invocation {
     /// `/work` file `artifacts.download` placed, reports its Artifact
     /// original only after a fresh audited `card:read` and only while its
     /// bytes still match that original. An external handle resolves only
-    /// among the files this attempt's own remote calls admitted.
+    /// among the files this attempt's own remote calls admitted. Text units
+    /// of an exact original carry the references a Verdict cites them by;
+    /// an external file, or a `/work` file matching no original, says in
+    /// `limitations` that nothing cites or retains it past the step.
     ///
     /// # Errors
     /// Returns the Card read refusal, workspace path refusals, an
@@ -664,7 +667,8 @@ impl Invocation {
         // The source's charge travels with its bytes into the selection
         // worker and returns only when both drop, after the read or, for a
         // cancelled call, once the worker finishes.
-        let (bytes, charge, sha256, original, format, external) = match &request.source {
+        let (bytes, charge, sha256, original, format, external, unretained) = match &request.source
+        {
             ArtifactSource::Artifact(file) => {
                 let (original, stored) = self.original(&file.card, &file.path).await?;
                 let Loaded { bytes, charge } =
@@ -678,6 +682,7 @@ impl Invocation {
                     Some(original),
                     format,
                     None,
+                    None,
                 )
             }
             ArtifactSource::External { handle } => {
@@ -689,7 +694,15 @@ impl Invocation {
                             .to_owned(),
                     )
                 })?;
-                (bytes, None, file.sha256, None, format, Some(file))
+                (
+                    bytes,
+                    None,
+                    file.sha256,
+                    None,
+                    format,
+                    Some(file),
+                    Some(EXTERNAL_UNRETAINED),
+                )
             }
             ArtifactSource::Workspace { path } => {
                 let workspace = Arc::clone(self.workspace()?);
@@ -704,6 +717,7 @@ impl Invocation {
                         .await??
                 };
                 let sha256 = Sha256Hex::digest(&bytes);
+                let pinned = slot.is_some();
                 let declared = slot.and_then(|slot| self.evidence.declared(&slot));
                 let original = match (declared, self.workspace()?.downloaded(path, &sha256)) {
                     (
@@ -723,7 +737,16 @@ impl Invocation {
                     }
                     _ => None,
                 };
-                (Arc::new(bytes), charge, sha256, original, format, None)
+                let unretained = (original.is_none() && !pinned).then_some(COPY_UNRETAINED);
+                (
+                    Arc::new(bytes),
+                    charge,
+                    sha256,
+                    original,
+                    format,
+                    None,
+                    unretained,
+                )
             }
         };
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -746,6 +769,8 @@ impl Invocation {
             })
             .await??;
         let mut content = selected.content;
+        let mut limitations = selected.limitations;
+        limitations.extend(unretained.map(str::to_owned));
         if let (Some(original), OpenedContent::Text(text)) = (&original, &mut content) {
             self.cite_units(original, &mut text.units)?;
         }
@@ -759,7 +784,7 @@ impl Invocation {
             selection: selected.selection,
             content,
             next_cursor: selected.next_cursor,
-            limitations: selected.limitations,
+            limitations,
         }))?;
         Ok(ToolOutput {
             value,
@@ -1046,6 +1071,17 @@ impl Invocation {
             .ok_or_else(|| invocation("this call has no workspace".to_owned()))
     }
 }
+
+/// The limitation `artifacts.open` reports for a `/work` file that matches no
+/// exact Artifact original: nothing retains or cites it past the step.
+const COPY_UNRETAINED: &str = "this workspace file matches no exact Artifact original, so its \
+     units carry no references and nothing retains it once this step ends; open the original \
+     Artifact file to cite it";
+
+/// The limitation `artifacts.open` reports for an external file: it is held
+/// only for the attempt that received it.
+const EXTERNAL_UNRETAINED: &str = "an external file is held only while this step runs: it is no \
+     Artifact original, so its units carry no references and a later step cannot open it";
 
 /// Python time taken from an action's budget for one `code.run`.
 struct Reservation {

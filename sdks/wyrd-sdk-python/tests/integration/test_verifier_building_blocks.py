@@ -2268,6 +2268,47 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
     assert unopened["outcome"] == "inconclusive", unopened
     assert unopened.get("citations", []) == [], unopened
 
+    # A downloaded copy is cited as its original; once the copy is overwritten,
+    # the reference issued for it still names the retained original.
+    copy = "/work/predictions.csv"
+    card = {"from_result": 1, "at": ["items", 0, "card"]}
+    custody: list[dict[str, object]] = [
+        *discover[:2],
+        {
+            "tool": "artifacts.download",
+            "arguments": {"card": card, "path": "tables/predictions.csv", "destination": copy},
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {"source": {"workspace": {"path": copy}}, "selection": {"text": {}}},
+        },
+        {
+            "tool": "fs.write",
+            "arguments": {"path": copy, "content": "id,label,score\n9,stay,0.5\n"},
+        },
+        {
+            "tool": "artifacts.open",
+            "arguments": {"source": {"workspace": {"path": copy}}, "selection": {"text": {}}},
+        },
+    ]
+    asked = len(receiver.to("/v1/chat/completions"))
+    kept = judged(custody, {"result": 3, "item": 1})
+    [*_, before, _, after] = [
+        json.loads(each["content"])
+        for each in receiver.to("/v1/chat/completions")[asked:][-1].body["messages"]
+        if each.get("role") == "tool"
+    ]
+    assert before["original"]["path"] == "tables/predictions.csv"
+    assert before["limitations"] == [], before["limitations"]
+    assert all(unit["reference"] for unit in before["content"]["text"]["units"])
+    assert after["original"] is None, "the overwritten copy is no longer the original"
+    assert all("reference" not in unit for unit in after["content"]["text"]["units"])
+    [unretained] = after["limitations"]
+    assert "no exact Artifact original" in unretained and "nothing retains it" in unretained
+    assert kept["outcome"] == "passed", kept
+    [kept_citation] = kept["citations"]
+    assert kept_citation["locator"] == line_two and kept_citation["slot"].startswith("consumed_")
+
 
 def test_artifact_workspace_refusals_preserve_authority(
     cards: Cards,
@@ -3013,6 +3054,8 @@ def test_a_reviewer_consumes_an_external_run_through_its_registered_server(
     assert opened["source"] == {"external": {"handle": file["handle"]}}
     assert (opened["external"], opened["original"]) == (file, None)
     assert (opened["sha256"], opened["format"]) == (digest, "csv")
+    [held] = opened["limitations"]
+    assert "held only while this step runs" in held, "an external file is never retained"
     assert opened["content"]["table"] == {
         "columns": ["score"],
         "rows": [{"row": 2, "cells": ["0.91"]}, {"row": 3, "cells": ["0.12"]}],

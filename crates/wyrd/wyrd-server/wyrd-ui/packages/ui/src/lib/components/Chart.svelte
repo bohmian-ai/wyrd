@@ -101,15 +101,22 @@
   const spell = (value: number) => (format ? format(value) : `${fmtNumber(value)}${unitLabel}`);
   const MARKERS = ['square', 'circle', 'triangle', 'diamond'] as const;
   const DASHES = ['', '6 3', '2 3', '8 2 2 2', '1 4'] as const;
+  /** A trend's dash and marker per series, in the overview trends' own order: circle, then square under a `6 4` dash. */
+  const TREND = [
+    { dash: '', marker: 'circle' },
+    { dash: '6 4', marker: 'square' },
+    { dash: '2 3', marker: 'triangle' },
+    { dash: '9 3 2 3', marker: 'diamond' }
+  ] as const;
   /**
    * The style of series `index`. Colour and dash cycle by five and marker by
    * four, so every one of the twenty series pairs a dash with a marker no other
-   * series has, and series stay distinct without colour.
+   * series has, and series stay distinct without colour. A trend cycles its
+   * own four pairs.
    */
   const style = (index: number, label?: string) => ({
     stroke: (label !== undefined && colors[label]) || SERIES_COLORS[index % SERIES_COLORS.length],
-    marker: MARKERS[index % 4],
-    dash: DASHES[index % 5]
+    ...(trend ? TREND[index % TREND.length] : { marker: MARKERS[index % 4], dash: DASHES[index % 5] })
   });
 
   const data = $derived(result.state === 'populated' || result.state === 'empty' ? result.data : undefined);
@@ -193,11 +200,16 @@
     PAD.left + (bounds.x1 > bounds.x0 ? ((x - bounds.x0) / (bounds.x1 - bounds.x0)) * (W - PAD.left - PAD.right) : 0);
   const sy = (y: number) => H - PAD.bottom - ((y - bounds.y0) / (bounds.y1 - bounds.y0)) * (H - PAD.top - PAD.bottom);
   const ticks = $derived((trend ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1]).map((share) => bounds.y0 + share * (bounds.y1 - bounds.y0)));
-  /** Up to four x labels across the axis, or one per 110px up to six in a trend: clock time within a day and a half, else the date. */
+  /**
+   * Up to four x labels across the axis, or one per 110px up to six in a
+   * trend: clock time within a day and a half, else the date, which a trend
+   * spells `24 Nov`.
+   */
   const xLabels = $derived.by(() => {
     if (xs.length === 0) return [];
     const short = bounds.x1 - bounds.x0 <= 36 * 3_600_000;
-    const label = (ms: number) => new Date(ms).toISOString().slice(short ? 11 : 5, short ? 16 : 10);
+    const day = (at: Date) => `${at.getUTCDate()} ${at.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })}`;
+    const label = (ms: number) => (!short && trend ? day(new Date(ms)) : new Date(ms).toISOString().slice(short ? 11 : 5, short ? 16 : 10));
     const n = trend ? Math.max(2, Math.min(6, Math.floor(W / 110))) : 4;
     const picks = bounds.x1 > bounds.x0 ? Array.from({ length: n }, (_, share) => bounds.x0 + (share / (n - 1)) * (bounds.x1 - bounds.x0)) : [bounds.x0];
     return picks.map((at, position) => ({

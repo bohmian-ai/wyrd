@@ -1199,6 +1199,8 @@ export interface ObserveOverviewProps {
   readonly choices: { readonly traces: Loaded<QueryResult>; readonly logs: Loaded<QueryResult>; readonly metrics: Loaded<QueryResult> };
   /** Registered Service descriptions by `name@version`; a refused or failed Card read leaves it empty. */
   readonly descriptions: Readonly<Record<string, string>>;
+  /** Whether a signal observed more Service versions than a section lists, so its rows or choices are the first `OVERVIEW_SERVICES`. */
+  readonly truncated: boolean;
 }
 
 /** Rows a per-Service section reads: 200 shown, the 201st only reports that more exist. */
@@ -1248,7 +1250,7 @@ function rootsOf(where: string): string {
 }
 
 /** Pooled root-duration percentiles in milliseconds, over every root of the group. */
-const ROOT_P = (share: number) => `approx_percentile_cont(duration_nano, ${share}) / 1e6`;
+const ROOT_P = (share: number) => `percentile_cont(duration_nano, ${share}) / 1e6`;
 /** The environment a root's chart series names; a root with none reads `unset`. */
 const ENVIRONMENT = "coalesce(deployment_environment, 'unset')";
 
@@ -1277,6 +1279,7 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
   const failures = Binds.over(spans.time, range).where(where).roots(spans.table);
   // Every signal row is keyed by Service and environment, the selection's own columns, so one read per table
   // serves both the selection's figures and the choices: the selection becomes a predicate on the key, not a WHERE.
+  // Selected keys sort ahead of the rest, so the row cap trims only choices before it trims the selection.
   const keyed = (time: string) => {
     const binds = Binds.over(time, range);
     const window = binds.clauses[0];
@@ -1290,8 +1293,8 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
     const { binds, chosen } = keyed(time);
     return {
       sql:
-        `SELECT grouping(service_name) AS whole, ${SERVICE_KEY}, ${select(chosen)}, max(${time}) FILTER (WHERE ${chosen}) AS latest FROM ${table} WHERE ${binds.sql} ` +
-        `GROUP BY GROUPING SETS ((${SERVICE_KEY}), ()) ORDER BY whole DESC, ${SERVICE_KEY} LIMIT ${OVERVIEW_SERVICES + 2}`,
+        `SELECT grouping(service_name) AS whole, max(CASE WHEN ${chosen} THEN 1 ELSE 0 END) AS selected, ${SERVICE_KEY}, ${select(chosen)}, max(${time}) FILTER (WHERE ${chosen}) AS latest ` +
+        `FROM ${table} WHERE ${binds.sql} GROUP BY GROUPING SETS ((${SERVICE_KEY}), ()) ORDER BY whole DESC, selected DESC, ${SERVICE_KEY} LIMIT ${OVERVIEW_SERVICES + 2}`,
       params: binds.params
     };
   };
@@ -1310,7 +1313,7 @@ export function overviewQueries(input: ObserveOverviewInput, range: AbsoluteRang
     services: {
       sql:
         `SELECT max(p.selected) AS selected, p.service_name, p.service_version, p.deployment_environment, count(r.span_id) AS requests, sum(r.failed) AS errors, ` +
-        `approx_percentile_cont(r.duration_nano, 0.95) / 1e6 AS p95_ms, max(p.latest) AS latest ` +
+        `percentile_cont(r.duration_nano, 0.95) / 1e6 AS p95_ms, max(p.latest) AS latest ` +
         `FROM (SELECT trace_id, ${SERVICE_KEY}, CASE WHEN ${services.chosen} THEN 1 ELSE 0 END AS selected, max(${spans.time}) AS latest ` +
         `FROM ${spans.table} WHERE ${services.binds.sql} GROUP BY trace_id, ${SERVICE_KEY}) AS p ` +
         `LEFT JOIN (${rootsOf(`${services.window} AND ${ROOT}`)}) AS r ON r.trace_id = p.trace_id ` +
@@ -1343,27 +1346,23 @@ function section(read: QueryResult, reason: string): Loaded<QueryResult> {
 }
 
 /**
- * Load the Observe Overview in one batch of six independent reads, as the
- * context's principal: five Bifrost reads (the roots for every chart and the
- * totals, the Services, the logs, the metrics and the failures) and one page
- * of Service Cards for each Service's description. Each signal's choices come
- * from its own per-Service read, never a read of their own. A refused or
- * failed read stops only its own sections; without Cards a row has no
- * description.
+ * Load the Observe Overview as the context's principal: one batch of five
+ * independent Bifrost reads (the roots for every chart and the totals, the
+ * Services, the logs, the metrics and the failures), then one Service Card
+ * page filtered to the Service names those reads list, for each row's
+ * description. Each signal's choices come from its own per-Service read, never
+ * a read of their own. A refused or failed read stops only its own sections;
+ * without Cards a row has no description.
  */
 export async function loadObserveOverview(input: ObserveOverviewInput, context: LoadContext & { readonly range: AbsoluteRange }): Promise<ObserveOverviewProps> {
   const { range } = context;
   const bucket = overviewBucket(range);
   const plans = overviewQueries(input, range, bucket);
   const read = (plan: { readonly sql: string; readonly params: readonly QueryParam[] }) => query(plan.sql, plan.params);
-  // ponytail: one page of Service Cards; a tenant past OVERVIEW_SERVICES registered Services loses later descriptions.
-  const listed = { op: 'cards.list', kind: 'Service', include_prerelease: true, limit: OVERVIEW_SERVICES, cursor: null } as const;
-  const [roots, services, logs, metrics, failures, cards] = await context.executor.run(
-    [read(plans.roots), read(plans.services), read(plans.logs), read(plans.metrics), read(plans.failures), listed],
+  const [roots, services, logs, metrics, failures] = await context.executor.run(
+    [read(plans.roots), read(plans.services), read(plans.logs), read(plans.metrics), read(plans.failures)],
     context.signal
   );
-  const descriptions: Record<string, string> = {};
-  if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
   const charts: Record<'requests' | 'errorRate' | 'latency', Extract<ChartInput, { type: 'timeseries' }>> = {
     requests: { type: 'timeseries', title: 'Requests', sql: plans.charts.requests.sql, x: 'at', y: ['requests'], series: 'environment', range },
     errorRate: { type: 'timeseries', title: 'Error rate', sql: plans.charts.errorRate.sql, x: 'at', y: ['error_rate'], unit: '%', range },
@@ -1388,7 +1387,7 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
     if (!read.ok) return { rows: failed(read.problem), totals: failed(read.problem), choices: failed(read.problem) };
     const keys = flagged(read.value, [0], [...key, ...names, 'latest']);
     const counted = keys.columns.findIndex((column) => column.name === count);
-    const rows = keys.rows.filter((row) => Number(row[counted]) > 0);
+    const rows = keys.rows.slice(0, OVERVIEW_SERVICES).filter((row) => Number(row[counted]) > 0);
     return {
       rows: section({ ...keys, rows, terminal: { ...keys.terminal, row_count: rows.length } }, reason),
       totals: section(flagged(read.value, [1], names), reason),
@@ -1399,6 +1398,20 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
   const metricRead = grouped(metrics, 'points', ['points'], 'No metric point was observed for this selection in the range.', 'No metric point in this range.');
   const loaded = (read: typeof roots, reason: string) => (read.ok ? section(read.value, reason) : failed(read.problem));
   const logTotals = logRead.totals;
+  const serviceRows = services.ok
+    ? section(flagged({ ...services.value, rows: services.value.rows.slice(0, OVERVIEW_SERVICES) }, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.')
+    : failed(services.problem);
+  const listed = [serviceRows, logRead.rows, metricRead.rows].flatMap((read) => (read.state === 'populated' ? read.data.rows : []));
+  const names = [...new Set(listed.map((row) => String(row[0])))];
+  const descriptions: Record<string, string> = {};
+  if (names.length) {
+    // ponytail: one page of the listed names' Service Cards, oldest first; a name past OVERVIEW_SERVICES registered versions loses its later descriptions.
+    const filter = `name in [${names.map((name) => JSON.stringify(name)).join(', ')}]`;
+    const [cards] = await context.executor.run([{ op: 'cards.list', kind: 'Service', include_prerelease: true, limit: OVERVIEW_SERVICES, cursor: null, filter }], context.signal);
+    if (cards.ok) for (const card of cards.value.items) if (card.description) descriptions[`${card.name}@${card.version}`] = card.description;
+  }
+  // The Services read returns one row past the cap and each grouped read one key past it, plus its whole row.
+  const over = (read: typeof roots, count: number) => read.ok && read.value.rows.length > count;
   return {
     input,
     range,
@@ -1407,7 +1420,7 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
     errorRate: chart('errorRate', [0, 1], ['at', 'error_rate']),
     latency: chart('latency', [0, 1], ['at', 'p50', 'p95']),
     totals,
-    services: services.ok ? section(flagged(services.value, [1], [...key, 'requests', 'errors', 'p95_ms', 'latest']), 'No span was observed for this selection in the range.') : failed(services.problem),
+    services: serviceRows,
     logs: logRead.rows,
     logTotals: logTotals.state === 'populated' && !Number(logTotals.data.rows[0][1]) ? { state: 'empty', data: logTotals.data, reason: 'No log record was observed.' } : logTotals,
     metrics: metricRead.rows,
@@ -1417,7 +1430,8 @@ export async function loadObserveOverview(input: ObserveOverviewInput, context: 
       logs: logRead.choices,
       metrics: metricRead.choices
     },
-    descriptions
+    descriptions,
+    truncated: over(services, OVERVIEW_SERVICES) || over(logs, OVERVIEW_SERVICES + 1) || over(metrics, OVERVIEW_SERVICES + 1)
   };
 }
 

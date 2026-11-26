@@ -8,10 +8,11 @@
 -->
 <script lang="ts">
   import '$lib/console.css';
-  import { goto } from '$app/navigation';
+  import { goto, invalidateAll } from '$app/navigation';
   import { page } from '$app/state';
-  import { Chart, fmtAgo, fmtCount, fmtDuration, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
-  import { validateIntent } from 'wyrd-ai-ui/loaders';
+  import { Chart, fmtInstant, fmtNumber, parseInstant, type ActionIntent, type ChartProps, type Loaded, type QueryResult } from 'wyrd-ai-ui';
+  import { OVERVIEW_SERVICES, validateIntent } from 'wyrd-ai-ui/loaders';
+  import { fmtCompact, fmtSeconds } from '$lib/gateway';
   import { OVERVIEW_PRESETS, fromOverview, writeOverview, writeState, type HostFilter, type ObserveState, type OverviewState } from '$lib/observe-host';
   import type { PageProps } from './$types';
 
@@ -107,16 +108,29 @@
   /** A trend's percent, whole from ten up. */
   const share = (value: number) => `${value.toFixed(value >= 10 ? 0 : 1)}%`;
   const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  /** How long ago an instant was, to the nearest minute, hour or day. */
+  const ago = (at: number) => {
+    const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
+    return minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`;
+  };
+  /** The Error rate chart with its series named as the reader reads it; its SQL keeps the `error_rate` column. */
+  const captioned = (chart: ChartProps): ChartProps => {
+    const result = chart.result.state === 'populated' || chart.result.state === 'empty'
+      ? { ...chart.result, data: { ...chart.result.data, columns: chart.result.data.columns.map((column) => (column.name === 'error_rate' ? { ...column, name: 'Error rate' } : column)) } }
+      : chart.result;
+    return { ...chart, input: { ...chart.input, y: ['Error rate'] } as ChartProps['input'], result };
+  };
   const trends = $derived(
     ov
       ? [
-          { chart: ov.requests, unit: 'spans', format: fmtCount, note: `root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` },
-          { chart: ov.errorRate, unit: '% of spans', format: share, note: 'share of root spans with status Error' },
+          { chart: ov.requests, unit: 'spans', format: fmtCompact, note: `root spans per ${ov.bucket}${sel.environment ? '' : ', by environment'}` },
+          { chart: captioned(ov.errorRate), unit: '% of spans', format: share, note: 'share of root spans with status Error' },
           { chart: ov.latency, unit: 'seconds', format: (value: number) => ms(value), note: 'root-span duration, p50 and p95' }
         ]
       : []
   );
-  const ms = (value: unknown) => fmtDuration(Math.round(Number(value)));
+  /** Milliseconds as `110 ms` or `1.2 s`. */
+  const ms = (value: unknown) => fmtSeconds(Number(value) / 1000);
   const clock = (value: string) => fmtInstant(Date.parse(value));
   /** A brushed range narrows every section, keeping the preset a range change returns to; Open in Query opens the chart's own SQL and binds, returning here. */
   const onaction = (intent: ActionIntent) => {
@@ -197,6 +211,7 @@
         <strong>✕ Observe couldn't read telemetry</strong>
         <p>The telemetry store did not answer. Nothing is shown rather than a partial or zero count. Try again; if it persists, the server log names the failing read.</p>
         <code>{down.problem.code}</code>
+        <p><button type="button" class="app-control" onclick={() => invalidateAll()} data-testid="observe-retry">Try again</button></p>
       </div>
     {:else if empty}
       <div class="card empty" data-testid="observe-empty">
@@ -226,7 +241,7 @@
       <div class="stats" data-testid="observe-stats">
         <div class="stat" data-testid="stat-requests">
           {#if unread(ov.totals)}<span class="v">{why(ov.totals)}</span><span class="k mono">{unread(ov.totals)?.problem.code}</span>
-          {:else}<span class="v">{totals ? fmtNumber(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans{tracesThrough === undefined ? '' : ` · through ${hhmm(tracesThrough)} UTC`}</span>{/if}
+          {:else}<span class="v">{totals ? fmtCompact(Number(totals.requests)) : '—'}</span><span class="k">Requests · root spans{tracesThrough === undefined ? '' : ` · through ${hhmm(tracesThrough)} UTC`}</span>{/if}
         </div>
         <div class="stat" data-testid="stat-errors">
           <span class="v">{totals ? pct(totals.error_rate) : '—'}</span><span class="k">{totals ? `${fmtNumber(Number(totals.errors))} root spans with status Error` : 'No traces'}</span>
@@ -234,7 +249,7 @@
         <div class="stat" data-testid="stat-p95"><span class="v">{totals ? ms(totals.p95_ms) : '—'}</span><span class="k">p95 root-span duration</span></div>
         <div class="stat" data-testid="stat-logs">
           {#if unread(ov.logTotals)}<span class="v">{why(ov.logTotals)}</span><span class="k mono">{unread(ov.logTotals)?.problem.code}</span>
-          {:else}<span class="v">{logTotals ? fmtNumber(Number(logTotals.error_logs)) : '—'}</span><span class="k">{logTotals ? 'Error logs · severity ERROR or above' : 'No logs'}</span>{/if}
+          {:else}<span class="v">{logTotals ? fmtCompact(Number(logTotals.error_logs)) : '—'}</span><span class="k">{logTotals ? 'Error logs · severity ERROR or above' : 'No logs'}</span>{/if}
         </div>
         <div class="stat" data-testid="stat-services"><span class="v">{rows.length}</span><span class="k">Services reporting any readable signal</span></div>
       </div>
@@ -273,7 +288,7 @@
                   <td class="num">{row.requests ? pct(((row.errors ?? 0) * 100) / row.requests) : '—'}</td>
                   <td class="num">{row.p95 === undefined ? '—' : ms(row.p95)}</td>
                   <td class="num">{#if row.errorLogs !== undefined}{fmtNumber(row.errorLogs)}{:else if unread(ov.logs)}<span class="unknown">{why(ov.logs)}</span>{:else}<span class="unknown">No logs</span>{/if}</td>
-                  <td class="nowrap">{#if stopped(row)}<span class="pill warn"><span class="g" aria-hidden="true">!</span>{fmtAgo(row.latest)}</span>{:else}<span class="muted">{fmtAgo(row.latest)}</span>{/if}</td>
+                  <td class="nowrap">{#if stopped(row)}<span class="pill warn"><span class="g" aria-hidden="true">!</span>{ago(row.latest)}</span>{:else}<span class="muted">{ago(row.latest) === '0 min ago' ? 'now' : ago(row.latest)}</span>{/if}</td>
                   <td class="open">
                     {#each ['traces', 'logs', 'metrics'] as const as signal (signal)}
                       {#if row.signals.has(signal)}<a href={signalHref(signal, row)} data-testid="open-{signal}">{SIGNALS[signal]}</a>{/if}
@@ -284,7 +299,10 @@
             </tbody>
           </table>
         </div>
-        <div class="cardfoot"><span>Figures are root spans and log records; "No traces" or "No logs" means the service sends no such signal, not zero.</span></div>
+        <div class="cardfoot">
+          <span>Figures are root spans and log records; "No traces" or "No logs" means the service sends no such signal, not zero.</span>
+          {#if ov.truncated}<span data-testid="observe-truncated">More service versions were observed than listed: each signal lists its first {OVERVIEW_SERVICES}. Choose a service or environment to see the rest.</span>{/if}
+        </div>
       </section>
 
       <div class="grid2 pair">
@@ -297,7 +315,7 @@
               {#each records(ov.failures) as failure (failure.trace_id)}
                 {@const trace = String(failure.trace_id)}
                 <li>
-                  <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {fmtAgo(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
+                  <div class="what"><b>{failure.name}</b><span class="muted small">{failure.service_name} · {failure.deployment_environment ?? '—'} · {ago(parseInstant(failure.start_time_unix_nano))} · {ms(failure.duration_ms)}</span></div>
                   {#if failure.status_message}<div class="why"><span class="g" aria-hidden="true">✕</span>{failure.status_message}</div>{/if}
                   <div class="links">
                     <a href={signalHref('traces', undefined, [], { trace })} data-testid="failure-trace">Trace</a>

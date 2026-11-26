@@ -1707,11 +1707,12 @@ test('a maintenance run that leaves failures lists them in a named, keyboard-rea
 });
 
 import { overviewExecutor } from '$lib/ui-fixtures';
+import type { QueryResult } from 'wyrd-ai-ui';
 import { fromOverview, readOverview, toOverview, writeOverview } from '$lib/observe-host';
 import { load as loadOverview } from '../routes/t/[tenantKey]/observe/overview/+page.server';
 import OverviewPage from '../routes/t/[tenantKey]/observe/overview/+page@[tenantKey].svelte';
 
-test('TASK-002: the Overview selection lives in the URL and opens each signal over the same population', () => {
+test('the Overview selection lives in the URL and opens each signal over the same population', () => {
   // The default is the last 24 hours, all Services and environments; defaults stay out of the URL.
   expect(readOverview(new URLSearchParams())).toEqual({ last: '24h' });
   expect(writeOverview({ last: '24h' }).toString()).toBe('');
@@ -1738,7 +1739,7 @@ test('TASK-002: the Overview selection lives in the URL and opens each signal ov
   expect(toOverview(readState(new URLSearchParams('last=5m')))).toEqual({ last: '24h' });
 });
 
-test('TASK-002: the Overview trends, freshness and delays follow the approved mock', async () => {
+test('the Overview trends, freshness and delays follow the approved mock', async () => {
   const open = async (executor: Executor, search: string) => {
     host.executor = executor;
     const data = await loadOverview(asSession(`observe/overview?${search}`));
@@ -1746,7 +1747,7 @@ test('TASK-002: the Overview trends, freshness and delays follow the approved mo
   };
   const page = await open(overviewExecutor(), `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`);
   // Each trend is a 140px plot with a unit, five value gridlines and time labels, a key naming each series with its latest value, and Open in Query; no SQL footer.
-  for (const [title, unit, latest] of [['Requests', 'spans', '9'], ['Error rate', '% of spans', '11%'], ['Latency', 'seconds', 'p95110ms']]) {
+  for (const [title, unit, latest] of [['Requests', 'spans', '9'], ['Error rate', '% of spans', 'Error rate11%'], ['Latency', 'seconds', 'p95110 ms']]) {
     const region = page.getByRole('region', { name: title });
     expect(region.querySelector('svg.plot')?.getAttribute('viewBox')).toBe('0 0 560 140');
     expect(region.querySelector('text.unit')).toHaveTextContent(unit);
@@ -1759,7 +1760,14 @@ test('TASK-002: the Overview trends, freshness and delays follow the approved mo
   const opened = vi.mocked(goto).mock.calls.at(-1)?.[0] as string;
   const query = new URL(opened, 'http://ui.test').searchParams;
   expect(opened.startsWith('/t/acme/query?')).toBe(true);
-  expect(query.get('sql')).toContain('approx_percentile_cont');
+  expect(query.get('sql')).toContain('percentile_cont(duration_nano, 0.95)');
+  expect(query.get('sql')).not.toContain('approx_');
+  // The first two series are a solid line with circles, then a 6 4 dash with squares.
+  const keys = [...page.getByRole('region', { name: 'Latency' }).querySelectorAll('ul.latest li')];
+  expect(keys.map((key) => [key.getAttribute('data-series'), key.querySelector('line')?.getAttribute('stroke-dasharray') ?? null, key.querySelector('path')?.getAttribute('d')])).toEqual([
+    ['p50', '', expect.stringContaining('a3,3')],
+    ['p95', '6 4', expect.stringContaining('h6v6')]
+  ]);
   expect(JSON.parse(query.get('params') ?? '[]')).toContain(RANGE.from);
   expect(query.has('back')).toBe(true);
   // An absolute range names both ends; nothing lags, so nothing reads Partial or Delayed.
@@ -1786,7 +1794,33 @@ test('TASK-002: the Overview trends, freshness and delays follow the approved mo
   stopped.unmount();
 });
 
-test('TASK-002: each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
+test('the Overview spells counts compactly, durations in ms or s, ages to the minute and week-long dates by day', async () => {
+  vi.useFakeTimers({ now: Date.parse('2026-10-20T01:05:00Z'), toFake: ['Date'] });
+  const base = overviewExecutor();
+  // The fixture's figures, scaled: 12,400 requests and error logs, and a 1,230 ms p95.
+  const scaled = (value: QueryResult): QueryResult => {
+    const at = (name: string) => value.columns.findIndex((column) => column.name === name);
+    const [requests, logs, p95] = [at('requests'), at('error_logs'), at('p95')];
+    return { ...value, rows: value.rows.map((row) => row.map((cell, index) => ([requests, logs].includes(index) && cell !== null ? 12_400 : index === p95 && cell !== null ? 1_230 : cell))) };
+  };
+  host.executor = { run: async (batch, signal) => (await base.run(batch, signal)).map((each) => (each.ok && 'columns' in (each.value as object) ? { ...each, value: scaled(each.value as QueryResult) } : each)) as never };
+  const week = { from: '2026-10-13T01:00:00Z', to: '2026-10-20T01:00:00Z' };
+  const data = await loadOverview(asSession(`observe/overview?from=${encodeURIComponent(week.from)}&to=${encodeURIComponent(week.to)}`));
+  const page = render(OverviewPage, { data: { ...(data as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  expect(page.getByTestId('stat-requests')).toHaveTextContent(/^12\.4k/);
+  expect(page.getByTestId('stat-logs')).toHaveTextContent(/^12\.4k/);
+  expect(page.getByTestId('stat-p95')).toHaveTextContent(/^1\.2 s/);
+  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('110 ms');
+  expect(page.container.querySelector('tr[data-service="checkout"]')).toHaveTextContent('5 min ago');
+  expect(page.getByTestId('observe-failures')).toHaveTextContent('5 min ago · 100 ms');
+  const labels = [...page.getByRole('region', { name: 'Requests' }).querySelectorAll('text.axis:not(.unit)')].map((label) => label.textContent);
+  expect(labels).toContain('13 Oct');
+  expect(labels).toContain('20 Oct');
+  page.unmount();
+  vi.useRealTimers();
+});
+
+test('each Overview section reads on its own, and missing or refused telemetry is never a zero', async () => {
   const open = async (executor: Executor, search = `from=${encodeURIComponent(RANGE.from)}&to=${encodeURIComponent(RANGE.to)}`) => {
     host.executor = executor;
     const data = await loadOverview(asSession(`observe/overview?${search}`));
@@ -1795,17 +1829,17 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   const denied = { code: 'WYRD_VALA_403_QUERY_FORBIDDEN', title: 'Query forbidden', status: 403 };
   const down = { code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', title: 'Unavailable', status: 503 };
 
-  // One load is one batch of six reads: five Bifrost reads (roots, Services, logs, metrics, failures; the choices ride on the
-  // per-Service reads) and one page of Service Cards for the descriptions, never a read per row.
+  // One load is one batch of five Bifrost reads (roots, Services, logs, metrics, failures; the choices ride on the
+  // per-Service reads), then one page of the listed Services' Cards for the descriptions, never a read per row.
   const batches: (readonly WireRequest[])[] = [];
   const counted = overviewExecutor();
   const described = (await open({ run: (batch, signal) => (batches.push(batch), counted.run(batch, signal)) })).page;
-  expect(batches.map((batch) => batch.length)).toEqual([6]);
+  expect(batches.map((batch) => batch.length)).toEqual([5, 1]);
   const bifrost = batches[0].filter((request) => request.op === 'bifrost.query');
   expect(bifrost).toHaveLength(5);
   // Every Bifrost read carries the resolved range, so Bifrost prunes to its partitions.
   expect(bifrost.every((request) => request.sql.includes('::timestamptz') && request.params?.includes(RANGE.from))).toBe(true);
-  expect(batches[0].filter((request) => request.op === 'cards.list')).toEqual([expect.objectContaining({ kind: 'Service', limit: 200 })]);
+  expect(batches[1]).toEqual([expect.objectContaining({ op: 'cards.list', kind: 'Service', limit: 200, cursor: null, filter: 'name in ["checkout", "inventory", "ledger", "meter"]' })]);
   // A registered Service names what it is beside its version; one without a description shows the version alone.
   expect(described.container.querySelector('tr[data-service="checkout"] [data-testid="service-what"]')).toHaveTextContent('Checkout API · v1.0.0');
   expect(described.container.querySelector('tr[data-service="inventory"] [data-testid="service-what"]')).toHaveTextContent(/^v3\.2\.0$/);
@@ -1846,10 +1880,32 @@ test('TASK-002: each Overview section reads on its own, and missing or refused t
   expect(none.getByTestId('observe-denied')).toHaveTextContent('WYRD_VALA_403_QUERY_FORBIDDEN');
   expect(none.queryByTestId('observe-stats')).toBeNull();
   none.unmount();
-  const empty = (await open(overviewExecutor({}, true))).page;
+  batches.length = 0;
+  const empty = (await open({ run: (batch, signal) => (batches.push(batch), overviewExecutor({}, true).run(batch, signal)) })).page;
   expect(empty.getByTestId('observe-empty')).toBeInTheDocument();
   expect(empty.queryByTestId('observe-stats')).toBeNull();
+  // No Service is listed, so no Card is read.
+  expect(batches.map((batch) => batch.length)).toEqual([5]);
   empty.unmount();
+
+  // A store that does not answer offers Try again, which reruns the load under the same URL; once the store is back, results show.
+  const investigation = 'last=1h&service=checkout&environment=production';
+  let recovered = false;
+  const flaky: Executor = { run: (batch, signal) => (recovered ? overviewExecutor() : overviewExecutor({ traces: down, logs: down, metrics: down })).run(batch, signal) };
+  const unavailable = (await open(flaky, investigation)).page;
+  expect(unavailable.getByTestId('observe-error')).toHaveTextContent('WYRD_SERVER_503_SERVICE_UNAVAILABLE');
+  expect(unavailable.queryByTestId('observe-stats')).toBeNull();
+  vi.mocked(invalidateAll).mockClear().mockImplementationOnce(async () => {
+    const again = await loadOverview(asSession(`observe/overview?${investigation}`));
+    await unavailable.rerender({ data: { ...(again as object), tenant: { key: 'acme', name: 'Acme' } } } as never);
+  });
+  recovered = true;
+  await fireEvent.click(unavailable.getByRole('button', { name: 'Try again' }));
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(unavailable.getByTestId('stat-requests')).toHaveTextContent(/^9/));
+  expect(unavailable.queryByTestId('observe-error')).toBeNull();
+  expect(unavailable.getByLabelText('Service')).toHaveValue('checkout');
+  unavailable.unmount();
 
   // A malformed range is refused with its stable problem and reads nothing.
   const reads: WireRequest[] = [];
@@ -1862,7 +1918,7 @@ import { overviewDashboard } from '$lib/observe-host';
 import { overviewQueries } from 'wyrd-ai-ui/loaders';
 import { actions as overviewActions } from '../routes/t/[tenantKey]/observe/overview/+page.server';
 
-test('TASK-002: Save as dashboard creates one editable copy of the Overview trends and reads no telemetry', async () => {
+test('Save as dashboard creates one editable copy of the Overview trends and reads no telemetry', async () => {
   const range = { from: '2026-10-20T00:00:00Z', to: '2026-10-21T00:00:00Z' };
   const state = { last: '24h', ...range, service: 'checkout', environment: 'production' };
   const copy = overviewDashboard(state, range);

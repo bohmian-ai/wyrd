@@ -739,7 +739,7 @@ const boxes = async (locator: ReturnType<Page['locator']>) =>
 const computed = (locator: ReturnType<Page['locator']>, property: string) =>
   locator.evaluateAll((elements, name) => elements.map((element) => getComputedStyle(element).getPropertyValue(name)), property);
 
-test('TASK-002: Observe Overview investigates one population and opens each signal with its context', async ({ server, ui }) => {
+test('Observe Overview investigates one population and opens each signal with its context', async ({ server, ui }) => {
   const tenant = 'ui-overview';
   const adminKey = server.bootstrapServiceInTenant(server.seedTenant(tenant), ['admin'], 'ui-overview-admin');
   await seedOverview(server, adminKey);
@@ -751,7 +751,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   const stat = (name: string) => page.getByTestId(`stat-${name}`).locator('.v');
   const search = () => Object.fromEntries(new URL(page.url()).searchParams);
 
-  // S02a: the rail's Observe opens the Overview; the obsolete GenAI tab is gone.
+  // the rail's Observe opens the Overview; the obsolete GenAI tab is gone.
   const rail = page.getByRole('navigation', { name: 'Destinations' });
   expect(await rail.getByRole('link', { name: 'Observe' }).getAttribute('href')).toBe(`${base}/observe/overview`);
   await rail.getByRole('link', { name: 'Observe' }).click();
@@ -760,7 +760,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   const tabs = page.getByTestId('observe-tabs');
   expect(await tabs.getByRole('link').allTextContents()).toEqual(['Overview', 'Logs', 'Metrics', 'Traces', 'Dashboards']);
 
-  // S01a/S01b: ten observed roots over the seeded range, pooled latency, and the population and sampling named.
+  // ten observed roots over the seeded range, pooled latency, and the population and sampling named.
   await page.goto(overview);
   await expect.poll(() => stat('requests').textContent(), { timeout: 30_000 }).toBe('10');
   expect(await stat('errors').textContent()).toBe('20%');
@@ -853,7 +853,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   // The registered Service names what it is beside its version, from the same page of Service Cards.
   expect(await row.getByTestId('service-what').textContent()).toBe('Checkout API · 1.0.0');
 
-  // S03a: Save as dashboard persists an editable copy through the shared analytics API; the built-in Overview is unchanged.
+  // Save as dashboard persists an editable copy through the shared analytics API; the built-in Overview is unchanged.
   const analytics = await Analytics.connect({ client: WyrdClient.connect({ serverUrl: ui.serverUrl, credential: adminKey }) });
   const owned = async () => (await analytics.list({ kind: 'dashboard' })).assets.map((each) => each.id);
   expect(await owned()).toEqual([]);
@@ -890,7 +890,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await page.getByRole('region', { name: 'Requests', exact: true }).locator('svg.plot').count()).toBe(1);
   expect(await owned()).toEqual([copyId]);
 
-  // S02b: a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
+  // a principal that may read traces but not logs or metrics keeps every trace section, with the refusals named.
   const tracesOnly = { resource: 'bifrost_query', action: 'read', scope: { bifrost: { schema: { catalog: 'bifrost', schema: 'traces' } } } };
   // Scoped keys live in the fixture tenant, whose own signals sit outside the seeded Overview range.
   await seedOverview(server, server.apiKey);
@@ -904,7 +904,7 @@ test('TASK-002: Observe Overview investigates one population and opens each sign
   expect(await coverage.locator('tr[data-signal="traces"]').textContent()).toContain('3 of 3');
   await reader.context().close();
 
-  // S04a: both modes at every agreed width keep the composition inside the viewport.
+  // both modes at every agreed width keep the composition inside the viewport.
   for (const mode of ['light', 'dark'] as const) {
     await page.context().addCookies([{ name: 'wyrd-mode', value: mode, url: ui.base }]);
     for (const width of [320, 390, 768, 1000, 1440]) {

@@ -34,6 +34,8 @@ mod query_bifrost;
 mod query_coverage;
 /// A connected repository's review policy, declared and selected.
 mod repository_declaration;
+/// Saved queries, charts and dashboards shared and run as each viewer.
+mod saved_analytics;
 mod saved_user_auth;
 mod scheduled_drift_alerts_operator;
 /// Every handle's `connect` forms against a real server.

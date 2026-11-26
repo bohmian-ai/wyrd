@@ -197,6 +197,13 @@
               "series": {
                 "type": "string",
                 "minLength": 1
+              },
+              "mark": {
+                "type": "string",
+                "enum": [
+                  "line",
+                  "bar"
+                ]
               }
             },
             "required": [

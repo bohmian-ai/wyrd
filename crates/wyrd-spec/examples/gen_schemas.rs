@@ -12,6 +12,13 @@ use std::path::Path;
 
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
+use wyrd_spec::analytics::{
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetSummary, AnalyticsExecution, AssetAccessList,
+    AssetReferenceList, AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest,
+    DashboardExecution, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+};
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
@@ -363,6 +370,23 @@ fn contracts() -> Value {
         UsageQuery,
         UsageReport,
         SpanRecord,
+        AnalyticsAsset,
+        AnalyticsAssetList,
+        AnalyticsAssetSummary,
+        AnalyticsExecution,
+        AssetAccessList,
+        AssetReferenceList,
+        AssetRevisionList,
+        CopyAnalyticsAssetRequest,
+        CreateAnalyticsAssetRequest,
+        DashboardExecution,
+        ExecuteAnalyticsRequest,
+        ExecuteDashboardDefinitionRequest,
+        ExecuteDashboardRequest,
+        GrantAssetAccessRequest,
+        ListAnalyticsAssetsQuery,
+        SetMaintainerRequest,
+        UpdateAnalyticsAssetRequest,
     )
     .into_iter()
     .collect();
@@ -503,6 +527,41 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
         (
             "recentLogin",
             WyrdError::RecentLoginRequired {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsNotFound",
+            WyrdError::AnalyticsAssetNotFound {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsConflict",
+            WyrdError::AnalyticsRevisionConflict {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsInvalid",
+            WyrdError::AnalyticsInvalidDefinition {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsPrivateDependency",
+            WyrdError::AnalyticsPrivateDependency {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsArchived",
+            WyrdError::AnalyticsAssetArchived {
                 message: String::new(),
                 details: json!({}),
             },

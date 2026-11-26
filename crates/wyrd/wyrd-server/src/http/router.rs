@@ -20,6 +20,7 @@ use wyrd_spec::error::WyrdError;
 
 use crate::bifrost::routes::router as bifrost_router;
 use crate::components::admin::{admin_router, identity_router};
+use crate::components::analytics::analytics_router;
 use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::auth_router;
 use crate::components::cards::cards_router;
@@ -82,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(storage_router(&state))
         .merge(cards_router())
         .merge(principals_router())
+        .merge(analytics_router())
         .merge(verification_router())
         .merge(operator_connections_router())
         .merge(admin_router())

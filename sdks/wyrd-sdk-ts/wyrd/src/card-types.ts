@@ -46,6 +46,11 @@ export interface AccessGrant {
 export type AccessGroupId = string;
 
 /**
+ * Definition access one grant confers.
+ */
+export type AccessLevel = "read" | "edit" | "manage";
+
+/**
  * One account's current access, as the server enforces it.
  *
  * Grants are additive: removing one binding does not remove authority that
@@ -95,7 +100,7 @@ export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
 /**
  * Action performed against a resource.
  */
-export type Action2 = "read" | "write" | "delete" | "invoke" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | Action2AnyOf | "wildcard";
+export type Action2 = "read" | "write" | "delete" | "invoke" | "install" | "lock" | "run" | "approve" | "suspend" | "recover" | "manage_access" | Action2AnyOf | "wildcard";
 
 /**
  * One of several actions.
@@ -258,6 +263,196 @@ export interface AlterTableRequest {
    * Top-level custom columns to rename; each keeps its field id and values.
    */
   readonly rename_columns?: readonly ColumnRename[];
+}
+
+/**
+ * One asset revision with its definition.
+ */
+export interface AnalyticsAsset {
+  /**
+   * The definition of this revision.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description of this revision.
+   */
+  readonly description?: string | null;
+  /**
+   * The revision this definition belongs to.
+   */
+  readonly revision: number;
+  /**
+   * When this revision was saved.
+   */
+  readonly revision_created_at: string;
+  /**
+   * Account that saved this revision.
+   */
+  readonly revision_created_by: PrincipalId;
+  /**
+   * The asset, as of its current revision.
+   */
+  readonly summary: AnalyticsAssetSummary;
+  /**
+   * Title of this revision.
+   */
+  readonly title: string;
+}
+
+/**
+ * Durable identity of one saved analytics asset: a saved query, chart,
+ * or dashboard. Revisions share it; a copy gets a new one.
+ */
+export type AnalyticsAssetId = string;
+
+/**
+ * Which of the three asset forms one asset is.
+ */
+export type AnalyticsAssetKind = "query" | "chart" | "dashboard";
+
+/**
+ * Assets the caller may read, newest first, at most 500.
+ */
+export interface AnalyticsAssetList {
+  /**
+   * Readable assets.
+   */
+  readonly assets: readonly AnalyticsAssetSummary[];
+}
+
+/**
+ * One asset without its definition.
+ */
+export interface AnalyticsAssetSummary {
+  /**
+   * The caller's current access.
+   */
+  readonly access: AssetAccess;
+  /**
+   * When the asset was archived; archived assets accept no new placements.
+   */
+  readonly archived_at?: string | null;
+  /**
+   * Service family association, if any.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * When the asset was created.
+   */
+  readonly created_at: string;
+  /**
+   * Account that created the asset; history, not ownership.
+   */
+  readonly created_by: PrincipalId;
+  /**
+   * Current description.
+   */
+  readonly description?: string | null;
+  /**
+   * Asset identity.
+   */
+  readonly id: AnalyticsAssetId;
+  /**
+   * Asset kind.
+   */
+  readonly kind: AnalyticsAssetKind;
+  /**
+   * Account that currently maintains a library asset.
+   */
+  readonly maintainer: PrincipalId;
+  /**
+   * Provenance, if copied.
+   */
+  readonly provenance?: AssetProvenance | null;
+  /**
+   * Current revision.
+   */
+  readonly revision: number;
+  /**
+   * Current title.
+   */
+  readonly title: string;
+  /**
+   * When the current revision was saved.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * The Service family an asset is associated with.
+ *
+ * Definition access and editing of an associated asset follow that Service
+ * family's Card authority; association grants no telemetry access.
+ */
+export type AnalyticsAssociation = AnalyticsAssociationServiceFamily;
+
+/**
+ * Every version of one Service Card family.
+ */
+export interface AnalyticsAssociationServiceFamily {
+  readonly service_family: AnalyticsAssociationServiceFamilyServiceFamily;
+}
+
+export interface AnalyticsAssociationServiceFamilyServiceFamily {
+  /**
+   * Service family name.
+   */
+  readonly name: CardName;
+}
+
+/**
+ * One asset's definition, tagged by its kind.
+ */
+export type AnalyticsDefinition = AnalyticsDefinitionQuery | AnalyticsDefinitionChart | AnalyticsDefinitionDashboard;
+
+/**
+ * A saved chart.
+ */
+export interface AnalyticsDefinitionChart {
+  readonly kind: "chart";
+  readonly spec: ChartDefinition;
+}
+
+/**
+ * A dashboard.
+ */
+export interface AnalyticsDefinitionDashboard {
+  readonly kind: "dashboard";
+  readonly spec: DashboardDefinition;
+}
+
+/**
+ * A saved query.
+ */
+export interface AnalyticsDefinitionQuery {
+  readonly kind: "query";
+  readonly spec: QueryDefinition;
+}
+
+/**
+ * One chart or query execution.
+ */
+export interface AnalyticsExecution {
+  /**
+   * Bucket bound for the range.
+   */
+  readonly bucket: string;
+  /**
+   * Chart drawn, when the target was a chart.
+   */
+  readonly chart?: ChartDefinition | null;
+  /**
+   * What ran, when binding succeeded.
+   */
+  readonly executed?: ExecutedQuery | null;
+  /**
+   * Outcome.
+   */
+  readonly outcome: ExecutionOutcome;
+  /**
+   * Range resolved for this execution.
+   */
+  readonly range: ResolvedRange;
 }
 
 /**
@@ -469,6 +664,172 @@ export interface ArtifactSpec {
    * Size in bytes.
    */
   readonly size_bytes?: number | null;
+}
+
+/**
+ * What the caller may do with one asset, under current authority.
+ */
+export interface AssetAccess {
+  /**
+   * May save new revisions and archive.
+   */
+  readonly edit: boolean;
+  /**
+   * May grant and revoke access and reassign maintenance.
+   */
+  readonly manage: boolean;
+  /**
+   * May read the definition.
+   */
+  readonly read: boolean;
+}
+
+/**
+ * One explicit grant on one asset: an ordinary role binding at its scope.
+ */
+export interface AssetAccessGrant {
+  /**
+   * Underlying role binding.
+   */
+  readonly binding_id: RoleBindingId;
+  /**
+   * Level granted.
+   */
+  readonly level: AccessLevel;
+  /**
+   * Account or group granted.
+   */
+  readonly subject: BindingSubject;
+}
+
+/**
+ * Who may use one asset's definition.
+ */
+export interface AssetAccessList {
+  /**
+   * Service family whose authority governs an associated asset.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * Explicit grants.
+   */
+  readonly grants: readonly AssetAccessGrant[];
+  /**
+   * Maintainer of a library asset.
+   */
+  readonly maintainer: PrincipalId;
+}
+
+/**
+ * Where an asset's definition came from.
+ */
+export type AssetProvenance = AssetProvenanceCopy | AssetProvenanceDeclaration;
+
+/**
+ * Copied from one exact revision of another asset.
+ */
+export interface AssetProvenanceCopy {
+  readonly copy: AssetRevisionRef;
+}
+
+/**
+ * Copied from one chart declared in one exact Service Card version.
+ */
+export interface AssetProvenanceDeclaration {
+  readonly declaration: AssetProvenanceDeclarationDeclaration;
+}
+
+export interface AssetProvenanceDeclarationDeclaration {
+  /**
+   * Exact declaring Service.
+   */
+  readonly card: CardRef;
+  /**
+   * Declared chart name.
+   */
+  readonly chart: string;
+}
+
+/**
+ * One current revision of an asset that references the requested asset.
+ */
+export interface AssetReference {
+  /**
+   * The referencing asset's current revision.
+   */
+  readonly from: AssetRevisionRef;
+  /**
+   * Its kind.
+   */
+  readonly kind: AnalyticsAssetKind;
+  /**
+   * The pinned revision it references.
+   */
+  readonly pinned: AssetRevisionRef;
+  /**
+   * Its title.
+   */
+  readonly title: string;
+}
+
+/**
+ * Readable assets whose current revision references the requested asset.
+ */
+export interface AssetReferenceList {
+  /**
+   * References in assets the caller cannot read.
+   */
+  readonly hidden: number;
+  /**
+   * Visible references.
+   */
+  readonly references: readonly AssetReference[];
+}
+
+/**
+ * An asset's revisions, newest first.
+ */
+export interface AssetRevisionList {
+  /**
+   * Revisions.
+   */
+  readonly revisions: readonly AssetRevisionSummary[];
+}
+
+/**
+ * One exact immutable revision of one asset.
+ */
+export interface AssetRevisionRef {
+  /**
+   * Asset identity.
+   */
+  readonly id: AnalyticsAssetId;
+  /**
+   * Revision number, starting at 1.
+   */
+  readonly revision: number;
+}
+
+/**
+ * One revision without its definition.
+ */
+export interface AssetRevisionSummary {
+  /**
+   * When it was saved.
+   */
+  readonly created_at: string;
+  /**
+   * Account that saved it.
+   */
+  readonly created_by: PrincipalId;
+  /**
+   * Revision number.
+   */
+  readonly revision: number;
+  /**
+   * Title of the revision.
+   */
+  readonly title: string;
 }
 
 /**
@@ -1109,6 +1470,45 @@ export interface CatboostMeta {
 }
 
 /**
+ * A chart: one visualization of one query, with an optional unit.
+ */
+export interface ChartDefinition {
+  /**
+   * The query drawn.
+   */
+  readonly query: ChartQuery;
+  /**
+   * Unit of the plotted values, such as `ms` or `requests`.
+   */
+  readonly unit?: string | null;
+  /**
+   * How result columns are drawn.
+   */
+  readonly visualization: Visualization;
+}
+
+/**
+ * The query one chart draws: inline, or one exact saved query revision.
+ *
+ * Both forms share [`QueryDefinition`] semantics.
+ */
+export type ChartQuery = ChartQueryInline | ChartQuerySaved;
+
+/**
+ * A query carried in the chart itself.
+ */
+export interface ChartQueryInline {
+  readonly inline: QueryDefinition;
+}
+
+/**
+ * One exact saved query revision.
+ */
+export interface ChartQuerySaved {
+  readonly saved: AssetRevisionRef;
+}
+
+/**
  * A verdict-producing requirement check.
  *
  * `F` is an inline Agent's Prompt form, as in [`AgentSpec`]: compiled to
@@ -1419,6 +1819,50 @@ export interface ContentBlockText {
  * `context_capture`; absent means `Full`.
  */
 export type ContextCapture = "full" | "hash" | "redact";
+
+/**
+ * Copy one revision into a new independent asset.
+ */
+export interface CopyAnalyticsAssetRequest {
+  /**
+   * Association of the copy; none means a private library asset.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * Revision copied; the current one when absent.
+   */
+  readonly revision?: number | null;
+  /**
+   * Title of the copy; the source title when absent.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * Create one asset at revision 1.
+ */
+export interface CreateAnalyticsAssetRequest {
+  /**
+   * Service family association; requires that family's Card write.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * The definition.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description, at most 2000 characters.
+   */
+  readonly description?: string | null;
+  /**
+   * Declared-chart provenance; the server checks the declaration exists.
+   */
+  readonly provenance?: AssetProvenance | null;
+  /**
+   * Title, 1–200 characters.
+   */
+  readonly title: string;
+}
 
 /**
  * Request to create a group.
@@ -1744,6 +2188,87 @@ export interface CustomMeta {
    * Optional informational subtype string.
    */
   readonly model_subtype?: string | null;
+}
+
+/**
+ * A dashboard: common variables and placed read-only chart panels.
+ */
+export interface DashboardDefinition {
+  /**
+   * Range shown when the viewer selects none.
+   */
+  readonly default_range: RangeSpec;
+  /**
+   * Placed panels, at most 24.
+   */
+  readonly panels: readonly DashboardPanel[];
+  /**
+   * Declared scalar variables.
+   */
+  readonly variables?: readonly DashboardVariable[];
+}
+
+/**
+ * One dashboard revision's executed panels.
+ */
+export interface DashboardExecution {
+  /**
+   * Bucket bound for the range.
+   */
+  readonly bucket: string;
+  /**
+   * Exact dashboard revision executed; absent for an unsaved definition.
+   */
+  readonly dashboard?: AssetRevisionRef | null;
+  /**
+   * Executed panels, in dashboard order.
+   */
+  readonly panels: readonly PanelExecution[];
+  /**
+   * Range resolved once for every panel.
+   */
+  readonly range: ResolvedRange;
+}
+
+/**
+ * One placed dashboard panel.
+ */
+export interface DashboardPanel {
+  /**
+   * The chart shown.
+   */
+  readonly chart: PanelChart;
+  /**
+   * Panel identity, unique within the dashboard: 1–64 of `[a-z0-9_-]`.
+   */
+  readonly id: string;
+  /**
+   * Grid placement.
+   */
+  readonly layout: PanelLayout;
+  /**
+   * Panel title; a saved chart's title shows when absent.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * One dashboard-level scalar variable whose selection binds every panel
+ * parameter of the same name.
+ */
+export interface DashboardVariable {
+  /**
+   * Value used when the viewer selects none.
+   */
+  readonly default?: QueryParam | null;
+  /**
+   * Variable name.
+   */
+  readonly name: VariableName;
+  /**
+   * Declared scalar type.
+   */
+  readonly value_type: ScalarType;
 }
 
 /**
@@ -2242,6 +2767,24 @@ export interface DeclarationReceipt {
 }
 
 /**
+ * One chart declared in a Service Card, versioned with that Card.
+ */
+export interface DeclaredChart {
+  /**
+   * Portable chart; its query must be inline.
+   */
+  readonly chart: ChartDefinition;
+  /**
+   * Chart name, unique within the Service: 1–64 of `[a-z0-9_-]`.
+   */
+  readonly name: string;
+  /**
+   * Title.
+   */
+  readonly title: string;
+}
+
+/**
  * A step's dependencies beyond the ones its references imply.
  *
  * The list form orders the step after every listed step whatever its
@@ -2593,6 +3136,73 @@ export interface EvidenceTags {
 }
 
 /**
+ * Execute one query or chart.
+ */
+export interface ExecuteAnalyticsRequest {
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+  /**
+   * What runs.
+   */
+  readonly target: ExecutionTarget;
+}
+
+/**
+ * Execute one unsaved dashboard definition's panels.
+ *
+ * The definition is validated and run, never stored, as a page runs its
+ * built-in or Card-declared charts in one request.
+ */
+export interface ExecuteDashboardDefinitionRequest {
+  /**
+   * The dashboard run; its saved panel pins are read-checked for the caller.
+   */
+  readonly definition: DashboardDefinition;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+}
+
+/**
+ * Execute one dashboard revision's panels.
+ */
+export interface ExecuteDashboardRequest {
+  /**
+   * Only these visible panels; every panel when absent.
+   */
+  readonly panels?: readonly string[] | null;
+  /**
+   * Revision; the current one when absent.
+   */
+  readonly revision?: number | null;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+}
+
+/**
+ * The exact statement and binds one execution ran.
+ */
+export interface ExecutedQuery {
+  /**
+   * Bound values, in order.
+   */
+  readonly params: readonly QueryParam[];
+  /**
+   * Population restriction applied at every scan.
+   */
+  readonly population?: ResolvedPopulation | null;
+  /**
+   * SQL run unchanged.
+   */
+  readonly sql: string;
+}
+
+/**
  * Server-issued identity of one exact Verifier execution.
  *
  * The server mints it for every real-time or queued execution. One
@@ -2678,6 +3288,55 @@ export interface ExecutionInvocationStarted {
 }
 
 /**
+ * How one chart or panel execution ended.
+ */
+export type ExecutionOutcome = ExecutionOutcomePopulated | ExecutionOutcomeSchemaMismatch | ExecutionOutcomeDenied | ExecutionOutcomeFailed;
+
+/**
+ * The viewer lacks definition or data authority.
+ */
+export interface ExecutionOutcomeDenied {
+  /**
+   * Stable problem.
+   */
+  readonly problem: WyrdProblem;
+  readonly state: "denied";
+}
+
+/**
+ * The read failed or was refused as invalid.
+ */
+export interface ExecutionOutcomeFailed {
+  /**
+   * Stable problem.
+   */
+  readonly problem: WyrdProblem;
+  readonly state: "failed";
+}
+
+/**
+ * The bounded result `{columns, rows, terminal}`.
+ */
+export interface ExecutionOutcomePopulated {
+  /**
+   * Result value.
+   */
+  readonly result: JsonValue;
+  readonly state: "populated";
+}
+
+/**
+ * The result no longer fits the chart's columns; the definition is kept.
+ */
+export interface ExecutionOutcomeSchemaMismatch {
+  /**
+   * Each mismatch, such as `y column "p95" is not in the result`.
+   */
+  readonly problems: readonly string[];
+  readonly state: "schema_mismatch";
+}
+
+/**
  * Query of the paginated execution listings,
  * `GET /v1/verification/executions/{execution_id}/invocations` and
  * `/publications`.
@@ -2745,6 +3404,51 @@ export interface ExecutionRouteWyrdGateway {
    */
   readonly deployment: ProviderDeploymentName;
   readonly kind: "wyrd_gateway";
+}
+
+/**
+ * Common execution selections.
+ */
+export interface ExecutionSelections {
+  /**
+   * Selected environment.
+   */
+  readonly environment?: string | null;
+  /**
+   * Range; a dashboard's default range, else the last hour, when absent.
+   */
+  readonly range?: RangeSpec | null;
+  /**
+   * Restrict every scan to one exact Service version's population.
+   */
+  readonly scope?: ServiceScope | null;
+  /**
+   * Selected Service name.
+   */
+  readonly service?: string | null;
+  /**
+   * Selected variable values, by name; never stored.
+   */
+  readonly variables?: Readonly<Record<string, QueryParam>>;
+}
+
+/**
+ * What one execution runs.
+ */
+export type ExecutionTarget = ExecutionTargetAsset | ExecutionTargetDefinition;
+
+/**
+ * One exact saved query or chart revision.
+ */
+export interface ExecutionTargetAsset {
+  readonly asset: AssetRevisionRef;
+}
+
+/**
+ * An unsaved query or chart definition, as for a preview.
+ */
+export interface ExecutionTargetDefinition {
+  readonly definition: AnalyticsDefinition;
 }
 
 /**
@@ -3810,6 +4514,25 @@ export interface GithubRepositoryAccess {
 }
 
 /**
+ * Grant one account or group access to one library asset.
+ */
+export interface GrantAssetAccessRequest {
+  /**
+   * Also grant read on every private dependency the caller manages.
+   * Without it, an ungranted dependency refuses the share.
+   */
+  readonly include_dependencies?: boolean;
+  /**
+   * Level.
+   */
+  readonly level: AccessLevel;
+  /**
+   * Account or group.
+   */
+  readonly subject: BindingSubject;
+}
+
+/**
  * Where one of an account's grants comes from.
  */
 export type GrantSource = GrantSourceDirect | GrantSourceGroup | GrantSourceProvider;
@@ -4444,6 +5167,32 @@ export interface LightningMeta {
    * Concrete LightningModule class name, when known.
    */
   readonly model_subtype?: string | null;
+}
+
+/**
+ * List filters.
+ */
+export interface ListAnalyticsAssetsQuery {
+  /**
+   * Include archived assets.
+   */
+  readonly include_archived?: boolean;
+  /**
+   * Only this kind.
+   */
+  readonly kind?: AnalyticsAssetKind | null;
+  /**
+   * Only assets associated with this Service family.
+   */
+  readonly service_family?: CardName | null;
+  /**
+   * Only assets associated with this exact Service version's family, read
+   * as viewed in that version: a reader of the version alone sees them.
+   *
+   * Requires Card read on the version; with `service_family`, both must
+   * name the same family.
+   */
+  readonly service_uid?: CardUid | null;
 }
 
 /**
@@ -5363,6 +6112,139 @@ export interface PandasMeta {
 }
 
 /**
+ * The read-only chart one panel shows.
+ *
+ * Panels are limited to the shared chart forms. A dashboard cannot embed
+ * scripts, HTML, write actions or credential-bearing executors.
+ */
+export type PanelChart = PanelChartSaved | PanelChartInline;
+
+/**
+ * A chart carried in the dashboard itself.
+ */
+export interface PanelChartInline {
+  readonly inline: ChartDefinition;
+}
+
+/**
+ * One exact saved chart revision.
+ */
+export interface PanelChartSaved {
+  readonly saved: AssetRevisionRef;
+}
+
+/**
+ * One dashboard panel's execution.
+ */
+export interface PanelExecution {
+  /**
+   * Chart drawn, when readable.
+   */
+  readonly chart?: ChartDefinition | null;
+  /**
+   * What ran, when binding succeeded.
+   */
+  readonly executed?: ExecutedQuery | null;
+  /**
+   * Panel id.
+   */
+  readonly id: string;
+  /**
+   * Outcome; one panel's failure never fails another.
+   */
+  readonly outcome: ExecutionOutcome;
+  /**
+   * Title shown.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * One panel's place on the 12-column grid, in whole grid units.
+ */
+export interface PanelLayout {
+  /**
+   * Height in rows, 1–48.
+   */
+  readonly h: number;
+  /**
+   * Width in columns, 1–12; `x + w` is at most 12.
+   */
+  readonly w: number;
+  /**
+   * Column, 0–11.
+   */
+  readonly x: number;
+  /**
+   * Row.
+   */
+  readonly y: number;
+}
+
+/**
+ * What one positional parameter `$n` is bound to at execution.
+ *
+ * Values are always bound as data, never spliced into SQL. The common roles
+ * come from the execution context; a `variable` comes from the caller's
+ * selection, then the declaration's default.
+ */
+export type ParameterBinding = ParameterBindingRangeStart | ParameterBindingRangeEnd | ParameterBindingBucket | ParameterBindingEnvironment | ParameterBindingService | ParameterBindingVariable;
+
+/**
+ * The resolved bucket interval, such as `5 minutes`.
+ */
+export interface ParameterBindingBucket {
+  readonly binding: "bucket";
+}
+
+/**
+ * The selected environment name, as a string.
+ */
+export interface ParameterBindingEnvironment {
+  readonly binding: "environment";
+}
+
+/**
+ * The resolved range end, as an RFC 3339 string.
+ */
+export interface ParameterBindingRangeEnd {
+  readonly binding: "range_end";
+}
+
+/**
+ * The resolved range start, as an RFC 3339 string.
+ */
+export interface ParameterBindingRangeStart {
+  readonly binding: "range_start";
+}
+
+/**
+ * The selected Service name, as a string.
+ */
+export interface ParameterBindingService {
+  readonly binding: "service";
+}
+
+/**
+ * One declared scalar variable.
+ */
+export interface ParameterBindingVariable {
+  readonly binding: "variable";
+  /**
+   * Value used when the caller selects none; never a credential.
+   */
+  readonly default?: QueryParam | null;
+  /**
+   * Variable name; unique within the query.
+   */
+  readonly name: VariableName;
+  /**
+   * Declared scalar type.
+   */
+  readonly value_type: ScalarType;
+}
+
+/**
  * Typed parameter value for experiments, runs, workflows, and tools.
  */
 export type ParameterValue = ParameterValueInt | ParameterValueFloat | ParameterValueStr | ParameterValueBool | ParameterValueJson;
@@ -5591,7 +6473,14 @@ export interface Permission {
  * domain that needs object scope adds its own typed variant instead of
  * overloading someone else's identity spelling.
  */
-export type PermissionScope = "all" | PermissionScopeBifrost | PermissionScopeGateway | PermissionScopeCard | PermissionScopeGithubConnection | PermissionScopeTool;
+export type PermissionScope = "all" | PermissionScopeBifrost | PermissionScopeGateway | PermissionScopeCard | PermissionScopeGithubConnection | PermissionScopeTool | PermissionScopeAnalytics;
+
+/**
+ * One saved analytics asset, every revision of it.
+ */
+export interface PermissionScopeAnalytics {
+  readonly analytics: AnalyticsAssetId;
+}
 
 /**
  * One Bifrost schema or table.
@@ -6671,6 +7560,24 @@ export interface PutRoleRequest {
 export type QueryClass = "interactive" | "analytical";
 
 /**
+ * A reusable query: one read-only statement and its positional bindings.
+ *
+ * `parameters[i]` binds placeholder `$(i + 1)`. The statement's highest
+ * placeholder must equal the number of declarations, so every placeholder is
+ * bound and every declaration is used.
+ */
+export interface QueryDefinition {
+  /**
+   * Ordered bindings of `$1..$n`.
+   */
+  readonly parameters?: readonly ParameterBinding[];
+  /**
+   * One read-only SQL statement.
+   */
+  readonly sql: string;
+}
+
+/**
  * One executed query's operator graph, phase timings, and coverage.
  *
  * Node identities are assigned per execution in depth-first plan order, so
@@ -6989,6 +7896,35 @@ export type QueryTerminalOutcome = "success" | "degraded" | "failed";
  * Closed warnings emitted by the Oracle protocol.
  */
 export type QueryWarning = "live_tail_unavailable" | "stale_cut_replanned";
+
+/**
+ * A time range: absolute bounds, or relative to when it is resolved.
+ */
+export type RangeSpec = RangeSpecVariant1 | RangeSpecLast;
+
+/**
+ * The last `last` before resolution: 1–99999 of `m`, `h` or `d`, such as `6h`.
+ */
+export interface RangeSpecLast {
+  /**
+   * Relative span.
+   */
+  readonly last: string;
+}
+
+/**
+ * Absolute bounds; `from` precedes `to`.
+ */
+export interface RangeSpecVariant1 {
+  /**
+   * Inclusive start.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end.
+   */
+  readonly to: string;
+}
 
 /**
  * How much a reasoning model reasons before it answers.
@@ -7758,9 +8694,41 @@ export interface RequirementResult {
 }
 
 /**
+ * The exact population a scoped execution read.
+ */
+export interface ResolvedPopulation {
+  /**
+   * Directly declared exact component UIDs, matched against `subject_card_uid`.
+   */
+  readonly component_uids: readonly CardUid[];
+  /**
+   * Selected exact Service.
+   */
+  readonly service: CardRef;
+  /**
+   * Exact selected Service UID, matched against `workload_card_uid`.
+   */
+  readonly service_uid: CardUid;
+}
+
+/**
+ * One absolute resolved range.
+ */
+export interface ResolvedRange {
+  /**
+   * Inclusive start.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end.
+   */
+  readonly to: string;
+}
+
+/**
  * Resource the permission applies to.
  */
-export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "tool" | "usage" | ResourceAnyOf | "wildcard";
+export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "tool" | "analytics" | "usage" | ResourceAnyOf | "wildcard";
 
 /**
  * OTel-canonical resource projection.
@@ -8114,6 +9082,11 @@ export interface SampleInput {
 export type SampleInputKind = "Pandas" | "Polars" | "Arrow" | "Numpy" | "Torch" | "Tf" | "Dict" | "List" | "Tuple" | "Str" | "None";
 
 /**
+ * Scalar type of one bound value.
+ */
+export type ScalarType = "string" | "integer" | "float" | "boolean";
+
+/**
  * One role assigned at one explicit scope, before it has a subject.
  *
  * Used by invitations, account creation, and binding creation. The scope is
@@ -8223,9 +9196,27 @@ export interface ServiceRuntimePolicy {
 }
 
 /**
+ * The exact Service population an execution reads.
+ */
+export interface ServiceScope {
+  /**
+   * Exact selected Service version.
+   */
+  readonly service_uid: CardUid;
+}
+
+/**
  * Composition of cards used by an application or deployment.
  */
 export interface ServiceSpec {
+  /**
+   * Portable charts versioned with this Service.
+   *
+   * Registration validates their structure without executing them; each
+   * query is inline. Viewing one still reads with the viewer's own data
+   * authority, restricted to the selected exact version's population.
+   */
+  readonly charts?: readonly DeclaredChart[];
   /**
    * Alias-bound components.
    */
@@ -8300,6 +9291,16 @@ export interface ServiceTable {
    * `properties` order is the table's column order.
    */
   readonly schema: JsonValue;
+}
+
+/**
+ * Reassign maintenance of one library asset.
+ */
+export interface SetMaintainerRequest {
+  /**
+   * New maintainer: a User or Service account of the tenant.
+   */
+  readonly maintainer: PrincipalId;
 }
 
 /**
@@ -8944,6 +9945,11 @@ export type TfSaveFormat = "Keras" | "SavedModel";
 export type TimeUnit = "Second" | "Millisecond" | "Microsecond" | "Nanosecond";
 
 /**
+ * How a timeseries draws each bucket.
+ */
+export type TimeseriesMark = "line" | "bar";
+
+/**
  * Audience (`aud`) of a Wyrd tenant access token.
  *
  * Every directly issued token is [`Self::Wyrd`] and is accepted on every
@@ -9177,6 +10183,28 @@ export interface TypedInputSlotTrace {
  * Admission of a call whose cost cannot be bounded.
  */
 export type UnknownCostPolicy = "reject" | "allow_unpriced";
+
+/**
+ * Save one new revision on top of `base_revision`.
+ */
+export interface UpdateAnalyticsAssetRequest {
+  /**
+   * The revision the editor started from; a stale base is a conflict.
+   */
+  readonly base_revision: number;
+  /**
+   * The new definition, of the asset's kind.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description, at most 2000 characters.
+   */
+  readonly description?: string | null;
+  /**
+   * Title, 1–200 characters.
+   */
+  readonly title: string;
+}
 
 /**
  * `PATCH /v1/operator-connections/{connection_id}` body.
@@ -9427,6 +10455,11 @@ export interface UsageStorage {
    */
   readonly stored_bytes: number;
 }
+
+/**
+ * A variable name: a lowercase identifier of at most 63 characters.
+ */
+export type VariableName = string;
 
 /**
  * One inline declaration attaching a Verifier to its containing subject.
@@ -9826,6 +10859,68 @@ export type VersionSpec = string;
  * Google Cloud project or location segment used by the Vertex adapter.
  */
 export type VertexLocation = string;
+
+/**
+ * How a chart draws its result columns.
+ */
+export type Visualization = VisualizationTimeseries | VisualizationBar | VisualizationStat | VisualizationTable;
+
+/**
+ * Bars over a string `x`.
+ */
+export interface VisualizationBar {
+  readonly type: "bar";
+  /**
+   * String category column.
+   */
+  readonly x: string;
+  /**
+   * Numeric columns.
+   */
+  readonly y: readonly string[];
+}
+
+/**
+ * One number: `y`, or the result's only column.
+ */
+export interface VisualizationStat {
+  readonly type: "stat";
+  /**
+   * Numeric column.
+   */
+  readonly y?: string | null;
+}
+
+/**
+ * The result as a table.
+ */
+export interface VisualizationTable {
+  readonly type: "table";
+}
+
+/**
+ * Lines, or stacked bars, over a temporal `x`, optionally split by a
+ * string `series`.
+ */
+export interface VisualizationTimeseries {
+  /**
+   * How each bucket is drawn; absent draws lines.
+   */
+  readonly mark?: TimeseriesMark | null;
+  /**
+   * Optional string series column.
+   */
+  readonly series?: string | null;
+  readonly type: "timeseries";
+  /**
+   * Temporal column.
+   */
+  readonly x: string;
+  /**
+   * Numeric columns.
+   */
+  readonly y: readonly string[];
+}
 
 /**
  * Card kind a workload family or root may name.

@@ -889,6 +889,17 @@ pub enum BifrostError {
     )]
     QueryForbidden,
 
+    /// A Service-scoped query reads a table that carries neither Service
+    /// population column, so its rows cannot be restricted to the Service.
+    #[error("query population unsupported")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED",
+        status = 400,
+        title = "Query cannot be scoped to the Service",
+        remediation = "In a Service-scoped query read only tables with a workload_card_uid or subject_card_uid column, or run the query without Service scope."
+    )]
+    QueryPopulationUnsupported,
+
     /// The ingest writer's local buffer is full; the caller must retry.
     ///
     /// This is **local buffer backpressure only** — the per-physical-table

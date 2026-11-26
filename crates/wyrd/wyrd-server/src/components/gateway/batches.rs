@@ -204,7 +204,8 @@ fn invocable(caller: &Caller) -> (Vec<String>, Vec<String>, bool) {
             PermissionScope::Bifrost(_)
             | PermissionScope::Card(_)
             | PermissionScope::GithubConnection(_)
-            | PermissionScope::Tool(_) => {}
+            | PermissionScope::Tool(_)
+            | PermissionScope::Analytics(_) => {}
         }
     }
     (deployments, models, all)

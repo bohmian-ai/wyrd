@@ -235,6 +235,7 @@
     {#each TABS as signal (signal)}
       <a href={href(onSignal(signal))} aria-current={current.signal === signal ? 'page' : undefined}>{LABELS[signal]}</a>
     {/each}
+    <a href="{base}/observe/dashboards">Dashboards</a>
     <span aria-disabled="true" title="GenAI is not available yet">GenAI</span>
   </nav>
 </header>

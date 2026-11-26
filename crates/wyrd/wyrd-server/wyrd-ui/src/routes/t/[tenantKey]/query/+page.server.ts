@@ -1,7 +1,9 @@
 import { fail } from '@sveltejs/kit';
+import type { AnalyticsExecution } from 'wyrd-ai';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { wyrdProblem } from 'wyrd-ai-ui/loaders';
+import { wyrdProblem, type QueryParam, type QueryResult } from 'wyrd-ai-ui/loaders';
 import { reject } from '$lib/server/auth/session';
+import { safeProblem, upstreamProblem } from '$lib/server/problem';
 import { loadWorkbench, readQuery, readRun, runRequest } from '$lib/query-host';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -16,17 +18,46 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   return { state, ...(await loadWorkbench(nodeExecutor(session.client()), state, request.signal)) };
 };
 
+/** One bind as a typed variable of a draft query, so a scoped Run binds the exact values it was handed. */
+const variable = (value: QueryParam, index: number) => ({
+  binding: 'variable' as const,
+  name: `p${index + 1}`,
+  value_type: typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? (Number.isInteger(value) ? 'integer' : 'float') : 'string',
+  default: value
+});
+
 export const actions: Actions = {
   /**
    * Run the SQL once with its typed binds as this session, bounded by the
    * chosen row limit under the server's deadline, and profiled so the
    * Profile view shows this same execution. The server authorizes every
-   * table it names; cancelling the submission aborts the stream.
+   * table it names; cancelling the submission aborts the stream. A query
+   * opened from one Service version keeps that version's population: it
+   * runs as a draft saved query scoped to `service_uid`, so the server
+   * restricts every scan to that population on top of this session's own
+   * authority, under the analytics execution's own bounds.
    */
   run: async ({ locals, request }) => {
     const session = locals.browserSession ?? reject('unauthenticated');
-    const run = readRun(await request.formData());
+    const form = await request.formData();
+    const run = readRun(form);
     if ('code' in run) return fail(400, { problem: run });
+    const serviceUid = String(form.get('service_uid') ?? '').trim();
+    if (serviceUid) {
+      const body = { target: { definition: { kind: 'query', spec: { sql: run.sql, parameters: run.params.map(variable) } } }, selections: { scope: { service_uid: serviceUid } } };
+      const response = await session.api('POST', '/analytics/execute', body, request.signal);
+      if (!response.ok) {
+        const problem = await upstreamProblem(response);
+        return fail(problem.status, { run, problem });
+      }
+      const ran = (await response.json()) as AnalyticsExecution;
+      const population = ran.executed?.population ?? null;
+      if (ran.outcome.state !== 'populated') {
+        const problem = 'problem' in ran.outcome ? safeProblem(ran.outcome.problem) : wyrdProblem('validation', ran.outcome.problems.join('; '));
+        return fail(problem.status ?? 400, { run, problem, population });
+      }
+      return { run, result: ran.outcome.result as unknown as QueryResult, population };
+    }
     const [result] = await nodeExecutor(session.client()).run([runRequest(run)], request.signal);
     return result.ok ? { run, result: result.value } : fail(result.problem.status ?? 400, { run, problem: result.problem });
   },

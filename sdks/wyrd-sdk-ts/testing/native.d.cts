@@ -72,8 +72,10 @@ export declare class NativeHeldMemory {
  * `withdrawPlatformPermission`, and, for
  * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
  * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
- * coordination state, which no production owner performs yet. The remaining
- * members start, address, or credential the server.
+ * coordination state, which no production owner performs yet. One probe,
+ * `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+ * journey asserts how many queries it ran. The remaining members start,
+ * address, or credential the server.
  */
 export declare class NativeWyrdTestServer {
   /** Returns the bound HTTP base URL. */
@@ -113,6 +115,21 @@ export declare class NativeWyrdTestServer {
    * fails.
    */
   flushBifrost(): void
+  /**
+   * Count retained Bifrost read decisions, one per query the server read,
+   * after every staged decision is retained: the fixture tenant's, or
+   * tenant `tenant_id`'s when given, such as one from [`Self::seed_tenant`].
+   *
+   * The count is cumulative, so a before/after pair measures the reads
+   * between them.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID; throws a
+   * `WyrdError`-shaped error when the harness is closed or the retained
+   * history cannot be read.
+   */
+  bifrostReadDecisionCount(tenantId?: string | undefined | null): number
   /**
    * Publish every accepted row and record its usage, so a following usage
    * read reports it.

@@ -1,3 +1,6 @@
+/// Saved analytics through `wyrd analytics`.
+#[path = "analytics_journey.rs"]
+mod analytics_journey;
 #[path = "card_lifecycle.rs"]
 mod card_lifecycle;
 /// Provider-backed `wyrd auth login`, `status`, and `logout` journey.

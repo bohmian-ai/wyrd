@@ -21,8 +21,20 @@ export function problem(kind: keyof typeof examples): WyrdProblem {
 const throttles: ReadonlySet<string> = new Set(['passwordAttempts', 'signInAttempts']);
 
 /**
+ * The structural details an analytics refusal's remediation names: the
+ * current revision to merge onto, the definition field to fix and the
+ * dependency ids to share. None carries SQL, values or another tenant's data.
+ */
+const kept: Partial<Record<keyof typeof examples, readonly string[]>> = {
+  analyticsConflict: ['current_revision'],
+  analyticsInvalid: ['field'],
+  analyticsPrivateDependency: ['dependencies']
+};
+
+/**
  * Preserve known canonical metadata, never arbitrary upstream diagnostics.
- * The one detail kept is a throttle's positive whole `retry_after_seconds`.
+ * The details kept are a throttle's positive whole `retry_after_seconds` and
+ * the structural details an analytics refusal names.
  */
 export function safeProblem(cause: unknown): WyrdProblem {
   const body: unknown = isHttpError(cause) ? cause.body : cause;
@@ -32,6 +44,9 @@ export function safeProblem(cause: unknown): WyrdProblem {
       const value = problem(kind);
       const wait = throttles.has(kind) ? retryAfter(body) : undefined;
       if (wait) value.details = { retry_after_seconds: wait };
+      const names = kept[kind];
+      const details = 'details' in body && typeof body.details === 'object' && body.details !== null ? (body.details as Record<string, unknown>) : {};
+      if (names) value.details = Object.fromEntries(names.filter((name) => name in details).map((name) => [name, details[name]]));
       return value;
     }
   }

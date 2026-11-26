@@ -1089,6 +1089,32 @@ admin responds with an ordinary binding; current sessions benefit after normal
 propagation. Help reveals no hidden target, owner, admin roster or installation
 inventory. There is no persisted request queue, notification or message sending.
 
+### Saved analytics access
+
+Definition access and data access are separate. Definition access to a saved
+query, chart or dashboard comes from its maintainer, explicit grants (role
+bindings at the `analytics:<asset id>` scope), tenant-scope `analytics:*`, or,
+for a Service-associated asset, that Service family's Card authority: family
+read reads it, family write edits it, and an exact-version reader reads it
+only when viewing that version. Built-in asset roles are `analytics_reader`
+(read), `analytics_editor` (read, save revisions) and `analytics_manager`
+(read, save, manage access). The maintainer is an account, not an owner;
+`creator` is history. Deactivating the creator leaves grants, pins and the
+maintainer unchanged; an admin reassigns the maintainer.
+
+Every save requires `bifrost_query:read`; associating requires the family's
+Card write. Sharing an asset whose pinned dependencies (walked transitively)
+include an unassociated one the recipient neither maintains nor holds a grant
+on is refused with `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` and grants nothing,
+unless the request sets `include_dependencies`; then the sharer must manage
+each such dependency, and the recipient gets read on it. An unreadable asset is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`,
+indistinguishable from a missing one; reference listings count unreadable
+referrers without naming them. Execution never borrows definition authority:
+it reads as the viewer under their own table grants, verification row
+visibility and, when Service-scoped, the Oracle population restriction. Every
+decision is audited with resource `analytics/<id>`; SQL text and parameter
+values never enter audit.
+
 ### Auth crate boundaries
 
 ```text

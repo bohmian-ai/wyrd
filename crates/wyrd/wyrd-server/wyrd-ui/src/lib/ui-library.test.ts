@@ -335,6 +335,12 @@ test('TASK-003: Validated portable rendering', async () => {
   expect(plot.queryByRole('button', { name: /Open in Query/ })).toBeNull();
   plot.unmount();
 
+  // The input's bar mark stacks each instant's series as bars instead of lines.
+  const stackedPlot = render(Chart, { input: { ...timeseries, mark: 'bar' } as ChartInput, result: { state: 'populated', data: series } });
+  expect(stackedPlot.container.querySelectorAll('rect.segment').length).toBeGreaterThan(0);
+  expect(stackedPlot.container.querySelectorAll('svg.plot polyline')).toHaveLength(0);
+  stackedPlot.unmount();
+
   // Up to twenty series keep their own line and a distinct dash and marker; past twenty, the smallest totals sum into "other".
   const models = (count: number): QueryResult => ({ ...series, rows: Array.from({ length: count }, (_, index) => ['2026-10-20T10:00:00Z', `m${index + 1}`, index + 1]), terminal: terminal(count) });
   for (const count of [5, 20, 21]) {

@@ -166,12 +166,14 @@ export class BrowserSession {
   /**
    * Call a Wyrd `/v1` API as this session's principal with only this tenant's
    * session cookie and the trusted origin; the server authorizes every call.
+   * Aborting `signal` closes the request, so the server stops its work.
    */
-  api(method: string, path: string, body?: unknown): Promise<Response> {
+  api(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
     return call(`/v1${path}`, this.#url, {
       method: method as Call['method'],
       cookie: this.#cookie,
-      body
+      body,
+      signal
     });
   }
 

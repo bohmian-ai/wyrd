@@ -5,6 +5,8 @@
 
 #![deny(missing_docs)]
 
+/// napi projection of the saved analytics handle.
+pub mod analytics;
 pub mod authoring;
 #[cfg(feature = "bench")]
 pub mod benchmark;

@@ -32,8 +32,10 @@ pub mod github;
 /// `withdrawPlatformPermission`, and, for
 /// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
 /// One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
-/// coordination state, which no production owner performs yet. The remaining
-/// members start, address, or credential the server.
+/// coordination state, which no production owner performs yet. One probe,
+/// `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+/// journey asserts how many queries it ran. The remaining members start,
+/// address, or credential the server.
 #[napi]
 pub struct NativeWyrdTestServer {
     /// Owned Rust harness dropped only after explicit asynchronous shutdown.
@@ -115,6 +117,35 @@ impl NativeWyrdTestServer {
     pub fn flush_bifrost(&self, env: Env) -> Result<()> {
         self.control(|server| wyrd_runtime::runtime().block_on(server.flush_bifrost()))
             .map_err(|error| thrown(env, &error))
+    }
+
+    /// Count retained Bifrost read decisions, one per query the server read,
+    /// after every staged decision is retained: the fixture tenant's, or
+    /// tenant `tenant_id`'s when given, such as one from [`Self::seed_tenant`].
+    ///
+    /// The count is cumulative, so a before/after pair measures the reads
+    /// between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID; throws a
+    /// `WyrdError`-shaped error when the harness is closed or the retained
+    /// history cannot be read.
+    #[napi]
+    pub fn bifrost_read_decision_count(&self, env: Env, tenant_id: Option<String>) -> Result<i64> {
+        let tenant = tenant_id
+            .map(|id| id.parse::<wyrd_spec::DataTenantId>())
+            .transpose()
+            .map_err(reason)?;
+        self.control(|server| {
+            wyrd_runtime::runtime().block_on(async {
+                match tenant {
+                    Some(tenant) => server.bifrost_read_decision_count_for_tenant(tenant).await,
+                    None => server.bifrost_read_decision_count().await,
+                }
+            })
+        })
+        .map_err(|error| thrown(env, &error))
     }
 
     /// Publish every accepted row and record its usage, so a following usage

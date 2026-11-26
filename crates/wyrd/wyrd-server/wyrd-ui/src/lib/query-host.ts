@@ -114,6 +114,8 @@ export interface QueryState {
   readonly request?: string;
   /** A same-origin page the handoff returns to. */
   readonly back?: string;
+  /** The exact Service version whose population every scan of a Run keeps, when one handed the query off. */
+  readonly service?: string;
 }
 
 const PARAM = (value: unknown): value is QueryParam => value === null || ['string', 'number', 'boolean'].includes(typeof value);
@@ -171,6 +173,7 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
   const view = VIEWS.find((each) => each === search.get('view')) ?? 'table';
   const request = search.get('request') ?? undefined;
   const back = search.get('back') ?? undefined;
+  const service = search.get('service_uid') ?? undefined;
   return {
     sql,
     example,
@@ -180,7 +183,8 @@ export function readQuery(url: URL, now = Date.now()): QueryState {
     limit,
     view,
     request: request && UUID.test(request) ? request : undefined,
-    back: back?.startsWith('/t/') && !back.startsWith('//') ? back : undefined
+    back: back?.startsWith('/t/') && !back.startsWith('//') ? back : undefined,
+    service: service && UUID.test(service) ? service : undefined
   };
 }
 
@@ -199,6 +203,7 @@ export function writeQuery(state: QueryState): URLSearchParams {
   if (state.view !== 'table') search.set('view', state.view);
   if (state.request) search.set('request', state.request);
   if (state.back) search.set('back', state.back);
+  if (state.service) search.set('service_uid', state.service);
   return search;
 }
 

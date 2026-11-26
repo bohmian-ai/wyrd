@@ -809,7 +809,7 @@ fn account_columns(id: Uuid, kind: PrincipalKindTag) -> SubjectColumns {
 /// Returns the non-enumerating not-found error for an unassignable account
 /// or a kind that does not match it, and a validation error for an unknown
 /// group.
-async fn subject_columns(
+pub(crate) async fn subject_columns(
     conn: &mut TenantConn<'_>,
     subject: &BindingSubject,
 ) -> Result<SubjectColumns, WyrdErrorResponse> {
@@ -850,7 +850,7 @@ fn compiled(row: &RoleBindingRow) -> Result<(PermissionScope, Vec<Permission>), 
 ///
 /// # Errors
 /// Returns an internal error when a lookup fails.
-async fn account_kinds(
+pub(crate) async fn account_kinds(
     conn: &mut TenantConn<'_>,
     rows: &[RoleBindingRow],
 ) -> Result<Vec<(Uuid, PrincipalKindTag)>, WyrdErrorResponse> {
@@ -881,7 +881,7 @@ async fn account_kinds(
 ///
 /// # Errors
 /// Returns an internal error for a corrupt row.
-fn binding_view(
+pub(crate) fn binding_view(
     row: RoleBindingRow,
     kinds: &[(Uuid, PrincipalKindTag)],
 ) -> Result<RoleBindingView, WyrdErrorResponse> {

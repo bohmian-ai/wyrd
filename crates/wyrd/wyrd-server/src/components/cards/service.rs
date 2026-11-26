@@ -2265,6 +2265,7 @@ fn validate_request(request: &DeclareCardRequest) -> Result<(), WyrdError> {
         match &spec {
             Spec::Verifier(verifier) => verifier.validate()?,
             Spec::Artifact(artifact) => artifact.validate()?,
+            Spec::Service(service) => service.validate_charts()?,
             _ => {}
         }
         validate_artifact_manifest(&submission.artifacts)?;

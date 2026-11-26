@@ -1290,6 +1290,18 @@ return a stable structured failure. Representative end-to-end queries prove
 scan/filter/projection, grouped aggregation, join, sort/limit, exchange, and
 spill behavior without claiming exhaustive operator coverage.
 
+A Service-scoped read (saved analytics executed against one exact Service
+version) carries a resolved population. Before optimization Oracle places a
+filter directly on every scan, including scans inside views, joins, CTEs and
+subqueries: a row belongs when its `workload_card_uid` is the exact Service
+UID or its `subject_card_uid` is one of the Service's directly declared exact
+component UIDs, applied as one predicate over whichever of the two columns
+the table carries. A scan of a table with neither column
+refuses the whole read with `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`
+rather than returning unscoped rows. The filter only narrows what table
+authority and verification row visibility already admit; caller SQL cannot
+widen it, and a read without a population is unchanged.
+
 ### Variant SQL
 
 Every Oracle session — leader planning, admission execution, follower,

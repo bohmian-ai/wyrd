@@ -116,6 +116,32 @@ A binding change reaches the subject's existing credentials within about five se
 | `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
 | `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
 
+## Saved analytics
+
+Reads and runs are listed for every caller and authorized per asset: an asset
+the caller cannot read is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`. Saves and
+sharing are listed only for a caller holding `bifrost_query:read`. Every run
+uses the caller's own data authority; a refused or failed run is its
+`outcome`, not a tool error.
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
+| `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
+| `analytics.revisions` | read | `{id}` → AssetRevisionList | List immutable revisions, newest first |
+| `analytics.references` | read | `{id}` → AssetReferenceList | List readable assets pinning this one and count hidden ones |
+| `analytics.access` | manage | `{id}` → AssetAccessList | Show maintainer, association and grants |
+| `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
+| `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |
+| `analytics.execute_dashboard_definition` | the caller's data rights | `{request: ExecuteDashboardDefinitionRequest}` → DashboardExecution | Run an unsaved dashboard definition in one request; `dashboard` is absent from the result |
+| `analytics.create` | `bifrost_query:read`; `cards:write` on an associated family | `{request: CreateAnalyticsAssetRequest}` → AnalyticsAsset | Save a new asset at revision 1 |
+| `analytics.update` | edit | `{id, request: UpdateAnalyticsAssetRequest}` → AnalyticsAsset | Save a revision; a stale `base_revision` is `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision` |
+| `analytics.copy` | read; `bifrost_query:read` | `{id, request: CopyAnalyticsAssetRequest}` → AnalyticsAsset | Copy a revision into an asset the caller maintains |
+| `analytics.archive` | edit | `{id}` → AnalyticsAssetSummary | Block new placements; existing pins keep working |
+| `analytics.grant` | manage | `{id, request: GrantAssetAccessRequest}` → AssetAccessList | Share; a private pinned dependency is `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` unless `include_dependencies` |
+| `analytics.revoke` | manage | `{id, binding_id}` → AssetAccessList | Revoke one grant |
+| `analytics.set_maintainer` | manage | `{id, request: SetMaintainerRequest}` → AnalyticsAssetSummary | Reassign the maintainer |
+
 ## GitHub connection
 
 The read is listed for every caller; connect and disconnect are listed only for

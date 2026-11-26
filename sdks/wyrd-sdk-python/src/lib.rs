@@ -4,6 +4,9 @@
 //! without it compiles an empty library and never activates `PyO3` or an
 //! owner crate's Python boundary.
 
+#[cfg(feature = "python")]
+/// Saved queries, charts and dashboards.
+mod analytics;
 #[cfg(feature = "bench")]
 mod benchmark;
 #[cfg(feature = "python")]
@@ -133,6 +136,11 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     verify::register(&verify)?;
     m.add_submodule(&verify)?;
     register_submodule(py, "wyrd._wyrd.verify", &verify)?;
+
+    let analytics = PyModule::new(py, "analytics")?;
+    analytics::register(&analytics)?;
+    m.add_submodule(&analytics)?;
+    register_submodule(py, "wyrd._wyrd.analytics", &analytics)?;
 
     let operators = PyModule::new(py, "operators")?;
     operators::register(&operators)?;

@@ -36,7 +36,13 @@
   type BindType = 'string' | 'number' | 'boolean' | 'null';
 
   /** What the last Run answered: its request and result, or its refusal. */
-  type Ran = { run?: { sql: string; params: readonly QueryParam[]; limit: number }; result?: QueryResult; problem?: Problem } | null | undefined;
+  type Ran = {
+    run?: { sql: string; params: readonly QueryParam[]; limit: number };
+    result?: QueryResult;
+    problem?: Problem;
+    /** The exact Service population a scoped Run kept. */
+    population?: { service: { kind: string; name: string; version: string }; component_uids: readonly string[] } | null;
+  } | null | undefined;
 
   let { data, form }: { data: Workbench & { state: QueryState }; form: Ran } = $props();
 
@@ -64,7 +70,7 @@
   const shownBinds = $derived(Array.from({ length: bindCount(sql) }, (_, at) => binds[at] ?? null));
 
   function sync() {
-    const state: QueryState = { sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back };
+    const state: QueryState = { sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service };
     try {
       replaceState(`?${writeQuery(state)}`, {});
     } catch {
@@ -72,7 +78,7 @@
     }
   }
   const href = (state: Partial<QueryState>) =>
-    `?${writeQuery({ sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, ...state })}`;
+    `?${writeQuery({ sql, example, params: shownBinds, ranged, range, limit: limit as QueryState['limit'], view, request, back: data.state.back, service: data.state.service, ...state })}`;
 
   function pickExample(event: MouseEvent, next: Example) {
     event.preventDefault();
@@ -247,6 +253,7 @@
       <input type="hidden" name="sql" value={sql} />
       <input type="hidden" name="params" value={runParams} />
       <input type="hidden" name="limit" value={limit} />
+      {#if data.state.service}<input type="hidden" name="service_uid" value={data.state.service} />{/if}
     </form>
 
     <div class="body">
@@ -283,6 +290,12 @@
             {/each}
             {#if ranged}<span class="vs">$1 and $2 bind the time range{bindCount(sql) >= 3 ? ', $3 its bucket' : ''}</span>{/if}
           </div>
+        {/if}
+        {#if data.state.service}
+          <p class="vs population" aria-label="Population">
+            Every scan keeps only the Service version <span class="mono">{data.state.service}</span>: rows whose workload_card_uid is that version or whose subject_card_uid is a component it declares. Your own access to each table still applies.
+            {#if form?.population}<span role="status">{form.population.service.name}@{form.population.service.version} · {form.population.component_uids.length} declared component{form.population.component_uids.length === 1 ? '' : 's'}</span>{/if}
+          </p>
         {/if}
       </section>
 
@@ -574,6 +587,11 @@
   .bad {
     border-color: var(--danger);
     color: var(--danger);
+  }
+  .population {
+    margin: 0;
+    padding: 8px 12px;
+    overflow-wrap: anywhere;
   }
   .binds {
     display: flex;

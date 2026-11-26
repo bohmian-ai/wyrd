@@ -262,11 +262,13 @@ async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
 
 /// One usage read resolves its SYSTEM principal once, reads its tenant state
 /// in one statement, and lists its tables' pointers in one statement without
-/// a query cut, whatever its range or the tenant's table count.
+/// a query cut, whatever its range or the tenant's table count, and reports
+/// the same current storage whatever range is selected.
 ///
 /// # Panics
 /// Panics when the process already has a global subscriber, the pod cannot
-/// start, or a read issues another number of those statements or cuts.
+/// start, a read issues another number of those statements or cuts, or
+/// current storage changes with the selected range.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn a_read_resolves_its_principal_state_and_pointers_once() {
@@ -288,12 +290,13 @@ async fn a_read_resolves_its_principal_state_and_pointers_once() {
     read(&usage).await;
 
     let now = Utc::now();
+    let mut stored = Vec::new();
     for (from, granularity) in [
         (now - chrono::TimeDelta::hours(1), UsageGranularity::Hour),
         (now - chrono::TimeDelta::days(366), UsageGranularity::Day),
     ] {
         let start = logs.text().len();
-        usage
+        let report = usage
             .read(&UsageQuery {
                 from,
                 to: now,
@@ -301,6 +304,7 @@ async fn a_read_resolves_its_principal_state_and_pointers_once() {
             })
             .await
             .expect("the tenant reads its usage");
+        stored.push(report.storage.stored_bytes);
         let text = logs.text();
         let window = &text[start..];
         let count = |needle: &str| window.matches(needle).count();
@@ -324,6 +328,10 @@ async fn a_read_resolves_its_principal_state_and_pointers_once() {
             "only the two queries may read a cut; storage reads none"
         );
     }
+    assert!(
+        stored[0] > 0 && stored[0] == stored[1],
+        "current storage is the same whatever range is selected: {stored:?}"
+    );
 
     server.shutdown().await.expect("the pod stops");
 }

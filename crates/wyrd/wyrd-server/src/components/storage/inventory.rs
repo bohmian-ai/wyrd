@@ -432,6 +432,22 @@ impl<'s> ObjectInventory<'s> {
         Ok(bytes)
     }
 
+    /// The plans Oracle selects for [`Self::stored_bytes`] over `tenant`'s
+    /// inventory, explained through the same SYSTEM authority and query path
+    /// as the aggregate itself: one `logical_plan` and one `physical_plan`
+    /// row of `plan_type` and `plan` text.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_stored_bytes(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        self.query(tenant, format!("EXPLAIN {}", Self::stored_bytes_sql()))
+            .await
+    }
+
     /// The [`Self::stored_bytes`] aggregate, reading the inventory once.
     ///
     /// A window over each row's Card flags every row of a Card some deletion
@@ -653,23 +669,5 @@ impl<'s> ObjectInventory<'s> {
             objects.envelope = None;
         }
         Ok(objects)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The stored-bytes aggregate reads the inventory table once, not once
-    /// per completion, path deletion, and Card deletion.
-    ///
-    /// # Panics
-    /// Panics when the aggregate references the table more than once.
-    #[test]
-    fn stored_bytes_reads_the_inventory_once() {
-        assert_eq!(
-            ObjectInventory::stored_bytes_sql().matches(OBJECTS).count(),
-            1
-        );
     }
 }

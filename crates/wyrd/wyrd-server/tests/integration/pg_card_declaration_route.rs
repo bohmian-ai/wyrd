@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::AsArray as _;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use base64::Engine;
@@ -6323,7 +6324,10 @@ async fn counted_objects(server: &WyrdTestServer) -> (u64, u64) {
 /// deletion still cannot resurrect the file. Accepted ingress counts the
 /// file once at its content length; stored object bytes count the file and
 /// envelope once each, and nothing once the Card is deleted. An object
-/// bound to no Card counts once until a deletion names its path.
+/// bound to no Card counts once until a deletion names its path. The
+/// aggregate's selected plan reads the inventory through one scan: one
+/// logical table scan, planned as the provider's published files and live
+/// rows under one union.
 ///
 /// # Panics
 /// Panics when setup, a replay, the delete, or an inventory read fails, or
@@ -6440,6 +6444,46 @@ async fn deleted_objects_survive_completion_replay() {
             .expect("stored bytes read"),
         11,
         "an object bound to no Card counts once, whatever its replays"
+    );
+    let plans = inventory
+        .explain_stored_bytes(server.data_tenant_id())
+        .await
+        .expect("the aggregate explains");
+    let plan = |kind: &str| {
+        plans
+            .iter()
+            .flat_map(|batch| {
+                let column = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .and_then(|column| column.as_string_opt::<i32>())
+                        .expect("an EXPLAIN text column")
+                        .clone()
+                };
+                let (kinds, texts) = (column("plan_type"), column("plan"));
+                (0..batch.num_rows())
+                    .filter(|&row| kinds.value(row) == kind)
+                    .map(|row| texts.value(row).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<String>()
+    };
+    let (logical, physical) = (plan("logical_plan"), plan("physical_plan"));
+    assert_eq!(
+        logical
+            .matches("TableScan: bifrost.storage.objects")
+            .count(),
+        1,
+        "the aggregate reads the inventory once: {logical}"
+    );
+    assert_eq!(
+        (
+            physical.matches("UnionExec").count(),
+            physical.matches("LiveScribeExec: storage.objects").count(),
+            physical.matches("DataSourceExec").count(),
+        ),
+        (1, 1, 1),
+        "the one scan is the provider's published files plus its live rows: {physical}"
     );
     inventory
         .record(

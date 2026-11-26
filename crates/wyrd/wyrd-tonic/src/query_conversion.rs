@@ -573,7 +573,9 @@ fn terminal_profile(
     }
     let profile: wyrd_spec::vala::query_profile::QueryExecutionProfile =
         serde_json::from_slice(bytes).map_err(|_| QueryConversionError::Profile)?;
-    profile.validate().map_err(|_| QueryConversionError::Profile)?;
+    profile
+        .validate()
+        .map_err(|_| QueryConversionError::Profile)?;
     Ok(Some(Box::new(profile)))
 }
 

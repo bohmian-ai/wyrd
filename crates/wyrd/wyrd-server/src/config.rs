@@ -5202,7 +5202,7 @@ maintenance_interval_secs = 45
         let defaults = OracleRuntimeConfig::default();
         assert_eq!(
             defaults.query_profile_retention(),
-            Duration::from_secs(7 * 86_400)
+            Duration::from_hours(7 * 24)
         );
 
         let _guard = ENV_LOCK.lock().expect("environment test lock");
@@ -5216,7 +5216,7 @@ maintenance_interval_secs = 45
                 config.apply_env_overrides().expect("valid override");
                 assert_eq!(
                     config.bifrost.oracle.query_profile_retention(),
-                    Duration::from_secs(2 * 86_400)
+                    Duration::from_hours(2 * 24)
                 );
             },
         );

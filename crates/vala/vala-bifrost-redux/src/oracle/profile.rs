@@ -287,7 +287,7 @@ impl QueryProfile {
                             resource: executions.0.clone(),
                             action: executions.1.clone(),
                             scope: wyrd_runtime::PermissionScope::Card(scope),
-                        }))
+                        }));
                     }
                 }
                 continue;
